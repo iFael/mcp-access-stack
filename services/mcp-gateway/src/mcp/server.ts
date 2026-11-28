@@ -95,6 +95,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
     : [{ type: "noauth" as const }];
 
   registerWorkspaceTools(server, options.workspaceExecutor, {
+    authenticatedOwner: Boolean(options.authenticatedUserId?.trim()),
     ...(options.auth === undefined ? {} : { auth: options.auth }),
     securitySchemes,
     ...(options.operationContextFactory === undefined

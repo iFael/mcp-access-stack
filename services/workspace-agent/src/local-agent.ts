@@ -239,6 +239,8 @@ import { LinuxServiceControlService } from "./service-control/service.js";
 import { OracleInstanceInventoryService } from "./oracle/oracle-instance-inventory.js";
 import { OracleDiskAuditService } from "./oracle/oracle-disk-audit.js";
 import { OracleDiskAuditProvisionService } from "./oracle/oracle-disk-audit-provision.js";
+import { CredentialServiceProvision } from "./oracle/credential-service-provision.js";
+import { credentialServiceProvisionInputSchema, type CredentialServiceProvisionInput, type CredentialServiceProvisionResult } from "@vs-code-gpt/shared";
 import { OracleAptMaintenanceService } from "./oracle/oracle-apt-maintenance.js";
 import { authorizeDependencyRoot, createDependencyInstallRunner } from "./tasks/dependency-install.js";
 import { terminateProcessTreeByPid } from "./shell/process-runner.js";
@@ -855,6 +857,13 @@ export class LocalAgent {
       (_workspace, parsed, activeContext) =>
         new OracleDiskAuditProvisionService().execute(parsed, activeContext.signal),
     );
+  }
+
+  async credentialServiceProvision(input: CredentialServiceProvisionInput, context: OperationContext = {}): Promise<CredentialServiceProvisionResult> {
+    return this.runValidatedAudited("credentialServiceProvision", input.action === "inspect" ? "read" : "write",
+      credentialServiceProvisionInputSchema, input, context,
+      parsed => ({ targetResource: "oracle:credential-qualification-provision", query: parsed.action }),
+      (_workspace, parsed, activeContext) => new CredentialServiceProvision().execute(parsed, activeContext.signal));
   }
 
   async oracleAptMaintenance(
