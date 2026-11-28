@@ -3,6 +3,14 @@ import { describe, expect, it } from "@jest/globals";
 import { loadBrowserWorkerConfig } from "../../config/browser-worker-config.js";
 
 describe("loadBrowserWorkerConfig", () => {
+  it("accepts only an exact HTTPS owner input origin", () => {
+    const base = { BROWSER_WORKER_TOKEN: "x".repeat(32) };
+    expect(loadBrowserWorkerConfig(base).ownerInputOrigin).toBeUndefined();
+    expect(loadBrowserWorkerConfig({ ...base, BROWSER_WORKER_OWNER_INPUT_ORIGIN: "https://edge.example" }).ownerInputOrigin).toBe("https://edge.example");
+    for (const value of ["http://edge.example", "https://edge.example/path", "https://user@edge.example", "invalid"]) {
+      expect(() => loadBrowserWorkerConfig({ ...base, BROWSER_WORKER_OWNER_INPUT_ORIGIN: value })).toThrow();
+    }
+  });
   it("defaults to interactive mode and bounded diagnostic settings", () => {
     const config = loadBrowserWorkerConfig({
       BROWSER_WORKER_TOKEN: "x".repeat(32),

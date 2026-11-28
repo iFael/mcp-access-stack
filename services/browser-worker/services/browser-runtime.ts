@@ -264,7 +264,7 @@ export class BrowserRuntime implements BrowserExecutor {
       persistedTasks,
       config.taskIdleTtlMs ?? 10 * 60 * 1000,
     );
-    this.sitePolicies = new BrowserSitePolicyRegistry(config.privateSitePolicies ?? []);
+    this.sitePolicies = new BrowserSitePolicyRegistry(config.privateSitePolicies ?? [], config.ownerInputOrigin);
     this.siteAuthentication = new BrowserSiteAuthenticationService(
       driver,
       credentialBroker,

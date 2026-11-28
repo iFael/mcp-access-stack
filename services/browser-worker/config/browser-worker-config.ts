@@ -92,6 +92,12 @@ const configSchema = z
     BROWSER_WORKER_RUNTIME_DIR: z.string().min(1).default("runtime/browser"),
     BROWSER_WORKER_PRIVATE_DIR: z.string().min(1).default(".runtime-private/browser"),
     BROWSER_WORKER_SITE_POLICIES_PATH: z.string().min(1).optional(),
+    BROWSER_WORKER_OWNER_INPUT_ORIGIN: z.string().refine(value => {
+      try {
+        const url = new URL(value);
+        return url.protocol === "https:" && value === url.origin;
+      } catch { return false; }
+    }, "Expected an exact HTTPS origin.").optional(),
     BROWSER_WORKER_PRIMARY_SITE_ID: z.string().min(1).max(128).optional(),
     BROWSER_WORKER_CREDENTIAL_BROKER_PATH: z.string().min(1).optional(),
     BROWSER_WORKER_CREDENTIAL_BROKER_TIMEOUT_MS: z.coerce
@@ -223,6 +229,7 @@ export interface BrowserWorkerConfig {
   primaryPrivateSiteId?: string;
   primaryPrivateSiteUrl?: URL;
   privateSitePolicies?: AuthorizedSitePolicy[];
+  ownerInputOrigin?: string;
   credentialBrokerPath?: string;
   credentialsPath?: string;
   credentialBrokerTimeoutMs?: number;
@@ -307,6 +314,7 @@ export function loadBrowserWorkerConfig(
     ...(primaryPrivateSite ? { primaryPrivateSiteId: primaryPrivateSite.siteId } : {}),
     ...(primaryPrivateSiteUrl ? { primaryPrivateSiteUrl } : {}),
     privateSitePolicies,
+    ...(value.BROWSER_WORKER_OWNER_INPUT_ORIGIN === undefined ? {} : { ownerInputOrigin: value.BROWSER_WORKER_OWNER_INPUT_ORIGIN }),
     ...(value.BROWSER_WORKER_CREDENTIALS_PATH === undefined
       ? {}
       : { credentialsPath: path.resolve(value.BROWSER_WORKER_CREDENTIALS_PATH) }),

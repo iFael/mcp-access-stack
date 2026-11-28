@@ -168,6 +168,7 @@ async function main(): Promise<void> {
     try {
       personalBrowser = await PersonalBrowserBridge.start({
         stateRoot: runtime.stateRoot,
+        ...(process.env.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" ? { ownerInputOrigin: runtime.edgeBaseUrl.origin } : {}),
         log: writeLog,
         onUserMessagesPending: (pending) => connector?.announceUserMessages(pending),
         chatWake,

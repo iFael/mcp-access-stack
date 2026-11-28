@@ -148,6 +148,7 @@ async function main(): Promise<void> {
     browserPool = await ScopedBrowserWorkerPool.create({
       releaseRoot: runtime.releaseRoot,
       stateRoot: path.join(runtime.runtimeRoot, "remote-browser"),
+      ...(process.env.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" ? { ownerInputOrigin: runtime.edgeBaseUrl.origin } : {}),
       nodePath: process.execPath,
       headless: true,
       log: writeLog,
