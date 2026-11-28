@@ -33,7 +33,7 @@ BASE = {"workspaceId": "mcp-access-stack", "target": "auxiliary", "operation": O
 def validate(request):
     if (not isinstance(request, dict) or set(request) != set(BASE) | {"action", "operationId"}
             or any(request.get(key) != value for key, value in BASE.items())
-            or request["action"] not in ("submit", "status")
+            or request["action"] not in ("inspect", "submit", "status")
             or not isinstance(request["operationId"], str) or not UUID.fullmatch(request["operationId"])):
         raise ValueError("invalid_request")
     return request
@@ -92,6 +92,12 @@ class Issuer:
             return self.locked(request)
 
     def locked(self, request):
+        if request["action"] == "inspect":
+            try:
+                self.provider.inspect(self.instance, self.compartment)
+                return receipt(request, "issuer_read_ready")
+            except Exception as error:
+                return receipt(request, "permission_required" if getattr(error, "status", None) in (401, 403, 404) else "unavailable")
         record = None
         if self.path.exists() or self.path.is_symlink():
             private_file(self.path, os.geteuid())
@@ -160,6 +166,10 @@ class OciProvider:
         self.no_retry = sdk.retry.NoneRetryStrategy()
         self.client = sdk.compute_instance_agent.ComputeInstanceAgentClient(
             config, timeout=(5, 15), retry_strategy=self.no_retry)
+
+    def inspect(self, instance, compartment):
+        self.client.list_instance_agent_command_executions(
+            compartment, instance, limit=1, retry_strategy=self.no_retry)
 
     def create(self, instance, compartment, operation_id):
         m = self.models

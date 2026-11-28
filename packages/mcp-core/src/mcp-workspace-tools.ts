@@ -1680,7 +1680,7 @@ export function registerWorkspaceTools(
   if (shouldInclude("oracle_credential_service_provision", include)) {
     server.registerTool("oracle_credential_service_provision", {
       title: "Provision the fixed isolated Oracle qualification service",
-      description: "Inspect, install or start only the pre-enrolled synthetic credential qualification service. Requires an independently installed root-owned helper and root-protected verified release and enrollment. No secret input, arbitrary paths, commands, restart, privilege bootstrap or provider access. Install and start require the pinned unit SHA and operationId.",
+      description: "Inspect, install or start only the pre-enrolled synthetic credential qualification service. Requires independently enrolled root-owned socket, fixed helper and verified protected release. The MCP process never elevates itself. No secret input, arbitrary paths, commands, restart, privilege bootstrap or provider access. Install and start require the pinned unit SHA and operationId.",
       inputSchema: z.strictObject({
         workspaceId: z.literal("mcp-access-stack"),
         action: z.enum(["inspect", "install", "start"]),
@@ -1707,7 +1707,7 @@ export function registerWorkspaceTools(
   if (shouldInclude("oracle_admin", include)) {
     server.registerTool("oracle_admin", {
       title: "Execute an enrolled fixed Oracle administrative operation",
-      description: "Owner-only OCI Run Command via an independently enrolled, isolated issuer identity. Initial operation ensure_swap_4g targets only the auxiliary VM. Submit once with operationId, then status with the identical binding; uncertain outcomes never permit resubmission. No arbitrary commands, host IDs, paths, credentials or privilege enrollment.",
+      description: "Owner-only OCI Run Command via an independently enrolled, isolated issuer identity. Initial operation ensure_swap_4g targets only the auxiliary VM. Inspect first with operationId: issuer_read_ready proves only enrolled OCI read access, not command creation or target sudo. Submit once after independent host enrollment, then status with the identical binding; uncertain outcomes never permit resubmission. No arbitrary commands, host IDs, paths, credentials or privilege enrollment.",
       inputSchema: oracleAdminInputSchema,
       outputSchema: oracleAdminResultSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },

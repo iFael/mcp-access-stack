@@ -24,10 +24,17 @@ class Fake:
     def __init__(self):
         self.creates = []
         self.lookups = []
+        self.inspections = []
+        self.inspect_error = None
         self.fail = False
         self.found = None
         self.execution = NS(instance_agent_command_id=COMMAND, instance_id=INSTANCE,
                             lifecycle_state="ACCEPTED", content=None)
+
+    def inspect(self, *args):
+        self.inspections.append(args)
+        if self.inspect_error:
+            raise self.inspect_error
 
     def create(self, *args):
         self.creates.append(args)
@@ -50,6 +57,19 @@ class Tests(unittest.TestCase):
         self.state = Path(tmp.name)
         self.provider = Fake()
         self.subject = issuer.Issuer(self.state, INSTANCE, COMPARTMENT, self.provider)
+
+    def test_inspection_is_target_bound_and_does_not_reserve_operation(self):
+        request = {**REQUEST, "action": "inspect"}
+        self.assertEqual(self.subject.execute(request)["status"], "issuer_read_ready")
+        self.assertEqual(self.provider.inspections, [(INSTANCE, COMPARTMENT)])
+        self.assertFalse(self.subject.path.exists())
+        self.assertFalse(self.provider.creates)
+        self.provider.inspect_error = TimeoutError()
+        self.assertEqual(self.subject.execute(request)["status"], "unavailable")
+        self.provider.inspect_error = type("Denied", (Exception,), {"status": 403})()
+        self.assertEqual(self.subject.execute(request)["status"], "permission_required")
+        self.assertFalse(self.subject.path.exists())
+        self.assertFalse(self.provider.creates)
 
     def test_status_never_creates(self):
         self.assertEqual(self.subject.execute({**REQUEST, "action": "status"})["status"], "not_found")
@@ -102,6 +122,17 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.subject.execute(invalid)
         self.assertFalse(self.provider.creates)
+
+    def test_sdk_inspection_only_lists_exact_target(self):
+        calls = []
+        def list_executions(*args, **kwargs):
+            calls.append((args, kwargs))
+            return NS(data=[])
+        sdk = NS(retry=NS(NoneRetryStrategy=lambda: "none"),
+                 compute_instance_agent=NS(models=NS(),
+                     ComputeInstanceAgentClient=lambda *a, **k: NS(list_instance_agent_command_executions=list_executions)))
+        issuer.OciProvider(sdk, {}).inspect(INSTANCE, COMPARTMENT)
+        self.assertEqual(calls, [((COMPARTMENT, INSTANCE), {"limit": 1, "retry_strategy": "none"})])
 
     def test_sdk_request_has_fixed_content_target_and_retry_token(self):
         calls = []

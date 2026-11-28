@@ -4343,7 +4343,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Inspect, install or start only the pre-enrolled synthetic credential qualification service. Requires an independently installed root-owned helper and root-protected verified release and enrollment. No secret input, arbitrary paths, commands, restart, privilege bootstrap or provider access. Install and start require the pinned unit SHA and operationId. Next: Inspect first. Missing bootstrap requires independent host administrator enrollment. Install and start are distinct authorized actions; inspect after uncertain outcome, never auto-retry or elevate run_command.",
+    "description": "Inspect, install or start only the pre-enrolled synthetic credential qualification service. Requires independently enrolled root-owned socket, fixed helper and verified protected release. The MCP process never elevates itself. No secret input, arbitrary paths, commands, restart, privilege bootstrap or provider access. Install and start require the pinned unit SHA and operationId. Next: Inspect first. Missing bootstrap requires independent host administrator enrollment. Install and start are distinct authorized actions; inspect after uncertain outcome, never auto-retry or elevate run_command.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -4447,7 +4447,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
   },
   {
     "_meta": {
-      "io.github.ifael/next-step": "Submit the authorized fixed auxiliary-VM operation once, then use status with the same operationId. An unknown result is not permission to dispatch again. Independent issuer and host enrollment are required.",
+      "io.github.ifael/next-step": "Inspect first; read access does not prove create or host sudo. Submit only after independent enrollment, then status with the same operationId. Never resubmit uncertain operations.",
       "securitySchemes": [
         {
           "scopes": [
@@ -4463,7 +4463,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Owner-only OCI Run Command via an independently enrolled, isolated issuer identity. Initial operation ensure_swap_4g targets only the auxiliary VM. Submit once with operationId, then status with the identical binding; uncertain outcomes never permit resubmission. No arbitrary commands, host IDs, paths, credentials or privilege enrollment. Next: Submit the authorized fixed auxiliary-VM operation once, then use status with the same operationId. An unknown result is not permission to dispatch again. Independent issuer and host enrollment are required.",
+    "description": "Owner-only OCI Run Command via an independently enrolled, isolated issuer identity. Initial operation ensure_swap_4g targets only the auxiliary VM. Inspect first with operationId: issuer_read_ready proves only enrolled OCI read access, not command creation or target sudo. Submit once after independent host enrollment, then status with the identical binding; uncertain outcomes never permit resubmission. No arbitrary commands, host IDs, paths, credentials or privilege enrollment. Next: Inspect first; read access does not prove create or host sudo. Submit only after independent enrollment, then status with the same operationId. Never resubmit uncertain operations.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -4473,6 +4473,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "properties": {
         "action": {
           "enum": [
+            "inspect",
             "submit",
             "status"
           ],
@@ -4525,6 +4526,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
         },
         "status": {
           "enum": [
+            "issuer_read_ready",
             "submitted",
             "running",
             "succeeded",
@@ -32891,15 +32893,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "fe06f7c9a6548c43e9e3de062d7d9d6b0cca0ad6a6ca7316e30ef456ef3bd689",
-  "serverVersion": "0.4.0-catalog.cfe06f7c9a654.s2e5cb386f549",
+  "contractRevision": "8488859a08a993308484e24e428315c505ad729d7959be8124e580817685ddf6",
+  "serverVersion": "0.4.0-catalog.c8488859a08a9.s2e5cb386f549",
   "toolCount": 143,
   "toolSetRevision": "2e5cb386f5495cade173cefa241dfe94dd05f6d2bc40bc3df1fe486b970aff3e"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.cfe06f7c9a654.s2e5cb386f549"
+  "version": "0.4.0-catalog.c8488859a08a9.s2e5cb386f549"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

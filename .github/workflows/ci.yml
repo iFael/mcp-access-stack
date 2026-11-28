@@ -597,6 +597,8 @@ jobs:
           python3 -I -B tooling/oracle-apt-maintenance.test.py
           python3 -I -B tooling/oracle-host-admin.test.py
           python3 -I -B tooling/oracle-admin-issuer.test.py
+          python3 -I -B tooling/credential-service-dispatcher.test.py
+          bash -n deploy/linux/Install-McpV3CredentialQualificationBootstrap.sh
           bash -n deploy/linux/Install-McpV3OracleAdminPolicy.sh
 
   pr-runtime-assurance-core:
@@ -797,6 +799,8 @@ jobs:
           python3 -I -B tooling/oracle-apt-maintenance.test.py
           python3 -I -B tooling/oracle-host-admin.test.py
           python3 -I -B tooling/oracle-admin-issuer.test.py
+          python3 -I -B tooling/credential-service-dispatcher.test.py
+          bash -n deploy/linux/Install-McpV3CredentialQualificationBootstrap.sh
           bash -n deploy/linux/Install-McpV3OracleAdminPolicy.sh
 
   main-browser:

@@ -76,7 +76,7 @@ case "$role" in
     # The primary agent must retain NoNewPrivileges. No sudo permission is installed.
     [[ ! -e /etc/sudoers.d/mcp-v3-oracle-admin-issuer && ! -L /etc/sudoers.d/mcp-v3-oracle-admin-issuer ]] || fail
     trusted /etc/systemd/system
-    add tooling/oracle-admin-issuer.py 52ebc4f95bec50826011370ad47b20884610f7a36a16f1ebaf4929b17210bec2 /usr/local/libexec/mcp-v3-oracle-admin-issuer 755
+    add tooling/oracle-admin-issuer.py 9ec61957a28149a8109a07403508c4b1a3a01e1ca6d39b2e8f5e8539de0319e3 /usr/local/libexec/mcp-v3-oracle-admin-issuer 755
     add deploy/linux/mcp-v3-oracle-admin-issuer.socket 45d6b4b25a90b5da561c94c662ec99e97491992f507a4d99710fd9e420c7fa6a /etc/systemd/system/mcp-v3-oracle-admin-issuer.socket 644
     add deploy/linux/mcp-v3-oracle-admin-issuer@.service 713624b560e48266055ca797220dffd99b70c8b3b49e14c29111f3ae0461fe3a /etc/systemd/system/mcp-v3-oracle-admin-issuer@.service 644
     ;;

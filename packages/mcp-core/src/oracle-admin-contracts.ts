@@ -10,11 +10,11 @@ const binding = {
 };
 export const oracleAdminInputSchema = z.strictObject({
   ...binding,
-  action: z.enum(["submit", "status"]),
+  action: z.enum(["inspect", "submit", "status"]),
 });
 export const oracleAdminResultSchema = z.strictObject({
   ...binding,
-  status: z.enum(["submitted", "running", "succeeded", "outcome_unknown", "permission_required",
+  status: z.enum(["issuer_read_ready", "submitted", "running", "succeeded", "outcome_unknown", "permission_required",
     "unavailable", "not_found", "operation_conflict", "busy"]),
   commandId: z.string().regex(/^ocid1\.instanceagentcommand\.[A-Za-z0-9._-]{1,480}$/u).optional(),
   swapBytes: z.literal(4294967296).optional(),

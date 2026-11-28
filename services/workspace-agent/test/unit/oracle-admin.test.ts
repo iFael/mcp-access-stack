@@ -29,6 +29,16 @@ describe("Oracle native administration", () => {
     expect(run).toHaveBeenCalledTimes(1);
     expect(run).toHaveBeenCalledWith(input, undefined);
   });
+  it("reports read readiness only for inspection, never as a submitted operation", async () => {
+    const inspect = oracleAdminInputSchema.parse({ ...input, action: "inspect" });
+    const ready = { ...binding, status: "issuer_read_ready" };
+    const run = jest.fn(async () => JSON.stringify(ready));
+    const service = new OracleAdminService({ platform: "linux", run });
+    expect(await service.execute(inspect)).toEqual(ready);
+    expect(run).toHaveBeenCalledWith(inspect, undefined);
+    expect((await service.execute(input)).status).toBe("outcome_unknown");
+    expect((await service.execute({ ...input, action: "status" })).status).toBe("outcome_unknown");
+  });
   it("never retries after a disconnect", async () => {
     const run = jest.fn(async () => { throw new Error("unknown outcome"); });
     const service = new OracleAdminService({ platform: "linux", run });
