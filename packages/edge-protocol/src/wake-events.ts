@@ -4,6 +4,11 @@
 // wake the ChatGPT conversation. Only ids, names and states travel.
 
 export const WAKE_EVENTS_FEATURE = "wakeEventsV1" as const;
+/** Negotiates durable ingress receipts; never sent unsolicited to older peers. */
+export const WAKE_ACK_FEATURE = "wakeAckV1" as const;
+export function isWakeDeliveryId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+}
 /** A companion that announces this capability takes wake events from the Edge. */
 export const WAKE_EVENTS_CAPABILITY = "wake-events-v1" as const;
 /** The end of an mcp_update: offered by the Edge, and taken only by companions that announce it. */

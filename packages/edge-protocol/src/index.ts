@@ -11,7 +11,7 @@ import {
   type CompanionUpdateStatus,
 } from "./companion-update.js";
 import { parseProgressUpdate, PROGRESS_FEATURE, type ProgressUpdate } from "./progress-events.js";
-import { parseWakeEvent, UPDATE_WAKE_FEATURE, WAKE_EVENTS_FEATURE, type WakeEvent } from "./wake-events.js";
+import { isWakeDeliveryId, parseWakeEvent, WAKE_ACK_FEATURE, UPDATE_WAKE_FEATURE, WAKE_EVENTS_FEATURE, type WakeEvent } from "./wake-events.js";
 
 export const EDGE_PROTOCOL_VERSION = 3 as const;
 export const EDGE_SESSION_NAME = "primary";
@@ -35,7 +35,7 @@ export type EdgeHelloMessage = {
   features?: EdgeConnectorFeature[];
 };
 
-export const EDGE_CONNECTOR_FEATURES = [WAKE_EVENTS_FEATURE, PROGRESS_FEATURE, UPDATE_WAKE_FEATURE, COMPANION_UPDATE_FEATURE] as const;
+export const EDGE_CONNECTOR_FEATURES = [WAKE_EVENTS_FEATURE, PROGRESS_FEATURE, UPDATE_WAKE_FEATURE, COMPANION_UPDATE_FEATURE, WAKE_ACK_FEATURE] as const;
 export type EdgeConnectorFeature = (typeof EDGE_CONNECTOR_FEATURES)[number];
 
 export type ConnectorRuntimeIdentity = {
@@ -96,13 +96,15 @@ export type EdgeToConnectorMessage =
   | EdgeHelloMessage
   | EdgeHttpRequestMessage
   | EdgeHttpCancelMessage
-  | EdgeCompanionUpdateStatusMessage;
+  | EdgeCompanionUpdateStatusMessage
+  | { type: "edge-wake-ack"; protocolVersion: typeof EDGE_PROTOCOL_VERSION; deliveryId: string };
 
 // Sent only to an Edge whose hello offers wakeEventsV1.
 export type ConnectorWakeEventMessage = {
   type: "connector-wake-event";
   protocolVersion: typeof EDGE_PROTOCOL_VERSION;
   event: WakeEvent;
+  deliveryId?: string;
 };
 
 // Sent only to an Edge whose hello offers progressV1.
@@ -171,6 +173,9 @@ export function parseEdgeToConnectorMessage(value: string): EdgeToConnectorMessa
       : [];
     return { type: "edge-hello", protocolVersion: EDGE_PROTOCOL_VERSION, ...(features.length === 0 ? {} : { features }) };
   }
+  if (parsed.type === "edge-wake-ack") {
+    return isWakeDeliveryId(parsed.deliveryId) ? { type: "edge-wake-ack", protocolVersion: EDGE_PROTOCOL_VERSION, deliveryId: parsed.deliveryId } : null;
+  }
   if (parsed.type === "edge-companion-update-status") {
     const status = parseCompanionUpdateStatus(parsed.status);
     return status ? { type: "edge-companion-update-status", protocolVersion: EDGE_PROTOCOL_VERSION, status } : null;
@@ -219,7 +224,9 @@ export function parseConnectorToEdgeMessage(value: string): ConnectorToEdgeMessa
   }
   if (parsed.type === "connector-wake-event") {
     const event = parseWakeEvent(parsed.event);
-    return event ? { type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event } : null;
+    const deliveryId = parsed.deliveryId;
+    return event && (deliveryId === undefined || isWakeDeliveryId(deliveryId))
+      ? { type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event, ...(deliveryId === undefined ? {} : { deliveryId }) } : null;
   }
   if (parsed.type === "connector-progress") {
     const update = parseProgressUpdate(parsed.update);

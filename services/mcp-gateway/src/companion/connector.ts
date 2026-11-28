@@ -7,6 +7,7 @@ import {
   PERSISTENT_PROGRESS_FEATURE,
   COMPANION_UPDATE_FEATURE,
   WAKE_EVENTS_CAPABILITY,
+  WAKE_ACK_FEATURE,
   UPDATE_WAKE_CAPABILITY,
   type CompanionUpdateRequest,
   type CompanionUpdateStatus,
@@ -32,6 +33,7 @@ import {
 import type { DesktopOAuthClient } from "./desktop-oauth.js";
 import type { LocalRepositoryManager } from "./local-repository-manager.js";
 import type { CloudAuditQueue } from "./cloud-audit-queue.js";
+import { WakeOutbox } from "../edge/wake-outbox.js";
 
 const DEFAULT_MAX_PAYLOAD_BYTES = 24 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_REQUESTS = 8;
@@ -78,6 +80,7 @@ export interface CompanionConnectorOptions {
   localBaseUrl: URL;
   repositories: LocalRepositoryManager;
   auditQueue?: CloudAuditQueue;
+  wakeOutbox?: WakeOutbox;
   /** An unaudited workspace backend must never advertise executable capabilities. */
   workspaceReady?: () => boolean;
   displayName?: string;
@@ -113,7 +116,8 @@ export class CompanionConnector {
   private edgeTakesUserMessages = false;
   private edgeTakesProgress = false;
   private edgeTakesPersistentProgress = false;
-  private pendingPersistentProgress = new Map<string, WakeEvent>();
+  private readonly wakeOutbox: WakeOutbox;
+  private edgeTakesWakeAck = false;
   // Only the latest steps of each plan matter.
   private pendingProgress = new Map<string, ProgressUpdate>();
   private edgeTakesCompanionUpdates = false;
@@ -128,6 +132,7 @@ export class CompanionConnector {
   }
 
   constructor(private readonly options: CompanionConnectorOptions) {
+    this.wakeOutbox = options.wakeOutbox ?? new WakeOutbox();
     this.edgeUrl = new URL("/companion", normalizeEdgeOrigin(options.edgeBaseUrl));
     this.edgeUrl.protocol = "wss:";
     this.localBaseUrl = validateLoopback(options.localBaseUrl);
@@ -197,21 +202,20 @@ export class CompanionConnector {
 
   sendPersistentProgress(event: WakeEvent): void {
     if (event.kind === "update") return;
-    const key = `${event.kind}:${event.workspaceId}:${event.kind === "task" ? event.taskId : event.watchId}`;
-    this.pendingPersistentProgress.delete(key);
-    this.pendingPersistentProgress.set(key, event);
-    while (this.pendingPersistentProgress.size > 100) this.pendingPersistentProgress.delete(this.pendingPersistentProgress.keys().next().value!);
+    this.wakeOutbox.enqueue(event);
     this.flushPersistentProgress();
   }
 
   private flushPersistentProgress(): void {
     const socket = this.socket;
     if (!this.edgeTakesPersistentProgress || !socket || socket.readyState !== WebSocket.OPEN) return;
-    for (const [key, event] of this.pendingPersistentProgress) {
-      try { socket.send(JSON.stringify({ type: "companion-wake-event", protocolVersion: COMPANION_PROTOCOL_VERSION, event })); }
-      catch { return; }
-      this.pendingPersistentProgress.delete(key);
-    }
+    this.wakeOutbox.flush(this.edgeTakesWakeAck, (event, deliveryId) => {
+      try {
+        socket.send(JSON.stringify({ type: "companion-wake-event", protocolVersion: COMPANION_PROTOCOL_VERSION, event,
+          ...(deliveryId === undefined ? {} : { deliveryId }) }));
+        return true;
+      } catch { return false; }
+    });
   }
 
   private flushProgress(): void {
@@ -290,6 +294,8 @@ export class CompanionConnector {
       this.edgeTakesUserMessages = false;
       this.edgeTakesProgress = false;
       this.edgeTakesPersistentProgress = false;
+      this.edgeTakesWakeAck = false;
+      this.wakeOutbox.resetConnection();
       this.edgeTakesCompanionUpdates = false;
       const clearHeartbeat = () => {
         if (heartbeatInterval) clearInterval(heartbeatInterval);
@@ -302,6 +308,7 @@ export class CompanionConnector {
         if (heartbeatInterval) return;
         heartbeatInterval = setInterval(() => {
           if (socket.readyState !== WebSocket.OPEN || pendingHeartbeatId !== undefined) return;
+          this.flushPersistentProgress();
           const heartbeatId = String(++heartbeatSequence);
           pendingHeartbeatId = heartbeatId;
           try {
@@ -402,6 +409,7 @@ export class CompanionConnector {
       this.edgeTakesUserMessages = socket === this.socket && message.features?.includes("userMessagesV1") === true;
       this.edgeTakesProgress = socket === this.socket && message.features?.includes(PROGRESS_FEATURE) === true;
       this.edgeTakesPersistentProgress = socket === this.socket && message.features?.includes(PERSISTENT_PROGRESS_FEATURE) === true;
+      this.edgeTakesWakeAck = socket === this.socket && message.features?.includes(WAKE_ACK_FEATURE) === true;
       this.edgeTakesCompanionUpdates = socket === this.socket && message.features?.includes(COMPANION_UPDATE_FEATURE) === true;
       if (this.options.pendingUserMessages) this.announceUserMessages(this.options.pendingUserMessages());
       this.flushProgress();
@@ -414,6 +422,10 @@ export class CompanionConnector {
         });
       }
       return { protocolReady: true, registered: true };
+    }
+    if (message.type === "edge-wake-ack") {
+      if (socket === this.socket && this.edgeTakesWakeAck) this.wakeOutbox.acknowledge(message.deliveryId);
+      return { protocolReady: true };
     }
     if (message.type === "companion-audit-ack") {
       this.options.auditQueue?.acknowledge(message.batchId);

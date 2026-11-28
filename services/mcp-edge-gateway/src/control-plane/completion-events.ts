@@ -36,22 +36,22 @@ export class CompletionEvents {
     private readonly now: () => number = Date.now,
   ) {}
 
-  async record(event: WakeEvent, ownerUserId?: string): Promise<void> {
+  async record(event: WakeEvent, ownerUserId?: string): Promise<"stored" | "duplicate" | "rejected"> {
     const parsed = parseWakeEvent(event);
-    if (!parsed) return;
-    await this.serial(async () => {
+    if (!parsed) return "rejected";
+    return this.serial(async () => {
       const entries = await this.load();
       const key = eventKey(parsed);
       const previous = entries.find(item => item.key === key);
-      if (ownerUserId && previous?.origin && previous.origin.userId !== ownerUserId) return;
-      if (ownerUserId && previous?.event && previous.eventOwner !== ownerUserId) return;
+      if (ownerUserId && previous?.origin && previous.origin.userId !== ownerUserId) return "rejected";
+      if (ownerUserId && previous?.event && previous.eventOwner !== ownerUserId) return "rejected";
       // Update records can transition through confirmation, failure and resume.
       // A versioned older/replayed event must not supersede a newer one.
       if (parsed.kind === "update" && previous?.event?.kind === "update" &&
-          previous.event.occurredAt && (!parsed.occurredAt || parsed.occurredAt <= previous.event.occurredAt)) return;
+          previous.event.occurredAt && (!parsed.occurredAt || parsed.occurredAt <= previous.event.occurredAt)) return "duplicate";
       if (previous?.event?.state === parsed.state &&
           (parsed.kind !== "update" || !parsed.occurredAt) &&
-          previous.eventOwner === ownerUserId) return;
+          previous.eventOwner === ownerUserId) return "duplicate";
       const entry: Entry = {
         key, touchedAt: this.now(),
         ...(previous?.origin ? { origin: previous.origin } : {}),
@@ -60,6 +60,7 @@ export class CompletionEvents {
         event: parsed, ...(ownerUserId ? { eventOwner: ownerUserId } : {}),
       };
       await this.save(entries, entry);
+      return "stored";
     });
   }
 

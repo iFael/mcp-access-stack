@@ -10,6 +10,7 @@ import {
   COMPANION_AUDIT_FEATURE,
   WAKE_EVENTS_CAPABILITY,
   WAKE_EVENTS_FEATURE,
+  WAKE_ACK_FEATURE,
   PROGRESS_FEATURE,
   PERSISTENT_PROGRESS_FEATURE,
   UPDATE_WAKE_CAPABILITY,
@@ -1057,11 +1058,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
 
     if (parsed.type === "connector-wake-event") {
-      this.ctx.waitUntil(this.progressPlans.finishPersistent(parsed.event).catch(() => undefined));
-      this.ctx.waitUntil(this.completionEvents.record(parsed.event).catch(() => {
-        console.warn(JSON.stringify({ event: "mcp_completion_event_persist_failed" }));
-      }));
-      this.relayWakeEvent(parsed.event);
+      if (!attachment.ready) return;
+      this.ctx.waitUntil(this.acceptWakeEvent(webSocket, parsed.event, parsed.deliveryId, attachment.protocolVersion));
       return;
     }
 
@@ -1291,6 +1289,24 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   // The execution node finished something the agent may be waiting for; the
   // companions that can wake the ChatGPT conversation hear about it. MCP V3
   // serves one owner, so every ready companion is theirs.
+  private async acceptWakeEvent(socket: WebSocket, event: WakeEvent, deliveryId: string | undefined,
+    protocolVersion: number, ownerUserId?: string): Promise<void> {
+    try {
+      // The receipt proves durable ingress, not a new agent turn or user-visible delivery.
+      const result = await this.completionEvents.record(event, ownerUserId);
+      if (result === "rejected") {
+        console.warn(JSON.stringify({ event: "mcp_completion_event_rejected" }));
+        return;
+      }
+      if (result === "stored" && ownerUserId === undefined) this.relayWakeEvent(event);
+      await this.progressPlans.finishPersistent(event, ownerUserId);
+      if (deliveryId !== undefined) socket.send(JSON.stringify({ type: "edge-wake-ack", protocolVersion, deliveryId }));
+    } catch {
+      // No receipt on storage failure; the sender retains the event and retries.
+      console.warn(JSON.stringify({ event: "mcp_completion_event_persist_failed" }));
+    }
+  }
+
   private relayWakeEvent(event: WakeEvent): void {
     const message = JSON.stringify({ type: "companion-wake-event", protocolVersion: COMPANION_PROTOCOL_VERSION, event });
     for (const webSocket of this.ctx.getWebSockets("companion")) {
@@ -3380,10 +3396,11 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
 
     if (parsed.type === "companion-wake-event") {
       if (!attachment.ready || !attachment.deviceId) return;
-      await this.progressPlans.finishPersistent(parsed.event, attachment.userId).catch(() => undefined);
-      await this.completionEvents.record(parsed.event, attachment.userId).catch(() => {
-        console.warn(JSON.stringify({ event: "mcp_completion_event_persist_failed" }));
-      });
+      if (!(await this.accountStore.getActiveDeviceForUser(attachment.userId, attachment.deviceId))) {
+        webSocket.close(1008, "Device no longer authorized");
+        return;
+      }
+      await this.acceptWakeEvent(webSocket, parsed.event, parsed.deliveryId, COMPANION_PROTOCOL_VERSION, attachment.userId);
       return;
     }
     if (parsed.type === "companion-progress") {
@@ -3460,7 +3477,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         type: "companion-registered",
         protocolVersion: COMPANION_PROTOCOL_VERSION,
         deviceId: device.id,
-        features: ["userMessagesV1", PROGRESS_FEATURE, COMPANION_UPDATE_FEATURE, COMPANION_AUDIT_FEATURE, PERSISTENT_PROGRESS_FEATURE],
+        features: ["userMessagesV1", PROGRESS_FEATURE, COMPANION_UPDATE_FEATURE, COMPANION_AUDIT_FEATURE, PERSISTENT_PROGRESS_FEATURE, WAKE_ACK_FEATURE],
       }));
       return;
     }
@@ -3525,7 +3542,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       disconnectRecorded: false,
     } satisfies ConnectorAttachment);
     this.ctx.acceptWebSocket(server, ["connector"]);
-    server.send(JSON.stringify({ type: "edge-hello", protocolVersion, features: [WAKE_EVENTS_FEATURE, PROGRESS_FEATURE, UPDATE_WAKE_FEATURE, COMPANION_UPDATE_FEATURE] }));
+    server.send(JSON.stringify({ type: "edge-hello", protocolVersion, features: [WAKE_EVENTS_FEATURE, PROGRESS_FEATURE, UPDATE_WAKE_FEATURE, COMPANION_UPDATE_FEATURE, WAKE_ACK_FEATURE] }));
 
     return new Response(null, { status: 101, webSocket: client });
   }

@@ -20,6 +20,7 @@ import { LocalRepositoryManager, parseGitHubAccountOwners, withGlobalGitHubRepos
 import { ReloadableLocalAgent } from "./companion/reloadable-local-agent.js";
 import {createLocalAgentMcpUpdatePort, loadOracleControlBindingFromEnvironment, McpUpdateRunner, ReadyReviewPolicyGrant, WorktreePolicyGrant, DependencyInstallPolicyGrant, type LocalAgent} from "@vs-code-gpt/local-agent";
 import { EdgeConnector } from "./edge/connector.js";
+import { WakeOutbox } from "./edge/wake-outbox.js";
 import type { CompanionUpdateRequest, ProgressUpdate, WakeEvent } from "@mcp-access-stack/edge-protocol";
 import {OracleSourceProviderConnector} from "./edge/oracle-source-provider.js";
 import {loadOracleSourceProviderFromEnvironment} from "./edge/oracle-source-provider-host.js";
@@ -64,7 +65,8 @@ async function main(): Promise<void> {
   const githubAccountOwners = parseGitHubAccountOwners(process.env.MCP_V3_GITHUB_ACCOUNT_OWNERS);
   const oracleControl = await loadOracleControlBindingFromEnvironment(process.env);
   // What ends here and the agent may be waiting for reaches the user's companions through the Edge.
-  let sendWakeEvent: (event: WakeEvent) => void = () => undefined;
+  const wakeOutbox = new WakeOutbox(path.join(runtime.runtimeRoot, "wake-outbox"), writeLog);
+  let sendWakeEvent: (event: WakeEvent) => void = (event) => wakeOutbox.enqueue(event);
   let sendProgress: (update: ProgressUpdate) => void = () => undefined;
   let requestCompanionUpdate: (request: CompanionUpdateRequest) => void = () => undefined;
   // One runner for the process: every policy generation shares it, and the
@@ -203,6 +205,7 @@ async function main(): Promise<void> {
     token: connectorToken,
     internalAssertion,
     localBaseUrl,
+    wakeOutbox,
     runtimeIdentity: {
       version: 1,
       connectorInstanceId,
