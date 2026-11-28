@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import type { BrowserExecutor, OperationContext } from "@vs-code-gpt/shared";
 import { ScopedBrowserWorkerPool } from "../../../src/browser/scoped-browser-worker-pool.js";
+import type { LocalBrowserWorkerOptions } from "../../../src/companion/local-browser-worker.js";
 
 const temporaryRoots: string[] = [];
 
@@ -83,7 +84,7 @@ describe("ScopedBrowserWorkerPool", () => {
     temporaryRoots.push(root);
     const close = jest.fn(async () => undefined);
     const viewerControl = jest.fn(async () => undefined);
-    const startWorker = jest.fn(async () => ({
+    const startWorker = jest.fn(async (_options: LocalBrowserWorkerOptions) => ({
       client: {
         open: jest.fn(async () => ({ tab: { taskId: "task-one", tabId: "tab-one" } })),
         finishTask: jest.fn(async () => ({ completed: true, taskId: "task-one", closedTabs: 1, closedTabIds: ["tab-one"], browserClosed: true })),
