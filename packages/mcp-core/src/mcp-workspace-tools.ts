@@ -92,6 +92,7 @@ import { pruneReleasesInputSchema, pruneReleasesResultSchema } from "./release-p
 import { oracleListInstancesInputSchema, oracleListInstancesResultSchema } from "./oracle-instance-contracts.js";
 import { oracleDiskAuditInputSchema, oracleDiskAuditResultSchema, oracleDiskAuditProvisionInputSchema, oracleDiskAuditProvisionResultSchema } from "./oracle-disk-contracts.js";
 import { oracleAptMaintenanceInputSchema, oracleAptMaintenanceResultSchema } from "./oracle-apt-contracts.js";
+import { credentialServiceProvisionInputSchema, credentialServiceProvisionResultSchema } from "./credential-service-provision-contracts.js";
 import { workspaceDependencyInstallInputSchema } from "./dependency-install-contracts.js";
 import { mcpUpdateInputSchema, mcpUpdatePublishedInputSchema, mcpUpdateResultSchema, mcpFluxoInputSchema, mcpFluxoResultSchema } from "./mcp-update-contracts.js";
 import { PROGRESS_CARD_URI } from "./mcp-browser-tools.js";
@@ -283,6 +284,7 @@ const BASE_WORKSPACE_TOOL_NAMES = [
   "oracle_list_instances",
   "oracle_disk_audit",
   "oracle_disk_audit_provision",
+  "oracle_credential_service_provision",
   "oracle_apt_maintenance",
   "workspace_install_dependencies",
   "service_start",
@@ -322,6 +324,8 @@ export interface WorkspaceToolSecurityScheme {
 }
 
 export interface RegisterWorkspaceToolsOptions {
+  /** Trusted server principal; never populated from tool arguments. */
+  authenticatedOwner?: boolean;
   securitySchemes?: WorkspaceToolSecurityScheme[];
   /** Subset of tools to expose (default: all six). */
   includeTools?: readonly WorkspaceToolName[];
@@ -1669,6 +1673,33 @@ export function registerWorkspaceTools(
         }
       },
     );
+  }
+
+  if (shouldInclude("oracle_credential_service_provision", include)) {
+    server.registerTool("oracle_credential_service_provision", {
+      title: "Provision the fixed isolated Oracle qualification service",
+      description: "Inspect, install or start only the pre-enrolled synthetic credential qualification service. Requires an independently installed root-owned helper and root-protected verified release and enrollment. No secret input, arbitrary paths, commands, restart, privilege bootstrap or provider access. Install and start require the pinned unit SHA and operationId.",
+      inputSchema: z.strictObject({
+        workspaceId: z.literal("mcp-access-stack"),
+        action: z.enum(["inspect", "install", "start"]),
+        operationId: z.uuid().optional(),
+        expectedUnitSha256: credentialServiceProvisionInputSchema.options[1].shape.expectedUnitSha256.optional(),
+      }),
+      outputSchema: credentialServiceProvisionResultSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: meta,
+    }, async (input, extra) => {
+      const authError = validateAuthentication(options, extra.authInfo);
+      if (authError) return authError;
+      try {
+        if (!options.authenticatedOwner) throw new AppErrorClass("PERMISSION_DENIED", "Authenticated owner is required for Oracle credential service provisioning.");
+        if (!executor.credentialServiceProvision) throw new AppErrorClass("CAPABILITY_UNSUPPORTED", "Credential service provision is unavailable.");
+        const structuredContent = credentialServiceProvisionResultSchema.parse(
+          await withToolOperationContext(options.operationContextFactory, extra, MAX_SYNCHRONOUS_OPERATION_TIMEOUT_MS,
+            context => executor.credentialServiceProvision!(credentialServiceProvisionInputSchema.parse(input), context)));
+        return { content: [{ type: "text", text: "Credential qualification service: " + structuredContent.status }], structuredContent };
+      } catch (error) { return toolError(error); }
+    });
   }
 
   if (shouldInclude("workspace_install_dependencies", include)) {
@@ -4310,6 +4341,7 @@ export const relayOperationToToolName: Record<RelayOperation, WorkspaceToolName>
   oracleListInstances: "oracle_list_instances",
   oracleDiskAudit: "oracle_disk_audit",
   oracleDiskAuditProvision: "oracle_disk_audit_provision",
+  credentialServiceProvision: "oracle_credential_service_provision",
   oracleAptMaintenance: "oracle_apt_maintenance",
   workspaceInstallDependencies: "workspace_install_dependencies",
   oracleReleaseAdvance:"release_orchestrator",

@@ -4327,6 +4327,126 @@ export const EDGE_MCP_TOOL_MANIFEST = [
   },
   {
     "_meta": {
+      "io.github.ifael/next-step": "Inspect first. Missing bootstrap requires independent host administrator enrollment. Install and start are distinct authorized actions; inspect after uncertain outcome, never auto-retry or elevate run_command.",
+      "securitySchemes": [
+        {
+          "scopes": [
+            "workspaces:read"
+          ],
+          "type": "oauth2"
+        }
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Inspect, install or start only the pre-enrolled synthetic credential qualification service. Requires an independently installed root-owned helper and root-protected verified release and enrollment. No secret input, arbitrary paths, commands, restart, privilege bootstrap or provider access. Install and start require the pinned unit SHA and operationId. Next: Inspect first. Missing bootstrap requires independent host administrator enrollment. Install and start are distinct authorized actions; inspect after uncertain outcome, never auto-retry or elevate run_command.",
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "inspect",
+            "install",
+            "start"
+          ],
+          "type": "string"
+        },
+        "expectedUnitSha256": {
+          "const": "af3a9dc4d67ed2cbd18d246c1eb1e4d22b5022a387f6546a234969a5fd440e61",
+          "type": "string"
+        },
+        "operationId": {
+          "format": "uuid",
+          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+          "type": "string"
+        },
+        "workspaceId": {
+          "const": "mcp-access-stack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "action"
+      ],
+      "type": "object"
+    },
+    "name": "oracle_credential_service_provision",
+    "outputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "activeState": {
+          "enum": [
+            "active",
+            "inactive",
+            "failed",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "bootstrapPresent": {
+          "type": "boolean"
+        },
+        "diagnostic": {
+          "enum": [
+            "linux_only",
+            "host_enrollment_required",
+            "untrusted_unit",
+            "root_policy_denied",
+            "invalid_receipt",
+            "inspect_before_retry",
+            "status_unavailable"
+          ],
+          "type": "string"
+        },
+        "operationId": {
+          "format": "uuid",
+          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "bootstrap_required",
+            "ready",
+            "installed",
+            "active",
+            "blocked",
+            "permission_required",
+            "unavailable",
+            "outcome_unknown"
+          ],
+          "type": "string"
+        },
+        "unitPresent": {
+          "type": "boolean"
+        },
+        "unitSha256": {
+          "const": "af3a9dc4d67ed2cbd18d246c1eb1e4d22b5022a387f6546a234969a5fd440e61",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "bootstrapPresent",
+        "unitPresent",
+        "unitSha256",
+        "activeState"
+      ],
+      "type": "object"
+    },
+    "title": "Provision the fixed isolated Oracle qualification service"
+  },
+  {
+    "_meta": {
       "io.github.ifael/next-step": "wait_background_task with the returned task ID; verify the lock SHA from the result before starting install. Never repeat an uncertain operation with a new ID.",
       "securitySchemes": [
         {
@@ -32655,15 +32775,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "26963485791aaefed6feb8d990476a5b3846500e0684fdab63a6a051beb1b8e4",
-  "serverVersion": "0.4.0-catalog.c26963485791a.sfb563dfeb4fa",
-  "toolCount": 141,
-  "toolSetRevision": "fb563dfeb4facd6dc7384fd0e342cb16bd52b21d0fcb6a6ee767dc0cd572428f"
+  "contractRevision": "8abc943ac36fc13dcddee8f6be55379f494edc4b30c2c790e73371855b4b8021",
+  "serverVersion": "0.4.0-catalog.c8abc943ac36f.s46cad9d0cf86",
+  "toolCount": 142,
+  "toolSetRevision": "46cad9d0cf861c629f8bd55e263caa195b4c63ff1d99f36f0097611d96dfaa0d"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.c26963485791a.sfb563dfeb4fa"
+  "version": "0.4.0-catalog.c8abc943ac36f.s46cad9d0cf86"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

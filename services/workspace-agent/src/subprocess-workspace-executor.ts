@@ -76,6 +76,10 @@ export class SubprocessWorkspaceExecutor implements WorkspaceExecutor, GitReposi
       Promise.reject(this.notImplemented("oracleDiskAudit"));
   }
 
+  credentialServiceProvision(...args: Parameters<NonNullable<WorkspaceExecutor["credentialServiceProvision"]>>) {
+    return this.fallback?.credentialServiceProvision?.(...args) ?? Promise.reject(this.notImplemented("credentialServiceProvision"));
+  }
+
   oracleDiskAuditProvision(...args: Parameters<WorkspaceExecutor["oracleDiskAuditProvision"]>) {
     return this.fallback?.oracleDiskAuditProvision(...args) ??
       Promise.reject(this.notImplemented("oracleDiskAuditProvision"));

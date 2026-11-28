@@ -14,6 +14,9 @@ import {
 } from "@mcp-access-stack/edge-protocol";
 import {
   MCP_TOOL_CATALOG_META_KEY,
+  CREDENTIAL_QUALIFICATION_UNIT_SHA256,
+  type CredentialServiceProvisionInput,
+  type CredentialServiceProvisionResult,
   createMcpToolContractRevision,
 } from "@vs-code-gpt/shared";
 import { LocalRepositoryManager } from "../../../src/companion/local-repository-manager.js";
@@ -49,13 +52,22 @@ describe("MCP public catalog stability", () => {
         | Record<string, unknown>
         | undefined;
 
-      expect(listed.tools).toHaveLength(141);
+      expect(listed.tools).toHaveLength(142);
       expect(listed.tools.map((tool) => tool.name)).not.toContain("browser_plan");
       expect(listed.tools.map((tool) => tool.name)).toEqual(
-        expect.arrayContaining(["credential_qualification", "memory_context", "memory_update", "memory_recovery_export", "patch_file", "patch_files", "delete_file", "run_workspace_validations", "wait_background_tasks", "git_commit_paths", "git_create_worktree", "git_remove_worktree", "git_detach_worktree", "git_stash_paths", "git_sync_branch", "git_publish_tag", "github_get_commit_checks", "github_rerun_failed_jobs", "github_materialize_actions_artifact", "github_start_commit_checks_watch", "github_get_commit_checks_watches", "github_wait_commit_checks_watch", "github_close_pull_request", "github_mark_pull_request_ready", "oracle_grant_github_ready_permission", "oracle_grant_worktree_permission", "oracle_grant_dependency_install_permission", "oracle_list_instances", "oracle_disk_audit", "oracle_disk_audit_provision", "oracle_apt_maintenance", "workspace_install_dependencies", "prune_releases", "browser_status", "get_current_user", "get_onboarding_state", "list_repositories", "create_repository", "rename_repository", "discover_local_repositories", "import_repositories", "materialize_repository", "relocate_repository_materialization", "sync_repository", "list_devices", "revoke_device"]),
+        expect.arrayContaining(["oracle_credential_service_provision", "credential_qualification", "memory_context", "memory_update", "memory_recovery_export", "patch_file", "patch_files", "delete_file", "run_workspace_validations", "wait_background_tasks", "git_commit_paths", "git_create_worktree", "git_remove_worktree", "git_detach_worktree", "git_stash_paths", "git_sync_branch", "git_publish_tag", "github_get_commit_checks", "github_rerun_failed_jobs", "github_materialize_actions_artifact", "github_start_commit_checks_watch", "github_get_commit_checks_watches", "github_wait_commit_checks_watch", "github_close_pull_request", "github_mark_pull_request_ready", "oracle_grant_github_ready_permission", "oracle_grant_worktree_permission", "oracle_grant_dependency_install_permission", "oracle_list_instances", "oracle_disk_audit", "oracle_disk_audit_provision", "oracle_apt_maintenance", "workspace_install_dependencies", "prune_releases", "browser_status", "get_current_user", "get_onboarding_state", "list_repositories", "create_repository", "rename_repository", "discover_local_repositories", "import_repositories", "materialize_repository", "relocate_repository_materialization", "sync_repository", "list_devices", "revoke_device"]),
       );
+      expect(listed.tools.find(tool => tool.name === "oracle_credential_service_provision")?.inputSchema).toMatchObject({
+        properties: {
+          workspaceId: { const: "mcp-access-stack" },
+          action: { enum: ["inspect", "install", "start"] },
+          operationId: { type: "string" },
+          expectedUnitSha256: { type: "string" },
+        },
+        required: expect.arrayContaining(["workspaceId", "action"]),
+      });
       expect(metadata).toMatchObject({
-        toolCount: 141,
+        toolCount: 142,
         contractRevision: createMcpToolContractRevision(listed.tools),
       });
       expect(getMcpServerCatalogMetadata(server)).toEqual(metadata);
@@ -66,6 +78,38 @@ describe("MCP public catalog stability", () => {
     } finally {
       await client.close().catch(() => undefined);
       await server.close().catch(() => undefined);
+    }
+  });
+
+  it.each([false, true])("credential service provisioning requires the trusted owner principal (owner=%s)", async (owner) => {
+    const provision = jest.fn(async (_input: CredentialServiceProvisionInput): Promise<CredentialServiceProvisionResult> => ({
+      status: "bootstrap_required", bootstrapPresent: false, unitPresent: false,
+      unitSha256: CREDENTIAL_QUALIFICATION_UNIT_SHA256, activeState: "unknown",
+    }));
+    const executor = createTestExecutor({ credentialServiceProvision: provision });
+    const server = createMcpServer({
+      workspaceExecutor: executor, sourceControlExecutor: executor,
+      ...(owner ? { authenticatedUserId: "edge-owner-1" } : {}),
+    });
+    const client = new Client({ name: "qualification-provision-auth", version: "0.0.0" }, { capabilities: {} });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const name = "oracle_credential_service_provision";
+    const args = { workspaceId: "mcp-access-stack", action: "inspect" };
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      const read = await client.callTool({ name, arguments: args });
+      if (owner) expect(read.structuredContent).toMatchObject({ status: "bootstrap_required" });
+      else expect(read.isError).toBe(true);
+      for (const invalid of [
+        { ...args, authenticatedOwner: true },
+        { ...args, action: "install" },
+        { ...args, action: "start", operationId: "b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48" },
+        { ...args, action: "inspect", operationId: "b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48" },
+      ]) expect((await client.callTool({ name, arguments: invalid })).isError).toBe(true);
+      expect(provision).toHaveBeenCalledTimes(owner ? 1 : 0);
+    } finally {
+      await client.close();
+      await server.close();
     }
   });
 
@@ -322,7 +366,7 @@ describe("MCP public catalog stability", () => {
         client.connect(clientTransport),
       ]);
       const listed = await client.listTools();
-      expect(listed.tools).toHaveLength(141);
+      expect(listed.tools).toHaveLength(142);
       expect(listed.tools.some((tool) => tool.name === COMPANION_INTERNAL_BIND_REPOSITORIES_TOOL)).toBe(false);
       expect(listed.tools.some((tool) => tool.name === COMPANION_INTERNAL_MATERIALIZE_REPOSITORY_TOOL)).toBe(false);
       expect(listed.tools.some((tool) => tool.name === COMPANION_INTERNAL_RELOCATE_REPOSITORY_TOOL)).toBe(false);

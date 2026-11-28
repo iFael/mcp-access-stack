@@ -2,6 +2,7 @@ import { z } from "zod";
 import { oracleListInstancesInputSchema, oracleListInstancesResultSchema } from "./oracle-instance-contracts.js";
 import { oracleDiskAuditInputSchema, oracleDiskAuditResultSchema, oracleDiskAuditProvisionInputSchema, oracleDiskAuditProvisionResultSchema } from "./oracle-disk-contracts.js";
 import { oracleAptMaintenanceInputSchema, oracleAptMaintenanceResultSchema } from "./oracle-apt-contracts.js";
+import { credentialServiceProvisionInputSchema, credentialServiceProvisionResultSchema } from "./credential-service-provision-contracts.js";
 import { workspaceDependencyInstallInputSchema } from "./dependency-install-contracts.js";
 import { errorCodes, errorDetailsSchema } from "./errors.js";
 import { confirmationModeSchema, permissionProfileSchema, shellNameSchema, workspaceKindSchema } from "./policy.js";
@@ -950,6 +951,7 @@ export const relayOperations = [
   "oracleListInstances",
   "oracleDiskAudit",
   "oracleDiskAuditProvision",
+  "credentialServiceProvision",
   "oracleAptMaintenance",
   "workspaceInstallDependencies",
   "oracleReleaseAdvance",
@@ -1035,6 +1037,7 @@ export const relayRequestSchema = z.discriminatedUnion("operation", [
   z.object({ ...relayRequestBase, operation: z.literal("oracleListInstances"), input: oracleListInstancesInputSchema }).strict(),
   z.object({ ...relayRequestBase, operation: z.literal("oracleDiskAudit"), input: oracleDiskAuditInputSchema }).strict(),
   z.object({ ...relayRequestBase, operation: z.literal("oracleDiskAuditProvision"), input: oracleDiskAuditProvisionInputSchema }).strict(),
+  z.object({ ...relayRequestBase, operation: z.literal("credentialServiceProvision"), input: credentialServiceProvisionInputSchema }).strict(),
   z.object({ ...relayRequestBase, operation: z.literal("oracleAptMaintenance"), input: oracleAptMaintenanceInputSchema }).strict(),
   z.object({ ...relayRequestBase, operation: z.literal("workspaceInstallDependencies"), input: workspaceDependencyInstallInputSchema }).strict(),
   z.object({...relayRequestBase,operation:z.literal("oracleReleaseAdvance"),
@@ -1222,6 +1225,7 @@ export const relayResultSchemas = {
   oracleListInstances: oracleListInstancesResultSchema,
   oracleDiskAudit: oracleDiskAuditResultSchema,
   oracleDiskAuditProvision: oracleDiskAuditProvisionResultSchema,
+  credentialServiceProvision: credentialServiceProvisionResultSchema,
   oracleAptMaintenance: oracleAptMaintenanceResultSchema,
   workspaceInstallDependencies: startBackgroundTaskResultSchema,
   oracleReleaseAdvance:oracleReleaseAdvanceResultSchema,
