@@ -50,7 +50,8 @@ label{display:block;margin:18px 0 6px}input,button{box-sizing:border-box;font:in
 input{width:100%}button{margin-top:12px}button:disabled,input:disabled{opacity:.5}
 p,dt{color:#a1a1aa}dd{margin:0 0 12px;overflow-wrap:anywhere}
 </style></head><body><main>
-<h1>Entrada segura de credencial</h1>
+<h1>Qualificação da entrada segura</h1>
+<p><strong>Somente teste sintético. Não insira nenhuma credencial real.</strong> Valor de teste: <code>mcp-v3-synthetic-credential-qualification</code>.</p>
 <p>Use somente uma aba pessoal que não esteja compartilhada com o MCP. Nunca cole a credencial no chat, no terminal controlado pelo agente ou em uma aba MCP.</p>
 <label for="ticket">Identificador do pedido</label><input id="ticket" autocomplete="off" spellcheck="false" maxlength="36">
 <button id="inspect" type="button">Consultar pedido</button>
@@ -124,6 +125,11 @@ export const CREDENTIAL_INPUT_SCRIPT = String.raw`"use strict";
   submit.addEventListener("click", async () => {
     if (busy || !challenge || challenge.expiresAt <= Date.now() || !field.value) {
       clear(); status.textContent = "Pedido expirado ou credencial ausente. Consulte novamente."; return;
+    }
+    if (field.value !== "mcp-v3-synthetic-credential-qualification") {
+      field.value = "";
+      status.textContent = "Somente o valor sintético de qualificação é aceito.";
+      return;
     }
     const selected = challenge;
     const current = ++generation;

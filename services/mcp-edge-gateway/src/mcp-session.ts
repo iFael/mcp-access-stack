@@ -17,6 +17,7 @@ import {
   UPDATE_WAKE_FEATURE,
   COMPANION_UPDATE_CAPABILITY,
   COMPANION_UPDATE_FEATURE,
+  importCredentialServiceKey, signCredentialServiceFrame, verifyCredentialServiceFrame, readCredentialServiceFrame,
   type CompanionUpdateRequest,
   type CompanionUpdateStatus,
   type WakeEvent,
@@ -128,6 +129,8 @@ export type EdgeGatewayEnv = EdgeControlPlaneEnv & {
   MCP_EDGE_ENABLED?: string;
   // Remains off until the private input surface and native consumer are qualified.
   MCP_CREDENTIAL_HANDOFF_ENABLED?: string;
+  // Dedicated secret shared only with the isolated qualification service.
+  MCP_CREDENTIAL_QUALIFICATION_HMAC?: string;
   MCP_CONNECTOR_TOKEN?: string;
   MCP_CONTRACT_PREPARE_TOKEN?: string;
 };
@@ -847,21 +850,37 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (!(ownerOAuth instanceof EdgeOwnerOAuth)) {
       return jsonResponse({ error: "admin_requires_owner_accounts" }, 503);
     }
+    const keyHex = this.edgeEnv.MCP_CREDENTIAL_QUALIFICATION_HMAC;
+    const qualificationEnabled = this.edgeEnv.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" &&
+      typeof keyHex === "string" && /^[0-9a-f]{64}$/u.test(keyHex);
     const dashboard = new DeviceAdminDashboard(this.ctx.storage, {
-      // The admin cookie, not tool arguments, supplies the owner identity.
-      // No automatic execution or secret retrieval through this relay.
-      ...(this.edgeEnv.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" ? { credentialInput: async (request: Request, userId: string, input: import("@mcp-access-stack/edge-protocol").CredentialInputRequest) => {
+      // Only Edge and the isolated service have the qualification signing key.
+      // The relay cannot replace the challenge key or forge an owner request.
+      ...(qualificationEnabled ? { credentialInput: async (request: Request, userId: string, input: import("@mcp-access-stack/edge-protocol").CredentialInputRequest) => {
         const target = new URL(request.url);
         target.pathname = "/_credentials/handoff";
         target.search = "";
         const connector = this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
         if (!connector) return jsonResponse({ error: "connector_unavailable" }, 503);
-        return this.relayAuthenticatedRequestTo(
+        const bytes = Uint8Array.from(keyHex!.match(/../gu)!, hex => Number.parseInt(hex, 16));
+        const key = await importCredentialServiceKey(bytes).finally(() => bytes.fill(0));
+        const frame = await signCredentialServiceFrame(key, "request", JSON.stringify({ ownerUserId: userId, command: input }));
+        const response = await this.relayAuthenticatedRequestTo(
           new Request(target, { method: "POST", headers: { "content-type": "application/json" }, signal: request.signal }),
-          JSON.stringify(input),
+          JSON.stringify(frame),
           { subject: `credential-owner:${userId}`, scopes: ["credentials:input"], ownerScope: "owner", userId },
           connector, EDGE_PROTOCOL_VERSION, undefined, 10_000,
         );
+        if (!response.ok) return jsonResponse({ error: "qualification_unavailable" }, 503);
+        const receipt = await verifyCredentialServiceFrame(key, "response", await readCredentialServiceFrame(response), Date.now(), frame.nonce);
+        if (!receipt) return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
+        const value = JSON.parse(receipt.body) as { status?: unknown; result?: unknown } | null;
+        if (!value || Object.keys(value).sort().join(",") !== "result,status" ||
+            typeof value.status !== "number" || ![200, 400, 403, 404, 409].includes(value.status)) {
+          return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
+        }
+        // DeviceAdminDashboard still validates the exact receipt schema.
+        return Response.json(value.result, { status: value.status });
       } } : {}),
       audit: (userId) => new CloudAuditStore(this.ctx.storage).latest(userId),
       authenticate: (password) => ownerOAuth.authenticateViewer(password),

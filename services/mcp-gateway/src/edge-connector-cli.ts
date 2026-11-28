@@ -12,6 +12,7 @@ import {
   type PolicyFile,
 } from "@vs-code-gpt/shared";
 import { createGatewayApplication } from "./app.js";
+import { credentialQualificationRelay } from "./credentials/qualification-relay.js";
 import { CentralMemoryStore } from "./memory/central-memory.js";
 import { CentralMemoryOperationalMonitor } from "./memory/operational-monitor.js";
 import { loadGatewayConfig } from "./config.js";
@@ -170,6 +171,7 @@ async function main(): Promise<void> {
   });
   const catalogMetadata = getMcpServerCatalogMetadata(identityServer);
   const gateway = createGatewayApplication(gatewayConfig, {
+    ...(process.env.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" ? { credentialQualificationRelay: credentialQualificationRelay() } : {}),
     workspaceExecutor,
     sourceControlExecutor,
     companionRepositoryBinder: repositories,

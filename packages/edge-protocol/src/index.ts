@@ -4,6 +4,7 @@ export * from "./wake-events.js";
 export * from "./progress-events.js";
 export * from "./companion-update.js";
 export * from "./credential-handoff.js";
+export * from "./credential-service-auth.js";
 import { CREDENTIAL_HANDOFF_PATH } from "./credential-handoff.js";
 import {
   COMPANION_UPDATE_FEATURE,

@@ -3,7 +3,7 @@ import { webcrypto, createDecipheriv, createPublicKey, diffieHellman, generateKe
 import { runInNewContext } from "node:vm";
 import { DeviceAdminDashboard } from "../src/control-plane/device-admin-dashboard.js";
 import { CREDENTIAL_INPUT_SCRIPT, CREDENTIAL_PAGE, CREDENTIAL_DATA } from "../src/control-plane/credential-input-page.js";
-import { isAllowedEdgeRequest, parseCredentialInput, type CredentialInputRequest } from "@mcp-access-stack/edge-protocol";
+import { isAllowedEdgeRequest, parseCredentialInput, importCredentialServiceKey, signCredentialServiceFrame, verifyCredentialServiceFrame, type CredentialInputRequest } from "@mcp-access-stack/edge-protocol";
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
   DurableObject: class {
@@ -160,12 +160,21 @@ describe("owner credential input", () => {
     });
     jest.spyOn(oauth, "authenticateViewer").mockResolvedValue({ userId: owner, credentialVersion: "fixture-v1" });
     jest.spyOn(oauth, "viewerCredentialVersion").mockResolvedValue("fixture-v1");
-    const env = { MCP_EDGE_ENABLED: "true", MCP_CREDENTIAL_HANDOFF_ENABLED: "true" };
+    // Synthetic signing fixture, never a deployed credential.
+    const key = await importCredentialServiceKey(new Uint8Array(32).fill(7));
+    const env = { MCP_EDGE_ENABLED: "true", MCP_CREDENTIAL_HANDOFF_ENABLED: "true",
+      MCP_CREDENTIAL_QUALIFICATION_HMAC: "07".repeat(32) };
     const ctx = { storage, blockConcurrencyWhile: jest.fn((fn: () => Promise<void>) => fn()) };
     const session = new McpSession(ctx as never, env as never);
     await ctx.blockConcurrencyWhile.mock.results[0]?.value;
     const connector = {};
-    const relay = jest.fn(async (_request: Request, _body: string, _principal: unknown, _connector: unknown, _protocol: number, _fallback: unknown, _timeout: number) => Response.json(inspection));
+    let tamper = false;
+    const relay = jest.fn(async (_request: Request, body: string, _principal: unknown, _connector: unknown, _protocol: number, _fallback: unknown, _timeout: number) => {
+      const frame = await verifyCredentialServiceFrame(key, "request", JSON.parse(body));
+      if (!frame) throw Error("unsigned_request");
+      const receipt = await signCredentialServiceFrame(key, "response", JSON.stringify({ status: 200, result: inspection }), frame.nonce);
+      return Response.json(tamper ? { ...receipt, body: receipt.body + " " } : receipt);
+    });
     const internal = session as unknown as {
       getControlRuntime: () => unknown;
       getExecutionReadyConnector: () => unknown;
@@ -191,18 +200,31 @@ describe("owner credential input", () => {
     expect(request.url).toBe(origin + "/_credentials/handoff");
     expect(request.headers.get("cookie")).toBeNull();
     expect(request.headers.get("authorization")).toBeNull();
-    expect(body).toBe(JSON.stringify(inspect));
+    const signed = await verifyCredentialServiceFrame(key, "request", JSON.parse(body));
+    expect(signed?.body).toBe(JSON.stringify({ ownerUserId: owner, command: inspect }));
+    expect(body).not.toContain(env.MCP_CREDENTIAL_QUALIFICATION_HMAC);
     expect(principal).toEqual({ subject: "credential-owner:" + owner, scopes: ["credentials:input"], ownerScope: "owner", userId: owner });
     expect(destination).toBe(connector);
     expect(protocol).toBe(3);
     expect(fallback).toBeUndefined();
     expect(timeout).toBe(10_000);
+    tamper = true;
+    const invalid = await session.fetch(new Request(origin + CREDENTIAL_DATA, {
+      method: "POST", headers: { origin, cookie, "content-type": "application/json" },
+      body: JSON.stringify(inspect),
+    }));
+    expect(invalid.status).toBe(503);
+    expect(await invalid.text()).not.toContain(challenge.publicKey);
+    expect(relay).toHaveBeenCalledTimes(2);
     internal.getExecutionReadyConnector = () => null;
     expect((await session.fetch(new Request(origin + CREDENTIAL_DATA, {
       method: "POST", headers: { origin, cookie, "content-type": "application/json" },
       body: JSON.stringify(inspect),
     }))).status).toBe(503);
-    expect(relay).toHaveBeenCalledTimes(1);
+    expect(relay).toHaveBeenCalledTimes(2);
+    env.MCP_CREDENTIAL_QUALIFICATION_HMAC = "";
+    expect((await session.fetch(new Request(origin + CREDENTIAL_PAGE, { headers: { cookie } }))).status).toBe(404);
+    expect(relay).toHaveBeenCalledTimes(2);
   });
 
   it("encrypts the synthetic browser input interoperably, clears the field and never retries uncertain delivery", async () => {
@@ -217,7 +239,7 @@ describe("owner credential input", () => {
     const fakeFetch = jest.fn(async (url: string, opts: RequestInit) => {
       expect(url).toBe(CREDENTIAL_DATA);
       expect(opts.redirect).toBe("error");
-      expect(String(opts.body)).not.toContain("synthetic-browser-fixture");
+      expect(String(opts.body)).not.toContain("mcp-v3-synthetic-credential-qualification");
       const data = parseCredentialInput(JSON.parse(String(opts.body)));
       if (!data) throw Error("invalid input");
       requests.push(data);
@@ -235,7 +257,11 @@ describe("owner credential input", () => {
     fields.get("ticket")!.value = id;
     await handlers.get("inspect:click")!();
     expect(fields.get("secret")!.disabled).toBe(false);
-    fields.get("secret")!.value = "synthetic-browser-fixture";
+    fields.get("secret")!.value = "other-synthetic-value";
+    await handlers.get("submit:click")!();
+    expect(fields.get("secret")!.value).toBe("");
+    expect(requests).toHaveLength(1);
+    fields.get("secret")!.value = "mcp-v3-synthetic-credential-qualification";
     expect(expireField).toBeDefined();
     expireField!();
     expect(fields.get("secret")!.value).toBe("");
@@ -243,7 +269,7 @@ describe("owner credential input", () => {
     expect(requests).toHaveLength(1);
     requests.length = 0;
     await handlers.get("inspect:click")!();
-    fields.get("secret")!.value = "synthetic-browser-fixture";
+    fields.get("secret")!.value = "mcp-v3-synthetic-credential-qualification";
     await handlers.get("submit:click")!();
     expect(fields.get("secret")!.value).toBe("");
     expect(fields.get("secret")!.disabled).toBe(true);
@@ -256,12 +282,12 @@ describe("owner credential input", () => {
     const decipher = createDecipheriv("aes-256-gcm", aes, Buffer.from(e.iv, "base64url"));
     decipher.setAAD(Buffer.from(challenge.context));
     decipher.setAuthTag(Buffer.from(e.tag, "base64url"));
-    expect(Buffer.concat([decipher.update(Buffer.from(e.ciphertext, "base64url")), decipher.final()]).toString()).toBe("synthetic-browser-fixture");
+    expect(Buffer.concat([decipher.update(Buffer.from(e.ciphertext, "base64url")), decipher.final()]).toString()).toBe("mcp-v3-synthetic-credential-qualification");
     await handlers.get("submit:click")!();
     expect(requests).toHaveLength(2);
     await handlers.get("inspect:click")!();
     fail = true;
-    fields.get("secret")!.value = "synthetic-browser-fixture";
+    fields.get("secret")!.value = "mcp-v3-synthetic-credential-qualification";
     await handlers.get("submit:click")!();
     await handlers.get("submit:click")!();
     expect(requests).toHaveLength(4);
