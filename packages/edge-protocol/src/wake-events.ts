@@ -20,7 +20,7 @@ export type WakeEvent =
     commitSha: string;
     state: "passed" | "failed" | "timed_out" | "error";
   }
-  | { kind: "update"; updateId: string; workspaceId: string; state: "succeeded" | "failed" | "needs_confirmation" };
+  | { kind: "update"; updateId: string; workspaceId: string; state: "succeeded" | "failed" | "needs_confirmation"; occurredAt?: string };
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const REPOSITORY = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/u;
@@ -59,7 +59,14 @@ export function parseWakeEvent(value: unknown): WakeEvent | null {
   if (event.kind === "update") {
     if (typeof event.updateId !== "string" || !/^upd_[0-9a-f-]{36}$/u.test(event.updateId)) return null;
     if (event.state !== "succeeded" && event.state !== "failed" && event.state !== "needs_confirmation") return null;
-    return { kind: "update", updateId: event.updateId, workspaceId: event.workspaceId, state: event.state };
+    // Versioned update events distinguish terminal outcomes of successive resumes.
+    // Older connector versions still produce valid unversioned events.
+    const occurredAt = event.occurredAt;
+    if (occurredAt !== undefined && (typeof occurredAt !== "string" ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(occurredAt) ||
+        !Number.isFinite(Date.parse(occurredAt)) || new Date(occurredAt).toISOString() !== occurredAt)) return null;
+    return { kind: "update", updateId: event.updateId, workspaceId: event.workspaceId, state: event.state,
+      ...(occurredAt === undefined ? {} : { occurredAt }) };
   }
   return null;
 }

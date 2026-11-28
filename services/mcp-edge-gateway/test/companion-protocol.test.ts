@@ -35,6 +35,11 @@ describe("wake events from the execution node", () => {
     const update = { kind: "update", updateId: "upd_00000000-0000-4000-8000-000000000001", workspaceId: "mcp-access-stack", state: "failed" };
     expect(parseConnectorToEdgeMessage(JSON.stringify({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event: update })))
       .toEqual({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event: update });
+    const versioned = { ...update, occurredAt: "2026-11-27T00:00:00.000Z" };
+    expect(parseConnectorToEdgeMessage(JSON.stringify({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event: versioned })))
+      .toEqual({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event: versioned });
+    expect(parseConnectorToEdgeMessage(JSON.stringify({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION,
+      event: { ...update, occurredAt: "invalid" } }))).toBeNull();
     expect(parseConnectorToEdgeMessage(JSON.stringify({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION,
       event: { ...update, state: "running" } }))).toBeNull();
     expect(parseEdgeToConnectorMessage(JSON.stringify({ type: "edge-hello", protocolVersion: EDGE_PROTOCOL_VERSION,

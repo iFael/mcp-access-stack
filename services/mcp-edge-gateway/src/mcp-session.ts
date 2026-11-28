@@ -51,6 +51,7 @@ import { authorizeCentralMemory } from "./control-plane/central-memory-access.js
 import { DeviceAdminDashboard } from "./control-plane/device-admin-dashboard.js";
 import { CloudAuditStore } from "./control-plane/cloud-audit-store.js";
 import { ProgressPlans } from "./control-plane/progress-card.js";
+import { CompletionEvents } from "./control-plane/completion-events.js";
 import {
   EXPECTED_MCP_CONTRACT_REVISION,
   MCP_CONTRACT_ROLLOUT_STORAGE_KEY,
@@ -174,6 +175,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   private readonly accountStore: EdgeAccountStore;
   private readonly repositoryControlPlane: EdgeRepositoryControlPlane;
   private readonly progressPlans: ProgressPlans;
+  private readonly completionEvents: CompletionEvents;
   private readonly genericReleaseCalls = new WeakSet<object>();
   private contractRolloutState!: McpContractRolloutStateV1;
   private hasPersistedContractRolloutState = false;
@@ -186,6 +188,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     this.connectorTelemetry = new ConnectorTelemetryStore(this.ctx.storage);
     this.accountStore = new EdgeAccountStore(this.ctx.storage);
     this.progressPlans = new ProgressPlans(this.ctx.storage);
+    this.completionEvents = new CompletionEvents(this.ctx.storage);
     this.repositoryControlPlane = new EdgeRepositoryControlPlane(this.accountStore, {
       isDeviceOnline: (deviceId) => this.isCompanionDeviceOnline(deviceId),
       isDeviceWorkspaceOnline: (userId, deviceId, workspaceId) =>
@@ -1055,6 +1058,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
 
     if (parsed.type === "connector-wake-event") {
       this.ctx.waitUntil(this.progressPlans.finishPersistent(parsed.event).catch(() => undefined));
+      this.ctx.waitUntil(this.completionEvents.record(parsed.event).catch(() => {
+        console.warn(JSON.stringify({ event: "mcp_completion_event_persist_failed" }));
+      }));
       this.relayWakeEvent(parsed.event);
       return;
     }
@@ -1236,6 +1242,12 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           }
         } catch {
           console.warn(JSON.stringify({ event: "mcp_auto_progress_finish_failed" }));
+        }
+        try {
+          response = await this.completionEvents.apply(body, principal.userId, response);
+        } catch {
+          // Completion notices must not turn a completed native operation into a failed call.
+          console.warn(JSON.stringify({ event: "mcp_completion_event_delivery_deferred" }));
         }
         return this.attachPendingUserMessages(body, principal, response, request);
       },
@@ -3369,6 +3381,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (parsed.type === "companion-wake-event") {
       if (!attachment.ready || !attachment.deviceId) return;
       await this.progressPlans.finishPersistent(parsed.event, attachment.userId).catch(() => undefined);
+      await this.completionEvents.record(parsed.event, attachment.userId).catch(() => {
+        console.warn(JSON.stringify({ event: "mcp_completion_event_persist_failed" }));
+      });
       return;
     }
     if (parsed.type === "companion-progress") {

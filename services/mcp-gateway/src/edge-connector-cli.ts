@@ -76,7 +76,8 @@ async function main(): Promise<void> {
       progress: (planId, title, steps) => sendProgress({ planId, title, steps }),
       requestCompanionUpdate: (request) => requestCompanionUpdate(request),
       finished: (record) => sendWakeEvent({ kind: "update", updateId: record.updateId,
-        workspaceId: record.workspaceId, state: record.status === "running" ? "failed" : record.status }),
+        workspaceId: record.workspaceId, state: record.status === "running" ? "failed" : record.status,
+        occurredAt: record.updatedAt }),
     }),
   });
   const reloadable: ReloadableLocalAgent = new ReloadableLocalAgent({

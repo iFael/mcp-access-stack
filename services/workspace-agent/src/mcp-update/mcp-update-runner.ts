@@ -643,8 +643,11 @@ export class McpUpdateRunner {
   }
 
   private async save(record: McpUpdateRecord): Promise<void> {
-    const saved = { ...record, updatedAt: this.now().toISOString() };
+    const previous = await this.load(record.updateId);
+    const updatedAt = new Date(Math.max(this.now().getTime(), Date.parse(previous?.updatedAt ?? record.updatedAt) + 1)).toISOString();
+    const saved = { ...record, updatedAt };
     await saveRecord(this.file(record.updateId), `${JSON.stringify(saved, null, 2)}\n`);
+    record.updatedAt = updatedAt;
   }
 
   private async load(updateId: string): Promise<McpUpdateRecord | null> {
