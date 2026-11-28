@@ -126,6 +126,8 @@ const PRIMARY_RUNTIME_ID_STORAGE_KEY = "runtime:primary-id:v1";
 export type EdgeGatewayEnv = EdgeControlPlaneEnv & {
   MCP_SESSION: DurableObjectNamespace<McpSession>;
   MCP_EDGE_ENABLED?: string;
+  // Remains off until the private input surface and native consumer are qualified.
+  MCP_CREDENTIAL_HANDOFF_ENABLED?: string;
   MCP_CONNECTOR_TOKEN?: string;
   MCP_CONTRACT_PREPARE_TOKEN?: string;
 };
@@ -821,7 +823,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (url.pathname.startsWith("/viewer/")) {
       return this.handleBrowserLiveViewer(request);
     }
-    if (url.pathname === "/_viewer/frame" || url.pathname === "/_viewer/control") {
+    if (url.pathname === "/_viewer/frame" || url.pathname === "/_viewer/control" || url.pathname === "/_credentials/handoff") {
       return jsonResponse({ error: "not_found" }, 404);
     }
     if (isAllowedEdgeRequest(request.method, `${url.pathname}${url.search}`)) {
@@ -846,6 +848,21 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       return jsonResponse({ error: "admin_requires_owner_accounts" }, 503);
     }
     const dashboard = new DeviceAdminDashboard(this.ctx.storage, {
+      // The admin cookie, not tool arguments, supplies the owner identity.
+      // No automatic execution or secret retrieval through this relay.
+      ...(this.edgeEnv.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" ? { credentialInput: async (request: Request, userId: string, input: import("@mcp-access-stack/edge-protocol").CredentialInputRequest) => {
+        const target = new URL(request.url);
+        target.pathname = "/_credentials/handoff";
+        target.search = "";
+        const connector = this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
+        if (!connector) return jsonResponse({ error: "connector_unavailable" }, 503);
+        return this.relayAuthenticatedRequestTo(
+          new Request(target, { method: "POST", headers: { "content-type": "application/json" }, signal: request.signal }),
+          JSON.stringify(input),
+          { subject: `credential-owner:${userId}`, scopes: ["credentials:input"], ownerScope: "owner", userId },
+          connector, EDGE_PROTOCOL_VERSION, undefined, 10_000,
+        );
+      } } : {}),
       audit: (userId) => new CloudAuditStore(this.ctx.storage).latest(userId),
       authenticate: (password) => ownerOAuth.authenticateViewer(password),
       credentialVersion: () => ownerOAuth.viewerCredentialVersion(),

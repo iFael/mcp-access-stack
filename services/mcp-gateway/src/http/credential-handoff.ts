@@ -1,23 +1,7 @@
 import type { CredentialHandoff } from "@vs-code-gpt/local-agent";
 import type { RequestHandler } from "express";
-import { z } from "zod";
+import { parseCredentialInput } from "@mcp-access-stack/edge-protocol";
 import type { AuthenticatedRequest } from "./mcp-middleware.js";
-
-const id = z.uuid();
-const encoded = (max: number) => z.string().min(1).max(max).regex(/^[A-Za-z0-9_-]+$/u);
-const requestSchema = z.discriminatedUnion("action", [
-  z.strictObject({ action: z.literal("inspect"), id }),
-  z.strictObject({
-    action: z.literal("submit"),
-    id,
-    envelope: z.strictObject({
-      publicKey: encoded(342),
-      iv: encoded(16),
-      ciphertext: encoded(21846),
-      tag: encoded(22),
-    }),
-  }),
-]);
 
 // Only the owner-input relay can enter this route. An ordinary MCP OAuth
 // principal, even an owner principal, is not an owner-input session.
@@ -40,12 +24,11 @@ export function credentialHandoffHandler(broker: CredentialHandoff): RequestHand
       response.status(403).json({ error: "credential_input_forbidden" });
       return;
     }
-    const parsed = requestSchema.safeParse(request.body);
-    if (!parsed.success) {
+    const input = parseCredentialInput(request.body);
+    if (!input) {
       response.status(400).json({ error: "invalid_credential_envelope" });
       return;
     }
-    const input = parsed.data;
     const ticket = broker.inspectForOwner(owner, input.id);
     if (!ticket) {
       response.status(404).json({ error: "credential_ticket_unavailable" });

@@ -1,0 +1,270 @@
+import { describe, expect, it, jest } from "@jest/globals";
+import { webcrypto, createDecipheriv, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync } from "node:crypto";
+import { runInNewContext } from "node:vm";
+import { DeviceAdminDashboard } from "../src/control-plane/device-admin-dashboard.js";
+import { CREDENTIAL_INPUT_SCRIPT, CREDENTIAL_PAGE, CREDENTIAL_DATA } from "../src/control-plane/credential-input-page.js";
+import { isAllowedEdgeRequest, parseCredentialInput, type CredentialInputRequest } from "@mcp-access-stack/edge-protocol";
+
+jest.unstable_mockModule("cloudflare:workers", () => ({
+  DurableObject: class {
+    constructor(protected ctx: unknown) {}
+  },
+}), { virtual: true });
+
+const origin = "https://edge.example";
+const owner = "usr_11111111-1111-4111-8111-111111111111";
+const id = "22222222-2222-4222-8222-222222222222";
+const binding = { ownerUserId: owner, workspaceId: "workspace-test", provider: "fixture", consumer: "fixture", operationId: "op-fixture" };
+const expiresAt = Date.now() + 300_000;
+const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+const salt = Buffer.alloc(32, 7);
+const challenge = {
+  id, expiresAt, publicKey: keys.publicKey.export({ format: "der", type: "spki" }).toString("base64url"),
+  salt: salt.toString("base64url"),
+  context: JSON.stringify(["mcp-v3-credential-handoff-v1", id, JSON.stringify(Object.values(binding)), expiresAt]),
+};
+const inspection = { binding, state: "awaiting_input", challenge };
+const inspect = { action: "inspect", id };
+const envelope = { publicKey: "a", iv: "a".repeat(16), ciphertext: "b", tag: "a".repeat(22) };
+
+function fixture(enabled = true) {
+  const records = new Map<string, unknown>();
+  let version = "v1";
+  let response: unknown = inspection;
+  const relay = jest.fn(async (_request: Request, _owner: string, _input: CredentialInputRequest) =>
+    Response.json(response));
+  const dashboard = new DeviceAdminDashboard({
+    get: async <T>(k: string) => records.get(k) as T | undefined,
+    put: async <T>(k: string, v: T) => { records.set(k, v); },
+    delete: async (k: string) => records.delete(k),
+  }, {
+    authenticate: async () => ({ userId: owner, credentialVersion: version }),
+    credentialVersion: async () => version,
+    devices: async () => [],
+    ...(enabled ? { credentialInput: relay } : {}),
+  });
+  async function login() {
+    const result = await dashboard.handle(new Request(origin + "/admin/devices", {
+      method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+      body: "owner_password=fixture",
+    }));
+    return result.headers.get("set-cookie")!.split(";")[0]!;
+  }
+  const post = (body: unknown, cookie: string, extra: Record<string, string> = {}) =>
+    dashboard.handle(new Request(origin + CREDENTIAL_DATA, {
+      method: "POST", headers: { origin, cookie, "content-type": "application/json", ...extra },
+      body: JSON.stringify(body),
+    }));
+  return { dashboard, login, post, relay, records, rotate: () => { version = "v2"; },
+    respond: (value: unknown) => { response = value; } };
+}
+
+describe("owner credential input", () => {
+  it("keeps the page disabled by default; enabled page requires the owner cookie and restrictive CSP", async () => {
+    const off = fixture(false);
+    const cookie = await off.login();
+    expect((await off.dashboard.handle(new Request(origin + CREDENTIAL_PAGE, { headers: { cookie } }))).status).toBe(404);
+    const f = fixture();
+    expect((await f.dashboard.handle(new Request(origin + CREDENTIAL_PAGE))).status).toBe(303);
+    expect((await f.post(inspect, "")).status).toBe(401);
+    const page = await f.dashboard.handle(new Request(origin + CREDENTIAL_PAGE, { headers: { cookie: await f.login() } }));
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(page.headers.get("cache-control")).toBe("no-store");
+    const html = await page.text();
+    expect(html).toContain('type="password"');
+    expect(html).toContain('maxlength="16384" disabled');
+    expect(f.relay).not.toHaveBeenCalled();
+  });
+
+  it("binds the relay to the authenticated owner and rejects CSRF, plaintext, oversize and extra fields", async () => {
+    const f = fixture();
+    const cookie = await f.login();
+    for (const [body, headers, status] of [
+      [inspect, { origin: "https://evil.example" }, 403],
+      [inspect, { "sec-fetch-site": "cross-site" }, 403],
+      [inspect, { origin: "null", "sec-fetch-site": "same-origin" }, 403],
+      [{ ...inspect, ownerUserId: "other" }, {}, 400],
+      [{ action: "submit", id, secret: "synthetic" }, {}, 400],
+      [{ action: "execute", id }, {}, 400],
+      [{ action: "submit", id, envelope: { ...envelope, ciphertext: "a".repeat(25_000) } }, {}, 400],
+      [inspect, { "content-type": "text/plain" }, 400],
+    ] as const) {
+      expect((await f.post(body, cookie, headers)).status).toBe(status);
+    }
+    expect(f.relay).not.toHaveBeenCalled();
+    const result = await f.post(inspect, cookie);
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual(inspection);
+    expect(f.relay).toHaveBeenCalledWith(expect.any(Request), owner, inspect);
+    f.respond({ state: "ready" });
+    expect(await (await f.post({ action: "submit", id, envelope }, cookie)).json()).toEqual({ state: "ready" });
+    expect(f.relay).toHaveBeenCalledTimes(2);
+    f.rotate();
+    expect((await f.post(inspect, cookie)).status).toBe(401);
+    expect(f.relay).toHaveBeenCalledTimes(2);
+  });
+
+  it("never returns unexpected upstream credential material or a different binding", async () => {
+    const f = fixture();
+    const cookie = await f.login();
+    for (const value of [
+      { ...inspection, secret: "synthetic" },
+      { ...inspection, binding: { ...binding, ownerUserId: "other" } },
+      { ...inspection, challenge: { ...challenge, context: "wrong" } },
+      { ...inspection, challenge: { ...challenge, id: "wrong" } },
+    ]) {
+      f.respond(value);
+      const result = await f.post(inspect, cookie);
+      expect(result.status).toBe(503);
+      expect(await result.json()).toEqual({ error: "credential_input_outcome_unknown" });
+    }
+    f.respond({ state: "ready", secret: "synthetic" });
+    expect((await f.post({ action: "submit", id, envelope }, cookie)).status).toBe(503);
+  });
+
+  it("allows the exact internal POST in the transport but not public Worker or Durable Object requests", async () => {
+    expect(isAllowedEdgeRequest("POST", "/_credentials/handoff")).toBe(true);
+    expect(isAllowedEdgeRequest("POST", "/_credentials/handoff?x=1")).toBe(false);
+    expect(isAllowedEdgeRequest("GET", "/_credentials/handoff")).toBe(false);
+    const { default: worker } = await import("../src/index.js");
+    const { McpSession } = await import("../src/mcp-session.js");
+    const relay = jest.fn(async () => Response.json({ state: "ready" }));
+    const env = { MCP_EDGE_ENABLED: "true", MCP_CREDENTIAL_HANDOFF_ENABLED: "true",
+      MCP_SESSION: { idFromName: () => "primary", get: () => ({ fetch: relay }) } };
+    const request = () => new Request(origin + "/_credentials/handoff", {
+      method: "POST", headers: { "content-type": "application/json", authorization: "Bearer fixture" },
+      body: JSON.stringify(inspect),
+    });
+    expect((await worker.fetch(request(), env as never)).status).toBe(404);
+    expect(relay).not.toHaveBeenCalled();
+    const storage = { get: async () => undefined };
+    const ctx = { storage, blockConcurrencyWhile: jest.fn((fn: () => Promise<void>) => fn()) };
+    const session = new McpSession(ctx as never, env as never);
+    await ctx.blockConcurrencyWhile.mock.results[0]?.value;
+    expect((await session.fetch(request())).status).toBe(404);
+  });
+
+  it("relays the owner session through the actual Edge route with only the internal input principal", async () => {
+    const { McpSession } = await import("../src/mcp-session.js");
+    const { EdgeOwnerOAuth } = await import("../src/control-plane/owner-oauth.js");
+    const records = new Map<string, unknown>();
+    const storage = {
+      get: async <T>(key: string) => records.get(key) as T | undefined,
+      put: async <T>(key: string, value: T) => { records.set(key, value); },
+      delete: async (key: string) => records.delete(key),
+    };
+    const oauth = new EdgeOwnerOAuth(storage, {
+      publicBaseUrl: new URL(origin), mcpPath: "/mcp", scopes: ["mcp:tools"],
+      accessTokenTtlSeconds: 3600, refreshTokenTtlSeconds: 7200, resourceName: "fixture",
+    });
+    jest.spyOn(oauth, "authenticateViewer").mockResolvedValue({ userId: owner, credentialVersion: "fixture-v1" });
+    jest.spyOn(oauth, "viewerCredentialVersion").mockResolvedValue("fixture-v1");
+    const env = { MCP_EDGE_ENABLED: "true", MCP_CREDENTIAL_HANDOFF_ENABLED: "true" };
+    const ctx = { storage, blockConcurrencyWhile: jest.fn((fn: () => Promise<void>) => fn()) };
+    const session = new McpSession(ctx as never, env as never);
+    await ctx.blockConcurrencyWhile.mock.results[0]?.value;
+    const connector = {};
+    const relay = jest.fn(async (_request: Request, _body: string, _principal: unknown, _connector: unknown, _protocol: number, _fallback: unknown, _timeout: number) => Response.json(inspection));
+    const internal = session as unknown as {
+      getControlRuntime: () => unknown;
+      getExecutionReadyConnector: () => unknown;
+      relayAuthenticatedRequestTo: typeof relay;
+    };
+    internal.getControlRuntime = () => ({ oauth });
+    internal.getExecutionReadyConnector = () => connector;
+    internal.relayAuthenticatedRequestTo = relay;
+    const login = await session.fetch(new Request(origin + "/admin/devices", {
+      method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" },
+      body: "owner_password=fixture",
+    }));
+    expect(login.status).toBe(303);
+    const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+    const result = await session.fetch(new Request(origin + CREDENTIAL_DATA, {
+      method: "POST", headers: { origin, cookie, authorization: "Bearer untrusted-fixture", "content-type": "application/json" },
+      body: JSON.stringify(inspect),
+    }));
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual(inspection);
+    expect(relay).toHaveBeenCalledTimes(1);
+    const [request, body, principal, destination, protocol, fallback, timeout] = relay.mock.calls[0]!;
+    expect(request.url).toBe(origin + "/_credentials/handoff");
+    expect(request.headers.get("cookie")).toBeNull();
+    expect(request.headers.get("authorization")).toBeNull();
+    expect(body).toBe(JSON.stringify(inspect));
+    expect(principal).toEqual({ subject: "credential-owner:" + owner, scopes: ["credentials:input"], ownerScope: "owner", userId: owner });
+    expect(destination).toBe(connector);
+    expect(protocol).toBe(3);
+    expect(fallback).toBeUndefined();
+    expect(timeout).toBe(10_000);
+    internal.getExecutionReadyConnector = () => null;
+    expect((await session.fetch(new Request(origin + CREDENTIAL_DATA, {
+      method: "POST", headers: { origin, cookie, "content-type": "application/json" },
+      body: JSON.stringify(inspect),
+    }))).status).toBe(503);
+    expect(relay).toHaveBeenCalledTimes(1);
+  });
+
+  it("encrypts the synthetic browser input interoperably, clears the field and never retries uncertain delivery", async () => {
+    const handlers = new Map<string, () => unknown>();
+    const fields = new Map<string, { value: string; disabled: boolean; textContent: string; addEventListener: (event: string, fn: () => unknown) => void }>();
+    for (const name of ["secret", "ticket", "inspect", "submit", "status", "workspace", "provider", "operation", "consumer"]) {
+      fields.set(name, { value: "", disabled: true, textContent: "", addEventListener: (event, fn) => handlers.set(name + ":" + event, fn) });
+    }
+    let fail = false;
+    let expireField: (() => void) | undefined;
+    const requests: CredentialInputRequest[] = [];
+    const fakeFetch = jest.fn(async (url: string, opts: RequestInit) => {
+      expect(url).toBe(CREDENTIAL_DATA);
+      expect(opts.redirect).toBe("error");
+      expect(String(opts.body)).not.toContain("synthetic-browser-fixture");
+      const data = parseCredentialInput(JSON.parse(String(opts.body)));
+      if (!data) throw Error("invalid input");
+      requests.push(data);
+      if (data.action === "inspect") return Response.json(inspection);
+      if (fail) throw Error("uncertain");
+      return Response.json({ state: "ready" });
+    });
+    runInNewContext(CREDENTIAL_INPUT_SCRIPT, {
+      document: { getElementById: (name: string) => fields.get(name) },
+      addEventListener: () => {}, crypto: webcrypto, fetch: fakeFetch,
+      TextEncoder, Uint8Array, atob, btoa, Date,
+      setTimeout: (fn: () => void) => { expireField = fn; return 1; },
+      clearTimeout: () => { expireField = undefined; },
+    });
+    fields.get("ticket")!.value = id;
+    await handlers.get("inspect:click")!();
+    expect(fields.get("secret")!.disabled).toBe(false);
+    fields.get("secret")!.value = "synthetic-browser-fixture";
+    expect(expireField).toBeDefined();
+    expireField!();
+    expect(fields.get("secret")!.value).toBe("");
+    expect(fields.get("secret")!.disabled).toBe(true);
+    expect(requests).toHaveLength(1);
+    requests.length = 0;
+    await handlers.get("inspect:click")!();
+    fields.get("secret")!.value = "synthetic-browser-fixture";
+    await handlers.get("submit:click")!();
+    expect(fields.get("secret")!.value).toBe("");
+    expect(fields.get("secret")!.disabled).toBe(true);
+    const sent = requests[1]!;
+    if (sent.action !== "submit") throw Error("missing encrypted submit");
+    const e = sent.envelope;
+    const shared = diffieHellman({ privateKey: keys.privateKey,
+      publicKey: createPublicKey({ key: Buffer.from(e.publicKey, "base64url"), format: "der", type: "spki" }) });
+    const aes = Buffer.from(hkdfSync("sha256", shared, salt, Buffer.from(challenge.context), 32));
+    const decipher = createDecipheriv("aes-256-gcm", aes, Buffer.from(e.iv, "base64url"));
+    decipher.setAAD(Buffer.from(challenge.context));
+    decipher.setAuthTag(Buffer.from(e.tag, "base64url"));
+    expect(Buffer.concat([decipher.update(Buffer.from(e.ciphertext, "base64url")), decipher.final()]).toString()).toBe("synthetic-browser-fixture");
+    await handlers.get("submit:click")!();
+    expect(requests).toHaveLength(2);
+    await handlers.get("inspect:click")!();
+    fail = true;
+    fields.get("secret")!.value = "synthetic-browser-fixture";
+    await handlers.get("submit:click")!();
+    await handlers.get("submit:click")!();
+    expect(requests).toHaveLength(4);
+    expect(fields.get("secret")!.value).toBe("");
+  });
+});

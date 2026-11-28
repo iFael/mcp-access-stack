@@ -3,6 +3,8 @@ export * from "./browser-latency.js";
 export * from "./wake-events.js";
 export * from "./progress-events.js";
 export * from "./companion-update.js";
+export * from "./credential-handoff.js";
+import { CREDENTIAL_HANDOFF_PATH } from "./credential-handoff.js";
 import {
   COMPANION_UPDATE_FEATURE,
   parseCompanionUpdateRequest,
@@ -149,6 +151,9 @@ export function isAllowedEdgeRequest(method: string, path: string): method is Ed
   }
   if (pathname === "/_viewer/control") {
     return normalizedMethod === "POST";
+  }
+  if (pathname === CREDENTIAL_HANDOFF_PATH) {
+    return normalizedMethod === "POST" && path === CREDENTIAL_HANDOFF_PATH;
   }
   if (
     pathname === "/.well-known/oauth-authorization-server" ||
