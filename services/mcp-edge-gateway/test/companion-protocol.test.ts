@@ -23,6 +23,23 @@ describe("wake events from the execution node", () => {
       .toEqual({ type: "edge-hello", protocolVersion: EDGE_PROTOCOL_VERSION });
   });
 
+  it("negotiates exact durable ingress receipts without changing legacy messages", () => {
+    const deliveryId = "a".repeat(64);
+    const connector = { type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event, deliveryId };
+    const companion = { type: "companion-wake-event", protocolVersion: COMPANION_PROTOCOL_VERSION, event, deliveryId };
+    const ack = { type: "edge-wake-ack", protocolVersion: EDGE_PROTOCOL_VERSION, deliveryId };
+    expect(parseConnectorToEdgeMessage(JSON.stringify(connector))).toEqual(connector);
+    expect(parseCompanionToEdgeMessage(JSON.stringify(companion))).toEqual(companion);
+    expect(parseEdgeToConnectorMessage(JSON.stringify(ack))).toEqual(ack);
+    expect(parseEdgeToCompanionMessage(JSON.stringify({ ...ack, protocolVersion: COMPANION_PROTOCOL_VERSION })))
+      .toEqual({ ...ack, protocolVersion: COMPANION_PROTOCOL_VERSION });
+    expect(parseConnectorToEdgeMessage(JSON.stringify({ ...connector, deliveryId: "bad" }))).toBeNull();
+    expect(parseCompanionToEdgeMessage(JSON.stringify({ ...companion, deliveryId: "bad" }))).toBeNull();
+    expect(parseEdgeToConnectorMessage(JSON.stringify({ ...ack, deliveryId: "bad" }))).toBeNull();
+    expect(parseEdgeToConnectorMessage(JSON.stringify({ type: "edge-hello", protocolVersion: EDGE_PROTOCOL_VERSION, features: ["wakeAckV1"] })))
+      .toMatchObject({ features: ["wakeAckV1"] });
+  });
+
   it("accepts owner-scoped companion terminal progress only when negotiated", () => {
     const message = { type: "companion-wake-event", protocolVersion: COMPANION_PROTOCOL_VERSION, event };
     expect(parseCompanionToEdgeMessage(JSON.stringify(message))).toEqual(message);
@@ -35,6 +52,11 @@ describe("wake events from the execution node", () => {
     const update = { kind: "update", updateId: "upd_00000000-0000-4000-8000-000000000001", workspaceId: "mcp-access-stack", state: "failed" };
     expect(parseConnectorToEdgeMessage(JSON.stringify({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event: update })))
       .toEqual({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event: update });
+    const versioned = { ...update, occurredAt: "2026-11-27T00:00:00.000Z" };
+    expect(parseConnectorToEdgeMessage(JSON.stringify({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event: versioned })))
+      .toEqual({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event: versioned });
+    expect(parseConnectorToEdgeMessage(JSON.stringify({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION,
+      event: { ...update, occurredAt: "invalid" } }))).toBeNull();
     expect(parseConnectorToEdgeMessage(JSON.stringify({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION,
       event: { ...update, state: "running" } }))).toBeNull();
     expect(parseEdgeToConnectorMessage(JSON.stringify({ type: "edge-hello", protocolVersion: EDGE_PROTOCOL_VERSION,

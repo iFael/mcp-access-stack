@@ -174,6 +174,44 @@ describe("McpSession companion registration isolation", () => {
     expect(sent).toHaveLength(0);
   });
 
+  it("acknowledges wake events only after durable storage, retries safely and rejects a revoked device", async () => {
+    const { EdgeAccountStore } = await import("../src/control-plane/account-store.js");
+    const storage = new MemoryStorage();
+    const accounts = new EdgeAccountStore(storage);
+    const owner = await accounts.createSingleUserIdentity("Wake owner");
+    const device = await accounts.registerDevice(owner.id, { displayName: "PC", platform: "windows" });
+    const attachment = { role: "companion", ready: true, protocolVersion: 1, userId: owner.id, deviceId: device.id };
+    const sent: string[] = [];
+    const socket = { readyState: 1, send: jest.fn((value: string) => sent.push(value)), close: jest.fn(),
+      deserializeAttachment: jest.fn(() => attachment) };
+    const session = await createSession(storage, [socket]);
+    const deliveryId = "a".repeat(64);
+    const message = JSON.stringify({ type: "companion-wake-event", protocolVersion: 1, deliveryId,
+      event: { kind: "task", taskId: "11111111-1111-4111-8111-111111111111", workspaceId: "computer", state: "succeeded" } });
+    const handler = (target = session) => (target as unknown as {
+      handleCompanionMessage(socket: unknown, message: string, attachment: unknown): Promise<void>;
+    }).handleCompanionMessage(socket, message, attachment);
+    const original = storage.put.bind(storage);
+    const spy = jest.spyOn(storage, "put").mockImplementation(async (key, value) => {
+      if (key === "completion-events-v1") throw new Error("storage unavailable");
+      return original(key, value);
+    });
+    await handler();
+    expect(sent).toEqual([]);
+    spy.mockRestore();
+    await handler();
+    await handler(await createSession(storage, [socket]));
+    expect(sent.map(value => JSON.parse(value))).toEqual([
+      { type: "edge-wake-ack", protocolVersion: 1, deliveryId },
+      { type: "edge-wake-ack", protocolVersion: 1, deliveryId },
+    ]);
+    expect(await storage.get<unknown[]>("completion-events-v1")).toHaveLength(1);
+    await accounts.revokeDevice(owner.id, device.id);
+    await handler();
+    expect(socket.close).toHaveBeenCalledWith(1008, "Device no longer authorized");
+    expect(sent).toHaveLength(2);
+  });
+
   it("does not disconnect the companion if cloud audit persistence fails", async () => {
     const { EdgeAccountStore } = await import("../src/control-plane/account-store.js");
     const storage = new MemoryStorage();

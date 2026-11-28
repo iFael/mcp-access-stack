@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import type { BrowserExecutor, OperationContext } from "@vs-code-gpt/shared";
 import { ScopedBrowserWorkerPool } from "../../../src/browser/scoped-browser-worker-pool.js";
+import type { LocalBrowserWorkerOptions } from "../../../src/companion/local-browser-worker.js";
 
 const temporaryRoots: string[] = [];
 
@@ -83,7 +84,7 @@ describe("ScopedBrowserWorkerPool", () => {
     temporaryRoots.push(root);
     const close = jest.fn(async () => undefined);
     const viewerControl = jest.fn(async () => undefined);
-    const startWorker = jest.fn(async () => ({
+    const startWorker = jest.fn(async (_options: LocalBrowserWorkerOptions) => ({
       client: {
         open: jest.fn(async () => ({ tab: { taskId: "task-one", tabId: "tab-one" } })),
         finishTask: jest.fn(async () => ({ completed: true, taskId: "task-one", closedTabs: 1, closedTabIds: ["tab-one"], browserClosed: true })),
@@ -92,12 +93,14 @@ describe("ScopedBrowserWorkerPool", () => {
     }));
     const pool = await ScopedBrowserWorkerPool.create({
       releaseRoot: root, stateRoot: path.join(root, "state"), startWorker: startWorker as never,
+      ownerInputOrigin: "https://edge.example",
     });
     const scope = { ownerScope: "user:owner" };
     const input = { taskId: "task-one", tabId: "tab-one", controlId: "11111111-1111-4111-8111-111111111111", action: "release", keepSession: true } as const;
     await expect(pool.viewerControl(input, scope)).rejects.toMatchObject({ code: "TASK_NOT_FOUND" });
     expect(startWorker).not.toHaveBeenCalled();
     await pool.open({ url: "https://example.test" } as never, scope);
+    expect(startWorker).toHaveBeenCalledWith(expect.objectContaining({ ownerInputOrigin: "https://edge.example" }));
     await expect(pool.viewerControl(input, { ownerScope: "user:other" })).rejects.toMatchObject({ code: "TASK_NOT_FOUND" });
     await pool.viewerControl(input, scope);
     await pool.finishTask({}, scope);

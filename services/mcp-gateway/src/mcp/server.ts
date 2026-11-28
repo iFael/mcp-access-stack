@@ -22,6 +22,7 @@ import {
 } from "@vs-code-gpt/shared";
 import { installChatGptToolsListCompatibility } from "./chatgpt-tools-list.js";
 import { registerCentralMemoryTools } from "./central-memory-tools.js";
+import { registerCredentialQualificationTool } from "./credential-qualification-tool.js";
 import type { CentralMemoryStore } from "../memory/central-memory.js";
 import { captureNativeToolCheckpoint } from "../memory/native-tool-checkpoint.js";
 import { registerPrimaryPolicyAdminTool, registerWorktreePolicyAdminTool, registerDependencyInstallPolicyAdminTool, type PrimaryPolicyAdmin, type WorktreePolicyAdmin, type DependencyInstallPolicyAdmin } from "./primary-policy-admin-tool.js";
@@ -138,6 +139,7 @@ export function createMcpServer(options: McpServerOptions): McpServer {
   registerDependencyInstallPolicyAdminTool(server, options.dependencyInstallPolicyAdmin, options.authenticatedUserId, securitySchemes);
   registerCentralMemoryTools(server,{store:options.memoryStore,operationContextFactory:options.operationContextFactory,securitySchemes});
 
+  registerCredentialQualificationTool(server, securitySchemes);
   const finalizedCatalog = installChatGptToolsListCompatibility(server, securitySchemes);
   Object.assign(catalog, finalizedCatalog);
   serverInfo.version = finalizedCatalog.serverVersion;

@@ -4,6 +4,10 @@ import type { AddressInfo } from "node:net";
 import WebSocket, { WebSocketServer } from "ws";
 import { EDGE_PROTOCOL_VERSION, MAX_EDGE_RESPONSE_BODY_BYTES, isAllowedEdgeRequest, parseConnectorToEdgeMessage } from "@mcp-access-stack/edge-protocol";
 import { EdgeConnector } from "../../../src/edge/connector.js";
+import { WakeOutbox } from "../../../src/edge/wake-outbox.js";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const servers: Array<{ close(): Promise<void> }> = [];
 const TEST_PRINCIPAL = { subject: "owner:test", scopes: ["mcp:tools"], ownerScope: "owner" };
@@ -145,6 +149,56 @@ describe("EdgeConnector", () => {
     expect(received[1]).toEqual({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event });
     controller.abort();
     await runPromise;
+  });
+
+  it("replays the same durable event after a lost ACK and connector restart", async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "connector-wake-"));
+    const edgeHttp = createServer();
+    const edgeWss = new WebSocketServer({ server: edgeHttp, path: "/connector" });
+    const port = await listen(edgeHttp);
+    servers.push({ close: () => stopWebSocketServer(edgeWss, edgeHttp) });
+    const event = { kind: "task", taskId: "11111111-1111-4111-8111-111111111111", workspaceId: "workspace", state: "succeeded" } as const;
+    const options = { edgeUrl: `ws://127.0.0.1:${port}/connector`, localBaseUrl: "http://127.0.0.1:9/",
+      token: "t".repeat(48), internalAssertion: TEST_INTERNAL_ASSERTION, reconnectMinMs: 10, reconnectMaxMs: 20,
+      heartbeatIntervalMs: 5_000 };
+    const controllers: AbortController[] = [];
+    const runs: Promise<void>[] = [];
+    async function connect(queue: WakeOutbox) {
+      const connection = waitForConnection(edgeWss);
+      const controller = new AbortController();
+      controllers.push(controller);
+      runs.push(new EdgeConnector({ ...options, wakeOutbox: queue }).run(controller.signal));
+      const socket = await connection;
+      const messages: Record<string, unknown>[] = [];
+      socket.on("message", data => messages.push(JSON.parse(data.toString())));
+      socket.send(JSON.stringify({ type: "edge-hello", protocolVersion: EDGE_PROTOCOL_VERSION, features: ["wakeEventsV1", "wakeAckV1"] }));
+      const deadline = Date.now() + 3_000;
+      while (messages.length < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+      expect(messages[0]).toMatchObject({ type: "connector-ready" });
+      expect(messages[1]).toMatchObject({ type: "connector-wake-event", event, deliveryId: expect.stringMatching(/^[a-f0-9]{64}$/) });
+      return { socket, message: messages[1]! };
+    }
+    try {
+      const queue = new WakeOutbox(directory);
+      queue.enqueue(event);
+      const first = await connect(queue);
+      expect(readdirSync(directory)).toHaveLength(1);
+      controllers[0]!.abort();
+      await runs[0];
+      const second = await connect(new WakeOutbox(directory));
+      expect(second.message).toEqual(first.message);
+      second.socket.send(JSON.stringify({ type: "edge-wake-ack", protocolVersion: EDGE_PROTOCOL_VERSION, deliveryId: "f".repeat(64) }));
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(readdirSync(directory)).toHaveLength(1);
+      second.socket.send(JSON.stringify({ type: "edge-wake-ack", protocolVersion: EDGE_PROTOCOL_VERSION, deliveryId: second.message.deliveryId }));
+      const deadline = Date.now() + 2_000;
+      while (readdirSync(directory).length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+      expect(readdirSync(directory)).toEqual([]);
+    } finally {
+      controllers.forEach(controller => controller.abort());
+      await Promise.all(runs);
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("keeps the end of an MCP update from an Edge that does not offer updateWakeV1", async () => {

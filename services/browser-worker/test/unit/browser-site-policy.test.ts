@@ -30,6 +30,13 @@ const task: BrowserTask = {
 };
 
 describe("BrowserSitePolicyRegistry", () => {
+  it("reserves the owner input origin even when another site policy permits it", () => {
+    const registry = new BrowserSitePolicyRegistry([policy], "https://dev-private.example");
+    expect(registry.classify("https://dev-private.example/admin/devices/credentials").kind).toBe("denied");
+    expect(registry.classify("https://dev-private.example/").kind).toBe("denied");
+    expect(registry.deniedOriginValues()).toContain("https://dev-private.example");
+    expect(registry.classify("https://public.example").kind).toBe("public");
+  });
   it("classifies public, private and permanently denied origins", () => {
     const registry = new BrowserSitePolicyRegistry([policy]);
 

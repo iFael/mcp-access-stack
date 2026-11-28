@@ -30,6 +30,7 @@ interface ScopedBrowserWorkerHandle {
 export interface ScopedBrowserWorkerPoolOptions {
   releaseRoot: string;
   stateRoot: string;
+  ownerInputOrigin?: string;
   nodePath?: string;
   browserChannel?: "chromium" | "chrome";
   headless?: boolean;
@@ -573,6 +574,7 @@ export class ScopedBrowserWorkerPool implements BrowserExecutor {
         return await startWorker({
           releaseRoot: this.options.releaseRoot,
           stateRoot: scopeRoot,
+          ...(this.options.ownerInputOrigin === undefined ? {} : { ownerInputOrigin: this.options.ownerInputOrigin }),
           ...(this.options.nodePath === undefined
             ? {}
             : { nodePath: this.options.nodePath }),

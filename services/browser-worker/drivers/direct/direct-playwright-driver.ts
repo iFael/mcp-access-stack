@@ -260,6 +260,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
     this.deniedOrigins = new Set(
       policies.flatMap((policy) => policy.deniedOrigins.map(normalizeOrigin)),
     );
+    if (config.ownerInputOrigin !== undefined) this.deniedOrigins.add(normalizeOrigin(config.ownerInputOrigin));
     this.networkGuard = new BrowserNetworkGuardProxy({
       privateOrigins: [...this.privateOrigins],
       deniedOrigins: [...this.deniedOrigins],

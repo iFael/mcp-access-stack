@@ -32560,19 +32560,110 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "type": "object"
     },
     "title": "Update MCP V3 central memory"
+  },
+  {
+    "_meta": {
+      "io.github.ifael/next-step": "Use the same operationId or ticketId to reconcile; ask the owner to use the unshared qualification page for synthetic input, check status, then execute only when ready. Never request a real secret.",
+      "securitySchemes": [
+        {
+          "scopes": [
+            "workspaces:read"
+          ],
+          "type": "oauth2"
+        }
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Owner only. Synthetic qualification, not credential issuance or real provider access. issue requires operationId (reuse the same UUID after uncertain delivery); status, execute and cancel require ticketId. The owner enters only the synthetic fixture on the unshared authenticated admin page. Never send secrets, envelopes, arbitrary commands or destinations through this tool. Execution is limited to the fixed synthetic consumer. Unavailable until separately enrolled and enabled. Next: Use the same operationId or ticketId to reconcile; ask the owner to use the unshared qualification page for synthetic input, check status, then execute only when ready. Never request a real secret.",
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "issue",
+            "status",
+            "execute",
+            "cancel"
+          ],
+          "type": "string"
+        },
+        "operationId": {
+          "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+          "type": "string"
+        },
+        "ticketId": {
+          "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "name": "credential_qualification",
+    "outputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "inputPage": {
+          "const": "/admin/devices/credentials",
+          "type": "string"
+        },
+        "operationId": {
+          "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+          "type": "string"
+        },
+        "qualificationOnly": {
+          "const": true,
+          "type": "boolean"
+        },
+        "state": {
+          "enum": [
+            "awaiting_input",
+            "ready",
+            "running",
+            "succeeded",
+            "outcome_unknown",
+            "cancelled",
+            "expired"
+          ],
+          "type": "string"
+        },
+        "ticketId": {
+          "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "qualificationOnly",
+        "ticketId"
+      ],
+      "type": "object"
+    },
+    "title": "Qualify isolated credential handoff"
   }
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "79314ce4266e50de6cb3439d6b88c50a798128bb6fa2083bb73e151f02706094",
-  "serverVersion": "0.4.0-catalog.c79314ce4266e.s5653413c1fc2",
-  "toolCount": 140,
-  "toolSetRevision": "5653413c1fc2854283293cf7e8c2ed94bc6b2a5381d5b1aa430cc52238b7a465"
+  "contractRevision": "26963485791aaefed6feb8d990476a5b3846500e0684fdab63a6a051beb1b8e4",
+  "serverVersion": "0.4.0-catalog.c26963485791a.sfb563dfeb4fa",
+  "toolCount": 141,
+  "toolSetRevision": "fb563dfeb4facd6dc7384fd0e342cb16bd52b21d0fcb6a6ee767dc0cd572428f"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.c79314ce4266e.s5653413c1fc2"
+  "version": "0.4.0-catalog.c26963485791a.sfb563dfeb4fa"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

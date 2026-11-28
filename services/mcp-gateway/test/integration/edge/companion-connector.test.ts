@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -10,6 +10,7 @@ import { COMPANION_PROTOCOL_VERSION, COMPANION_AUDIT_FEATURE, PERSISTENT_PROGRES
 import WebSocket, { WebSocketServer } from "ws";
 import { CompanionConnector } from "../../../src/companion/connector.js";
 import { CloudAuditQueue } from "../../../src/companion/cloud-audit-queue.js";
+import { WakeOutbox } from "../../../src/edge/wake-outbox.js";
 import {
   DesktopOAuthClient,
   type DesktopOAuthCredentialStore,
@@ -120,6 +121,8 @@ describe("CompanionConnector end-to-end", () => {
     });
     let workspaceReady = false;
     const cloudAudit = new CloudAuditQueue();
+    const wakeDirectory = path.join(dir, "wake-outbox");
+    const wakeOutbox = new WakeOutbox(wakeDirectory);
     const oauth = {
       getAccessToken: async () => ({ accessToken: "test-access-token" }),
     } as unknown as DesktopOAuthClient;
@@ -139,6 +142,7 @@ describe("CompanionConnector end-to-end", () => {
       localBaseUrl: new URL("http://127.0.0.1:1/"),
       repositories,
       auditQueue: cloudAudit,
+      wakeOutbox,
       workspaceReady: () => workspaceReady,
       capabilities: ["files", "terminal", "git", "browser", "elevation"],
       reconnectMinMs: 10,
@@ -205,6 +209,16 @@ describe("CompanionConnector end-to-end", () => {
     const progressPromise = waitForMessage(socket);
     socket.send(JSON.stringify({ type: "companion-registered", protocolVersion: COMPANION_PROTOCOL_VERSION, deviceId: DEVICE_ID, features: [COMPANION_AUDIT_FEATURE, PERSISTENT_PROGRESS_FEATURE] }));
     expect(await withTimeout(progressPromise, "negotiated persistent progress")).toMatchObject({ type: "companion-wake-event", event: terminalEvent });
+    expect(await readdir(wakeDirectory)).toHaveLength(1);
+    const acknowledgedProgress = waitForMessage(socket);
+    socket.send(JSON.stringify({ type: "companion-registered", protocolVersion: COMPANION_PROTOCOL_VERSION, deviceId: DEVICE_ID,
+      features: [COMPANION_AUDIT_FEATURE, PERSISTENT_PROGRESS_FEATURE, "wakeAckV1"] }));
+    const replay = await withTimeout(acknowledgedProgress, "replay with negotiated receipt");
+    expect(replay).toMatchObject({ type: "companion-wake-event", event: terminalEvent, deliveryId: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    socket.send(JSON.stringify({ type: "edge-wake-ack", protocolVersion: COMPANION_PROTOCOL_VERSION, deliveryId: replay.deliveryId }));
+    const deadline = Date.now() + 2_000;
+    while ((await readdir(wakeDirectory)).length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    expect(await readdir(wakeDirectory)).toEqual([]);
 
     workspaceReady = true;
     const recoveredReadyPromise = waitForMessage(socket);

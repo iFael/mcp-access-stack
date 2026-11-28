@@ -12,6 +12,7 @@ import {
   type PolicyFile,
 } from "@vs-code-gpt/shared";
 import { createGatewayApplication } from "./app.js";
+import { credentialQualificationRelay } from "./credentials/qualification-relay.js";
 import { CentralMemoryStore } from "./memory/central-memory.js";
 import { CentralMemoryOperationalMonitor } from "./memory/operational-monitor.js";
 import { loadGatewayConfig } from "./config.js";
@@ -20,6 +21,7 @@ import { LocalRepositoryManager, parseGitHubAccountOwners, withGlobalGitHubRepos
 import { ReloadableLocalAgent } from "./companion/reloadable-local-agent.js";
 import {createLocalAgentMcpUpdatePort, loadOracleControlBindingFromEnvironment, McpUpdateRunner, ReadyReviewPolicyGrant, WorktreePolicyGrant, DependencyInstallPolicyGrant, type LocalAgent} from "@vs-code-gpt/local-agent";
 import { EdgeConnector } from "./edge/connector.js";
+import { WakeOutbox } from "./edge/wake-outbox.js";
 import type { CompanionUpdateRequest, ProgressUpdate, WakeEvent } from "@mcp-access-stack/edge-protocol";
 import {OracleSourceProviderConnector} from "./edge/oracle-source-provider.js";
 import {loadOracleSourceProviderFromEnvironment} from "./edge/oracle-source-provider-host.js";
@@ -64,7 +66,8 @@ async function main(): Promise<void> {
   const githubAccountOwners = parseGitHubAccountOwners(process.env.MCP_V3_GITHUB_ACCOUNT_OWNERS);
   const oracleControl = await loadOracleControlBindingFromEnvironment(process.env);
   // What ends here and the agent may be waiting for reaches the user's companions through the Edge.
-  let sendWakeEvent: (event: WakeEvent) => void = () => undefined;
+  const wakeOutbox = new WakeOutbox(path.join(runtime.runtimeRoot, "wake-outbox"), writeLog);
+  let sendWakeEvent: (event: WakeEvent) => void = (event) => wakeOutbox.enqueue(event);
   let sendProgress: (update: ProgressUpdate) => void = () => undefined;
   let requestCompanionUpdate: (request: CompanionUpdateRequest) => void = () => undefined;
   // One runner for the process: every policy generation shares it, and the
@@ -76,7 +79,8 @@ async function main(): Promise<void> {
       progress: (planId, title, steps) => sendProgress({ planId, title, steps }),
       requestCompanionUpdate: (request) => requestCompanionUpdate(request),
       finished: (record) => sendWakeEvent({ kind: "update", updateId: record.updateId,
-        workspaceId: record.workspaceId, state: record.status === "running" ? "failed" : record.status }),
+        workspaceId: record.workspaceId, state: record.status === "running" ? "failed" : record.status,
+        occurredAt: record.updatedAt }),
     }),
   });
   const reloadable: ReloadableLocalAgent = new ReloadableLocalAgent({
@@ -145,6 +149,7 @@ async function main(): Promise<void> {
     browserPool = await ScopedBrowserWorkerPool.create({
       releaseRoot: runtime.releaseRoot,
       stateRoot: path.join(runtime.runtimeRoot, "remote-browser"),
+      ...(process.env.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" ? { ownerInputOrigin: runtime.edgeBaseUrl.origin } : {}),
       nodePath: process.execPath,
       headless: true,
       log: writeLog,
@@ -166,6 +171,7 @@ async function main(): Promise<void> {
   });
   const catalogMetadata = getMcpServerCatalogMetadata(identityServer);
   const gateway = createGatewayApplication(gatewayConfig, {
+    ...(process.env.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" ? { credentialQualificationRelay: credentialQualificationRelay() } : {}),
     workspaceExecutor,
     sourceControlExecutor,
     companionRepositoryBinder: repositories,
@@ -202,6 +208,7 @@ async function main(): Promise<void> {
     token: connectorToken,
     internalAssertion,
     localBaseUrl,
+    wakeOutbox,
     runtimeIdentity: {
       version: 1,
       connectorInstanceId,

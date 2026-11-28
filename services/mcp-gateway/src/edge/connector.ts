@@ -2,6 +2,7 @@ import {
   BROWSER_LATENCY_ID_HEADER, BROWSER_LATENCY_RELAY_HEADER, browserLatencyOperation, createBrowserLatencyRecorder, latencyId,
   EDGE_PROTOCOL_VERSION,
   WAKE_EVENTS_FEATURE,
+  WAKE_ACK_FEATURE,
   PROGRESS_FEATURE,
   UPDATE_WAKE_FEATURE,
   COMPANION_UPDATE_FEATURE,
@@ -25,6 +26,7 @@ import {
   encodeEdgeAuthenticatedPrincipal,
 } from "./internal-trust.js";
 import WebSocket, { type RawData } from "ws";
+import { WakeOutbox } from "./wake-outbox.js";
 
 const DEFAULT_MAX_PAYLOAD_BYTES = 24 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_REQUESTS = 8;
@@ -70,6 +72,7 @@ export interface EdgeConnectorOptions {
   log?: (entry: EdgeConnectorLog) => void;
   /** A companion's answer to requestCompanionUpdate. */
   onCompanionUpdateStatus?: (status: CompanionUpdateStatus) => void;
+  wakeOutbox?: WakeOutbox;
 }
 
 export type EdgeConnectorCloseClassification = "normal" | "service_restart" | "abnormal";
@@ -141,7 +144,8 @@ export class EdgeConnector {
   private consecutiveFailures = 0;
   private offlineSinceMs: number | null = null;
   private edgeTakesWakeEvents = false;
-  private pendingWakeEvents: WakeEvent[] = [];
+  private readonly wakeOutbox: WakeOutbox;
+  private edgeTakesWakeAck = false;
   private edgeTakesProgress = false;
   private edgeTakesUpdateWake = false;
   private edgeTakesCompanionUpdates = false;
@@ -149,6 +153,7 @@ export class EdgeConnector {
   private pendingProgress = new Map<string, ProgressUpdate>();
 
   constructor(private readonly options: EdgeConnectorOptions) {
+    this.wakeOutbox = options.wakeOutbox ?? new WakeOutbox();
     this.edgeUrl = validateEdgeUrl(options.edgeUrl);
     this.edgeUrl.searchParams.set("protocol", String(EDGE_PROTOCOL_VERSION));
     this.localBaseUrl = validateLocalBaseUrl(options.localBaseUrl);
@@ -218,30 +223,21 @@ export class EdgeConnector {
    * wake the ChatGPT conversation. Held while the Edge is unreachable.
    */
   sendWakeEvent(event: WakeEvent): void {
-    this.pendingWakeEvents = [...this.pendingWakeEvents, event].slice(-20);
+    this.wakeOutbox.enqueue(event);
     this.flushWakeEvents();
   }
 
   private flushWakeEvents(): void {
     const socket = this.socket;
     if (!this.edgeTakesWakeEvents || !socket || socket.readyState !== WebSocket.OPEN) return;
-    // An older Edge closes the connection on an event kind it does not know.
-    const held: WakeEvent[] = [];
-    while (this.pendingWakeEvents.length > 0) {
-      const event = this.pendingWakeEvents[0]!;
-      if (event.kind === "update" && !this.edgeTakesUpdateWake) {
-        held.push(event);
-        this.pendingWakeEvents.shift();
-        continue;
-      }
+    this.wakeOutbox.flush(this.edgeTakesWakeAck, (event, deliveryId) => {
+      if (event.kind === "update" && !this.edgeTakesUpdateWake) return false;
       try {
-        socket.send(JSON.stringify({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event }));
-      } catch {
-        break;
-      }
-      this.pendingWakeEvents.shift();
-    }
-    this.pendingWakeEvents = [...held, ...this.pendingWakeEvents];
+        socket.send(JSON.stringify({ type: "connector-wake-event", protocolVersion: EDGE_PROTOCOL_VERSION, event,
+          ...(deliveryId === undefined ? {} : { deliveryId }) }));
+        return true;
+      } catch { return false; }
+    });
   }
 
   /**
@@ -314,6 +310,9 @@ export class EdgeConnector {
         handshakeTimeout: 15_000,
       });
       this.socket = socket;
+      this.edgeTakesWakeEvents = false;
+      this.edgeTakesWakeAck = false;
+      this.wakeOutbox.resetConnection();
       this.log({
         event: "edge_connector_connecting",
         generation,
@@ -358,6 +357,7 @@ export class EdgeConnector {
           isAlive = false;
           connectionState.pingCount += 1;
           socket.ping();
+          if (connectionState.protocolReady) this.flushWakeEvents();
           this.log({
             event: "edge_connector_ping",
             generation,
@@ -479,6 +479,7 @@ export class EdgeConnector {
       connectionState.protocolReady = true;
       connectionState.readyAtMs = this.now();
       this.edgeTakesWakeEvents = message.features?.includes(WAKE_EVENTS_FEATURE) ?? false;
+      this.edgeTakesWakeAck = message.features?.includes(WAKE_ACK_FEATURE) ?? false;
       this.edgeTakesProgress = message.features?.includes(PROGRESS_FEATURE) ?? false;
       this.edgeTakesUpdateWake = message.features?.includes(UPDATE_WAKE_FEATURE) ?? false;
       this.edgeTakesCompanionUpdates = message.features?.includes(COMPANION_UPDATE_FEATURE) ?? false;
@@ -513,6 +514,11 @@ export class EdgeConnector {
 
     if (!connectionState.protocolReady) {
       socket.close(1008, "edge hello required");
+      return;
+    }
+
+    if (message.type === "edge-wake-ack") {
+      if (socket === this.socket && this.edgeTakesWakeAck) this.wakeOutbox.acknowledge(message.deliveryId);
       return;
     }
 

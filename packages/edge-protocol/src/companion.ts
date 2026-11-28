@@ -7,7 +7,7 @@ import {
   type CompanionUpdateStatus,
 } from "./companion-update.js";
 import { parseProgressUpdate, PROGRESS_FEATURE, PERSISTENT_PROGRESS_FEATURE, type ProgressUpdate } from "./progress-events.js";
-import { parseWakeEvent, type WakeEvent } from "./wake-events.js";
+import { isWakeDeliveryId, parseWakeEvent, WAKE_ACK_FEATURE, type WakeEvent } from "./wake-events.js";
 
 export const COMPANION_PROTOCOL_VERSION = 1 as const;
 export const COMPANION_INTERNAL_TOOL_PREFIX = "__mcp_v3_internal_" as const;
@@ -87,7 +87,7 @@ export type CompanionHelloMessage = {
 };
 
 // Optional protocol features the Edge offers; an older peer ignores them.
-export const COMPANION_EDGE_FEATURES = ["userMessagesV1", PROGRESS_FEATURE, COMPANION_UPDATE_FEATURE, COMPANION_AUDIT_FEATURE, PERSISTENT_PROGRESS_FEATURE] as const;
+export const COMPANION_EDGE_FEATURES = ["userMessagesV1", PROGRESS_FEATURE, COMPANION_UPDATE_FEATURE, COMPANION_AUDIT_FEATURE, PERSISTENT_PROGRESS_FEATURE, WAKE_ACK_FEATURE] as const;
 export type CompanionEdgeFeature = (typeof COMPANION_EDGE_FEATURES)[number];
 
 export type CompanionRegisteredMessage = {
@@ -157,6 +157,7 @@ export type CompanionWakeEventMessage = {
   type: "companion-wake-event";
   protocolVersion: typeof COMPANION_PROTOCOL_VERSION;
   event: WakeEvent;
+  deliveryId?: string;
 };
 
 // A step of a long operation on this device; sent only to an Edge that offers progressV1.
@@ -182,6 +183,7 @@ export type CompanionUpdateStatusMessage = {
 
 export type EdgeToCompanionMessage =
   | CompanionAuditAckMessage
+  | { type: "edge-wake-ack"; protocolVersion: typeof COMPANION_PROTOCOL_VERSION; deliveryId: string }
   | CompanionWakeEventMessage
   | CompanionUpdateRequestMessage
   | CompanionHelloMessage
@@ -237,7 +239,9 @@ export function parseCompanionToEdgeMessage(value: string): CompanionToEdgeMessa
   }
   if (parsed.type === "companion-wake-event") {
     const event = parseWakeEvent(parsed.event);
-    return event && event.kind !== "update" ? { type: "companion-wake-event", protocolVersion: COMPANION_PROTOCOL_VERSION, event } : null;
+    const deliveryId = parsed.deliveryId;
+    return event && event.kind !== "update" && (deliveryId === undefined || isWakeDeliveryId(deliveryId))
+      ? { type: "companion-wake-event", protocolVersion: COMPANION_PROTOCOL_VERSION, event, ...(deliveryId === undefined ? {} : { deliveryId }) } : null;
   }
   if (parsed.type === "companion-progress") {
     const update = parseProgressUpdate(parsed.update);
@@ -294,6 +298,9 @@ export function parseEdgeToCompanionMessage(value: string): EdgeToCompanionMessa
   if (parsed.type === "companion-update-request") {
     const request = parseCompanionUpdateRequest(parsed.request);
     return request ? { type: "companion-update-request", protocolVersion: COMPANION_PROTOCOL_VERSION, request } : null;
+  }
+  if (parsed.type === "edge-wake-ack") {
+    return isWakeDeliveryId(parsed.deliveryId) ? { type: "edge-wake-ack", protocolVersion: COMPANION_PROTOCOL_VERSION, deliveryId: parsed.deliveryId } : null;
   }
   if (parsed.type === "companion-audit-ack") {
     if (!isHeartbeatId(parsed.batchId)) return null;

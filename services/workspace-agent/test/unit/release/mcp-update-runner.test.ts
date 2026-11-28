@@ -155,6 +155,8 @@ describe("the autonomous MCP update on the execution node", () => {
     expect(env.progress.at(-1)).toMatchObject({ title: "MCP atualizado" });
     expect(env.progress.at(-1)!.steps.every((step) => step.state === "done")).toBe(true);
     expect(env.finished.map((record) => record.status)).toEqual(["succeeded"]);
+    expect(env.finished[0]?.updatedAt).toBe(done.updatedAt);
+    expect(done.updatedAt > started.updatedAt).toBe(true);
   });
 
   it("says on the card what the step waits for and links each workflow to its run", async () => {
@@ -323,6 +325,7 @@ describe("the autonomous MCP update on the execution node", () => {
       updateId: failed.updateId, status: "running", step: "oracle_prepare",
       data: { failedPrepareTaskIds: ["failed_oracle_prepare"] },
     });
+    expect(resumed.updatedAt > failed.updatedAt).toBe(true);
     expect(resumed.data.prepareTaskId).toBeUndefined();
     expect(resumed.data.prepareRequested).toBeUndefined();
     const done = await updates.settled(failed.updateId);
@@ -330,6 +333,8 @@ describe("the autonomous MCP update on the execution node", () => {
       updateId: failed.updateId, status: "succeeded",
       data: { failedPrepareTaskIds: ["failed_oracle_prepare"], prepareTaskId: "successful_oracle_prepare" },
     });
+    expect(done.updatedAt > resumed.updatedAt).toBe(true);
+    expect(env.finished.map((record) => record.updatedAt)).toEqual([failed.updatedAt, done.updatedAt]);
     expect(attempts).toBe(2);
     expect(env.calls.filter((call) => call.startsWith("dispatch "))).toHaveLength(5);
     expect(env.calls.filter((call) => call === "dispatch release.yml")).toHaveLength(1);

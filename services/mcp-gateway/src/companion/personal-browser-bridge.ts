@@ -88,6 +88,7 @@ interface PendingCall {
 
 export interface PersonalBrowserBridgeOptions {
   stateRoot: string;
+  ownerInputOrigin?: string;
   port?: number;
   log?: (entry: Record<string, unknown>) => void;
   /** Called whenever the number of popup messages waiting for the agent changes. */
@@ -1161,6 +1162,7 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
     await this.recorder.sweep();
     this.token = await readOrCreateToken(tokenPath);
     const blockedPrivateOrigins = await readPrivateSiteOrigins(this.options.stateRoot);
+    if (this.options.ownerInputOrigin !== undefined) blockedPrivateOrigins.push(new URL(this.options.ownerInputOrigin).origin);
     const assets = buildPersonalBrowserExtensionAssets(
       this.token,
       this.port,

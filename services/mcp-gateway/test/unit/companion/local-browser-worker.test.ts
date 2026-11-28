@@ -110,6 +110,7 @@ describe("LocalBrowserWorker", () => {
       stateRoot: path.join(root, "state"),
       platform: "linux",
       nodePath,
+      ownerInputOrigin: "https://edge.example",
       startupTimeoutMs: 1_000,
       spawnProcess: ((
         file: string,
@@ -128,6 +129,7 @@ describe("LocalBrowserWorker", () => {
 
     expect(capturedFile).toBe(nodePath);
     expect(capturedArgs).toEqual([browserPath]);
+    expect(capturedOptions?.env?.BROWSER_WORKER_OWNER_INPUT_ORIGIN).toBe("https://edge.example");
     expect(capturedOptions?.env?.BROWSER_WORKER_HEADLESS).toBe("true");
     expect(capturedOptions?.env?.BROWSER_WORKER_CREDENTIAL_BROKER_PATH).toBeUndefined();
     const credentialsPath = String(capturedOptions?.env?.BROWSER_WORKER_CREDENTIALS_PATH);
@@ -189,6 +191,7 @@ describe("LocalBrowserWorker", () => {
       stateRoot: path.join(root, "state"),
       platform: "linux",
       nodePath,
+      ownerInputOrigin: "https://edge.example",
       startupTimeoutMs: 1_000,
       spawnProcess: (() => child as never) as unknown as typeof import("node:child_process").spawn,
       fetchImpl,

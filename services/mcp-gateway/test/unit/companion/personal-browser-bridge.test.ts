@@ -1599,6 +1599,19 @@ describe("PersonalBrowserBridge", () => {
     await bridge.close();
   });
 
+  it("reserves the owner input origin in the generated personal browser denylist", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "mcp-owner-input-"));
+    temporaryRoots.push(root);
+    const port = await reservePort();
+    const bridge = await PersonalBrowserBridge.start({ stateRoot: root, port, ownerInputOrigin: "https://edge.example" });
+    try {
+      const source = await readFile(path.join(root, "browser", "personal-extension", "service-worker.js"), "utf8");
+      expect(source).toContain('const BLOCKED_PRIVATE_ORIGINS = new Set(["https://edge.example"]);');
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it("materializes configured private-site origins into the personal denylist", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "mcp-v3-personal-browser-"));
     temporaryRoots.push(root);

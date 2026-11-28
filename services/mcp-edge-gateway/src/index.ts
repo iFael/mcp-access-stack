@@ -281,6 +281,8 @@ export default {
       return session.fetch(request);
     }
 
+    // The credential handoff path is reserved for the authenticated internal relay.
+    if (url.pathname === "/_credentials/handoff") return jsonResponse({ error: "not_found" }, 404);
     const path = `${url.pathname}${url.search}`;
     if (isAllowedEdgeRequest(request.method, path)) {
       if (env.MCP_EDGE_ENABLED !== "true") {

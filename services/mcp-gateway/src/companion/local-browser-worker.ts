@@ -22,6 +22,7 @@ export type BrowserLiveFramePayload = {
 export interface LocalBrowserWorkerOptions {
   releaseRoot: string;
   stateRoot: string;
+  ownerInputOrigin?: string;
   credentialBrokerPath?: string;
   credentialsPath?: string;
   nodePath?: string;
@@ -163,6 +164,7 @@ export class LocalBrowserWorker {
           BROWSER_WORKER_USER_DATA_DIR: userDataDirectory,
           BROWSER_WORKER_RUNTIME_DIR: runtimeDirectory,
           BROWSER_WORKER_PRIVATE_DIR: privateDirectory,
+          ...(options.ownerInputOrigin === undefined ? {} : { BROWSER_WORKER_OWNER_INPUT_ORIGIN: options.ownerInputOrigin }),
           ...credentialEnvironment,
         },
       },

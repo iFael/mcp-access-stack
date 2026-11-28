@@ -4,6 +4,11 @@
 // wake the ChatGPT conversation. Only ids, names and states travel.
 
 export const WAKE_EVENTS_FEATURE = "wakeEventsV1" as const;
+/** Negotiates durable ingress receipts; never sent unsolicited to older peers. */
+export const WAKE_ACK_FEATURE = "wakeAckV1" as const;
+export function isWakeDeliveryId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+}
 /** A companion that announces this capability takes wake events from the Edge. */
 export const WAKE_EVENTS_CAPABILITY = "wake-events-v1" as const;
 /** The end of an mcp_update: offered by the Edge, and taken only by companions that announce it. */
@@ -20,7 +25,7 @@ export type WakeEvent =
     commitSha: string;
     state: "passed" | "failed" | "timed_out" | "error";
   }
-  | { kind: "update"; updateId: string; workspaceId: string; state: "succeeded" | "failed" | "needs_confirmation" };
+  | { kind: "update"; updateId: string; workspaceId: string; state: "succeeded" | "failed" | "needs_confirmation"; occurredAt?: string };
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const REPOSITORY = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/u;
@@ -59,7 +64,14 @@ export function parseWakeEvent(value: unknown): WakeEvent | null {
   if (event.kind === "update") {
     if (typeof event.updateId !== "string" || !/^upd_[0-9a-f-]{36}$/u.test(event.updateId)) return null;
     if (event.state !== "succeeded" && event.state !== "failed" && event.state !== "needs_confirmation") return null;
-    return { kind: "update", updateId: event.updateId, workspaceId: event.workspaceId, state: event.state };
+    // Versioned update events distinguish terminal outcomes of successive resumes.
+    // Older connector versions still produce valid unversioned events.
+    const occurredAt = event.occurredAt;
+    if (occurredAt !== undefined && (typeof occurredAt !== "string" ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(occurredAt) ||
+        !Number.isFinite(Date.parse(occurredAt)) || new Date(occurredAt).toISOString() !== occurredAt)) return null;
+    return { kind: "update", updateId: event.updateId, workspaceId: event.workspaceId, state: event.state,
+      ...(occurredAt === undefined ? {} : { occurredAt }) };
   }
   return null;
 }

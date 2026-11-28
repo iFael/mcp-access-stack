@@ -116,7 +116,8 @@ export class BrowserSitePolicyRegistry {
   private readonly privateOrigins = new Map<string, AuthorizedSitePolicy>();
   private readonly deniedOrigins = new Set<string>();
 
-  constructor(initialPolicies: readonly AuthorizedSitePolicy[]) {
+  constructor(initialPolicies: readonly AuthorizedSitePolicy[], ownerInputOrigin?: string) {
+    if (ownerInputOrigin !== undefined) this.deniedOrigins.add(new URL(ownerInputOrigin).origin);
     for (const value of initialPolicies) {
       const policy = authorizedSitePolicySchema.parse(value);
       if (this.policies.has(policy.siteId)) {

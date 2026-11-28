@@ -9,6 +9,7 @@ import { createGatewayApplication } from "./app.js";
 import { BrowserModeRouter } from "./browser/browser-mode-router.js";
 import { CompanionConnector, DEFAULT_COMPANION_CAPABILITIES } from "./companion/connector.js";
 import { CloudAuditQueue } from "./companion/cloud-audit-queue.js";
+import { WakeOutbox } from "./edge/wake-outbox.js";
 import { COMPANION_UPDATE_CAPABILITY, UPDATE_WAKE_CAPABILITY, WAKE_EVENTS_CAPABILITY, type WakeEvent } from "@mcp-access-stack/edge-protocol";
 import { DesktopOAuthClient } from "./companion/desktop-oauth.js";
 import { acquireCompanionInstanceLock } from "./companion/companion-instance-lock.js";
@@ -105,11 +106,11 @@ async function main(): Promise<void> {
     }
   });
   let connector: CompanionConnector | undefined;
-  const earlyProgress: WakeEvent[] = [];
+  const wakeOutbox = new WakeOutbox(path.join(runtime.stateRoot, "state", "wake-outbox"), writeLog);
   const forwardProgress = (event: WakeEvent): void => {
-    chatWake.queue(event);
     if (connector) connector.sendPersistentProgress(event);
-    else { earlyProgress.push(event); if (earlyProgress.length > 100) earlyProgress.shift(); }
+    else wakeOutbox.enqueue(event);
+    chatWake.queue(event);
   };
   const reloadable = new ReloadableLocalAgent({
     auditSink: cloudAudit,
@@ -167,6 +168,7 @@ async function main(): Promise<void> {
     try {
       personalBrowser = await PersonalBrowserBridge.start({
         stateRoot: runtime.stateRoot,
+        ...(process.env.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" ? { ownerInputOrigin: runtime.edgeBaseUrl.origin } : {}),
         log: writeLog,
         onUserMessagesPending: (pending) => connector?.announceUserMessages(pending),
         chatWake,
@@ -248,6 +250,7 @@ async function main(): Promise<void> {
     localBaseUrl: loopback.baseUrl,
     repositories,
     auditQueue: cloudAudit,
+    wakeOutbox,
     workspaceReady: () => reloadable.ready,
     capabilities,
     ...(runtime.displayName === undefined ? {} : { displayName: runtime.displayName }),
@@ -261,7 +264,6 @@ async function main(): Promise<void> {
         writeLog({ event: "mcp_v3_companion_update_failed", error: asAppError(error).toJSON() }));
     },
   });
-  for (const event of earlyProgress.splice(0)) connector.sendPersistentProgress(event);
   await companionUpdates.recover();
 
   const controller = new AbortController();

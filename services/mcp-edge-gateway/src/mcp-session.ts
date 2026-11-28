@@ -10,12 +10,15 @@ import {
   COMPANION_AUDIT_FEATURE,
   WAKE_EVENTS_CAPABILITY,
   WAKE_EVENTS_FEATURE,
+  WAKE_ACK_FEATURE,
   PROGRESS_FEATURE,
   PERSISTENT_PROGRESS_FEATURE,
   UPDATE_WAKE_CAPABILITY,
   UPDATE_WAKE_FEATURE,
   COMPANION_UPDATE_CAPABILITY,
   COMPANION_UPDATE_FEATURE,
+  importCredentialServiceKey, signCredentialServiceFrame, verifyCredentialServiceFrame, readCredentialServiceFrame,
+  isCredentialTicketId, parseCredentialInputReceipt, parseCredentialStateReceipt, parseAuthenticatedEdgePrincipal,
   type CompanionUpdateRequest,
   type CompanionUpdateStatus,
   type WakeEvent,
@@ -51,6 +54,7 @@ import { authorizeCentralMemory } from "./control-plane/central-memory-access.js
 import { DeviceAdminDashboard } from "./control-plane/device-admin-dashboard.js";
 import { CloudAuditStore } from "./control-plane/cloud-audit-store.js";
 import { ProgressPlans } from "./control-plane/progress-card.js";
+import { CompletionEvents } from "./control-plane/completion-events.js";
 import {
   EXPECTED_MCP_CONTRACT_REVISION,
   MCP_CONTRACT_ROLLOUT_STORAGE_KEY,
@@ -124,6 +128,10 @@ const PRIMARY_RUNTIME_ID_STORAGE_KEY = "runtime:primary-id:v1";
 export type EdgeGatewayEnv = EdgeControlPlaneEnv & {
   MCP_SESSION: DurableObjectNamespace<McpSession>;
   MCP_EDGE_ENABLED?: string;
+  // Remains off until the private input surface and native consumer are qualified.
+  MCP_CREDENTIAL_HANDOFF_ENABLED?: string;
+  // Dedicated secret shared only with the isolated qualification service.
+  MCP_CREDENTIAL_QUALIFICATION_HMAC?: string;
   MCP_CONNECTOR_TOKEN?: string;
   MCP_CONTRACT_PREPARE_TOKEN?: string;
 };
@@ -174,6 +182,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   private readonly accountStore: EdgeAccountStore;
   private readonly repositoryControlPlane: EdgeRepositoryControlPlane;
   private readonly progressPlans: ProgressPlans;
+  private readonly completionEvents: CompletionEvents;
   private readonly genericReleaseCalls = new WeakSet<object>();
   private contractRolloutState!: McpContractRolloutStateV1;
   private hasPersistedContractRolloutState = false;
@@ -186,6 +195,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     this.connectorTelemetry = new ConnectorTelemetryStore(this.ctx.storage);
     this.accountStore = new EdgeAccountStore(this.ctx.storage);
     this.progressPlans = new ProgressPlans(this.ctx.storage);
+    this.completionEvents = new CompletionEvents(this.ctx.storage);
     this.repositoryControlPlane = new EdgeRepositoryControlPlane(this.accountStore, {
       isDeviceOnline: (deviceId) => this.isCompanionDeviceOnline(deviceId),
       isDeviceWorkspaceOnline: (userId, deviceId, workspaceId) =>
@@ -817,7 +827,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (url.pathname.startsWith("/viewer/")) {
       return this.handleBrowserLiveViewer(request);
     }
-    if (url.pathname === "/_viewer/frame" || url.pathname === "/_viewer/control") {
+    if (url.pathname === "/_viewer/frame" || url.pathname === "/_viewer/control" || url.pathname === "/_credentials/handoff") {
       return jsonResponse({ error: "not_found" }, 404);
     }
     if (isAllowedEdgeRequest(request.method, `${url.pathname}${url.search}`)) {
@@ -841,7 +851,12 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (!(ownerOAuth instanceof EdgeOwnerOAuth)) {
       return jsonResponse({ error: "admin_requires_owner_accounts" }, 503);
     }
+    const qualificationEnabled = this.credentialQualificationEnabled();
     const dashboard = new DeviceAdminDashboard(this.ctx.storage, {
+      // Only Edge and the isolated service have the qualification signing key.
+      // The relay cannot replace the challenge key or forge an owner request.
+      ...(qualificationEnabled ? { credentialInput: (request: Request, userId: string, input: import("@mcp-access-stack/edge-protocol").CredentialInputRequest) =>
+        this.relayCredentialQualification(request, userId, input) } : {}),
       audit: (userId) => new CloudAuditStore(this.ctx.storage).latest(userId),
       authenticate: (password) => ownerOAuth.authenticateViewer(password),
       credentialVersion: () => ownerOAuth.viewerCredentialVersion(),
@@ -857,6 +872,94 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       })),
     });
     return dashboard.handle(request);
+  }
+
+  private credentialQualificationEnabled(): boolean {
+    const keyHex = this.edgeEnv.MCP_CREDENTIAL_QUALIFICATION_HMAC;
+    return this.edgeEnv.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" &&
+      typeof keyHex === "string" && /^[0-9a-f]{64}$/u.test(keyHex);
+  }
+
+  private async relayCredentialQualification(request: Request, userId: string,
+    command: import("@mcp-access-stack/edge-protocol").CredentialInputRequest |
+      { action: "issue"; operationId: string } | { action: "execute" | "cancel"; id: string }): Promise<Response> {
+    if (!this.credentialQualificationEnabled()) return jsonResponse({ error: "qualification_disabled" }, 503);
+    const connector = this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
+    if (!connector) return jsonResponse({ error: "connector_unavailable" }, 503);
+    try {
+      const target = new URL(request.url);
+      target.pathname = "/_credentials/handoff";
+      target.search = "";
+      const bytes = Uint8Array.from(this.edgeEnv.MCP_CREDENTIAL_QUALIFICATION_HMAC!.match(/../gu)!, hex => Number.parseInt(hex, 16));
+      const key = await importCredentialServiceKey(bytes).finally(() => bytes.fill(0));
+      const frame = await signCredentialServiceFrame(key, "request", JSON.stringify({ ownerUserId: userId, command }));
+      const response = await this.relayAuthenticatedRequestTo(
+        new Request(target, { method: "POST", headers: { "content-type": "application/json" }, signal: request.signal }),
+        JSON.stringify(frame),
+        { subject: `credential-owner:${userId}`, scopes: ["credentials:input"], ownerScope: "owner", userId },
+        connector, EDGE_PROTOCOL_VERSION, undefined, 10_000,
+      );
+      if (!response.ok) return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
+      const receipt = await verifyCredentialServiceFrame(key, "response", await readCredentialServiceFrame(response), Date.now(), frame.nonce);
+      if (!receipt) return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
+      const value = JSON.parse(receipt.body) as { status?: unknown; result?: unknown } | null;
+      if (!value || Object.keys(value).sort().join(",") !== "result,status" ||
+          typeof value.status !== "number" || ![200, 400, 403, 404, 409].includes(value.status)) {
+        return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
+      }
+      return Response.json(value.result, { status: value.status });
+    } catch {
+      return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
+    }
+  }
+
+  private async handleCredentialQualificationTool(request: Request, body: unknown,
+    principal: AuthenticatedEdgePrincipal, args: Record<string, unknown>): Promise<Response> {
+    if (!this.activeMcpCatalog?.manifest.some(tool => tool.name === "credential_qualification") ||
+        !this.credentialQualificationEnabled()) {
+      return mcpToolError(body, "CREDENTIAL_QUALIFICATION_DISABLED", "Synthetic qualification is not enrolled and active.");
+    }
+    if (principal.ownerScope !== "owner" || !principal.userId ||
+        !parseAuthenticatedEdgePrincipal(principal)) {
+      return mcpToolError(body, "PERMISSION_DENIED", "Individual owner authentication is required.");
+    }
+    const action = args.action;
+    const issue = action === "issue";
+    if (issue ? Object.keys(args).sort().join(",") !== "action,operationId" || !isCredentialTicketId(args.operationId)
+        : typeof action !== "string" || !["status", "execute", "cancel"].includes(action) ||
+          Object.keys(args).sort().join(",") !== "action,ticketId" || !isCredentialTicketId(args.ticketId)) {
+      return mcpToolError(body, "INVALID_ARGUMENT", "Use only the action and its UUID. Credentials must never be supplied to MCP.");
+    }
+    const command = issue
+      ? { action: "issue" as const, operationId: args.operationId as string }
+      : { action: (action === "status" ? "inspect" : action) as "inspect" | "execute" | "cancel", id: args.ticketId as string };
+    const response = await this.relayCredentialQualification(request, principal.userId, command);
+    if (!response.ok) return mcpToolError(body,
+      response.status === 503 ? "QUALIFICATION_OUTCOME_UNKNOWN" : "QUALIFICATION_REJECTED",
+      "Qualification did not return success. Reconcile the same operationId or ticketId; do not invent a new operation.");
+    try {
+      const value: unknown = await response.json();
+      if (!isRecord(value)) throw Error("invalid_receipt");
+      if (issue) {
+        if (Object.keys(value).join(",") !== "id" || !isCredentialTicketId(value.id)) throw Error("invalid_ticket");
+        return mcpToolSuccess(body, { qualificationOnly: true, ticketId: value.id, operationId: args.operationId,
+          inputPage: "/admin/devices/credentials" });
+      }
+      const ticketId = args.ticketId as string;
+      const receipt = action === "status"
+        ? parseCredentialInputReceipt(value, { action: "inspect", id: ticketId }, principal.userId)
+        : parseCredentialStateReceipt(value);
+      if (!receipt) throw Error("invalid_receipt");
+      if (action === "status") {
+        const binding = "binding" in receipt ? receipt.binding : undefined;
+        if (!isRecord(binding) || binding.workspaceId !== "mcp-access-stack" ||
+            binding.provider !== "qualification" || binding.consumer !== "verify-synthetic") throw Error("invalid_binding");
+      }
+      // Never return challenge, ciphertext, owner binding or arbitrary upstream data to the model.
+      return mcpToolSuccess(body, { qualificationOnly: true, ticketId, state: receipt.state });
+    } catch {
+      return mcpToolError(body, "QUALIFICATION_OUTCOME_UNKNOWN", "Invalid qualification receipt. Reconcile the same operation.");
+    }
   }
 
   private async handleBrowserLiveViewer(request: Request): Promise<Response> {
@@ -1054,8 +1157,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
 
     if (parsed.type === "connector-wake-event") {
-      this.ctx.waitUntil(this.progressPlans.finishPersistent(parsed.event).catch(() => undefined));
-      this.relayWakeEvent(parsed.event);
+      if (!attachment.ready) return;
+      this.ctx.waitUntil(this.acceptWakeEvent(webSocket, parsed.event, parsed.deliveryId, attachment.protocolVersion));
       return;
     }
 
@@ -1237,6 +1340,12 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         } catch {
           console.warn(JSON.stringify({ event: "mcp_auto_progress_finish_failed" }));
         }
+        try {
+          response = await this.completionEvents.apply(body, principal.userId, response);
+        } catch {
+          // Completion notices must not turn a completed native operation into a failed call.
+          console.warn(JSON.stringify({ event: "mcp_completion_event_delivery_deferred" }));
+        }
         return this.attachPendingUserMessages(body, principal, response, request);
       },
     );
@@ -1279,6 +1388,24 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   // The execution node finished something the agent may be waiting for; the
   // companions that can wake the ChatGPT conversation hear about it. MCP V3
   // serves one owner, so every ready companion is theirs.
+  private async acceptWakeEvent(socket: WebSocket, event: WakeEvent, deliveryId: string | undefined,
+    protocolVersion: number, ownerUserId?: string): Promise<void> {
+    try {
+      // The receipt proves durable ingress, not a new agent turn or user-visible delivery.
+      const result = await this.completionEvents.record(event, ownerUserId);
+      if (result === "rejected") {
+        console.warn(JSON.stringify({ event: "mcp_completion_event_rejected" }));
+        return;
+      }
+      if (result === "stored" && ownerUserId === undefined) this.relayWakeEvent(event);
+      await this.progressPlans.finishPersistent(event, ownerUserId);
+      if (deliveryId !== undefined) socket.send(JSON.stringify({ type: "edge-wake-ack", protocolVersion, deliveryId }));
+    } catch {
+      // No receipt on storage failure; the sender retains the event and retries.
+      console.warn(JSON.stringify({ event: "mcp_completion_event_persist_failed" }));
+    }
+  }
+
   private relayWakeEvent(event: WakeEvent): void {
     const message = JSON.stringify({ type: "companion-wake-event", protocolVersion: COMPANION_PROTOCOL_VERSION, event });
     for (const webSocket of this.ctx.getWebSockets("companion")) {
@@ -1526,6 +1653,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   ): Promise<Response | null> {
     const invocation = readMcpToolInvocation(body);
     if (!invocation) return null;
+    if (invocation.name === "credential_qualification") {
+      return this.handleCredentialQualificationTool(request, body, principal, invocation.arguments);
+    }
 
     // Disaster recovery is deliberately read-only and served by Edge, not Oracle.
     // The archive cannot be exported by repository editors or viewers.
@@ -3368,7 +3498,11 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
 
     if (parsed.type === "companion-wake-event") {
       if (!attachment.ready || !attachment.deviceId) return;
-      await this.progressPlans.finishPersistent(parsed.event, attachment.userId).catch(() => undefined);
+      if (!(await this.accountStore.getActiveDeviceForUser(attachment.userId, attachment.deviceId))) {
+        webSocket.close(1008, "Device no longer authorized");
+        return;
+      }
+      await this.acceptWakeEvent(webSocket, parsed.event, parsed.deliveryId, COMPANION_PROTOCOL_VERSION, attachment.userId);
       return;
     }
     if (parsed.type === "companion-progress") {
@@ -3445,7 +3579,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         type: "companion-registered",
         protocolVersion: COMPANION_PROTOCOL_VERSION,
         deviceId: device.id,
-        features: ["userMessagesV1", PROGRESS_FEATURE, COMPANION_UPDATE_FEATURE, COMPANION_AUDIT_FEATURE, PERSISTENT_PROGRESS_FEATURE],
+        features: ["userMessagesV1", PROGRESS_FEATURE, COMPANION_UPDATE_FEATURE, COMPANION_AUDIT_FEATURE, PERSISTENT_PROGRESS_FEATURE, WAKE_ACK_FEATURE],
       }));
       return;
     }
@@ -3510,7 +3644,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       disconnectRecorded: false,
     } satisfies ConnectorAttachment);
     this.ctx.acceptWebSocket(server, ["connector"]);
-    server.send(JSON.stringify({ type: "edge-hello", protocolVersion, features: [WAKE_EVENTS_FEATURE, PROGRESS_FEATURE, UPDATE_WAKE_FEATURE, COMPANION_UPDATE_FEATURE] }));
+    server.send(JSON.stringify({ type: "edge-hello", protocolVersion, features: [WAKE_EVENTS_FEATURE, PROGRESS_FEATURE, UPDATE_WAKE_FEATURE, COMPANION_UPDATE_FEATURE, WAKE_ACK_FEATURE] }));
 
     return new Response(null, { status: 101, webSocket: client });
   }
