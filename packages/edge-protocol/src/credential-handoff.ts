@@ -49,6 +49,10 @@ export function parseCredentialInput(value: unknown): CredentialInputRequest | n
 const STATES = new Set([
   "awaiting_input", "ready", "running", "succeeded", "outcome_unknown", "cancelled", "expired",
 ]);
+export function parseCredentialStateReceipt(value: unknown): { state: string } | null {
+  return record(value) && exact(value, "state") && typeof value.state === "string" && STATES.has(value.state)
+    ? { state: value.state } : null;
+}
 const BINDING_KEYS = ["ownerUserId", "workspaceId", "provider", "consumer", "operationId"] as const;
 function field(value: unknown): value is string {
   return typeof value === "string" && /^[a-zA-Z0-9._:-]{1,200}$/u.test(value);
@@ -61,7 +65,7 @@ export function parseCredentialInputReceipt(
 ): Record<string, unknown> | null {
   if (!record(value) || typeof value.state !== "string" || !STATES.has(value.state)) return null;
   if (input.action === "submit") {
-    return exact(value, "state") ? { state: value.state } : null;
+    return parseCredentialStateReceipt(value);
   }
   const binding = value.binding;
   if (!record(binding) || !exact(binding, "consumer,operationId,ownerUserId,provider,workspaceId") ||

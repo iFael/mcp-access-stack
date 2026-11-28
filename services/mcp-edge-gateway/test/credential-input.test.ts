@@ -227,6 +227,77 @@ describe("owner credential input", () => {
     expect(relay).toHaveBeenCalledTimes(2);
   });
 
+  it("limits the qualification MCP tool to active catalog, authenticated owner, exact identifiers and signed safe receipts", async () => {
+    const { McpSession } = await import("../src/mcp-session.js");
+    const key = await importCredentialServiceKey(new Uint8Array(32).fill(7));
+    const env = { MCP_EDGE_ENABLED: "true", MCP_CREDENTIAL_HANDOFF_ENABLED: "true",
+      MCP_CREDENTIAL_QUALIFICATION_HMAC: "07".repeat(32) };
+    const ctx = { storage: { get: async () => undefined },
+      blockConcurrencyWhile: jest.fn((fn: () => Promise<void>) => fn()) };
+    const session = new McpSession(ctx as never, env as never);
+    await ctx.blockConcurrencyWhile.mock.results[0]?.value;
+    const actor = { subject: "owner-fixture", scopes: ["mcp:tools"], ownerScope: "owner", userId: owner };
+    const operationId = "33333333-3333-4333-8333-333333333333";
+    const qualifiedBinding = { ownerUserId: owner, workspaceId: "mcp-access-stack",
+      provider: "qualification", consumer: "verify-synthetic", operationId };
+    const qualifiedChallenge = { ...challenge, context: JSON.stringify(["mcp-v3-credential-handoff-v1", id, JSON.stringify(Object.values(qualifiedBinding)), expiresAt]) };
+    const commands: unknown[] = [];
+    let tamper = false, extraField = false;
+    const relay = jest.fn(async (_request: Request, body: string) => {
+      const frame = await verifyCredentialServiceFrame(key, "request", JSON.parse(body));
+      if (!frame) throw Error("unsigned_request");
+      const { ownerUserId, command } = JSON.parse(frame.body);
+      expect(ownerUserId).toBe(owner);
+      commands.push(command);
+      const result = command.action === "issue" ? { id }
+        : command.action === "inspect" ? { binding: qualifiedBinding, state: "awaiting_input", challenge: qualifiedChallenge }
+        : { state: command.action === "execute" ? "succeeded" : "cancelled" };
+      const receipt = await signCredentialServiceFrame(key, "response", JSON.stringify({ status: 200,
+        result: extraField ? { ...result, secret: "not-for-model" } : result }), frame.nonce);
+      return Response.json(tamper ? { ...receipt, mac: "0".repeat(64) } : receipt);
+    });
+    const internal = session as unknown as {
+      getExecutionReadyConnector: () => unknown;
+      relayAuthenticatedRequestTo: typeof relay;
+      tryRelayCompanionMcpRequest: (request: Request, body: unknown, principal: typeof actor) => Promise<Response>;
+      activeMcpCatalog: { manifest: unknown[] } | null;
+    };
+    internal.getExecutionReadyConnector = () => ({});
+    internal.relayAuthenticatedRequestTo = relay;
+    const call = async (args: unknown, principal = actor) => {
+      const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "credential_qualification", arguments: args } };
+      const response = await internal.tryRelayCompanionMcpRequest(new Request(origin + "/mcp", { method: "POST" }), body, principal);
+      return (await response.json() as { result: { isError?: boolean; structuredContent?: unknown; content: unknown[] } }).result;
+    };
+    const issue = { action: "issue", operationId };
+    const catalog = internal.activeMcpCatalog;
+    internal.activeMcpCatalog = { manifest: [] };
+    expect((await call(issue)).isError).toBe(true);
+    internal.activeMcpCatalog = catalog;
+    expect((await call(issue, { ...actor, ownerScope: "viewer" })).isError).toBe(true);
+    expect((await call({ ...issue, secret: "fixture" })).isError).toBe(true);
+    expect((await call({ action: "submit", ticketId: id })).isError).toBe(true);
+    expect((await call({ ...issue, ticketId: id })).isError).toBe(true);
+    expect((await call({ action: ["execute"], ticketId: id })).isError).toBe(true);
+    expect(commands).toHaveLength(0);
+    expect((await call(issue)).structuredContent).toEqual({ qualificationOnly: true, ticketId: id, operationId, inputPage: CREDENTIAL_PAGE });
+    const status = await call({ action: "status", ticketId: id });
+    expect(status.structuredContent).toEqual({ qualificationOnly: true, ticketId: id, state: "awaiting_input" });
+    expect(JSON.stringify(status)).not.toContain(challenge.publicKey);
+    expect((await call({ action: "execute", ticketId: id })).structuredContent).toEqual({ qualificationOnly: true, ticketId: id, state: "succeeded" });
+    expect((await call({ action: "cancel", ticketId: id })).structuredContent).toEqual({ qualificationOnly: true, ticketId: id, state: "cancelled" });
+    expect(commands).toEqual([issue, { action: "inspect", id }, { action: "execute", id }, { action: "cancel", id }]);
+    tamper = true;
+    expect((await call({ action: "status", ticketId: id })).isError).toBe(true);
+    tamper = false; extraField = true;
+    const rejected = await call({ action: "status", ticketId: id });
+    expect(rejected.isError).toBe(true);
+    expect(JSON.stringify(rejected)).not.toContain("not-for-model");
+    env.MCP_CREDENTIAL_HANDOFF_ENABLED = "false";
+    expect((await call(issue)).isError).toBe(true);
+    expect(commands).toHaveLength(6);
+  });
+
   it("encrypts the synthetic browser input interoperably, clears the field and never retries uncertain delivery", async () => {
     const handlers = new Map<string, () => unknown>();
     const fields = new Map<string, { value: string; disabled: boolean; textContent: string; addEventListener: (event: string, fn: () => unknown) => void }>();

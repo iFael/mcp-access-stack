@@ -18,6 +18,7 @@ import {
   COMPANION_UPDATE_CAPABILITY,
   COMPANION_UPDATE_FEATURE,
   importCredentialServiceKey, signCredentialServiceFrame, verifyCredentialServiceFrame, readCredentialServiceFrame,
+  isCredentialTicketId, parseCredentialInputReceipt, parseCredentialStateReceipt, parseAuthenticatedEdgePrincipal,
   type CompanionUpdateRequest,
   type CompanionUpdateStatus,
   type WakeEvent,
@@ -850,38 +851,12 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (!(ownerOAuth instanceof EdgeOwnerOAuth)) {
       return jsonResponse({ error: "admin_requires_owner_accounts" }, 503);
     }
-    const keyHex = this.edgeEnv.MCP_CREDENTIAL_QUALIFICATION_HMAC;
-    const qualificationEnabled = this.edgeEnv.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" &&
-      typeof keyHex === "string" && /^[0-9a-f]{64}$/u.test(keyHex);
+    const qualificationEnabled = this.credentialQualificationEnabled();
     const dashboard = new DeviceAdminDashboard(this.ctx.storage, {
       // Only Edge and the isolated service have the qualification signing key.
       // The relay cannot replace the challenge key or forge an owner request.
-      ...(qualificationEnabled ? { credentialInput: async (request: Request, userId: string, input: import("@mcp-access-stack/edge-protocol").CredentialInputRequest) => {
-        const target = new URL(request.url);
-        target.pathname = "/_credentials/handoff";
-        target.search = "";
-        const connector = this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
-        if (!connector) return jsonResponse({ error: "connector_unavailable" }, 503);
-        const bytes = Uint8Array.from(keyHex!.match(/../gu)!, hex => Number.parseInt(hex, 16));
-        const key = await importCredentialServiceKey(bytes).finally(() => bytes.fill(0));
-        const frame = await signCredentialServiceFrame(key, "request", JSON.stringify({ ownerUserId: userId, command: input }));
-        const response = await this.relayAuthenticatedRequestTo(
-          new Request(target, { method: "POST", headers: { "content-type": "application/json" }, signal: request.signal }),
-          JSON.stringify(frame),
-          { subject: `credential-owner:${userId}`, scopes: ["credentials:input"], ownerScope: "owner", userId },
-          connector, EDGE_PROTOCOL_VERSION, undefined, 10_000,
-        );
-        if (!response.ok) return jsonResponse({ error: "qualification_unavailable" }, 503);
-        const receipt = await verifyCredentialServiceFrame(key, "response", await readCredentialServiceFrame(response), Date.now(), frame.nonce);
-        if (!receipt) return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
-        const value = JSON.parse(receipt.body) as { status?: unknown; result?: unknown } | null;
-        if (!value || Object.keys(value).sort().join(",") !== "result,status" ||
-            typeof value.status !== "number" || ![200, 400, 403, 404, 409].includes(value.status)) {
-          return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
-        }
-        // DeviceAdminDashboard still validates the exact receipt schema.
-        return Response.json(value.result, { status: value.status });
-      } } : {}),
+      ...(qualificationEnabled ? { credentialInput: (request: Request, userId: string, input: import("@mcp-access-stack/edge-protocol").CredentialInputRequest) =>
+        this.relayCredentialQualification(request, userId, input) } : {}),
       audit: (userId) => new CloudAuditStore(this.ctx.storage).latest(userId),
       authenticate: (password) => ownerOAuth.authenticateViewer(password),
       credentialVersion: () => ownerOAuth.viewerCredentialVersion(),
@@ -897,6 +872,94 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       })),
     });
     return dashboard.handle(request);
+  }
+
+  private credentialQualificationEnabled(): boolean {
+    const keyHex = this.edgeEnv.MCP_CREDENTIAL_QUALIFICATION_HMAC;
+    return this.edgeEnv.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" &&
+      typeof keyHex === "string" && /^[0-9a-f]{64}$/u.test(keyHex);
+  }
+
+  private async relayCredentialQualification(request: Request, userId: string,
+    command: import("@mcp-access-stack/edge-protocol").CredentialInputRequest |
+      { action: "issue"; operationId: string } | { action: "execute" | "cancel"; id: string }): Promise<Response> {
+    if (!this.credentialQualificationEnabled()) return jsonResponse({ error: "qualification_disabled" }, 503);
+    const connector = this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
+    if (!connector) return jsonResponse({ error: "connector_unavailable" }, 503);
+    try {
+      const target = new URL(request.url);
+      target.pathname = "/_credentials/handoff";
+      target.search = "";
+      const bytes = Uint8Array.from(this.edgeEnv.MCP_CREDENTIAL_QUALIFICATION_HMAC!.match(/../gu)!, hex => Number.parseInt(hex, 16));
+      const key = await importCredentialServiceKey(bytes).finally(() => bytes.fill(0));
+      const frame = await signCredentialServiceFrame(key, "request", JSON.stringify({ ownerUserId: userId, command }));
+      const response = await this.relayAuthenticatedRequestTo(
+        new Request(target, { method: "POST", headers: { "content-type": "application/json" }, signal: request.signal }),
+        JSON.stringify(frame),
+        { subject: `credential-owner:${userId}`, scopes: ["credentials:input"], ownerScope: "owner", userId },
+        connector, EDGE_PROTOCOL_VERSION, undefined, 10_000,
+      );
+      if (!response.ok) return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
+      const receipt = await verifyCredentialServiceFrame(key, "response", await readCredentialServiceFrame(response), Date.now(), frame.nonce);
+      if (!receipt) return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
+      const value = JSON.parse(receipt.body) as { status?: unknown; result?: unknown } | null;
+      if (!value || Object.keys(value).sort().join(",") !== "result,status" ||
+          typeof value.status !== "number" || ![200, 400, 403, 404, 409].includes(value.status)) {
+        return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
+      }
+      return Response.json(value.result, { status: value.status });
+    } catch {
+      return jsonResponse({ error: "qualification_outcome_unknown" }, 503);
+    }
+  }
+
+  private async handleCredentialQualificationTool(request: Request, body: unknown,
+    principal: AuthenticatedEdgePrincipal, args: Record<string, unknown>): Promise<Response> {
+    if (!this.activeMcpCatalog?.manifest.some(tool => tool.name === "credential_qualification") ||
+        !this.credentialQualificationEnabled()) {
+      return mcpToolError(body, "CREDENTIAL_QUALIFICATION_DISABLED", "Synthetic qualification is not enrolled and active.");
+    }
+    if (principal.ownerScope !== "owner" || !principal.userId ||
+        !parseAuthenticatedEdgePrincipal(principal)) {
+      return mcpToolError(body, "PERMISSION_DENIED", "Individual owner authentication is required.");
+    }
+    const action = args.action;
+    const issue = action === "issue";
+    if (issue ? Object.keys(args).sort().join(",") !== "action,operationId" || !isCredentialTicketId(args.operationId)
+        : typeof action !== "string" || !["status", "execute", "cancel"].includes(action) ||
+          Object.keys(args).sort().join(",") !== "action,ticketId" || !isCredentialTicketId(args.ticketId)) {
+      return mcpToolError(body, "INVALID_ARGUMENT", "Use only the action and its UUID. Credentials must never be supplied to MCP.");
+    }
+    const command = issue
+      ? { action: "issue" as const, operationId: args.operationId as string }
+      : { action: (action === "status" ? "inspect" : action) as "inspect" | "execute" | "cancel", id: args.ticketId as string };
+    const response = await this.relayCredentialQualification(request, principal.userId, command);
+    if (!response.ok) return mcpToolError(body,
+      response.status === 503 ? "QUALIFICATION_OUTCOME_UNKNOWN" : "QUALIFICATION_REJECTED",
+      "Qualification did not return success. Reconcile the same operationId or ticketId; do not invent a new operation.");
+    try {
+      const value: unknown = await response.json();
+      if (!isRecord(value)) throw Error("invalid_receipt");
+      if (issue) {
+        if (Object.keys(value).join(",") !== "id" || !isCredentialTicketId(value.id)) throw Error("invalid_ticket");
+        return mcpToolSuccess(body, { qualificationOnly: true, ticketId: value.id, operationId: args.operationId,
+          inputPage: "/admin/devices/credentials" });
+      }
+      const ticketId = args.ticketId as string;
+      const receipt = action === "status"
+        ? parseCredentialInputReceipt(value, { action: "inspect", id: ticketId }, principal.userId)
+        : parseCredentialStateReceipt(value);
+      if (!receipt) throw Error("invalid_receipt");
+      if (action === "status") {
+        const binding = "binding" in receipt ? receipt.binding : undefined;
+        if (!isRecord(binding) || binding.workspaceId !== "mcp-access-stack" ||
+            binding.provider !== "qualification" || binding.consumer !== "verify-synthetic") throw Error("invalid_binding");
+      }
+      // Never return challenge, ciphertext, owner binding or arbitrary upstream data to the model.
+      return mcpToolSuccess(body, { qualificationOnly: true, ticketId, state: receipt.state });
+    } catch {
+      return mcpToolError(body, "QUALIFICATION_OUTCOME_UNKNOWN", "Invalid qualification receipt. Reconcile the same operation.");
+    }
   }
 
   private async handleBrowserLiveViewer(request: Request): Promise<Response> {
@@ -1590,6 +1653,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   ): Promise<Response | null> {
     const invocation = readMcpToolInvocation(body);
     if (!invocation) return null;
+    if (invocation.name === "credential_qualification") {
+      return this.handleCredentialQualificationTool(request, body, principal, invocation.arguments);
+    }
 
     // Disaster recovery is deliberately read-only and served by Edge, not Oracle.
     // The archive cannot be exported by repository editors or viewers.
