@@ -14,6 +14,9 @@ import {
 } from "@mcp-access-stack/edge-protocol";
 import {
   MCP_TOOL_CATALOG_META_KEY,
+  CREDENTIAL_QUALIFICATION_UNIT_SHA256,
+  type CredentialServiceProvisionInput,
+  type CredentialServiceProvisionResult,
   createMcpToolContractRevision,
 } from "@vs-code-gpt/shared";
 import { LocalRepositoryManager } from "../../../src/companion/local-repository-manager.js";
@@ -75,6 +78,38 @@ describe("MCP public catalog stability", () => {
     } finally {
       await client.close().catch(() => undefined);
       await server.close().catch(() => undefined);
+    }
+  });
+
+  it.each([false, true])("credential service provisioning requires the trusted owner principal (owner=%s)", async (owner) => {
+    const provision = jest.fn(async (_input: CredentialServiceProvisionInput): Promise<CredentialServiceProvisionResult> => ({
+      status: "bootstrap_required", bootstrapPresent: false, unitPresent: false,
+      unitSha256: CREDENTIAL_QUALIFICATION_UNIT_SHA256, activeState: "unknown",
+    }));
+    const executor = createTestExecutor({ credentialServiceProvision: provision });
+    const server = createMcpServer({
+      workspaceExecutor: executor, sourceControlExecutor: executor,
+      ...(owner ? { authenticatedUserId: "edge-owner-1" } : {}),
+    });
+    const client = new Client({ name: "qualification-provision-auth", version: "0.0.0" }, { capabilities: {} });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const name = "oracle_credential_service_provision";
+    const args = { workspaceId: "mcp-access-stack", action: "inspect" };
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      const read = await client.callTool({ name, arguments: args });
+      if (owner) expect(read.structuredContent).toMatchObject({ status: "bootstrap_required" });
+      else expect(read.isError).toBe(true);
+      for (const invalid of [
+        { ...args, authenticatedOwner: true },
+        { ...args, action: "install" },
+        { ...args, action: "start", operationId: "b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48" },
+        { ...args, action: "inspect", operationId: "b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48" },
+      ]) expect((await client.callTool({ name, arguments: invalid })).isError).toBe(true);
+      expect(provision).toHaveBeenCalledTimes(owner ? 1 : 0);
+    } finally {
+      await client.close();
+      await server.close();
     }
   });
 
