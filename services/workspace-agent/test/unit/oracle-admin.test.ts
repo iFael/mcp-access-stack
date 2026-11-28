@@ -23,7 +23,7 @@ describe("Oracle native administration", () => {
     expect(relayResultSchemas.oracleAdmin).toBe(oracleAdminResultSchema);
   });
   it("submits the strict binding once and returns the provider identifier", async () => {
-    const run = jest.fn(async () => JSON.stringify(result));
+    const run = jest.fn(async (_request: typeof input, _signal?: AbortSignal) => JSON.stringify(result));
     const service = new OracleAdminService({ platform: "linux", run });
     expect(await service.execute(input)).toEqual(result);
     expect(run).toHaveBeenCalledTimes(1);
@@ -32,7 +32,7 @@ describe("Oracle native administration", () => {
   it("reports read readiness only for inspection, never as a submitted operation", async () => {
     const inspect = oracleAdminInputSchema.parse({ ...input, action: "inspect" });
     const ready = { ...binding, status: "issuer_read_ready" };
-    const run = jest.fn(async () => JSON.stringify(ready));
+    const run = jest.fn(async (_request: typeof input, _signal?: AbortSignal) => JSON.stringify(ready));
     const service = new OracleAdminService({ platform: "linux", run });
     expect(await service.execute(inspect)).toEqual(ready);
     expect(run).toHaveBeenCalledWith(inspect, undefined);
