@@ -1,0 +1,28 @@
+[Unit]
+Description=MCP V3 isolated OCI administrative issuer
+
+[Service]
+Type=simple
+User=mcp-v3-oracle-issuer
+Group=mcp-v3-oracle-issuer
+WorkingDirectory=/
+ExecStart=/opt/mcp-access-stack/oracle-admin/venv/bin/python3 -I -B /usr/local/libexec/mcp-v3-oracle-admin-issuer
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=45s
+TimeoutStopSec=5s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/mcp-v3-oracle-admin-issuer
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

@@ -1,0 +1,14 @@
+[Unit]
+Description=MCP V3 fixed Oracle administrative request socket
+
+[Socket]
+ListenStream=/run/mcp-v3-oracle-admin-issuer.sock
+SocketUser=root
+SocketGroup=mcp-access-stack
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

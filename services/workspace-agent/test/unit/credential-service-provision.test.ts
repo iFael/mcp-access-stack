@@ -15,7 +15,6 @@ const operationId = "123e4567-e89b-42d3-a456-426614174000";
 const inspect = { workspaceId, action: "inspect" as const };
 const install = { workspaceId, action: "install" as const, operationId, expectedUnitSha256: pin };
 const start = { ...install, action: "start" as const };
-const helper = "/usr/local/libexec/mcp-v3-root-credential-qualification";
 const unit = "mcp-v3-credential-qualification.service";
 const good = (stdout: string) => ({ exitCode: 0, stdout, stderr: "", timedOut: false });
 
@@ -24,21 +23,27 @@ function fixture() {
   let active = "inactive";
   let dropIn = "";
   let reload = "no";
-  let failure: Awaited<ReturnType<ServiceControlCommandRunner["run"]>> | undefined;
+  let failure: string | Error | undefined;
+  const requests: Array<{ action: "install" | "start"; operationId: string; expectedUnitSha256: string }> = [];
   const calls: Array<{ executable: string; args: readonly string[] }> = [];
   const runner: ServiceControlCommandRunner = { async run(executable, args) {
     calls.push({ executable, args });
     if (executable === "/usr/bin/systemctl") return good(
       "LoadState=loaded\nFragmentPath=/etc/systemd/system/" + unit +
       "\nDropInPaths=" + dropIn + "\nNeedDaemonReload=" + reload + "\nActiveState=" + active + "\n");
-    if (failure) return failure;
-    if (args[2] === "install") { files = { ...files, unitPresent: true, trustedUnit: true }; reload = "no"; }
-    if (args[2] === "start") active = "active";
-    return good(JSON.stringify({ scope: "credential-qualification", status: args[2] === "install" ? "installed" : "active" }));
+    throw new Error("Unexpected local execution.");
   } };
+  const request = async (payload: typeof requests[number]) => {
+    requests.push(payload);
+    if (failure instanceof Error) throw failure;
+    if (failure !== undefined) return failure;
+    if (payload.action === "install") { files = { ...files, unitPresent: true, trustedUnit: true }; reload = "no"; }
+    if (payload.action === "start") active = "active";
+    return JSON.stringify({ scope: "credential-qualification", status: payload.action === "install" ? "installed" : "active", operationId: payload.operationId });
+  };
   return {
-    service: new CredentialServiceProvision({ platform: "linux", inspect: async () => files, runner }),
-    calls, setFiles: (value: typeof files) => { files = value; },
+    service: new CredentialServiceProvision({ platform: "linux", inspect: async () => files, runner, request }),
+    calls, requests, setFiles: (value: typeof files) => { files = value; },
     setDropIn: (value: string) => { dropIn = value; }, setReload: (value: string) => { reload = value; },
     setFailure: (value: typeof failure) => { failure = value; },
   };
@@ -62,6 +67,7 @@ describe("fixed credential service provision", () => {
     expect((await f.service.execute(install)).status).toBe("bootstrap_required");
     expect((await f.service.execute(start)).status).toBe("bootstrap_required");
     expect(f.calls).toHaveLength(0);
+    expect(f.requests).toHaveLength(0);
   });
 
   it("installs and starts separately using only the fixed helper, verifies state and does not repeat satisfied effects", async () => {
@@ -73,9 +79,11 @@ describe("fixed credential service provision", () => {
     expect((await f.service.execute(start)).status).toBe("active");
     expect((await f.service.execute(start)).status).toBe("active");
     expect((await f.service.execute(inspect)).status).toBe("active");
-    expect(f.calls.filter(x => x.executable === "/usr/bin/sudo").map(x => x.args)).toEqual([
-      ["-n", helper, "install"], ["-n", helper, "start"],
+    expect(f.requests).toEqual([
+      { action: "install", operationId, expectedUnitSha256: pin },
+      { action: "start", operationId, expectedUnitSha256: pin },
     ]);
+    expect(f.calls.every(x => x.executable === "/usr/bin/systemctl")).toBe(true);
   });
 
   it("rejects an untrusted unit and does not start an overridden or stale unit", async () => {
@@ -88,31 +96,38 @@ describe("fixed credential service provision", () => {
     f.setDropIn("");
     f.setReload("yes");
     expect((await f.service.execute(start)).status).toBe("blocked");
-    expect(f.calls.filter(x => x.executable === "/usr/bin/sudo")).toHaveLength(0);
+    expect(f.requests).toHaveLength(0);
   });
 
   it("reports denial or uncertainty without retrying or leaking command output", async () => {
     const f = fixture();
-    f.setFailure({ exitCode: 1, stdout: "", stderr: "a password is required", timedOut: false });
+    f.setFailure(Object.assign(new Error("denied"), { code: "ISSUER_NOT_ENROLLED" }));
     expect((await f.service.execute(install)).status).toBe("permission_required");
-    f.setFailure({ exitCode: null, stdout: "fixture", stderr: "fixture", timedOut: true });
+    f.setFailure(new Error("fixture"));
     const result = await f.service.execute(install);
     expect(result).toMatchObject({ status: "outcome_unknown", operationId, diagnostic: "inspect_before_retry" });
     expect(JSON.stringify(result)).not.toContain("fixture");
-    f.setFailure(good(JSON.stringify({ scope: "unexpected", status: "installed" })));
+    f.setFailure(JSON.stringify({ scope: "unexpected", status: "installed", operationId }));
     expect((await f.service.execute(install)).diagnostic).toBe("invalid_receipt");
-    expect(f.calls.filter(x => x.executable === "/usr/bin/sudo")).toHaveLength(3);
+    f.setFailure(JSON.stringify({ scope: "credential-qualification", status: "installed", operationId: "a6ed7ef2-f66a-47d2-832e-e5cd1d50ba48" }));
+    expect((await f.service.execute(install)).diagnostic).toBe("invalid_receipt");
+    expect(f.requests).toHaveLength(4);
   });
 
-  it("pins the exact systemd unit and only two literal sudoers actions", async () => {
+  it("pins the exact protected unit and independently enrolled socket artifacts", async () => {
     const root = path.resolve(import.meta.dirname, "../../../../");
     const source = await readFile(path.join(root, "deploy/linux/" + unit));
     expect(createHash("sha256").update(source).digest("hex")).toBe(pin);
-    const policy = await readFile(path.join(root, "deploy/linux/mcp-v3-credential-qualification.sudoers"), "utf8");
-    expect(policy.split(/\r?\n/u).filter(x => x.trim() && !x.startsWith("#"))).toEqual([
-      "mcp-access-stack ALL=(root) NOPASSWD: " + helper + " install",
-      "mcp-access-stack ALL=(root) NOPASSWD: " + helper + " start",
-    ]);
+    const bootstrap = await readFile(path.join(root, "deploy/linux/Install-McpV3CredentialQualificationBootstrap.sh"), "utf8");
+    for (const name of ["deploy/linux/mcp-v3-root-credential-qualification", "tooling/credential-service-dispatcher.py", "deploy/linux/mcp-v3-credential-provision.socket", "deploy/linux/mcp-v3-credential-provision@.service"]) {
+      expect(bootstrap).toContain(createHash("sha256").update(await readFile(path.join(root, name))).digest("hex"));
+    }
+    const socket = await readFile(path.join(root, "deploy/linux/mcp-v3-credential-provision.socket"), "utf8");
+    expect(socket).toContain("SocketMode=0660");
+    expect(socket).toContain("SocketGroup=mcp-access-stack");
+    const service = await readFile(path.join(root, "deploy/linux/mcp-v3-credential-provision@.service"), "utf8");
+    expect(service).toContain("NoNewPrivileges=true");
+    expect(service).toContain("RestrictAddressFamilies=AF_UNIX");
     const script = await readFile(path.join(root, "deploy/linux/mcp-v3-root-credential-qualification"), "utf8");
     expect(script).toContain("pin=" + pin);
     expect(script).toContain('case "$1" in install|start)');

@@ -6,25 +6,36 @@ import {
 } from "@vs-code-gpt/shared";
 import { SpawnServiceControlCommandRunner, type ServiceControlCommandRunner } from "../service-control/service.js";
 
+import { assertTrustedUnixSocket, requestTrustedUnixSocket } from "./protected-unix-socket.js";
+
+const SOCKET = "/run/mcp-v3-credential-provision.sock";
 const HELPER = "/usr/local/libexec/mcp-v3-root-credential-qualification";
 const UNIT = "mcp-v3-credential-qualification.service";
 const TARGET = "/etc/systemd/system/" + UNIT;
 
 type Inspection = { bootstrapPresent: boolean; unitPresent: boolean; trustedUnit: boolean };
-async function trustedFile(path: string): Promise<boolean> {
+type Mutation = Pick<Extract<CredentialServiceProvisionInput, { action: "install" | "start" }>, "action" | "operationId" | "expectedUnitSha256">;
+type Request = (input: Mutation, signal?: AbortSignal) => Promise<string>;
+async function trustedFile(path: string, hostRootUid: number): Promise<boolean> {
   const info = await lstat(path).catch((e: NodeJS.ErrnoException) => {
     if (e.code === "ENOENT") return null;
     throw e;
   });
-  return Boolean(info?.isFile() && !info.isSymbolicLink() && info.uid === 0 && (info.mode & 0o022) === 0);
+  return Boolean(info?.isFile() && !info.isSymbolicLink() && info.uid === hostRootUid && info.nlink === 1 && (info.mode & 0o022) === 0);
 }
 async function inspectFiles(): Promise<Inspection> {
-  const bootstrapPresent = await trustedFile(HELPER);
+  const root = await lstat("/");
+  if (!root.isDirectory() || root.uid === process.getuid?.() || (root.mode & 0o022) !== 0) throw new Error("Untrusted host root.");
+  const socketPresent = await assertTrustedUnixSocket(SOCKET).then(() => true).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+  const bootstrapPresent = socketPresent && await trustedFile(HELPER, root.uid);
   const info = await lstat(TARGET).catch((e: NodeJS.ErrnoException) => {
     if (e.code === "ENOENT") return null;
     throw e;
   });
-  const trustedUnit = Boolean(info && info.size <= 8192 && await trustedFile(TARGET) &&
+  const trustedUnit = Boolean(info && info.size <= 8192 && await trustedFile(TARGET, root.uid) &&
     createHash("sha256").update(await readFile(TARGET)).digest("hex") === CREDENTIAL_QUALIFICATION_UNIT_SHA256);
   return { bootstrapPresent, unitPresent: info !== null, trustedUnit };
 }
@@ -35,6 +46,7 @@ export class CredentialServiceProvision {
     platform?: NodeJS.Platform;
     inspect?: () => Promise<Inspection>;
     runner?: ServiceControlCommandRunner;
+    request?: Request;
   } = {}) {}
 
   async execute(raw: CredentialServiceProvisionInput, signal?: AbortSignal): Promise<CredentialServiceProvisionResult> {
@@ -73,15 +85,13 @@ export class CredentialServiceProvision {
     if (input.action === "start" && activeState === "active") return result("active");
     if (input.action === "start" && (!observed.trustedUnit || activeState !== "inactive")) return result("blocked");
     try {
-      const run = await runner.run("/usr/bin/sudo", ["-n", HELPER, input.action], 40_000, signal);
-      if (!run.timedOut && run.exitCode !== 0 && /not allowed|not in the sudoers|a password is required/iu.test(run.stderr)) {
-        return result("permission_required", "root_policy_denied");
-      }
-      if (run.timedOut || run.exitCode !== 0) return result("outcome_unknown", "inspect_before_retry");
+      const request = this.deps.request ?? ((payload: Mutation, abort?: AbortSignal) => requestTrustedUnixSocket(SOCKET, JSON.stringify(payload), abort));
       const expected = input.action === "install" ? "installed" : "active";
-      const receipt: unknown = JSON.parse(run.stdout);
+      const receipt: unknown = JSON.parse(await request({ action: input.action, operationId: input.operationId, expectedUnitSha256: input.expectedUnitSha256 }, signal));
+      if (receipt && typeof receipt === "object" && (receipt as Record<string, unknown>).status === "outcome_unknown") return result("outcome_unknown", "inspect_before_retry");
       if (!receipt || typeof receipt !== "object" ||
-          Object.keys(receipt).sort().join(",") !== "scope,status" ||
+          Object.keys(receipt).sort().join(",") !== "operationId,scope,status" ||
+          (receipt as Record<string, unknown>).operationId !== input.operationId ||
           (receipt as Record<string, unknown>).status !== expected ||
           (receipt as Record<string, unknown>).scope !== "credential-qualification") return result("outcome_unknown", "invalid_receipt");
       observed = await inspect();
@@ -90,6 +100,10 @@ export class CredentialServiceProvision {
         return result("outcome_unknown", "inspect_before_retry");
       }
       return result(expected);
-    } catch { return result("outcome_unknown", "inspect_before_retry"); }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (["ENOENT", "EACCES", "ISSUER_NOT_ENROLLED"].includes(code ?? "")) return result("permission_required", "root_policy_denied");
+      return result("outcome_unknown", "inspect_before_retry");
+    }
   }
 }

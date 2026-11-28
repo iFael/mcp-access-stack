@@ -101,6 +101,7 @@ export interface WorkspaceExecutor {
   oracleDiskAudit(input: OracleDiskAuditInput, context?: OperationContext): Promise<OracleDiskAuditResult>;
   oracleDiskAuditProvision(input: OracleDiskAuditProvisionInput, context?: OperationContext): Promise<OracleDiskAuditProvisionResult>;
   credentialServiceProvision?(input: import("./credential-service-provision-contracts.js").CredentialServiceProvisionInput, context?: OperationContext): Promise<import("./credential-service-provision-contracts.js").CredentialServiceProvisionResult>;
+  oracleAdmin?(input: import("./oracle-admin-contracts.js").OracleAdminInput, context?: OperationContext): Promise<import("./oracle-admin-contracts.js").OracleAdminResult>;
   oracleAptMaintenance(input: import("./oracle-apt-contracts.js").OracleAptMaintenanceInput, context?: OperationContext): Promise<import("./oracle-apt-contracts.js").OracleAptMaintenanceResult>;
   workspaceInstallDependencies?(input: import("./dependency-install-contracts.js").WorkspaceDependencyInstallInput, context?: OperationContext): Promise<StartBackgroundTaskResult>;
   getReleaseState(
