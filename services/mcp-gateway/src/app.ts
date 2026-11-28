@@ -18,6 +18,8 @@ import express, {
 import helmet from "helmet";
 import type { Logger } from "pino";
 import type { GatewayConfig } from "./config.js";
+import type { CredentialHandoff } from "@vs-code-gpt/local-agent";
+import { credentialHandoffHandler, requireCredentialInputPrincipal } from "./http/credential-handoff.js";
 import type { CentralMemoryStore } from "./memory/central-memory.js";
 import { BrowserWorkerClient } from "./browser/client.js";
 import { createLogger } from "./logger.js";
@@ -73,6 +75,7 @@ export interface GatewayApplicationDependencies {
   worktreePolicyAdmin?: WorktreePolicyAdmin;
   dependencyInstallPolicyAdmin?: DependencyInstallPolicyAdmin;
   memoryStore?: CentralMemoryStore;
+  credentialHandoff?: CredentialHandoff;
   workspaceReady?: () => boolean;
   edgeTrust?: EdgeTrustConfig;
   /** Each tool call with the ChatGPT conversation that made it (the companion's chat wake). */
@@ -211,6 +214,13 @@ export function createGatewayApplication(
       });
   }
 
+  if (dependencies.credentialHandoff) {
+    app.post("/_credentials/handoff", edgeTrustedAuthMiddleware,
+      requireCredentialInputPrincipal, createSubjectRateLimiter(config),
+      express.json({ limit: 24 * 1024, type: "application/json" }),
+      credentialHandoffHandler(dependencies.credentialHandoff));
+  }
+
   app.use(config.mcpPath, createMcpRequestLifecycleMiddleware(logger));
   app.use(config.mcpPath, ...mcpMiddlewares);
 
@@ -332,7 +342,7 @@ export function createGatewayApplication(
   return {
     app,
     logger,
-    close: async () => undefined,
+    close: async () => { dependencies.credentialHandoff?.close(); },
   };
 }
 

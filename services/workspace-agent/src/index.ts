@@ -1,3 +1,4 @@
+export { CredentialHandoff, type CredentialBinding, type CredentialConsumer, type CredentialChallenge, type CredentialEnvelope, type CredentialHandoffState } from "./credentials/credential-handoff.js";
 export { InProcessWorkspaceExecutor } from "./in-process-workspace-executor.js";
 export { LocalAgent, type LocalAgentOptions } from "./local-agent.js";
 export { loadOracleControlBindingFromEnvironment } from "./release/oracle-control-host-binding.js";
