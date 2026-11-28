@@ -1,0 +1,78 @@
+name: PR conventions
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-conventions-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-conventions:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Validate pull request conventions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+
+          // Git does not record the originating branch of inherited commits.
+          // Validate the exact head commit; do not mislabel inherited history.
+          function violations(pr, message) {
+            const errors = [];
+            const head = pr?.head?.ref;
+            if (pr?.base?.ref !== 'main') errors.push('PR base must be main.');
+            if (typeof head !== 'string' || head === 'main' ||
+                !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)*$/.test(head) ||
+                /(?:^|[-/])(?:19|20)\d{2}(?:[-/]?\d{2}){2}(?=$|[-/])/.test(head)) {
+              errors.push('Branch must use lowercase words, digits, hyphens or slashes, without date suffixes.');
+            }
+            if (pr?.title !== head) errors.push('PR title must equal the head branch name.');
+            if (typeof pr?.body !== 'string' || pr.body.split(/\r?\n/, 1)[0] !== head) {
+              errors.push('First line of PR description must equal the head branch name.');
+            }
+            if (typeof message !== 'string' || message.replace(/\r?\n$/, '') !== head) {
+              errors.push('Head commit message must equal the head branch name.');
+            }
+            return errors;
+          }
+
+          const sample = { base: { ref: 'main' }, head: { ref: 'feat/example' },
+            title: 'feat/example', body: 'feat/example\n\nSummary and tests' };
+          assert.deepEqual(violations(sample, 'feat/example'), []);
+          assert.deepEqual(violations({ ...sample, head: { ref: 'feat/dependent-task' },
+            title: 'feat/dependent-task', body: 'feat/dependent-task' }, 'feat/dependent-task'), []);
+          assert.equal(violations({ ...sample, base: { ref: 'dev' } }, 'feat/example').length, 1);
+          for (const bad of ['feat/Uppercase', 'feat/example-20261128', 'feat/example-2026-11-28', 'feat/a.b']) {
+            assert.equal(violations({ ...sample, head: { ref: bad }, title: bad, body: bad }, bad).length, 1);
+          }
+          assert.equal(violations({ ...sample, title: 'wrong' }, 'feat/example').length, 1);
+          assert.equal(violations({ ...sample, body: null }, 'feat/example').length, 1);
+          assert.equal(violations(sample, 'feat/other').length, 1);
+          assert.equal(violations(sample, 'feat/example\nextra').length, 1);
+
+          const { pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+          const sha = pr?.head?.sha;
+          if (typeof sha !== 'string' || !/^[a-f0-9]{40}$/.test(sha)) throw new Error('Invalid head SHA.');
+          const response = await fetch(`${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/commits/${sha}`, {
+            headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${process.env.GH_TOKEN}` },
+            redirect: 'error', signal: AbortSignal.timeout(20000),
+          });
+          if (!response.ok) throw new Error(`Cannot verify head commit (HTTP ${response.status}).`);
+          const commit = await response.json();
+          if (commit.sha !== sha) throw new Error('Head SHA mismatch.');
+          const errors = violations(pr, commit.commit?.message);
+          for (const error of errors) console.error(error);
+          if (errors.length) process.exitCode = 1;
+          else console.log('PR conventions passed for the exact head commit.');
+          NODE
