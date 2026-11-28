@@ -67,6 +67,7 @@ export const MCP_TOOL_NEXT_STEPS: Record<McpToolName, string> = {
   oracle_list_instances: "",
   oracle_disk_audit: "If nextStart is non-null, repeat with the same group and nextStart. Unavailable privileged access requires the host policy installer, not sudo via shell.",
   oracle_disk_audit_provision: "If the root bootstrap is absent, it must be installed by an authorized host administrator; never use sudo via run_command. After provisioning, call oracle_disk_audit and reconcile its pages.",
+  oracle_admin: "Submit the authorized fixed auxiliary-VM operation once, then use status with the same operationId. An unknown result is not permission to dispatch again. Independent issuer and host enrollment are required.",
   oracle_credential_service_provision: "Inspect first. Missing bootstrap requires independent host administrator enrollment. Install and start are distinct authorized actions; inspect after uncertain outcome, never auto-retry or elevate run_command.",
   oracle_apt_maintenance: "Plan first; apply only with explicit authorization, plan digest and operationId. Read status with the same ID until terminal. Missing helper: authorized host admin. Never elevate run_command or retry uncertain apply.",
   service_get_status: "service_start only when it is inactive and should run.",

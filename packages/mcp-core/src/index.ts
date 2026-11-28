@@ -18,6 +18,7 @@ export * from "./oracle-instance-contracts.js";
 export * from "./oracle-disk-contracts.js";
 export * from "./credential-service-provision-contracts.js";
 export * from "./oracle-apt-contracts.js";
+export * from "./oracle-admin-contracts.js";
 export * from "./dependency-install-contracts.js";
 export * from "./mcp-repository-tools.js";
 export * from "./mcp-tool-catalog.js";

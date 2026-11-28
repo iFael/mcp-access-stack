@@ -4447,6 +4447,122 @@ export const EDGE_MCP_TOOL_MANIFEST = [
   },
   {
     "_meta": {
+      "io.github.ifael/next-step": "Submit the authorized fixed auxiliary-VM operation once, then use status with the same operationId. An unknown result is not permission to dispatch again. Independent issuer and host enrollment are required.",
+      "securitySchemes": [
+        {
+          "scopes": [
+            "workspaces:read"
+          ],
+          "type": "oauth2"
+        }
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Owner-only OCI Run Command via an independently enrolled, isolated issuer identity. Initial operation ensure_swap_4g targets only the auxiliary VM. Submit once with operationId, then status with the identical binding; uncertain outcomes never permit resubmission. No arbitrary commands, host IDs, paths, credentials or privilege enrollment. Next: Submit the authorized fixed auxiliary-VM operation once, then use status with the same operationId. An unknown result is not permission to dispatch again. Independent issuer and host enrollment are required.",
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "submit",
+            "status"
+          ],
+          "type": "string"
+        },
+        "operation": {
+          "const": "ensure_swap_4g",
+          "type": "string"
+        },
+        "operationId": {
+          "format": "uuid",
+          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+          "type": "string"
+        },
+        "target": {
+          "const": "auxiliary",
+          "type": "string"
+        },
+        "workspaceId": {
+          "const": "mcp-access-stack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "target",
+        "operation",
+        "operationId",
+        "action"
+      ],
+      "type": "object"
+    },
+    "name": "oracle_admin",
+    "outputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "commandId": {
+          "pattern": "^ocid1\\.instanceagentcommand\\.[A-Za-z0-9._-]{1,480}$",
+          "type": "string"
+        },
+        "operation": {
+          "const": "ensure_swap_4g",
+          "type": "string"
+        },
+        "operationId": {
+          "format": "uuid",
+          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "submitted",
+            "running",
+            "succeeded",
+            "outcome_unknown",
+            "permission_required",
+            "unavailable",
+            "not_found",
+            "operation_conflict",
+            "busy"
+          ],
+          "type": "string"
+        },
+        "swapBytes": {
+          "const": 4294967296,
+          "type": "number"
+        },
+        "target": {
+          "const": "auxiliary",
+          "type": "string"
+        },
+        "workspaceId": {
+          "const": "mcp-access-stack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "target",
+        "operation",
+        "operationId",
+        "status"
+      ],
+      "type": "object"
+    },
+    "title": "Execute an enrolled fixed Oracle administrative operation"
+  },
+  {
+    "_meta": {
       "io.github.ifael/next-step": "wait_background_task with the returned task ID; verify the lock SHA from the result before starting install. Never repeat an uncertain operation with a new ID.",
       "securitySchemes": [
         {
@@ -32775,15 +32891,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "8abc943ac36fc13dcddee8f6be55379f494edc4b30c2c790e73371855b4b8021",
-  "serverVersion": "0.4.0-catalog.c8abc943ac36f.s46cad9d0cf86",
-  "toolCount": 142,
-  "toolSetRevision": "46cad9d0cf861c629f8bd55e263caa195b4c63ff1d99f36f0097611d96dfaa0d"
+  "contractRevision": "fe06f7c9a6548c43e9e3de062d7d9d6b0cca0ad6a6ca7316e30ef456ef3bd689",
+  "serverVersion": "0.4.0-catalog.cfe06f7c9a654.s2e5cb386f549",
+  "toolCount": 143,
+  "toolSetRevision": "2e5cb386f5495cade173cefa241dfe94dd05f6d2bc40bc3df1fe486b970aff3e"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.c8abc943ac36f.s46cad9d0cf86"
+  "version": "0.4.0-catalog.cfe06f7c9a654.s2e5cb386f549"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

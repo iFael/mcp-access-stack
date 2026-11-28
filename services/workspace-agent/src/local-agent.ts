@@ -240,6 +240,8 @@ import { OracleInstanceInventoryService } from "./oracle/oracle-instance-invento
 import { OracleDiskAuditService } from "./oracle/oracle-disk-audit.js";
 import { OracleDiskAuditProvisionService } from "./oracle/oracle-disk-audit-provision.js";
 import { CredentialServiceProvision } from "./oracle/credential-service-provision.js";
+import { OracleAdminService } from "./oracle/oracle-admin.js";
+import { oracleAdminInputSchema, type OracleAdminInput, type OracleAdminResult } from "@vs-code-gpt/shared";
 import { credentialServiceProvisionInputSchema, type CredentialServiceProvisionInput, type CredentialServiceProvisionResult } from "@vs-code-gpt/shared";
 import { OracleAptMaintenanceService } from "./oracle/oracle-apt-maintenance.js";
 import { authorizeDependencyRoot, createDependencyInstallRunner } from "./tasks/dependency-install.js";
@@ -864,6 +866,13 @@ export class LocalAgent {
       credentialServiceProvisionInputSchema, input, context,
       parsed => ({ targetResource: "oracle:credential-qualification-provision", query: parsed.action }),
       (_workspace, parsed, activeContext) => new CredentialServiceProvision().execute(parsed, activeContext.signal));
+  }
+
+  async oracleAdmin(input: OracleAdminInput, context: OperationContext = {}): Promise<OracleAdminResult> {
+    return this.runValidatedAudited("oracleAdmin", input.action === "submit" ? "shell" : "read",
+      oracleAdminInputSchema, input, context,
+      parsed => ({ targetResource: "oracle:auxiliary:admin", query: parsed.operationId }),
+      (_workspace, parsed, activeContext) => new OracleAdminService().execute(parsed, activeContext.signal));
   }
 
   async oracleAptMaintenance(

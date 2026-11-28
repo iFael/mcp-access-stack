@@ -595,6 +595,9 @@ jobs:
           bash deploy/linux/Test-McpAccessStackOperation.sh
           bash -n deploy/linux/Install-McpV3AptMaintenancePolicy.sh
           python3 -I -B tooling/oracle-apt-maintenance.test.py
+          python3 -I -B tooling/oracle-host-admin.test.py
+          python3 -I -B tooling/oracle-admin-issuer.test.py
+          bash -n deploy/linux/Install-McpV3OracleAdminPolicy.sh
 
   pr-runtime-assurance-core:
     needs: impact
@@ -792,6 +795,9 @@ jobs:
           bash deploy/linux/Test-McpAccessStackOperation.sh
           bash -n deploy/linux/Install-McpV3AptMaintenancePolicy.sh
           python3 -I -B tooling/oracle-apt-maintenance.test.py
+          python3 -I -B tooling/oracle-host-admin.test.py
+          python3 -I -B tooling/oracle-admin-issuer.test.py
+          bash -n deploy/linux/Install-McpV3OracleAdminPolicy.sh
 
   main-browser:
     name: main-browser

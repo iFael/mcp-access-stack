@@ -125,6 +125,10 @@ export class InProcessWorkspaceExecutor implements WorkspaceExecutor, GitReposit
     return this.agent.oracleDiskAudit(input, context);
   }
 
+  oracleAdmin(input: import("@vs-code-gpt/shared").OracleAdminInput, context?: OperationContext) {
+    return this.agent.oracleAdmin(input, context);
+  }
+
   credentialServiceProvision(input: import("@vs-code-gpt/shared").CredentialServiceProvisionInput, context?: OperationContext) {
     return this.agent.credentialServiceProvision(input, context);
   }

@@ -93,6 +93,7 @@ import { oracleListInstancesInputSchema, oracleListInstancesResultSchema } from 
 import { oracleDiskAuditInputSchema, oracleDiskAuditResultSchema, oracleDiskAuditProvisionInputSchema, oracleDiskAuditProvisionResultSchema } from "./oracle-disk-contracts.js";
 import { oracleAptMaintenanceInputSchema, oracleAptMaintenanceResultSchema } from "./oracle-apt-contracts.js";
 import { credentialServiceProvisionInputSchema, credentialServiceProvisionResultSchema } from "./credential-service-provision-contracts.js";
+import { oracleAdminInputSchema, oracleAdminResultSchema } from "./oracle-admin-contracts.js";
 import { workspaceDependencyInstallInputSchema } from "./dependency-install-contracts.js";
 import { mcpUpdateInputSchema, mcpUpdatePublishedInputSchema, mcpUpdateResultSchema, mcpFluxoInputSchema, mcpFluxoResultSchema } from "./mcp-update-contracts.js";
 import { PROGRESS_CARD_URI } from "./mcp-browser-tools.js";
@@ -285,6 +286,7 @@ const BASE_WORKSPACE_TOOL_NAMES = [
   "oracle_disk_audit",
   "oracle_disk_audit_provision",
   "oracle_credential_service_provision",
+  "oracle_admin",
   "oracle_apt_maintenance",
   "workspace_install_dependencies",
   "service_start",
@@ -1698,6 +1700,29 @@ export function registerWorkspaceTools(
           await withToolOperationContext(options.operationContextFactory, extra, MAX_SYNCHRONOUS_OPERATION_TIMEOUT_MS,
             context => executor.credentialServiceProvision!(credentialServiceProvisionInputSchema.parse(input), context)));
         return { content: [{ type: "text", text: "Credential qualification service: " + structuredContent.status }], structuredContent };
+      } catch (error) { return toolError(error); }
+    });
+  }
+
+  if (shouldInclude("oracle_admin", include)) {
+    server.registerTool("oracle_admin", {
+      title: "Execute an enrolled fixed Oracle administrative operation",
+      description: "Owner-only OCI Run Command via an independently enrolled, isolated issuer identity. Initial operation ensure_swap_4g targets only the auxiliary VM. Submit once with operationId, then status with the identical binding; uncertain outcomes never permit resubmission. No arbitrary commands, host IDs, paths, credentials or privilege enrollment.",
+      inputSchema: oracleAdminInputSchema,
+      outputSchema: oracleAdminResultSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      _meta: meta,
+    }, async (input, extra) => {
+      const authError = validateAuthentication(options, extra.authInfo);
+      if (authError) return authError;
+      try {
+        if (!options.authenticatedOwner) throw new AppErrorClass("PERMISSION_DENIED", "Authenticated owner is required for Oracle administration.");
+        if (!executor.oracleAdmin) throw new AppErrorClass("CAPABILITY_UNSUPPORTED", "Oracle administration is unavailable.");
+        const parsed = oracleAdminInputSchema.parse(input);
+        const structuredContent = oracleAdminResultSchema.parse(
+          await withToolOperationContext(options.operationContextFactory, extra, MAX_SYNCHRONOUS_OPERATION_TIMEOUT_MS,
+            context => executor.oracleAdmin!(parsed, context)));
+        return { content: [{ type: "text", text: "Oracle administration: " + structuredContent.status }], structuredContent };
       } catch (error) { return toolError(error); }
     });
   }
@@ -4342,6 +4367,7 @@ export const relayOperationToToolName: Record<RelayOperation, WorkspaceToolName>
   oracleDiskAudit: "oracle_disk_audit",
   oracleDiskAuditProvision: "oracle_disk_audit_provision",
   credentialServiceProvision: "oracle_credential_service_provision",
+  oracleAdmin: "oracle_admin",
   oracleAptMaintenance: "oracle_apt_maintenance",
   workspaceInstallDependencies: "workspace_install_dependencies",
   oracleReleaseAdvance:"release_orchestrator",
