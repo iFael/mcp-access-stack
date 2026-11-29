@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { lstat, open, readFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { link, lstat, open, readFile, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { remoteHostEnrollmentInputSchema, type RemoteHostEnrollmentInput, type RemoteHostEnrollmentResult } from "@vs-code-gpt/shared";
@@ -45,13 +45,13 @@ async function regular(path: string): Promise<void> {
   const info = await lstat(path);
   if (!info.isFile() || info.isSymbolicLink()) throw new Error("untrusted_file");
 }
-async function run(executable: string, args: string[], payload: string, signal?: AbortSignal): Promise<{ code: number | null; stdout: string }> {
+async function run(executable: string, args: string[], payload: string, signal?: AbortSignal, timeoutMs = 45000): Promise<{ code: number | null; stdout: string }> {
   if (signal?.aborted) throw new Error("cancelled");
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, { shell: false, windowsHide: false, stdio: ["pipe", "pipe", "ignore"], signal });
     let output = Buffer.alloc(0);
     let failed = false;
-    const timer = setTimeout(() => { failed = true; child.kill(); }, 45000);
+    const timer = setTimeout(() => { failed = true; child.kill(); }, timeoutMs);
     child.stdout.on("data", (data: Buffer) => {
       if (output.length + data.length > 4096) { failed = true; child.kill(); return; }
       output = Buffer.concat([output, data]);
@@ -67,10 +67,78 @@ async function run(executable: string, args: string[], payload: string, signal?:
   });
 }
 
+type ConsentStatus = "authorized" | "blocked" | "busy" | "operation_conflict" | "outcome_unknown";
+const operationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const pendingConsent = new Set<string>();
+
+// A durable binding is not a lock on the dialog. Publish complete markers
+// atomically; an interrupted write must never create a false approval.
+export function enrollmentMarkers(state: string) {
+  const marker = (name: string) => join(state, "remote-host-enrollment-" + name + ".json");
+  async function read(name: string): Promise<string | undefined> {
+    const path = marker(name);
+    try {
+      const info = await lstat(path);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > 128) throw new Error("invalid_marker");
+      const raw = await readFile(path, "utf8");
+      const value = JSON.parse(raw);
+      if (!value || typeof value.operationId !== "string" || !operationIdPattern.test(value.operationId) ||
+          raw !== JSON.stringify({ operationId: value.operationId })) throw new Error("invalid_marker");
+      return value.operationId;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+  async function reserve(name: string, operationId: string): Promise<boolean> {
+    if (!operationIdPattern.test(operationId)) throw new Error("invalid_operation");
+    const destination = marker(name);
+    const stage = destination + "." + randomUUID() + ".tmp";
+    const handle = await open(stage, "wx", 0o600);
+    try {
+      try { await handle.writeFile(JSON.stringify({ operationId })); await handle.sync(); }
+      finally { await handle.close(); }
+      try { await link(stage, destination); return true; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
+    } finally { await unlink(stage); }
+  }
+  async function approval(): Promise<string | undefined> {
+    const approved = await read("approval");
+    if (approved && await read("consent-request") !== approved) throw new Error("unbound_approval");
+    return approved;
+  }
+  return { read, reserve, approval };
+}
+
+export async function requestEnrollmentConsent(
+  state: string, operationId: string, prompt: () => Promise<number | null>, signal?: AbortSignal,
+): Promise<ConsentStatus> {
+  if (pendingConsent.has(state)) return "busy";
+  pendingConsent.add(state);
+  try {
+    const markers = enrollmentMarkers(state);
+    const approved = await markers.approval();
+    if (approved) return approved === operationId ? "authorized" : "operation_conflict";
+    // Preserve legacy reservations, including the interrupted first request.
+    // A different ID cannot acquire or override that reservation.
+    await markers.reserve("consent-request", operationId);
+    if (await markers.read("consent-request") !== operationId) return "operation_conflict";
+    if (signal?.aborted) return "outcome_unknown";
+    const code = await prompt();
+    if (code === 6) return "blocked";
+    if (code === 8) return "busy";
+    if (code !== 0 || signal?.aborted) return "outcome_unknown";
+    await markers.reserve("approval", operationId);
+    return await markers.read("approval") === operationId ? "authorized" : "operation_conflict";
+  } catch {
+    return "outcome_unknown";
+  } finally { pendingConsent.delete(state); }
+}
+
 interface EnrollmentContext {
   approval(): Promise<string | undefined>;
   reserve(name: string, operationId: string): Promise<boolean>;
-  approve(operationId: string, signal?: AbortSignal): Promise<boolean>;
+  approve(operationId: string, signal?: AbortSignal): Promise<ConsentStatus>;
   request(target: Target, phase: Phase, operationId: string, peerKey?: string, signal?: AbortSignal): Promise<Receipt>;
 }
 
@@ -99,26 +167,14 @@ async function prepareContext(): Promise<EnrollmentContext> {
   const command = "sudo -n /usr/bin/python3 -I -B -c " + quote(capsule);
   const configPath = knownHosts.replace(/\\/gu, "/");
   if (/["\r\n]/u.test(configPath)) throw new Error("invalid_config_path");
-  const marker = (name: string) => join(state, "remote-host-enrollment-" + name + ".json");
-  async function reserve(name: string, operationId: string): Promise<boolean> {
-    let handle;
-    try { handle = await open(marker(name), "wx", 0o600); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
-    try { await handle.writeFile(JSON.stringify({ operationId })); await handle.sync(); }
-    finally { await handle.close(); }
-    return true;
-  }
+  const markers = enrollmentMarkers(state);
   return {
-    async approval() {
-      try { await regular(marker("approval")); return JSON.parse(await readFile(marker("approval"), "utf8")).operationId; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
-    },
-    reserve,
-    async approve(operationId, signal) {
-      if (!await reserve("consent-request", operationId)) return false;
-      const result = await run(broker, ["--mode", "approve-host-enrollment", "--operation-id", operationId], "", signal);
-      return result.code === 0 && await reserve("approval", operationId);
-    },
+    approval: markers.approval,
+    reserve: markers.reserve,
+    approve: (operationId, signal) => requestEnrollmentConsent(state, operationId, async () => {
+      const result = await run(broker, ["--mode", "approve-host-enrollment", "--operation-id", operationId], "", signal, 120000);
+      return result.code;
+    }, signal),
     async request(target, phase, operationId, peerKey, signal) {
       const payload = JSON.stringify({ target, phase, operationId, ...(phase !== "inspect" ? { artifacts } : {}),
         ...(phase === "activate" ? { peerKey } : {}) });
@@ -151,7 +207,7 @@ export class RemoteHostEnrollmentService {
       if (action === "inspect") return result(approved ? "authorized" : "consent_required");
       if (!approved) {
         if (action !== "authorize") return result("consent_required");
-        return result(await ctx.approve(input.operationId, signal) ? "authorized" : "blocked");
+        return result(await ctx.approve(input.operationId, signal));
       }
       if (action === "authorize") return result("authorized");
       const observe = (target: Target) => ctx.request(target, "inspect", input.operationId, undefined, signal);
@@ -175,8 +231,11 @@ export class RemoteHostEnrollmentService {
       let peerKey: string | undefined;
       if (phase === "activate") {
         const other = await observe(peer);
+        const states = { [target]: current.status, [peer]: other.status };
+        for (const status of ["outcome_unknown", "operation_conflict", "busy"] as const)
+          if (current.status === status || other.status === status) return result(status, states);
         if (!other.publicKey || !current.publicKey || !["prepared", "active"].includes(other.status) ||
-            (target === "primary" && other.status !== "active")) return result("blocked", { [target]: current.status, [peer]: other.status });
+            (target === "primary" && other.status !== "active")) return result("blocked", states);
         peerKey = other.publicKey;
         if (current.status === "active") return result(current.peerKeySha256 === digest(peerKey) ? "active" : "operation_conflict", { [target]: current.status });
         if (current.status !== "prepared") return result(current.status, { [target]: current.status });
