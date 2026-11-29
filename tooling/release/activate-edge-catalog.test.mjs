@@ -37,7 +37,9 @@ const provenance = (phase = "before") => ({
   referenceVersionId: TARGET,
   referenceVersionSource: "wrangler",
   referenceBindingInspection: { namePresence: "present", type: "secret_text" },
-  runtimeMetadataParity: "matching", bindingMetadataParity: "matching",
+  runtimeMetadataParity: "matching",
+  bindingMetadataParity: CATALOG.plannedPlainVarAddition && phase === "before" ? "different" : "matching",
+  ...(CATALOG.plannedPlainVarAddition ? { plannedPlainVarAddition: phase === "before" ? "added" : "unchanged" } : {}),
   status: phase === "before" ? "different_script" : "matching_script",
   scriptEtagEqual: phase !== "before",
 });
@@ -114,6 +116,31 @@ test("CAS checks require exact staging version, prior deployment and required se
   ]) assert.throws(() => verifyProvenance({...provenance(), ...delta}, input, "before"),
     /EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/);
   assert.throws(() => verifyProvenance(provenance("after"), input, "after", DEPLOY),
+    /EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/);
+});
+
+test("planned binding transition is revision-pinned and only exact before/after evidence is accepted", () => {
+  const addition = {
+    name: "NEW_PUBLIC_FLAG", value: "true",
+    previousRevision: CATALOG.previousRevision, targetRevision: CATALOG.targetRevision,
+  };
+  const catalog = loadCatalogRollout({ ...CATALOG, mode: "catalog", plannedPlainVarAddition: addition });
+  for (const changed of [{ previousRevision: CATALOG.targetRevision }, { targetRevision: CATALOG.previousRevision },
+    { name: "invalid-name" }, { name: ["NEW_PUBLIC_FLAG"] }, { value: true }, { extra: true }]) {
+    assert.throws(() => loadCatalogRollout({ ...catalog, plannedPlainVarAddition: { ...addition, ...changed } }),
+      /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/);
+  }
+  const before = { ...provenance(), bindingMetadataParity: "different", plannedPlainVarAddition: "added" };
+  const after = { ...provenance("after"), bindingMetadataParity: "matching", plannedPlainVarAddition: "unchanged" };
+  assert.equal(verifyProvenance(before, input, "before", undefined, catalog), true);
+  assert.equal(verifyProvenance(after, input, "after", RECEIPT, catalog), true);
+  for (const value of [undefined, "different", "unverified", "unchanged"]) {
+    assert.throws(() => verifyProvenance({ ...before, plannedPlainVarAddition: value }, input, "before", undefined, catalog),
+      /EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/);
+  }
+  assert.throws(() => verifyProvenance({ ...after, plannedPlainVarAddition: "added" }, input, "after", RECEIPT, catalog),
+    /EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/);
+  assert.throws(() => verifyProvenance(before, input, "before", undefined, { ...catalog, plannedPlainVarAddition: undefined }),
     /EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/);
 });
 
@@ -291,7 +318,10 @@ test("candidate preparation names the Edge refusal and retries only an old-build
 
 test("code-only mode keeps the existing tool contract and never prepares the Durable Object", async () => {
   // Keep the code-only compatibility test independent of this release's catalog rollout mode.
-  assert.equal(loadCatalogRollout({ ...CATALOG, mode: "code-only" }).mode, "code-only");
+  assert.equal(loadCatalogRollout({ ...CATALOG, plannedPlainVarAddition: undefined, mode: "code-only" }).mode, "code-only");
+  if (CATALOG.plannedPlainVarAddition !== undefined) {
+    assert.throws(() => loadCatalogRollout({ ...CATALOG, mode: "code-only" }), /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/u);
+  }
   assert.throws(() => loadCatalogRollout({ ...CATALOG, mode: "bypass" }),
     /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/u);
   const live = {

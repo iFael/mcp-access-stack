@@ -151,6 +151,37 @@ test("binding types different but values always unverified", async () => {
   assert.equal(result.secretValueParity, "unverified");
 });
 
+test("planned plain variable addition proves exact value, unique name and unchanged peer metadata", async () => {
+  const name = "NEW_PUBLIC_FLAG";
+  const plan = { name, value: "true" };
+  const before = { MCP_SESSION: { type: "durable_object_namespace" }, SECRET: { type: "secret_text" } };
+  const after = { ...before, [name]: { type: "plain_text", text: "true" } };
+  const asArray = bindings => Object.entries(bindings).map(([name, binding]) => ({ name, ...binding }));
+  const malformed = fixture({ currentBindings: before, referenceBindings: after });
+  assert.equal((await compareWorkerVersions({ ...malformed.input, plannedPlainVarAddition: { ...plan, name: [name] } }, malformed.fetchImpl)).plannedPlainVarAddition, "unverified");
+  for (const [left, right] of [[before, after], [asArray(before), asArray(after)]]) {
+    const f = fixture({ currentBindings: left, referenceBindings: right });
+    const result = await compareWorkerVersions({ ...f.input, plannedPlainVarAddition: plan }, f.fetchImpl);
+    assert.equal(result.plannedPlainVarAddition, "added");
+    assert.ok(!JSON.stringify(result).includes(name));
+  }
+  for (const [left, right] of [
+    [before, before],
+    [before, { ...after, [name]: { type: "plain_text", text: "false" } }],
+    [before, { ...after, [name]: { type: "secret_text" } }],
+    [before, { ...after, EXTRA: { type: "plain_text", text: "x" } }],
+    [before, { ...after, SECRET: { type: "plain_text" } }],
+    [asArray(before), [...asArray(after), { name, type: "plain_text", text: "true" }]],
+    [{ ...before, [name]: { type: "secret_text" } }, after],
+  ]) {
+    const f = fixture({ currentBindings: left, referenceBindings: right });
+    const result = await compareWorkerVersions({ ...f.input, plannedPlainVarAddition: plan }, f.fetchImpl);
+    assert.ok(!["added", "unchanged"].includes(result.plannedPlainVarAddition));
+  }
+  const f = fixture({ currentBindings: after, referenceBindings: after });
+  assert.equal((await compareWorkerVersions({ ...f.input, plannedPlainVarAddition: plan }, f.fetchImpl)).plannedPlainVarAddition, "unchanged");
+});
+
 test("non-standard binding shape produces unverified metadata", async () => {
   const f = fixture({ referenceBindings: { X: { value: "do not read" } } });
   const result = await compareWorkerVersions(f.input, f.fetchImpl);

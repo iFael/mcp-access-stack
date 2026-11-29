@@ -65,7 +65,7 @@ function fixture(options = {}) {
       }, ...(options.missingRequiredSecret ? [] : [{
         name: "MCP_CONTRACT_PREPARE_TOKEN",
         type: options.wrongRequiredType ? "plain_text" : "secret_text", text: "never-print",
-      }])] });
+      }]), ...(options.extraBindings ?? [])] });
     }
     throw Error("UNEXPECTED_ROUTE");
   };
@@ -142,6 +142,26 @@ test("required Worker secret existence is checked by name and type only", async 
       assert.ok(!printed.includes(sensitive));
     }
   }
+});
+
+test("only an explicitly planned absent plain variable may differ from the active configuration", async () => {
+  const name = "NEW_PUBLIC_FLAG";
+  const target = { ...input, vars: { ...input.vars, [name]: "true" } };
+  const planned = { ...target, plannedPlainVarAddition: name };
+  assert.equal((await inspectPublisherReadOnly(target, fixture().fetchImpl)).remotePlainVarsParity, "different");
+  assert.equal((await inspectPublisherReadOnly(planned, fixture().fetchImpl)).remotePlainVarsParity, "planned_addition_absent");
+  for (const opts of [
+    { mismatched: true },
+    { extraBindings: [{ name, type: "plain_text", text: "false" }] },
+    { extraBindings: [{ name, type: "plain_text", text: "true" }] },
+    { extraBindings: [{ name, type: "secret_text" }] },
+    { extraBindings: [{ name: "MCP_EDGE_ENABLED", type: "plain_text", text: "true" }] },
+  ]) {
+    assert.equal((await inspectPublisherReadOnly(planned, fixture(opts).fetchImpl)).remotePlainVarsParity, "different");
+  }
+  assert.equal((await inspectPublisherReadOnly(planned, fixture({ settingsDenied: true }).fetchImpl)).remotePlainVarsParity, "unverified");
+  await assert.rejects(() => inspectPublisherReadOnly({ ...target, plannedPlainVarAddition: "UNDECLARED" }, fixture().fetchImpl),
+    e => e instanceof PublisherAuditError && e.code === "VARS_INVALID");
 });
 
 test("rejects split traffic, CAS drift, and oversized responses without data leakage", async () => {

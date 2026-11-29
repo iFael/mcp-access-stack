@@ -139,6 +139,15 @@ test("cannot stage a mismatched revision, fake manifest, missing secret, DO or m
     assert.throws(() => verifyLocalCandidate(c, m, rev), /EDGE_CAS_STAGE_/u);
   }
 });
+test("candidate config must contain the exact planned new plain variable", () => {
+  const name = "NEW_PUBLIC_FLAG";
+  const planned = { ...CATALOG, plannedPlainVarAddition: { name, value: "true" } };
+  assert.throws(() => verifyLocalCandidate(config, manifest, revision, planned), /EDGE_CAS_STAGE_CONFIG_DRIFT/u);
+  assert.throws(() => verifyLocalCandidate({ ...config, vars: { ...config.vars, [name]: "false" } }, manifest, revision, planned),
+    /EDGE_CAS_STAGE_CONFIG_DRIFT/u);
+  assert.equal(verifyLocalCandidate({ ...config, vars: { ...config.vars, [name]: "true" } }, manifest, revision, planned), revision);
+});
+
 test("publisher metadata requires observed secret, exact CAS, migration and settings", () => {
   const healthy = {
     worker: "mcp-access-stack", activeDeploymentId: deployment, activeVersionId: version,
@@ -148,6 +157,14 @@ test("publisher metadata requires observed secret, exact CAS, migration and sett
     publisherWriteScope: "unverified",
   };
   assert.equal(requirePublisherPrerequisites(healthy, deployment, version), true);
+  const planned = { ...healthy, remotePlainVarsParity: "planned_addition_absent" };
+  assert.equal(requirePublisherPrerequisites(planned, deployment, version, { plannedPlainVarAddition: true }), true);
+  assert.throws(() => requirePublisherPrerequisites(planned, deployment, version),
+    /EDGE_CAS_STAGE_PUBLISHER_PRECONDITION_UNVERIFIED/u);
+  assert.throws(() => requirePublisherPrerequisites(healthy, deployment, version, { plannedPlainVarAddition: true }),
+    /EDGE_CAS_STAGE_PUBLISHER_PRECONDITION_UNVERIFIED/u);
+  assert.throws(() => requirePublisherPrerequisites({ ...planned, remoteSecretNameCollision: "present" },
+    deployment, version, { plannedPlainVarAddition: true }), /EDGE_CAS_STAGE_PUBLISHER_PRECONDITION_UNVERIFIED/u);
   assert.equal(requirePublisherPrerequisites({
     ...healthy, remoteRequiredSecretsPresence: "not_observed",
   }, deployment, version, { bundledSecret: true }), true);

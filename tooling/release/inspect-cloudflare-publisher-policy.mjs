@@ -95,7 +95,7 @@ function policySummary(doc, accountId) {
   };
 }
 
-function settingsSummary(doc, vars, requiredSecrets) {
+function settingsSummary(doc, vars, requiredSecrets, plannedPlainVarAddition) {
   if (doc === null) return { visibility: "unverified", varsParity: "unverified",
     secretNameCollision: "unverified", requiredSecretsPresence: "unverified" };
   const bindings = unwrap(doc).bindings;
@@ -106,11 +106,14 @@ function settingsSummary(doc, vars, requiredSecrets) {
   }
   const known = Object.entries(vars);
   const secretCollision = bindings.some(b => Object.hasOwn(vars, b.name) && b.type === "secret_text");
-  const matching = known.every(([name, value]) => bindings.some(b =>
-    b.name === name && b.type === "plain_text" && b.text === value));
+  const matching = known.every(([name, value]) => {
+    const matches = bindings.filter(b => b.name === name);
+    if (name === plannedPlainVarAddition) return matches.length === 0;
+    return matches.length === 1 && matches[0].type === "plain_text" && matches[0].text === value;
+  });
   return {
     visibility: "readable",
-    varsParity: matching ? "matching" : "different",
+    varsParity: matching ? (plannedPlainVarAddition ? "planned_addition_absent" : "matching") : "different",
     secretNameCollision: secretCollision ? "present" : "not_observed",
     // Only metadata: names/types, never secret values. Non-observation is not proof of absence.
     requiredSecretsPresence: requiredSecrets.every(name => bindings.some(b =>
@@ -126,6 +129,9 @@ export async function inspectPublisherReadOnly(input, fetchImpl = fetch) {
   if (typeof input.token !== "string" || input.token.length < 12) deny("TOKEN_UNAVAILABLE");
   if (!isObject(input.vars) || !Object.entries(input.vars).every(([k, v]) =>
       /^[A-Z][A-Z0-9_]{0,80}$/u.test(k) && typeof v === "string")) deny("VARS_INVALID");
+  if (input.plannedPlainVarAddition !== undefined &&
+      (typeof input.plannedPlainVarAddition !== "string" ||
+       !Object.hasOwn(input.vars, input.plannedPlainVarAddition))) deny("VARS_INVALID");
   if (!Array.isArray(input.requiredSecrets) || input.requiredSecrets.length < 1 ||
       input.requiredSecrets.length > 32 ||
       !input.requiredSecrets.every(name => typeof name === "string" &&
@@ -155,7 +161,7 @@ export async function inspectPublisherReadOnly(input, fetchImpl = fetch) {
   }
   const settings = settingsSummary(
     await get("/accounts/" + accountId + "/workers/scripts/" + WORKER + "/settings", true),
-    input.vars, input.requiredSecrets);
+    input.vars, input.requiredSecrets, input.plannedPlainVarAddition);
   const after = active(await get("/accounts/" + accountId + "/workers/scripts/" + WORKER + "/deployments"));
   if (after.deploymentId !== before.deploymentId || after.versionId !== before.versionId) {
     deny("ACTIVE_DEPLOYMENT_CHANGED");
