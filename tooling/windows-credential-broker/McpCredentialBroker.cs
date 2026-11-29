@@ -26,6 +26,18 @@ internal static class McpCredentialBrokerProgram
         {
             Dictionary<string, string> values = ParseArguments(args);
             string mode = Require(values, "mode");
+            if (String.Equals(mode, "approve-host-enrollment", StringComparison.Ordinal))
+            {
+                if (args.Length != 4 || values.Count != 2 || !Regex.IsMatch(Require(values, "operation-id"),
+                    @"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                    RegexOptions.CultureInvariant)) return 2;
+                return MessageBox.Show(
+                    "Autorizar a instalacao do canal restrito de inventario nas duas VMs Oracle do MCP V3?\n\n" +
+                    "Usa a identidade SSH existente deste computador. Nao permite comandos arbitrarios nem autoriza swap.\n\n" +
+                    "Operacao: " + Require(values, "operation-id"),
+                    "MCP V3 - Autorizacao de host", MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes ? 0 : 6;
+            }
             if (String.Equals(mode, "read", StringComparison.OrdinalIgnoreCase))
             {
                 return RunRead(values);

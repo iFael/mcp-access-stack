@@ -4565,6 +4565,303 @@ export const EDGE_MCP_TOOL_MANIFEST = [
   },
   {
     "_meta": {
+      "io.github.ifael/next-step": "Inspect companion; authorize locally once. Prepare both hosts, activate auxiliary then primary. Reconcile the same operationId; never redispatch uncertain steps. Inventory only; no swap grant.",
+      "securitySchemes": [
+        {
+          "scopes": [
+            "workspaces:read"
+          ],
+          "type": "oauth2"
+        }
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Owner-only independent Windows companion enrollment. Inspect, authorize using local consent, prepare primary and auxiliary, activate auxiliary then primary, and reconcile status with the same operationId. Uses only the existing pinned owner SSH identity and fixed verified artifacts. No arbitrary commands, keys, paths, targets or swap grant. Never automatically redispatch an uncertain step. Next: Inspect companion; authorize locally once. Prepare both hosts, activate auxiliary then primary. Reconcile the same operationId; never redispatch uncertain steps. Inventory only; no swap grant.",
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "inspect",
+            "authorize",
+            "prepare_primary",
+            "prepare_auxiliary",
+            "activate_auxiliary",
+            "activate_primary",
+            "status"
+          ],
+          "type": "string"
+        },
+        "operationId": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "workspaceId": {
+          "const": "mcp-access-stack-local-e3b4a051",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "operationId",
+        "action"
+      ],
+      "type": "object"
+    },
+    "name": "remote_host_enrollment",
+    "outputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "auxiliary": {
+          "enum": [
+            "not_found",
+            "prepared",
+            "active",
+            "blocked",
+            "busy",
+            "operation_conflict",
+            "outcome_unknown"
+          ],
+          "type": "string"
+        },
+        "operationId": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "primary": {
+          "enum": [
+            "not_found",
+            "prepared",
+            "active",
+            "blocked",
+            "busy",
+            "operation_conflict",
+            "outcome_unknown"
+          ],
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "consent_required",
+            "authorized",
+            "prepared",
+            "active",
+            "not_found",
+            "blocked",
+            "busy",
+            "operation_conflict",
+            "outcome_unknown",
+            "unavailable"
+          ],
+          "type": "string"
+        },
+        "workspaceId": {
+          "const": "mcp-access-stack-local-e3b4a051",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "operationId",
+        "status"
+      ],
+      "type": "object"
+    },
+    "title": "Enroll the fixed Oracle inventory channel from the owner companion"
+  },
+  {
+    "_meta": {
+      "io.github.ifael/next-step": "Inspect enrolled target first. Submit fixed operations only after verified preconditions and authorization. Reconcile the same operationId; never retry uncertain work. Missing enrollment: independent host authority.",
+      "securitySchemes": [
+        {
+          "scopes": [
+            "workspaces:read"
+          ],
+          "type": "oauth2"
+        }
+      ]
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Owner-only protected host channel, independent of OCI Run Command. Inventory on primary or auxiliary; fixed ensure_swap_4g on auxiliary only. Requires independently enrolled broker, pinned SSH host key and dedicated restricted account. Inspect first, then submit once and reconcile status with the same operationId. Never replay or migrate an uncertain OCI operation automatically. No arbitrary commands, host addresses, credentials, paths or privilege enrollment. Next: Inspect enrolled target first. Submit fixed operations only after verified preconditions and authorization. Reconcile the same operationId; never retry uncertain work. Missing enrollment: independent host authority.",
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "inspect",
+            "submit",
+            "status"
+          ],
+          "type": "string"
+        },
+        "operation": {
+          "enum": [
+            "inventory",
+            "ensure_swap_4g"
+          ],
+          "type": "string"
+        },
+        "operationId": {
+          "allOf": [
+            {
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
+            },
+            {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          ],
+          "type": "string"
+        },
+        "target": {
+          "enum": [
+            "primary",
+            "auxiliary"
+          ],
+          "type": "string"
+        },
+        "workspaceId": {
+          "const": "mcp-access-stack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "target",
+        "operation",
+        "action",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "name": "remote_host_admin",
+    "outputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "inventory": {
+          "additionalProperties": false,
+          "properties": {
+            "hostname": {
+              "enum": [
+                "mcp-access-stack",
+                "mcp-access-stack-free-2"
+              ],
+              "type": "string"
+            },
+            "memoryBytes": {
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "rootAvailableBytes": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rootTotalBytes": {
+              "maximum": 9007199254740991,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "swapBytes": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "hostname",
+            "memoryBytes",
+            "swapBytes",
+            "rootTotalBytes",
+            "rootAvailableBytes"
+          ],
+          "type": "object"
+        },
+        "operation": {
+          "enum": [
+            "inventory",
+            "ensure_swap_4g"
+          ],
+          "type": "string"
+        },
+        "operationId": {
+          "allOf": [
+            {
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
+            },
+            {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          ],
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "ready",
+            "succeeded",
+            "blocked",
+            "not_found",
+            "busy",
+            "operation_conflict",
+            "enrollment_required",
+            "unavailable",
+            "outcome_unknown"
+          ],
+          "type": "string"
+        },
+        "swapBytes": {
+          "const": 4294967296,
+          "type": "number"
+        },
+        "target": {
+          "enum": [
+            "primary",
+            "auxiliary"
+          ],
+          "type": "string"
+        },
+        "workspaceId": {
+          "const": "mcp-access-stack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "operationId",
+        "target",
+        "operation",
+        "status"
+      ],
+      "type": "object"
+    },
+    "title": "Inspect or administer an independently enrolled remote host"
+  },
+  {
+    "_meta": {
       "io.github.ifael/next-step": "wait_background_task with the returned task ID; verify the lock SHA from the result before starting install. Never repeat an uncertain operation with a new ID.",
       "securitySchemes": [
         {
@@ -32893,15 +33190,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "8488859a08a993308484e24e428315c505ad729d7959be8124e580817685ddf6",
-  "serverVersion": "0.4.0-catalog.c8488859a08a9.s2e5cb386f549",
-  "toolCount": 143,
-  "toolSetRevision": "2e5cb386f5495cade173cefa241dfe94dd05f6d2bc40bc3df1fe486b970aff3e"
+  "contractRevision": "7d71621c620c0fd3f2a99c27a8a81d25cd3583ca303d8da10598663713a285af",
+  "serverVersion": "0.4.0-catalog.c7d71621c620c.s5926944116d8",
+  "toolCount": 145,
+  "toolSetRevision": "5926944116d8ff74c32b1af24c4e8f1ade26601f5a3c14de20c096a1d6237fc0"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.c8488859a08a9.s2e5cb386f549"
+  "version": "0.4.0-catalog.c7d71621c620c.s5926944116d8"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

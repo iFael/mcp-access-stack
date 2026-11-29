@@ -2159,10 +2159,12 @@ describe("registerSourceControlTools", () => {
       "github_issue_write",
     ]);
     expect(SOURCE_CONTROL_TOOL_NAMES).toHaveLength(29);
-    expect(WORKSPACE_TOOL_NAMES).toHaveLength(77);
-    expect(new Set(WORKSPACE_TOOL_NAMES).size).toBe(77);
+    expect(WORKSPACE_TOOL_NAMES).toHaveLength(79);
+    expect(new Set(WORKSPACE_TOOL_NAMES).size).toBe(79);
     expect(WORKSPACE_TOOL_NAMES).toContain("oracle_credential_service_provision");
     expect(WORKSPACE_TOOL_NAMES).toContain("oracle_admin");
+    expect(WORKSPACE_TOOL_NAMES).toContain("remote_host_admin");
+    expect(WORKSPACE_TOOL_NAMES).toContain("remote_host_enrollment");
     expect(WORKSPACE_TOOL_NAMES).toContain("oracle_apt_maintenance");
     expect(WORKSPACE_TOOL_NAMES).toContain("workspace_install_dependencies");
     expect(WORKSPACE_TOOL_NAMES).toContain("oracle_grant_dependency_install_permission");

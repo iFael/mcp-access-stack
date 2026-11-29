@@ -17,6 +17,10 @@ import {
   CREDENTIAL_QUALIFICATION_UNIT_SHA256,
   type OracleAdminInput,
   type OracleAdminResult,
+  type RemoteHostAdminInput,
+  type RemoteHostAdminResult,
+  type RemoteHostEnrollmentInput,
+  type RemoteHostEnrollmentResult,
   type CredentialServiceProvisionInput,
   type CredentialServiceProvisionResult,
   createMcpToolContractRevision,
@@ -54,10 +58,10 @@ describe("MCP public catalog stability", () => {
         | Record<string, unknown>
         | undefined;
 
-      expect(listed.tools).toHaveLength(143);
+      expect(listed.tools).toHaveLength(145);
       expect(listed.tools.map((tool) => tool.name)).not.toContain("browser_plan");
       expect(listed.tools.map((tool) => tool.name)).toEqual(
-        expect.arrayContaining(["oracle_admin", "oracle_credential_service_provision", "credential_qualification", "memory_context", "memory_update", "memory_recovery_export", "patch_file", "patch_files", "delete_file", "run_workspace_validations", "wait_background_tasks", "git_commit_paths", "git_create_worktree", "git_remove_worktree", "git_detach_worktree", "git_stash_paths", "git_sync_branch", "git_publish_tag", "github_get_commit_checks", "github_rerun_failed_jobs", "github_materialize_actions_artifact", "github_start_commit_checks_watch", "github_get_commit_checks_watches", "github_wait_commit_checks_watch", "github_close_pull_request", "github_mark_pull_request_ready", "oracle_grant_github_ready_permission", "oracle_grant_worktree_permission", "oracle_grant_dependency_install_permission", "oracle_list_instances", "oracle_disk_audit", "oracle_disk_audit_provision", "oracle_apt_maintenance", "workspace_install_dependencies", "prune_releases", "browser_status", "get_current_user", "get_onboarding_state", "list_repositories", "create_repository", "rename_repository", "discover_local_repositories", "import_repositories", "materialize_repository", "relocate_repository_materialization", "sync_repository", "list_devices", "revoke_device"]),
+        expect.arrayContaining(["remote_host_enrollment", "remote_host_admin", "oracle_admin", "oracle_credential_service_provision", "credential_qualification", "memory_context", "memory_update", "memory_recovery_export", "patch_file", "patch_files", "delete_file", "run_workspace_validations", "wait_background_tasks", "git_commit_paths", "git_create_worktree", "git_remove_worktree", "git_detach_worktree", "git_stash_paths", "git_sync_branch", "git_publish_tag", "github_get_commit_checks", "github_rerun_failed_jobs", "github_materialize_actions_artifact", "github_start_commit_checks_watch", "github_get_commit_checks_watches", "github_wait_commit_checks_watch", "github_close_pull_request", "github_mark_pull_request_ready", "oracle_grant_github_ready_permission", "oracle_grant_worktree_permission", "oracle_grant_dependency_install_permission", "oracle_list_instances", "oracle_disk_audit", "oracle_disk_audit_provision", "oracle_apt_maintenance", "workspace_install_dependencies", "prune_releases", "browser_status", "get_current_user", "get_onboarding_state", "list_repositories", "create_repository", "rename_repository", "discover_local_repositories", "import_repositories", "materialize_repository", "relocate_repository_materialization", "sync_repository", "list_devices", "revoke_device"]),
       );
       expect(listed.tools.find(tool => tool.name === "oracle_credential_service_provision")?.inputSchema).toMatchObject({
         properties: {
@@ -69,7 +73,7 @@ describe("MCP public catalog stability", () => {
         required: expect.arrayContaining(["workspaceId", "action"]),
       });
       expect(metadata).toMatchObject({
-        toolCount: 143,
+        toolCount: 145,
         contractRevision: createMcpToolContractRevision(listed.tools),
       });
       expect(getMcpServerCatalogMetadata(server)).toEqual(metadata);
@@ -137,6 +141,63 @@ describe("MCP public catalog stability", () => {
         { ...args, authenticatedOwner: true }, { ...args, operationId: "not-a-uuid" }]) {
         expect((await client.callTool({ name, arguments: invalid })).isError).toBe(true);
       }
+      expect(invoke).toHaveBeenCalledTimes(owner ? 1 : 0);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it.each([false, true])("remote host administration requires the trusted owner (owner=%s)", async owner => {
+    const invoke = jest.fn(async (input: RemoteHostAdminInput): Promise<RemoteHostAdminResult> => {
+      const { action: _action, ...binding } = input;
+      return { ...binding, status: "enrollment_required" };
+    });
+    const executor = createTestExecutor({ remoteHostAdmin: invoke });
+    const server = createMcpServer({ workspaceExecutor: executor, sourceControlExecutor: executor,
+      ...(owner ? { authenticatedUserId: "edge-owner-1" } : {}) });
+    const client = new Client({ name: "remote-host-admin-auth", version: "0.0.0" }, { capabilities: {} });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const args = { workspaceId: "mcp-access-stack", target: "auxiliary", operation: "ensure_swap_4g",
+      operationId: "b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48", action: "submit" };
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      const name = "remote_host_admin";
+      const response = await client.callTool({ name, arguments: args });
+      if (owner) expect(response.structuredContent).toMatchObject({ status: "enrollment_required" });
+      else expect(response.isError).toBe(true);
+      for (const invalid of [{ ...args, target: "primary" }, { ...args, command: "id" },
+        { ...args, operation: "inventory" }, { ...args, authenticatedOwner: true },
+        { ...args, operationId: "not-a-uuid" }]) {
+        expect((await client.callTool({ name, arguments: invalid })).isError).toBe(true);
+      }
+      expect(invoke).toHaveBeenCalledTimes(owner ? 1 : 0);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it.each([false, true])("remote host enrollment requires the trusted owner (owner=%s)", async owner => {
+    const invoke = jest.fn(async (input: RemoteHostEnrollmentInput): Promise<RemoteHostEnrollmentResult> => {
+      const { action: _action, ...binding } = input;
+      return { ...binding, status: "consent_required" };
+    });
+    const executor = createTestExecutor({ remoteHostEnrollment: invoke });
+    const server = createMcpServer({ workspaceExecutor: executor, sourceControlExecutor: executor,
+      ...(owner ? { authenticatedUserId: "edge-owner-1" } : {}) });
+    const client = new Client({ name: "remote-host-enrollment-auth", version: "0.0.0" }, { capabilities: {} });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const args = { workspaceId: "mcp-access-stack-local-e3b4a051", operationId: "b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48", action: "inspect" };
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      const name = "remote_host_enrollment";
+      const response = await client.callTool({ name, arguments: args });
+      if (owner) expect(response.structuredContent).toMatchObject({ status: "consent_required" });
+      else expect(response.isError).toBe(true);
+      for (const invalid of [{ ...args, command: "id" }, { ...args, peerKey: "fake" },
+        { ...args, authenticatedOwner: true }, { ...args, workspaceId: "mcp-access-stack" }])
+        expect((await client.callTool({ name, arguments: invalid })).isError).toBe(true);
       expect(invoke).toHaveBeenCalledTimes(owner ? 1 : 0);
     } finally {
       await client.close();
@@ -397,7 +458,7 @@ describe("MCP public catalog stability", () => {
         client.connect(clientTransport),
       ]);
       const listed = await client.listTools();
-      expect(listed.tools).toHaveLength(143);
+      expect(listed.tools).toHaveLength(145);
       expect(listed.tools.some((tool) => tool.name === COMPANION_INTERNAL_BIND_REPOSITORIES_TOOL)).toBe(false);
       expect(listed.tools.some((tool) => tool.name === COMPANION_INTERNAL_MATERIALIZE_REPOSITORY_TOOL)).toBe(false);
       expect(listed.tools.some((tool) => tool.name === COMPANION_INTERNAL_RELOCATE_REPOSITORY_TOOL)).toBe(false);

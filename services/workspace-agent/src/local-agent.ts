@@ -241,6 +241,10 @@ import { OracleDiskAuditService } from "./oracle/oracle-disk-audit.js";
 import { OracleDiskAuditProvisionService } from "./oracle/oracle-disk-audit-provision.js";
 import { CredentialServiceProvision } from "./oracle/credential-service-provision.js";
 import { OracleAdminService } from "./oracle/oracle-admin.js";
+import { RemoteHostAdminService } from "./oracle/remote-host-admin.js";
+import { RemoteHostEnrollmentService } from "./oracle/remote-host-enrollment.js";
+import { remoteHostEnrollmentInputSchema, type RemoteHostEnrollmentInput, type RemoteHostEnrollmentResult } from "@vs-code-gpt/shared";
+import { remoteHostAdminInputSchema, type RemoteHostAdminInput, type RemoteHostAdminResult } from "@vs-code-gpt/shared";
 import { oracleAdminInputSchema, type OracleAdminInput, type OracleAdminResult } from "@vs-code-gpt/shared";
 import { credentialServiceProvisionInputSchema, type CredentialServiceProvisionInput, type CredentialServiceProvisionResult } from "@vs-code-gpt/shared";
 import { OracleAptMaintenanceService } from "./oracle/oracle-apt-maintenance.js";
@@ -873,6 +877,20 @@ export class LocalAgent {
       oracleAdminInputSchema, input, context,
       parsed => ({ targetResource: "oracle:auxiliary:admin", query: parsed.operationId }),
       (_workspace, parsed, activeContext) => new OracleAdminService().execute(parsed, activeContext.signal));
+  }
+
+  async remoteHostEnrollment(input: RemoteHostEnrollmentInput, context: OperationContext = {}): Promise<RemoteHostEnrollmentResult> {
+    return this.runValidatedAudited("remoteHostEnrollment", input.action === "inspect" || input.action === "status" ? "read" : "shell",
+      remoteHostEnrollmentInputSchema, input, context,
+      parsed => ({ targetResource: "host:enrollment", query: parsed.operationId }),
+      (_workspace, parsed, activeContext) => new RemoteHostEnrollmentService().execute(parsed, activeContext.signal));
+  }
+
+  async remoteHostAdmin(input: RemoteHostAdminInput, context: OperationContext = {}): Promise<RemoteHostAdminResult> {
+    return this.runValidatedAudited("remoteHostAdmin", input.action === "submit" ? "shell" : "read",
+      remoteHostAdminInputSchema, input, context,
+      parsed => ({ targetResource: "host:" + parsed.target + ":" + parsed.operation, query: parsed.operationId }),
+      (_workspace, parsed, activeContext) => new RemoteHostAdminService().execute(parsed, activeContext.signal));
   }
 
   async oracleAptMaintenance(

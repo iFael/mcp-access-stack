@@ -139,6 +139,21 @@ $releaseTargetParent = Join-Path $stage 'releases'
 New-Item -ItemType Directory -Force -Path $releaseTargetParent | Out-Null
 Copy-Item -LiteralPath $releaseSource -Destination $releaseTargetParent -Recurse
 $releaseTarget = Join-Path $releaseTargetParent $ReleaseId
+# Exact, pinned host enrollment artifacts consumed by the owner companion.
+foreach ($relative in @(
+    'tooling\remote-host-enrollment.py',
+    'tooling\remote-host-admin.py',
+    'deploy\linux\Install-McpV3RemoteHostAdmin.sh',
+    'deploy\linux\mcp-v3-remote-host-admin.socket',
+    'deploy\linux\mcp-v3-remote-host-admin@.service',
+    'deploy\linux\mcp-v3-remote-host-admin-shell',
+    'deploy\linux\mcp-v3-remote-host-admin.sudoers'
+)) {
+    $source = Join-Path $root $relative
+    $target = Join-Path $releaseTarget $relative
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    Copy-Item -LiteralPath $source -Destination $target
+}
 $edgeLauncherSource = Join-Path $stage 'deploy\windows\Start-McpEdgeConnector.ps1'
 $edgeLauncherTarget = Join-Path $releaseTarget 'deploy\windows\Start-McpEdgeConnector.ps1'
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $edgeLauncherTarget) | Out-Null

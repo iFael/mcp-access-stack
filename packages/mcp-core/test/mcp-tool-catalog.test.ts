@@ -10,8 +10,8 @@ import {
 
 describe("MCP tool catalog identity", () => {
   it("keeps the public tool-name set complete and unique", () => {
-    expect(MCP_FULL_TOOL_CATALOG_NAMES).toHaveLength(143);
-    expect(new Set(MCP_FULL_TOOL_CATALOG_NAMES).size).toBe(143);
+    expect(MCP_FULL_TOOL_CATALOG_NAMES).toHaveLength(145);
+    expect(new Set(MCP_FULL_TOOL_CATALOG_NAMES).size).toBe(145);
     expect(MCP_FULL_TOOL_CATALOG_NAMES).not.toContain("browser_plan");
     expect(MCP_FULL_TOOL_CATALOG_NAMES).toEqual(
       expect.arrayContaining([
@@ -26,6 +26,8 @@ describe("MCP tool catalog identity", () => {
         "oracle_disk_audit_provision",
         "oracle_credential_service_provision",
         "oracle_admin",
+        "remote_host_admin",
+        "remote_host_enrollment",
         "oracle_apt_maintenance",
         "workspace_install_dependencies",
         "service_get_status",
