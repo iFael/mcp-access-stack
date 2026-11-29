@@ -2,16 +2,10 @@
   "worker": "mcp-access-stack",
   "mode": "catalog",
   "origin": "https://mcp-access-stack.rafaeldamasio77.workers.dev",
-  "previousRevision": "0f6a0cc2850e1cd8d3341ef3b37ff75af9f945d156034eb337e3ecbef381e07e",
+  "previousRevision": "50acc30f34c379ccca019b432f4e6532d10e35be6f58f73e4459871f19e4dba2",
   "previousToolCount": 145,
-  "targetRevision": "50acc30f34c379ccca019b432f4e6532d10e35be6f58f73e4459871f19e4dba2",
+  "targetRevision": "8a2a097847b63419bdf66357c6694104aac15bed3f71e7ff3e626040418c0d31",
   "targetToolCount": 145,
-  "plannedPlainVarAddition": {
-    "name": "MCP_CREDENTIAL_NATIVE_ENROLLMENT_ENABLED",
-    "value": "true",
-    "previousRevision": "0f6a0cc2850e1cd8d3341ef3b37ff75af9f945d156034eb337e3ecbef381e07e",
-    "targetRevision": "50acc30f34c379ccca019b432f4e6532d10e35be6f58f73e4459871f19e4dba2"
-  },
   "requiredTools": [
     "credential_qualification",
     "oracle_credential_service_provision",

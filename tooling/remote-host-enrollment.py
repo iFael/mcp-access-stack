@@ -110,7 +110,7 @@ def validate(request):
         if len(der) != 422 or base64.b64encode(der).decode() != request["wrappingKey"]:
             raise ValueError("invalid_credential_key_enrollment")
         return request
-    if phase in ("inspect_credentials", "bootstrap_credentials"):
+    if phase in ("inspect_credentials", "bootstrap_credentials", "diagnose_credentials"):
         fields = {"phase", "target", "operationId"}
         if phase == "bootstrap_credentials":
             fields.add("artifacts")
@@ -284,6 +284,46 @@ def credential_bootstrap_observed():
             or stat.S_IMODE(info.st_mode) != 0o660):
         raise ValueError("credential_socket_drift")
 
+def credential_install_preflight():
+    """Read only host preconditions; never run the helper or read key contents.
+    A pass is not evidence about the systemd sandbox or a prior failed run.
+    """
+    stage = "runtime_untrusted"
+    try:
+        trusted_directory(CREDENTIAL_ROOT)
+        def walk_error(error):
+            raise error
+        for directory, dirs, files in os.walk(CREDENTIAL_ROOT, followlinks=False, onerror=walk_error):
+            for name in dirs + files:
+                info = (Path(directory) / name).lstat()
+                if (info.st_uid != 0 or info.st_mode & 0o022 or
+                        not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))):
+                    return stage
+        stage = "node_untrusted"
+        node = Path("/opt/mcp-access-stack/node-v26.10.0-linux-x64/bin/node")
+        trusted_directory(node.parent)
+        trusted_directory(Path("/usr/local/bin"))
+        info = node.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                or not info.st_mode & 0o111 or Path("/usr/local/bin/node").resolve(strict=True) != node):
+            return stage
+        stage = "config_untrusted"
+        trusted_directory(CREDENTIAL_CONFIG)
+        for name, stage in (("qualification.env", "owner_metadata_untrusted"),
+                            ("qualification-hmac", "key_metadata_untrusted")):
+            info = (CREDENTIAL_CONFIG / name).lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+                return stage
+        stage = "unit_untrusted"
+        trusted_directory(CREDENTIAL_UNIT.parent)
+        if CREDENTIAL_UNIT.exists() or CREDENTIAL_UNIT.is_symlink():
+            if hashlib.sha256(trusted_bytes(CREDENTIAL_UNIT, 8192)).hexdigest() != CREDENTIAL_PINS["deploy/linux/mcp-v3-credential-qualification.service"]:
+                return stage
+        return "host_preconditions_pass"
+    except Exception:
+        return stage
+
 def load_admin():
     trusted_directory(ADMIN_PROGRAM.parent)
     if hashlib.sha256(trusted_bytes(ADMIN_PROGRAM)).hexdigest() != PINS["tooling/remote-host-admin.py"]:
@@ -332,7 +372,7 @@ class Enrollment:
         trusted_directory(self.state)
         if stat.S_IMODE(self.state.lstat().st_mode) != 0o700:
             raise ValueError("untrusted_state")
-        if phase in ("inspect", "inspect_swap", "grant_swap", "inspect_credentials", "bootstrap_credentials", "inspect_credential_key", "provision_credential_key") and not (self.state / "lock").exists():
+        if phase in ("inspect", "inspect_swap", "grant_swap", "inspect_credentials", "bootstrap_credentials", "diagnose_credentials", "inspect_credential_key", "provision_credential_key") and not (self.state / "lock").exists():
             return self.receipt(request, "not_found")
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
         if phase in ("prepare", "activate"):
@@ -348,11 +388,21 @@ class Enrollment:
                 return self.receipt(request, "busy")
             if phase in ("inspect_swap", "grant_swap"):
                 return self.swap_grant(request)
+            if phase == "diagnose_credentials":
+                return self.credential_diagnose(request)
             if phase in ("inspect_credentials", "bootstrap_credentials"):
                 return self.credential_bootstrap(request)
             if phase in ("inspect_credential_key", "provision_credential_key"):
                 return self.credential_key(request)
             return self.locked(request)
+
+    def credential_diagnose(self, request):
+        observed = self.credential_bootstrap({**request, "phase": "inspect_credentials"})
+        if observed["status"] != "bootstrap_installed":
+            return observed
+        diagnostic = credential_install_preflight()
+        return self.receipt(request, "bootstrap_installed" if diagnostic == "host_preconditions_pass" else "blocked",
+                            diagnostic=diagnostic)
 
     def credential_key(self, request):
         # Host root generates the key. Only an RSA-OAEP ciphertext under the

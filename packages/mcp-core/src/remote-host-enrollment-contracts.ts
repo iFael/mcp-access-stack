@@ -6,12 +6,13 @@ const binding = {
 };
 export const remoteHostEnrollmentInputSchema = z.strictObject({
   ...binding,
-  action: z.enum(["inspect", "authorize", "prepare_primary", "prepare_auxiliary", "activate_auxiliary", "activate_primary", "status", "inspect_swap", "authorize_swap", "grant_swap", "status_swap", "inspect_credentials", "authorize_credentials", "bootstrap_credentials", "status_credentials", "provision_credentials", "status_credential_key", "activate_credentials"]),
+  action: z.enum(["inspect", "authorize", "prepare_primary", "prepare_auxiliary", "activate_auxiliary", "activate_primary", "status", "inspect_swap", "authorize_swap", "grant_swap", "status_swap", "inspect_credentials", "authorize_credentials", "bootstrap_credentials", "status_credentials", "diagnose_credentials", "provision_credentials", "status_credential_key", "activate_credentials"]),
 });
 const hostState = z.enum(["not_found", "prepared", "active", "blocked", "busy", "operation_conflict", "outcome_unknown"]);
 export const remoteHostEnrollmentResultSchema = z.strictObject({
   ...binding,
   status: z.enum(["consent_required", "authorized", "prepared", "active", "granted", "bootstrap_installed", "key_provisioned", "not_found", "blocked", "busy", "operation_conflict", "outcome_unknown", "unavailable"]),
+  diagnostic: z.enum(["runtime_untrusted", "node_untrusted", "config_untrusted", "owner_metadata_untrusted", "key_metadata_untrusted", "unit_untrusted", "host_preconditions_pass"]).optional(),
   primary: hostState.optional(),
   auxiliary: hostState.optional(),
 });
