@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, open, readFile, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { remoteHostEnrollmentInputSchema, type RemoteHostEnrollmentInput, type RemoteHostEnrollmentResult } from "@vs-code-gpt/shared";
+import { remoteHostEnrollmentInputSchema, remoteHostEnrollmentResultSchema, type RemoteHostEnrollmentInput, type RemoteHostEnrollmentResult } from "@vs-code-gpt/shared";
 
 const HOSTS = { primary: "168.75.104.15", auxiliary: "163.176.102.65" } as const;
 type Target = keyof typeof HOSTS;
@@ -31,7 +31,7 @@ const CREDENTIAL_PINS = {
     "services/mcp-gateway/dist/credentials/qualification-runtime.js": "0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3",
 } as const;
 const PINS = {
-  [CAPSULE]: "83adb210d478d45b93eebaff56c15102ab476b7a125c14e1fd96ee59805cbe92",
+  [CAPSULE]: "0478f98ab1f02cb6a620f649bd01562a58bf491f491faeb6a3f99d61dda86af3",
   "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "e004a088a6f421c2bf6983ec880769316b8d3749ca74ccc74d756c4d80cfdfaf",
   "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
   "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
@@ -167,6 +167,7 @@ interface EnrollmentContext {
   credentialDispatched?(): Promise<string | undefined>;
   approveCredentials?(operationId: string, signal?: AbortSignal): Promise<ConsentStatus>;
   credentialRequest?(phase: "inspect_credentials" | "bootstrap_credentials", operationId: string, signal?: AbortSignal): Promise<CredentialBootstrapStatus>;
+  credentialDiagnosticRequest?(operationId: string, signal?: AbortSignal): Promise<Pick<RemoteHostEnrollmentResult, "status" | "diagnostic">>;
   credentialKeyRequest?(input: CredentialKeyRequest, signal?: AbortSignal): Promise<CredentialKeyReceipt>;
 }
 
@@ -238,6 +239,19 @@ async function prepareContext(): Promise<EnrollmentContext> {
           !["not_found", "bootstrap_installed", "blocked", "busy", "operation_conflict", "outcome_unknown"].includes(value.status))
         throw new Error("credential_bootstrap_receipt");
       return value.status;
+    },
+    async credentialDiagnosticRequest(operationId, signal) {
+      const value = JSON.parse(await exchange("primary", JSON.stringify({ target: "primary", phase: "diagnose_credentials", operationId }), signal));
+      if (!value || value.operationId !== operationId || value.target !== "primary" ||
+          !["not_found", "bootstrap_installed", "blocked", "busy", "operation_conflict", "outcome_unknown"].includes(value.status) ||
+          Object.keys(value).length !== (value.diagnostic === undefined ? 3 : 4) ||
+          (value.status === "bootstrap_installed" ? value.diagnostic !== "host_preconditions_pass" :
+            value.diagnostic !== undefined && (value.status !== "blocked" || value.diagnostic === "host_preconditions_pass")))
+        throw new Error("credential_diagnostic_receipt");
+      const { status, diagnostic } = remoteHostEnrollmentResultSchema.parse({
+        workspaceId: "mcp-access-stack-local-e3b4a051", operationId, status: value.status, diagnostic: value.diagnostic,
+      });
+      return { status, ...(diagnostic === undefined ? {} : { diagnostic }) };
     },
     async credentialKeyRequest(input, signal) {
       const value = JSON.parse(await exchange("primary", JSON.stringify({ ...input, target: "primary" }), signal));
@@ -316,6 +330,13 @@ export class RemoteHostEnrollmentService {
         if (primary.status !== "active" || auxiliary.status !== "active" ||
             primary.peerKeySha256 !== digest(auxiliary.publicKey!) || auxiliary.peerKeySha256 !== digest(primary.publicKey!))
           return result("blocked");
+        if (action === "diagnose_credentials") {
+          const consent = await ctx.credentialApproval();
+          if (consent !== input.operationId) return result(consent ? "operation_conflict" : "consent_required");
+          if (!ctx.credentialDiagnosticRequest) return result("unavailable");
+          return { workspaceId: input.workspaceId, operationId: input.operationId,
+            ...await ctx.credentialDiagnosticRequest(input.operationId, signal) };
+        }
         const observed = await ctx.credentialRequest("inspect_credentials", input.operationId, signal);
         if (observed !== "not_found") return result(observed);
         const dispatched = await ctx.credentialDispatched();

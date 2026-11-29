@@ -139,6 +139,37 @@ describe("independent swap grant", () => {
 
 describe("independent credential bootstrap", () => {
   const inventoryId = "70cf105c-8bfd-45af-9384-099203f03099";
+  it("diagnoses only with the original consent and active peers, without bootstrap dispatch", async () => {
+    let consent: string | undefined;
+    const request = jest.fn(async (target: string) => ({ status: "active" as const,
+      publicKey: target === "primary" ? primaryKey : auxiliaryKey,
+      peerKeySha256: target === "primary" ? hash(auxiliaryKey) : hash(primaryKey) }));
+    const reserve = jest.fn(async () => false);
+    const approveCredentials = jest.fn(async () => "blocked" as const);
+    const credentialRequest = jest.fn(async () => "not_found" as const);
+    const credentialDiagnosticRequest = jest.fn(async () => ({ status: "blocked" as const, diagnostic: "node_untrusted" as const }));
+    const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
+      approval: async () => inventoryId, approve: async () => "blocked" as const, reserve, request,
+      credentialApproval: async () => consent, credentialDispatched: async () => undefined,
+      approveCredentials, credentialRequest, credentialDiagnosticRequest,
+    }) });
+    const diagnostic = { ...input, action: "diagnose_credentials" as const };
+    expect((await service.execute(diagnostic)).status).toBe("consent_required");
+    consent = inventoryId;
+    expect((await service.execute(diagnostic)).status).toBe("operation_conflict");
+    expect(credentialDiagnosticRequest).not.toHaveBeenCalled();
+    consent = operationId;
+    expect(await service.execute(diagnostic)).toEqual({ workspaceId: input.workspaceId, operationId,
+      status: "blocked", diagnostic: "node_untrusted" });
+    expect(credentialDiagnosticRequest).toHaveBeenCalledTimes(1);
+    expect(credentialDiagnosticRequest).toHaveBeenCalledWith(operationId, undefined);
+    expect(credentialRequest).not.toHaveBeenCalled();
+    expect(reserve).not.toHaveBeenCalled();
+    expect(approveCredentials).not.toHaveBeenCalled();
+    expect(remoteHostEnrollmentResultSchema.safeParse({ workspaceId: input.workspaceId, operationId,
+      status: "blocked", diagnostic: "raw private detail" }).success).toBe(false);
+  });
+
   it("uses independent consent, preserves previous grants and reconciles a lost receipt", async () => {
     let consent: string | undefined;
     let dispatch: string | undefined;

@@ -126,6 +126,39 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 enrollment.validate(invalid)
 
+    def test_credential_diagnosis_is_bound_read_only_and_sanitized(self):
+        req = {"phase": "diagnose_credentials", "target": "primary", "operationId": ID}
+        self.assertEqual(enrollment.validate(req), req)
+        for invalid in ({**req, "target": "auxiliary"}, {**req, "operationId": "../escape"},
+                        {**req, "secret": "fixture"}, {**req, "command": "id"}, {**req, "artifacts": {}}):
+            with self.assertRaises(ValueError):
+                enrollment.validate(invalid)
+        subject = enrollment.Enrollment()
+        with patch.object(subject, "credential_bootstrap") as bootstrap, \
+             patch.object(enrollment, "credential_install_preflight") as diagnose, \
+             patch.object(enrollment, "publish") as publish, \
+             patch.object(enrollment, "credential_bootstrap_install") as install:
+            for status in ("operation_conflict", "blocked", "not_found", "outcome_unknown"):
+                bootstrap.return_value = subject.receipt(req, status)
+                self.assertEqual(subject.credential_diagnose(req), subject.receipt(req, status))
+            diagnose.assert_not_called()
+            bootstrap.return_value = subject.receipt(req, "bootstrap_installed")
+            for code, status in (("key_metadata_untrusted", "blocked"), ("host_preconditions_pass", "bootstrap_installed")):
+                diagnose.return_value = code
+                self.assertEqual(subject.credential_diagnose(req), subject.receipt(req, status, diagnostic=code))
+                bootstrap.assert_called_with({**req, "phase": "inspect_credentials"})
+            publish.assert_not_called()
+            install.assert_not_called()
+
+    def test_credential_preflight_reports_fixed_stage_without_exception_text(self):
+        with patch.object(enrollment, "trusted_directory", side_effect=ValueError("private detail")), \
+             patch.object(enrollment, "trusted_bytes") as read:
+            self.assertEqual(enrollment.credential_install_preflight(), "runtime_untrusted")
+            read.assert_not_called()
+        with patch.object(enrollment, "trusted_directory", side_effect=[None, ValueError("private detail")]), \
+             patch.object(enrollment.os, "walk", return_value=[]):
+            self.assertEqual(enrollment.credential_install_preflight(), "node_untrusted")
+
     def test_credential_bootstrap_preserves_inventory_and_never_redispatches(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
