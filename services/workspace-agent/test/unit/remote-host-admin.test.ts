@@ -31,7 +31,7 @@ describe("Remote host administration", () => {
       expect((await service.execute(input)).status).toBe("outcome_unknown");
     }
     const service = new RemoteHostAdminService({ platform: "linux", run: async () => JSON.stringify(success) });
-    expect(await service.execute({ ...input, action: "status" })).toEqual(success);
+    expect(await service.execute(remoteHostAdminInputSchema.parse({ ...input, action: "status" }))).toEqual(success);
   });
   it("binds read-only inventory to the expected host", async () => {
     const req = remoteHostAdminInputSchema.parse({ ...input, operation: "inventory", target: "primary", action: "inspect" });

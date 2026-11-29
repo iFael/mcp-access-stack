@@ -48,7 +48,7 @@ describe("remote host enrollment", () => {
   });
 
   it("enforces activation order and redacts public keys", async () => {
-    const request = jest.fn(async (target: string, phase: string) => {
+    const request = jest.fn(async (target: string, phase: string, _operationId: string, _peerKey?: string, _signal?: AbortSignal) => {
       if (phase !== "inspect") return { status: "active" as const, publicKey: auxiliaryKey, peerKeySha256: hash(primaryKey) };
       return { status: "prepared" as const, publicKey: target === "primary" ? primaryKey : auxiliaryKey };
     });
