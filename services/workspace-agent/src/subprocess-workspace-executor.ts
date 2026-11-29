@@ -80,6 +80,10 @@ export class SubprocessWorkspaceExecutor implements WorkspaceExecutor, GitReposi
     return this.fallback?.oracleAdmin?.(...args) ?? Promise.reject(this.notImplemented("oracleAdmin"));
   }
 
+  remoteHostAdmin(...args: Parameters<NonNullable<WorkspaceExecutor["remoteHostAdmin"]>>) {
+    return this.fallback?.remoteHostAdmin?.(...args) ?? Promise.reject(this.notImplemented("remoteHostAdmin"));
+  }
+
   credentialServiceProvision(...args: Parameters<NonNullable<WorkspaceExecutor["credentialServiceProvision"]>>) {
     return this.fallback?.credentialServiceProvision?.(...args) ?? Promise.reject(this.notImplemented("credentialServiceProvision"));
   }

@@ -1,0 +1,14 @@
+[Unit]
+Description=MCP V3 protected remote host administration socket
+
+[Socket]
+ListenStream=/run/mcp-v3-remote-host-admin.sock
+SocketUser=root
+SocketGroup=mcp-access-stack
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

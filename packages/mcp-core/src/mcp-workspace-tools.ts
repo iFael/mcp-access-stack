@@ -94,6 +94,7 @@ import { oracleDiskAuditInputSchema, oracleDiskAuditResultSchema, oracleDiskAudi
 import { oracleAptMaintenanceInputSchema, oracleAptMaintenanceResultSchema } from "./oracle-apt-contracts.js";
 import { credentialServiceProvisionInputSchema, credentialServiceProvisionResultSchema } from "./credential-service-provision-contracts.js";
 import { oracleAdminInputSchema, oracleAdminResultSchema } from "./oracle-admin-contracts.js";
+import { remoteHostAdminInputSchema, remoteHostAdminResultSchema } from "./remote-host-admin-contracts.js";
 import { workspaceDependencyInstallInputSchema } from "./dependency-install-contracts.js";
 import { mcpUpdateInputSchema, mcpUpdatePublishedInputSchema, mcpUpdateResultSchema, mcpFluxoInputSchema, mcpFluxoResultSchema } from "./mcp-update-contracts.js";
 import { PROGRESS_CARD_URI } from "./mcp-browser-tools.js";
@@ -287,6 +288,7 @@ const BASE_WORKSPACE_TOOL_NAMES = [
   "oracle_disk_audit_provision",
   "oracle_credential_service_provision",
   "oracle_admin",
+  "remote_host_admin",
   "oracle_apt_maintenance",
   "workspace_install_dependencies",
   "service_start",
@@ -1723,6 +1725,35 @@ export function registerWorkspaceTools(
           await withToolOperationContext(options.operationContextFactory, extra, MAX_SYNCHRONOUS_OPERATION_TIMEOUT_MS,
             context => executor.oracleAdmin!(parsed, context)));
         return { content: [{ type: "text", text: "Oracle administration: " + structuredContent.status }], structuredContent };
+      } catch (error) { return toolError(error); }
+    });
+  }
+
+  if (shouldInclude("remote_host_admin", include)) {
+    server.registerTool("remote_host_admin", {
+      title: "Inspect or administer an independently enrolled remote host",
+      description: "Owner-only protected host channel, independent of OCI Run Command. Inventory on primary or auxiliary; fixed ensure_swap_4g on auxiliary only. Requires independently enrolled broker, pinned SSH host key and dedicated restricted account. Inspect first, then submit once and reconcile status with the same operationId. Never replay or migrate an uncertain OCI operation automatically. No arbitrary commands, host addresses, credentials, paths or privilege enrollment.",
+      inputSchema: z.strictObject({
+        workspaceId: z.literal("mcp-access-stack"),
+        target: z.enum(["primary", "auxiliary"]),
+        operation: z.enum(["inventory", "ensure_swap_4g"]),
+        action: z.enum(["inspect", "submit", "status"]),
+        operationId: remoteHostAdminInputSchema.options[0].shape.operationId,
+      }),
+      outputSchema: remoteHostAdminResultSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      _meta: meta,
+    }, async (input, extra) => {
+      const authError = validateAuthentication(options, extra.authInfo);
+      if (authError) return authError;
+      try {
+        if (!options.authenticatedOwner) throw new AppErrorClass("PERMISSION_DENIED", "Authenticated owner is required for remote host administration.");
+        if (!executor.remoteHostAdmin) throw new AppErrorClass("CAPABILITY_UNSUPPORTED", "Remote host administration is unavailable.");
+        const parsed = remoteHostAdminInputSchema.parse(input);
+        const structuredContent = remoteHostAdminResultSchema.parse(
+          await withToolOperationContext(options.operationContextFactory, extra, MAX_SYNCHRONOUS_OPERATION_TIMEOUT_MS,
+            context => executor.remoteHostAdmin!(parsed, context)));
+        return { content: [{ type: "text", text: "Remote host administration: " + structuredContent.status }], structuredContent };
       } catch (error) { return toolError(error); }
     });
   }
@@ -4368,6 +4399,7 @@ export const relayOperationToToolName: Record<RelayOperation, WorkspaceToolName>
   oracleDiskAuditProvision: "oracle_disk_audit_provision",
   credentialServiceProvision: "oracle_credential_service_provision",
   oracleAdmin: "oracle_admin",
+  remoteHostAdmin: "remote_host_admin",
   oracleAptMaintenance: "oracle_apt_maintenance",
   workspaceInstallDependencies: "workspace_install_dependencies",
   oracleReleaseAdvance:"release_orchestrator",

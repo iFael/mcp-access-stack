@@ -596,6 +596,9 @@ jobs:
           bash -n deploy/linux/Install-McpV3AptMaintenancePolicy.sh
           python3 -I -B tooling/oracle-apt-maintenance.test.py
           python3 -I -B tooling/oracle-host-admin.test.py
+          python3 -I -B tooling/remote-host-admin.test.py
+          bash -n deploy/linux/Install-McpV3RemoteHostAdmin.sh
+          sh -n deploy/linux/mcp-v3-remote-host-admin-shell
           python3 -I -B tooling/oracle-admin-issuer.test.py
           python3 -I -B tooling/credential-service-dispatcher.test.py
           bash -n deploy/linux/Install-McpV3CredentialQualificationBootstrap.sh
@@ -798,6 +801,9 @@ jobs:
           bash -n deploy/linux/Install-McpV3AptMaintenancePolicy.sh
           python3 -I -B tooling/oracle-apt-maintenance.test.py
           python3 -I -B tooling/oracle-host-admin.test.py
+          python3 -I -B tooling/remote-host-admin.test.py
+          bash -n deploy/linux/Install-McpV3RemoteHostAdmin.sh
+          sh -n deploy/linux/mcp-v3-remote-host-admin-shell
           python3 -I -B tooling/oracle-admin-issuer.test.py
           python3 -I -B tooling/credential-service-dispatcher.test.py
           bash -n deploy/linux/Install-McpV3CredentialQualificationBootstrap.sh

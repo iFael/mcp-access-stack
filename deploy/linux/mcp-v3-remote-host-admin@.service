@@ -1,0 +1,27 @@
+[Unit]
+Description=MCP V3 independently enrolled host administration broker
+
+[Service]
+Type=simple
+User=mcp-v3-host-admin
+Group=mcp-v3-host-admin
+WorkingDirectory=/
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/mcp-v3-remote-host-admin.py broker
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=42s
+TimeoutStopSec=3s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

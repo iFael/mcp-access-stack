@@ -1,0 +1,2 @@
+# The separately enrolled auxiliary identity has one fixed desired-state operation.
+mcp-v3-host-admin ALL=(root) NOPASSWD: NOSETENV: /usr/bin/python3 -I /usr/local/libexec/mcp-v3-oracle-admin.py ensure-swap-4g

@@ -1,0 +1,6 @@
+#!/bin/sh
+# The auxiliary service account has no interactive or general command shell.
+set -eu
+[ "$#" -eq 2 ] && [ "$1" = "-c" ] &&
+  [ "$2" = "/usr/bin/python3 -I -B /usr/local/libexec/mcp-v3-remote-host-admin.py endpoint" ] || exit 126
+exec /usr/bin/python3 -I -B /usr/local/libexec/mcp-v3-remote-host-admin.py endpoint
