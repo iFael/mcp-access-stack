@@ -62,6 +62,16 @@ describe("remote host enrollment", () => {
     expect(request).toHaveBeenCalledWith("auxiliary", "activate", operationId, primaryKey, undefined);
   });
 
+  it("rejects an activation receipt bound to a different peer", async () => {
+    const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
+      approval: async () => operationId, reserve: async () => true, approve: async () => false,
+      request: async (target, phase) => phase === "inspect"
+        ? { status: "prepared", publicKey: target === "primary" ? primaryKey : auxiliaryKey }
+        : { status: "active", publicKey: auxiliaryKey, peerKeySha256: hash(auxiliaryKey) },
+    }) });
+    expect((await service.execute({ ...input, action: "activate_auxiliary" })).status).toBe("operation_conflict");
+  });
+
   it("requires matching peer bindings before reporting both hosts active", async () => {
     const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
       approval: async () => operationId, reserve: async () => false, approve: async () => false,

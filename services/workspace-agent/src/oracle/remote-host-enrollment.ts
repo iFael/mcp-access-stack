@@ -184,6 +184,8 @@ export class RemoteHostEnrollmentService {
       // A durable local dispatch marker also covers loss before the root receipt exists.
       if (!await ctx.reserve(action, input.operationId)) return result("outcome_unknown", { [target]: current.status });
       const receipt = await ctx.request(target, phase, input.operationId, peerKey, signal);
+      if (phase === "activate" && receipt.status === "active" && receipt.peerKeySha256 !== digest(peerKey!))
+        return result("operation_conflict", { [target]: receipt.status });
       return result(receipt.status, { [target]: receipt.status });
     } catch {
       return result(action === "inspect" ? "unavailable" : "outcome_unknown");
