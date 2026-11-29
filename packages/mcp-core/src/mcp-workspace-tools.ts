@@ -95,6 +95,7 @@ import { oracleAptMaintenanceInputSchema, oracleAptMaintenanceResultSchema } fro
 import { credentialServiceProvisionInputSchema, credentialServiceProvisionResultSchema } from "./credential-service-provision-contracts.js";
 import { oracleAdminInputSchema, oracleAdminResultSchema } from "./oracle-admin-contracts.js";
 import { remoteHostAdminInputSchema, remoteHostAdminResultSchema } from "./remote-host-admin-contracts.js";
+import { remoteHostEnrollmentInputSchema, remoteHostEnrollmentResultSchema } from "./remote-host-enrollment-contracts.js";
 import { workspaceDependencyInstallInputSchema } from "./dependency-install-contracts.js";
 import { mcpUpdateInputSchema, mcpUpdatePublishedInputSchema, mcpUpdateResultSchema, mcpFluxoInputSchema, mcpFluxoResultSchema } from "./mcp-update-contracts.js";
 import { PROGRESS_CARD_URI } from "./mcp-browser-tools.js";
@@ -289,6 +290,7 @@ const BASE_WORKSPACE_TOOL_NAMES = [
   "oracle_credential_service_provision",
   "oracle_admin",
   "remote_host_admin",
+  "remote_host_enrollment",
   "oracle_apt_maintenance",
   "workspace_install_dependencies",
   "service_start",
@@ -1725,6 +1727,29 @@ export function registerWorkspaceTools(
           await withToolOperationContext(options.operationContextFactory, extra, MAX_SYNCHRONOUS_OPERATION_TIMEOUT_MS,
             context => executor.oracleAdmin!(parsed, context)));
         return { content: [{ type: "text", text: "Oracle administration: " + structuredContent.status }], structuredContent };
+      } catch (error) { return toolError(error); }
+    });
+  }
+
+  if (shouldInclude("remote_host_enrollment", include)) {
+    server.registerTool("remote_host_enrollment", {
+      title: "Enroll the fixed Oracle inventory channel from the owner companion",
+      description: "Owner-only independent Windows companion enrollment. Inspect, authorize using local consent, prepare primary and auxiliary, activate auxiliary then primary, and reconcile status with the same operationId. Uses only the existing pinned owner SSH identity and fixed verified artifacts. No arbitrary commands, keys, paths, targets or swap grant. Never automatically redispatch an uncertain step.",
+      inputSchema: remoteHostEnrollmentInputSchema,
+      outputSchema: remoteHostEnrollmentResultSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      _meta: meta,
+    }, async (input, extra) => {
+      const authError = validateAuthentication(options, extra.authInfo);
+      if (authError) return authError;
+      try {
+        if (!options.authenticatedOwner) throw new AppErrorClass("PERMISSION_DENIED", "Authenticated owner is required for host enrollment.");
+        if (!executor.remoteHostEnrollment) throw new AppErrorClass("CAPABILITY_UNSUPPORTED", "Host enrollment is unavailable.");
+        const parsed = remoteHostEnrollmentInputSchema.parse(input);
+        const structuredContent = remoteHostEnrollmentResultSchema.parse(
+          await withToolOperationContext(options.operationContextFactory, extra, MAX_SYNCHRONOUS_OPERATION_TIMEOUT_MS,
+            context => executor.remoteHostEnrollment!(parsed, context)));
+        return { content: [{ type: "text", text: "Remote host enrollment: " + structuredContent.status }], structuredContent };
       } catch (error) { return toolError(error); }
     });
   }
@@ -4400,6 +4425,7 @@ export const relayOperationToToolName: Record<RelayOperation, WorkspaceToolName>
   credentialServiceProvision: "oracle_credential_service_provision",
   oracleAdmin: "oracle_admin",
   remoteHostAdmin: "remote_host_admin",
+  remoteHostEnrollment: "remote_host_enrollment",
   oracleAptMaintenance: "oracle_apt_maintenance",
   workspaceInstallDependencies: "workspace_install_dependencies",
   oracleReleaseAdvance:"release_orchestrator",

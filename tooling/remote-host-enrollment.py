@@ -1,0 +1,281 @@
+#!/usr/bin/python3
+"""Fixed owner-SSH enrollment capsule, executed only from a verified companion.
+
+This deployment-specific capsule stages exact release bytes, never arbitrary
+files or commands. It does not install a general root shell.
+"""
+import base64
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+HOSTS = {
+    "primary": ("mcp-access-stack", "ocid1.instance.oc1.sa-saopaulo-1.antxeljrlxbvmxicyznuewg2r7ians7gdgkt6z6tijvjhtmkqoxbb5c5wjja", "10.0.0.137"),
+    "auxiliary": ("mcp-access-stack-free-2", "ocid1.instance.oc1.sa-saopaulo-1.antxeljrlxbvmxica7iotvhxgndlcnt3nvll6iszcnq4dokh7a4kchvtyc5a", "10.0.0.144"),
+}
+PINS = {
+    "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "e004a088a6f421c2bf6983ec880769316b8d3749ca74ccc74d756c4d80cfdfaf",
+    "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
+    "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
+    "deploy/linux/mcp-v3-remote-host-admin-shell": "535e93bb4b1c00209f86967e5e1358cb62eed15a239ed9cdc4ec784f03d330b4",
+    "deploy/linux/mcp-v3-remote-host-admin.sudoers": "4b90929c2492618a0c5784d357fd7e626f4f67e7dbb17df48f488d7e44994708",
+    "tooling/remote-host-admin.py": "b25f1637042f9b3ed93ea87ff1c1e6c94bf682f5f5731ed35396c0684916703d",
+}
+ROOT = Path("/opt/mcp-access-stack/remote-host-admin/enrollment")
+STATE = Path("/var/lib/mcp-v3-remote-host-enrollment")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C", "HOME": "/root"}
+MAX_INPUT = 131072
+
+def public_key(value):
+    if not isinstance(value, str) or len(value) > 256:
+        raise ValueError("invalid_public_key")
+    parts = value.split(" ")
+    if len(parts) != 2 or parts[0] != "ssh-ed25519":
+        raise ValueError("invalid_public_key")
+    key = base64.b64decode(parts[1], validate=True)
+    prefix = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
+    if not key.startswith(prefix) or len(key) != len(prefix) + 32:
+        raise ValueError("invalid_public_key")
+    return value
+
+def unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate_field")
+        value[key] = item
+    return value
+
+def validate(request):
+    if not isinstance(request, dict):
+        raise ValueError("invalid_request")
+    phase = request.get("phase")
+    fields = {"phase", "target", "operationId"}
+    if phase in ("prepare", "activate"):
+        fields.add("artifacts")
+    if phase == "activate":
+        fields.add("peerKey")
+    if (set(request) != fields or phase not in ("inspect", "prepare", "activate")
+            or not isinstance(request["target"], str) or request["target"] not in HOSTS
+            or not isinstance(request["operationId"], str) or not UUID.fullmatch(request["operationId"])):
+        raise ValueError("invalid_request")
+    if phase != "inspect":
+        artifacts = request["artifacts"]
+        if not isinstance(artifacts, dict) or set(artifacts) != set(PINS):
+            raise ValueError("invalid_artifacts")
+        for path, pin in PINS.items():
+            if not isinstance(artifacts[path], str) or len(artifacts[path]) > MAX_INPUT:
+                raise ValueError("invalid_artifact")
+            data = base64.b64decode(artifacts[path], validate=True)
+            if hashlib.sha256(data).hexdigest() != pin:
+                raise ValueError("artifact_mismatch")
+    if phase == "activate":
+        public_key(request["peerKey"])
+    return request
+
+def verify_host(target):
+    hostname, instance, _ = HOSTS[target]
+    if socket.gethostname() != hostname:
+        raise ValueError("wrong_host")
+    request = urllib.request.Request("http://169.254.169.254/opc/v2/instance/",
+                                     headers={"Authorization": "Bearer Oracle"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5) as response:
+        data = response.read(65537)
+    if len(data) > 65536 or json.loads(data).get("id") != instance:
+        raise ValueError("wrong_instance")
+
+def trusted_directory(path, create=False):
+    for parent in reversed((path, *path.parents)):
+        if not parent.exists() and not parent.is_symlink() and create:
+            parent.mkdir(mode=0o755)
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("untrusted_directory")
+
+def trusted_bytes(path, limit=MAX_INPUT):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+            or info.st_mode & 0o022 or info.st_size > limit):
+        raise ValueError("untrusted_file")
+    return path.read_bytes()
+
+def publish(path, data):
+    trusted_directory(path.parent, create=True)
+    if path.exists() or path.is_symlink():
+        if trusted_bytes(path) != data:
+            raise ValueError("existing_file_drift")
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".enrollment-", delete=False) as stage:
+        temp = Path(stage.name)
+        try:
+            stage.write(data)
+            stage.flush()
+            os.fsync(stage.fileno())
+            os.link(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    if trusted_bytes(path) != data:
+        raise ValueError("publication_mismatch")
+
+def stage(request):
+    for name in PINS:
+        publish(ROOT / name, base64.b64decode(request["artifacts"][name], validate=True))
+    if request["phase"] == "activate":
+        target = request["target"]
+        if target == "primary":
+            publish(ROOT / "auxiliary-address", (HOSTS["auxiliary"][2] + "\n").encode())
+            publish(ROOT / "auxiliary-host.pub", (request["peerKey"] + "\n").encode())
+        else:
+            publish(ROOT / "primary-address", (HOSTS["primary"][2] + "\n").encode())
+            publish(ROOT / "client.pub", (request["peerKey"] + "\n").encode())
+            # This first enrollment only establishes inventory. The swap
+            # grant is a separate, independently reconciled operation.
+            if (ROOT / "swap-operation.json").exists() or (ROOT / "swap-operation.json").is_symlink():
+                raise ValueError("unexpected_swap_grant")
+
+def run_installer(phase):
+    path = ROOT / "deploy/linux/Install-McpV3RemoteHostAdmin.sh"
+    if hashlib.sha256(trusted_bytes(path)).hexdigest() != PINS["deploy/linux/Install-McpV3RemoteHostAdmin.sh"]:
+        raise ValueError("installer_mismatch")
+    result = subprocess.run(["/bin/bash", str(path), phase], cwd="/", env=ENV,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=30, check=True)
+    if len(result.stdout) > 1024:
+        raise ValueError("invalid_installer_receipt")
+    return json.loads(result.stdout)
+
+class Enrollment:
+    def __init__(self, state=STATE, stage_files=stage, install=run_installer):
+        self.state, self.stage_files, self.install = state, stage_files, install
+        self.path = state / "receipt.json"
+
+    def save(self, value):
+        with tempfile.NamedTemporaryFile(dir=self.state, prefix=".receipt-", delete=False) as stage_file:
+            path = Path(stage_file.name)
+            try:
+                stage_file.write(json.dumps(value, separators=(",", ":")).encode())
+                stage_file.flush()
+                os.fsync(stage_file.fileno())
+                os.replace(path, self.path)
+            finally:
+                path.unlink(missing_ok=True)
+        directory = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def receipt(self, request, status, **fields):
+        return {"operationId": request["operationId"], "target": request["target"], "status": status, **fields}
+
+    def execute(self, request):
+        validate(request)
+        phase = request["phase"]
+        # Status does not create any state.
+        if not self.state.exists() and not self.state.is_symlink():
+            if phase == "inspect":
+                return self.receipt(request, "not_found")
+            if phase != "prepare":
+                return self.receipt(request, "blocked")
+            trusted_directory(self.state.parent)
+            self.state.mkdir(mode=0o700)
+        trusted_directory(self.state)
+        if stat.S_IMODE(self.state.lstat().st_mode) != 0o700:
+            raise ValueError("untrusted_state")
+        if phase == "inspect" and not (self.state / "lock").exists():
+            return self.receipt(request, "not_found")
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        if phase != "inspect":
+            flags |= os.O_CREAT
+        fd = os.open(self.state / "lock", flags, 0o600)
+        with os.fdopen(fd, "r+b") as lock:
+            info = os.fstat(lock.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+                raise ValueError("untrusted_lock")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return self.receipt(request, "busy")
+            return self.locked(request)
+
+    def locked(self, request):
+        phase = request["phase"]
+        binding = {"operationId": request["operationId"], "target": request["target"]}
+        old = None
+        if self.path.exists() or self.path.is_symlink():
+            old = json.loads(trusted_bytes(self.path, 2048))
+            if not isinstance(old, dict) or old.get("target") != request["target"]:
+                raise ValueError("invalid_receipt")
+            if old.get("operationId") != request["operationId"]:
+                return self.receipt(request, "operation_conflict")
+            state = old.get("status")
+            if state in ("preparing", "activating"):
+                return self.receipt(request, "outcome_unknown")
+            if state not in ("prepared", "active"):
+                raise ValueError("invalid_receipt")
+            public_key(old.get("publicKey"))
+            expected = set(binding) | {"status", "publicKey"}
+            if state == "active":
+                expected.add("peerKeySha256")
+                digest = old.get("peerKeySha256")
+                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    raise ValueError("invalid_receipt")
+                if phase == "activate" and hashlib.sha256(request["peerKey"].encode()).hexdigest() != digest:
+                    return self.receipt(request, "operation_conflict")
+            if set(old) != expected:
+                raise ValueError("invalid_receipt")
+            if phase in ("inspect", "prepare") or state == "active":
+                return old
+        elif phase != "prepare":
+            return self.receipt(request, "not_found" if phase == "inspect" else "blocked")
+        self.save({**binding, "status": "preparing" if phase == "prepare" else "activating"})
+        try:
+            self.stage_files(request)
+            result = self.install(phase)
+            role = HOSTS[request["target"]][0]
+            if phase == "prepare":
+                if set(result) != {"status", "role", "publicKey"} or result["status"] != "prepared" or result["role"] != role:
+                    raise ValueError("invalid_prepare_receipt")
+                value = self.receipt(request, "prepared", publicKey=public_key(result["publicKey"]))
+            else:
+                if result != {"status": "installed", "capability": "remote_host_admin", "role": role}:
+                    raise ValueError("invalid_activate_receipt")
+                value = self.receipt(request, "active", publicKey=old["publicKey"],
+                                     peerKeySha256=hashlib.sha256(request["peerKey"].encode()).hexdigest())
+            self.save(value)
+            return value
+        except Exception:
+            return self.receipt(request, "outcome_unknown")
+
+def main():
+    try:
+        if os.geteuid() != 0 or sys.argv[1:]:
+            raise ValueError("invalid_authority")
+        raw = sys.stdin.buffer.read(MAX_INPUT + 1)
+        if len(raw) > MAX_INPUT:
+            raise ValueError("input_too_large")
+        request = validate(json.loads(raw, object_pairs_hook=unique_object))
+        verify_host(request["target"])
+        print(json.dumps(Enrollment().execute(request), separators=(",", ":")))
+        return 0
+    except Exception:
+        print('{"status":"outcome_unknown"}')
+        return 1
+
+if __name__ == "__main__":
+    sys.exit(main())

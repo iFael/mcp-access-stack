@@ -3,3 +3,5 @@ config/linux-* text eol=lf
 tooling/credential-service-dispatcher.py text eol=lf
 tooling/oracle-admin-issuer.py text eol=lf
 tooling/oracle-host-admin.py text eol=lf
+tooling/remote-host-admin.py text eol=lf
+tooling/remote-host-enrollment.py text eol=lf
