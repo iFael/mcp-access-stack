@@ -137,6 +137,60 @@ describe("independent swap grant", () => {
   });
 });
 
+describe("independent credential bootstrap", () => {
+  const inventoryId = "70cf105c-8bfd-45af-9384-099203f03099";
+  it("uses independent consent, preserves previous grants and reconciles a lost receipt", async () => {
+    let consent: string | undefined;
+    let dispatch: string | undefined;
+    let installed = false;
+    const request = jest.fn(async (target: string) => ({ status: "active" as const,
+      publicKey: target === "primary" ? primaryKey : auxiliaryKey,
+      peerKeySha256: target === "primary" ? hash(auxiliaryKey) : hash(primaryKey) }));
+    const approveCredentials = jest.fn(async (id: string) => { consent = id; return "authorized" as const; });
+    const credentialRequest = jest.fn(async (phase: "inspect_credentials" | "bootstrap_credentials") => {
+      if (phase === "inspect_credentials") return installed ? "bootstrap_installed" as const : "not_found" as const;
+      throw new Error("lost receipt");
+    });
+    const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
+      approval: async () => inventoryId, approve: async () => "blocked" as const,
+      reserve: async (name, id) => {
+        expect(name).toBe("credentials-dispatch");
+        if (dispatch) return false;
+        dispatch = id;
+        return true;
+      },
+      request, credentialApproval: async () => consent, credentialDispatched: async () => dispatch,
+      approveCredentials, credentialRequest,
+    }) });
+    expect((await service.execute({ ...input, action: "bootstrap_credentials" })).status).toBe("consent_required");
+    expect(approveCredentials).not.toHaveBeenCalled();
+    expect((await service.execute({ ...input, action: "authorize_credentials" })).status).toBe("authorized");
+    expect((await service.execute({ ...input, action: "bootstrap_credentials" })).status).toBe("outcome_unknown");
+    expect((await service.execute({ ...input, action: "status_credentials" })).status).toBe("outcome_unknown");
+    expect((await service.execute({ ...input, action: "bootstrap_credentials" })).status).toBe("outcome_unknown");
+    expect((await service.execute({ ...input, operationId: inventoryId, action: "bootstrap_credentials" })).status).toBe("operation_conflict");
+    installed = true;
+    expect((await service.execute({ ...input, action: "status_credentials" })).status).toBe("bootstrap_installed");
+    expect(credentialRequest.mock.calls.filter(call => call[0] === "bootstrap_credentials")).toHaveLength(1);
+    expect((await service.execute({ ...input, operationId: inventoryId, action: "inspect" })).status).toBe("authorized");
+  });
+
+  it("does not authorize a bootstrap without active inventory peer bindings", async () => {
+    const approveCredentials = jest.fn(async () => "authorized" as const);
+    const credentialRequest = jest.fn(async () => "not_found" as const);
+    const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
+      approval: async () => inventoryId, approve: async () => "blocked" as const, reserve: async () => true,
+      request: async () => ({ status: "prepared" as const, publicKey: primaryKey }),
+      credentialApproval: async () => operationId, credentialDispatched: async () => undefined,
+      approveCredentials, credentialRequest,
+    }) });
+    expect((await service.execute({ ...input, action: "authorize_credentials" })).status).toBe("blocked");
+    expect((await service.execute({ ...input, action: "bootstrap_credentials" })).status).toBe("blocked");
+    expect(approveCredentials).not.toHaveBeenCalled();
+    expect(credentialRequest).not.toHaveBeenCalled();
+  });
+});
+
 describe("remote host enrollment", () => {
   it("rejects arbitrary input and only exposes bound typed operations", () => {
     for (const invalid of [{ ...input, command: "id" }, { ...input, host: "other" }, { ...input, action: "submit" },

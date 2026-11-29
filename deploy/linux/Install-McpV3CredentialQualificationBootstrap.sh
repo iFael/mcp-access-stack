@@ -31,10 +31,11 @@ check() {
 trusted "$root"
 config=/etc/mcp-access-stack/credentials
 trusted "$config"
-for name in qualification.env qualification-hmac; do
-  trusted "$config/$name"
-  [[ -f "$config/$name" && "$(stat -c %a -- "$config/$name")" == 600 ]] || fail
-done
+# Installing the fixed provisioning socket does not enroll secrets or
+# start the qualification service. The root helper separately requires
+# the protected configuration and immutable runtime before install/start.
+[[ -d "$config" ]] || fail
+check "$root/services/mcp-gateway/dist/credentials/qualification-service-cli.js" 0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3
 sources=(
   "$root/deploy/linux/mcp-v3-root-credential-qualification"
   "$root/tooling/credential-service-dispatcher.py"

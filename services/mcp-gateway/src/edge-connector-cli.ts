@@ -149,7 +149,7 @@ async function main(): Promise<void> {
     browserPool = await ScopedBrowserWorkerPool.create({
       releaseRoot: runtime.releaseRoot,
       stateRoot: path.join(runtime.runtimeRoot, "remote-browser"),
-      ...(process.env.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" ? { ownerInputOrigin: runtime.edgeBaseUrl.origin } : {}),
+      ownerInputOrigin: runtime.edgeBaseUrl.origin,
       nodePath: process.execPath,
       headless: true,
       log: writeLog,
@@ -171,7 +171,7 @@ async function main(): Promise<void> {
   });
   const catalogMetadata = getMcpServerCatalogMetadata(identityServer);
   const gateway = createGatewayApplication(gatewayConfig, {
-    ...(process.env.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" ? { credentialQualificationRelay: credentialQualificationRelay() } : {}),
+    credentialQualificationRelay: credentialQualificationRelay(),
     workspaceExecutor,
     sourceControlExecutor,
     companionRepositoryBinder: repositories,

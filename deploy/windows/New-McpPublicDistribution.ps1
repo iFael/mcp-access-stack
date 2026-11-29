@@ -140,6 +140,8 @@ New-Item -ItemType Directory -Force -Path $releaseTargetParent | Out-Null
 Copy-Item -LiteralPath $releaseSource -Destination $releaseTargetParent -Recurse
 $releaseTarget = Join-Path $releaseTargetParent $ReleaseId
 # Exact, pinned host enrollment artifacts consumed by the owner companion.
+& node (Join-Path $root 'tooling/release/build-credential-qualification-runtime.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Pinned credential qualification runtime build failed.' }
 foreach ($relative in @(
     'tooling\remote-host-enrollment.py',
     'tooling\remote-host-admin.py',
@@ -147,7 +149,14 @@ foreach ($relative in @(
     'deploy\linux\mcp-v3-remote-host-admin.socket',
     'deploy\linux\mcp-v3-remote-host-admin@.service',
     'deploy\linux\mcp-v3-remote-host-admin-shell',
-    'deploy\linux\mcp-v3-remote-host-admin.sudoers'
+    'deploy\linux\mcp-v3-remote-host-admin.sudoers',
+    'deploy\linux\Install-McpV3CredentialQualificationBootstrap.sh',
+    'deploy\linux\mcp-v3-root-credential-qualification',
+    'tooling\credential-service-dispatcher.py',
+    'deploy\linux\mcp-v3-credential-provision.socket',
+    'deploy\linux\mcp-v3-credential-provision@.service',
+    'deploy\linux\mcp-v3-credential-qualification.service',
+    'services\mcp-gateway\dist\credentials\qualification-runtime.js'
 )) {
     $source = Join-Path $root $relative
     $target = Join-Path $releaseTarget $relative

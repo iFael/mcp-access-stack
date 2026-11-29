@@ -31,13 +31,20 @@ internal static class McpCredentialBrokerProgram
                 if (args.Length != 4 || values.Count != 2 || !Regex.IsMatch(Require(values, "operation-id"),
                     @"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
                     RegexOptions.CultureInvariant)) return 2;
-                return RunHostEnrollmentConsent(Require(values, "operation-id"), false);
+                return RunHostEnrollmentConsent(Require(values, "operation-id"), "inventory");
             }
             if (String.Equals(mode, "approve-host-swap", StringComparison.Ordinal))
             {
                 if (args.Length != 4 || values.Count != 2 ||
                     Require(values, "operation-id") != "f66b469e-efcc-4c7b-831a-7c1975c711f3") return 2;
-                return RunHostEnrollmentConsent(Require(values, "operation-id"), true);
+                return RunHostEnrollmentConsent(Require(values, "operation-id"), "swap");
+            }
+            if (String.Equals(mode, "approve-host-credentials", StringComparison.Ordinal))
+            {
+                if (args.Length != 4 || values.Count != 2 || !Regex.IsMatch(Require(values, "operation-id"),
+                    @"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                    RegexOptions.CultureInvariant)) return 2;
+                return RunHostEnrollmentConsent(Require(values, "operation-id"), "credentials");
             }
             if (String.Equals(mode, "read", StringComparison.OrdinalIgnoreCase))
             {
@@ -64,7 +71,7 @@ internal static class McpCredentialBrokerProgram
         }
     }
 
-    private static int RunHostEnrollmentConsent(string operationId, bool swap)
+    private static int RunHostEnrollmentConsent(string operationId, string scope)
     {
         // OS-owned mutex is released even on termination or companion reload.
         // Never use the durable operation reservation as a permanent dialog lock.
@@ -91,7 +98,10 @@ internal static class McpCredentialBrokerProgram
                     }
                 }
                 return MessageBox.Show(
-                    (swap
+                    (scope == "credentials"
+                        ? "Autorizar SOMENTE o bootstrap protegido do servico de qualificacao de credenciais sinteticas na VM principal mcp-access-stack?\n\n" +
+                          "Instala os artefatos verificados e o socket restrito; autoriza a chave HMAC exclusiva gerada na VM e entregue cifrada ao Edge para qualificacao sintetica. Nao concede acesso a credenciais reais nem comandos arbitrarios.\n\n"
+                        : scope == "swap"
                         ? "Autorizar SOMENTE a concessao para configurar 4 GiB de swap na VM auxiliar mcp-access-stack-free-2?\n\n" +
                           "A concessao nao executa o swap. Nao permite comandos arbitrarios nem acesso root geral. A operacao OCI anterior deve ser reconciliada antes da execucao.\n\n"
                         : "Autorizar a instalacao do canal restrito de inventario nas duas VMs Oracle do MCP V3?\n\n" +

@@ -3,6 +3,8 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -18,6 +20,14 @@ OTHER = "f66b469e-efcc-4c7b-831a-7c1975c711f3"
 def key(byte):
     return "ssh-ed25519 " + base64.b64encode(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + byte * 32).decode()
 ARTIFACTS = {name: base64.b64encode((ROOT / name).read_bytes()).decode() for name in enrollment.PINS}
+# The Linux assurance lane intentionally has no npm dependencies. Exercise the
+# capsule with a synthetic runtime pin here; the release builder separately
+# verifies the actual bundled runtime against its immutable production digest.
+RUNTIME_FIXTURE = b"synthetic qualification runtime"
+CREDENTIAL_ARTIFACTS = {
+    name: base64.b64encode(RUNTIME_FIXTURE if name == enrollment.CREDENTIAL_RUNTIME else (ROOT / name).read_bytes()).decode()
+    for name in enrollment.CREDENTIAL_PINS
+}
 
 def request(phase="prepare", operation_id=ID, target="primary", peer=key(b"y")):
     value = {"phase": phase, "target": target, "operationId": operation_id}
@@ -103,6 +113,120 @@ class Tests(unittest.TestCase):
                 sudoers.unlink()
                 self.assertEqual(subject.swap_grant(req)["status"], "outcome_unknown")
                 self.assertEqual(calls, ["activate"])
+
+    def test_credential_bootstrap_rejects_arbitrary_targets_payloads_and_secrets(self):
+        req = {"phase": "bootstrap_credentials", "target": "primary", "operationId": ID,
+               "artifacts": CREDENTIAL_ARTIFACTS}
+        with patch.dict(enrollment.CREDENTIAL_PINS, {enrollment.CREDENTIAL_RUNTIME: hashlib.sha256(RUNTIME_FIXTURE).hexdigest()}):
+            self.assertEqual(enrollment.validate(req), req)
+        for invalid in ({**req, "target": "auxiliary"}, {**req, "operationId": "../escape"},
+                        {**req, "secret": "fixture"}, {**req, "command": "id"},
+                        {**req, "artifacts": {**req["artifacts"], "../escape": "eA=="}},
+                        {**req, "artifacts": {**req["artifacts"], enrollment.CREDENTIAL_RUNTIME: "eA=="}}):
+            with self.assertRaises(ValueError):
+                enrollment.validate(invalid)
+
+    def test_credential_bootstrap_preserves_inventory_and_never_redispatches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state"
+            state.mkdir()
+            bundle, config = root / "protected" / "current", root / "config"
+            calls = []
+            subject = enrollment.Enrollment(state, lambda req: self.fail("inventory staging not allowed"))
+            req = {"phase": "bootstrap_credentials", "target": "primary", "operationId": ID,
+                   "artifacts": CREDENTIAL_ARTIFACTS}
+            def publish(path, data, mode=0o600):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                path.chmod(mode)
+            def install():
+                calls.append("bootstrap")
+                self.assertTrue((state / "credential-bootstrap.json").is_file())
+                self.assertTrue((bundle / enrollment.CREDENTIAL_ENTRY).is_file())
+                self.assertEqual((bundle / "package.json").read_bytes(), b'{"type":"module"}\n')
+                self.assertFalse((config / "qualification-hmac").exists())
+                self.assertFalse((config / "qualification.env").exists())
+            with patch.object(enrollment, "CREDENTIAL_ROOT", bundle), patch.object(enrollment, "CREDENTIAL_CONFIG", config), \
+                 patch.object(enrollment, "CREDENTIAL_SOCKET", root / "socket"), patch.object(enrollment, "CREDENTIAL_UNIT", root / "unit"), \
+                 patch.object(enrollment, "CREDENTIAL_LEGACY_SUDO", root / "legacy-sudo"), \
+                 patch.object(enrollment, "CREDENTIAL_TARGETS", {}), patch.object(enrollment, "trusted_directory"), \
+                 patch.object(enrollment, "trusted_bytes", side_effect=lambda path, limit=0: path.read_bytes()), \
+                 patch.object(enrollment, "publish", side_effect=publish), \
+                 patch.object(enrollment, "credential_bootstrap_install", side_effect=install), \
+                 patch.object(enrollment, "credential_bootstrap_observed") as observed:
+                self.assertEqual(subject.credential_bootstrap(req)["status"], "blocked")
+                subject.save({"operationId": enrollment.INVENTORY_ID, "target": "primary", "status": "active",
+                              "publicKey": key(b"x"), "peerKeySha256": hashlib.sha256(key(b"y").encode()).hexdigest()})
+                original = subject.path.read_bytes()
+                inspect = {"phase": "inspect_credentials", "target": "primary", "operationId": ID}
+                self.assertEqual(subject.credential_bootstrap(inspect)["status"], "not_found")
+                self.assertFalse(bundle.exists())
+                self.assertEqual(subject.credential_bootstrap(req)["status"], "bootstrap_installed")
+                self.assertEqual(subject.credential_bootstrap(inspect)["status"], "bootstrap_installed")
+                self.assertEqual(subject.credential_bootstrap(req)["status"], "bootstrap_installed")
+                self.assertEqual(subject.credential_bootstrap({**inspect, "operationId": OTHER})["status"], "operation_conflict")
+                observed.side_effect = ValueError("drift")
+                self.assertEqual(subject.credential_bootstrap(req)["status"], "outcome_unknown")
+                self.assertEqual(calls, ["bootstrap"])
+                self.assertEqual(subject.path.read_bytes(), original)
+
+    def test_credential_key_is_wrapped_once_and_never_returned_in_plaintext(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state, config = root / "state", root / "config"
+            state.mkdir()
+            config.mkdir()
+            private = root / "fixture-private.pem"
+            subprocess.run(["/usr/bin/openssl", "genpkey", "-algorithm", "RSA",
+                            "-pkeyopt", "rsa_keygen_bits:3072", "-out", str(private)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            public = subprocess.run(["/usr/bin/openssl", "pkey", "-in", str(private), "-pubout", "-outform", "DER"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+            self.assertEqual(len(public), 422)
+            owner = "usr_11111111-1111-4111-8111-111111111111"
+            req = {"phase": "provision_credential_key", "target": "primary", "operationId": ID,
+                   "ownerUserId": owner, "wrappingKey": base64.b64encode(public).decode()}
+            self.assertEqual(enrollment.validate(req), req)
+            with self.assertRaises(ValueError):
+                enrollment.validate({**req, "hmac": "00" * 32})
+            subject = enrollment.Enrollment(state)
+            def publish(path, data, mode=0o600):
+                path.write_bytes(data)
+                path.chmod(mode)
+            original_lstat = Path.lstat
+            def root_lstat(path):
+                info = original_lstat(path)
+                if path.parent in (state, config):
+                    fields = list(info)
+                    fields[4], fields[5] = 0, 0
+                    return os.stat_result(fields)
+                return info
+            with patch.object(Path, "lstat", root_lstat), \
+                 patch.object(subject, "credential_bootstrap", return_value={"status": "bootstrap_installed"}), \
+                 patch.object(enrollment, "CREDENTIAL_CONFIG", config), patch.object(enrollment, "trusted_directory"), \
+                 patch.object(enrollment, "trusted_bytes", side_effect=lambda path, limit=0: path.read_bytes()), \
+                 patch.object(enrollment, "publish", side_effect=publish):
+                inspect = {**req, "phase": "inspect_credential_key"}
+                self.assertEqual(subject.credential_key(inspect)["status"], "not_found")
+                self.assertFalse((config / "qualification-hmac").exists())
+                receipt = subject.credential_key(req)
+                self.assertEqual(receipt["status"], "key_provisioned")
+                self.assertEqual(set(receipt), {"operationId", "target", "status", "wrappedKey"})
+                raw = subprocess.run(
+                    ["/usr/bin/openssl", "pkeyutl", "-decrypt", "-inkey", str(private),
+                     "-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:sha256", "-pkeyopt", "rsa_mgf1_md:sha256"],
+                    input=base64.b64decode(receipt["wrappedKey"]), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+                self.assertEqual(len(raw), 32)
+                self.assertEqual((config / "qualification-hmac").read_bytes(), raw.hex().encode() + b"\n")
+                self.assertNotIn(raw.hex(), json.dumps(receipt))
+                self.assertEqual(subject.credential_key(inspect), receipt)
+                self.assertEqual(subject.credential_key(req), receipt)
+                self.assertEqual(subject.credential_key({**inspect, "operationId": OTHER})["status"], "operation_conflict")
+                self.assertEqual(subject.credential_key({**inspect, "ownerUserId": "usr_22222222-2222-4222-8222-222222222222"})["status"], "operation_conflict")
+                (config / "qualification-hmac").unlink()
+                self.assertEqual(subject.credential_key(req)["status"], "outcome_unknown")
+                self.assertFalse((config / "qualification-hmac").exists())
 
     def test_no_arbitrary_public_key_options(self):
         for invalid in ("restrict," + key(b"x"), key(b"x") + " comment", key(b"x") + "\n", "ssh-ed25519 xxx"):

@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from "@jest/globals";
+import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import { randomUUID, webcrypto } from "node:crypto";
 import { createCredentialQualificationService } from "../../../src/credentials/qualification-service.js";
 import { credentialQualificationRelay } from "../../../src/credentials/qualification-relay.js";
+import { credentialKeyEnrollmentHandler } from "../../../src/credentials/key-enrollment.js";
 import { createGatewayApplication } from "../../../src/app.js";
 import { encodeEdgeAuthenticatedPrincipal } from "../../../src/edge/internal-trust.js";
 import { createTestExecutor } from "../../support/executors.js";
@@ -60,6 +61,36 @@ async function seal(challenge: CredentialChallenge, secret = fixtureSecret) {
 }
 
 describe("isolated credential qualification service", () => {
+  it("accepts only the authenticated enrollment principal, public wrapping key and ready private browser boundary", async () => {
+    const assertion = "a".repeat(43);
+    let ready = false;
+    const provisionCredentialKey = jest.fn(async () => ({ status: "key_provisioned" as const, wrappedKey: "A".repeat(512) }));
+    const gateway = createGatewayApplication(makeGatewayConfig(), {
+      logger: silentLogger(), workspaceExecutor: createTestExecutor(), sourceControlExecutor: createTestExecutor(),
+      edgeTrust: { internalAssertion: assertion },
+      credentialKeyEnrollment: credentialKeyEnrollmentHandler({ provisionCredentialKey }, () => ready),
+    });
+    const http = await listen(gateway.app);
+    cleanups.push(async () => { await http.close(); await gateway.close(); });
+    const operationId = randomUUID();
+    const payload = { phase: "provision_credential_key", operationId, wrappingKey: "A".repeat(563) + "=" };
+    const post = (body: unknown, scope = "credentials:enroll", token = assertion) => fetch(new URL("/_credentials/enroll", http.url), {
+      method: "POST", headers: { "content-type": "application/json",
+        "x-mcp-edge-internal-assertion": token,
+        "x-mcp-edge-principal": encodeEdgeAuthenticatedPrincipal({ subject: "credential-enrollment:" + owner,
+          scopes: [scope], ownerScope: "owner", userId: owner }) },
+      body: JSON.stringify(body),
+    });
+    expect((await post(payload, "mcp:tools")).status).toBe(403);
+    expect((await post(payload, "credentials:enroll", "bad")).status).toBe(401);
+    expect((await post({ ...payload, hmac: "fixture" })).status).toBe(400);
+    expect(await (await post(payload)).json()).toEqual({ operationId, status: "blocked" });
+    expect(provisionCredentialKey).not.toHaveBeenCalled();
+    ready = true;
+    expect(await (await post(payload)).json()).toEqual({ operationId, status: "key_provisioned", wrappedKey: "A".repeat(512) });
+    expect(provisionCredentialKey).toHaveBeenCalledTimes(1);
+  });
+
   it("forwards signed frames through the authenticated Gateway without a signing key", async () => {
     const f = await fixture();
     const assertion = "a".repeat(43);

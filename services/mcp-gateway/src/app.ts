@@ -78,6 +78,7 @@ export interface GatewayApplicationDependencies {
   memoryStore?: CentralMemoryStore;
   credentialHandoff?: CredentialHandoff;
   credentialQualificationRelay?: RequestHandler;
+  credentialKeyEnrollment?: RequestHandler;
   workspaceReady?: () => boolean;
   edgeTrust?: EdgeTrustConfig;
   /** Each tool call with the ChatGPT conversation that made it (the companion's chat wake). */
@@ -216,6 +217,11 @@ export function createGatewayApplication(
       });
   }
 
+  if (dependencies.credentialKeyEnrollment) {
+    app.post("/_credentials/enroll", edgeTrustedAuthMiddleware,
+      express.json({ limit: 1024, type: "application/json" }),
+      dependencies.credentialKeyEnrollment);
+  }
   if (dependencies.credentialQualificationRelay && dependencies.credentialHandoff) {
     throw new Error("Conflicting credential input bindings.");
   }

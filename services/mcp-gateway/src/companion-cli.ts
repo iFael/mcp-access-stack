@@ -4,8 +4,9 @@ import { readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { AppError, asAppError } from "@vs-code-gpt/shared";
-import { CompanionUpdateRunner, createLocalAgentReleasePort, WindowsElevationBroker } from "@vs-code-gpt/local-agent";
+import { CompanionUpdateRunner, createLocalAgentReleasePort, WindowsElevationBroker, RemoteHostEnrollmentService } from "@vs-code-gpt/local-agent";
 import { createGatewayApplication } from "./app.js";
+import { credentialKeyEnrollmentHandler } from "./credentials/key-enrollment.js";
 import { BrowserModeRouter } from "./browser/browser-mode-router.js";
 import { CompanionConnector, DEFAULT_COMPANION_CAPABILITIES } from "./companion/connector.js";
 import { CloudAuditQueue } from "./companion/cloud-audit-queue.js";
@@ -168,7 +169,7 @@ async function main(): Promise<void> {
     try {
       personalBrowser = await PersonalBrowserBridge.start({
         stateRoot: runtime.stateRoot,
-        ...(process.env.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" ? { ownerInputOrigin: runtime.edgeBaseUrl.origin } : {}),
+        ownerInputOrigin: runtime.edgeBaseUrl.origin,
         log: writeLog,
         onUserMessagesPending: (pending) => connector?.announceUserMessages(pending),
         chatWake,
@@ -201,6 +202,13 @@ async function main(): Promise<void> {
   // Repository discovery/binding requires a validated active workspace policy.
   const auditedRepositories = reloadable.protectRepositoryOperations(repositories);
   const gateway = createGatewayApplication(gatewayConfig, {
+    ...(process.platform === "win32" && personalBrowser ? {
+      credentialKeyEnrollment: credentialKeyEnrollmentHandler(new RemoteHostEnrollmentService(), () => {
+        const info = personalBrowser?.connectionInfo();
+        return Boolean(info?.connected && !info.reloadPending &&
+          info.extensionVersion === info.expectedExtensionVersion);
+      }),
+    } : {}),
     workspaceExecutor: reloadable.workspaceExecutor,
     sourceControlExecutor: reloadable.sourceControlExecutor,
     repositoryExecutor: auditedRepositories,

@@ -14,8 +14,24 @@ const CAPSULE = "tooling/remote-host-enrollment.py";
 const SWAP_ID = "f66b469e-efcc-4c7b-831a-7c1975c711f3";
 const INVENTORY_ID = "70cf105c-8bfd-45af-9384-099203f03099";
 type SwapGrantStatus = "not_found" | "granted" | "blocked" | "busy" | "operation_conflict" | "outcome_unknown";
+type CredentialBootstrapStatus = Exclude<SwapGrantStatus, "granted"> | "bootstrap_installed";
+type CredentialKeyStatus = Exclude<SwapGrantStatus, "granted"> | "key_provisioned";
+type CredentialKeyReceipt = { status: CredentialKeyStatus; wrappedKey?: string };
+type CredentialKeyRequest = {
+  phase: "inspect_credential_key" | "provision_credential_key";
+  operationId: string; ownerUserId: string; wrappingKey: string;
+};
+const CREDENTIAL_PINS = {
+    "deploy/linux/Install-McpV3CredentialQualificationBootstrap.sh": "37c392d31359668038180857b815c4847c25b006978446ddc0eb75d8901a0c39",
+    "deploy/linux/mcp-v3-root-credential-qualification": "04d5b7c6c0ddeb7adfd89a730ba1d39d0af73da070a218fde575f2b87dadff3b",
+    "tooling/credential-service-dispatcher.py": "d683f9d332e22044e81ce6154d34cbba4407b71d0df4634d72ec5be98caa4e4f",
+    "deploy/linux/mcp-v3-credential-provision.socket": "ed96f51fa8d4d437778d36bee7973ab9c566d91c78876e0c0f2a44148e6d9f6e",
+    "deploy/linux/mcp-v3-credential-provision@.service": "8a62933cfff1c56ae6ba48ab79dc4b2e58dddacd7a4323c66e746695fb37151a",
+    "deploy/linux/mcp-v3-credential-qualification.service": "af3a9dc4d67ed2cbd18d246c1eb1e4d22b5022a387f6546a234969a5fd440e61",
+    "services/mcp-gateway/dist/credentials/qualification-runtime.js": "0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3",
+} as const;
 const PINS = {
-  [CAPSULE]: "48c910d9b42520088740a8ffed19771edf3d0a36dd7bfc3eb58db25eed610823",
+  [CAPSULE]: "83adb210d478d45b93eebaff56c15102ab476b7a125c14e1fd96ee59805cbe92",
   "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "e004a088a6f421c2bf6983ec880769316b8d3749ca74ccc74d756c4d80cfdfaf",
   "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
   "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
@@ -76,8 +92,8 @@ const pendingConsent = new Set<string>();
 
 // A durable binding is not a lock on the dialog. Publish complete markers
 // atomically; an interrupted write must never create a false approval.
-export function enrollmentMarkers(state: string, scope: "inventory" | "swap" = "inventory") {
-  const marker = (name: string) => join(state, "remote-host-enrollment-" + (scope === "swap" ? "swap-" : "") + name + ".json");
+export function enrollmentMarkers(state: string, scope: "inventory" | "swap" | "credentials" = "inventory") {
+  const marker = (name: string) => join(state, "remote-host-enrollment-" + (scope === "inventory" ? "" : scope + "-") + name + ".json");
   async function read(name: string): Promise<string | undefined> {
     const path = marker(name);
     try {
@@ -114,7 +130,7 @@ export function enrollmentMarkers(state: string, scope: "inventory" | "swap" = "
 }
 
 export async function requestEnrollmentConsent(
-  state: string, operationId: string, prompt: () => Promise<number | null>, signal?: AbortSignal, scope: "inventory" | "swap" = "inventory",
+  state: string, operationId: string, prompt: () => Promise<number | null>, signal?: AbortSignal, scope: "inventory" | "swap" | "credentials" = "inventory",
 ): Promise<ConsentStatus> {
   if (pendingConsent.has(state)) return "busy";
   pendingConsent.add(state);
@@ -147,6 +163,11 @@ interface EnrollmentContext {
   swapDispatched?(): Promise<string | undefined>;
   approveSwap?(operationId: string, signal?: AbortSignal): Promise<ConsentStatus>;
   swapRequest?(phase: "inspect_swap" | "grant_swap", signal?: AbortSignal): Promise<SwapGrantStatus>;
+  credentialApproval?(): Promise<string | undefined>;
+  credentialDispatched?(): Promise<string | undefined>;
+  approveCredentials?(operationId: string, signal?: AbortSignal): Promise<ConsentStatus>;
+  credentialRequest?(phase: "inspect_credentials" | "bootstrap_credentials", operationId: string, signal?: AbortSignal): Promise<CredentialBootstrapStatus>;
+  credentialKeyRequest?(input: CredentialKeyRequest, signal?: AbortSignal): Promise<CredentialKeyReceipt>;
 }
 
 async function prepareContext(): Promise<EnrollmentContext> {
@@ -171,22 +192,62 @@ async function prepareContext(): Promise<EnrollmentContext> {
     if (relative === CAPSULE) capsule = data.toString("utf8");
     else artifacts[relative] = data.toString("base64");
   }
-  const command = "sudo -n /usr/bin/python3 -I -B -c " + quote(capsule);
+  // Windows CreateProcess has a bounded command line. Stream the verified
+  // capsule followed by its JSON request; root executes only the exact pin.
+  const loader = "import hashlib,sys\n" +
+    "code=sys.stdin.buffer.read(" + Buffer.byteLength(capsule) + ")\n" +
+    "if hashlib.sha256(code).hexdigest()!=" + JSON.stringify(PINS[CAPSULE]) + ": sys.exit(1)\n" +
+    "exec(compile(code,'mcp-remote-host-enrollment','exec'),{'__name__':'__main__'})";
+  const command = "sudo -n /usr/bin/python3 -I -B -c " + quote(loader);
   const configPath = knownHosts.replace(/\\/gu, "/");
   if (/["\r\n]/u.test(configPath)) throw new Error("invalid_config_path");
   const markers = enrollmentMarkers(state);
   const swapMarkers = enrollmentMarkers(state, "swap");
+  const credentialMarkers = enrollmentMarkers(state, "credentials");
   async function exchange(target: Target, payload: string, signal?: AbortSignal): Promise<string> {
     if (Buffer.byteLength(payload) > 131072) throw new Error("payload_limit");
     const result = await run(ssh, ["-F", "NUL", "-T", "-o", "StrictHostKeyChecking=yes",
       "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
       "-o", "GlobalKnownHostsFile=NUL", "-o", 'UserKnownHostsFile="' + configPath + '"',
       "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ProxyCommand=none",
-      "-o", "ConnectTimeout=8", "-i", identity, "--", "ubuntu@" + HOSTS[target], command], payload, signal);
+      "-o", "ConnectTimeout=8", "-i", identity, "--", "ubuntu@" + HOSTS[target], command], capsule + payload, signal);
     if (result.code !== 0) throw new Error("remote_outcome_unknown");
     return result.stdout;
   }
   return {
+    credentialApproval: credentialMarkers.approval,
+    credentialDispatched: () => credentialMarkers.read("dispatch"),
+    approveCredentials: (operationId, signal) => requestEnrollmentConsent(state, operationId, async () => {
+      const result = await run(broker, ["--mode", "approve-host-credentials", "--operation-id", operationId], "", signal, 120000);
+      return result.code;
+    }, signal, "credentials"),
+    async credentialRequest(phase, operationId, signal) {
+      const credentialArtifacts: Record<string, string> = {};
+      if (phase === "bootstrap_credentials") {
+        for (const [relative, pin] of Object.entries(CREDENTIAL_PINS)) {
+          const file = join(root, relative);
+          await regular(file);
+          const data = await readFile(file);
+          if (digest(data) !== pin) throw new Error("credential_artifact_mismatch");
+          credentialArtifacts[relative] = data.toString("base64");
+        }
+      }
+      const value = JSON.parse(await exchange("primary", JSON.stringify({ target: "primary", phase, operationId,
+        ...(phase === "bootstrap_credentials" ? { artifacts: credentialArtifacts } : {}) }), signal));
+      if (!value || Object.keys(value).length !== 3 || value.operationId !== operationId || value.target !== "primary" ||
+          !["not_found", "bootstrap_installed", "blocked", "busy", "operation_conflict", "outcome_unknown"].includes(value.status))
+        throw new Error("credential_bootstrap_receipt");
+      return value.status;
+    },
+    async credentialKeyRequest(input, signal) {
+      const value = JSON.parse(await exchange("primary", JSON.stringify({ ...input, target: "primary" }), signal));
+      if (!value || value.operationId !== input.operationId || value.target !== "primary" ||
+          !["not_found", "key_provisioned", "blocked", "busy", "operation_conflict", "outcome_unknown"].includes(value.status) ||
+          (value.status === "key_provisioned"
+            ? Object.keys(value).length !== 4 || typeof value.wrappedKey !== "string" || !/^[A-Za-z0-9+/]{512}$/u.test(value.wrappedKey)
+            : Object.keys(value).length !== 3)) throw new Error("credential_key_receipt");
+      return { status: value.status, ...(value.status === "key_provisioned" ? { wrappedKey: value.wrappedKey } : {}) };
+    },
     swapApproval: swapMarkers.approval,
     swapDispatched: () => markers.read("grant-swap"),
     approveSwap: (operationId, signal) => requestEnrollmentConsent(state, operationId, async () => {
@@ -218,6 +279,23 @@ async function prepareContext(): Promise<EnrollmentContext> {
 export class RemoteHostEnrollmentService {
   constructor(private readonly deps: { platform?: NodeJS.Platform; context?: () => Promise<EnrollmentContext> } = {}) {}
 
+  // Internal authenticated companion channel only. Never register a tool
+  // taking a signing key, and never audit this payload or return its contents.
+  async provisionCredentialKey(input: CredentialKeyRequest, signal?: AbortSignal): Promise<CredentialKeyReceipt> {
+    if ((this.deps.platform ?? process.platform) !== "win32" || signal?.aborted) return { status: "blocked" };
+    if (!operationIdPattern.test(input.operationId) ||
+        !/^usr_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(input.ownerUserId) ||
+        !/^[A-Za-z0-9+/]{563}=$/u.test(input.wrappingKey) ||
+        !["inspect_credential_key", "provision_credential_key"].includes(input.phase)) return { status: "blocked" };
+    try {
+      const ctx = await (this.deps.context ?? prepareContext)();
+      if (await ctx.approval() !== INVENTORY_ID || !ctx.credentialApproval || !ctx.credentialRequest ||
+          !ctx.credentialKeyRequest || await ctx.credentialApproval() !== input.operationId) return { status: "blocked" };
+      if (await ctx.credentialRequest("inspect_credentials", input.operationId, signal) !== "bootstrap_installed") return { status: "blocked" };
+      return await ctx.credentialKeyRequest(input, signal);
+    } catch { return { status: "outcome_unknown" }; }
+  }
+
   async execute(raw: RemoteHostEnrollmentInput, signal?: AbortSignal): Promise<RemoteHostEnrollmentResult> {
     const input = remoteHostEnrollmentInputSchema.parse(raw);
     const { action, ...binding } = input;
@@ -225,8 +303,33 @@ export class RemoteHostEnrollmentService {
       ({ ...binding, status, ...states });
     if ((this.deps.platform ?? process.platform) !== "win32" || signal?.aborted) return result("unavailable");
     try {
+      // These actions are exclusively orchestrated by the authenticated
+      // Edge. Local MCP execution must never obtain or generate the key.
+      if (["provision_credentials", "status_credential_key", "activate_credentials"].includes(action)) return result("blocked");
       const ctx = await (this.deps.context ?? prepareContext)();
       const approved = await ctx.approval();
+      if (action.endsWith("_credentials")) {
+        if (approved !== INVENTORY_ID || !ctx.credentialApproval || !ctx.credentialDispatched ||
+            !ctx.approveCredentials || !ctx.credentialRequest) return result("blocked");
+        const primary = await ctx.request("primary", "inspect", INVENTORY_ID, undefined, signal);
+        const auxiliary = await ctx.request("auxiliary", "inspect", INVENTORY_ID, undefined, signal);
+        if (primary.status !== "active" || auxiliary.status !== "active" ||
+            primary.peerKeySha256 !== digest(auxiliary.publicKey!) || auxiliary.peerKeySha256 !== digest(primary.publicKey!))
+          return result("blocked");
+        const observed = await ctx.credentialRequest("inspect_credentials", input.operationId, signal);
+        if (observed !== "not_found") return result(observed);
+        const dispatched = await ctx.credentialDispatched();
+        if (dispatched) return result(dispatched === input.operationId ? "outcome_unknown" : "operation_conflict");
+        const consent = await ctx.credentialApproval();
+        if (consent && consent !== input.operationId) return result("operation_conflict");
+        if (action === "inspect_credentials" || action === "status_credentials")
+          return result(consent ? "authorized" : "consent_required");
+        if (!consent) return result(action === "authorize_credentials" ? await ctx.approveCredentials(input.operationId, signal) : "consent_required");
+        if (action === "authorize_credentials") return result("authorized");
+        if (action !== "bootstrap_credentials") return result("blocked");
+        if (signal?.aborted || !await ctx.reserve("credentials-dispatch", input.operationId)) return result("outcome_unknown");
+        return result(await ctx.credentialRequest("bootstrap_credentials", input.operationId, signal));
+      }
       if (action.endsWith("_swap")) {
         if (input.operationId !== SWAP_ID) return result("operation_conflict");
         if (approved !== INVENTORY_ID || !ctx.swapApproval || !ctx.swapDispatched || !ctx.approveSwap || !ctx.swapRequest) return result("blocked");
