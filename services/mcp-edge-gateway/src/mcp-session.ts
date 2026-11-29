@@ -124,12 +124,38 @@ import {
 const EDGE_CONNECTOR_RECONNECT_GRACE_MS = 3_000;
 const EDGE_CONNECTOR_RECONNECT_POLL_MS = 50;
 const PRIMARY_RUNTIME_ID_STORAGE_KEY = "runtime:primary-id:v1";
+const NATIVE_CREDENTIAL_KEY = "credential-qualification:native:v1";
+const CREDENTIAL_WORKSPACE = "mcp-access-stack-local-e3b4a051";
+type NativeCredentialBinding = {
+  operationId: string; ownerUserId: string; deviceId: string; wrappingKey: string;
+};
+type NativeCredentialKey = NativeCredentialBinding & (
+  { state: "reserved" | "dispatched"; unwrapKey: JsonWebKey } |
+  { state: "provisioned" | "active"; hmac: string; wrappedKey: string }
+);
+function validNativeCredentialKey(value: unknown): value is NativeCredentialKey {
+  if (!isRecord(value) || !isCredentialTicketId(value.operationId) ||
+      typeof value.ownerUserId !== "string" ||
+      !/^usr_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(value.ownerUserId) ||
+      typeof value.deviceId !== "string" || !value.deviceId ||
+      typeof value.wrappingKey !== "string" || !/^[A-Za-z0-9+/]{563}=$/u.test(value.wrappingKey)) return false;
+  if (value.state === "reserved" || value.state === "dispatched")
+    return Object.keys(value).sort().join(",") === "deviceId,operationId,ownerUserId,state,unwrapKey,wrappingKey" &&
+      isRecord(value.unwrapKey) && value.unwrapKey.kty === "RSA" && typeof value.unwrapKey.d === "string";
+  return (value.state === "provisioned" || value.state === "active") &&
+    Object.keys(value).sort().join(",") === "deviceId,hmac,operationId,ownerUserId,state,wrappedKey,wrappingKey" &&
+    typeof value.hmac === "string" && /^[0-9a-f]{64}$/u.test(value.hmac) &&
+    typeof value.wrappedKey === "string" && /^[A-Za-z0-9+/]{512}$/u.test(value.wrappedKey);
+}
 
 export type EdgeGatewayEnv = EdgeControlPlaneEnv & {
   MCP_SESSION: DurableObjectNamespace<McpSession>;
   MCP_EDGE_ENABLED?: string;
   // Remains off until the private input surface and native consumer are qualified.
   MCP_CREDENTIAL_HANDOFF_ENABLED?: string;
+  // Native mode is mutually exclusive with the legacy environment secret.
+  // The key lives only in this DO and the independently enrolled root host.
+  MCP_CREDENTIAL_NATIVE_ENROLLMENT_ENABLED?: string;
   // Dedicated secret shared only with the isolated qualification service.
   MCP_CREDENTIAL_QUALIFICATION_HMAC?: string;
   MCP_CONNECTOR_TOKEN?: string;
@@ -827,7 +853,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (url.pathname.startsWith("/viewer/")) {
       return this.handleBrowserLiveViewer(request);
     }
-    if (url.pathname === "/_viewer/frame" || url.pathname === "/_viewer/control" || url.pathname === "/_credentials/handoff") {
+    if (url.pathname === "/_viewer/frame" || url.pathname === "/_viewer/control" || url.pathname === "/_credentials/handoff" || url.pathname === "/_credentials/enroll") {
       return jsonResponse({ error: "not_found" }, 404);
     }
     if (isAllowedEdgeRequest(request.method, `${url.pathname}${url.search}`)) {
@@ -851,7 +877,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (!(ownerOAuth instanceof EdgeOwnerOAuth)) {
       return jsonResponse({ error: "admin_requires_owner_accounts" }, 503);
     }
-    const qualificationEnabled = this.credentialQualificationEnabled();
+    const qualificationEnabled = await this.credentialQualificationEnabled();
     const dashboard = new DeviceAdminDashboard(this.ctx.storage, {
       // Only Edge and the isolated service have the qualification signing key.
       // The relay cannot replace the challenge key or forge an owner request.
@@ -874,23 +900,36 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     return dashboard.handle(request);
   }
 
-  private credentialQualificationEnabled(): boolean {
+  private async credentialSigningKey(userId?: string): Promise<string | undefined> {
     const keyHex = this.edgeEnv.MCP_CREDENTIAL_QUALIFICATION_HMAC;
+    if (this.edgeEnv.MCP_CREDENTIAL_NATIVE_ENROLLMENT_ENABLED === "true") {
+      if (keyHex) return undefined; // Never silently override an existing authority.
+      const value = await this.ctx.storage.get<unknown>(NATIVE_CREDENTIAL_KEY);
+      return validNativeCredentialKey(value) && value.state === "active" &&
+        (userId === undefined || value.ownerUserId === userId) ? value.hmac : undefined;
+    }
     return this.edgeEnv.MCP_CREDENTIAL_HANDOFF_ENABLED === "true" &&
-      typeof keyHex === "string" && /^[0-9a-f]{64}$/u.test(keyHex);
+      typeof keyHex === "string" && /^[0-9a-f]{64}$/u.test(keyHex) ? keyHex : undefined;
+  }
+
+  private async credentialQualificationEnabled(): Promise<boolean> {
+    try { return (await this.credentialSigningKey()) !== undefined; }
+    catch { return false; }
   }
 
   private async relayCredentialQualification(request: Request, userId: string,
     command: import("@mcp-access-stack/edge-protocol").CredentialInputRequest |
-      { action: "issue"; operationId: string } | { action: "execute" | "cancel"; id: string }): Promise<Response> {
-    if (!this.credentialQualificationEnabled()) return jsonResponse({ error: "qualification_disabled" }, 503);
+      { action: "issue"; operationId: string } | { action: "execute" | "cancel"; id: string },
+    enrollmentProbeKey?: string): Promise<Response> {
+    const keyHex = enrollmentProbeKey ?? await this.credentialSigningKey(userId).catch(() => undefined);
+    if (!keyHex) return jsonResponse({ error: "qualification_disabled" }, 503);
     const connector = this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
     if (!connector) return jsonResponse({ error: "connector_unavailable" }, 503);
     try {
       const target = new URL(request.url);
       target.pathname = "/_credentials/handoff";
       target.search = "";
-      const bytes = Uint8Array.from(this.edgeEnv.MCP_CREDENTIAL_QUALIFICATION_HMAC!.match(/../gu)!, hex => Number.parseInt(hex, 16));
+      const bytes = Uint8Array.from(keyHex.match(/../gu)!, hex => Number.parseInt(hex, 16));
       const key = await importCredentialServiceKey(bytes).finally(() => bytes.fill(0));
       const frame = await signCredentialServiceFrame(key, "request", JSON.stringify({ ownerUserId: userId, command }));
       const response = await this.relayAuthenticatedRequestTo(
@@ -913,10 +952,135 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
   }
 
+  private async handleNativeCredentialEnrollment(request: Request, body: unknown,
+    principal: AuthenticatedEdgePrincipal, args: Record<string, unknown>): Promise<Response> {
+    if (this.edgeEnv.MCP_CREDENTIAL_NATIVE_ENROLLMENT_ENABLED !== "true" ||
+        this.edgeEnv.MCP_CREDENTIAL_QUALIFICATION_HMAC ||
+        this.activeMcpCatalog?.catalogMetadata.contractRevision !== EXPECTED_MCP_CONTRACT_REVISION ||
+        !this.activeMcpCatalog.manifest.some(tool => tool.name === "remote_host_enrollment"))
+      return mcpToolError(body, "CREDENTIAL_ENROLLMENT_DISABLED", "Native enrollment is disabled, the catalog is not active, or an independent credential authority already exists.");
+    if (principal.ownerScope !== "owner" || !principal.userId || !parseAuthenticatedEdgePrincipal(principal))
+      return mcpToolError(body, "PERMISSION_DENIED", "Individual owner authentication is required.");
+    const ownerUserId = principal.userId;
+    const { action, operationId, workspaceId } = args;
+    if (Object.keys(args).sort().join(",") !== "action,operationId,workspaceId" ||
+        !isCredentialTicketId(operationId) || workspaceId !== CREDENTIAL_WORKSPACE ||
+        !["provision_credentials", "status_credential_key", "activate_credentials"].includes(String(action)))
+      return mcpToolError(body, "INVALID_ARGUMENT", "Use only the bound operation ID and workspace. Never supply keys.");
+    const safe = (status: string) => mcpToolSuccess(body, { workspaceId, operationId, status });
+    try {
+      const primaryIds = await this.ensurePrimaryWorkspaceIds(request, principal);
+      if (!primaryIds) return safe("unavailable");
+      const route = selectWorkspaceRuntime(this.getCompanionRouteCandidates(ownerUserId), workspaceId, primaryIds);
+      if (route.kind !== "companion" || route.candidate.target.attachment.platform !== "windows") return safe("unavailable");
+      const deviceId = route.candidate.deviceId;
+      const binding = { operationId, ownerUserId, deviceId };
+      const matches = (record: NativeCredentialKey) => record.operationId === operationId &&
+        record.ownerUserId === ownerUserId && record.deviceId === deviceId;
+      let record = await this.ctx.storage.get<unknown>(NATIVE_CREDENTIAL_KEY);
+      if (record !== undefined && (!validNativeCredentialKey(record) || !matches(record))) return safe("operation_conflict");
+      if (!record) {
+        if (action !== "provision_credentials") return safe("not_found");
+        const precheck = await readMcpStructuredContent(await this.relayAuthenticatedRequestTo(request,
+          JSON.stringify({ jsonrpc: "2.0", id: "credential-bootstrap-precheck", method: "tools/call",
+            params: { name: "remote_host_enrollment", arguments: { workspaceId, operationId, action: "status_credentials" } } }),
+          principal, route.candidate.target.webSocket, COMPANION_PROTOCOL_VERSION));
+        if (precheck?.status !== "bootstrap_installed" || precheck.workspaceId !== workspaceId ||
+            precheck.operationId !== operationId) return safe("blocked");
+        const pair = await crypto.subtle.generateKey({ name: "RSA-OAEP", modulusLength: 3072,
+          publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["encrypt", "decrypt"]) as CryptoKeyPair;
+        const wrappingKey = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey))));
+        const unwrapKey = await crypto.subtle.exportKey("jwk", pair.privateKey);
+        const next: NativeCredentialKey = { ...binding, wrappingKey, unwrapKey, state: "reserved" };
+        if (!validNativeCredentialKey(next)) throw Error("invalid_wrapping_key");
+        record = await this.ctx.storage.transaction(async txn => {
+          const previous = await txn.get<unknown>(NATIVE_CREDENTIAL_KEY);
+          if (previous !== undefined) return previous;
+          await txn.put(NATIVE_CREDENTIAL_KEY, next);
+          return next;
+        });
+      }
+      if (!validNativeCredentialKey(record) || !matches(record)) return safe("operation_conflict");
+      const wrappingKey = record.wrappingKey;
+      // The owner companion sees only the public wrapping key and ciphertext.
+      // The shared Linux relay never receives the HMAC or unwrapping key.
+      const relayKey = async (phase: "inspect_credential_key" | "provision_credential_key"): Promise<{status: string; wrappedKey?: string}> => {
+        const target = new URL(request.url);
+        target.pathname = "/_credentials/enroll";
+        target.search = "";
+        const receipt = await this.relayAuthenticatedRequestTo(
+          new Request(target, { method: "POST", headers: { "content-type": "application/json" }, signal: request.signal }),
+          JSON.stringify({ phase, operationId, wrappingKey }),
+          { subject: "credential-enrollment:" + ownerUserId, scopes: ["credentials:enroll"], ownerScope: "owner", userId: ownerUserId },
+          route.candidate.target.webSocket, COMPANION_PROTOCOL_VERSION, undefined, 90_000);
+        if (!receipt.ok) return { status: "outcome_unknown" };
+        const value: unknown = await receipt.json();
+        if (!isRecord(value) || value.operationId !== operationId || typeof value.status !== "string")
+          return { status: "outcome_unknown" };
+        if (value.status === "key_provisioned") {
+          if (Object.keys(value).sort().join(",") !== "operationId,status,wrappedKey" ||
+              typeof value.wrappedKey !== "string" || !/^[A-Za-z0-9+/]{512}$/u.test(value.wrappedKey))
+            return { status: "outcome_unknown" };
+          return { status: value.status, wrappedKey: value.wrappedKey };
+        }
+        if (Object.keys(value).sort().join(",") !== "operationId,status" ||
+            !["not_found", "blocked", "busy", "operation_conflict", "outcome_unknown"].includes(value.status))
+          return { status: "outcome_unknown" };
+        return { status: value.status };
+      };
+      const transition = async (expected: NativeCredentialKey["state"], next: NativeCredentialKey) =>
+        this.ctx.storage.transaction(async txn => {
+          const current = await txn.get<unknown>(NATIVE_CREDENTIAL_KEY);
+          if (!validNativeCredentialKey(current) || !matches(current) || current.wrappingKey !== wrappingKey ||
+              current.state !== expected) return false;
+          await txn.put(NATIVE_CREDENTIAL_KEY, next);
+          return true;
+        });
+      let observed = await relayKey("inspect_credential_key");
+      if (observed.status === "not_found" && record.state === "reserved" && action === "provision_credentials") {
+        if (!await transition("reserved", { ...record, state: "dispatched" })) return safe("busy");
+        observed = await relayKey("provision_credential_key");
+        if (observed.status === "key_provisioned") observed = await relayKey("inspect_credential_key");
+      }
+      if (observed.status !== "key_provisioned" || !observed.wrappedKey) {
+        if (observed.status === "not_found" && record.state !== "reserved") return safe("outcome_unknown");
+        return safe(observed.status);
+      }
+      let current = await this.ctx.storage.get<unknown>(NATIVE_CREDENTIAL_KEY);
+      if (!validNativeCredentialKey(current) || !matches(current) || current.wrappingKey !== wrappingKey) return safe("operation_conflict");
+      if (current.state === "reserved") return safe("operation_conflict");
+      if (current.state === "dispatched") {
+        const privateKey = await crypto.subtle.importKey("jwk", current.unwrapKey, { name: "RSA-OAEP", hash: "SHA-256" }, false, ["decrypt"]);
+        const ciphertext = Uint8Array.from(atob(observed.wrappedKey), char => char.charCodeAt(0));
+        const bytes = new Uint8Array(await crypto.subtle.decrypt({ name: "RSA-OAEP" }, privateKey, ciphertext));
+        let hmac: string;
+        try {
+          if (bytes.length !== 32) throw Error("invalid_qualification_key");
+          hmac = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+        } finally { bytes.fill(0); }
+        // Retire the one-use unwrapping key when the signing key is committed.
+        const next: NativeCredentialKey = { ...binding, wrappingKey, hmac, wrappedKey: observed.wrappedKey, state: "provisioned" };
+        if (!await transition("dispatched", next)) return safe("busy");
+        current = next;
+      }
+      if (!validNativeCredentialKey(current) || (current.state !== "provisioned" && current.state !== "active") ||
+          current.wrappedKey !== observed.wrappedKey) return safe("operation_conflict");
+      if (action !== "activate_credentials") return safe(current.state === "active" ? "active" : "key_provisioned");
+      // Signed read-only probe with an unknown ticket; the exact signed 404
+      // proves matching owner and key without creating a ticket.
+      const probe = await this.relayCredentialQualification(request, ownerUserId, { action: "inspect", id: crypto.randomUUID() }, current.hmac);
+      const receipt: unknown = await probe.json();
+      if (probe.status !== 404 || !isRecord(receipt) || Object.keys(receipt).join(",") !== "error" ||
+          receipt.error !== "qualification_ticket_unavailable") return safe("blocked");
+      if (current.state !== "active" && !await transition("provisioned", { ...current, state: "active" })) return safe("busy");
+      return safe("active");
+    } catch { return safe("outcome_unknown"); }
+  }
+
   private async handleCredentialQualificationTool(request: Request, body: unknown,
     principal: AuthenticatedEdgePrincipal, args: Record<string, unknown>): Promise<Response> {
     if (!this.activeMcpCatalog?.manifest.some(tool => tool.name === "credential_qualification") ||
-        !this.credentialQualificationEnabled()) {
+        !await this.credentialQualificationEnabled()) {
       return mcpToolError(body, "CREDENTIAL_QUALIFICATION_DISABLED", "Synthetic qualification is not enrolled and active.");
     }
     if (principal.ownerScope !== "owner" || !principal.userId ||
@@ -1655,6 +1819,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (!invocation) return null;
     if (invocation.name === "credential_qualification") {
       return this.handleCredentialQualificationTool(request, body, principal, invocation.arguments);
+    }
+    if (invocation.name === "remote_host_enrollment" &&
+        ["provision_credentials", "status_credential_key", "activate_credentials"].includes(String(invocation.arguments.action))) {
+      return this.handleNativeCredentialEnrollment(request, body, principal, invocation.arguments);
     }
 
     // Disaster recovery is deliberately read-only and served by Edge, not Oracle.

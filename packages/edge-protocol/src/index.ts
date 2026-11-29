@@ -153,8 +153,8 @@ export function isAllowedEdgeRequest(method: string, path: string): method is Ed
   if (pathname === "/_viewer/control") {
     return normalizedMethod === "POST";
   }
-  if (pathname === CREDENTIAL_HANDOFF_PATH) {
-    return normalizedMethod === "POST" && path === CREDENTIAL_HANDOFF_PATH;
+  if (pathname === CREDENTIAL_HANDOFF_PATH || pathname === "/_credentials/enroll") {
+    return normalizedMethod === "POST" && path === pathname;
   }
   if (
     pathname === "/.well-known/oauth-authorization-server" ||

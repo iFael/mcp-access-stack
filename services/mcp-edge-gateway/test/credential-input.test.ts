@@ -127,6 +127,9 @@ describe("owner credential input", () => {
     expect(isAllowedEdgeRequest("POST", "/_credentials/handoff")).toBe(true);
     expect(isAllowedEdgeRequest("POST", "/_credentials/handoff?x=1")).toBe(false);
     expect(isAllowedEdgeRequest("GET", "/_credentials/handoff")).toBe(false);
+    expect(isAllowedEdgeRequest("POST", "/_credentials/enroll")).toBe(true);
+    expect(isAllowedEdgeRequest("POST", "/_credentials/enroll?x=1")).toBe(false);
+    expect(isAllowedEdgeRequest("GET", "/_credentials/enroll")).toBe(false);
     const { default: worker } = await import("../src/index.js");
     const { McpSession } = await import("../src/mcp-session.js");
     const relay = jest.fn(async () => Response.json({ state: "ready" }));
@@ -143,6 +146,9 @@ describe("owner credential input", () => {
     const session = new McpSession(ctx as never, env as never);
     await ctx.blockConcurrencyWhile.mock.results[0]?.value;
     expect((await session.fetch(request())).status).toBe(404);
+    const enrollment = () => new Request(origin + "/_credentials/enroll", { method: "POST" });
+    expect((await worker.fetch(enrollment(), env as never)).status).toBe(404);
+    expect((await session.fetch(enrollment())).status).toBe(404);
   });
 
   it("relays the owner session through the actual Edge route with only the internal input principal", async () => {
@@ -225,6 +231,98 @@ describe("owner credential input", () => {
     env.MCP_CREDENTIAL_QUALIFICATION_HMAC = "";
     expect((await session.fetch(new Request(origin + CREDENTIAL_PAGE, { headers: { cookie } }))).status).toBe(404);
     expect(relay).toHaveBeenCalledTimes(2);
+  });
+
+  it("provisions a root-generated key through the owner companion once and activates only after a signed probe", async () => {
+    const { McpSession } = await import("../src/mcp-session.js");
+    const records = new Map<string, unknown>();
+    const storage = {
+      get: async <T>(key: string) => records.get(key) as T | undefined,
+      put: async <T>(key: string, value: T) => { records.set(key, value); },
+      transaction: async <T>(fn: (txn: unknown) => Promise<T>) => fn(storage),
+    };
+    const env = { MCP_EDGE_ENABLED: "true", MCP_CREDENTIAL_NATIVE_ENROLLMENT_ENABLED: "true", MCP_CREDENTIAL_QUALIFICATION_HMAC: "" };
+    const ctx = { storage, blockConcurrencyWhile: jest.fn((fn: () => Promise<void>) => fn()) };
+    const session = new McpSession(ctx as never, env as never);
+    await ctx.blockConcurrencyWhile.mock.results[0]?.value;
+    const workspaceId = "mcp-access-stack-local-e3b4a051";
+    const operationId = "33333333-3333-4333-8333-333333333333";
+    const actor = { subject: "owner-fixture", scopes: ["mcp:tools"], ownerScope: "owner", userId: owner };
+    const companion = {}, primary = {};
+    const fixtureBytes = new Uint8Array(32).fill(17);
+    const key = await importCredentialServiceKey(fixtureBytes);
+    let wrapped: string | undefined, dispatches = 0, tamper = true;
+    let deviceId = "device-fixture";
+    const relay = jest.fn(async (request: Request, raw: string, principal: unknown, destination: unknown) => {
+      const data = JSON.parse(raw);
+      expect(raw).not.toContain("11".repeat(32));
+      if (new URL(request.url).pathname === "/mcp") {
+        expect(destination).toBe(companion);
+        expect(data.params.arguments).toEqual({ workspaceId, operationId, action: "status_credentials" });
+        return Response.json({ result: { structuredContent: { workspaceId, operationId, status: "bootstrap_installed" } } });
+      }
+      if (new URL(request.url).pathname === "/_credentials/enroll") {
+        expect(destination).toBe(companion);
+        expect(principal).toEqual({ subject: "credential-enrollment:" + owner, scopes: ["credentials:enroll"], ownerScope: "owner", userId: owner });
+        expect(Object.keys(data).sort()).toEqual(["operationId", "phase", "wrappingKey"]);
+        if (data.phase === "provision_credential_key") {
+          dispatches++;
+          const publicKey = await webcrypto.subtle.importKey("spki", Buffer.from(data.wrappingKey, "base64"), { name: "RSA-OAEP", hash: "SHA-256" }, false, ["encrypt"]);
+          wrapped = Buffer.from(await webcrypto.subtle.encrypt({ name: "RSA-OAEP" }, publicKey, fixtureBytes)).toString("base64");
+          return new Response(null, { status: 503 }); // lost receipt after root mutation
+        }
+        return Response.json(wrapped ? { operationId, status: "key_provisioned", wrappedKey: wrapped } : { operationId, status: "not_found" });
+      }
+      expect(destination).toBe(primary);
+      const frame = await verifyCredentialServiceFrame(key, "request", data);
+      expect(frame).not.toBeNull();
+      expect(JSON.parse(frame!.body)).toMatchObject({ ownerUserId: owner, command: { action: "inspect" } });
+      const receipt = await signCredentialServiceFrame(key, "response", JSON.stringify({ status: 404, result: { error: "qualification_ticket_unavailable" } }), frame!.nonce);
+      return Response.json(tamper ? { ...receipt, body: receipt.body + " " } : receipt);
+    });
+    const internal = session as unknown as {
+      ensurePrimaryWorkspaceIds: () => Promise<Set<string>>;
+      getCompanionRouteCandidates: () => unknown[];
+      getExecutionReadyConnector: () => unknown;
+      relayAuthenticatedRequestTo: typeof relay;
+      tryRelayCompanionMcpRequest: (request: Request, body: unknown, principal: typeof actor) => Promise<Response>;
+      credentialQualificationEnabled: () => Promise<boolean>;
+    };
+    internal.ensurePrimaryWorkspaceIds = async () => new Set(["mcp-access-stack"]);
+    internal.getCompanionRouteCandidates = () => [{ target: { webSocket: companion, attachment: { platform: "windows" } }, deviceId, workspaceIds: [workspaceId] }];
+    internal.getExecutionReadyConnector = () => primary;
+    internal.relayAuthenticatedRequestTo = relay;
+    const call = async (action: string, principal = actor, extras: Record<string, unknown> = {}) => {
+      const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "remote_host_enrollment", arguments: { workspaceId, operationId, action, ...extras } } };
+      const response = await internal.tryRelayCompanionMcpRequest(new Request(origin + "/mcp", { method: "POST" }), body, principal);
+      const raw = await response.text();
+      expect(raw).not.toContain("11".repeat(32));
+      if (wrapped) expect(raw).not.toContain(wrapped);
+      return JSON.parse(raw).result;
+    };
+    const status = async (action: string) => (await call(action)).structuredContent.status;
+    expect((await call("provision_credentials", { ...actor, ownerScope: "viewer" })).isError).toBe(true);
+    expect((await call("provision_credentials", actor, { hmac: "fixture" })).isError).toBe(true);
+    expect(await status("status_credential_key")).toBe("not_found");
+    expect(await status("provision_credentials")).toBe("outcome_unknown");
+    expect(dispatches).toBe(1);
+    expect(await internal.credentialQualificationEnabled()).toBe(false);
+    expect(await status("status_credential_key")).toBe("key_provisioned");
+    const stored = records.get("credential-qualification:native:v1") as Record<string, unknown>;
+    expect(stored.state).toBe("provisioned");
+    expect(stored.hmac).toBe("11".repeat(32));
+    expect(stored).not.toHaveProperty("unwrapKey");
+    expect(await status("provision_credentials")).toBe("key_provisioned");
+    expect(dispatches).toBe(1);
+    deviceId = "other-device";
+    expect(await status("status_credential_key")).toBe("operation_conflict");
+    deviceId = "device-fixture";
+    expect(await status("activate_credentials")).toBe("blocked");
+    expect(await internal.credentialQualificationEnabled()).toBe(false);
+    tamper = false;
+    expect(await status("activate_credentials")).toBe("active");
+    expect(await internal.credentialQualificationEnabled()).toBe(true);
+    expect(dispatches).toBe(1);
   });
 
   it("limits the qualification MCP tool to active catalog, authenticated owner, exact identifiers and signed safe receipts", async () => {
