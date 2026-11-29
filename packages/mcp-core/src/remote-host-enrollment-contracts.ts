@@ -6,12 +6,12 @@ const binding = {
 };
 export const remoteHostEnrollmentInputSchema = z.strictObject({
   ...binding,
-  action: z.enum(["inspect", "authorize", "prepare_primary", "prepare_auxiliary", "activate_auxiliary", "activate_primary", "status"]),
+  action: z.enum(["inspect", "authorize", "prepare_primary", "prepare_auxiliary", "activate_auxiliary", "activate_primary", "status", "inspect_swap", "authorize_swap", "grant_swap", "status_swap"]),
 });
 const hostState = z.enum(["not_found", "prepared", "active", "blocked", "busy", "operation_conflict", "outcome_unknown"]);
 export const remoteHostEnrollmentResultSchema = z.strictObject({
   ...binding,
-  status: z.enum(["consent_required", "authorized", "prepared", "active", "not_found", "blocked", "busy", "operation_conflict", "outcome_unknown", "unavailable"]),
+  status: z.enum(["consent_required", "authorized", "prepared", "active", "granted", "not_found", "blocked", "busy", "operation_conflict", "outcome_unknown", "unavailable"]),
   primary: hostState.optional(),
   auxiliary: hostState.optional(),
 });

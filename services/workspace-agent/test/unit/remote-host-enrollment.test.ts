@@ -84,6 +84,59 @@ describe("recoverable local host consent", () => {
   });
 });
 
+describe("independent swap grant", () => {
+  const inventoryId = "70cf105c-8bfd-45af-9384-099203f03099";
+  const swapId = "f66b469e-efcc-4c7b-831a-7c1975c711f3";
+  const binding = { ...input, operationId: swapId };
+  it("requires separate consent, preserves the existing inventory and never repeats a dispatch", async () => {
+    let approved: string | undefined;
+    let granted = false;
+    let dispatched = false;
+    const request = jest.fn(async (target: string) => ({ status: "active" as const,
+      publicKey: target === "primary" ? primaryKey : auxiliaryKey,
+      peerKeySha256: target === "primary" ? hash(auxiliaryKey) : hash(primaryKey) }));
+    const approveSwap = jest.fn(async () => { approved = swapId; return "authorized" as const; });
+    const swapRequest = jest.fn(async (phase: "inspect_swap" | "grant_swap") => {
+      if (phase === "inspect_swap") return granted ? "granted" as const : "not_found" as const;
+      granted = true;
+      throw new Error("lost receipt");
+    });
+    const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
+      approval: async () => inventoryId, approve: async () => "blocked" as const,
+      reserve: async () => { if (dispatched) return false; dispatched = true; return true; },
+      request, swapApproval: async () => approved, swapDispatched: async () => dispatched ? swapId : undefined, approveSwap, swapRequest,
+    }) });
+    expect((await service.execute({ ...binding, operationId, action: "grant_swap" })).status).toBe("operation_conflict");
+    expect(request).not.toHaveBeenCalled();
+    expect((await service.execute({ ...binding, action: "grant_swap" })).status).toBe("consent_required");
+    expect(approveSwap).not.toHaveBeenCalled();
+    expect((await service.execute({ ...binding, action: "authorize_swap" })).status).toBe("authorized");
+    expect((await service.execute({ ...binding, action: "grant_swap" })).status).toBe("outcome_unknown");
+    granted = false;
+    expect((await service.execute({ ...binding, action: "status_swap" })).status).toBe("outcome_unknown");
+    expect((await service.execute({ ...binding, action: "grant_swap" })).status).toBe("outcome_unknown");
+    granted = true;
+    expect((await service.execute({ ...binding, action: "status_swap" })).status).toBe("granted");
+    expect((await service.execute({ ...binding, action: "grant_swap" })).status).toBe("granted");
+    expect(swapRequest.mock.calls.filter(call => call[0] === "grant_swap")).toHaveLength(1);
+    expect((await service.execute({ ...input, operationId: inventoryId, action: "inspect" })).status).toBe("authorized");
+  });
+
+  it("does not prompt or grant without active matching peer bindings", async () => {
+    const approveSwap = jest.fn(async () => "authorized" as const);
+    const swapRequest = jest.fn(async () => "not_found" as const);
+    const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
+      approval: async () => inventoryId, approve: async () => "blocked" as const, reserve: async () => true,
+      request: async () => ({ status: "prepared" as const, publicKey: primaryKey }),
+      swapApproval: async () => swapId, swapDispatched: async () => undefined, approveSwap, swapRequest,
+    }) });
+    expect((await service.execute({ ...binding, action: "authorize_swap" })).status).toBe("blocked");
+    expect((await service.execute({ ...binding, action: "grant_swap" })).status).toBe("blocked");
+    expect(approveSwap).not.toHaveBeenCalled();
+    expect(swapRequest).not.toHaveBeenCalled();
+  });
+});
+
 describe("remote host enrollment", () => {
   it("rejects arbitrary input and only exposes bound typed operations", () => {
     for (const invalid of [{ ...input, command: "id" }, { ...input, host: "other" }, { ...input, action: "submit" },

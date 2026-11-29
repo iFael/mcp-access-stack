@@ -1734,7 +1734,7 @@ export function registerWorkspaceTools(
   if (shouldInclude("remote_host_enrollment", include)) {
     server.registerTool("remote_host_enrollment", {
       title: "Enroll the fixed Oracle inventory channel from the owner companion",
-      description: "Owner-only independent Windows companion enrollment. Inspect, authorize using local consent, prepare primary and auxiliary, activate auxiliary then primary, and reconcile status with the same operationId. Uses only the existing pinned owner SSH identity and fixed verified artifacts. No arbitrary commands, keys, paths, targets or swap grant. Never automatically redispatch an uncertain step.",
+      description: "Owner-only independent Windows companion enrollment using fixed pinned artifacts and owner SSH identity. Inventory enrollment preserves its operation ID. inspect_swap, authorize_swap, grant_swap and status_swap separately authorize only the original auxiliary 4 GiB swap operation f66b469e-efcc-4c7b-831a-7c1975c711f3. Grant does not execute swap. Reconcile prior OCI outcome before grant or execution. No arbitrary commands, keys, paths or targets; never redispatch uncertain mutations.",
       inputSchema: remoteHostEnrollmentInputSchema,
       outputSchema: remoteHostEnrollmentResultSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
