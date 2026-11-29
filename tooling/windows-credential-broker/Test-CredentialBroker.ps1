@@ -63,19 +63,25 @@ $ownsMutex = $false
 try {
     $ownsMutex = $dialogMutex.WaitOne(0)
     if (-not $ownsMutex) { throw 'Could not acquire synthetic host-consent mutex.' }
-    $consentProcess = Start-Process -FilePath $broker -ArgumentList @(
-        '--mode', 'approve-host-enrollment', '--operation-id', 'b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48'
-    ) -PassThru
-    try {
-        if (-not $consentProcess.WaitForExit(10000)) {
-            $consentProcess.Kill()
-            throw 'Host consent broker did not respect the held mutex.'
+    foreach ($case in @(
+        @{ Mode = 'approve-host-enrollment'; Id = 'b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48'; Exit = 8 },
+        @{ Mode = 'approve-host-swap'; Id = 'f66b469e-efcc-4c7b-831a-7c1975c711f3'; Exit = 8 },
+        @{ Mode = 'approve-host-swap'; Id = 'b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48'; Exit = 2 }
+    )) {
+        $consentProcess = Start-Process -FilePath $broker -ArgumentList @(
+            '--mode', $case.Mode, '--operation-id', $case.Id
+        ) -PassThru
+        try {
+            if (-not $consentProcess.WaitForExit(10000)) {
+                $consentProcess.Kill()
+                throw 'Host consent broker did not respect the held mutex.'
+            }
+            if ($consentProcess.ExitCode -ne $case.Exit) {
+                throw "Unexpected exit for $($case.Mode): $($consentProcess.ExitCode)."
+            }
         }
-        if ($consentProcess.ExitCode -ne 8) {
-            throw "Expected busy exit 8 while consent mutex is held, got $($consentProcess.ExitCode)."
-        }
+        finally { $consentProcess.Dispose() }
     }
-    finally { $consentProcess.Dispose() }
 }
 finally {
     if ($ownsMutex) { $dialogMutex.ReleaseMutex() }

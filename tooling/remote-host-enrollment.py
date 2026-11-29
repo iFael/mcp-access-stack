@@ -7,6 +7,8 @@ files or commands. It does not install a general root shell.
 import base64
 import fcntl
 import hashlib
+import importlib.util
+import pwd
 import json
 import os
 from pathlib import Path
@@ -35,6 +37,13 @@ STATE = Path("/var/lib/mcp-v3-remote-host-enrollment")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C", "HOME": "/root"}
 MAX_INPUT = 131072
+# The only separately authorized desired-state migration. The old OCI
+# operation remains preserved; granting is not submitting or replaying it.
+SWAP_ID = "f66b469e-efcc-4c7b-831a-7c1975c711f3"
+INVENTORY_ID = "70cf105c-8bfd-45af-9384-099203f03099"
+CONFIG = Path("/etc/mcp-access-stack/remote-host-admin")
+SUDOERS = Path("/etc/sudoers.d/mcp-v3-remote-host-admin")
+ADMIN_PROGRAM = Path("/usr/local/libexec/mcp-v3-remote-host-admin.py")
 
 def public_key(value):
     if not isinstance(value, str) or len(value) > 256:
@@ -60,6 +69,10 @@ def validate(request):
     if not isinstance(request, dict):
         raise ValueError("invalid_request")
     phase = request.get("phase")
+    if phase in ("inspect_swap", "grant_swap"):
+        if request != {"phase": phase, "target": "auxiliary", "operationId": SWAP_ID}:
+            raise ValueError("invalid_swap_grant")
+        return request
     fields = {"phase", "target", "operationId"}
     if phase in ("prepare", "activate"):
         fields.add("artifacts")
@@ -159,6 +172,16 @@ def run_installer(phase):
         raise ValueError("invalid_installer_receipt")
     return json.loads(result.stdout)
 
+def load_admin():
+    trusted_directory(ADMIN_PROGRAM.parent)
+    if hashlib.sha256(trusted_bytes(ADMIN_PROGRAM)).hexdigest() != PINS["tooling/remote-host-admin.py"]:
+        raise ValueError("admin_program_drift")
+    spec = importlib.util.spec_from_file_location("host_admin", ADMIN_PROGRAM)
+    admin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(admin)
+    admin.verify_helper()
+    return admin
+
 class Enrollment:
     def __init__(self, state=STATE, stage_files=stage, install=run_installer):
         self.state, self.stage_files, self.install = state, stage_files, install
@@ -197,10 +220,10 @@ class Enrollment:
         trusted_directory(self.state)
         if stat.S_IMODE(self.state.lstat().st_mode) != 0o700:
             raise ValueError("untrusted_state")
-        if phase == "inspect" and not (self.state / "lock").exists():
+        if phase in ("inspect", "inspect_swap", "grant_swap") and not (self.state / "lock").exists():
             return self.receipt(request, "not_found")
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-        if phase != "inspect":
+        if phase in ("prepare", "activate"):
             flags |= os.O_CREAT
         fd = os.open(self.state / "lock", flags, 0o600)
         with os.fdopen(fd, "r+b") as lock:
@@ -211,7 +234,63 @@ class Enrollment:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return self.receipt(request, "busy")
-            return self.locked(request)
+            return self.swap_grant(request) if phase in ("inspect_swap", "grant_swap") else self.locked(request)
+
+    def swap_grant(self, request):
+        # Same enrollment lock and exact active receipt; no change to peer
+        # keys, original receipt, or previously deployed broker artifacts.
+        if not self.path.exists():
+            return self.receipt(request, "blocked")
+        old = json.loads(trusted_bytes(self.path, 2048), object_pairs_hook=unique_object)
+        if (set(old) != {"operationId", "target", "status", "publicKey", "peerKeySha256"}
+                or old["operationId"] != INVENTORY_ID or old["target"] != "auxiliary"
+                or old["status"] != "active" or not re.fullmatch(r"[0-9a-f]{64}", old["peerKeySha256"])):
+            return self.receipt(request, "blocked")
+        public_key(old["publicKey"])
+        admin = load_admin()
+        record = json.dumps({"operationId": SWAP_ID}, separators=(",", ":")).encode()
+        dispatch = self.state / "swap-grant.json"
+        staged = ROOT / "swap-operation.json"
+        installed = CONFIG / "swap-operation.json"
+        def exists(path):
+            return path.exists() or path.is_symlink()
+        def observed():
+            paths = (dispatch, staged, installed, SUDOERS)
+            if not any(exists(path) for path in paths):
+                return "not_found"
+            if not all(exists(path) for path in paths):
+                return "outcome_unknown"
+            for path in paths:
+                trusted_directory(path.parent)
+            if (trusted_bytes(dispatch) != record or trusted_bytes(staged) != record
+                    or trusted_bytes(installed) != record
+                    or hashlib.sha256(trusted_bytes(SUDOERS)).hexdigest() != PINS["deploy/linux/mcp-v3-remote-host-admin.sudoers"]):
+                return "operation_conflict"
+            admin.trusted_root_file(installed, mode=0o640, gid=pwd.getpwnam(admin.ACCOUNT).pw_gid)
+            admin.trusted_root_file(SUDOERS, mode=0o440, gid=0)
+            check = subprocess.run(["/usr/sbin/runuser", "-u", admin.ACCOUNT, "--",
+                                    "/usr/bin/sudo", "-n", "-l", "--", *admin.HELPER_ARGS],
+                                   cwd="/", env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5, check=False)
+            return "granted" if check.returncode == 0 else "outcome_unknown"
+        status = observed()
+        if status != "not_found":
+            return self.receipt(request, status)
+        # Do not grant if another execution already left any swap state.
+        # No command invocation of the swap helper here.
+        if admin.observe_swap() != "absent" or exists(admin.STATE / "swap.json"):
+            return self.receipt(request, "blocked")
+        if request["phase"] == "inspect_swap":
+            return self.receipt(request, "not_found")
+        publish(dispatch, record)
+        try:
+            publish(staged, record)
+            result = self.install("activate")
+            if result != {"status": "installed", "capability": "remote_host_admin", "role": "mcp-access-stack-free-2"}:
+                raise ValueError("invalid_grant_receipt")
+            return self.receipt(request, observed())
+        except Exception:
+            return self.receipt(request, "outcome_unknown")
 
     def locked(self, request):
         phase = request["phase"]

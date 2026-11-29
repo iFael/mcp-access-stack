@@ -11,8 +11,11 @@ type Phase = "inspect" | "prepare" | "activate";
 type HostStatus = NonNullable<RemoteHostEnrollmentResult["primary"]>;
 type Receipt = { status: HostStatus; publicKey?: string; peerKeySha256?: string };
 const CAPSULE = "tooling/remote-host-enrollment.py";
+const SWAP_ID = "f66b469e-efcc-4c7b-831a-7c1975c711f3";
+const INVENTORY_ID = "70cf105c-8bfd-45af-9384-099203f03099";
+type SwapGrantStatus = "not_found" | "granted" | "blocked" | "busy" | "operation_conflict" | "outcome_unknown";
 const PINS = {
-  [CAPSULE]: "bbc42f309eeb5c52f3470f6b279af73f3da3d67f0ca3cc4b3d0984a9836da080",
+  [CAPSULE]: "48c910d9b42520088740a8ffed19771edf3d0a36dd7bfc3eb58db25eed610823",
   "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "e004a088a6f421c2bf6983ec880769316b8d3749ca74ccc74d756c4d80cfdfaf",
   "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
   "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
@@ -73,8 +76,8 @@ const pendingConsent = new Set<string>();
 
 // A durable binding is not a lock on the dialog. Publish complete markers
 // atomically; an interrupted write must never create a false approval.
-export function enrollmentMarkers(state: string) {
-  const marker = (name: string) => join(state, "remote-host-enrollment-" + name + ".json");
+export function enrollmentMarkers(state: string, scope: "inventory" | "swap" = "inventory") {
+  const marker = (name: string) => join(state, "remote-host-enrollment-" + (scope === "swap" ? "swap-" : "") + name + ".json");
   async function read(name: string): Promise<string | undefined> {
     const path = marker(name);
     try {
@@ -111,12 +114,12 @@ export function enrollmentMarkers(state: string) {
 }
 
 export async function requestEnrollmentConsent(
-  state: string, operationId: string, prompt: () => Promise<number | null>, signal?: AbortSignal,
+  state: string, operationId: string, prompt: () => Promise<number | null>, signal?: AbortSignal, scope: "inventory" | "swap" = "inventory",
 ): Promise<ConsentStatus> {
   if (pendingConsent.has(state)) return "busy";
   pendingConsent.add(state);
   try {
-    const markers = enrollmentMarkers(state);
+    const markers = enrollmentMarkers(state, scope);
     const approved = await markers.approval();
     if (approved) return approved === operationId ? "authorized" : "operation_conflict";
     // Preserve legacy reservations, including the interrupted first request.
@@ -140,6 +143,10 @@ interface EnrollmentContext {
   reserve(name: string, operationId: string): Promise<boolean>;
   approve(operationId: string, signal?: AbortSignal): Promise<ConsentStatus>;
   request(target: Target, phase: Phase, operationId: string, peerKey?: string, signal?: AbortSignal): Promise<Receipt>;
+  swapApproval?(): Promise<string | undefined>;
+  swapDispatched?(): Promise<string | undefined>;
+  approveSwap?(operationId: string, signal?: AbortSignal): Promise<ConsentStatus>;
+  swapRequest?(phase: "inspect_swap" | "grant_swap", signal?: AbortSignal): Promise<SwapGrantStatus>;
 }
 
 async function prepareContext(): Promise<EnrollmentContext> {
@@ -168,7 +175,31 @@ async function prepareContext(): Promise<EnrollmentContext> {
   const configPath = knownHosts.replace(/\\/gu, "/");
   if (/["\r\n]/u.test(configPath)) throw new Error("invalid_config_path");
   const markers = enrollmentMarkers(state);
+  const swapMarkers = enrollmentMarkers(state, "swap");
+  async function exchange(target: Target, payload: string, signal?: AbortSignal): Promise<string> {
+    if (Buffer.byteLength(payload) > 131072) throw new Error("payload_limit");
+    const result = await run(ssh, ["-F", "NUL", "-T", "-o", "StrictHostKeyChecking=yes",
+      "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+      "-o", "GlobalKnownHostsFile=NUL", "-o", 'UserKnownHostsFile="' + configPath + '"',
+      "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ProxyCommand=none",
+      "-o", "ConnectTimeout=8", "-i", identity, "--", "ubuntu@" + HOSTS[target], command], payload, signal);
+    if (result.code !== 0) throw new Error("remote_outcome_unknown");
+    return result.stdout;
+  }
   return {
+    swapApproval: swapMarkers.approval,
+    swapDispatched: () => markers.read("grant-swap"),
+    approveSwap: (operationId, signal) => requestEnrollmentConsent(state, operationId, async () => {
+      const result = await run(broker, ["--mode", "approve-host-swap", "--operation-id", operationId], "", signal, 120000);
+      return result.code;
+    }, signal, "swap"),
+    async swapRequest(phase, signal) {
+      const value = JSON.parse(await exchange("auxiliary", JSON.stringify({ target: "auxiliary", phase, operationId: SWAP_ID }), signal));
+      if (!value || Object.keys(value).length !== 3 || value.operationId !== SWAP_ID || value.target !== "auxiliary" ||
+          !["not_found", "granted", "blocked", "busy", "operation_conflict", "outcome_unknown"].includes(value.status))
+        throw new Error("swap_grant_receipt");
+      return value.status;
+    },
     approval: markers.approval,
     reserve: markers.reserve,
     approve: (operationId, signal) => requestEnrollmentConsent(state, operationId, async () => {
@@ -178,14 +209,7 @@ async function prepareContext(): Promise<EnrollmentContext> {
     async request(target, phase, operationId, peerKey, signal) {
       const payload = JSON.stringify({ target, phase, operationId, ...(phase !== "inspect" ? { artifacts } : {}),
         ...(phase === "activate" ? { peerKey } : {}) });
-      if (Buffer.byteLength(payload) > 131072) throw new Error("payload_limit");
-      const result = await run(ssh, ["-F", "NUL", "-T", "-o", "StrictHostKeyChecking=yes",
-        "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-        "-o", "GlobalKnownHostsFile=NUL", "-o", 'UserKnownHostsFile="' + configPath + '"',
-        "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ProxyCommand=none",
-        "-o", "ConnectTimeout=8", "-i", identity, "--", "ubuntu@" + HOSTS[target], command], payload, signal);
-      if (result.code !== 0) throw new Error("remote_outcome_unknown");
-      return parseReceipt(result.stdout, target, operationId);
+      return parseReceipt(await exchange(target, payload, signal), target, operationId);
     },
   };
 }
@@ -203,6 +227,28 @@ export class RemoteHostEnrollmentService {
     try {
       const ctx = await (this.deps.context ?? prepareContext)();
       const approved = await ctx.approval();
+      if (action.endsWith("_swap")) {
+        if (input.operationId !== SWAP_ID) return result("operation_conflict");
+        if (approved !== INVENTORY_ID || !ctx.swapApproval || !ctx.swapDispatched || !ctx.approveSwap || !ctx.swapRequest) return result("blocked");
+        const primary = await ctx.request("primary", "inspect", INVENTORY_ID, undefined, signal);
+        const auxiliary = await ctx.request("auxiliary", "inspect", INVENTORY_ID, undefined, signal);
+        if (primary.status !== "active" || auxiliary.status !== "active" ||
+            primary.peerKeySha256 !== digest(auxiliary.publicKey!) || auxiliary.peerKeySha256 !== digest(primary.publicKey!))
+          return result("blocked");
+        const grant = await ctx.swapRequest("inspect_swap", signal);
+        if (grant !== "not_found") return result(grant);
+        const dispatched = await ctx.swapDispatched();
+        if (dispatched) return result(dispatched === SWAP_ID ? "outcome_unknown" : "operation_conflict");
+        const swapApproval = await ctx.swapApproval();
+        if (swapApproval && swapApproval !== SWAP_ID) return result("operation_conflict");
+        if (action === "inspect_swap" || action === "status_swap")
+          return result(swapApproval ? "authorized" : "consent_required");
+        if (!swapApproval) return result(action === "authorize_swap" ? await ctx.approveSwap(SWAP_ID, signal) : "consent_required");
+        if (action === "authorize_swap") return result("authorized");
+        if (action !== "grant_swap") return result("blocked");
+        if (signal?.aborted || !await ctx.reserve("grant-swap", SWAP_ID)) return result("outcome_unknown");
+        return result(await ctx.swapRequest("grant_swap", signal));
+      }
       if (approved && approved !== input.operationId) return result("operation_conflict");
       if (action === "inspect") return result(approved ? "authorized" : "consent_required");
       if (!approved) {

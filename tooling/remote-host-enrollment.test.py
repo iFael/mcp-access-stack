@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
+from types import SimpleNamespace
 
 spec = importlib.util.spec_from_file_location("enrollment", Path(__file__).with_name("remote-host-enrollment.py"))
 enrollment = importlib.util.module_from_spec(spec)
@@ -36,6 +37,72 @@ class Tests(unittest.TestCase):
                     request("activate", peer="ssh-rsa x")):
             with self.assertRaises(ValueError):
                 enrollment.validate(bad)
+
+    def test_swap_grant_rejects_arbitrary_operation_target_and_artifacts(self):
+        request = {"phase": "grant_swap", "target": "auxiliary", "operationId": enrollment.SWAP_ID}
+        self.assertEqual(enrollment.validate(request), request)
+        for bad in ({**request, "operationId": ID}, {**request, "target": "primary"},
+                    {**request, "artifacts": ARTIFACTS}, {**request, "command": "id"}):
+            with self.assertRaises(ValueError):
+                enrollment.validate(bad)
+
+    def test_swap_grant_requires_active_original_enrollment(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(enrollment, "trusted_bytes", side_effect=lambda path, limit=0: path.read_bytes()):
+            calls = []
+            subject = enrollment.Enrollment(Path(directory), lambda req: None, lambda phase: calls.append(phase))
+            req = {"phase": "grant_swap", "target": "auxiliary", "operationId": enrollment.SWAP_ID}
+            self.assertEqual(subject.swap_grant(req)["status"], "blocked")
+            subject.save({"operationId": ID, "target": "auxiliary", "status": "active",
+                          "publicKey": key(b"x"), "peerKeySha256": hashlib.sha256(key(b"y").encode()).hexdigest()})
+            self.assertEqual(subject.swap_grant(req)["status"], "blocked")
+            self.assertEqual(calls, [])
+
+    def test_grant_only_publishes_fixed_authority_and_reconciles_without_repeating_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state, bundle, config, sudoers = root / "state", root / "bundle", root / "config", root / "sudoers"
+            for path in (state, bundle, config):
+                path.mkdir()
+            sudo_bytes = (ROOT / "deploy/linux/mcp-v3-remote-host-admin.sudoers").read_bytes()
+            admin = Mock()
+            admin.STATE = root / "admin-state"
+            admin.ACCOUNT = "synthetic"
+            admin.HELPER_ARGS = ["/fixed/helper"]
+            admin.observe_swap.return_value = "absent"
+            calls = []
+            def install(phase):
+                calls.append(phase)
+                self.assertTrue((state / "swap-grant.json").is_file())
+                (config / "swap-operation.json").write_bytes((bundle / "swap-operation.json").read_bytes())
+                sudoers.write_bytes(sudo_bytes)
+                return {"status": "installed", "capability": "remote_host_admin", "role": "mcp-access-stack-free-2"}
+            subject = enrollment.Enrollment(state, lambda req: self.fail("inventory staging not allowed"), install)
+            subject.save({"operationId": enrollment.INVENTORY_ID, "target": "auxiliary", "status": "active",
+                          "publicKey": key(b"x"), "peerKeySha256": hashlib.sha256(key(b"y").encode()).hexdigest()})
+            original = subject.path.read_bytes()
+            req = {"phase": "grant_swap", "target": "auxiliary", "operationId": enrollment.SWAP_ID}
+            with patch.object(enrollment, "ROOT", bundle), patch.object(enrollment, "CONFIG", config), \
+                 patch.object(enrollment, "SUDOERS", sudoers), patch.object(enrollment, "load_admin", return_value=admin), \
+                 patch.object(enrollment, "trusted_bytes", side_effect=lambda path, limit=0: path.read_bytes()), \
+                 patch.object(enrollment, "trusted_directory"), \
+                 patch.object(enrollment, "publish", side_effect=lambda path, data: path.write_bytes(data)), \
+                 patch.object(enrollment.pwd, "getpwnam", return_value=SimpleNamespace(pw_gid=123)), \
+                 patch.object(enrollment.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as check:
+                self.assertEqual(subject.swap_grant({**req, "phase": "inspect_swap"})["status"], "not_found")
+                admin.observe_swap.return_value = "partial"
+                self.assertEqual(subject.swap_grant(req)["status"], "blocked")
+                self.assertEqual(calls, [])
+                admin.observe_swap.return_value = "absent"
+                self.assertEqual(subject.swap_grant(req)["status"], "granted")
+                self.assertEqual(subject.swap_grant(req)["status"], "granted")
+                self.assertEqual(subject.swap_grant({**req, "phase": "inspect_swap"})["status"], "granted")
+                self.assertEqual(calls, ["activate"])
+                self.assertEqual(subject.path.read_bytes(), original)
+                self.assertEqual(json.loads((config / "swap-operation.json").read_bytes()), {"operationId": enrollment.SWAP_ID})
+                self.assertTrue(all("-l" in args[0] for args, kwargs in check.call_args_list))
+                sudoers.unlink()
+                self.assertEqual(subject.swap_grant(req)["status"], "outcome_unknown")
+                self.assertEqual(calls, ["activate"])
 
     def test_no_arbitrary_public_key_options(self):
         for invalid in ("restrict," + key(b"x"), key(b"x") + " comment", key(b"x") + "\n", "ssh-ed25519 xxx"):
