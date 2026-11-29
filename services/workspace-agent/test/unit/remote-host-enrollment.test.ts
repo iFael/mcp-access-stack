@@ -1,6 +1,9 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { remoteHostEnrollmentInputSchema, relayOperations, relayResultSchemas, remoteHostEnrollmentResultSchema } from "@vs-code-gpt/shared";
-import { RemoteHostEnrollmentService } from "../../src/oracle/remote-host-enrollment.js";
+import { RemoteHostEnrollmentService, requestEnrollmentConsent, enrollmentMarkers } from "../../src/oracle/remote-host-enrollment.js";
+import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createHash } from "node:crypto";
 
 const operationId = "b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48";
@@ -8,6 +11,78 @@ const input = remoteHostEnrollmentInputSchema.parse({ workspaceId: "mcp-access-s
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const primaryKey = "ssh-ed25519 primary-test";
 const auxiliaryKey = "ssh-ed25519 auxiliary-test";
+
+describe("recoverable local host consent", () => {
+  async function withState(run: (state: string) => Promise<void>) {
+    const state = await mkdtemp(join(tmpdir(), "mcp-enrollment-"));
+    try { await run(state); } finally { await rm(state, { recursive: true, force: true }); }
+  }
+  const otherId = "d6b2091e-0c7c-4b8b-88a3-b043c8bcd42e";
+
+  it("reopens the same legacy reservation after denial, interruption or expiration", async () => {
+    await withState(async state => {
+      const marker = join(state, "remote-host-enrollment-consent-request.json");
+      const original = JSON.stringify({ operationId });
+      await writeFile(marker, original);
+      expect(await requestEnrollmentConsent(state, operationId, async () => 6)).toBe("blocked");
+      expect(await requestEnrollmentConsent(state, operationId, async () => { throw new Error("expired"); })).toBe("outcome_unknown");
+      expect(await requestEnrollmentConsent(state, operationId, async () => 0)).toBe("authorized");
+      expect(await readFile(marker, "utf8")).toBe(original);
+      expect(await enrollmentMarkers(state).read("approval")).toBe(operationId);
+      const prompt = jest.fn(async () => 0);
+      expect(await requestEnrollmentConsent(state, operationId, prompt)).toBe("authorized");
+      expect(prompt).not.toHaveBeenCalled();
+    });
+  });
+
+  it("does not allow simultaneous prompts, a different operation or an unknown exit to grant approval", async () => {
+    await withState(async state => {
+      let finish!: (code: number) => void;
+      let entered!: () => void;
+      const ready = new Promise<void>(resolve => { entered = resolve; });
+      const prompt = jest.fn(async () => { entered(); return new Promise<number>(resolve => { finish = resolve; }); });
+      const pending = requestEnrollmentConsent(state, operationId, prompt);
+      await ready;
+      expect(await requestEnrollmentConsent(state, operationId, prompt)).toBe("busy");
+      finish(8);
+      expect(await pending).toBe("busy");
+      expect(prompt).toHaveBeenCalledTimes(1);
+      expect(await requestEnrollmentConsent(state, otherId, prompt)).toBe("operation_conflict");
+      expect(await requestEnrollmentConsent(state, operationId, async () => 7)).toBe("outcome_unknown");
+      expect(await enrollmentMarkers(state).read("approval")).toBeUndefined();
+    });
+  });
+
+  it("does not accept an unbound approval or an aborted prompt", async () => {
+    await withState(async state => {
+      const store = enrollmentMarkers(state);
+      const controller = new AbortController();
+      expect(await requestEnrollmentConsent(state, operationId, async () => {
+        controller.abort();
+        return 0;
+      }, controller.signal)).toBe("outcome_unknown");
+      expect(await store.read("approval")).toBeUndefined();
+      await store.reserve("approval", otherId);
+      await expect(store.approval()).rejects.toThrow("unbound_approval");
+      const prompt = jest.fn(async () => 0);
+      expect(await requestEnrollmentConsent(state, operationId, prompt)).toBe("outcome_unknown");
+      expect(prompt).not.toHaveBeenCalled();
+    });
+  });
+
+  it("fails closed on corrupt approval or reservation and publishes only complete markers", async () => {
+    await withState(async state => {
+      const store = enrollmentMarkers(state);
+      const results = await Promise.all([store.reserve("prepare_primary", operationId), store.reserve("prepare_primary", otherId)]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      expect(await store.read("prepare_primary")).toBe(results[0] ? operationId : otherId);
+      const prompt = jest.fn(async () => 0);
+      await writeFile(join(state, "remote-host-enrollment-consent-request.json"), "");
+      expect(await requestEnrollmentConsent(state, operationId, prompt)).toBe("outcome_unknown");
+      expect(prompt).not.toHaveBeenCalled();
+    });
+  });
+});
 
 describe("remote host enrollment", () => {
   it("rejects arbitrary input and only exposes bound typed operations", () => {
@@ -20,7 +95,7 @@ describe("remote host enrollment", () => {
 
   it("never dispatches without independent local consent", async () => {
     const request = jest.fn(async () => ({ status: "not_found" as const }));
-    const approve = jest.fn(async () => false);
+    const approve = jest.fn(async () => "blocked" as const);
     const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
       approval: async () => undefined, reserve: async () => true, approve, request,
     }) });
@@ -39,7 +114,7 @@ describe("remote host enrollment", () => {
     });
     const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
       approval: async () => operationId, reserve: async () => { if (reserved) return false; reserved = true; return true; },
-      approve: async () => false, request,
+      approve: async () => "blocked" as const, request,
     }) });
     const args = { ...input, action: "prepare_primary" as const };
     expect((await service.execute(args)).status).toBe("outcome_unknown");
@@ -53,7 +128,7 @@ describe("remote host enrollment", () => {
       return { status: "prepared" as const, publicKey: target === "primary" ? primaryKey : auxiliaryKey };
     });
     const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
-      approval: async () => operationId, reserve: async () => true, approve: async () => false, request,
+      approval: async () => operationId, reserve: async () => true, approve: async () => "blocked" as const, request,
     }) });
     expect((await service.execute({ ...input, action: "activate_primary" })).status).toBe("blocked");
     const receipt = await service.execute({ ...input, action: "activate_auxiliary" });
@@ -64,7 +139,7 @@ describe("remote host enrollment", () => {
 
   it("rejects an activation receipt bound to a different peer", async () => {
     const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
-      approval: async () => operationId, reserve: async () => true, approve: async () => false,
+      approval: async () => operationId, reserve: async () => true, approve: async () => "blocked" as const,
       request: async (target, phase) => phase === "inspect"
         ? { status: "prepared", publicKey: target === "primary" ? primaryKey : auxiliaryKey }
         : { status: "active", publicKey: auxiliaryKey, peerKeySha256: hash(auxiliaryKey) },
@@ -72,9 +147,23 @@ describe("remote host enrollment", () => {
     expect((await service.execute({ ...input, action: "activate_auxiliary" })).status).toBe("operation_conflict");
   });
 
+  it.each(["busy", "operation_conflict", "outcome_unknown"] as const)("preserves %s before activation", async status => {
+    const reserve = jest.fn(async () => true);
+    const request = jest.fn(async (target: string, phase: string) => {
+      if (phase !== "inspect") throw new Error("unexpected mutation");
+      return target === "primary" ? { status: "prepared" as const, publicKey: primaryKey } : { status };
+    });
+    const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
+      approval: async () => operationId, reserve, approve: async () => "blocked" as const, request,
+    }) });
+    expect((await service.execute({ ...input, action: "activate_auxiliary" })).status).toBe(status);
+    expect(reserve).not.toHaveBeenCalled();
+    expect(request.mock.calls.every(call => call[1] === "inspect")).toBe(true);
+  });
+
   it("requires matching peer bindings before reporting both hosts active", async () => {
     const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
-      approval: async () => operationId, reserve: async () => false, approve: async () => false,
+      approval: async () => operationId, reserve: async () => false, approve: async () => "blocked" as const,
       request: async (target) => ({ status: "active", publicKey: target === "primary" ? primaryKey : auxiliaryKey,
         peerKeySha256: target === "primary" ? hash(auxiliaryKey) : hash(primaryKey) }),
     }) });

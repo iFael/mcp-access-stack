@@ -31,12 +31,7 @@ internal static class McpCredentialBrokerProgram
                 if (args.Length != 4 || values.Count != 2 || !Regex.IsMatch(Require(values, "operation-id"),
                     @"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
                     RegexOptions.CultureInvariant)) return 2;
-                return MessageBox.Show(
-                    "Autorizar a instalacao do canal restrito de inventario nas duas VMs Oracle do MCP V3?\n\n" +
-                    "Usa a identidade SSH existente deste computador. Nao permite comandos arbitrarios nem autoriza swap.\n\n" +
-                    "Operacao: " + Require(values, "operation-id"),
-                    "MCP V3 - Autorizacao de host", MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes ? 0 : 6;
+                return RunHostEnrollmentConsent(Require(values, "operation-id"));
             }
             if (String.Equals(mode, "read", StringComparison.OrdinalIgnoreCase))
             {
@@ -60,6 +55,46 @@ internal static class McpCredentialBrokerProgram
         catch
         {
             return 1;
+        }
+    }
+
+    private static int RunHostEnrollmentConsent(string operationId)
+    {
+        // OS-owned mutex is released even on termination or companion reload.
+        // Never use the durable operation reservation as a permanent dialog lock.
+        string sid = WindowsIdentity.GetCurrent().User.Value;
+        using (Mutex dialog = new Mutex(false, @"Global\McpV3HostEnrollmentConsent-" + sid))
+        {
+            bool acquired = false;
+            try
+            {
+                try { acquired = dialog.WaitOne(0); }
+                catch (AbandonedMutexException) { acquired = true; }
+                if (!acquired) return 8;
+                // Older releases did not acquire the mutex. Conservatively
+                // refuse while another broker process in this session exists.
+                using (Process current = Process.GetCurrentProcess())
+                {
+                    foreach (Process other in Process.GetProcessesByName(current.ProcessName))
+                    {
+                        using (other)
+                        {
+                            if (other.Id != current.Id && other.SessionId == current.SessionId)
+                                return 8;
+                        }
+                    }
+                }
+                return MessageBox.Show(
+                    "Autorizar a instalacao do canal restrito de inventario nas duas VMs Oracle do MCP V3?\n\n" +
+                    "Usa a identidade SSH existente deste computador. Nao permite comandos arbitrarios nem autoriza swap.\n\n" +
+                    "Operacao: " + operationId,
+                    "MCP V3 - Autorizacao de host", MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes ? 0 : 6;
+            }
+            finally
+            {
+                if (acquired) dialog.ReleaseMutex();
+            }
         }
     }
 
