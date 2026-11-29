@@ -159,6 +159,27 @@ class Tests(unittest.TestCase):
              patch.object(enrollment.os, "walk", return_value=[]):
             self.assertEqual(enrollment.credential_install_preflight(), "node_untrusted")
 
+    def test_credential_preflight_checks_protected_metadata_without_reading_credentials(self):
+        node = Path("/opt/mcp-access-stack/node-v26.10.0-linux-x64/bin/node")
+        node_info = SimpleNamespace(st_mode=0o100755, st_uid=0)
+        protected_info = SimpleNamespace(st_mode=0o100600, st_uid=0, st_gid=0, st_nlink=1)
+        bad_info = SimpleNamespace(st_mode=0o100644, st_uid=0, st_gid=0, st_nlink=1)
+        with patch.object(enrollment, "trusted_directory"), \
+             patch.object(enrollment.os, "walk", return_value=[]), \
+             patch.object(Path, "resolve", return_value=node), \
+             patch.object(Path, "exists", return_value=False), \
+             patch.object(Path, "is_symlink", return_value=False), \
+             patch.object(Path, "lstat") as metadata, \
+             patch.object(enrollment, "trusted_bytes") as read:
+            for entries, expected in (
+                ([node_info, protected_info, protected_info], "host_preconditions_pass"),
+                ([node_info, bad_info], "owner_metadata_untrusted"),
+                ([node_info, protected_info, bad_info], "key_metadata_untrusted"),
+            ):
+                metadata.side_effect = entries
+                self.assertEqual(enrollment.credential_install_preflight(), expected)
+            read.assert_not_called()
+
     def test_credential_bootstrap_preserves_inventory_and_never_redispatches(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
