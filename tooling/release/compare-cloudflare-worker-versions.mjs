@@ -149,7 +149,7 @@ function inspectVersionBinding(bindings) {
 
 // A declared addition is not general permission to change binding metadata.
 function plannedPlainVarAdditionStatus(activeBindings, referenceBindings, addition) {
-  if (!record(addition) || !/^[A-Z][A-Z0-9_]{0,80}$/u.test(addition.name ?? "") ||
+  if (!record(addition) || typeof addition.name !== "string" || !/^[A-Z][A-Z0-9_]{0,80}$/u.test(addition.name) ||
       typeof addition.value !== "string") return "unverified";
   const byName = bindings => {
     const entries = Array.isArray(bindings)

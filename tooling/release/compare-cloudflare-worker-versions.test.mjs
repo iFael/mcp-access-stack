@@ -157,6 +157,8 @@ test("planned plain variable addition proves exact value, unique name and unchan
   const before = { MCP_SESSION: { type: "durable_object_namespace" }, SECRET: { type: "secret_text" } };
   const after = { ...before, [name]: { type: "plain_text", text: "true" } };
   const asArray = bindings => Object.entries(bindings).map(([name, binding]) => ({ name, ...binding }));
+  const malformed = fixture({ currentBindings: before, referenceBindings: after });
+  assert.equal((await compareWorkerVersions({ ...malformed.input, plannedPlainVarAddition: { ...plan, name: [name] } }, malformed.fetchImpl)).plannedPlainVarAddition, "unverified");
   for (const [left, right] of [[before, after], [asArray(before), asArray(after)]]) {
     const f = fixture({ currentBindings: left, referenceBindings: right });
     const result = await compareWorkerVersions({ ...f.input, plannedPlainVarAddition: plan }, f.fetchImpl);

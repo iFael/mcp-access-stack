@@ -28,7 +28,7 @@ export function loadCatalogRollout(value) {
       Object.keys(addition).sort().join(",") !== "name,previousRevision,targetRevision,value" ||
       value.mode !== "catalog" || addition.previousRevision !== value.previousRevision ||
       addition.targetRevision !== value.targetRevision ||
-      !/^[A-Z][A-Z0-9_]{0,80}$/u.test(addition.name ?? "") ||
+      typeof addition.name !== "string" || !/^[A-Z][A-Z0-9_]{0,80}$/u.test(addition.name) ||
       typeof addition.value !== "string" || addition.value.length < 1 || addition.value.length > 256)) {
     throw new CatalogActivationRefused("ROLLOUT_CONFIG_INVALID");
   }

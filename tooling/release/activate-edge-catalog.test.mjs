@@ -126,7 +126,7 @@ test("planned binding transition is revision-pinned and only exact before/after 
   };
   const catalog = loadCatalogRollout({ ...CATALOG, mode: "catalog", plannedPlainVarAddition: addition });
   for (const changed of [{ previousRevision: CATALOG.targetRevision }, { targetRevision: CATALOG.previousRevision },
-    { name: "invalid-name" }, { value: true }, { extra: true }]) {
+    { name: "invalid-name" }, { name: ["NEW_PUBLIC_FLAG"] }, { value: true }, { extra: true }]) {
     assert.throws(() => loadCatalogRollout({ ...catalog, plannedPlainVarAddition: { ...addition, ...changed } }),
       /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/);
   }
