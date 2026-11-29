@@ -147,6 +147,38 @@ function inspectVersionBinding(bindings) {
   return { shape, namePresence: "present", type };
 }
 
+// A declared addition is not general permission to change binding metadata.
+function plannedPlainVarAdditionStatus(activeBindings, referenceBindings, addition) {
+  if (!record(addition) || !/^[A-Z][A-Z0-9_]{0,80}$/u.test(addition.name ?? "") ||
+      typeof addition.value !== "string") return "unverified";
+  const byName = bindings => {
+    const entries = Array.isArray(bindings)
+      ? bindings.map(item => [item?.name, item])
+      : record(bindings) ? Object.entries(bindings) : null;
+    if (!entries || !entries.every(([name, item]) => typeof name === "string" &&
+        record(item) && typeof item.type === "string") ||
+        new Set(entries.map(([name]) => name)).size !== entries.length) return null;
+    return new Map(entries);
+  };
+  const active = byName(activeBindings);
+  const reference = byName(referenceBindings);
+  if (!active || !reference) return "unverified";
+  const { name, value } = addition;
+  const exact = binding => binding?.type === "plain_text" && binding.text === value;
+  const present = active.has(name);
+  if (!exact(reference.get(name)) || (present && !exact(active.get(name)))) return "different";
+  active.delete(name);
+  reference.delete(name);
+  if (active.size !== reference.size ||
+      [...active].some(([key, binding]) => {
+        const peer = reference.get(key);
+        return !peer || binding.type !== peer.type ||
+          (binding.type === "plain_text" && typeof binding.text === "string" &&
+           typeof peer.text === "string" && binding.text !== peer.text);
+      })) return "different";
+  return present ? "unchanged" : "added";
+}
+
 function version(payload, requestedId) {
   const data = unwrap(payload);
   if (data.id !== requestedId || !record(data.resources)) {
@@ -179,7 +211,7 @@ function version(payload, requestedId) {
     }
   }
   return {
-    scriptEtag, runtimeConfig, bindingMetadata,
+    scriptEtag, runtimeConfig, bindingMetadata, bindings,
     bindingInspection: inspectVersionBinding(bindings),
     source: safeSource(data.metadata?.source),
     createdOn: safeTimestamp(data.metadata?.created_on),
@@ -264,6 +296,9 @@ export async function compareWorkerVersions(input, fetchImpl = fetch) {
     scriptEtagEqual,
     runtimeMetadataParity: parity(active.runtimeConfig, reference.runtimeConfig),
     bindingMetadataParity: parity(active.bindingMetadata, reference.bindingMetadata),
+    ...(input.plannedPlainVarAddition === undefined ? {} : {
+      plannedPlainVarAddition: plannedPlainVarAdditionStatus(active.bindings, reference.bindings, input.plannedPlainVarAddition),
+    }),
     referenceBindingInspection: reference.bindingInspection,
     secretValueParity: "unverified",
     status: scriptEtagEqual === null ? "inconclusive" :

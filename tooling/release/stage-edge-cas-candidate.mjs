@@ -28,7 +28,9 @@ export function verifyLocalCandidate(config, source, expectedRevision, catalog =
       config?.migrations?.length !== 1 ||
       config.migrations[0]?.tag !== "v1" ||
       JSON.stringify(config.migrations[0]?.new_sqlite_classes) !== '["McpSession"]' ||
-      JSON.stringify(config?.secrets?.required) !== '["MCP_CONTRACT_PREPARE_TOKEN"]') {
+      JSON.stringify(config?.secrets?.required) !== '["MCP_CONTRACT_PREPARE_TOKEN"]' ||
+      (catalog.plannedPlainVarAddition !== undefined &&
+       config?.vars?.[catalog.plannedPlainVarAddition.name] !== catalog.plannedPlainVarAddition.value)) {
     deny("CONFIG_DRIFT");
   }
   const match = /"contractRevision":\s*"([a-f0-9]{64})"/u.exec(source);
@@ -47,7 +49,7 @@ export function requirePublisherPrerequisites(report, expectedDeployment, expect
       report?.activeVersionId !== expectedVersion ||
       report?.tokenStatus !== "active" ||
       report?.remoteSettingsReadability !== "readable" ||
-      report?.remotePlainVarsParity !== "matching" ||
+      report?.remotePlainVarsParity !== (options.plannedPlainVarAddition === true ? "planned_addition_absent" : "matching") ||
       report?.serviceMigrationTagParity !== "matching" ||
       !secretAcceptable ||
       report?.remoteSecretNameCollision !== "not_observed") {
@@ -231,6 +233,7 @@ async function main() {
     return;
   }
   const config = await validateLocal(input.expectedRevision);
+  const addition = CATALOG.plannedPlainVarAddition;
   if (mode === "secret-file") {
     await writeStageSecretFile(process.env.MCP_CONTRACT_PREPARE_TOKEN, input.temp);
     console.log("EDGE_CAS_STAGE_PROTECTED_SECRET_FILE_READY");
@@ -246,8 +249,19 @@ async function main() {
       accountId: input.accountId, token: input.token,
       deploymentId: input.expectedDeployment, versionId: input.expectedVersion,
       vars: config.vars, requiredSecrets: config.secrets.required,
+      ...(addition === undefined ? {} : { plannedPlainVarAddition: addition.name }),
     });
-    requirePublisherPrerequisites(report, input.expectedDeployment, input.expectedVersion, { bundledSecret: true });
+    // Only sanitized verification states; never print bindings or credentials.
+    console.log("EDGE_CAS_STAGE_PUBLISHER_CHECKS " + JSON.stringify({
+      tokenActive: report.tokenStatus === "active",
+      settingsReadable: report.remoteSettingsReadability === "readable",
+      plainVarsParity: report.remotePlainVarsParity,
+      migrationTagParity: report.serviceMigrationTagParity,
+      requiredSecretsPresence: report.remoteRequiredSecretsPresence,
+      secretNameCollision: report.remoteSecretNameCollision,
+    }));
+    requirePublisherPrerequisites(report, input.expectedDeployment, input.expectedVersion,
+      { bundledSecret: true, plannedPlainVarAddition: addition !== undefined });
     const second = await activeSnapshot(input);
     verifyNoTrafficChange(first, second);
     await writeFile(path.join(input.temp, BASELINE), JSON.stringify({
@@ -266,6 +280,17 @@ async function main() {
   // a failed read-only verification can be reconciled without another upload.
   console.log("EDGE_CAS_STAGE_RECONCILE_VERSION_ID " + uploaded);
   await immutableVersion(input, uploaded);
+  if (addition !== undefined) {
+    const comparison = await compareWorkerVersions({
+      accountId: input.accountId, token: input.token,
+      referenceVersionId: uploaded, plannedPlainVarAddition: addition,
+    });
+    verifyNoTrafficChange(baseline, {
+      deploymentId: comparison.activeDeploymentId, activeVersionId: comparison.activeVersionId,
+    });
+    if (comparison.plannedPlainVarAddition !== "added") deny("PLAIN_VAR_ADDITION_UNVERIFIED");
+    console.log("EDGE_CAS_STAGE_PLANNED_PLAIN_VAR_ADDITION_VERIFIED");
+  }
   verifyNoTrafficChange(baseline, await activeSnapshot(input));
   if (!process.env.GITHUB_OUTPUT) deny("OUTPUT_UNAVAILABLE");
   await appendFile(process.env.GITHUB_OUTPUT, "version_id=" + uploaded + "\n", "utf8");

@@ -23,7 +23,17 @@ export function loadCatalogRollout(value) {
       new Set(value.requiredTools).size !== value.requiredTools.length) {
     throw new CatalogActivationRefused("ROLLOUT_CONFIG_INVALID");
   }
-  return Object.freeze({ ...value, requiredTools: Object.freeze([...value.requiredTools]) });
+  const addition = value.plannedPlainVarAddition;
+  if (addition !== undefined && (!record(addition) ||
+      Object.keys(addition).sort().join(",") !== "name,previousRevision,targetRevision,value" ||
+      value.mode !== "catalog" || addition.previousRevision !== value.previousRevision ||
+      addition.targetRevision !== value.targetRevision ||
+      !/^[A-Z][A-Z0-9_]{0,80}$/u.test(addition.name ?? "") ||
+      typeof addition.value !== "string" || addition.value.length < 1 || addition.value.length > 256)) {
+    throw new CatalogActivationRefused("ROLLOUT_CONFIG_INVALID");
+  }
+  return Object.freeze({ ...value, requiredTools: Object.freeze([...value.requiredTools]),
+    ...(addition === undefined ? {} : { plannedPlainVarAddition: Object.freeze({ ...addition }) }) });
 }
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
 const ACCOUNT = /^[a-f0-9]{32}$/u;
@@ -78,8 +88,11 @@ export function parseInput(env, mode) {
     prepareToken: env.MCP_CONTRACT_PREPARE_TOKEN,
   };
 }
-export function verifyProvenance(p, input, phase, receipt) {
-  if (!record(p) || p.worker !== CATALOG.worker ||
+export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
+  const bindingParity = catalog.plannedPlainVarAddition === undefined
+    ? ["matching", "unverified"].includes(p?.bindingMetadataParity)
+    : p?.plannedPlainVarAddition === (phase === "before" ? "added" : "unchanged");
+  if (!record(p) || p.worker !== catalog.worker ||
       p.referenceVersionId !== input.targetVersion ||
       p.activeDeploymentId !== (phase === "before" ? input.deployment : receipt) ||
       p.activeVersionId !== (phase === "before" || receipt === input.deployment
@@ -88,7 +101,7 @@ export function verifyProvenance(p, input, phase, receipt) {
       p.referenceBindingInspection?.namePresence !== "present" ||
       p.referenceBindingInspection?.type !== "secret_text" ||
       !["matching", "unverified"].includes(p.runtimeMetadataParity) ||
-      !["matching", "unverified"].includes(p.bindingMetadataParity) ||
+      !bindingParity ||
       p.status !== (phase === "before" ? "different_script" : "matching_script") ||
       p.scriptEtagEqual !== (phase !== "before")) deny("DEPLOYMENT_CAS_MISMATCH");
   return true;
@@ -161,7 +174,8 @@ async function health(fetchImpl) {
   return json(response, 16384);
 }
 const provenance = (input, compare) =>
-  compare({ accountId: input.accountId, token: input.token, referenceVersionId: input.targetVersion });
+  compare({ accountId: input.accountId, token: input.token, referenceVersionId: input.targetVersion,
+    ...(CATALOG.plannedPlainVarAddition === undefined ? {} : { plannedPlainVarAddition: CATALOG.plannedPlainVarAddition }) });
 const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /** "deployed" when an earlier activation of the same code already deployed it and only its
