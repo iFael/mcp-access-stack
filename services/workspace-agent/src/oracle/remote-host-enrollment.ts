@@ -15,6 +15,7 @@ const SWAP_ID = "f66b469e-efcc-4c7b-831a-7c1975c711f3";
 const INVENTORY_ID = "70cf105c-8bfd-45af-9384-099203f03099";
 type SwapGrantStatus = "not_found" | "granted" | "blocked" | "busy" | "operation_conflict" | "outcome_unknown";
 type CredentialBootstrapStatus = Exclude<SwapGrantStatus, "granted"> | "bootstrap_installed";
+type NodeRepairStatus = Exclude<SwapGrantStatus, "granted"> | "repaired";
 type CredentialKeyStatus = Exclude<SwapGrantStatus, "granted"> | "key_provisioned";
 type CredentialKeyReceipt = { status: CredentialKeyStatus; wrappedKey?: string };
 type CredentialKeyRequest = {
@@ -31,7 +32,7 @@ const CREDENTIAL_PINS = {
     "services/mcp-gateway/dist/credentials/qualification-runtime.js": "0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3",
 } as const;
 const PINS = {
-  [CAPSULE]: "a88e5b36e938ca7f0674da849b1f38dae765515c559e06b7b9c9efd24dfc4510",
+  [CAPSULE]: "75ccb1fba3db6b305f189d2a7250bdc182280a998bf6d18763d76c948c60dc86",
   "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "e004a088a6f421c2bf6983ec880769316b8d3749ca74ccc74d756c4d80cfdfaf",
   "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
   "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
@@ -92,7 +93,7 @@ const pendingConsent = new Set<string>();
 
 // A durable binding is not a lock on the dialog. Publish complete markers
 // atomically; an interrupted write must never create a false approval.
-export function enrollmentMarkers(state: string, scope: "inventory" | "swap" | "credentials" = "inventory") {
+export function enrollmentMarkers(state: string, scope: "inventory" | "swap" | "credentials" | "node-repair" = "inventory") {
   const marker = (name: string) => join(state, "remote-host-enrollment-" + (scope === "inventory" ? "" : scope + "-") + name + ".json");
   async function read(name: string): Promise<string | undefined> {
     const path = marker(name);
@@ -130,7 +131,7 @@ export function enrollmentMarkers(state: string, scope: "inventory" | "swap" | "
 }
 
 export async function requestEnrollmentConsent(
-  state: string, operationId: string, prompt: () => Promise<number | null>, signal?: AbortSignal, scope: "inventory" | "swap" | "credentials" = "inventory",
+  state: string, operationId: string, prompt: () => Promise<number | null>, signal?: AbortSignal, scope: "inventory" | "swap" | "credentials" | "node-repair" = "inventory",
 ): Promise<ConsentStatus> {
   if (pendingConsent.has(state)) return "busy";
   pendingConsent.add(state);
@@ -167,6 +168,11 @@ interface EnrollmentContext {
   credentialDispatched?(): Promise<string | undefined>;
   approveCredentials?(operationId: string, signal?: AbortSignal): Promise<ConsentStatus>;
   credentialRequest?(phase: "inspect_credentials" | "bootstrap_credentials", operationId: string, signal?: AbortSignal): Promise<CredentialBootstrapStatus>;
+  nodeRepairApproval?(): Promise<string | undefined>;
+  nodeRepairDispatched?(): Promise<string | undefined>;
+  approveNodeRepair?(operationId: string, signal?: AbortSignal): Promise<ConsentStatus>;
+  reserveNodeRepair?(operationId: string): Promise<boolean>;
+  nodeRepairRequest?(phase: "repair_node_credentials" | "status_node_repair_credentials", operationId: string, signal?: AbortSignal): Promise<NodeRepairStatus>;
   credentialDiagnosticRequest?(operationId: string, signal?: AbortSignal): Promise<Pick<RemoteHostEnrollmentResult, "status" | "diagnostic">>;
   credentialKeyRequest?(input: CredentialKeyRequest, signal?: AbortSignal): Promise<CredentialKeyReceipt>;
 }
@@ -205,13 +211,14 @@ async function prepareContext(): Promise<EnrollmentContext> {
   const markers = enrollmentMarkers(state);
   const swapMarkers = enrollmentMarkers(state, "swap");
   const credentialMarkers = enrollmentMarkers(state, "credentials");
-  async function exchange(target: Target, payload: string, signal?: AbortSignal): Promise<string> {
+  const nodeRepairMarkers = enrollmentMarkers(state, "node-repair");
+  async function exchange(target: Target, payload: string, signal?: AbortSignal, timeoutMs = 45000): Promise<string> {
     if (Buffer.byteLength(payload) > 131072) throw new Error("payload_limit");
     const result = await run(ssh, ["-F", "NUL", "-T", "-o", "StrictHostKeyChecking=yes",
       "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
       "-o", "GlobalKnownHostsFile=NUL", "-o", 'UserKnownHostsFile="' + configPath + '"',
       "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ProxyCommand=none",
-      "-o", "ConnectTimeout=8", "-i", identity, "--", "ubuntu@" + HOSTS[target], command], capsule + payload, signal);
+      "-o", "ConnectTimeout=8", "-i", identity, "--", "ubuntu@" + HOSTS[target], command], capsule + payload, signal, timeoutMs);
     if (result.code !== 0) throw new Error("remote_outcome_unknown");
     return result.stdout;
   }
@@ -238,6 +245,21 @@ async function prepareContext(): Promise<EnrollmentContext> {
       if (!value || Object.keys(value).length !== 3 || value.operationId !== operationId || value.target !== "primary" ||
           !["not_found", "bootstrap_installed", "blocked", "busy", "operation_conflict", "outcome_unknown"].includes(value.status))
         throw new Error("credential_bootstrap_receipt");
+      return value.status;
+    },
+    nodeRepairApproval: nodeRepairMarkers.approval,
+    nodeRepairDispatched: () => nodeRepairMarkers.read("dispatch"),
+    reserveNodeRepair: operationId => nodeRepairMarkers.reserve("dispatch", operationId),
+    approveNodeRepair: (operationId, signal) => requestEnrollmentConsent(state, operationId, async () => {
+      const result = await run(broker, ["--mode", "approve-host-node-repair", "--operation-id", operationId], "", signal, 120000);
+      return result.code;
+    }, signal, "node-repair"),
+    async nodeRepairRequest(phase, operationId, signal) {
+      const value = JSON.parse(await exchange("primary", JSON.stringify({ target: "primary", phase, operationId }), signal,
+        phase === "repair_node_credentials" ? 120000 : 45000));
+      if (!value || Object.keys(value).length !== 3 || value.operationId !== operationId || value.target !== "primary" ||
+          !["not_found", "repaired", "blocked", "busy", "operation_conflict", "outcome_unknown"].includes(value.status))
+        throw new Error("node_repair_receipt");
       return value.status;
     },
     async credentialDiagnosticRequest(operationId, signal) {
@@ -330,6 +352,24 @@ export class RemoteHostEnrollmentService {
         if (primary.status !== "active" || auxiliary.status !== "active" ||
             primary.peerKeySha256 !== digest(auxiliary.publicKey!) || auxiliary.peerKeySha256 !== digest(primary.publicKey!))
           return result("blocked");
+        if (action === "authorize_node_repair_credentials" || action === "repair_node_credentials" ||
+            action === "status_node_repair_credentials") {
+          const credentialConsent = await ctx.credentialApproval();
+          if (credentialConsent !== input.operationId) return result(credentialConsent ? "operation_conflict" : "consent_required");
+          if (!ctx.nodeRepairApproval || !ctx.nodeRepairDispatched || !ctx.approveNodeRepair ||
+              !ctx.reserveNodeRepair || !ctx.nodeRepairRequest) return result("unavailable");
+          const consent = await ctx.nodeRepairApproval();
+          if (consent && consent !== input.operationId) return result("operation_conflict");
+          if (!consent) return result(action === "authorize_node_repair_credentials"
+            ? await ctx.approveNodeRepair(input.operationId, signal) : "consent_required");
+          const observed = await ctx.nodeRepairRequest("status_node_repair_credentials", input.operationId, signal);
+          if (observed !== "not_found") return result(observed);
+          const dispatched = await ctx.nodeRepairDispatched();
+          if (dispatched) return result(dispatched === input.operationId ? "outcome_unknown" : "operation_conflict");
+          if (action !== "repair_node_credentials") return result("authorized");
+          if (signal?.aborted || !await ctx.reserveNodeRepair(input.operationId)) return result("outcome_unknown");
+          return result(await ctx.nodeRepairRequest("repair_node_credentials", input.operationId, signal));
+        }
         if (action === "diagnose_credentials") {
           const consent = await ctx.credentialApproval();
           if (consent !== input.operationId) return result(consent ? "operation_conflict" : "consent_required");

@@ -170,6 +170,44 @@ describe("independent credential bootstrap", () => {
       status: "blocked", diagnostic: "raw private detail" }).success).toBe(false);
   });
 
+  it("requires separate Node repair consent and never redispatches a lost mutation", async () => {
+    let consent: string | undefined;
+    let dispatched: string | undefined;
+    let repaired = false;
+    const request = jest.fn(async (target: string) => ({ status: "active" as const,
+      publicKey: target === "primary" ? primaryKey : auxiliaryKey,
+      peerKeySha256: target === "primary" ? hash(auxiliaryKey) : hash(primaryKey) }));
+    const approveNodeRepair = jest.fn(async (id: string) => { consent = id; return "authorized" as const; });
+    const nodeRepairRequest = jest.fn(async (phase: "repair_node_credentials" | "status_node_repair_credentials") => {
+      if (phase === "status_node_repair_credentials") return repaired ? "repaired" as const : "not_found" as const;
+      throw new Error("lost receipt");
+    });
+    const reserveNodeRepair = jest.fn(async (id: string) => {
+      if (dispatched) return false;
+      dispatched = id;
+      return true;
+    });
+    const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
+      approval: async () => inventoryId, approve: async () => "blocked" as const, reserve: async () => false,
+      request, credentialApproval: async () => operationId, credentialDispatched: async () => operationId,
+      approveCredentials: async () => "blocked" as const, credentialRequest: async () => "bootstrap_installed" as const,
+      nodeRepairApproval: async () => consent, nodeRepairDispatched: async () => dispatched,
+      approveNodeRepair, nodeRepairRequest, reserveNodeRepair,
+    }) });
+    const repair = { ...input, action: "repair_node_credentials" as const };
+    const status = { ...input, action: "status_node_repair_credentials" as const };
+    expect((await service.execute(repair)).status).toBe("consent_required");
+    expect(nodeRepairRequest).not.toHaveBeenCalled();
+    expect((await service.execute({ ...input, action: "authorize_node_repair_credentials" })).status).toBe("authorized");
+    expect((await service.execute(repair)).status).toBe("outcome_unknown");
+    expect((await service.execute(status)).status).toBe("outcome_unknown");
+    expect((await service.execute(repair)).status).toBe("outcome_unknown");
+    repaired = true;
+    expect((await service.execute(status)).status).toBe("repaired");
+    expect(reserveNodeRepair).toHaveBeenCalledTimes(1);
+    expect(nodeRepairRequest.mock.calls.filter(call => call[0] === "repair_node_credentials")).toHaveLength(1);
+  });
+
   it("uses independent consent, preserves previous grants and reconciles a lost receipt", async () => {
     let consent: string | undefined;
     let dispatch: string | undefined;
