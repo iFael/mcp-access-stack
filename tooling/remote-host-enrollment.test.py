@@ -161,6 +161,7 @@ class Tests(unittest.TestCase):
 
     def test_credential_preflight_checks_protected_metadata_without_reading_credentials(self):
         node = Path("/opt/mcp-access-stack/node-v26.10.0-linux-x64/bin/node")
+        directory_info = SimpleNamespace(st_mode=0o40755, st_uid=0)
         node_info = SimpleNamespace(st_mode=0o100755, st_uid=0)
         protected_info = SimpleNamespace(st_mode=0o100600, st_uid=0, st_gid=0, st_nlink=1)
         bad_info = SimpleNamespace(st_mode=0o100644, st_uid=0, st_gid=0, st_nlink=1)
@@ -176,8 +177,52 @@ class Tests(unittest.TestCase):
                 ([node_info, bad_info], "owner_metadata_untrusted"),
                 ([node_info, protected_info, bad_info], "key_metadata_untrusted"),
             ):
-                metadata.side_effect = entries
+                metadata.side_effect = [directory_info] * 3 + entries
                 self.assertEqual(enrollment.credential_install_preflight(), expected)
+            read.assert_not_called()
+
+    def test_credential_node_preflight_distinguishes_fixed_untrusted_paths(self):
+        node = Path("/opt/mcp-access-stack/node-v26.10.0-linux-x64/bin/node")
+        directory = SimpleNamespace(st_mode=0o40755, st_uid=0)
+        binary = SimpleNamespace(st_mode=0o100755, st_uid=0)
+        protected = SimpleNamespace(st_mode=0o100600, st_uid=0, st_gid=0, st_nlink=1)
+        valid = [directory, directory, directory, binary]
+        paths = [node.parent.parent, node.parent, Path("/usr/local/bin"), node]
+        cases = (
+            (0, SimpleNamespace(st_mode=0o40755, st_uid=1000), "node_version_owner_untrusted"),
+            (1, SimpleNamespace(st_mode=0o40755, st_uid=1000), "node_bin_owner_untrusted"),
+            (2, SimpleNamespace(st_mode=0o40755, st_uid=1000), "node_link_directory_owner_untrusted"),
+            (3, SimpleNamespace(st_mode=0o100755, st_uid=1000), "node_binary_owner_untrusted"),
+            (0, SimpleNamespace(st_mode=0o40775, st_uid=0), "node_version_directory_untrusted"),
+            (1, SimpleNamespace(st_mode=0o120777, st_uid=0), "node_bin_directory_untrusted"),
+            (2, SimpleNamespace(st_mode=0o40777, st_uid=0), "node_link_directory_untrusted"),
+            (3, SimpleNamespace(st_mode=0o100644, st_uid=0), "node_binary_untrusted"),
+        )
+        with patch.object(enrollment, "trusted_directory") as trust, \
+             patch.object(enrollment.os, "walk", return_value=[]), \
+             patch.object(Path, "lstat", autospec=True) as metadata, \
+             patch.object(Path, "resolve", return_value=node) as resolve, \
+             patch.object(Path, "exists", return_value=False), \
+             patch.object(Path, "is_symlink", return_value=False), \
+             patch.object(enrollment, "trusted_bytes") as read:
+            for index, info, expected in cases:
+                with self.subTest(expected=expected):
+                    metadata.reset_mock()
+                    resolve.reset_mock()
+                    entries = valid.copy()
+                    entries[index] = info
+                    metadata.side_effect = entries
+                    self.assertEqual(enrollment.credential_install_preflight(), expected)
+                    self.assertEqual([call.args[0] for call in metadata.call_args_list], paths[:index + 1])
+                    resolve.assert_not_called()
+            metadata.side_effect = valid
+            resolve.return_value = Path("/different/node")
+            self.assertEqual(enrollment.credential_install_preflight(), "node_link_untrusted")
+            metadata.side_effect = valid + [protected, protected]
+            resolve.return_value = node
+            self.assertEqual(enrollment.credential_install_preflight(), "host_preconditions_pass")
+            trust.assert_any_call(node.parent.parent.parent)
+            trust.assert_any_call(Path("/usr/local"))
             read.assert_not_called()
 
     def test_credential_bootstrap_preserves_inventory_and_never_redispatches(self):

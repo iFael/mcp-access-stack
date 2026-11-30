@@ -301,11 +301,28 @@ def credential_install_preflight():
                     return stage
         stage = "node_untrusted"
         node = Path("/opt/mcp-access-stack/node-v26.10.0-linux-x64/bin/node")
-        trusted_directory(node.parent)
-        trusted_directory(Path("/usr/local/bin"))
+        # Shared ancestors are still checked; distinguish only fixed paths,
+        # without returning filesystem metadata or accepting caller paths.
+        trusted_directory(node.parent.parent.parent)
+        trusted_directory(Path("/usr/local"))
+        for directory, stage, owner_stage in (
+            (node.parent.parent, "node_version_directory_untrusted", "node_version_owner_untrusted"),
+            (node.parent, "node_bin_directory_untrusted", "node_bin_owner_untrusted"),
+            (Path("/usr/local/bin"), "node_link_directory_untrusted", "node_link_directory_owner_untrusted"),
+        ):
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022:
+                return stage
+            if info.st_uid != 0:
+                return owner_stage
+        stage = "node_binary_untrusted"
         info = node.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
-                or not info.st_mode & 0o111 or Path("/usr/local/bin/node").resolve(strict=True) != node):
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or not info.st_mode & 0o111:
+            return stage
+        if info.st_uid != 0:
+            return "node_binary_owner_untrusted"
+        stage = "node_link_untrusted"
+        if Path("/usr/local/bin/node").resolve(strict=True) != node:
             return stage
         stage = "config_untrusted"
         trusted_directory(CREDENTIAL_CONFIG)
