@@ -5,6 +5,8 @@ This deployment-specific capsule stages exact release bytes, never arbitrary
 files or commands. It does not install a general root shell.
 """
 import base64
+import ctypes
+import tarfile
 import fcntl
 import hashlib
 import secrets
@@ -68,6 +70,9 @@ CREDENTIAL_TARGETS = {
 }
 CREDENTIAL_LEGACY_SUDO = Path("/etc/sudoers.d/mcp-v3-credential-qualification")
 CREDENTIAL_UNIT = Path("/etc/systemd/system/mcp-v3-credential-qualification.service")
+NODE_ROOT = Path("/opt/mcp-access-stack/node-v26.10.0-linux-x64")
+NODE_ARCHIVE_SHA256 = "ca70e9e349de048b9522abb3adc05b3bd6f43c5ffd3ec57916c7da292f59f022"
+NODE_ARCHIVE_URL = "https://nodejs.org/dist/v26.10.0/node-v26.10.0-linux-x64.tar.xz"
 
 def public_key(value):
     if not isinstance(value, str) or len(value) > 256:
@@ -110,7 +115,8 @@ def validate(request):
         if len(der) != 422 or base64.b64encode(der).decode() != request["wrappingKey"]:
             raise ValueError("invalid_credential_key_enrollment")
         return request
-    if phase in ("inspect_credentials", "bootstrap_credentials", "diagnose_credentials"):
+    if phase in ("inspect_credentials", "bootstrap_credentials", "diagnose_credentials",
+                 "repair_node_credentials", "status_node_repair_credentials"):
         fields = {"phase", "target", "operationId"}
         if phase == "bootstrap_credentials":
             fields.add("artifacts")
@@ -341,6 +347,169 @@ def credential_install_preflight():
     except Exception:
         return stage
 
+def node_tree_matches(reference, fd):
+    """Compare an untrusted existing directory by descriptors, never following links."""
+    if set(os.listdir(fd)) != {p.name for p in reference.iterdir()}:
+        return False
+    for expected in reference.iterdir():
+        info = expected.lstat()
+        actual = os.stat(expected.name, dir_fd=fd, follow_symlinks=False)
+        if info.st_uid != 0 or info.st_gid != 0 or stat.S_IFMT(info.st_mode) != stat.S_IFMT(actual.st_mode):
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            if os.readlink(expected.name, dir_fd=fd) != os.readlink(expected):
+                return False
+            continue
+        if info.st_mode & 0o7022 or stat.S_IMODE(info.st_mode) != stat.S_IMODE(actual.st_mode):
+            return False
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(expected.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                if not node_tree_matches(expected, child):
+                    return False
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(info.st_mode):
+            if actual.st_nlink != 1 or actual.st_size != info.st_size:
+                return False
+            child = os.open(expected.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(child, "rb") as file, expected.open("rb") as official:
+                observed = os.fstat(file.fileno())
+                if (not stat.S_ISREG(observed.st_mode) or observed.st_nlink != 1
+                        or observed.st_size != info.st_size):
+                    return False
+                remaining = info.st_size
+                while remaining:
+                    size = min(remaining, 1048576)
+                    data = file.read(size)
+                    if len(data) != size or data != official.read(size):
+                        return False
+                    remaining -= size
+                if file.read(1):
+                    return False
+        else:
+            return False
+    return True
+
+def exchange_node_directories(first, second):
+    # Atomic same-filesystem replacement. The old installation remains intact
+    # under a root-only directory; running processes keep their open files.
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(-100, os.fsencode(first), -100, os.fsencode(second), 2) != 0:
+        raise OSError(ctypes.get_errno(), "node_exchange_failed")
+    for parent in (first.parent, second.parent):
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+def node_repair_status(stage, operation_id):
+    if not stage.exists() and not stage.is_symlink():
+        return "not_found"
+    try:
+        trusted_directory(stage)
+        if stat.S_IMODE(stage.lstat().st_mode) != 0o700:
+            return "outcome_unknown"
+        record = json.loads(trusted_bytes(stage / "receipt.json", 2048))
+        if record.get("operationId") != operation_id:
+            return "operation_conflict"
+        if set(record) != {"operationId", "original", "candidate", "binarySha256"}:
+            return "outcome_unknown"
+        def identity(path):
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError("node_directory")
+            return [info.st_dev, info.st_ino]
+        if identity(NODE_ROOT) != record["candidate"] or identity(stage / NODE_ROOT.name) != record["original"]:
+            return "outcome_unknown"
+        trusted_directory(NODE_ROOT / "bin")
+        binary = NODE_ROOT / "bin/node"
+        info = binary.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or info.st_mode & 0o7022 or not info.st_mode & 0o111 or info.st_nlink != 1):
+            return "outcome_unknown"
+        with binary.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() != record["binarySha256"]:
+                return "outcome_unknown"
+        trusted_directory(Path("/usr/local/bin"))
+        if Path("/usr/local/bin/node").resolve(strict=True) != binary:
+            return "outcome_unknown"
+        return "repaired"
+    except Exception:
+        return "outcome_unknown"
+
+def extract_node_archive(archive, stage):
+    with tarfile.open(archive, "r:xz") as bundle:
+        members = bundle.getmembers()
+        if (len(members) > 20000 or sum(m.size for m in members) > 536870912
+                or len({m.name for m in members}) != len(members)
+                or any(not (m.name == NODE_ROOT.name or m.name.startswith(NODE_ROOT.name + "/"))
+                       or not (m.isdir() or m.isfile() or m.issym())
+                       or (m.isdir() and m.mode != 0o755)
+                       or (m.isfile() and m.mode not in (0o644, 0o755)) for m in members)):
+            return False
+        bundle.extractall(stage, members=members, filter="data")
+        # data_filter deliberately omits directory modes/ownership. Restore
+        # only the safe modes of the pinned archive in the private stage.
+        for member in members:
+            if member.issym():
+                continue
+            path = stage / member.name
+            if path.is_symlink():
+                return False
+            path.chmod(member.mode, follow_symlinks=False)
+    return True
+
+def repair_node_runtime(stage, operation_id):
+    # Only the observed ownership defect is repairable. Never bless existing
+    # files by chown, execute the old runtime, or modify a shared symlink.
+    if credential_install_preflight() != "node_version_owner_untrusted":
+        return "blocked"
+    trusted_directory(NODE_ROOT.parent)
+    trusted_directory(Path("/usr/local/bin"))
+    if Path("/usr/local/bin/node").resolve(strict=True) != NODE_ROOT / "bin/node":
+        return "blocked"
+    stage.mkdir(mode=0o700)  # persistent one-shot reservation; never reused
+    try:
+        archive = stage / "node.tar.xz"
+        subprocess.run(["/usr/bin/curl", "--fail", "--silent", "--show-error",
+                        "--proto", "=https", "--connect-timeout", "10", "--max-time", "90",
+                        "--max-filesize", "67108864", "--output", str(archive), NODE_ARCHIVE_URL],
+                       cwd="/", env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=95, check=True)
+        with archive.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() != NODE_ARCHIVE_SHA256:
+                return "blocked"
+        if not extract_node_archive(archive, stage):
+            return "blocked"
+        candidate = stage / NODE_ROOT.name
+        trusted_directory(candidate / "bin")
+        current_fd = os.open(NODE_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            original = os.fstat(current_fd)
+            if original.st_uid == 0 or stat.S_IMODE(original.st_mode) != stat.S_IMODE(candidate.lstat().st_mode):
+                return "blocked"
+            if not node_tree_matches(candidate, current_fd):
+                return "blocked"
+            new = candidate.lstat()
+            with (candidate / "bin/node").open("rb") as file:
+                binary_digest = hashlib.file_digest(file, "sha256").hexdigest()
+            record = {"operationId": operation_id, "original": [original.st_dev, original.st_ino],
+                      "candidate": [new.st_dev, new.st_ino], "binarySha256": binary_digest}
+            publish(stage / "receipt.json", json.dumps(record, separators=(",", ":")).encode())
+            observed = NODE_ROOT.lstat()
+            if (observed.st_dev, observed.st_ino) != (original.st_dev, original.st_ino):
+                return "outcome_unknown"
+            exchange_node_directories(NODE_ROOT, candidate)
+        finally:
+            os.close(current_fd)
+        return node_repair_status(stage, operation_id)
+    except Exception:
+        return "outcome_unknown"
+
 def load_admin():
     trusted_directory(ADMIN_PROGRAM.parent)
     if hashlib.sha256(trusted_bytes(ADMIN_PROGRAM)).hexdigest() != PINS["tooling/remote-host-admin.py"]:
@@ -389,7 +558,7 @@ class Enrollment:
         trusted_directory(self.state)
         if stat.S_IMODE(self.state.lstat().st_mode) != 0o700:
             raise ValueError("untrusted_state")
-        if phase in ("inspect", "inspect_swap", "grant_swap", "inspect_credentials", "bootstrap_credentials", "diagnose_credentials", "inspect_credential_key", "provision_credential_key") and not (self.state / "lock").exists():
+        if phase in ("inspect", "inspect_swap", "grant_swap", "inspect_credentials", "bootstrap_credentials", "diagnose_credentials", "repair_node_credentials", "status_node_repair_credentials", "inspect_credential_key", "provision_credential_key") and not (self.state / "lock").exists():
             return self.receipt(request, "not_found")
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
         if phase in ("prepare", "activate"):
@@ -407,6 +576,8 @@ class Enrollment:
                 return self.swap_grant(request)
             if phase == "diagnose_credentials":
                 return self.credential_diagnose(request)
+            if phase in ("repair_node_credentials", "status_node_repair_credentials"):
+                return self.credential_node_repair(request)
             if phase in ("inspect_credentials", "bootstrap_credentials"):
                 return self.credential_bootstrap(request)
             if phase in ("inspect_credential_key", "provision_credential_key"):
@@ -420,6 +591,17 @@ class Enrollment:
         diagnostic = credential_install_preflight()
         return self.receipt(request, "bootstrap_installed" if diagnostic == "host_preconditions_pass" else "blocked",
                             diagnostic=diagnostic)
+
+    def credential_node_repair(self, request):
+        observed = self.credential_bootstrap({**request, "phase": "inspect_credentials"})
+        if observed["status"] != "bootstrap_installed":
+            return observed
+        operation_id = request["operationId"]
+        stage = NODE_ROOT.parent / (".credential-node-repair-" + operation_id)
+        status = node_repair_status(stage, operation_id)
+        if status != "not_found" or request["phase"] == "status_node_repair_credentials":
+            return self.receipt(request, status)
+        return self.receipt(request, repair_node_runtime(stage, operation_id))
 
     def credential_key(self, request):
         # Host root generates the key. Only an RSA-OAEP ciphertext under the

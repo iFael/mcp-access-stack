@@ -68,7 +68,9 @@ try {
         @{ Mode = 'approve-host-swap'; Id = 'f66b469e-efcc-4c7b-831a-7c1975c711f3'; Exit = 8 },
         @{ Mode = 'approve-host-swap'; Id = 'b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48'; Exit = 2 },
         @{ Mode = 'approve-host-credentials'; Id = 'b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48'; Exit = 8 },
-        @{ Mode = 'approve-host-credentials'; Id = 'invalid'; Exit = 2 }
+        @{ Mode = 'approve-host-credentials'; Id = 'invalid'; Exit = 2 },
+        @{ Mode = 'approve-host-node-repair'; Id = 'b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48'; Exit = 8 },
+        @{ Mode = 'approve-host-node-repair'; Id = 'invalid'; Exit = 2 }
     )) {
         $consentProcess = Start-Process -FilePath $broker -ArgumentList @(
             '--mode', $case.Mode, '--operation-id', $case.Id

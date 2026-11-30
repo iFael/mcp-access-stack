@@ -46,6 +46,13 @@ internal static class McpCredentialBrokerProgram
                     RegexOptions.CultureInvariant)) return 2;
                 return RunHostEnrollmentConsent(Require(values, "operation-id"), "credentials");
             }
+            if (String.Equals(mode, "approve-host-node-repair", StringComparison.Ordinal))
+            {
+                if (args.Length != 4 || values.Count != 2 || !Regex.IsMatch(Require(values, "operation-id"),
+                    @"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                    RegexOptions.CultureInvariant)) return 2;
+                return RunHostEnrollmentConsent(Require(values, "operation-id"), "node-repair");
+            }
             if (String.Equals(mode, "read", StringComparison.OrdinalIgnoreCase))
             {
                 return RunRead(values);
@@ -98,7 +105,10 @@ internal static class McpCredentialBrokerProgram
                     }
                 }
                 return MessageBox.Show(
-                    (scope == "credentials"
+                    (scope == "node-repair"
+                        ? "Autorizar SOMENTE o reparo da instalacao fixa Node.js 26.10.0 na VM principal mcp-access-stack?\n\n" +
+                          "Compara a distribuicao oficial com checksum fixo e a instalacao existente, troca atomicamente por copia root verificada e preserva a anterior. Nao altera credenciais nem permite comandos arbitrarios.\n\n"
+                        : scope == "credentials"
                         ? "Autorizar SOMENTE o bootstrap protegido do servico de qualificacao de credenciais sinteticas na VM principal mcp-access-stack?\n\n" +
                           "Instala os artefatos verificados e o socket restrito; autoriza a chave HMAC exclusiva gerada na VM e entregue cifrada ao Edge para qualificacao sintetica. Nao concede acesso a credenciais reais nem comandos arbitrarios.\n\n"
                         : scope == "swap"

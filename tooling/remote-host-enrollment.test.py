@@ -5,6 +5,8 @@ import importlib.util
 import json
 import os
 import subprocess
+import stat
+import tarfile
 from pathlib import Path
 import tempfile
 import unittest
@@ -149,6 +151,125 @@ class Tests(unittest.TestCase):
                 bootstrap.assert_called_with({**req, "phase": "inspect_credentials"})
             publish.assert_not_called()
             install.assert_not_called()
+
+    def test_node_repair_request_is_fixed_and_one_shot(self):
+        req = {"phase": "repair_node_credentials", "target": "primary", "operationId": ID}
+        for phase in ("repair_node_credentials", "status_node_repair_credentials"):
+            self.assertEqual(enrollment.validate({**req, "phase": phase}), {**req, "phase": phase})
+        for bad in ({**req, "target": "auxiliary"}, {**req, "operationId": "../escape"},
+                    {**req, "path": "/tmp"}, {**req, "url": "https://example.org"}, {**req, "command": "id"}):
+            with self.assertRaises(ValueError):
+                enrollment.validate(bad)
+        subject = enrollment.Enrollment()
+        with patch.object(subject, "credential_bootstrap") as bootstrap, \
+             patch.object(enrollment, "node_repair_status") as status, \
+             patch.object(enrollment, "repair_node_runtime", return_value="outcome_unknown") as repair:
+            bootstrap.return_value = subject.receipt(req, "operation_conflict")
+            self.assertEqual(subject.credential_node_repair(req)["status"], "operation_conflict")
+            status.assert_not_called()
+            bootstrap.return_value = subject.receipt(req, "bootstrap_installed")
+            status.return_value = "not_found"
+            self.assertEqual(subject.credential_node_repair({**req, "phase": "status_node_repair_credentials"})["status"], "not_found")
+            repair.assert_not_called()
+            self.assertEqual(subject.credential_node_repair(req)["status"], "outcome_unknown")
+            status.return_value = "outcome_unknown"
+            self.assertEqual(subject.credential_node_repair(req)["status"], "outcome_unknown")
+            status.return_value = "repaired"
+            self.assertEqual(subject.credential_node_repair(req)["status"], "repaired")
+            repair.assert_called_once_with(enrollment.NODE_ROOT.parent / (".credential-node-repair-" + ID), ID)
+
+    def test_node_tree_checks_exact_bytes_types_modes_and_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reference, actual = root / "official", root / "existing"
+            for tree in (reference, actual):
+                (tree / "bin").mkdir(parents=True)
+                (tree / "bin/node").write_bytes(b"official synthetic bytes")
+                (tree / "bin/node").chmod(0o755)
+                (tree / "bin/npm").symlink_to("node")
+            lstat = Path.lstat
+            def owner(path):
+                info = lstat(path)
+                return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=0, st_size=info.st_size)
+            fd = os.open(actual, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with patch.object(Path, "lstat", autospec=True, side_effect=owner):
+                    self.assertTrue(enrollment.node_tree_matches(reference, fd))
+                    (actual / "bin/node").write_bytes(b"modified synthetic byte!")
+                    self.assertFalse(enrollment.node_tree_matches(reference, fd))
+                    (actual / "bin/node").write_bytes(b"official synthetic bytes")
+                    (actual / "bin/node").chmod(0o775)
+                    self.assertFalse(enrollment.node_tree_matches(reference, fd))
+                    (actual / "bin/node").chmod(0o755)
+                    (actual / "extra").write_text("unexpected")
+                    self.assertFalse(enrollment.node_tree_matches(reference, fd))
+                    (actual / "extra").unlink()
+                    (actual / "bin/npm").unlink()
+                    (actual / "bin/npm").symlink_to("/etc/passwd")
+                    self.assertFalse(enrollment.node_tree_matches(reference, fd))
+                    (actual / "bin/npm").unlink()
+                    (actual / "bin/npm").symlink_to("node")
+                    (actual / "bin/node").unlink()
+                    (actual / "bin/node").symlink_to("/etc/passwd")
+                    self.assertFalse(enrollment.node_tree_matches(reference, fd))
+            finally:
+                os.close(fd)
+
+    def test_node_extraction_restores_safe_directory_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / enrollment.NODE_ROOT.name
+            (source / "bin").mkdir(parents=True)
+            (source / "bin/node").write_bytes(b"synthetic")
+            source.chmod(0o755)
+            (source / "bin").chmod(0o755)
+            (source / "bin/node").chmod(0o755)
+            (source / "bin/npm").symlink_to("node")
+            archive = root / "node.tar.xz"
+            with tarfile.open(archive, "w:xz") as bundle:
+                bundle.add(source, arcname=source.name)
+            stage = root / "stage"
+            stage.mkdir(mode=0o700)
+            self.assertTrue(enrollment.extract_node_archive(archive, stage))
+            candidate = stage / source.name
+            for path in (candidate, candidate / "bin", candidate / "bin/node"):
+                self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o755)
+            self.assertEqual(os.readlink(candidate / "bin/npm"), "node")
+            self.assertEqual((candidate / "bin/node").read_bytes(), b"synthetic")
+            (source / "bin/node").chmod(0o777)
+            with tarfile.open(archive, "w:xz") as bundle:
+                bundle.add(source, arcname=source.name)
+            self.assertFalse(enrollment.extract_node_archive(archive, stage))
+
+    def test_atomic_node_exchange_preserves_original_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second = root / "live", root / "stage" / "candidate"
+            first.mkdir()
+            second.mkdir(parents=True)
+            (first / "node").write_text("original")
+            (second / "node").write_text("verified")
+            enrollment.exchange_node_directories(first, second)
+            self.assertEqual((first / "node").read_text(), "verified")
+            self.assertEqual((second / "node").read_text(), "original")
+
+    def test_node_repair_refuses_other_diagnostic_and_wrong_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            node = root / "node-v26.10.0-linux-x64"
+            stage = root / "stage"
+            with patch.object(enrollment, "NODE_ROOT", node), \
+                 patch.object(enrollment, "credential_install_preflight", return_value="node_binary_untrusted") as preflight, \
+                 patch.object(enrollment, "trusted_directory"), \
+                 patch.object(Path, "resolve", return_value=node / "bin/node"), \
+                 patch.object(enrollment, "exchange_node_directories") as exchange, \
+                 patch.object(enrollment.subprocess, "run", side_effect=lambda *args, **kwargs: (stage / "node.tar.xz").write_bytes(b"wrong")):
+                self.assertEqual(enrollment.repair_node_runtime(stage, ID), "blocked")
+                self.assertFalse(stage.exists())
+                preflight.return_value = "node_version_owner_untrusted"
+                self.assertEqual(enrollment.repair_node_runtime(stage, ID), "blocked")
+                self.assertTrue(stage.exists())
+                exchange.assert_not_called()
 
     def test_credential_preflight_reports_fixed_stage_without_exception_text(self):
         with patch.object(enrollment, "trusted_directory", side_effect=ValueError("private detail")), \
