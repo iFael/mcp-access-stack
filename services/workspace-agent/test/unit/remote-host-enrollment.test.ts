@@ -147,7 +147,7 @@ describe("independent credential bootstrap", () => {
     const reserve = jest.fn(async () => false);
     const approveCredentials = jest.fn(async () => "blocked" as const);
     const credentialRequest = jest.fn(async () => "not_found" as const);
-    const credentialDiagnosticRequest = jest.fn(async (_operationId: string, _signal?: AbortSignal) => ({ status: "blocked" as const, diagnostic: "node_untrusted" as const }));
+    const credentialDiagnosticRequest = jest.fn(async (_operationId: string, _signal?: AbortSignal) => ({ status: "blocked" as const, diagnostic: "node_binary_owner_untrusted" as const }));
     const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
       approval: async () => inventoryId, approve: async () => "blocked" as const, reserve, request,
       credentialApproval: async () => consent, credentialDispatched: async () => undefined,
@@ -160,7 +160,7 @@ describe("independent credential bootstrap", () => {
     expect(credentialDiagnosticRequest).not.toHaveBeenCalled();
     consent = operationId;
     expect(await service.execute(diagnostic)).toEqual({ workspaceId: input.workspaceId, operationId,
-      status: "blocked", diagnostic: "node_untrusted" });
+      status: "blocked", diagnostic: "node_binary_owner_untrusted" });
     expect(credentialDiagnosticRequest).toHaveBeenCalledTimes(1);
     expect(credentialDiagnosticRequest).toHaveBeenCalledWith(operationId, undefined);
     expect(credentialRequest).not.toHaveBeenCalled();

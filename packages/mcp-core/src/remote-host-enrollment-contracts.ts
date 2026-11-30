@@ -12,7 +12,7 @@ const hostState = z.enum(["not_found", "prepared", "active", "blocked", "busy", 
 export const remoteHostEnrollmentResultSchema = z.strictObject({
   ...binding,
   status: z.enum(["consent_required", "authorized", "prepared", "active", "granted", "bootstrap_installed", "key_provisioned", "not_found", "blocked", "busy", "operation_conflict", "outcome_unknown", "unavailable"]),
-  diagnostic: z.enum(["runtime_untrusted", "node_untrusted", "config_untrusted", "owner_metadata_untrusted", "key_metadata_untrusted", "unit_untrusted", "host_preconditions_pass"]).optional(),
+  diagnostic: z.enum(["runtime_untrusted", "node_untrusted", "node_version_directory_untrusted", "node_version_owner_untrusted", "node_bin_directory_untrusted", "node_bin_owner_untrusted", "node_link_directory_untrusted", "node_link_directory_owner_untrusted", "node_binary_untrusted", "node_binary_owner_untrusted", "node_link_untrusted", "config_untrusted", "owner_metadata_untrusted", "key_metadata_untrusted", "unit_untrusted", "host_preconditions_pass"]).optional(),
   primary: hostState.optional(),
   auxiliary: hostState.optional(),
 });
