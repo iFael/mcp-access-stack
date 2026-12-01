@@ -46,6 +46,17 @@ describe("Central Memory Edge repository authorization",()=>{
     expect(await authorizeCentralMemory("memory_update",
       {...args(other.id),action:"create"},user.id,acl)).toBeNull();
   });
+  it("restricts governance writes and retirement to the owner, without blocking ordinary editor updates",async()=>{
+    const owner=async()=>({role:"owner" as const});
+    const editor=async()=>({role:"editor" as const});
+    for(const action of ["create","revise","resolve"]){
+      const input={...args("repo_example"),recordId:"governance:policy:security",action};
+      expect(await authorizeCentralMemory("memory_update",input,"owner",owner)).toBeNull();
+      expect(await authorizeCentralMemory("memory_update",input,"editor",editor)).toBe("PERMISSION_DENIED");
+    }
+    expect(await authorizeCentralMemory("memory_update",{...args("repo_example"),recordId:"task:one",action:"revise"},"editor",editor)).toBeNull();
+    expect(await authorizeCentralMemory("memory_context",args("repo_example"),"editor",editor)).toBeNull();
+  });
   it("enforces viewer read-only privileges when a repository is shared",async()=>{
     const allowed=async(_id:string,_repo:string)=>({role:"viewer" as const});
     expect(await authorizeCentralMemory("memory_context",args("repo_example"),

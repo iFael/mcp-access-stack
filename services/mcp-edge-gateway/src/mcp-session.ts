@@ -49,13 +49,13 @@ import {
 import { EdgeRepositoryControlPlane } from "./control-plane/repository-control-plane.js";
 import { mirrorMemoryUpdateResponse, mirrorLegacyActivationResponse, mirrorNativeCheckpointResponse, mirrorMonitorRecoveryPage, markNativeCheckpointDeferred, exportCentralMemoryRecovery, verifyLegacyCutoverRecovery } from "./control-plane/central-memory-recovery.js";
 import { mirrorLegacyImportResponse } from "./control-plane/central-memory-legacy-archive.js";
-import { findMemoryRepositoryId, memoryContextMessage, appendMemoryContextText } from "./control-plane/central-memory-context.js";
+import { findMemoryRepositoryId, memoryContextMessage, appendMemoryContextText, governanceBriefing, GOVERNANCE_QUERY, WorkspaceMemoryReads } from "./control-plane/central-memory-context.js";
 import { authorizeCentralMemory } from "./control-plane/central-memory-access.js";
 import { DeviceAdminDashboard } from "./control-plane/device-admin-dashboard.js";
 import { CloudAuditStore } from "./control-plane/cloud-audit-store.js";
 import { CredentialOperationLedger } from "./control-plane/credential-operation-ledger.js";
 import { encryptSyntheticQualification } from "./control-plane/synthetic-qualification.js";
-import { ProgressPlans } from "./control-plane/progress-card.js";
+import { ProgressPlans, progressSession } from "./control-plane/progress-card.js";
 import { CompletionEvents } from "./control-plane/completion-events.js";
 import {
   EXPECTED_MCP_CONTRACT_REVISION,
@@ -210,6 +210,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   private readonly accountStore: EdgeAccountStore;
   private readonly repositoryControlPlane: EdgeRepositoryControlPlane;
   private readonly progressPlans: ProgressPlans;
+  private readonly workspaceMemoryReads = new WorkspaceMemoryReads();
   private readonly completionEvents: CompletionEvents;
   private readonly genericReleaseCalls = new WeakSet<object>();
   private contractRolloutState!: McpContractRolloutStateV1;
@@ -1688,6 +1689,19 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     unavailableResponse?: () => Response,
   ): Promise<Response> {
     const invocation = readMcpToolInvocation(body);
+    const session = progressSession(body);
+    const workspaceId = invocation?.arguments.workspaceId;
+    // Memory and recovery remain available even if the context authority is down.
+    // Ordinary scoped work starts with the existing native context operation.
+    const contextExempt = new Set(["get_workspace_context", "memory_context", "memory_update", "memory_recovery_export",
+      "get_release_state", "get_background_task", "wait_background_task", "github_get_commit_checks",
+      "github_wait_commit_checks_watch", "mcp_update", "release_orchestrator", "github_workflow_operation"]);
+    if(principal.userId && session && invocation && typeof workspaceId==="string" &&
+      !contextExempt.has(invocation.name) &&
+      this.workspaceMemoryReads.needsRead(principal.userId,session,workspaceId)){
+      return mcpToolError(body,"MEMORY_CONTEXT_REQUIRED",
+        "Call get_workspace_context for this workspace now; read current governance and relevant context, then retry this unchanged operation. This is a technical read, not a request for user approval. The original operation was not dispatched.");
+    }
     const companionResponse = await this.tryRelayCompanionMcpRequest(
       request,
       body,
@@ -1704,6 +1718,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       unavailableResponse,
     );
     if (principal.userId && invocation?.name === "memory_update") {
+      if(typeof invocation.arguments.recordId==="string" && invocation.arguments.recordId.startsWith(GOVERNANCE_QUERY))
+        this.workspaceMemoryReads.invalidateUser(principal.userId);
       try {
         if(invocation.arguments.action==="activate_legacy"){
           await mirrorLegacyActivationResponse(
@@ -1764,14 +1780,49 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     const invocation=readMcpToolInvocation(body);
     if(!principal.userId||invocation?.name!=="get_workspace_context"||
       typeof invocation.arguments.workspaceId!=="string"||!response.ok)return response;
+    if(!await readMcpStructuredContent(response.clone()))return response;
+    const session=progressSession(body);
+    const workspaceId=invocation.arguments.workspaceId;
+    const generation=session?this.workspaceMemoryReads.beginRead(principal.userId,session,workspaceId):undefined;
+    const markRead=()=>{if(session&&generation!==undefined)this.workspaceMemoryReads.markRead(principal.userId!,session,workspaceId,generation);};
     let repositoryId:string|null=null;
     try{
       const repositories=await this.accountStore.listRepositories(principal.userId);
+      // System governance belongs to the authenticated owner's canonical MCP
+      // repository. It is never borrowed from a different owner's account.
+      const governanceRepos=repositories.filter(item=>item.role==="owner" &&
+        item.repository.normalizedName==="mcp-access-stack");
+      let governance:string|undefined;
+      if(governanceRepos.length===1){
+        const authorityId=governanceRepos[0]!.repository.id;
+        const policyResponse=await this.relayAuthenticatedRequest(request,JSON.stringify({
+          jsonrpc:"2.0",id:"edge-memory-governance-"+crypto.randomUUID(),
+          method:"tools/call",params:{name:"memory_context",arguments:{
+            workspaceId:"mcp-access-stack",repositoryId:authorityId,query:GOVERNANCE_QUERY,limit:12,
+          }},
+        }),principal);
+        const policyData=await readMcpStructuredContent(policyResponse);
+        const complete=policyData?.repositoryId===authorityId && policyData.legacyStatus==="active"
+          ?governanceBriefing(policyData.records):null;
+        if(!complete)return appendMemoryContextText(response,
+          "MCP V3 Central Memory governance incomplete or unavailable. Do not treat old rules as current. Reconcile the authority using memory_context; native recovery and deployment diagnostics remain available.",true);
+        governance=complete;
+      }else if(governanceRepos.length>1){
+        return appendMemoryContextText(response,"MCP V3 Central Memory governance authority ambiguous; reconcile repository mapping.",true);
+      }
       repositoryId=await findMemoryRepositoryId(
         invocation.arguments.workspaceId,repositories,
         id=>this.accountStore.listMaterializations(principal.userId!,id),
       );
-      if(!repositoryId)return response;
+      if(!repositoryId){
+        if(governance){
+          const note=memoryContextMessage("unmapped workspace",[],governance)!;
+          const updated=await appendMemoryContextText(response,note+"\nNo repository context mapped to this workspace.",true);
+          if(updated!==response)markRead();
+          return updated;
+        }
+        markRead();return response;
+      }
       // The Oracle monitor writes independently of conversations. On the first
       // authenticated workspace read, catch up its off-host recovery receipts.
       // A cursor is recovery bookkeeping only; Oracle remains the authority.
@@ -1802,11 +1853,14 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           request,memoryBody,principal,
         );
         const data=await readMcpStructuredContent(memoryResponse);
-        if(!data||data.legacyStatus!=="active"){
-          if(data?.legacyStatus==="none"||data?.legacyStatus==="imported")return response;
+        if(!data||data.repositoryId!==repositoryId){
           return appendMemoryContextText(response,
-            "MCP V3 Central Memory unavailable: verify the Oracle authority and its recovery archive.");
+            "MCP V3 Central Memory unavailable: verify the Oracle authority and its recovery archive.",true);
         }
+        // Legacy activation is required only for the MCP system repository.
+        // Ordinary projects may have native records with no legacy import.
+        if(governanceRepos.some(item=>item.repository.id===repositoryId) && data.legacyStatus!=="active")
+          return appendMemoryContextText(response,"MCP V3 Central Memory authority not active.",true);
         briefingData??=data;
         if(!canMirror)break;
         if(data.monitorRecovery===undefined)break; // Older connector; no independent observations.
@@ -1825,17 +1879,19 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           backupPending=true;break; // Never claim the off-host mirror succeeded.
         }
       }
-      const note=memoryContextMessage(repositoryId,briefingData?.records);
+      const note=memoryContextMessage(repositoryId,briefingData?.records,governance);
       const warning=backupPending
         ?"\nOperational-monitor recovery copy pending; Oracle data remains authoritative. Retry workspace context to reconcile.":"";
-      return note||warning?appendMemoryContextText(response,(note??"")+warning,true):response;
+      if(!note&&!warning){markRead();return response;}
+      const updated=await appendMemoryContextText(response,(note??"")+warning,true);
+      if(updated!==response)markRead();
+      return updated;
     }catch{
       // Workspace diagnostics remain accessible, but authority is unknown.
-      if(repositoryId)return appendMemoryContextText(response,
+      return appendMemoryContextText(response,
         "MCP V3 Central Memory unavailable: reconcile the activated authority "+
         "and its off-host recovery. Do not assume empty memory or silently "+
-        "fall back to .codex.");
-      return response;
+        "fall back to .codex.",true);
     }
   }
 
