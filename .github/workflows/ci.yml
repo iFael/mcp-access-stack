@@ -214,6 +214,10 @@ jobs:
         if: github.event_name == 'pull_request' && (needs.impact.outputs.docsOnly != 'true')
         run: npm ci
 
+      - name: Verify pinned synthetic credential runtime before merge
+        if: github.event_name == 'pull_request' && (needs.impact.outputs.docsOnly != 'true')
+        run: node tooling/release/build-credential-qualification-runtime.mjs
+
       - name: Test isolated Edge staging and Cloudflare GET-only inventory (no Cloudflare calls)
         if: github.event_name == 'pull_request' && (needs.impact.outputs.docsOnly != 'true')
         run: node --test tooling/release/stage-edge-beta84-bridge-guard.test.mjs tooling/release/list-cloudflare-worker-versions.test.mjs

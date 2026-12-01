@@ -7,6 +7,7 @@ import {
   parseEdgeToCompanionMessage,
   parseEdgeToConnectorMessage,
 } from "@mcp-access-stack/edge-protocol";
+import { parseConnectorToEdgeMessage as parseRuntimeConnectorMessage } from "../src/protocol.js";
 
 describe("wake events from the execution node", () => {
   const event = { kind: "task", taskId: "0f8fad5b-d9cb-469f-a165-70867728950e", workspaceId: "mcp-access-stack",
@@ -88,6 +89,21 @@ describe("steps of a long operation on a runtime", () => {
     expect(parseEdgeToCompanionMessage(JSON.stringify({ type: "companion-registered", protocolVersion: COMPANION_PROTOCOL_VERSION,
       deviceId: "dev_00000000-0000-4000-8000-000000000001", features: ["userMessagesV1", "progressV1"] })))
       .toMatchObject({ features: ["userMessagesV1", "progressV1"] });
+  });
+
+  it("validates optional runtime observations outside the legacy progress payload", () => {
+    const activity = { status: "running", observedAt: "2026-12-01T18:00:00.000Z" };
+    const message = { type: "connector-progress", protocolVersion: EDGE_PROTOCOL_VERSION, update };
+    expect(parseConnectorToEdgeMessage(JSON.stringify({ ...message, activity }))).toEqual(message);
+    expect(parseRuntimeConnectorMessage(JSON.stringify({ ...message, activity })))
+      .toEqual({ ...message, update: { ...update, activity } });
+    expect(parseRuntimeConnectorMessage(JSON.stringify(message))).toEqual(message);
+    for (const invalid of [null, [], { ...activity, status: "unknown" },
+      { ...activity, observedAt: "bad" }, { ...activity, extra: true }]) {
+      expect(parseRuntimeConnectorMessage(JSON.stringify({ ...message, activity: invalid }))).toBeNull();
+    }
+    expect(parseRuntimeConnectorMessage(JSON.stringify({ ...message, activity, update: { ...update, owner: "user_1" } }))).toBeNull();
+    expect(parseRuntimeConnectorMessage(JSON.stringify({ ...message, activity, protocolVersion: 99 }))).toBeNull();
   });
 
   it("carry only a plan of the agent's shape", () => {

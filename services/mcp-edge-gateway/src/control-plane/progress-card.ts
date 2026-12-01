@@ -9,9 +9,10 @@
 // it took or has been running. Mount the card once per task and update its
 // existing rows; other MCP calls must not mount extra copies.
 
-import { parseProgressStep, type ProgressStep, type ProgressUpdate, type WakeEvent } from "@mcp-access-stack/edge-protocol";
+import { parseProgressStep, type ProgressStep, type WakeEvent } from "@mcp-access-stack/edge-protocol";
 import { CARD_BASE_CSS, CARD_FIT_SCRIPT, CARD_THEME_SCRIPT, CARD_MCP_APPS_SCRIPT } from "./card-style.js";
 import type { EdgeUiResource } from "./user-messages-card.js";
+import type { RuntimeProgressUpdate } from "../protocol.js";
 
 export const PROGRESS_CARD_URI = "ui://mcp-v3/progress-v14.html";
 export const PROGRESS_TOOLS = ["browser_progress", "browser_progress_update", "browser_progress_read", "browser_user_card", "mcp_fluxo"] as const;
@@ -704,11 +705,11 @@ export class ProgressPlans {
    * agent opened, and nothing else: an unknown or expired planId changes
    * nothing. ownerUserId, when known (a companion), must own the plan.
    */
-  async applyUpdate(update: ProgressUpdate, ownerUserId?: string): Promise<boolean> {
+  async applyUpdate(update: RuntimeProgressUpdate, ownerUserId?: string): Promise<boolean> {
     return this.serial("progress", () => this.applyUpdateInternal(update, ownerUserId));
   }
 
-  private async applyUpdateInternal(update: ProgressUpdate, ownerUserId?: string): Promise<boolean> {
+  private async applyUpdateInternal(update: RuntimeProgressUpdate, ownerUserId?: string): Promise<boolean> {
     const userId = await this.storage.get<string>(`${OWNER_PREFIX}${update.planId}`);
     if (!userId || (ownerUserId !== undefined && ownerUserId !== userId)) return false;
     const key = `progress-plans:${userId}`;

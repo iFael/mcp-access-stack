@@ -269,7 +269,8 @@ describe("EdgeConnector", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(received).toEqual([
       expect.objectContaining({ type: "connector-ready" }),
-      { type: "connector-progress", protocolVersion: EDGE_PROTOCOL_VERSION, update: latest },
+      { type: "connector-progress", protocolVersion: EDGE_PROTOCOL_VERSION,
+        update: { planId: latest.planId, steps: latest.steps }, activity: latest.activity },
     ]);
     controller.abort();
     await runPromise;

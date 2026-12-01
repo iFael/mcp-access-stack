@@ -28,6 +28,10 @@ import {
 import WebSocket, { type RawData } from "ws";
 import { WakeOutbox } from "./wake-outbox.js";
 
+export type RuntimeProgressUpdate = ProgressUpdate & {
+  activity?: { status: "running" | "waiting" | "idle"; observedAt: string };
+};
+
 const DEFAULT_MAX_PAYLOAD_BYTES = 24 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_REQUESTS = 8;
 const DEFAULT_HEARTBEAT_MS = 30_000;
@@ -150,7 +154,7 @@ export class EdgeConnector {
   private edgeTakesUpdateWake = false;
   private edgeTakesCompanionUpdates = false;
   // Only the latest steps of each plan matter.
-  private pendingProgress = new Map<string, ProgressUpdate>();
+  private pendingProgress = new Map<string, RuntimeProgressUpdate>();
 
   constructor(private readonly options: EdgeConnectorOptions) {
     this.wakeOutbox = options.wakeOutbox ?? new WakeOutbox();
@@ -244,7 +248,7 @@ export class EdgeConnector {
    * The latest steps of a long operation here, for the plan card whose planId
    * the agent handed it. Held while the Edge is unreachable.
    */
-  sendProgress(update: ProgressUpdate): void {
+  sendProgress(update: RuntimeProgressUpdate): void {
     this.pendingProgress.delete(update.planId);
     this.pendingProgress.set(update.planId, update);
     while (this.pendingProgress.size > 20) this.pendingProgress.delete(this.pendingProgress.keys().next().value!);
@@ -271,7 +275,9 @@ export class EdgeConnector {
     if (!this.edgeTakesProgress || !socket || socket.readyState !== WebSocket.OPEN) return;
     for (const [planId, update] of this.pendingProgress) {
       try {
-        socket.send(JSON.stringify({ type: "connector-progress", protocolVersion: EDGE_PROTOCOL_VERSION, update }));
+        const { activity, ...legacyUpdate } = update;
+        socket.send(JSON.stringify({ type: "connector-progress", protocolVersion: EDGE_PROTOCOL_VERSION,
+          update: legacyUpdate, ...(activity === undefined ? {} : { activity }) }));
       } catch {
         return;
       }
