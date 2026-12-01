@@ -76,7 +76,7 @@ async function main(): Promise<void> {
     stateDirectory: path.join(runtime.runtimeRoot, "mcp-updates"),
     workspaceId: "mcp-access-stack",
     port: createLocalAgentMcpUpdatePort((): LocalAgent => reloadable.localAgent(), {
-      progress: (planId, title, steps) => sendProgress({ planId, title, steps }),
+      progress: (planId, title, steps, activity) => sendProgress({ planId, title, steps, ...(activity ? { activity } : {}) }),
       requestCompanionUpdate: (request) => requestCompanionUpdate(request),
       finished: (record) => sendWakeEvent({ kind: "update", updateId: record.updateId,
         workspaceId: record.workspaceId, state: record.status === "running" ? "failed" : record.status,

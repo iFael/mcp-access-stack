@@ -160,7 +160,7 @@ export interface McpUpdatePort extends ReleaseInstallPort {
     state: "done" | "doing" | "todo" | "failed" | "skipped";
     detail?: string;
     link?: string;
-  }>): void;
+  }>, activity?: { status: "running" | "waiting" | "idle"; observedAt: string }): void;
   /** The update stopped: it succeeded, failed or waits for a confirmation. */
   finished?(record: McpUpdateRecord): void;
 }
@@ -193,9 +193,9 @@ export class McpUpdateRunner {
   private readonly companionAnswerMs: number;
   private readonly driving = new Set<string>();
   /** The latest answer of the companion for each update; it answers again whenever asked. */
-  private readonly companionStatus = new Map<string, CompanionUpdateStatus>();
+  private readonly companionStatus = new Map<string, { status: CompanionUpdateStatus; observedAt: number }>();
   /** What the step in progress waits for, shown under it on the card; not kept across restarts. */
-  private readonly waiting = new Map<string, { step: McpUpdateStep; detail: string; runId?: number }>();
+  private readonly waiting = new Map<string, { step: McpUpdateStep; detail: string; runId?: number; confirmed: boolean }>();
 
   constructor(private readonly options: McpUpdateRunnerOptions) {
     this.now = options.now ?? (() => new Date());
@@ -208,7 +208,7 @@ export class McpUpdateRunner {
 
   /** A companion's answer, relayed by the Edge. */
   observeCompanionUpdate(status: CompanionUpdateStatus): void {
-    this.companionStatus.set(status.updateId, status);
+    this.companionStatus.set(status.updateId, { status, observedAt: this.now().getTime() });
   }
 
   /** Picks up an update the previous process left running, usually across its own promote. */
@@ -388,7 +388,7 @@ export class McpUpdateRunner {
       case "precheck": {
         if ((await port.mainHead()) !== record.mainSha) throw new StopUpdate("MAIN_MOVED", "main is no longer the MAIN this update was asked for.");
         this.wait(record, "Esperando o CI da MAIN");
-        await this.until("CI_NOT_GREEN", "MAIN's CI", async () => {
+        await this.until(record, "CI_NOT_GREEN", "MAIN's CI", async () => {
           const checks = await port.checks(record.mainSha);
           if (checks === "failed") throw new StopUpdate("CI_FAILED", "A check failed on MAIN.");
           return checks === "passed";
@@ -435,7 +435,7 @@ export class McpUpdateRunner {
           stageRunId: record.data.stage!.runId!,
         });
         const catalog = record.data.catalog!;
-        await this.until("EDGE_CANDIDATE_MISSING", "the Edge candidate", async () =>
+        await this.until(record, "EDGE_CANDIDATE_MISSING", "the Edge candidate", async () =>
           (await port.health(catalog.origin)).candidateContractRevision === catalog.targetRevision);
         return { ...record, data: { ...record.data, activate } };
       }
@@ -510,7 +510,7 @@ export class McpUpdateRunner {
     return {
       port: this.options.port,
       save: (data) => this.save({ ...record, data: { ...record.data, ...data } }),
-      until: (code, what, done, since) => this.until(code, what, done, since),
+      until: (code, what, done, since) => this.until(record, code, what, done, since),
       now: this.now,
       confirmationId,
       ownerScope: record.ownerScope,
@@ -527,12 +527,14 @@ export class McpUpdateRunner {
       ...(record.data.windowsAttempt === undefined ? {} : { attempt: record.data.windowsAttempt }),
     };
     const askedSince = this.now().getTime();
-    await this.until("WINDOWS_TIMEOUT", "the Windows companion", async () => {
+    await this.until(record, "WINDOWS_TIMEOUT", "the Windows companion", async () => {
       this.options.port.requestCompanionUpdate(request);
-      const status = this.companionStatus.get(record.updateId);
+      const observation = this.companionStatus.get(record.updateId);
+      const status = observation?.status;
+      const recent = observation !== undefined && this.now().getTime() - observation.observedAt < 90_000;
       this.wait(record, status === undefined ? "Esperando o companion do Windows responder"
         : status.phase === "promote" ? "Esperando a tarefa de 5 minutos aplicar a troca"
-          : "Instalando no Windows; costuma levar uns 16 min");
+          : "Instalando no Windows; costuma levar uns 16 min", undefined, recent && status?.state === "running");
       if (status === undefined) {
         if (this.now().getTime() - askedSince >= this.companionAnswerMs) {
           throw new StopUpdate("COMPANION_NOT_ANSWERING",
@@ -573,10 +575,10 @@ export class McpUpdateRunner {
     }
     const operationId = run.operationId;
     let runId: number | undefined;
-    await this.until("WORKFLOW_TIMEOUT", call.workflow, async () => {
+    await this.until(record, "WORKFLOW_TIMEOUT", call.workflow, async () => {
       const observed = await port.reconcile(full(operationId));
       if (observed.status !== "observed") {
-        this.wait(record, "Esperando o GitHub mostrar o run");
+        this.wait(record, "Esperando o GitHub mostrar o run", undefined, false);
         return false;
       }
       runId = observed.runId;
@@ -592,20 +594,22 @@ export class McpUpdateRunner {
     return { operationId, runId: runId! };
   }
 
-  private async until(code: string, what: string, done: () => Promise<boolean>, since?: string): Promise<void> {
+  private async until(record: McpUpdateRecord, code: string, what: string, done: () => Promise<boolean>, since?: string): Promise<void> {
     const deadline = (since === undefined ? this.now().getTime() : Date.parse(since)) + this.stepTimeoutMs;
     for (;;) {
       if (await done()) return;
       if (this.now().getTime() >= deadline) throw new StopUpdate(code, `Gave up waiting for ${what}.`);
+      // Refresh only after a completed observation, not on a blind timer.
+      this.report(record);
       await this.sleep(this.pollMs);
     }
   }
 
   /** Says on the card what the step in progress waits for, when that changes. */
-  private wait(record: McpUpdateRecord, detail: string, runId?: number): void {
+  private wait(record: McpUpdateRecord, detail: string, runId?: number, confirmed = true): void {
     const before = this.waiting.get(record.updateId);
-    if (before?.step === record.step && before.detail === detail && before.runId === runId) return;
-    this.waiting.set(record.updateId, { step: record.step, detail, ...(runId === undefined ? {} : { runId }) });
+    if (before?.step === record.step && before.detail === detail && before.runId === runId && before.confirmed === confirmed) return;
+    this.waiting.set(record.updateId, { step: record.step, detail, confirmed, ...(runId === undefined ? {} : { runId }) });
     this.report(record);
   }
 
@@ -635,7 +639,12 @@ export class McpUpdateRunner {
       : record.status === "failed" ? "Atualização do MCP parou"
         : record.status === "needs_confirmation" ? "Atualização do MCP: falta uma confirmação"
           : "Atualizando o MCP";
-    this.options.port.progress(record.planId, title, steps);
+    this.options.port.progress(record.planId, title, steps, {
+      status: record.status === "running"
+        ? waiting?.step === record.step && !waiting.confirmed ? "waiting" : "running"
+        : record.status === "needs_confirmation" ? "waiting" : "idle",
+      observedAt: this.now().toISOString(),
+    });
   }
 
   private file(updateId: string): string {

@@ -256,7 +256,8 @@ describe("EdgeConnector", () => {
     });
     const planId = "plan_00000000-0000-4000-8000-000000000001";
     connector.sendProgress({ planId, steps: [{ text: "Catálogo do Edge", state: "doing" }] });
-    const latest = { planId, steps: [{ text: "Catálogo do Edge", state: "done" as const }] };
+    const latest = { planId, steps: [{ text: "Catálogo do Edge", state: "done" as const }],
+      activity: { status: "idle" as const, observedAt: "2026-12-01T18:00:00.000Z" } };
     connector.sendProgress(latest);
     const runPromise = connector.run(controller.signal);
     const edgeSocket = await connectionPromise;

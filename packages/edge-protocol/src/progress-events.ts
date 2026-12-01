@@ -17,6 +17,8 @@ export type ProgressUpdate = {
   planId: string;
   title?: string;
   steps: ProgressStep[];
+  /** Runtime observation, not an assertion supplied by an agent checklist. */
+  activity?: { status: "running" | "waiting" | "idle"; observedAt: string };
 };
 
 export const PROGRESS_DETAIL_MAX = 160;
@@ -44,7 +46,7 @@ export function parseProgressStep(value: unknown): ProgressStep | null {
 export const PROGRESS_PLAN_ID = /^plan_[0-9a-f-]{36}$/u;
 
 export function parseProgressUpdate(value: unknown): ProgressUpdate | null {
-  if (!isRecord(value) || Object.keys(value).some((key) => key !== "planId" && key !== "title" && key !== "steps")) return null;
+  if (!isRecord(value) || Object.keys(value).some((key) => key !== "planId" && key !== "title" && key !== "steps" && key !== "activity")) return null;
   if (typeof value.planId !== "string" || !PROGRESS_PLAN_ID.test(value.planId)) return null;
   let title: string | undefined;
   if (value.title !== undefined) {
@@ -58,7 +60,17 @@ export function parseProgressUpdate(value: unknown): ProgressUpdate | null {
     if (!step) return null;
     steps.push(step);
   }
-  return { planId: value.planId, ...(title === undefined ? {} : { title }), steps };
+  let activity: ProgressUpdate["activity"];
+  if (value.activity !== undefined) {
+    const a = value.activity;
+    if (!isRecord(a) || Object.keys(a).some(key => key !== "status" && key !== "observedAt") ||
+        (a.status !== "running" && a.status !== "waiting" && a.status !== "idle") ||
+        typeof a.observedAt !== "string" || !Number.isFinite(Date.parse(a.observedAt)) ||
+        new Date(a.observedAt).toISOString() !== a.observedAt) return null;
+    activity = { status: a.status, observedAt: a.observedAt };
+  }
+  return { planId: value.planId, ...(title === undefined ? {} : { title }), steps,
+    ...(activity === undefined ? {} : { activity }) };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

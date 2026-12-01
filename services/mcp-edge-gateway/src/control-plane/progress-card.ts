@@ -128,6 +128,10 @@ export const PROGRESS_CARD_HTML = `<!doctype html>
     var at = value && value.activity && Date.parse(value.activity.observedAt);
     return isFinite(at) && Date.now() >= at && Date.now() - at < 90000;
   }
+  function liveStep(value, step, state) {
+    var blocked = ["Aguardando autorização", "Aguardando reconciliação", "Resultado não verificável"].indexOf(step.detail) >= 0;
+    return state === "doing" && !blocked && value.activity && value.activity.status === "running" && recentActivity(value);
+  }
   function activityText(value, failed) {
     if (failed) return "Falhou — consulte a etapa indicada antes de retomar.";
     if (!value.activity) return "Aguardando — estado não confirmado até a próxima observação MCP.";
@@ -168,7 +172,7 @@ export const PROGRESS_CARD_HTML = `<!doctype html>
     var visible = steps.filter(function (step) { return step && typeof step.text === "string"; });
     visible.forEach(function (step, index) {
       var state = ICONS[step.state] ? step.state : "todo";
-      var live = state === "doing" && value.activity && value.activity.status === "running" && recentActivity(value);
+      var live = liveStep(value, step, state);
       var signature = JSON.stringify([step.text, state, step.link, step.detail, step.startedAt, step.endedAt, !!live]);
       var observedAt = value.activity && value.activity.observedAt || value.updatedAt;
       var time = step.startedAt && (state === "doing" || step.endedAt)
@@ -247,7 +251,9 @@ export interface ProgressPlan {
   updatedAt: string;
   shownAt?: string;
   activity?: ProgressActivity;
-  observedSteps?: ProgressPlanStep[];
+  /** Separate runtime activity so incidental MCP reads cannot pause an update. */
+  runtimeActivity?: ProgressActivity;
+  observedSteps?: Array<ProgressPlanStep & { observedAt?: string }>;
 }
 
 export interface ProgressStorage {
@@ -387,7 +393,16 @@ export class ProgressPlans {
    * Project on every response so already mounted cards also stop accumulating.
    */
   private async visiblePlan(plan: ProgressPlan): Promise<ProgressPlan> {
-    const { observedSteps, ...visible } = plan;
+    const { observedSteps, runtimeActivity, ...visible } = plan;
+    if (runtimeActivity) visible.activity = runtimeActivity;
+    else {
+      const pendingAt = (observedSteps ?? [])
+        .filter(step => step.state === "doing" && step.observedAt !== undefined)
+        .map(step => step.observedAt!).sort().at(-1);
+      if (pendingAt && (visible.activity?.status !== "running" || pendingAt > visible.activity.observedAt)) {
+        visible.activity = { status: "running", observedAt: pendingAt };
+      }
+    }
     if (!await this.storage.get<boolean>(`${AUTO_PLAN_PREFIX}${plan.planId}`)) return visible;
     const groups: ProgressPlanStep[] = [];
     for (const [prefix, label] of [["CI — ", "Monitoramento de CI"], ["Tarefa — ", "Tarefas em segundo plano"]] as const) {
@@ -517,7 +532,8 @@ export class ProgressPlans {
       const now = this.now().toISOString();
       const active = [...this.inFlight].some(([key, calls]) => key.startsWith(`${sessionKey}:`) && calls.size > 0);
       const waiting = pending || current.observedSteps?.some((step) => step.state === "doing" && /^(CI|Tarefa) — /u.test(step.text));
-      const activity: ProgressActivity = { status: active ? "running" : waiting ? "waiting" : "idle", observedAt: now };
+      const confirmedPending = !failed && [status, nestedState].some(value => ["running", "queued", "in_progress", "watching", "starting", "background_task_started"].includes(value ?? ""));
+      const activity: ProgressActivity = { status: active || confirmedPending ? "running" : waiting ? "waiting" : "idle", observedAt: now };
       const automatic = await this.storage.get<boolean>(`${AUTO_PLAN_PREFIX}${planId}`);
       const detail = status === "confirmation_required" || status === "needs_confirmation"
         ? "Aguardando autorização" : status === "reconciliation_required" ||
@@ -567,8 +583,17 @@ export class ProgressPlans {
       const currentBinding = binding?.userId === target.userId && binding.planId === target.planId;
       if (!currentBinding && !plan.observedSteps?.some((step) => step.text === updated.text)) continue;
       const targetState = state === "doing" ? updated.ownerStates?.[target.userId] ?? state : state;
-      const observedSteps = upsertObserved(plan.observedSteps ?? [], { text: updated.text, state: targetState }, now);
-      const activity = plan.activity?.status === "running" ? plan.activity : { status: observedSteps.some((step) => step.state === "doing") ? "waiting" as const : "idle" as const, observedAt: now };
+      const observedSteps = upsertObserved(plan.observedSteps ?? [], { text: updated.text, state: targetState }, now)
+        .map(step => step.text === updated.text && targetState === "doing" ? { ...step, observedAt: now } : step);
+      // A terminal event closes the persistent activity; unrelated running tools
+      // still have their own in-flight evidence.
+      this.pruneInFlight(this.now().getTime());
+      const sessions = await this.storage.get<Record<string, string>>(`${SESSION_PLAN_PREFIX}${target.userId}`) ?? {};
+      const active = Object.entries(sessions).some(([session, id]) => id === target.planId &&
+        [...this.inFlight].some(([key, calls]) => key.startsWith(`${target.userId}:${session}:`) && calls.size > 0));
+      const pending = observedSteps.some(step => step.state === "doing");
+      const activity: ProgressActivity = active || targetState === "doing" ? { status: "running", observedAt: now }
+        : pending ? { status: "waiting", observedAt: now } : { status: "idle", observedAt: now };
       await this.storage.put(key, plans.map((entry) => entry.planId === plan.planId ? { ...entry, observedSteps, updatedAt: now, activity } : entry));
     }
   }
@@ -696,6 +721,7 @@ export class ProgressPlans {
       ...(update.steps.some((step) => step.state === "doing") || current.activity
         ? { activity: { status: update.steps.some((step) => step.state === "doing") ? "waiting" as const : "idle" as const, observedAt: now } }
         : {}),
+      ...(update.activity && update.steps.some(step => step.state === "doing") ? { runtimeActivity: update.activity } : {}),
     };
     await this.storage.put(key, plans.map((entry) => (entry.planId === plan.planId ? plan : entry)));
     await this.storage.delete(`${AUTO_PLAN_PREFIX}${plan.planId}`);
@@ -706,7 +732,7 @@ export class ProgressPlans {
 /** A new task title starts a fresh checklist, not a new card or ledger. */
 function replaceChecklist(current: ProgressPlan, title: string | undefined, steps: ProgressStep[], now: string): ProgressPlan {
   const changedTask = title !== undefined && title !== current.title;
-  const { observedSteps, activity, ...plan } = current;
+  const { observedSteps, activity, runtimeActivity: _runtimeActivity, ...plan } = current;
   return {
     ...plan,
     title: title ?? current.title,

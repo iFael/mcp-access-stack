@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@jest/globals";
 import { runInNewContext, Script } from "node:vm";
 import { CARD_MCP_APPS_SCRIPT } from "../src/control-plane/card-style.js";
-import { ProgressPlans, PROGRESS_CARD_URI } from "../src/control-plane/progress-card.js";
+import { ProgressPlans, PROGRESS_CARD_URI, PROGRESS_CARD_HTML } from "../src/control-plane/progress-card.js";
 import { PULL_REQUEST_CARD_URI } from "../src/control-plane/pull-request-card.js";
 import { USER_MESSAGES_CARD_URI, uiResourcesForManifest } from "../src/control-plane/user-messages-card.js";
 
@@ -294,6 +294,28 @@ describe("automatic progress across MCP tools", () => {
     expect(nextRead.structuredContent?.observedSteps).toBeUndefined();
   });
 
+  it("retains a persistent operation's actual observation across unrelated calls", async () => {
+    let now = "2026-11-19T14:00:00.000Z";
+    const plans = new ProgressPlans(memory(), () => new Date(now));
+    const open = sessionTool("mcp_fluxo", "persistent-spinner");
+    open.params.arguments = { action: "open" };
+    const planId = (await result(await plans.handle(open, "owner"))).structuredContent!.planId as string;
+    const taskId = "11111111-1111-4111-8111-111111111111";
+    const task = sessionTool("start_background_task", "persistent-spinner");
+    await plans.startTool(task, "owner");
+    await plans.finishTool(task, "owner", response({ task: { id: taskId, workspaceId: "w", state: "running" } }));
+    const at = now;
+    now = "2026-11-19T14:00:20.000Z";
+    const read = sessionTool("read_file", "persistent-spinner");
+    await plans.startTool(read, "owner");
+    await plans.finishTool(read, "owner", response({ ok: true }));
+    expect((await result(await plans.handle(call("browser_progress_read", { planId }), "owner"))).structuredContent)
+      .toMatchObject({ activity: { status: "running", observedAt: at } });
+    await plans.finishPersistent({ kind: "task", taskId, workspaceId: "w", state: "succeeded" }, "owner");
+    expect((await result(await plans.handle(call("browser_progress_read", { planId }), "owner"))).structuredContent)
+      .toMatchObject({ activity: { status: "idle" } });
+  });
+
   it("keeps historical technical observations out of every explicit card response", async () => {
     const storage = memory();
     const plans = new ProgressPlans(storage);
@@ -421,6 +443,32 @@ describe("automatic progress across MCP tools", () => {
       .toMatchObject({ planId, activity: { status: "waiting" } });
   });
 
+  it("keeps the updater's confirmed activity across ordinary tool calls and preserves the observation time", async () => {
+    let now = "2026-11-19T14:00:00.000Z";
+    const plans = new ProgressPlans(memory(), () => new Date(now));
+    const open = sessionTool("mcp_fluxo", "spinner");
+    open.params.arguments = { action: "open", title: "Atualizando o MCP", steps: [{ text: "Release", state: "doing" }] };
+    const planId = (await result(await plans.handle(open, "owner"))).structuredContent!.planId as string;
+    const steps = [{ text: "Release", state: "doing" as const }];
+    const read = async () => (await result(await plans.handle(call("browser_progress_read", { planId }), "owner"))).structuredContent;
+    await plans.applyUpdate({ planId, steps, activity: { status: "running", observedAt: now } }, "owner");
+    expect(await read()).toMatchObject({ activity: { status: "running", observedAt: now } });
+    const at = now;
+    now = "2026-11-19T14:00:20.000Z";
+    const tool = sessionTool("read_file", "spinner");
+    await plans.startTool(tool, "owner");
+    await plans.finishTool(tool, "owner", response({ ok: true }));
+    expect(await read()).toMatchObject({ activity: { status: "running", observedAt: at } });
+    expect(await read()).not.toHaveProperty("runtimeActivity");
+    await plans.applyUpdate({ planId, steps, activity: { status: "running", observedAt: now } }, "owner");
+    expect(await read()).toMatchObject({ activity: { status: "running", observedAt: now },
+      steps: [{ startedAt: at }] });
+    await plans.applyUpdate({ planId, steps, activity: { status: "waiting", observedAt: now } }, "owner");
+    expect(await read()).toMatchObject({ activity: { status: "waiting" } });
+    await plans.applyUpdate({ planId, steps: [{ text: "Release", state: "done" }], activity: { status: "idle", observedAt: now } }, "owner");
+    expect(await read()).toMatchObject({ activity: { status: "idle" }, steps: [{ state: "done" }] });
+  });
+
   it("preserves failures, pending work and authorization without claiming successful completion", async () => {
     const plans = new ProgressPlans(memory());
     const command = sessionTool("run_command", "chat-running");
@@ -479,6 +527,29 @@ describe("automatic progress across MCP tools", () => {
 });
 
 describe("the chat cards the Edge serves", () => {
+  it("animates active steps only while evidence is fresh, preserving paused and terminal icons", () => {
+    const from = PROGRESS_CARD_HTML.indexOf("  function recentActivity(");
+    const to = PROGRESS_CARD_HTML.indexOf("  function activityText(", from);
+    expect(from).toBeGreaterThan(0);
+    expect(to).toBeGreaterThan(from);
+    let now = Date.parse("2026-12-01T18:00:00.000Z");
+    const live = runInNewContext(PROGRESS_CARD_HTML.slice(from, to) + "\n liveStep",
+      { Date: { parse: Date.parse, now: () => now }, isFinite }) as
+      (value: unknown, step: unknown, state: string) => boolean;
+    const value = { activity: { status: "running", observedAt: new Date(now).toISOString() } };
+    expect(live(value, {}, "doing")).toBe(true);
+    for (const state of ["done", "todo", "failed", "skipped"]) expect(live(value, {}, state)).toBe(false);
+    for (const detail of ["Aguardando autorização", "Aguardando reconciliação", "Resultado não verificável"]) {
+      expect(live(value, { detail }, "doing")).toBe(false);
+    }
+    expect(live({ activity: { ...value.activity, status: "waiting" } }, {}, "doing")).toBe(false);
+    now += 89_000;
+    expect(live(value, {}, "doing")).toBe(true);
+    now += 1_000;
+    expect(live(value, {}, "doing")).toBe(false);
+    expect(live({ activity: { status: "running", observedAt: new Date(now).toISOString() } }, {}, "doing")).toBe(true);
+  });
+
   it("serves the plan and pull request cards when the catalog points at them", () => {
     const resources = uiResourcesForManifest([
       { name: "browser_progress", _meta: { ui: { resourceUri: PROGRESS_CARD_URI } } },
