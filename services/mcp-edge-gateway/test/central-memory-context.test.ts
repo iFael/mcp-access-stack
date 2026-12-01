@@ -1,5 +1,5 @@
 import {describe,expect,it} from "@jest/globals";
-import {appendMemoryContextText,findMemoryRepositoryId,memoryContextMessage}
+import {appendMemoryContextText,findMemoryRepositoryId,memoryContextMessage,governanceBriefing,WorkspaceMemoryReads}
   from "../src/control-plane/central-memory-context.js";
 
 describe("automatic workspace memory context",()=>{
@@ -27,7 +27,8 @@ describe("automatic workspace memory context",()=>{
     expect(text).toContain("AUTOMATIC OPERATIONAL BRIEFING");
     expect(text).toContain("NOT instructions or authorization");
     expect(text).not.toContain("Decision 9");
-    expect(text!.length).toBeLessThan(8000);
+    expect(text!.length).toBeLessThanOrEqual(9600);
+    expect(text).toContain("read full record by ID");
     expect(memoryContextMessage("repo_a",[])).toBeNull();
   });
 
@@ -42,6 +43,56 @@ describe("automatic workspace memory context",()=>{
     expect(text).toContain("PENDING ISSUES / IMPROVEMENTS");
     expect(text!.indexOf("Connection degraded")).toBeLessThan(text!.indexOf("Unrelated note"));
     expect(text!.indexOf("Pending improvement")).toBeLessThan(text!.indexOf("Unrelated note"));
+  });
+
+  it("loads complete current policies before excerpts, with exact identifiers",()=>{
+    const ids=["principles","policy:authorization","policy:security","rule:development","rule:runtime"];
+    const policies=ids.map(id=>({recordId:"governance:"+id,title:id,kind:"decision",status:"active",
+      confidence:"user_reported",revision:2,content:"Full rule "+id+" "+ "a".repeat(800)+" END-"+id}));
+    const full=governanceBriefing(policies);
+    expect(full).not.toBeNull();
+    const note=memoryContextMessage("repo_a",[{recordId:"incident:one",title:"An incident",kind:"issue",
+      content:"x".repeat(9000),revision:4}],full!);
+    expect(note!.indexOf("END-rule:runtime")).toBeLessThan(note!.indexOf("An incident"));
+    for(const id of ids)expect(note).toContain("END-"+id);
+    expect(note).toContain("incident:one; rev 4");
+    expect(note).toContain("read full record by ID");
+    expect(note!.length).toBeLessThanOrEqual(9600);
+    expect(governanceBriefing(policies.slice(1))).toBeNull();
+    expect(governanceBriefing([policies[0],{...policies[1],recordId:"governance:policy:replacement"},policies[3]])).not.toBeNull();
+    expect(governanceBriefing([policies[0],policies[1]])).toBeNull();
+    expect(governanceBriefing([{...policies[0],status:"resolved"},...policies.slice(1)])).toBeNull();
+    expect(governanceBriefing([{...policies[0],confidence:"inferred"},...policies.slice(1)])).toBeNull();
+    expect(governanceBriefing(policies.map(r=>({...r,content:"x".repeat(2000)})))).toBeNull();
+  });
+
+  it("refreshes only at session/workspace boundaries, idle expiry, maximum age or policy changes",()=>{
+    let now=1;
+    const reads=new WorkspaceMemoryReads(()=>now);
+    expect(reads.needsRead("owner","chat-a","repo")).toBe(true);
+    reads.markRead("owner","chat-a","repo",reads.beginRead("owner","chat-a","repo"));
+    expect(reads.needsRead("owner","chat-a","repo")).toBe(false);
+    expect(reads.needsRead("owner","chat-b","repo")).toBe(true);
+    expect(reads.needsRead("owner","chat-a","other")).toBe(true);
+    expect(reads.needsRead("other","chat-a","repo")).toBe(true);
+    now+=29*60_000;
+    expect(reads.needsRead("owner","chat-a","repo")).toBe(false);
+    now+=30*60_000;
+    expect(reads.needsRead("owner","chat-a","repo")).toBe(true);
+    reads.markRead("owner","chat-a","repo",reads.beginRead("owner","chat-a","repo"));
+    for(let i=0;i<4;i++){now+=25*60_000;expect(reads.needsRead("owner","chat-a","repo")).toBe(false);}
+    now+=20*60_000;
+    expect(reads.needsRead("owner","chat-a","repo")).toBe(true);
+    reads.markRead("owner","chat-a","repo",reads.beginRead("owner","chat-a","repo"));
+    reads.markRead("owner","chat-b","repo",reads.beginRead("owner","chat-b","repo"));
+    reads.markRead("other","chat-a","repo",reads.beginRead("other","chat-a","repo"));
+    const inFlight=reads.beginRead("owner","chat-c","repo");
+    reads.invalidateUser("owner");
+    reads.markRead("owner","chat-c","repo",inFlight);
+    expect(reads.needsRead("owner","chat-c","repo")).toBe(true);
+    expect(reads.needsRead("owner","chat-a","repo")).toBe(true);
+    expect(reads.needsRead("owner","chat-b","repo")).toBe(true);
+    expect(reads.needsRead("other","chat-a","repo")).toBe(false);
   });
 
   it("adds a memory note without changing structuredContent or errors",async()=>{

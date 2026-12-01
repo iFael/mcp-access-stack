@@ -197,6 +197,32 @@ describe("Oracle Central Memory store", () => {
     reopened.close();
   });
 
+  it("reads governance independently of incident priority, exact record IDs and owner/repository boundaries",()=>{
+    const {db}=create();
+    const rule=mutation({recordId:"governance:policy:security",operationId:"governance:001",
+      title:"Security",content:"Complete rule "+"a".repeat(900)});
+    db.update(owner,rule);
+    db.update(owner,mutation({recordId:"governance:rule:runtime",operationId:"governance:002",title:"Runtime",content:"Current policy"}));
+    db.update(owner,mutation({recordId:"incident:many",operationId:"governance:003",kind:"issue",confidence:"inferred",
+      title:"Incident containing governance:",content:"Not a governing record"}));
+    expect(db.context(owner,repo,"",1).records[0]?.kind).toBe("issue");
+    expect(db.context(owner,repo,"governance:",12).records.map(r=>r.recordId)).toEqual(["governance:policy:security","governance:rule:runtime"]);
+    expect(db.context(owner,repo,"governance:policy:security",1).records[0]?.content).toBe(rule.content);
+    expect(db.context(owner,repo,"incident:many",1).records[0]?.recordId).toBe("incident:many");
+    expect(db.context("user:bob",repo,"governance:",12).records).toEqual([]);
+    expect(db.context(owner,secondRepo,"governance:",12).records).toEqual([]);
+    expect(()=>db.update(owner,mutation({recordId:"governance:fake",operationId:"governance:004",kind:"note"}))).toThrow("MEMORY_GOVERNANCE_RECORD_INVALID");
+    expect(()=>db.update(owner,mutation({recordId:"governance:fake",operationId:"governance:005",confidence:"inferred"}))).toThrow("MEMORY_GOVERNANCE_RECORD_INVALID");
+    expect(()=>db.update(owner,mutation({recordId:"governance:oversized",operationId:"governance:006",content:"x".repeat(7800)}))).toThrow("MEMORY_GOVERNANCE_BRIEFING_BUDGET_EXCEEDED");
+    const next=db.update(owner,{...rule,action:"revise",expectedRevision:1,operationId:"governance:007",content:"New rule"});
+    expect(next.record.revision).toBe(2);
+    expect(db.context(owner,repo,"governance:policy:security").records[0]?.content).toBe("New rule");
+    db.update(owner,{repositoryId:repo,recordId:rule.recordId,operationId:"governance:008",action:"resolve",expectedRevision:2});
+    expect(db.context(owner,repo,"governance:policy:security").records).toEqual([]);
+    expect(db.history(owner,repo,rule.recordId).map(r=>r.revision)).toEqual([1,2,3]);
+    db.close();
+  });
+
   it("retrieves solved incidents by symptom without bringing them into active context",()=>{
     const {db}=create();
     const issue=mutation({recordId:"incident:relay-timeout",operationId:"incident:first",

@@ -151,6 +151,7 @@ function validateMutation(input: MemoryMutation): void {
         input.evidenceRefs !== undefined) invalid("RESOLVE_FIELDS_INVALID");
     return;
   }
+  if (input.recordId.startsWith("governance:") && (input.kind !== "decision" || input.confidence !== "user_reported")) invalid("GOVERNANCE_RECORD_INVALID");
   if (!["decision","context","task","issue","note"].includes(input.kind ?? "") ||
       !["user_reported","inferred"].includes(input.confidence ?? "") ||
       typeof input.title !== "string" || input.title.length < 1 || input.title.length > 200 ||
@@ -229,15 +230,24 @@ export class CentralMemoryStore {
     if (query.length > 200 || !Number.isInteger(limit) || limit < 1 || limit > 50) invalid("QUERY_INVALID");
     const escaped = query.replace(/[\\%_]/gu, ch => "\\" + ch);
     const match = "%" + escaped + "%";
-    const records = this.db.prepare(
-      "SELECT * FROM records WHERE owner_scope=? AND repository_id=? " +
-      "AND (status='active'" + (query ? " OR (status='resolved' AND kind='issue')" : "") + ") " +
-      "AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') " +
-      "ORDER BY CASE WHEN record_id LIKE 'mcp-monitor:%' THEN 0 " +
-      "WHEN record_id LIKE 'mcp-improvement:%' THEN 1 " +
-      "WHEN kind='issue' THEN 2 WHEN kind='task' THEN 3 ELSE 4 END, " +
-      "updated_at DESC,record_id ASC LIMIT ?",
-    ).all(ownerScope,repositoryId,match,match,limit) as Array<Record<string,unknown>>;
+    // The governance namespace is an explicit logical category, independent
+    // of the incident/task ranking and of accidental title/content matches.
+    const records = (query.startsWith("governance:")
+      ? this.db.prepare(
+          "SELECT * FROM records WHERE owner_scope=? AND repository_id=? AND status='active' "+
+          "AND kind='decision' AND confidence='user_reported' AND "+
+          (query.endsWith(":")?"substr(record_id,1,?)=? ":"record_id=? ")+
+          "ORDER BY record_id ASC LIMIT ?",
+        ).all(ownerScope,repositoryId,...(query.endsWith(":")?[query.length,query]:[query]),limit)
+      : this.db.prepare(
+          "SELECT * FROM records WHERE owner_scope=? AND repository_id=? " +
+          "AND (status='active'" + (query ? " OR (status='resolved' AND kind='issue')" : "") + ") " +
+          "AND (record_id=? OR title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\') " +
+          "ORDER BY CASE WHEN record_id=? THEN -1 WHEN record_id LIKE 'mcp-monitor:%' THEN 0 " +
+          "WHEN record_id LIKE 'mcp-improvement:%' THEN 1 " +
+          "WHEN kind='issue' THEN 2 WHEN kind='task' THEN 3 ELSE 4 END, " +
+          "updated_at DESC,record_id ASC LIMIT ?",
+        ).all(ownerScope,repositoryId,query,match,match,query,limit)) as Array<Record<string,unknown>>;
     const total = this.db.prepare(
       "SELECT COUNT(*) AS n FROM records WHERE owner_scope=? AND repository_id=? AND status='active'",
     ).get(ownerScope,repositoryId) as {n:number};
@@ -301,6 +311,16 @@ export class CentralMemoryStore {
           title:input.title!,content:input.content!,evidenceRefs:input.evidenceRefs!,
           revision:currentRevision+1,updatedAt:now,
         };
+      if(next.recordId.startsWith("governance:") && next.status==="active"){
+        const existing = this.db.prepare(
+          "SELECT title,content,record_id FROM records WHERE owner_scope=? AND repository_id=? AND status='active' "+
+          "AND substr(record_id,1,11)='governance:' AND record_id<>? LIMIT 11"
+        ).all(ownerScope,input.repositoryId,input.recordId) as Array<{title:string;content:string;record_id:string}>;
+        const chars=existing.reduce((sum,r)=>sum+r.title.length+r.content.length+r.record_id.length+48,0);
+        // Fail explicitly rather than silently dropping active policy from the bootstrap.
+        if(existing.length>=11||chars+next.title.length+next.content.length+next.recordId.length+48>7_800)
+          invalid("GOVERNANCE_BRIEFING_BUDGET_EXCEEDED");
+      }
       this.db.prepare(
         "INSERT INTO records(owner_scope,repository_id,record_id,kind,status,confidence,title,content,evidence_refs,revision,updated_at) " +
         "VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner_scope,repository_id,record_id) DO UPDATE SET " +
