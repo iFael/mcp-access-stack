@@ -1,7 +1,5 @@
 // Private account-scoped device dashboard; reuses the owner's existing credential.
 // No new admin password, public device list, or browser-side OAuth tokens.
-import { parseCredentialInputReceipt } from "@mcp-access-stack/edge-protocol";
-import { CREDENTIAL_PAGE, CREDENTIAL_DATA, credentialInputPage, readCredentialInput, type CredentialInputRelay } from "./credential-input-page.js";
 
 export type AdminDevice = {
   id: string;
@@ -29,7 +27,6 @@ export type AdminDependencies = {
   credentialVersion(): Promise<string>;
   devices(userId: string): Promise<AdminDevice[]>;
   audit?(userId: string): Promise<unknown[]>;
-  credentialInput?: CredentialInputRelay;
 };
 
 const COOKIE = "__Host-mcpv3-admin";
@@ -47,34 +44,8 @@ export class DeviceAdminDashboard {
     if (url.pathname === "/admin") {
       return new Response(null, { status: 303, headers: { location: PAGE, "cache-control": "no-store" } });
     }
-    if (![PAGE, JSON_PATH, AUDIT_PATH, LOGOUT, CREDENTIAL_PAGE, CREDENTIAL_DATA].includes(url.pathname)) return new Response(null, { status: 404 });
+    if (![PAGE, JSON_PATH, AUDIT_PATH, LOGOUT].includes(url.pathname)) return new Response(null, { status: 404 });
     const session = await this.readSession(request);
-    if (url.pathname === CREDENTIAL_PAGE || url.pathname === CREDENTIAL_DATA) {
-      if (!this.deps.credentialInput) return empty(404);
-      if (url.pathname === CREDENTIAL_PAGE) {
-        if (request.method !== "GET") return empty(405);
-        if (!session) return new Response(null, { status: 303, headers: { location: PAGE, "cache-control": "no-store" } });
-        return page(credentialInputPage(), 200);
-      }
-      if (request.method !== "POST") return empty(405);
-      if (!session) return json({ error: "authentication_required" }, 401);
-      if (request.headers.get("origin") !== url.origin || !sameOrigin(request, url)) return empty(403);
-      const input = await readCredentialInput(request);
-      if (!input) return json({ error: "invalid_credential_envelope" }, 400);
-      // Credential rotation or logout while reading the request must fail closed.
-      const current = await this.readSession(request);
-      if (!current || current.userId !== session.userId) return empty(401);
-      try {
-        const response = await this.deps.credentialInput(request, current.userId, input);
-        if (!response.ok) return json({ error: "credential_input_unavailable" }, response.status);
-        // Never forward Oracle headers or HTML into the privileged admin origin.
-        const payload = parseCredentialInputReceipt(await response.json(), input, current.userId);
-        if (!payload) return json({ error: "credential_input_outcome_unknown" }, 503);
-        return json(payload, 200);
-      } catch {
-        return json({ error: "credential_input_outcome_unknown" }, 503);
-      }
-    }
     if (url.pathname === JSON_PATH) {
       if (request.method !== "GET") return empty(405);
       if (!session) return json({ error: "authentication_required" }, 401);

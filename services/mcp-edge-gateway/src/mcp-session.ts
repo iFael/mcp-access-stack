@@ -54,6 +54,7 @@ import { authorizeCentralMemory } from "./control-plane/central-memory-access.js
 import { DeviceAdminDashboard } from "./control-plane/device-admin-dashboard.js";
 import { CloudAuditStore } from "./control-plane/cloud-audit-store.js";
 import { CredentialOperationLedger } from "./control-plane/credential-operation-ledger.js";
+import { encryptSyntheticQualification } from "./control-plane/synthetic-qualification.js";
 import { ProgressPlans } from "./control-plane/progress-card.js";
 import { CompletionEvents } from "./control-plane/completion-events.js";
 import {
@@ -152,7 +153,7 @@ function validNativeCredentialKey(value: unknown): value is NativeCredentialKey 
 export type EdgeGatewayEnv = EdgeControlPlaneEnv & {
   MCP_SESSION: DurableObjectNamespace<McpSession>;
   MCP_EDGE_ENABLED?: string;
-  // Remains off until the private input surface and native consumer are qualified.
+  // Remains off until the isolated synthetic consumer is qualified.
   MCP_CREDENTIAL_HANDOFF_ENABLED?: string;
   // Native mode is mutually exclusive with the legacy environment secret.
   // The key lives only in this DO and the independently enrolled root host.
@@ -878,12 +879,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (!(ownerOAuth instanceof EdgeOwnerOAuth)) {
       return jsonResponse({ error: "admin_requires_owner_accounts" }, 503);
     }
-    const qualificationEnabled = await this.credentialQualificationEnabled();
     const dashboard = new DeviceAdminDashboard(this.ctx.storage, {
-      // Only Edge and the isolated service have the qualification signing key.
-      // The relay cannot replace the challenge key or forge an owner request.
-      ...(qualificationEnabled ? { credentialInput: (request: Request, userId: string, input: import("@mcp-access-stack/edge-protocol").CredentialInputRequest) =>
-        this.relayCredentialQualification(request, userId, input) } : {}),
       audit: (userId) => new CloudAuditStore(this.ctx.storage).latest(userId),
       authenticate: (password) => ownerOAuth.authenticateViewer(password),
       credentialVersion: () => ownerOAuth.viewerCredentialVersion(),
@@ -1103,7 +1099,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         const operationId = args.operationId as string;
         const reservation = await ledger.beginIssue(operationId);
         const issued = (ticketId: string) => mcpToolSuccess(body, { qualificationOnly: true, ticketId,
-          operationId, inputPage: "/admin/devices/credentials" });
+          operationId });
         if (!reservation.dispatch) return reservation.ticketId ? issued(reservation.ticketId) : unknown();
         const response = await this.relayCredentialQualification(request, principal.userId, { action: "issue", operationId });
         if (!response.ok) return unknown();
@@ -1132,12 +1128,22 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       await ledger.bind(receipt.binding.operationId, ticketId, true);
       const state = await ledger.observe(ticketId, receipt.state);
       if (action === "status" ||
-          (action === "execute" && state !== "ready") ||
+          (action === "execute" && state !== "ready" && state !== "awaiting_input") ||
           (action === "cancel" && state !== "ready" && state !== "awaiting_input")) return safe(state);
       // Persist the single dispatch claim before contacting the isolated service.
       // A lost response, restart or concurrent tool call cannot re-execute it.
       if (!await ledger.claim(ticketId, action as "execute" | "cancel")) {
         return safe((await ledger.inspect(ticketId))?.terminal ?? "outcome_unknown");
+      }
+      if (action === "execute" && state === "awaiting_input") {
+        // The same durable claim covers both delivery and execution. Never
+        // re-send either mutation after an uncertain result or restart.
+        const envelope = await encryptSyntheticQualification(receipt.challenge);
+        const delivery = await this.relayCredentialQualification(request, principal.userId,
+          { action: "submit", id: ticketId, envelope });
+        if (!delivery.ok) return unknown();
+        const delivered = parseCredentialStateReceipt(await delivery.json());
+        if (!delivered || delivered.state !== "ready") return unknown();
       }
       const mutation = await this.relayCredentialQualification(request, principal.userId,
         { action: action as "execute" | "cancel", id: ticketId });

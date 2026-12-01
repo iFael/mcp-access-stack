@@ -17,7 +17,7 @@ export const MCP_TOOL_NEXT_STEPS: Record<McpToolName, string> = {
   memory_update: "memory_context to verify the updated revision before proceeding.",
   memory_recovery_export: "read subsequent pages to collect the verified off-host archive; never confuse disaster recovery evidence with live Oracle memory.",
 
-  credential_qualification: "Use the same operationId or ticketId to reconcile; ask the owner to use the unshared qualification page for synthetic input, check status, then execute only when ready. Never request a real secret.",
+  credential_qualification: "Issue once, then execute the same ticket to deliver and verify the fixed synthetic fixture automatically. Check status to reconcile; never resend uncertain mutations or request a real secret.",
 
   // Guides and workspaces
   get_operation_guide: "follow the returned steps in order; each tool's result names the call after it.",
