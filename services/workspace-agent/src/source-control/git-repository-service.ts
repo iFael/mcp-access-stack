@@ -52,6 +52,7 @@ import type { ResolvedWorkspace } from "../internal-types.js";
 import { WorkspaceRegistry } from "../workspace-registry.js";
 import {
   HardenedGitProcessRunner,
+  safeGitDiagnostic,
   type GitProcessExecutor,
 } from "./git-process-runner.js";
 
@@ -942,7 +943,7 @@ export class GitRepositoryService implements GitRepositoryExecutor {
       );
     } catch (error) {
       if (!isAmbiguousGitMutation(error)) throw error;
-      return this.reconcilePush(repository, parsed.remote, parsed.branch, localSha, context?.signal);
+      return this.reconcilePush(repository, parsed.remote, parsed.branch, localSha, context?.signal, safeGitDiagnostic(error));
     }
     return this.reconcilePush(repository, parsed.remote, parsed.branch, localSha, context?.signal);
   }
@@ -980,7 +981,7 @@ export class GitRepositoryService implements GitRepositoryExecutor {
       );
     } catch (error) {
       if (!isAmbiguousGitMutation(error)) throw error;
-      return this.reconcileTagPublication(repository, parsed, false, context?.signal);
+      return this.reconcileTagPublication(repository, parsed, false, context?.signal, safeGitDiagnostic(error));
     }
     return this.reconcileTagPublication(repository, parsed, false, context?.signal);
   }
@@ -1006,6 +1007,7 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     parsed: ReturnType<typeof gitPublishTagInputSchema.parse>,
     alreadyPublished: boolean,
     signal?: AbortSignal,
+    diagnostic = safeGitDiagnostic(undefined),
   ): Promise<GitPublishTagResult> {
     let remoteSha: string | undefined;
     try {
@@ -1013,13 +1015,13 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     } catch {
       throw new AppError(
         "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
-        "Remote release tag could not be verified after a publish attempt.",
+        `Remote release tag could not be verified after a publish attempt. Git diagnostic: ${diagnostic}.`,
       );
     }
     if (remoteSha === undefined) {
       throw new AppError(
         "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
-        "Release tag publishing outcome is unresolved; do not retry without reconciliation.",
+        `Release tag publishing outcome is unresolved; do not retry without reconciliation. Git diagnostic: ${diagnostic}.`,
       );
     }
     if (remoteSha !== parsed.expectedCommitSha) {
@@ -1043,17 +1045,26 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     branch: string,
     localSha: string,
     signal?: AbortSignal,
+    diagnostic = safeGitDiagnostic(undefined),
   ): Promise<GitPushBranchResult> {
-    const reconciledRemoteSha = await this.runner.remoteBranchSha(
-      repository.repositoryRoot,
-      remote,
-      branch,
-      signal,
-    );
+    let reconciledRemoteSha: string | undefined;
+    try {
+      reconciledRemoteSha = await this.runner.remoteBranchSha(
+        repository.repositoryRoot,
+        remote,
+        branch,
+        signal,
+      );
+    } catch {
+      throw new AppError(
+        "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
+        `Git remote verification failed after push. Git diagnostic: ${diagnostic}.`,
+      );
+    }
     if (reconciledRemoteSha !== localSha) {
       throw new AppError(
         "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
-        "Git push outcome requires reconciliation.",
+        `Git push outcome requires reconciliation. Git diagnostic: ${diagnostic}.`,
       );
     }
     return {

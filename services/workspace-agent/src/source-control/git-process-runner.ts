@@ -8,6 +8,34 @@ import { abortSignalError, AppError } from "@vs-code-gpt/shared";
 import { terminateChildProcessTree } from "../process/process-tree.js";
 
 const MAX_STDOUT_BYTES = 256 * 1024;
+const MAX_DIAGNOSTIC_BYTES = 16 * 1024;
+
+// Only fixed categories cross the process boundary. Never include raw stderr,
+// remote URLs, usernames, credential values or server-provided text.
+const GIT_DIAGNOSTICS = [
+  "authentication_failed", "permission_denied", "remote_rejected",
+  "non_fast_forward", "repository_not_found", "network_failure",
+  "tls_failure", "http_error", "local_storage_failure", "unknown",
+] as const;
+type GitDiagnostic = typeof GIT_DIAGNOSTICS[number];
+
+function classifyGitFailure(stderr: string): GitDiagnostic {
+  if (/authentication failed|invalid username or token|could not read username|could not read password|terminal prompts disabled|bad credentials|returned error: 401\b/iu.test(stderr)) return "authentication_failed";
+  if (/non-fast-forward|\(fetch first\)|\(non-fast-forward\)/iu.test(stderr)) return "non_fast_forward";
+  if (/\[remote rejected\]|pre-receive hook declined|GH0(?:06|13|14|23):/u.test(stderr)) return "remote_rejected";
+  if (/write access to repository not granted|permission to .* denied|permission denied \(publickey\)|returned error: 403\b/iu.test(stderr)) return "permission_denied";
+  if (/repository not found|returned error: 404\b/iu.test(stderr)) return "repository_not_found";
+  if (/SSL certificate problem|certificate verify failed|SSL connect error|TLS handshake/iu.test(stderr)) return "tls_failure";
+  if (/could not resolve host|failed to connect|connection reset|connection timed out|network is unreachable|remote end hung up|broken pipe/iu.test(stderr)) return "network_failure";
+  if (/no space left on device|disk quota exceeded|unable to create temporary file/iu.test(stderr)) return "local_storage_failure";
+  if (/returned error: [45][0-9]{2}\b|RPC failed; HTTP [45][0-9]{2}\b/iu.test(stderr)) return "http_error";
+  return "unknown";
+}
+
+export function safeGitDiagnostic(error: unknown): GitDiagnostic {
+  const value = error instanceof AppError ? error.details?.reason : undefined;
+  return GIT_DIAGNOSTICS.find(category => category === value) ?? "unknown";
+}
 const SAFE_ENVIRONMENT_KEYS = [
   "PATH",
   "Path",
@@ -90,6 +118,7 @@ interface HardenedGitProcessRunnerOptions {
 interface InvocationResult {
   code: number | null;
   stdout: string;
+  diagnostic: GitDiagnostic;
 }
 
 export class HardenedGitProcessRunner implements GitProcessExecutor {
@@ -352,7 +381,7 @@ export class HardenedGitProcessRunner implements GitProcessExecutor {
       undefined,
       true,
     );
-    if (result.code !== 0) throw ambiguousMutationError();
+    if (result.code !== 0) throw ambiguousMutationError(result.diagnostic);
   }
 
   async pushBranch(
@@ -369,7 +398,7 @@ export class HardenedGitProcessRunner implements GitProcessExecutor {
       undefined,
       true,
     );
-    if (result.code !== 0) throw ambiguousMutationError();
+    if (result.code !== 0) throw ambiguousMutationError(result.diagnostic);
   }
 
   async remoteUrl(cwd: string, signal?: AbortSignal): Promise<string> {
@@ -436,18 +465,38 @@ export class HardenedGitProcessRunner implements GitProcessExecutor {
         stdoutChunks.push(accepted);
         stdoutBytes += accepted.byteLength;
       });
-      child.stderr?.resume();
+      const diagnosticChunks: Buffer[] = [];
+      let diagnosticBytes = 0;
+      child.stderr?.on("data", (chunk: Buffer) => {
+        const remaining = MAX_DIAGNOSTIC_BYTES - diagnosticBytes;
+        if (remaining <= 0) return;
+        const accepted = Buffer.from(chunk.subarray(0, remaining));
+        diagnosticChunks.push(accepted);
+        diagnosticBytes += accepted.length;
+      });
+      const consumeDiagnostic = (): GitDiagnostic => {
+        const captured = Buffer.concat(diagnosticChunks);
+        try {
+          return classifyGitFailure(captured.toString("utf8"));
+        } finally {
+          captured.fill(0);
+          for (const chunk of diagnosticChunks) chunk.fill(0);
+          diagnosticChunks.length = 0;
+        }
+      };
 
       child.once("error", () => {
         if (settled) return;
         settled = true;
         signal?.removeEventListener("abort", onAbort);
+        consumeDiagnostic();
         reject(new AppError("GIT_ERROR", "Unable to start Git."));
       });
       child.once("close", async (code) => {
         if (settled) return;
         settled = true;
         signal?.removeEventListener("abort", onAbort);
+        const diagnostic = consumeDiagnostic();
         try {
           await termination;
         } catch {
@@ -455,18 +504,18 @@ export class HardenedGitProcessRunner implements GitProcessExecutor {
           return;
         }
         if (signal?.aborted) {
-          reject(outcomeUnknownAfterStart ? ambiguousMutationError() : abortReason(signal));
+          reject(outcomeUnknownAfterStart ? ambiguousMutationError(diagnostic) : abortReason(signal));
           return;
         }
         if (code === null) {
-          reject(outcomeUnknownAfterStart ? ambiguousMutationError() : new AppError("GIT_ERROR", "Git command failed."));
+          reject(outcomeUnknownAfterStart ? ambiguousMutationError(diagnostic) : new AppError("GIT_ERROR", "Git command failed.", { details: { reason: diagnostic } }));
           return;
         }
         if (acceptedCodes !== undefined && !acceptedCodes.includes(code)) {
-          reject(new AppError("GIT_ERROR", "Git command failed."));
+          reject(new AppError("GIT_ERROR", "Git command failed.", { details: { reason: diagnostic } }));
           return;
         }
-        resolve({ code, stdout: Buffer.concat(stdoutChunks).toString("utf8") });
+        resolve({ code, stdout: Buffer.concat(stdoutChunks).toString("utf8"), diagnostic });
       });
     });
   }
@@ -514,9 +563,9 @@ function stripOuterQuotes(value: string): string {
     : value;
 }
 
-function ambiguousMutationError(): AppError {
+function ambiguousMutationError(diagnostic: GitDiagnostic): AppError {
   return new AppError("GIT_ERROR", "Git command failed.", {
-    details: { outcome: "unknown" },
+    details: { outcome: "unknown", reason: diagnostic },
   });
 }
 function abortReason(signal: AbortSignal): AppError {

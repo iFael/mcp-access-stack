@@ -249,6 +249,48 @@ describe("HardenedGitProcessRunner", () => {
     });
   });
 
+  it.each([
+    ["remote: Invalid username or token. Authentication failed.", "authentication_failed"],
+    ["remote: Write access to repository not granted.\nfatal: The requested URL returned error: 403", "permission_denied"],
+    ["! [remote rejected] feature/task4 (pre-receive hook declined)", "remote_rejected"],
+    ["! [rejected] feature/task4 (non-fast-forward)", "non_fast_forward"],
+    ["remote: Repository not found.", "repository_not_found"],
+    ["fatal: Could not resolve host: github.com", "network_failure"],
+    ["fatal: SSL certificate problem: unable to get local issuer certificate", "tls_failure"],
+    ["error: RPC failed; HTTP 502 curl 22", "http_error"],
+    ["fatal: No space left on device", "local_storage_failure"],
+    ["unrecognized provider text", "unknown"],
+  ])("reports only the allowlisted category for %s", async (stderr, diagnostic) => {
+    const child = fakeChild();
+    const runner = new HardenedGitProcessRunner({
+      gitExecutable: absoluteGitForTest(),
+      spawnProcess: jest.fn(() => {
+        complete(child, {
+          stderr: stderr + "\nhttps://user:fixture-password@example.invalid/private\nAuthorization: Bearer fixture-token",
+          code: 128,
+        });
+        return child as never;
+      }) as unknown as GitSpawnProcess,
+    });
+    const error = await runner.pushBranch(process.cwd(), "origin", "feature/task4", "a".repeat(40))
+      .catch((error: unknown) => error);
+    expect(error).toMatchObject({ code: "GIT_ERROR", details: { outcome: "unknown", reason: diagnostic } });
+    expect(JSON.stringify(error)).not.toMatch(/fixture-password|fixture-token|example.invalid/u);
+  });
+
+  it("bounds diagnostic capture and never returns raw provider output", async () => {
+    const child = fakeChild();
+    const runner = new HardenedGitProcessRunner({
+      gitExecutable: absoluteGitForTest(),
+      spawnProcess: jest.fn(() => {
+        complete(child, { stderr: "x".repeat(32768) + "Authentication failed.", code: 128 });
+        return child as never;
+      }) as unknown as GitSpawnProcess,
+    });
+    await expect(runner.pushTag(process.cwd(), "origin", "v1.1.0-beta.83", "a".repeat(40)))
+      .rejects.toMatchObject({ code: "GIT_ERROR", details: { outcome: "unknown", reason: "unknown" } });
+  });
+
   it("classifies cancellation after push spawn as ambiguous and terminates the tree", async () => {
     const child = fakeChild();
     const terminateProcessTree = jest.fn(async () => {

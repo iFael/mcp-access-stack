@@ -1119,6 +1119,39 @@ describe("GitRepositoryService push", () => {
     expect(remoteReads).toBe(2);
   });
 
+  it.each(["permission_denied", "untrusted provider text"])(
+    "preserves only safe diagnostic %s when a push cannot be reconciled",
+    async (gitDiagnostic) => {
+      const { registry } = await setupRepository({ branch: "feature/push" });
+      const localSha = head();
+      let pushes = 0;
+      let reads = 0;
+      const runner = {
+        isInsideWorkTree: async () => true,
+        showTopLevel: async () => fixture!.workspacePath,
+        branchSha: async () => localSha,
+        remoteBranchSha: async () => { reads++; return undefined; },
+        pushBranch: async () => {
+          pushes++;
+          throw new AppError("GIT_ERROR", "Git command failed.", {
+            details: { outcome: "unknown", reason: gitDiagnostic },
+          });
+        },
+      } as unknown as GitProcessExecutor;
+      const service = new GitRepositoryService(registry, runner);
+      const error = await service.pushBranch({
+        workspaceId: "test", branch: "feature/push", expectedLocalSha: localSha, remote: "origin",
+      }).catch((error: unknown) => error);
+      expect(error).toMatchObject({
+        code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
+        message: `Git push outcome requires reconciliation. Git diagnostic: ${gitDiagnostic === "permission_denied" ? "permission_denied" : "unknown"}.`,
+      });
+      expect(JSON.stringify(error)).not.toContain("untrusted provider text");
+      expect(pushes).toBe(1);
+      expect(reads).toBe(2);
+    },
+  );
+
   it("requires reconciliation when an ambiguous push resolves to a third SHA", async () => {
     const { registry } = await setupRepository({ branch: "feature/push" });
     const localSha = head();
