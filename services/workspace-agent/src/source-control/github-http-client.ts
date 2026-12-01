@@ -74,7 +74,7 @@ export interface GitHubCreatePullRequestRequest {
 
 export interface GitHubMergePullRequestRequest {
   sha: string;
-  merge_method: "merge" | "squash";
+  merge_method: "merge" | "squash" | "rebase";
 }
 
 export interface GitHubWorkflowRunRecord {

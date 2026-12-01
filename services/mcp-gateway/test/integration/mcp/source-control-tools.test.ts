@@ -525,8 +525,8 @@ const cases = [
   {
     name: "github_merge_pull_request",
     method: "mergePullRequest",
-    input: { workspaceId: "repo", root: "project", owner: "octo", repository: "app", pullNumber: 8, expectedPullRequestHeadSha: shaB, mergeMethod: "squash", confirmationId: opaqueConfirmationId },
-    expectedInput: { workspaceId: "repo", root: "project", owner: "octo", repository: "app", pullNumber: 8, expectedPullRequestHeadSha: shaB, mergeMethod: "squash", confirmationId: opaqueConfirmationId },
+    input: { workspaceId: "repo", root: "project", owner: "octo", repository: "app", pullNumber: 8, expectedPullRequestHeadSha: shaB, mergeMethod: "rebase", confirmationId: opaqueConfirmationId },
+    expectedInput: { workspaceId: "repo", root: "project", owner: "octo", repository: "app", pullNumber: 8, expectedPullRequestHeadSha: shaB, mergeMethod: "rebase", confirmationId: opaqueConfirmationId },
     expectedResult: { status: "completed", number: 8, merged: true, mergeSha: shaC },
   },
 ] as const;
