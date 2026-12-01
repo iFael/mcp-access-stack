@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: pr-conventions-${{ github.event.pull_request.number }}
@@ -26,53 +27,75 @@ jobs:
           import assert from 'node:assert/strict';
           import { readFileSync } from 'node:fs';
 
-          // Git does not record the originating branch of inherited commits.
-          // Validate the exact head commit; do not mislabel inherited history.
-          function violations(pr, message) {
+          // Inherited commits may have their own branch name. Validate every
+          // commit without inventing its originating branch, and pin HEAD.
+          function validBranch(name) {
+            return typeof name === 'string' && name !== 'main' && !/\s/u.test(name) &&
+              /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)*$/.test(name) &&
+              !/(?:^|[-/])(?:19|20)\d{2}(?:[-/]?\d{2}){2}(?=$|[-/])/.test(name);
+          }
+          function violations(pr, commits) {
             const errors = [];
             const head = pr?.head?.ref;
             if (pr?.base?.ref !== 'main') errors.push('PR base must be main.');
-            if (typeof head !== 'string' || head === 'main' ||
-                !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)*$/.test(head) ||
-                /(?:^|[-/])(?:19|20)\d{2}(?:[-/]?\d{2}){2}(?=$|[-/])/.test(head)) {
-              errors.push('Branch must use lowercase words, digits, hyphens or slashes, without date suffixes.');
-            }
+            if (!validBranch(head)) errors.push('Branch must use lowercase words, digits, hyphens or slashes, without date suffixes.');
             if (pr?.title !== head) errors.push('PR title must equal the head branch name.');
-            if (typeof pr?.body !== 'string' || pr.body.split(/\r?\n/, 1)[0] !== head) {
-              errors.push('First line of PR description must equal the head branch name.');
-            }
-            if (typeof message !== 'string' || message.replace(/\r?\n$/, '') !== head) {
-              errors.push('Head commit message must equal the head branch name.');
+            if (pr?.body !== null && pr?.body !== '') errors.push('PR description must be empty.');
+            for (const commit of commits) {
+              const message = commit.commit?.message;
+              const name = typeof message === 'string' ? message.replace(/\r?\n$/, '') : '';
+              if (!validBranch(name)) errors.push('Commit message must contain only a branch name, without a description.');
+              if (commit.parents?.length !== 1) errors.push('Merge commits are prohibited; use rebase.');
+              if (commit.sha === pr?.head?.sha && name !== head) errors.push('Head commit message must equal the head branch name.');
             }
             return errors;
           }
 
-          const sample = { base: { ref: 'main' }, head: { ref: 'feat/example' },
-            title: 'feat/example', body: 'feat/example\n\nSummary and tests' };
-          assert.deepEqual(violations(sample, 'feat/example'), []);
-          assert.deepEqual(violations({ ...sample, head: { ref: 'feat/dependent-task' },
-            title: 'feat/dependent-task', body: 'feat/dependent-task' }, 'feat/dependent-task'), []);
-          assert.equal(violations({ ...sample, base: { ref: 'dev' } }, 'feat/example').length, 1);
+          const sample = { base: { ref: 'main' }, head: { ref: 'feat/example', sha: 'head' },
+            title: 'feat/example', body: null };
+          const commit = (message, sha = 'head', parents = [{}]) => ({ sha, commit: { message }, parents });
+          assert.deepEqual(violations(sample, [commit('feat/example')]), []);
+          assert.deepEqual(violations({ ...sample, body: '' }, [commit('feat/parent', 'parent'), commit('feat/example')]), []);
+          assert.equal(violations({ ...sample, base: { ref: 'dev' } }, [commit('feat/example')]).length, 1);
           for (const bad of ['feat/Uppercase', 'feat/example-20261128', 'feat/example-2026-11-28', 'feat/a.b']) {
-            assert.equal(violations({ ...sample, head: { ref: bad }, title: bad, body: bad }, bad).length, 1);
+            assert.equal(violations({ ...sample, head: { ref: bad, sha: 'head' }, title: bad }, []).length, 1);
           }
-          assert.equal(violations({ ...sample, title: 'wrong' }, 'feat/example').length, 1);
-          assert.equal(violations({ ...sample, body: null }, 'feat/example').length, 1);
-          assert.equal(violations(sample, 'feat/other').length, 1);
-          assert.equal(violations(sample, 'feat/example\nextra').length, 1);
+          assert.equal(violations({ ...sample, title: 'wrong' }, [commit('feat/example')]).length, 1);
+          for (const body of ['feat/example', ' ', '\n', 'Description']) {
+            assert.equal(violations({ ...sample, body }, [commit('feat/example')]).length, 1);
+          }
+          assert.equal(violations(sample, [commit('feat/other')]).length, 1);
+          for (const message of ['feat/example\nextra', 'feat(scope): description', 'feat/example\n\n']) {
+            assert.equal(violations(sample, [commit(message, 'parent'), commit('feat/example')]).length, 1);
+          }
+          assert.equal(violations(sample, [commit('feat/example', 'head', [{}, {}])]).length, 1);
 
           const { pull_request: pr } = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
           const sha = pr?.head?.sha;
+          const number = pr?.number;
+          const expectedCount = pr?.commits;
           if (typeof sha !== 'string' || !/^[a-f0-9]{40}$/.test(sha)) throw new Error('Invalid head SHA.');
-          const response = await fetch(`${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/commits/${sha}`, {
-            headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${process.env.GH_TOKEN}` },
-            redirect: 'error', signal: AbortSignal.timeout(20000),
-          });
-          if (!response.ok) throw new Error(`Cannot verify head commit (HTTP ${response.status}).`);
-          const commit = await response.json();
-          if (commit.sha !== sha) throw new Error('Head SHA mismatch.');
-          const errors = violations(pr, commit.commit?.message);
+          if (!Number.isSafeInteger(number) || number < 1 ||
+              !Number.isSafeInteger(expectedCount) || expectedCount < 1 || expectedCount > 250) {
+            throw new Error('Invalid or unsupported PR commit inventory.');
+          }
+          const commits = [];
+          for (let page = 1; commits.length < expectedCount; page++) {
+            const response = await fetch(`${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/pulls/${number}/commits?per_page=100&page=${page}`, {
+              headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${process.env.GH_TOKEN}` },
+              redirect: 'error', signal: AbortSignal.timeout(20000),
+            });
+            if (!response.ok) throw new Error(`Cannot verify PR commits (HTTP ${response.status}).`);
+            const batch = await response.json();
+            if (!Array.isArray(batch) || batch.length === 0 || batch.length > 100) throw new Error('Incomplete PR commit inventory.');
+            commits.push(...batch);
+          }
+          if (commits.length !== expectedCount || new Set(commits.map(c => c.sha)).size !== expectedCount ||
+              commits.at(-1)?.sha !== sha || commits.some(c => !/^[a-f0-9]{40}$/.test(c.sha))) {
+            throw new Error('PR commit inventory or head SHA changed.');
+          }
+          const errors = violations(pr, commits);
           for (const error of errors) console.error(error);
           if (errors.length) process.exitCode = 1;
-          else console.log('PR conventions passed for the exact head commit.');
+          else console.log('PR conventions passed for every commit and the exact head.');
           NODE
