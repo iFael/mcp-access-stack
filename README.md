@@ -81,11 +81,3 @@ npm run check:materialization
 ```
 
 Testes `.mjs` usam `node:test`; serviços TypeScript usam Jest pelo runner comum em `tooling/testing/run-jest.mjs`.
-
-## Regras
-
-- não versionar estado privado, tokens ou perfis;
-- não expor segredos em logs, argumentos ou manifests;
-- não manipular abas pessoais do navegador;
-- não encerrar processos apenas pelo nome;
-- não fazer push, merge, promoção ou deploy fora dos gates de autorização aplicáveis.

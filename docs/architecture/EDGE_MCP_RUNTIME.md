@@ -75,16 +75,3 @@ O fluxo público vigente está em `.github/workflows/release.yml` e `deploy/wind
 O pipeline valida o commit exato, constrói os artefatos Windows, assina a distribuição, executa os gates aplicáveis e publica assets imutáveis no GitHub Release. O PC de produção não compila source nem executa Docker build durante atualização/promoção.
 
 O contrato v2 não contém `dockerImages`. Leitura de `dockerImages` v1 permanece somente onde necessária para compatibilidade histórica de releases antigas; isso não reintroduz Docker no runtime atual.
-
-## Gates
-
-Os gates executáveis são a fonte operacional de verdade:
-
-- `npm run check`;
-- `npm run check:release-runtime`;
-- `npm run check:persistence`;
-- `npm run check:materialization`;
-- testes específicos de Edge/Windows afetados pela alteração;
-- diff-check e secret scan antes de integrar uma mudança ampla.
-
-Não existem runbooks operacionais paralelos; comandos e invariantes vivem nos scripts, manifests, package scripts e testes do próprio repositório.
