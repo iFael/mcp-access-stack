@@ -250,7 +250,7 @@ describe("GitHubHttpClient fixed transport", () => {
     expect("fetch" in client).toBe(false);
   });
 
-  it("sends exact fixed JSON bodies for repository, PR close and merge mutations", async () => {
+  it.each(["merge", "squash", "rebase"] as const)("sends exact fixed JSON bodies for repository, PR close and %s mutations", async (mergeMethod) => {
     const fetchImpl = jest.fn(async () => jsonResponse({ ok: true }));
     const client = new GitHubHttpClient({ credentialProvider, fetchImpl: fetchImpl as typeof fetch });
 
@@ -269,7 +269,7 @@ describe("GitHubHttpClient fixed transport", () => {
     await client.closePullRequest("octo", "repo", 7);
     await client.mergePullRequest("octo", "repo", 7, {
       sha: "b".repeat(40),
-      merge_method: "merge",
+      merge_method: mergeMethod,
     });
 
     expect(JSON.parse(String(requestOf(fetchImpl, 0).init.body))).toEqual({
@@ -287,7 +287,7 @@ describe("GitHubHttpClient fixed transport", () => {
     expect(JSON.parse(String(requestOf(fetchImpl, 2).init.body))).toEqual({ state: "closed" });
     expect(JSON.parse(String(requestOf(fetchImpl, 3).init.body))).toEqual({
       sha: "b".repeat(40),
-      merge_method: "merge",
+      merge_method: mergeMethod,
     });
   });
 
@@ -335,7 +335,7 @@ describe("GitHubHttpClient fixed transport", () => {
     const client = new GitHubHttpClient({ credentialProvider, fetchImpl: fetchImpl as typeof fetch });
     let captured: unknown;
     try { await client.mergePullRequest("octo", "repo", 7, {
-      sha: "a".repeat(40), merge_method: "merge",
+      sha: "a".repeat(40), merge_method: "rebase",
     }); } catch (error) { captured = error; }
     expect(captured).toMatchObject({ code });
     const diagnostic = JSON.stringify(captured);

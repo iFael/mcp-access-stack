@@ -410,7 +410,7 @@ const inputCases = [
       repository: "app",
       pullNumber: 7,
       expectedPullRequestHeadSha: shaB,
-      mergeMethod: "squash" as const,
+      mergeMethod: "rebase" as const,
     },
   },
   {

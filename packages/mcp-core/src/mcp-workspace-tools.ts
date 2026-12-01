@@ -2948,7 +2948,7 @@ const mcpGitHubUrl = z.string().url();
 const mcpGitHubPullRef = z.string().min(1).max(255);
 const mcpGitHubVisibility = z.enum(["private", "public", "internal"]);
 const mcpGitHubPullRequestState = z.enum(["open", "closed"]);
-const mcpGitHubMergeMethod = z.enum(["merge", "squash"]);
+const mcpGitHubMergeMethod = z.enum(["merge", "squash", "rebase"]);
 
 const mcpSourceControlConfirmationFields = {
   confirmationId: mcpSourceControlConfirmationId.optional(),

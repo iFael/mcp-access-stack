@@ -657,13 +657,22 @@ describe("source-control contracts", () => {
       mergeMethod: "squash",
     })).toMatchObject({ expectedPullRequestHeadSha: shaA, mergeMethod: "squash" });
 
-    expect(() => githubMergePullRequestInputSchema.parse({
+    expect(githubMergePullRequestInputSchema.parse({
       workspaceId: "repo",
       owner: "acme",
       repository: "app",
       pullNumber: 7,
       expectedPullRequestHeadSha: shaA,
       mergeMethod: "rebase",
+    })).toMatchObject({ expectedPullRequestHeadSha: shaA, mergeMethod: "rebase" });
+
+    expect(() => githubMergePullRequestInputSchema.parse({
+      workspaceId: "repo",
+      owner: "acme",
+      repository: "app",
+      pullNumber: 7,
+      expectedPullRequestHeadSha: shaA,
+      mergeMethod: "fast-forward",
     })).toThrow();
 
     expect(githubMergePullRequestResultSchema.parse({

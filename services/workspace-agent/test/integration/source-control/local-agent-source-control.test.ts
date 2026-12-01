@@ -891,7 +891,7 @@ describe("LocalAgent trusted-workspace typed source-control authorization", () =
           repository: "repo",
           pullNumber: 7,
           expectedPullRequestHeadSha: SHA_B,
-          mergeMethod: "squash",
+          mergeMethod: "rebase",
         },
         { invocationId: "trusted-pr-merge" },
       ),
@@ -953,7 +953,7 @@ describe("LocalAgent direct authorization and receipt completeness", () => {
         repository: "repo",
         pullNumber: 7,
         expectedPullRequestHeadSha: SHA_B,
-        mergeMethod: "squash",
+        mergeMethod: "rebase",
       },
     },
   ])("executes authorized $name directly and replays it idempotently", async (candidate) => {
@@ -974,6 +974,23 @@ describe("LocalAgent direct authorization and receipt completeness", () => {
       (agent as any)[candidate.method](candidate.input, { invocationId }),
     ).resolves.toEqual(completed);
     expect((githubExecutor as any)[candidate.backend]).toHaveBeenCalledTimes(1);
+  });
+
+  it("denies rebase without merge capability and binds the method to the invocation receipt", async () => {
+    const input = { workspaceId: "test", owner: "octo", repository: "repo",
+      pullNumber: 7, expectedPullRequestHeadSha: SHA_B, mergeMethod: "rebase" };
+    const denied = await setupAgent({ capabilities: ["github.pull_request.ready"], confirmationMode: "trusted-workspace" });
+    await expect((denied.agent as any).githubMergePullRequest(input, { invocationId: "denied-rebase" }))
+      .rejects.toMatchObject({ code: "SOURCE_CONTROL_CAPABILITY_DENIED" });
+    expect(denied.githubExecutor.mergePullRequest).not.toHaveBeenCalled();
+    const allowed = await setupAgent({ capabilities: ["github.pull_request.merge"], confirmationMode: "trusted-workspace" });
+    const context = { invocationId: "stable-rebase" };
+    const result = await (allowed.agent as any).githubMergePullRequest(input, context);
+    expect(result).toMatchObject({ status: "completed", merged: true });
+    await expect((allowed.agent as any).githubMergePullRequest({ ...input, mergeMethod: "squash" }, context))
+      .rejects.toMatchObject({ code: "SOURCE_CONTROL_IDEMPOTENCY_CONFLICT" });
+    await expect((allowed.agent as any).githubMergePullRequest(input, context)).resolves.toEqual(result);
+    expect(allowed.githubExecutor.mergePullRequest).toHaveBeenCalledTimes(1);
   });
 
   it("rejects changed arguments under a completed invocation ID and keeps replay idempotent", async () => {

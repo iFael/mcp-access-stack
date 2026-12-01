@@ -144,7 +144,7 @@ const githubPullRefSchema = z
 const githubUrlSchema = z.string().url();
 const githubVisibilitySchema = z.enum(["private", "public", "internal"]);
 const githubPullRequestStateSchema = z.enum(["open", "closed"]);
-const githubMergeMethodSchema = z.enum(["merge", "squash"]);
+const githubMergeMethodSchema = z.enum(["merge", "squash", "rebase"]);
 const githubCheckStatusSchema = z.enum(["queued", "in_progress", "completed", "unknown"]);
 const githubCheckConclusionSchema = z.enum([
   "success",

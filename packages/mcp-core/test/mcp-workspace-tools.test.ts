@@ -2088,7 +2088,7 @@ const sourceControlCases = [
   ["github_create_pull_request", "createPullRequest", { workspaceId: "ws", owner: "octo", repository: "repo", title: "typed", head: "feature/task7", base: "main" }],
   ["github_close_pull_request", "closePullRequest", { workspaceId: "ws", owner: "octo", repository: "repo", pullNumber: 7, expectedPullRequestHeadSha: sourceControlShaB }],
   ["github_mark_pull_request_ready", "markPullRequestReady", { workspaceId: "ws", owner: "octo", repository: "repo", pullNumber: 7, expectedPullRequestHeadSha: sourceControlShaB }],
-  ["github_merge_pull_request", "mergePullRequest", { workspaceId: "ws", owner: "octo", repository: "repo", pullNumber: 7, expectedPullRequestHeadSha: sourceControlShaB, mergeMethod: "squash" }],
+  ["github_merge_pull_request", "mergePullRequest", { workspaceId: "ws", owner: "octo", repository: "repo", pullNumber: 7, expectedPullRequestHeadSha: sourceControlShaB, mergeMethod: "rebase" }],
   ["github_read", "githubRead", { workspaceId: "ws", owner: "octo", repository: "repo", kind: "release" }],
   ["github_issue_write", "githubIssueWrite", { workspaceId: "ws", owner: "octo", repository: "repo", action: "comment", number: 7, body: "typed" }],
 ] as const;
