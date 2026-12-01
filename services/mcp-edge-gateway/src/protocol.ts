@@ -5,7 +5,8 @@ import {
   MAX_EDGE_REQUEST_BODY_BYTES,
   MAX_EDGE_RESPONSE_BODY_BYTES,
   isAllowedEdgeRequest,
-  parseConnectorToEdgeMessage,
+  parseConnectorToEdgeMessage as parseBaseConnectorMessage,
+  type ProgressUpdate,
   utf8ByteLength,
   type ConnectorReadyMessage,
   type EdgeHelloMessage,
@@ -21,7 +22,6 @@ export {
   MAX_EDGE_REQUEST_BODY_BYTES,
   MAX_EDGE_RESPONSE_BODY_BYTES,
   isAllowedEdgeRequest,
-  parseConnectorToEdgeMessage,
   utf8ByteLength,
   type ConnectorReadyMessage,
   type EdgeHelloMessage,
@@ -29,6 +29,28 @@ export {
   type EdgeHttpRequestMessage,
   type EdgeHttpResponseMessage,
 };
+
+export type RuntimeProgressUpdate = ProgressUpdate & {
+  activity?: { status: "running" | "waiting" | "idle"; observedAt: string };
+};
+
+// Activity is an optional connector-envelope extension. Keep the strict legacy
+// progress payload (and its isolated credential-runtime dependency) unchanged.
+export function parseConnectorToEdgeMessage(message: string) {
+  const parsed = parseBaseConnectorMessage(message);
+  if (parsed?.type !== "connector-progress") return parsed;
+  const { activity } = JSON.parse(message) as { activity?: unknown };
+  if (activity === undefined) return parsed;
+  if (!activity || typeof activity !== "object" || Array.isArray(activity)) return null;
+  const a = activity as Record<string, unknown>;
+  if (Object.keys(a).sort().join(",") !== "observedAt,status" ||
+      (a.status !== "running" && a.status !== "waiting" && a.status !== "idle") ||
+      typeof a.observedAt !== "string" || !Number.isFinite(Date.parse(a.observedAt)) ||
+      new Date(a.observedAt).toISOString() !== a.observedAt) return null;
+  const update: RuntimeProgressUpdate = { ...parsed.update,
+    activity: { status: a.status, observedAt: a.observedAt } };
+  return { ...parsed, update };
+}
 
 const REQUEST_HEADER_ALLOWLIST = new Set([
   "accept",
