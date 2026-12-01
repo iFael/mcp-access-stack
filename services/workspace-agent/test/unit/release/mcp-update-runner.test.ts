@@ -26,7 +26,7 @@ const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0
 function world(overrides: Partial<McpUpdatePort> = {}) {
   const calls: string[] = [];
   const dispatched: McpUpdateWorkflowCall[] = [];
-  const progress: Array<{ title: string; steps: Array<{ text: string; state: string; detail?: string; link?: string }> }> = [];
+  const progress: Array<{ title: string; steps: Array<{ text: string; state: string; detail?: string; link?: string }>; activity?: Parameters<NonNullable<McpUpdatePort["progress"]>>[3] }> = [];
   const finished: McpUpdateRecord[] = [];
   const state = { active: "1.1.0-beta.102-connector.1" as string | null, candidate: null as string | null };
   const edge = { active: OLD, candidate: null as string | null, toolCount: 119, instance: "before" };
@@ -100,7 +100,7 @@ function world(overrides: Partial<McpUpdatePort> = {}) {
       requests.push(request);
       void companion.handle(request);
     },
-    progress: (_planId, title, steps) => progress.push({ title, steps }),
+    progress: (_planId, title, steps, activity) => progress.push({ title, steps, activity }),
     finished: (record) => finished.push(record),
     ...overrides,
   };
@@ -168,7 +168,7 @@ describe("the autonomous MCP update on the execution node", () => {
       const observed = await reconcile(call);
       const count = (seen.get(call.operationId) ?? 0) + 1;
       seen.set(call.operationId, count);
-      if (observed.status !== "observed" || count > 2) return observed;
+      if (observed.status !== "observed" || count > 4) return observed;
       return { ...observed, state: count === 1 ? "queued" : "in_progress", conclusion: null };
     };
     const updates = runner(env.port);
@@ -176,6 +176,10 @@ describe("the autonomous MCP update on the execution node", () => {
     expect(done.status).toBe("succeeded");
     const stage = env.progress.map((entry) => entry.steps[1]!).filter((step) => step.state === "doing");
     expect(stage.map((step) => step.detail)).toEqual(expect.arrayContaining(["Na fila do GitHub", "Rodando no GitHub"]));
+    const active = env.progress.filter(entry => entry.steps[1]?.detail === "Rodando no GitHub");
+    expect(active.length).toBeGreaterThanOrEqual(3);
+    expect(active.every(entry => entry.activity?.status === "running")).toBe(true);
+    expect(env.progress.at(-1)?.activity?.status).toBe("idle");
     expect(stage.at(-1)!.link).toBe(`https://github.com/iFael/mcp-access-stack/actions/runs/${done.data.stage!.runId}`);
     const last = env.progress.at(-1)!.steps;
     expect(last[4]!.link).toBe(`https://github.com/iFael/mcp-access-stack/actions/runs/${done.data.release!.runId}`);
