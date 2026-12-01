@@ -330,8 +330,14 @@ describe("owner credential input", () => {
     const key = await importCredentialServiceKey(new Uint8Array(32).fill(7));
     const env = { MCP_EDGE_ENABLED: "true", MCP_CREDENTIAL_HANDOFF_ENABLED: "true",
       MCP_CREDENTIAL_QUALIFICATION_HMAC: "07".repeat(32) };
-    const ctx = { storage: { get: async () => undefined },
-      blockConcurrencyWhile: jest.fn((fn: () => Promise<void>) => fn()) };
+    const records = new Map<string, unknown>();
+    const storage = {
+      get: async <T>(key: string) => records.get(key) as T | undefined,
+      put: async (key: string, value: unknown) => { records.set(key, value); },
+      delete: async (key: string) => records.delete(key),
+      transaction: async <T>(fn: (txn: unknown) => Promise<T>) => fn(storage),
+    };
+    const ctx = { storage, blockConcurrencyWhile: jest.fn((fn: () => Promise<void>) => fn()) };
     const session = new McpSession(ctx as never, env as never);
     await ctx.blockConcurrencyWhile.mock.results[0]?.value;
     const actor = { subject: "owner-fixture", scopes: ["mcp:tools"], ownerScope: "owner", userId: owner };
@@ -340,18 +346,27 @@ describe("owner credential input", () => {
       provider: "qualification", consumer: "verify-synthetic", operationId };
     const qualifiedChallenge = { ...challenge, context: JSON.stringify(["mcp-v3-credential-handoff-v1", id, JSON.stringify(Object.values(qualifiedBinding)), expiresAt]) };
     const commands: unknown[] = [];
-    let tamper = false, extraField = false;
+    let tamper = false, extraField = false, lostExecution = false, missing = false;
+    let liveState = "awaiting_input";
     const relay = jest.fn(async (_request: Request, body: string) => {
       const frame = await verifyCredentialServiceFrame(key, "request", JSON.parse(body));
       if (!frame) throw Error("unsigned_request");
       const { ownerUserId, command } = JSON.parse(frame.body);
       expect(ownerUserId).toBe(owner);
       commands.push(command);
+      if (command.action === "execute") {
+        liveState = "succeeded";
+        if (lostExecution) return new Response(null, { status: 503 });
+      }
+      if (command.action === "cancel") liveState = "cancelled";
       const result = command.action === "issue" ? { id }
-        : command.action === "inspect" ? { binding: qualifiedBinding, state: "awaiting_input", challenge: qualifiedChallenge }
-        : { state: command.action === "execute" ? "succeeded" : "cancelled" };
-      const receipt = await signCredentialServiceFrame(key, "response", JSON.stringify({ status: 200,
-        result: extraField ? { ...result, secret: "not-for-model" } : result }), frame.nonce);
+        : command.action === "inspect" ? { binding: qualifiedBinding, state: liveState,
+          ...(liveState === "awaiting_input" ? { challenge: qualifiedChallenge } : {}) }
+        : { state: liveState };
+      const receipt = await signCredentialServiceFrame(key, "response", JSON.stringify({
+        status: missing ? 404 : 200,
+        result: missing ? { error: "qualification_ticket_unavailable" } :
+          extraField ? { ...result, secret: "not-for-model" } : result }), frame.nonce);
       return Response.json(tamper ? { ...receipt, mac: "0".repeat(64) } : receipt);
     });
     const internal = session as unknown as {
@@ -382,18 +397,36 @@ describe("owner credential input", () => {
     const status = await call({ action: "status", ticketId: id });
     expect(status.structuredContent).toEqual({ qualificationOnly: true, ticketId: id, state: "awaiting_input" });
     expect(JSON.stringify(status)).not.toContain(challenge.publicKey);
-    expect((await call({ action: "execute", ticketId: id })).structuredContent).toEqual({ qualificationOnly: true, ticketId: id, state: "succeeded" });
-    expect((await call({ action: "cancel", ticketId: id })).structuredContent).toEqual({ qualificationOnly: true, ticketId: id, state: "cancelled" });
-    expect(commands).toEqual([issue, { action: "inspect", id }, { action: "execute", id }, { action: "cancel", id }]);
+    expect((await call(issue)).structuredContent).toEqual({ qualificationOnly: true, ticketId: id, operationId, inputPage: CREDENTIAL_PAGE });
+    expect(commands.filter(command => (command as { action: string }).action === "issue")).toHaveLength(1);
     tamper = true;
     expect((await call({ action: "status", ticketId: id })).isError).toBe(true);
     tamper = false; extraField = true;
     const rejected = await call({ action: "status", ticketId: id });
     expect(rejected.isError).toBe(true);
     expect(JSON.stringify(rejected)).not.toContain("not-for-model");
+    extraField = false;
+    // Do not consume the one-shot dispatch before the owner supplies input.
+    expect((await call({ action: "execute", ticketId: id })).structuredContent).toMatchObject({ state: "awaiting_input" });
+    liveState = "ready";
+    lostExecution = true;
+    expect((await call({ action: "execute", ticketId: id })).isError).toBe(true);
+    missing = true;
+    expect((await call({ action: "execute", ticketId: id })).structuredContent).toMatchObject({ state: "outcome_unknown" });
+    missing = false;
+    liveState = "ready";
+    expect((await call({ action: "execute", ticketId: id })).structuredContent).toMatchObject({ state: "outcome_unknown" });
+    liveState = "succeeded";
+    expect((await call({ action: "status", ticketId: id })).structuredContent).toMatchObject({ state: "succeeded" });
+    const terminalCount = commands.length;
+    missing = true;
+    expect((await call({ action: "cancel", ticketId: id })).structuredContent).toMatchObject({ state: "succeeded" });
+    expect((await call({ action: "execute", ticketId: id })).structuredContent).toMatchObject({ state: "succeeded" });
+    expect(commands).toHaveLength(terminalCount);
+    expect(commands.filter(command => (command as { action: string }).action === "execute")).toHaveLength(1);
     env.MCP_CREDENTIAL_HANDOFF_ENABLED = "false";
     expect((await call(issue)).isError).toBe(true);
-    expect(commands).toHaveLength(6);
+    expect(commands).toHaveLength(terminalCount);
   });
 
   it("encrypts the synthetic browser input interoperably, clears the field and never retries uncertain delivery", async () => {

@@ -53,6 +53,7 @@ import { findMemoryRepositoryId, memoryContextMessage, appendMemoryContextText }
 import { authorizeCentralMemory } from "./control-plane/central-memory-access.js";
 import { DeviceAdminDashboard } from "./control-plane/device-admin-dashboard.js";
 import { CloudAuditStore } from "./control-plane/cloud-audit-store.js";
+import { CredentialOperationLedger } from "./control-plane/credential-operation-ledger.js";
 import { ProgressPlans } from "./control-plane/progress-card.js";
 import { CompletionEvents } from "./control-plane/completion-events.js";
 import {
@@ -1094,35 +1095,58 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           Object.keys(args).sort().join(",") !== "action,ticketId" || !isCredentialTicketId(args.ticketId)) {
       return mcpToolError(body, "INVALID_ARGUMENT", "Use only the action and its UUID. Credentials must never be supplied to MCP.");
     }
-    const command = issue
-      ? { action: "issue" as const, operationId: args.operationId as string }
-      : { action: (action === "status" ? "inspect" : action) as "inspect" | "execute" | "cancel", id: args.ticketId as string };
-    const response = await this.relayCredentialQualification(request, principal.userId, command);
-    if (!response.ok) return mcpToolError(body,
-      response.status === 503 ? "QUALIFICATION_OUTCOME_UNKNOWN" : "QUALIFICATION_REJECTED",
-      "Qualification did not return success. Reconcile the same operationId or ticketId; do not invent a new operation.");
+    const ledger = new CredentialOperationLedger(this.ctx.storage, principal.userId);
+    const unknown = () => mcpToolError(body, "QUALIFICATION_OUTCOME_UNKNOWN",
+      "Qualification outcome is unknown. Reconcile the same operationId or ticketId; do not invent a new operation.");
     try {
-      const value: unknown = await response.json();
-      if (!isRecord(value)) throw Error("invalid_receipt");
       if (issue) {
-        if (Object.keys(value).join(",") !== "id" || !isCredentialTicketId(value.id)) throw Error("invalid_ticket");
-        return mcpToolSuccess(body, { qualificationOnly: true, ticketId: value.id, operationId: args.operationId,
-          inputPage: "/admin/devices/credentials" });
+        const operationId = args.operationId as string;
+        const reservation = await ledger.beginIssue(operationId);
+        const issued = (ticketId: string) => mcpToolSuccess(body, { qualificationOnly: true, ticketId,
+          operationId, inputPage: "/admin/devices/credentials" });
+        if (!reservation.dispatch) return reservation.ticketId ? issued(reservation.ticketId) : unknown();
+        const response = await this.relayCredentialQualification(request, principal.userId, { action: "issue", operationId });
+        if (!response.ok) return unknown();
+        const value: unknown = await response.json();
+        if (!isRecord(value) || Object.keys(value).join(",") !== "id" || !isCredentialTicketId(value.id)) return unknown();
+        await ledger.bind(operationId, value.id);
+        return issued(value.id);
       }
       const ticketId = args.ticketId as string;
-      const receipt = action === "status"
-        ? parseCredentialInputReceipt(value, { action: "inspect", id: ticketId }, principal.userId)
-        : parseCredentialStateReceipt(value);
-      if (!receipt) throw Error("invalid_receipt");
-      if (action === "status") {
-        const binding = "binding" in receipt ? receipt.binding : undefined;
-        if (!isRecord(binding) || binding.workspaceId !== "mcp-access-stack" ||
-            binding.provider !== "qualification" || binding.consumer !== "verify-synthetic") throw Error("invalid_binding");
+      const safe = (state: string) => mcpToolSuccess(body, { qualificationOnly: true, ticketId, state });
+      const previous = await ledger.inspect(ticketId);
+      if (previous?.terminal) return safe(previous.terminal);
+      // A signed inspection binds the ticket to the exact owner and operation,
+      // including legacy tickets issued before the durable ledger was deployed.
+      const command = { action: "inspect" as const, id: ticketId };
+      const response = await this.relayCredentialQualification(request, principal.userId, command);
+      if (!response.ok) {
+        if (previous && response.status === 404) return safe("outcome_unknown");
+        return previous || response.status === 503 ? unknown() :
+          mcpToolError(body, "QUALIFICATION_REJECTED", "Qualification ticket is unavailable.");
       }
-      // Never return challenge, ciphertext, owner binding or arbitrary upstream data to the model.
-      return mcpToolSuccess(body, { qualificationOnly: true, ticketId, state: receipt.state });
+      const receipt = parseCredentialInputReceipt(await response.json(), command, principal.userId);
+      if (!receipt || !isRecord(receipt.binding) || receipt.binding.workspaceId !== "mcp-access-stack" ||
+          receipt.binding.provider !== "qualification" || receipt.binding.consumer !== "verify-synthetic" ||
+          !isCredentialTicketId(receipt.binding.operationId) || typeof receipt.state !== "string") return unknown();
+      await ledger.bind(receipt.binding.operationId, ticketId, true);
+      const state = await ledger.observe(ticketId, receipt.state);
+      if (action === "status" ||
+          (action === "execute" && state !== "ready") ||
+          (action === "cancel" && state !== "ready" && state !== "awaiting_input")) return safe(state);
+      // Persist the single dispatch claim before contacting the isolated service.
+      // A lost response, restart or concurrent tool call cannot re-execute it.
+      if (!await ledger.claim(ticketId, action as "execute" | "cancel")) {
+        return safe((await ledger.inspect(ticketId))?.terminal ?? "outcome_unknown");
+      }
+      const mutation = await this.relayCredentialQualification(request, principal.userId,
+        { action: action as "execute" | "cancel", id: ticketId });
+      if (!mutation.ok) return unknown();
+      const result = parseCredentialStateReceipt(await mutation.json());
+      if (!result) return unknown();
+      return safe(await ledger.observe(ticketId, result.state));
     } catch {
-      return mcpToolError(body, "QUALIFICATION_OUTCOME_UNKNOWN", "Invalid qualification receipt. Reconcile the same operation.");
+      return unknown();
     }
   }
 
