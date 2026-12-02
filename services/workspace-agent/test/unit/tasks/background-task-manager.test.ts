@@ -837,7 +837,7 @@ describe("BackgroundTaskManager", () => {
         (await manager.get_background_task(started.id))?.state === "succeeded",
     );
   });
-  it("marks a persisted active task as interrupted when its pid is gone", async () => {
+  it("announces a recovered interrupted task once across concurrent readers", async () => {
     const id = "123e4567-e89b-42d3-a456-426614174000";
     await writeFile(
       path.join(stateDirectory, `${id}.json`),
@@ -859,11 +859,16 @@ describe("BackgroundTaskManager", () => {
       "utf8",
     );
 
+    const finished: unknown[] = [];
     const manager = new BackgroundTaskManager({
       stateDirectory,
       runner: new ControlledRunner(),
+      onTaskFinished: (event) => finished.push(event),
     });
-    const recovered = await manager.get_background_task(id);
+    const [recovered, concurrent] = await Promise.all([
+      manager.get_background_task(id), manager.get_background_task(id),
+    ]);
+    expect(concurrent).toEqual(recovered);
     expect(recovered).toMatchObject({
       state: "failed",
       error: "Background task was interrupted before Agent recovery.",
@@ -872,6 +877,12 @@ describe("BackgroundTaskManager", () => {
         reason: "process_failed",
       },
     });
+    expect(await manager.get_background_task(id)).toEqual(recovered);
+    expect(finished).toEqual([{ taskId: id, workspaceId: "project", state: "failed" }]);
+    const restarted = new BackgroundTaskManager({ stateDirectory, runner: new ControlledRunner(),
+      onTaskFinished: (event) => finished.push(event) });
+    expect(await restarted.get_background_task(id)).toEqual(recovered);
+    expect(finished).toHaveLength(1);
   });
 
   it("prunes expired terminal task artifacts while preserving active and recent records", async () => {

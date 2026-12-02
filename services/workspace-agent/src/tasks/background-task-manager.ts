@@ -102,6 +102,7 @@ export class BackgroundTaskManager {
   private readonly stdinControls = new Map<string, BackgroundTaskStdinControl>();
   private readonly executions = new Map<string, Promise<void>>();
   private readonly writes = new Map<string, Promise<void>>();
+  private readonly recoveries = new Map<string, Promise<PersistedBackgroundTaskRecord>>();
   private readonly records = new Map<string, PersistedBackgroundTaskRecord>();
   private startQueue: Promise<void> = Promise.resolve();
   private initialization?: Promise<void>;
@@ -614,6 +615,10 @@ export class BackgroundTaskManager {
   private async refreshRecoveredTask(
     record: PersistedBackgroundTaskRecord,
   ): Promise<PersistedBackgroundTaskRecord> {
+    const pending = this.recoveries.get(record.id);
+    if (pending) return pending;
+    // A concurrent reader may still hold the pre-recovery record.
+    record = this.records.get(record.id) ?? record;
     if (
       !ACTIVE_STATES.has(record.state) ||
       this.executions.has(record.id) ||
@@ -644,8 +649,16 @@ export class BackgroundTaskManager {
           Date.parse(completedAt),
         ),
     };
-    await this.persist(interrupted);
-    return interrupted;
+    const recovery = this.persist(interrupted).then(() => {
+      this.announceFinished(interrupted);
+      return interrupted;
+    });
+    this.recoveries.set(record.id, recovery);
+    try {
+      return await recovery;
+    } finally {
+      this.recoveries.delete(record.id);
+    }
   }
 
   private async readPersistedRecord(
