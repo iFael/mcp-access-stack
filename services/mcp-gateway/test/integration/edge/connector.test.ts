@@ -409,12 +409,17 @@ describe("EdgeConnector", () => {
   });
 
   it("propagates edge cancellation to the loopback Gateway request", async () => {
-    let requestClosed!: () => void;
-    const closedPromise = new Promise<void>((resolve) => { requestClosed = resolve; });
-    const localServer = createServer((request: IncomingMessage, response: ServerResponse) => {
-      request.once("close", requestClosed);
+    let requestStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => { requestStarted = resolve; });
+    let responseClosed!: (cancelled: boolean) => void;
+    const closedPromise = new Promise<boolean>((resolve) => { responseClosed = resolve; });
+    const localServer = createServer((_request: IncomingMessage, response: ServerResponse) => {
       const timer = setTimeout(() => response.end("late"), 10_000);
-      request.once("close", () => clearTimeout(timer));
+      response.once("close", () => {
+        clearTimeout(timer);
+        responseClosed(!response.writableEnded);
+      });
+      requestStarted();
     });
     const localPort = await listen(localServer);
     servers.push({ close: () => stopHttpServer(localServer) });
@@ -449,17 +454,20 @@ describe("EdgeConnector", () => {
       body: "{}",
       principal: TEST_PRINCIPAL,
     }));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    edgeSocket.send(JSON.stringify({
-      type: "http-cancel",
-      protocolVersion: EDGE_PROTOCOL_VERSION,
-      requestId: "cancel-1",
-      reason: "client_disconnected",
-    }));
-
-    await closedPromise;
-    controller.abort();
-    await runPromise;
+    try {
+      // Cancel only after the loopback handler has received the request.
+      await startedPromise;
+      edgeSocket.send(JSON.stringify({
+        type: "http-cancel",
+        protocolVersion: EDGE_PROTOCOL_VERSION,
+        requestId: "cancel-1",
+        reason: "client_disconnected",
+      }));
+      expect(await closedPromise).toBe(true);
+    } finally {
+      controller.abort();
+      await runPromise;
+    }
   });
 });
 

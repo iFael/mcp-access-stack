@@ -85,6 +85,20 @@ export interface ChatWakeOptions {
 type Queued = ChatWakeEvent & { at: number };
 
 const MAX_EVENTS = 20;
+const NOTE_LIMITS: Partial<Record<ChatWakeEvent["kind"], number>> = { handback: 3, task: 5, checks: 5, update: 3 };
+
+/** Keep the submitted batch and its receipts identical to the rendered notice. */
+function boundedWakeBatch<T extends ChatWakeEvent>(events: readonly T[]): T[] {
+  const counts = new Map<ChatWakeEvent["kind"], number>();
+  return events.filter(event => {
+    const limit = NOTE_LIMITS[event.kind];
+    if (limit === undefined) return true;
+    const count = counts.get(event.kind) ?? 0;
+    if (count >= limit) return false;
+    counts.set(event.kind, count + 1);
+    return true;
+  });
+}
 const MAX_TASK_RECEIPTS = 5_000;
 const TASK_RECEIPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -245,7 +259,7 @@ export class ChatWake {
       : undefined;
     this.notifyOnce(unknown);
     for (const [conversationId, batch] of groups) {
-      const events = batch;
+      const events = boundedWakeBatch(batch);
       const text = chatWakeText(events);
       let waiting = false;
       let failure = "O app do ChatGPT não está aberto.";
@@ -264,7 +278,7 @@ export class ChatWake {
           const sentAt = this.now();
           this.recordSentTasks(events, sentAt);
           // Events that arrived while writing, or belong to another conversation, wait for the next notice.
-          const written = new Set(batch);
+          const written = new Set(events);
           this.pending = this.pending.filter((event) =>
             !snapshot.has(event) || (!written.has(event) && open.includes(event)));
           this.lastSentAt = sentAt;
@@ -331,7 +345,7 @@ export class ChatWake {
 
   // The user's own words need no notice: they know what they wrote.
   private notifyOnce(events: readonly Queued[]): void {
-    const fresh = events.filter((event) => event.kind !== "message" && !this.notified.has(event));
+    const fresh = boundedWakeBatch(events.filter((event) => event.kind !== "message" && !this.notified.has(event)));
     if (fresh.length === 0 || !this.options.notify) return;
     for (const event of fresh) this.notified.add(event);
     const update = fresh.length === 1 && fresh[0]?.kind === "update" ? fresh[0] : undefined;
@@ -371,23 +385,24 @@ const CHECKS_STATE = { passed: "passou", failed: "falhou", timed_out: "o tempo a
 const UPDATE_STATE = { succeeded: "terminou", failed: "parou com um erro", needs_confirmation: "espera uma confirmação" } as const;
 
 export function chatWakeText(events: readonly ChatWakeEvent[]): string {
+  events = boundedWakeBatch(events);
   // The user's own words, as they wrote them.
   const parts = events.flatMap((event) => (event.kind === "message" ? [event.text.trim()] : [])).filter(Boolean);
   const notes: string[] = [];
-  for (const event of events.filter((entry) => entry.kind === "handback").slice(0, 3)) {
+  for (const event of events.filter((entry) => entry.kind === "handback")) {
     notes.push(`[MCP V3] A aba ${event.tabId} foi devolvida${event.reason ? ` (${event.reason.slice(0, 120)})` : ""}. ` +
       "Chame browser_wait com forUser nessa aba para recebê-la.");
   }
-  for (const event of events.filter((entry) => entry.kind === "task").slice(0, 5)) {
+  for (const event of events.filter((entry) => entry.kind === "task")) {
     notes.push(`[MCP V3] A tarefa em segundo plano ${event.taskId}` +
       `${event.workspaceId === undefined ? "" : ` (workspace ${event.workspaceId})`} terminou: ${event.state}` +
       `${event.exitCode === undefined ? "" : `, código ${event.exitCode}`}. Veja com get_background_task.`);
   }
-  for (const event of events.filter((entry) => entry.kind === "checks").slice(0, 5)) {
+  for (const event of events.filter((entry) => entry.kind === "checks")) {
     notes.push(`[MCP V3] O CI de ${event.repository} em ${event.commitSha.slice(0, 7)} terminou: ${CHECKS_STATE[event.state]} ` +
       `(acompanhamento ${event.watchId}, workspace ${event.workspaceId}). Veja com github_wait_commit_checks_watch.`);
   }
-  for (const event of events.filter((entry) => entry.kind === "update").slice(0, 3)) {
+  for (const event of events.filter((entry) => entry.kind === "update")) {
     notes.push(`[MCP V3] A atualização do MCP ${event.updateId} ${UPDATE_STATE[event.state]} ` +
       `(workspace ${event.workspaceId}). Veja com mcp_fluxo ` +
       `${JSON.stringify({ operation: "update_mcp", action: "read", workspaceId: event.workspaceId, updateId: event.updateId })}.`);

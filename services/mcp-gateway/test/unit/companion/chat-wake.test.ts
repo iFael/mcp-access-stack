@@ -267,6 +267,23 @@ describe("ChatWake", () => {
     restarted.close();
   });
 
+  it("only acknowledges notices actually rendered, sending the remainder in later bounded batches", async () => {
+    const app = target("app", ["sent"]);
+    const sent: string[] = [];
+    const wake = new ChatWake({ targets: () => [app], spacingMs: 1, retryMs: 10,
+      onSent: events => {
+        for (const event of events) if (event.kind === "task") sent.push(event.taskId);
+      } });
+    try {
+      const ids = Array.from({ length: 7 }, (_, i) => `task-batch-${i}-end`);
+      for (const taskId of ids) wake.queue({ kind: "task", taskId, workspaceId: "w", state: "succeeded" });
+      await until(() => wake.status().waiting === 0);
+      expect(app.texts).toHaveLength(2);
+      expect(sent).toEqual(ids);
+      for (const id of ids) expect(app.texts.filter(text => text.includes(id))).toHaveLength(1);
+    } finally { wake.close(); }
+  });
+
   it("retries busy sends without treating them as delivered and distinguishes workspaces", async () => {
     const app = target("app", ["busy", "sent", "sent"]);
     const wake = new ChatWake({ targets: () => [app], spacingMs: 1, retryMs: 10 });
