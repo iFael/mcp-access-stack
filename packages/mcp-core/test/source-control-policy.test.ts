@@ -206,6 +206,23 @@ describe("source-control policy", () => {
 });
 
 describe("typed protected-main policy", () => {
+  test("protects configured branches without globally protecting dev", () => {
+    const configured = sourceControlPolicySchema.parse({ protectedBranches: ["dev", "release/stable"] });
+    for (const branch of ["dev", "release/stable", "MAIN"]) {
+      expect(() => assertTypedGitBranchMutationAllowed({
+        operation: "git_commit", currentBranch: branch, protectedBranches: configured.protectedBranches,
+      })).toThrow(expect.objectContaining({ code: "GIT_PROTECTED_BRANCH" }));
+      expect(() => assertTypedGitBranchMutationAllowed({
+        operation: "git_push_branch", branch, protectedBranches: configured.protectedBranches,
+      })).toThrow(expect.objectContaining({ code: "GIT_PROTECTED_BRANCH" }));
+    }
+    expect(() => assertTypedGitBranchMutationAllowed({ operation: "git_push_branch", branch: "dev" })).not.toThrow();
+    expect(() => assertTypedGitBranchMutationAllowed({
+      operation: "git_sync_branch", branch: "dev", protectedBranches: configured.protectedBranches,
+    })).not.toThrow();
+    expect(() => sourceControlPolicySchema.parse({ protectedBranches: ["dev", "DEV"] })).toThrow();
+    expect(() => sourceControlPolicySchema.parse({ protectedBranches: ["refs/../dev"] })).toThrow();
+  });
   test("blocks direct commit on main", () => {
     expect(() => assertTypedGitBranchMutationAllowed({
       operation: "git_commit",

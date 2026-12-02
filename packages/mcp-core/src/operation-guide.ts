@@ -205,23 +205,23 @@ const GUIDES: Record<OperationGuideTopic, GuideBody> = {
   source_control: {
     title: "Branches, commits, pull requests and tags",
     summary:
-      "Typed Git and GitHub tools cover the whole change flow, from branch to merge; protected main is never written directly.",
+      "Typed Git and GitHub tools cover the whole change flow, from branch to integration; respect the authorized repository's governance and protected branches.",
     steps: [
-      "Branch: git_create_branch from the current main, then edit files with write_file or patch_files.",
+      "Branch: read repository instructions and Central Memory; reconcile the required base (for example dev or main) and exact remote SHA, then git_create_branch and edit files with write_file or patch_files.",
       "Commit: inspect_workspace_git to check the diff, git_stage_paths and git_commit (or git_commit_paths), then git_push_branch.",
-      "Pull request: github_create_pull_request with a title and a body that says what changed and how it was checked.",
+      "Pull request: github_create_pull_request with the repository's required base, title and body (including an empty body where required). Follow its commit conventions.",
       "Checks: github_start_commit_checks_watch on the pushed head SHA. Follow the same watchId with github_wait_commit_checks_watch in bounded waits until terminal. Windows notices and automatic chat resumption are best-effort, not proof of completion.",
       "A failed check: diagnose it as topic refusals says (run_jobs, job_logs), fix it on the same branch, push, and watch the new head SHA.",
       "Ready for review: github_mark_pull_request_ready on an open draft PR with expectedPullRequestHeadSha, then github_start_commit_checks_watch on the same head.",
       "Reviews: github_read kind=pull_request_reviews and kind=pull_request_review_comments; fix what is asked on the same branch, or answer with github_issue_write action=comment saying why not.",
-      "Merge only with the user's go-ahead: github_get_pull_request for the current head SHA, then github_merge_pull_request with expectedPullRequestHeadSha = that SHA.",
+      "Integrate only within the authorized objective, with the repository's required merge method and exact approved head: github_get_pull_request, then github_merge_pull_request with expectedPullRequestHeadSha = that SHA.",
       "Release tags go through github_workflow_operation (topic release), not git_publish_tag, unless the user asks for a plain tag.",
       "Read GitHub state with github_read: releases and assets, tags and branches (refs), workflow runs, run jobs, job log tails, issues, comments and pull-request reviews.",
       "Issues and comments on issues or pull requests: github_issue_write, confirmed like a pull request.",
     ],
     rules: [
       "Use inspect_workspace_git for exact status and diffs before committing.",
-      "Every push changes the head SHA: watch checks and merge against the new one, never an older one.",
+      "Watch checks against the returned head SHA, never an older one. For an authorized divergent feature, use git_push_branch rebaseOnto with the repository's actual base branch and exact SHA; never rebase or directly push a protected base.",
       "Never skip, disable or delete a test to make a check green.",
     ],
     tools: [

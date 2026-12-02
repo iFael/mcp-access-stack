@@ -726,6 +726,10 @@ describe("LocalAgent direct authorization and mutation receipts", () => {
       workspaceId: "test", branch: "feature/rebase",
       expectedLocalSha: SHA_A, expectedRemoteSha: SHA_A, rebaseOntoMainSha: SHA_B,
     }, { invocationId: "rebase-denied" })).rejects.toMatchObject({ code: "SOURCE_CONTROL_CAPABILITY_DENIED" });
+    await expect((agent as any).gitPushBranch({
+      workspaceId: "test", branch: "feature/rebase",
+      expectedLocalSha: SHA_A, expectedRemoteSha: SHA_A, rebaseOnto: { branch: "dev", sha: SHA_B },
+    }, { invocationId: "explicit-rebase-denied" })).rejects.toMatchObject({ code: "SOURCE_CONTROL_CAPABILITY_DENIED" });
     expect(gitExecutor.pushBranch).not.toHaveBeenCalled();
   });
 

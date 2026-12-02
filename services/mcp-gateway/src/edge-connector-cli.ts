@@ -40,6 +40,7 @@ interface ConnectorRuntimeConfig {
   policyPath: string;
   releaseRoot: string;
   runtimeRoot: string;
+  installationRoot: string;
   repositoryStateDirectory: string;
   managedRepositoryRoot: string;
   maxConcurrentRequests?: number;
@@ -85,6 +86,7 @@ async function main(): Promise<void> {
   });
   const reloadable: ReloadableLocalAgent = new ReloadableLocalAgent({
     mcpUpdates,
+    mutationReceiptStateRoot: runtime.installationRoot,
     ...(oracleControl ? { oracleControl } : {}),
     onBackgroundTaskFinished: (event) => sendWakeEvent({ kind: "task", taskId: event.taskId,
       workspaceId: event.workspaceId, state: event.state, ...(event.exitCode === undefined ? {} : { exitCode: event.exitCode }) }),
@@ -325,6 +327,7 @@ function loadConnectorRuntimeConfig(environment: NodeJS.ProcessEnv): ConnectorRu
     policyPath: path.resolve(requireValue(environment.VS_CODE_GPT_POLICY_PATH, "VS_CODE_GPT_POLICY_PATH")),
     releaseRoot,
     runtimeRoot,
+    installationRoot: path.resolve(requireValue(environment.MCP_ACCESS_STACK_INSTALLATION_ROOT, "MCP_ACCESS_STACK_INSTALLATION_ROOT")),
     repositoryStateDirectory: path.join(runtimeRoot, "repository-state"),
     managedRepositoryRoot: path.join(runtimeRoot, "repositories"),
     ...readOptionalPositiveInteger(environment.MCP_CONNECTOR_MAX_CONCURRENT_REQUESTS, "MCP_CONNECTOR_MAX_CONCURRENT_REQUESTS", "maxConcurrentRequests"),

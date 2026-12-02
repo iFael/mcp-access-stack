@@ -1,8 +1,8 @@
 import path from "node:path";
-import { LocalAgent } from "../../../src/local-agent.js";
-import { FileMutationReceiptStore } from "../../../src/source-control/file-mutation-receipt-store.js";
-import { bindGitCommit } from "../../../src/campaign/typed-git-commit-capability.js";
-import type { TypedCampaignCapability } from "../../../src/campaign/delegated-campaign-coordinator.js";
+import { LocalAgent } from "../../../dist/local-agent.js";
+import { FileMutationReceiptStore } from "../../../dist/source-control/file-mutation-receipt-store.js";
+import { bindGitCommit } from "../../../dist/campaign/typed-git-commit-capability.js";
+import type { TypedCampaignCapability } from "../../../dist/campaign/delegated-campaign-coordinator.js";
 
 type Message = { kind: "ready" | "executing" | "result" | "error"; pid: number; status?: string; detail?: string; operationId?: string };
 type Command = { action: "start" | "release" | "shutdown" };
@@ -19,7 +19,10 @@ const ownerScope = "fixture:trusted-full-host";
 const workspaceId = "test";
 let release: (() => void) | undefined;
 let executing: Promise<unknown> | undefined;
+if (!process.send) throw new Error("FIXTURE_IPC_UNAVAILABLE");
+console.error("fixture: initializing LocalAgent");
 const agent = await LocalAgent.create(policyFile);
+console.error("fixture: LocalAgent initialized");
 const host = agent.createTrustedCampaignHost([{
   workspaceId,
   campaignId,
@@ -29,7 +32,7 @@ const host = agent.createTrustedCampaignHost([{
       if (nativeHead && nativeIndex) {
         const bound = bindGitCommit({
           agent: trustedAgent,
-          nativeReceiptStore: new FileMutationReceiptStore(path.join(localStateDirectory, "workspace")),
+          nativeReceiptStore: new FileMutationReceiptStore(path.join(localStateDirectory, "workspace"), { workspaceId }),
           input: {
             workspaceId: "test", root: ".", message: "Native OS campaign commit",
             expectedHeadSha: nativeHead, expectedIndexTreeSha: nativeIndex,

@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   AppError,
   assertTypedGitBranchMutationAllowed,
+  assertSourceControlCapability,
   gitPathSchema,
   gitCommitInputSchema,
   gitCreateBranchInputSchema,
@@ -50,6 +51,8 @@ import { FileService } from "../filesystem/service.js";
 import { isContained, PathSecurity } from "../path-security.js";
 import type { ResolvedWorkspace } from "../internal-types.js";
 import { WorkspaceRegistry } from "../workspace-registry.js";
+import { GitHubHttpClient, parseGitHubRepositoryOrigin, type GitHubBranchProtection } from "./github-http-client.js";
+import { GhCliUserCredentialProvider } from "./gh-cli-user-credential-provider.js";
 import {
   HardenedGitProcessRunner,
   safeGitDiagnostic,
@@ -63,14 +66,54 @@ interface MutationRepositoryContext {
   repositoryRoot: string;
 }
 
+type BranchProtectionReader = (owner: string, repository: string, branch: string,
+  context?: OperationContext) => Promise<GitHubBranchProtection>;
+
 export class GitRepositoryService implements GitRepositoryExecutor {
   constructor(
     private readonly registry: WorkspaceRegistry,
     private readonly runner: GitProcessExecutor,
+    private readonly branchProtectionReader?: BranchProtectionReader,
   ) {}
 
-  static async create(registry: WorkspaceRegistry): Promise<GitRepositoryService> {
-    return new GitRepositoryService(registry, await HardenedGitProcessRunner.create());
+  static async create(registry: WorkspaceRegistry, reader?: BranchProtectionReader): Promise<GitRepositoryService> {
+    let client: Promise<GitHubHttpClient> | undefined;
+    const read = reader ?? (async (owner, repository, branch, context) => {
+      client ??= GhCliUserCredentialProvider.create().then(credentialProvider => new GitHubHttpClient({ credentialProvider }));
+      return (await client).getBranchProtection(owner, repository, branch, context);
+    });
+    return new GitRepositoryService(registry, await HardenedGitProcessRunner.create(), read);
+  }
+
+  private async assertRemoteBranchAllowed(repository: MutationRepositoryContext, remote: string,
+    branch: string, signal?: AbortSignal): Promise<void> {
+    if (!this.branchProtectionReader) return; // Injected test runners only.
+    const cwd = repository.repositoryRoot;
+    const urls = await this.runner.remoteUrls(cwd, remote, signal);
+    const targets = [...urls.fetch, ...urls.push].map(parseGitHubRepositoryOrigin);
+    const github = targets.find((target): target is string => target !== undefined);
+    if (github === undefined) return; // Local or non-GitHub remotes use configured policy.
+    if (targets.some(target => target?.toLowerCase() !== github.toLowerCase())) {
+      throw new AppError("GIT_REMOTE_CHANGED", "GitHub remote protection target is ambiguous.");
+    }
+    const canonical = remote === "origin" ? github :
+      (await this.runner.remoteUrls(cwd, "origin", signal)).fetch.map(parseGitHubRepositoryOrigin)[0];
+    assertSourceControlCapability({
+      policy: repository.workspace, capability: "github.repository.read", repository: github,
+      ...(canonical === undefined ? {} : { canonicalRepository: canonical }), mutation: false,
+    });
+    const [owner, name] = github.split("/") as [string, string];
+    const protection = await this.branchProtectionReader(owner, name, branch, { ...(signal ? { signal } : {}) });
+    if (protection.protected) {
+      throw new AppError("GIT_PROTECTED_BRANCH", "GitHub protects the target branch; direct typed mutation is not allowed.");
+    }
+    if (!protection.exists && await this.runner.remoteBranchSha(cwd, remote, branch, signal) !== undefined) {
+      throw new AppError("GIT_REMOTE_CHANGED", "GitHub branch existence disagrees with the remote Git ref.");
+    }
+    const current = await this.runner.remoteUrls(cwd, remote, signal);
+    if (JSON.stringify(current) !== JSON.stringify(urls)) {
+      throw new AppError("GIT_REMOTE_CHANGED", "GitHub remote changed during branch protection verification.");
+    }
   }
 
   async createBranch(
@@ -645,11 +688,15 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     const parsed = gitCommitInputSchema.parse(input);
     const repository = await this.resolveRepository(parsed.workspaceId, parsed.root ?? ".", context?.signal);
     const branch = await this.runner.currentBranch(repository.repositoryRoot, context?.signal);
-    assertTypedGitBranchMutationAllowed({ operation: "git_commit", currentBranch: branch });
+    assertTypedGitBranchMutationAllowed({ operation: "git_commit", currentBranch: branch, protectedBranches: repository.workspace.sourceControl?.protectedBranches });
+    await this.assertRemoteBranchAllowed(repository, "origin", branch, context?.signal);
     const actualHead = await this.runner.headSha(repository.repositoryRoot, context?.signal);
     assertSha("GIT_HEAD_MISMATCH", parsed.expectedHeadSha, actualHead, "Git HEAD changed before commit.");
     const actualIndex = await this.runner.writeTree(repository.repositoryRoot, context?.signal);
     assertSha("GIT_INDEX_CHANGED", parsed.expectedIndexTreeSha, actualIndex, "Git index changed before commit.");
+    if (await this.runner.currentBranch(repository.repositoryRoot, context?.signal) !== branch) {
+      throw new AppError("GIT_HEAD_MISMATCH", "Git branch changed before commit.");
+    }
     await this.runner.commit(repository.repositoryRoot, parsed.message, context?.signal);
     return {
       root: repository.logicalRoot,
@@ -913,10 +960,14 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     context?: OperationContext,
   ): Promise<GitPushBranchResult> {
     const parsed = gitPushBranchInputSchema.parse(input);
-    assertTypedGitBranchMutationAllowed({ operation: "git_push_branch", branch: parsed.branch });
+    assertTypedGitBranchMutationAllowed({ operation: "git_push_branch", branch: parsed.branch, protectedBranches: this.registry.get(parsed.workspaceId).sourceControl?.protectedBranches });
     const repository = await this.resolveRepository(parsed.workspaceId, parsed.root ?? ".", context?.signal);
-    if (parsed.rebaseOntoMainSha !== undefined) {
-      return this.rebaseAndPush(repository, parsed.branch, parsed.expectedLocalSha, parsed.rebaseOntoMainSha, context?.signal);
+    await this.assertRemoteBranchAllowed(repository, parsed.remote, parsed.branch, context?.signal);
+    const base = parsed.rebaseOnto ?? (parsed.rebaseOntoMainSha === undefined
+      ? undefined
+      : { branch: "main", sha: parsed.rebaseOntoMainSha });
+    if (base !== undefined) {
+      return this.rebaseAndPush(repository, parsed.branch, parsed.expectedLocalSha, base.branch, base.sha, context?.signal);
     }
     const localSha = await this.runner.branchSha(
       repository.repositoryRoot,
@@ -955,6 +1006,7 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     repository: MutationRepositoryContext,
     branch: string,
     oldSha: string,
+    baseBranch: string,
     baseSha: string,
     signal?: AbortSignal,
   ): Promise<GitPushBranchResult> {
@@ -968,8 +1020,8 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     const assertRemote = async () => {
       await assertOrigin();
       if (await this.runner.remoteBranchSha(cwd, "origin", branch, signal) !== oldSha ||
-          await this.runner.remoteBranchSha(cwd, "origin", "main", signal) !== baseSha) {
-        throw new AppError("GIT_REMOTE_CHANGED", "Native rebase remote feature or main SHA changed.");
+          await this.runner.remoteBranchSha(cwd, "origin", baseBranch, signal) !== baseSha) {
+        throw new AppError("GIT_REMOTE_CHANGED", "Native rebase remote feature or base SHA changed.");
       }
     };
     const assertCheckout = async (expectedBranch: string, expectedSha: string) => {
@@ -982,8 +1034,8 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     await assertCheckout(branch, oldSha);
     await assertRemote();
     if (await this.runner.fetchBranch(cwd, "origin", branch, signal) !== oldSha ||
-        await this.runner.fetchBranch(cwd, "origin", "main", signal) !== baseSha) {
-      throw new AppError("GIT_REMOTE_CHANGED", "Native rebase fetched a different feature or main SHA.");
+        await this.runner.fetchBranch(cwd, "origin", baseBranch, signal) !== baseSha) {
+      throw new AppError("GIT_REMOTE_CHANGED", "Native rebase fetched a different feature or base SHA.");
     }
     const plan = await this.runner.planLinearRebase(cwd, oldSha, baseSha, signal);
     await assertRemote();
@@ -1009,6 +1061,9 @@ export class GitRepositoryService implements GitRepositoryExecutor {
       await assertRemote();
       await assertCheckout(branch, newSha);
 
+      await this.assertRemoteBranchAllowed(repository, "origin", branch, signal);
+      await assertRemote();
+      await assertCheckout(branch, newSha);
       publicationAttempted = true;
       let diagnostic = safeGitDiagnostic(undefined);
       try {
@@ -1019,8 +1074,8 @@ export class GitRepositoryService implements GitRepositoryExecutor {
       }
       const pushed = await this.reconcilePush(repository, "origin", branch, newSha, signal, diagnostic);
       await assertOrigin();
-      if (await this.runner.remoteBranchSha(cwd, "origin", "main", signal) !== baseSha) {
-        throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Remote main advanced during publication; the feature was rebased onto the exact authorized base. Reconcile the new remote head.");
+      if (await this.runner.remoteBranchSha(cwd, "origin", baseBranch, signal) !== baseSha) {
+        throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Remote base advanced during publication; the feature was rebased onto the exact authorized base. Reconcile the new remote head.");
       }
       await assertCheckout(branch, newSha);
       if (pushed.status !== "completed") {

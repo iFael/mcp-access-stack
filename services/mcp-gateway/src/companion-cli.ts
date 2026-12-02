@@ -115,6 +115,7 @@ async function main(): Promise<void> {
   };
   const reloadable = new ReloadableLocalAgent({
     auditSink: cloudAudit,
+    mutationReceiptStateRoot: runtime.stateRoot,
     ...(elevationBroker === undefined ? {} : { elevationBroker }),
     onBackgroundTaskFinished: (event) => forwardProgress({ kind: "task", taskId: event.taskId, workspaceId: event.workspaceId,
       state: event.state, ...(event.exitCode === undefined ? {} : { exitCode: event.exitCode }) }),

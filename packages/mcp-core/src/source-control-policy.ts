@@ -2,6 +2,7 @@ import { z } from "zod";
 import { AppError } from "./errors.js";
 import type { PermissionProfile } from "./policy.js";
 import {
+  gitBranchSchema,
   githubOwnerSchema,
   githubRepositoryFullNameSchema,
   sourceControlCapabilitySchema,
@@ -13,12 +14,14 @@ export const sourceControlPolicySchema = z
     capabilities: z.array(sourceControlCapabilitySchema).default([]),
     accountOwners: z.array(githubOwnerSchema).default([]),
     additionalRepositories: z.array(githubRepositoryFullNameSchema).default([]),
+    protectedBranches: z.array(gitBranchSchema).max(256).optional(),
   })
   .strict()
   .superRefine((value, context) => {
     addUniqueIssues(value.capabilities, "capabilities", context);
     addUniqueIssues(value.accountOwners, "accountOwners", context);
     addUniqueIssues(value.additionalRepositories, "additionalRepositories", context);
+    addUniqueIssues(value.protectedBranches ?? [], "protectedBranches", context);
   });
 
 export type SourceControlPolicy = z.output<typeof sourceControlPolicySchema>;
@@ -93,23 +96,24 @@ export function assertTypedGitBranchMutationAllowed(input: {
   operation: TypedGitBranchMutationOperation;
   currentBranch?: string;
   branch?: string;
+  protectedBranches?: readonly string[] | undefined;
 }): void {
-  const currentIsMain = isProtectedMain(input.currentBranch);
-
+  const isProtected = (branch: string | undefined) => branch !== undefined &&
+    (isProtectedMain(branch) || (input.protectedBranches ?? []).some((value) => normalizeTarget(value) === normalizeTarget(branch)));
   if (
-    (input.operation === "git_commit" && currentIsMain) ||
-    (input.operation === "git_push_branch" && isProtectedMain(input.branch))
+    (input.operation === "git_commit" && isProtected(input.currentBranch)) ||
+    (input.operation === "git_push_branch" && isProtected(input.branch))
   ) {
     throw new AppError(
       "GIT_PROTECTED_BRANCH",
-      "The protected main branch cannot be mutated by this typed Git operation.",
+      "The protected branch cannot be mutated by this typed Git operation.",
     );
   }
 }
 
 function addUniqueIssues(
   values: readonly string[],
-  field: "capabilities" | "accountOwners" | "additionalRepositories",
+  field: "capabilities" | "accountOwners" | "additionalRepositories" | "protectedBranches",
   context: z.RefinementCtx,
 ): void {
   const seen = new Set<string>();

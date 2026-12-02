@@ -525,6 +525,24 @@ describe("source-control contracts", () => {
     }
   });
 
+  test("accepts an explicit rebase base without changing the legacy input shape", () => {
+    const input = { workspaceId: "repo", branch: "feature/x", expectedLocalSha: shaA, expectedRemoteSha: shaA, rebaseOnto: { branch: "dev", sha: shaB } };
+    expect(gitPushBranchInputSchema.parse(input)).toEqual({ ...input, remote: "origin" });
+    for (const invalid of [
+      { rebaseOntoMainSha: shaB },
+      { expectedRemoteSha: undefined },
+      { expectedRemoteSha: shaB },
+      { remote: "upstream" },
+      { rebaseOnto: { branch: "feature/x", sha: shaB } },
+      { rebaseOnto: { branch: "HEAD", sha: shaB } },
+      { rebaseOnto: { branch: "dev" } },
+      { rebaseOnto: { branch: "../dev", sha: shaB } },
+    ]) {
+      expect(() => gitPushBranchInputSchema.parse({ ...input, ...invalid })).toThrow();
+    }
+    expect(() => gitPushBranchInputSchema.parse({ ...input, rebaseOnto: undefined, branch: "main", rebaseOntoMainSha: shaB })).toThrow();
+  });
+
   test("keeps GitHub repository operations on strict typed owner/repository fields", () => {
     expect(githubGetRepositoryInputSchema.parse({
       workspaceId: "repo",

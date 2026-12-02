@@ -130,6 +130,7 @@ export function withGlobalGitHubRepositoryCreatePolicy(
       return {
         ...workspace,
         sourceControl: {
+          ...sourceControl,
           capabilities: [...new Set([
             ...(sourceControl?.capabilities ?? []),
             "github.repository.create",

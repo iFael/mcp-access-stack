@@ -855,6 +855,7 @@ export const inspectGitResultSchema = z
     branch: z.string().min(1),
     diffMode: gitDiffModeSchema,
     status: z.array(gitStatusEntrySchema),
+    repositoryDirty: z.boolean().optional(),
     staged: z.string(),
     unstaged: z.string(),
     truncated: z.boolean(),

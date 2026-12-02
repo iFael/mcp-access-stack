@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "@jest/globals";
+import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -12,6 +13,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   canonicalSourceControlArgumentsDigest,
+  reserveMutationReceipt,
   type MutationReceiptIdentity,
 } from "@vs-code-gpt/shared";
 import {
@@ -19,17 +21,42 @@ import {
   type MutationReceiptFileOperations,
 } from "../../../src/source-control/file-mutation-receipt-store.js";
 
+import { git, initializeGitRepository } from "../../support/helpers.js";
+
+let baseRoot = "";
 let workspaceRoot = "";
+let stateRoot = "";
 
 beforeEach(async () => {
-  workspaceRoot = await mkdtemp(path.join(tmpdir(), "mcp-receipts-"));
+  baseRoot = await mkdtemp(path.join(tmpdir(), "mcp-receipts-"));
+  workspaceRoot = path.join(baseRoot, "workspace");
+  stateRoot = path.join(baseRoot, "state");
+  await mkdir(workspaceRoot);
 });
 
 afterEach(async () => {
-  if (workspaceRoot) {
-    await rm(workspaceRoot, { recursive: true, force: true });
+  if (baseRoot) {
+    await rm(baseRoot, { recursive: true, force: true });
   }
 });
+
+function storeFor(workspaceId = "repo", fileOperations?: MutationReceiptFileOperations, activateExternal = true) {
+  return new FileMutationReceiptStore(workspaceRoot, { workspaceId, stateRoot, activateExternal, ...(fileOperations === undefined ? {} : { fileOperations }) });
+}
+
+async function receiptDirectory() {
+  const parent = path.join(stateRoot, ".runtime-private", "source-control-receipt-state");
+  const [namespace] = await readdir(parent);
+  return path.join(parent, namespace!);
+}
+
+function legacyDirectory() {
+  return path.join(workspaceRoot, ".runtime-private", "source-control-receipts");
+}
+
+function receiptName() {
+  return createHash("sha256").update(identity().idempotencyKey).digest("hex") + ".json";
+}
 
 function identity(
   overrides: Partial<MutationReceiptIdentity> = {},
@@ -57,8 +84,8 @@ async function readTextOrUndefined(filePath: string): Promise<string | undefined
 }
 
 describe("FileMutationReceiptStore", () => {
-  it("persists receipts under runtime-private and reloads completed replay", async () => {
-    const store = new FileMutationReceiptStore(workspaceRoot);
+  it("persists receipts outside the worktree and reloads completed replay", async () => {
+    const store = storeFor();
     const expected = identity();
 
     await store.reserve(expected);
@@ -70,16 +97,12 @@ describe("FileMutationReceiptStore", () => {
       remoteSha: "a".repeat(40),
     });
 
-    const receiptDirectory = path.join(
-      workspaceRoot,
-      ".runtime-private",
-      "source-control-receipts",
-    );
-    const entries = await readdir(receiptDirectory);
+    const directory = await receiptDirectory();
+    const entries = await readdir(directory);
     expect(entries.filter((entry) => entry.endsWith(".json"))).toHaveLength(1);
     expect(entries.some((entry) => entry.includes(".tmp"))).toBe(false);
 
-    const reloaded = new FileMutationReceiptStore(workspaceRoot);
+    const reloaded = storeFor();
     const replay = await reloaded.reserve(expected);
     expect(replay).toMatchObject({
       disposition: "replay_completed",
@@ -91,6 +114,116 @@ describe("FileMutationReceiptStore", () => {
         },
       },
     });
+  });
+
+  it("keeps the old layout until activation and supports rollback to the compatibility reader", async () => {
+    initializeGitRepository(workspaceRoot);
+    const expected = identity();
+    const bridge = storeFor("repo", undefined, false);
+    await bridge.reserve(expected);
+    await bridge.markExecuting(expected);
+    await bridge.markCompleted(expected, { branch: "feature/task3" });
+    expect(await readTextOrUndefined(path.join(legacyDirectory(), receiptName()))).toBeDefined();
+    expect(await readTextOrUndefined(path.join(await receiptDirectory(), receiptName()))).toBeUndefined();
+    expect(await storeFor().reserve(expected)).toMatchObject({ disposition: "replay_completed" });
+    expect(git(workspaceRoot, ["status", "--porcelain"]).trim()).toBe("");
+    // The same live bridge instance must discover activation, not cache the old path.
+    expect(await bridge.reserve(expected)).toMatchObject({ disposition: "replay_completed" });
+    const afterActivation = identity({ idempotencyKey: "new-after-activation" });
+    await storeFor().reserve(afterActivation);
+    await storeFor().markExecuting(afterActivation);
+    await storeFor().markCompleted(afterActivation, { branch: "feature/task3" });
+    expect(await storeFor("repo", undefined, false).reserve(afterActivation))
+      .toMatchObject({ disposition: "replay_completed" });
+    expect(git(workspaceRoot, ["status", "--porcelain"]).trim()).toBe("");
+  });
+
+  it("migrates a legacy completed receipt without leaving a dirty Git repository", async () => {
+    initializeGitRepository(workspaceRoot);
+    const store = storeFor();
+    const expected = identity();
+    await store.reserve(expected);
+    await store.markExecuting(expected);
+    await store.markCompleted(expected, { branch: "feature/task3" });
+    const original = path.join(await receiptDirectory(), receiptName());
+    const legacy = legacyDirectory();
+    await mkdir(legacy, { recursive: true });
+    await rename(original, path.join(legacy, receiptName()));
+    expect(git(workspaceRoot, ["status", "--porcelain"]).trim()).not.toBe("");
+    expect(await storeFor().reserve(expected)).toMatchObject({
+      disposition: "replay_completed", receipt: { result: { branch: "feature/task3" } },
+    });
+    expect(git(workspaceRoot, ["status", "--porcelain"]).trim()).toBe("");
+    expect(await readTextOrUndefined(original)).toBeDefined();
+  });
+
+  it("fails closed on a conflicting legacy receipt and preserves both copies", async () => {
+    const expected = identity();
+    await storeFor().reserve(expected);
+    const original = path.join(await receiptDirectory(), receiptName());
+    const legacy = legacyDirectory();
+    await mkdir(legacy, { recursive: true });
+    const conflicting = reserveMutationReceipt(undefined, identity({ targetResource: "other" })).receipt;
+    await writeFile(path.join(legacy, receiptName()), JSON.stringify(conflicting));
+    const originalContent = await readFile(original, "utf8");
+    await expect(storeFor().get(expected.idempotencyKey)).rejects.toMatchObject({
+      code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
+    });
+    expect(await readFile(original, "utf8")).toBe(originalContent);
+    expect(await readTextOrUndefined(path.join(legacy, receiptName()))).toBeDefined();
+  });
+
+  it("resumes a claimed legacy directory without replaying completed mutations", async () => {
+    const store = storeFor();
+    const expected = identity();
+    await store.reserve(expected);
+    await store.markExecuting(expected);
+    await store.markCompleted(expected, { branch: "feature/task3" });
+    const original = path.join(await receiptDirectory(), receiptName());
+    const claimed = legacyDirectory() + ".migrating";
+    await mkdir(claimed, { recursive: true });
+    await rename(original, path.join(claimed, receiptName()));
+    expect(await storeFor().reserve(expected)).toMatchObject({ disposition: "replay_completed" });
+    expect(await readTextOrUndefined(original)).toBeDefined();
+  });
+
+  it("does not migrate a receipt tracked by Git", async () => {
+    initializeGitRepository(workspaceRoot);
+    const expected = identity();
+    const legacy = legacyDirectory();
+    await mkdir(legacy, { recursive: true });
+    const filename = path.join(legacy, receiptName());
+    const content = JSON.stringify(reserveMutationReceipt(undefined, expected).receipt);
+    await writeFile(filename, content);
+    git(workspaceRoot, ["add", "-f", "--", path.relative(workspaceRoot, filename)]);
+    await expect(storeFor().reserve(expected)).rejects.toMatchObject({
+      code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
+    });
+    expect(await readFile(filename, "utf8")).toBe(content);
+  });
+
+  it("leaves unrelated files at the original legacy path and refuses the migration", async () => {
+    const legacy = legacyDirectory();
+    await mkdir(legacy, { recursive: true });
+    await writeFile(path.join(legacy, "unrelated.txt"), "keep");
+    await expect(storeFor().reserve(identity())).rejects.toMatchObject({ code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED" });
+    expect(await readFile(path.join(legacy, "unrelated.txt"), "utf8")).toBe("keep");
+  });
+
+  it("isolates workspaces sharing a state root and serializes across store instances", async () => {
+    const expected = identity();
+    const results = await Promise.all([storeFor().reserve(expected), storeFor().reserve(expected)]);
+    expect(results.map((result) => result.disposition).sort()).toEqual(["execute", "reconciliation_required"]);
+    expect(await storeFor("another").reserve(identity({ workspaceId: "another" })))
+      .toMatchObject({ disposition: "execute" });
+  });
+
+  it("does not write receipts inside a repository even if state is misconfigured", async () => {
+    const store = new FileMutationReceiptStore(workspaceRoot, {
+      workspaceId: "repo", stateRoot: path.join(workspaceRoot, "misconfigured"),
+    });
+    await expect(store.reserve(identity())).rejects.toMatchObject({ code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED" });
+    expect(await readdir(workspaceRoot)).toEqual([]);
   });
 
   it("writes through a same-directory temporary file and atomic rename", async () => {
@@ -112,7 +245,7 @@ describe("FileMutationReceiptStore", () => {
         await rm(filePath, { force: true });
       },
     };
-    const store = new FileMutationReceiptStore(workspaceRoot, { fileOperations: operations });
+    const store = storeFor("repo", operations);
 
     await store.reserve(identity());
 
@@ -127,7 +260,7 @@ describe("FileMutationReceiptStore", () => {
   });
 
   it("serializes concurrent reservations for the same idempotency key", async () => {
-    const store = new FileMutationReceiptStore(workspaceRoot);
+    const store = storeFor();
     const expected = identity();
 
     const reservations = await Promise.all([
@@ -142,7 +275,7 @@ describe("FileMutationReceiptStore", () => {
   });
 
   it("never persists confirmation ids or credential-like completed results", async () => {
-    const store = new FileMutationReceiptStore(workspaceRoot);
+    const store = storeFor();
     const expected = identity();
     await store.reserve(expected);
     await store.markExecuting(expected);
@@ -161,15 +294,11 @@ describe("FileMutationReceiptStore", () => {
       remoteSha: "a".repeat(40),
     });
 
-    const receiptDirectory = path.join(
-      workspaceRoot,
-      ".runtime-private",
-      "source-control-receipts",
-    );
-    const [fileName] = (await readdir(receiptDirectory)).filter((entry) =>
+    const directory = await receiptDirectory();
+    const [fileName] = (await readdir(directory)).filter((entry) =>
       entry.endsWith(".json"),
     );
-    const persisted = await readFile(path.join(receiptDirectory, fileName!), "utf8");
+    const persisted = await readFile(path.join(directory, fileName!), "utf8");
     expect(persisted).not.toContain("confirmationId");
     expect(persisted).not.toContain("opaque-grant");
     expect(persisted).not.toContain("top-secret");

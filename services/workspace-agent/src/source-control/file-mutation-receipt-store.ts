@@ -1,13 +1,20 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
+  link,
+  lstat,
   mkdir,
   readFile,
+  readdir,
+  realpath,
   rename,
   rm,
+  rmdir,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
 import {
+  AppError,
   markMutationReceiptCompleted,
   markMutationReceiptExecuting,
   markMutationReceiptReconciliationRequired,
@@ -18,6 +25,10 @@ import {
   type MutationReceiptReservation,
   type MutationReceiptStore,
 } from "@vs-code-gpt/shared";
+import { getDataDirectory } from "../audit-log.js";
+import { isContained } from "../path-security.js";
+import { HardenedGitProcessRunner } from "./git-process-runner.js";
+import { CampaignRunLease } from "../campaign/campaign-run-lease.js";
 
 export interface MutationReceiptFileOperations {
   ensureDirectory(directory: string): Promise<void>;
@@ -28,7 +39,161 @@ export interface MutationReceiptFileOperations {
 }
 
 export interface FileMutationReceiptStoreOptions {
+  workspaceId: string;
+  stateRoot?: string;
+  /** Host-owned aggregate workspaces can contain an entire disk. */
+  aggregate?: boolean;
   fileOperations?: MutationReceiptFileOperations;
+  /** Test seam for the two-release receipt-format transition. */
+  activateExternal?: boolean;
+}
+
+// First publish a reader/writer compatible with the legacy layout. Only the
+// following release may activate external storage; its rollback target must
+// already understand the persistent activation marker and take the same lease.
+const ACTIVATE_EXTERNAL_RECEIPTS = false;
+const EXTERNAL_RECEIPTS_MARKER = "external-receipts-v1";
+const receiptQueues = new Map<string, Promise<unknown>>();
+const receiptLease = new CampaignRunLease();
+
+async function withReceiptLease<T>(lockPath: string, task: () => Promise<T>): Promise<T> {
+  try {
+    return await receiptLease.run(lockPath, task);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw migrationConflict();
+    throw error;
+  }
+}
+
+async function assertUntrackedLegacyDirectory(workspaceRoot: string): Promise<void> {
+  // An enclosing worktree may use a .git directory or a linked-worktree file.
+  let candidate = workspaceRoot;
+  while (true) {
+    if (await entryStat(path.join(candidate, ".git")) !== undefined) {
+      const runner = await HardenedGitProcessRunner.create();
+      const signal = AbortSignal.timeout(15000);
+      if (await runner.hasTrackedPaths(workspaceRoot, ".runtime-private/source-control-receipts", signal) ||
+          await runner.hasTrackedPaths(workspaceRoot, ".runtime-private/source-control-receipts.migrating", signal)) {
+        throw migrationConflict();
+      }
+      return;
+    }
+    const parent = path.dirname(candidate);
+    if (parent === candidate) return;
+    candidate = parent;
+  }
+}
+
+function receiptDigest(key: string): string {
+  return createHash("sha256").update(key).digest("hex");
+}
+
+function comparablePath(value: string): string {
+  return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
+function migrationConflict(): AppError {
+  return new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED",
+    "The source-control receipt store is locked or cannot be safely reconciled; explicit reconciliation is required.");
+}
+
+async function entryStat(filePath: string) {
+  try {
+    return await lstat(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+async function assertDirectory(directory: string): Promise<boolean> {
+  const entry = await entryStat(directory);
+  if (entry === undefined) return false;
+  if (!entry.isDirectory() || entry.isSymbolicLink()) throw migrationConflict();
+  if (comparablePath(await realpath(directory)) !== comparablePath(directory)) throw migrationConflict();
+  return true;
+}
+
+async function readRegularReceipt(filePath: string): Promise<string | undefined> {
+  const entry = await entryStat(filePath);
+  if (entry === undefined) return undefined;
+  if (!entry.isFile() || entry.isSymbolicLink() || entry.nlink !== 1) throw migrationConflict();
+  return readFile(filePath, "utf8");
+}
+
+function validateLegacyReceipt(name: string, content: string, workspaceId: string): void {
+  try {
+    const receipt = parseMutationReceipt(JSON.parse(content) as unknown);
+    if (receipt.identity.workspaceId !== workspaceId ||
+        name !== receiptDigest(receipt.identity.idempotencyKey) + ".json") throw migrationConflict();
+  } catch {
+    throw migrationConflict();
+  }
+}
+
+async function publishMigratedReceipt(target: string, content: string): Promise<void> {
+  const temporary = target + ".migration-" + process.pid + "-" + randomBytes(8).toString("hex");
+  try {
+    await writeFile(temporary, content, { encoding: "utf8", mode: 0o600, flag: "wx", flush: true });
+    // A hard link atomically claims an absent destination without overwriting a
+    // receipt another runtime may have written. The temporary name is on the
+    // destination volume, so cross-volume workspace imports work too.
+    try {
+      await link(temporary, target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+async function migrateLegacyReceipts(workspaceRoot: string, destination: string, workspaceId: string): Promise<void> {
+  const parent = path.join(workspaceRoot, ".runtime-private");
+  const legacy = path.join(parent, "source-control-receipts");
+  const claimed = legacy + ".migrating";
+  if (!(await assertDirectory(parent))) return;
+  const hasLegacy = await assertDirectory(legacy);
+  const hasClaim = await assertDirectory(claimed);
+  if (hasLegacy && hasClaim) throw migrationConflict();
+  if (!hasLegacy && !hasClaim) return;
+  await assertUntrackedLegacyDirectory(workspaceRoot);
+  // Validate the entire source and destination before moving any directory.
+  const sourceDirectory = hasLegacy ? legacy : claimed;
+  const receipts: Array<{ name: string; content: string }> = [];
+  for (const name of await readdir(sourceDirectory)) {
+    if (!/^[a-f0-9]{64}\.json$/u.test(name)) throw migrationConflict();
+    const content = await readRegularReceipt(path.join(sourceDirectory, name));
+    if (content === undefined) throw migrationConflict();
+    validateLegacyReceipt(name, content, workspaceId);
+    receipts.push({ name, content });
+  }
+  for (const { name, content } of receipts) {
+    const target = path.join(destination, name);
+    const existing = await readRegularReceipt(target);
+    if (existing !== undefined && existing !== content) throw migrationConflict();
+  }
+  if (hasLegacy) await rename(legacy, claimed);
+  if (!(await assertDirectory(claimed)) || await entryStat(legacy) !== undefined) throw migrationConflict();
+  const claimedNames = await readdir(claimed);
+  if (claimedNames.length !== receipts.length) throw migrationConflict();
+  for (const { name, content } of receipts) {
+    if (await readRegularReceipt(path.join(claimed, name)) !== content) throw migrationConflict();
+  }
+  for (const { name, content } of receipts) {
+    const target = path.join(destination, name);
+    if (await readRegularReceipt(target) === undefined) await publishMigratedReceipt(target, content);
+    if (await readRegularReceipt(target) !== content) throw migrationConflict();
+  }
+  if (await entryStat(legacy) !== undefined) throw migrationConflict();
+  for (const { name, content } of receipts) {
+    const source = path.join(claimed, name);
+    if (await readRegularReceipt(source) !== content ||
+        await readRegularReceipt(path.join(destination, name)) !== content) throw migrationConflict();
+    await unlink(source);
+  }
+  await rmdir(claimed);
+  if (await entryStat(legacy) !== undefined) throw migrationConflict();
 }
 
 const nodeFileOperations: MutationReceiptFileOperations = {
@@ -36,15 +201,10 @@ const nodeFileOperations: MutationReceiptFileOperations = {
     await mkdir(directory, { recursive: true, mode: 0o700 });
   },
   readText: async (filePath) => {
-    try {
-      return await readFile(filePath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw error;
-    }
+    return readRegularReceipt(filePath);
   },
   writeText: async (filePath, content) => {
-    await writeFile(filePath, content, { encoding: "utf8", mode: 0o600 });
+    await writeFile(filePath, content, { encoding: "utf8", mode: 0o600, flag: "wx", flush: true });
   },
   rename: async (from, to) => {
     await rename(from, to);
@@ -55,42 +215,91 @@ const nodeFileOperations: MutationReceiptFileOperations = {
 };
 
 export class FileMutationReceiptStore implements MutationReceiptStore {
-  private readonly receiptDirectory: string;
   private readonly fileOperations: MutationReceiptFileOperations;
-  private readonly queues = new Map<string, Promise<unknown>>();
+  private namespacePromise: Promise<{ workspaceRoot: string; directory: string }> | undefined;
 
   constructor(
-    workspaceRoot: string,
-    options: FileMutationReceiptStoreOptions = {},
+    private readonly workspaceRoot: string,
+    private readonly options: FileMutationReceiptStoreOptions,
   ) {
-    this.receiptDirectory = path.join(
-      path.resolve(workspaceRoot),
-      ".runtime-private",
-      "source-control-receipts",
-    );
     this.fileOperations = options.fileOperations ?? nodeFileOperations;
+  }
+
+  private async initialize(): Promise<{ workspaceRoot: string; directory: string }> {
+    const workspaceRoot = await realpath(path.resolve(this.workspaceRoot));
+    const stateRoot = path.resolve(this.options.stateRoot ?? getDataDirectory());
+    if (!this.options.aggregate && isContained(workspaceRoot, stateRoot)) throw migrationConflict();
+    await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+    const canonicalStateRoot = await realpath(stateRoot);
+    if (!this.options.aggregate && isContained(workspaceRoot, canonicalStateRoot)) throw migrationConflict();
+    // This private path segment is denied by workspace path security.
+    const privateRoot = path.join(canonicalStateRoot, ".runtime-private");
+    const parent = path.join(privateRoot, "source-control-receipt-state");
+    await mkdir(privateRoot, { recursive: true, mode: 0o700 });
+    await assertDirectory(privateRoot);
+    const namespace = receiptDigest(JSON.stringify([this.options.workspaceId, comparablePath(workspaceRoot)]));
+    const directory = path.join(parent, namespace);
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    await assertDirectory(parent);
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await assertDirectory(directory);
+    return { workspaceRoot, directory };
+  }
+
+  private namespace(): Promise<{ workspaceRoot: string; directory: string }> {
+    this.namespacePromise ??= this.initialize().catch((error) => {
+      this.namespacePromise = undefined;
+      throw error;
+    });
+    return this.namespacePromise;
+  }
+
+  /** Called only while holding the shared namespace lease, including in the
+   * compatibility release. Never cache the active layout across operations. */
+  private async activeDirectory(workspaceRoot: string, directory: string): Promise<string> {
+    const marker = path.join(directory, EXTERNAL_RECEIPTS_MARKER);
+    const marked = await readRegularReceipt(marker);
+    if (marked !== undefined && marked !== "1\n") throw migrationConflict();
+    if (marked !== undefined || (this.options.activateExternal ?? ACTIVATE_EXTERNAL_RECEIPTS)) {
+      // Publish the marker before moving the source. If migration stops midway,
+      // both generations must resume/reconcile it, never recreate legacy state.
+      if (marked === undefined) await writeFile(marker, "1\n", { encoding: "utf8", mode: 0o600, flag: "wx", flush: true });
+      await migrateLegacyReceipts(workspaceRoot, directory, this.options.workspaceId);
+      return directory;
+    }
+    // The old runtime has no marker support. Before activation, the legacy
+    // directory is the sole receipt authority, not a dual-write mirror.
+    if ((await readdir(directory)).some((entry) => /^[a-f0-9]{64}\.json$/u.test(entry))) throw migrationConflict();
+    const parent = path.join(workspaceRoot, ".runtime-private");
+    const legacy = path.join(parent, "source-control-receipts");
+    if (await entryStat(legacy + ".migrating") !== undefined) throw migrationConflict();
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    await assertDirectory(parent);
+    await mkdir(legacy, { recursive: true, mode: 0o700 });
+    await assertDirectory(legacy);
+    return legacy;
   }
 
   async reserve(
     identity: MutationReceiptIdentity,
   ): Promise<MutationReceiptReservation> {
-    return this.serialize(identity.idempotencyKey, async () => {
-      const existing = await this.readReceipt(identity.idempotencyKey);
+    return this.serialize(async (directory) => {
+      const existing = await this.readReceipt(directory, identity.idempotencyKey);
       const reservation = reserveMutationReceipt(existing, identity);
       if (reservation.disposition === "execute") {
-        await this.writeReceipt(reservation.receipt);
+        await this.writeReceipt(directory, reservation.receipt);
       }
       return reservation;
     });
   }
 
   async markExecuting(identity: MutationReceiptIdentity): Promise<MutationReceipt> {
-    return this.serialize(identity.idempotencyKey, async () => {
+    return this.serialize(async (directory) => {
       const receipt = markMutationReceiptExecuting(
-        await this.readReceipt(identity.idempotencyKey),
+        await this.readReceipt(directory, identity.idempotencyKey),
         identity,
       );
-      await this.writeReceipt(receipt);
+      await this.writeReceipt(directory, receipt);
       return receipt;
     });
   }
@@ -98,12 +307,12 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
   async markReconciliationRequired(
     identity: MutationReceiptIdentity,
   ): Promise<MutationReceipt> {
-    return this.serialize(identity.idempotencyKey, async () => {
+    return this.serialize(async (directory) => {
       const receipt = markMutationReceiptReconciliationRequired(
-        await this.readReceipt(identity.idempotencyKey),
+        await this.readReceipt(directory, identity.idempotencyKey),
         identity,
       );
-      await this.writeReceipt(receipt);
+      await this.writeReceipt(directory, receipt);
       return receipt;
     });
   }
@@ -112,26 +321,27 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
     identity: MutationReceiptIdentity,
     result: unknown,
   ): Promise<MutationReceipt> {
-    return this.serialize(identity.idempotencyKey, async () => {
+    return this.serialize(async (directory) => {
       const receipt = markMutationReceiptCompleted(
-        await this.readReceipt(identity.idempotencyKey),
+        await this.readReceipt(directory, identity.idempotencyKey),
         identity,
         result,
       );
-      await this.writeReceipt(receipt);
+      await this.writeReceipt(directory, receipt);
       return receipt;
     });
   }
 
   async get(idempotencyKey: string): Promise<MutationReceipt | undefined> {
-    return this.serialize(idempotencyKey, () => this.readReceipt(idempotencyKey));
+    return this.serialize((directory) => this.readReceipt(directory, idempotencyKey));
   }
 
   private async readReceipt(
+    directory: string,
     idempotencyKey: string,
   ): Promise<MutationReceipt | undefined> {
     const serialized = await this.fileOperations.readText(
-      this.receiptPath(idempotencyKey),
+      this.receiptPath(directory, idempotencyKey),
     );
     if (serialized === undefined) return undefined;
     let parsed: unknown;
@@ -142,12 +352,16 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
         cause: error,
       });
     }
-    return parseMutationReceipt(parsed);
+    const receipt = parseMutationReceipt(parsed);
+    if (receipt.identity.workspaceId !== this.options.workspaceId ||
+        receipt.identity.idempotencyKey !== idempotencyKey) throw migrationConflict();
+    return receipt;
   }
 
-  private async writeReceipt(receipt: MutationReceipt): Promise<void> {
-    const targetPath = this.receiptPath(receipt.identity.idempotencyKey);
-    await this.fileOperations.ensureDirectory(this.receiptDirectory);
+  private async writeReceipt(directory: string, receipt: MutationReceipt): Promise<void> {
+    if (receipt.identity.workspaceId !== this.options.workspaceId) throw migrationConflict();
+    const targetPath = this.receiptPath(directory, receipt.identity.idempotencyKey);
+    await this.fileOperations.ensureDirectory(path.dirname(targetPath));
     const temporaryPath = `${targetPath}.tmp-${process.pid}-${randomBytes(8).toString("hex")}`;
     const content = `${JSON.stringify(parseMutationReceipt(receipt))}\n`;
     try {
@@ -161,19 +375,24 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
     }
   }
 
-  private receiptPath(idempotencyKey: string): string {
-    const digest = createHash("sha256").update(idempotencyKey).digest("hex");
-    return path.join(this.receiptDirectory, `${digest}.json`);
+  private receiptPath(directory: string, idempotencyKey: string): string {
+    return path.join(directory, receiptDigest(idempotencyKey) + ".json");
   }
 
-  private serialize<T>(idempotencyKey: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.queues.get(idempotencyKey) ?? Promise.resolve();
-    const current = previous.catch(() => undefined).then(operation);
-    this.queues.set(idempotencyKey, current);
+  private async serialize<T>(operation: (directory: string) => Promise<T>): Promise<T> {
+    const { workspaceRoot, directory } = await this.namespace();
+    const previous = receiptQueues.get(directory) ?? Promise.resolve();
+    const current = previous.catch(() => undefined).then(async () => {
+      if (!(await assertDirectory(directory))) throw migrationConflict();
+      return withReceiptLease(path.join(directory, ".receipt.lock"), async () => {
+        const active = await this.activeDirectory(workspaceRoot, directory);
+        if (!(await assertDirectory(active))) throw migrationConflict();
+        return operation(active);
+      });
+    });
+    receiptQueues.set(directory, current);
     return current.finally(() => {
-      if (this.queues.get(idempotencyKey) === current) {
-        this.queues.delete(idempotencyKey);
-      }
+      if (receiptQueues.get(directory) === current) receiptQueues.delete(directory);
     });
   }
 }

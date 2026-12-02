@@ -1,6 +1,7 @@
 import {
   abortSignalError,
   AppError,
+  githubRepositoryFullNameSchema,
   type OperationContext,
 } from "@vs-code-gpt/shared";
 import type { GitHubCredentialProvider } from "./github-credential-provider.js";
@@ -9,6 +10,53 @@ const GITHUB_API_BASE_URL = "https://api.github.com";
 const GITHUB_ACCEPT = "application/vnd.github+json";
 const GITHUB_API_VERSION = "2022-11-28";
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+export function parseGitHubRepositoryOrigin(origin: string): string | undefined {
+  const value = origin.trim();
+  if (value.length === 0 || value.includes("?") || value.includes("#")) {
+    return undefined;
+  }
+
+  const scp = /^git@github\.com:([^/]+)\/([^/]+)$/iu.exec(value);
+  if (scp !== null) {
+    return parseGitHubOwnerRepository(scp[1], scp[2]);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (
+    (parsed.protocol !== "https:" && parsed.protocol !== "ssh:") ||
+    parsed.hostname.toLocaleLowerCase("en-US") !== "github.com" ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0
+  ) {
+    return undefined;
+  }
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  if (segments.length !== 2) return undefined;
+  return parseGitHubOwnerRepository(segments[0], segments[1]);
+}
+
+function parseGitHubOwnerRepository(
+  owner: string | undefined,
+  rawRepository: string | undefined,
+): string | undefined {
+  if (owner === undefined || rawRepository === undefined) return undefined;
+  const repository = rawRepository.toLocaleLowerCase("en-US").endsWith(".git")
+    ? rawRepository.slice(0, -4)
+    : rawRepository;
+  const fullName = `${owner}/${repository}`;
+  return githubRepositoryFullNameSchema.safeParse(fullName).success ? fullName : undefined;
+}
+
+export interface GitHubBranchProtection {
+  exists: boolean;
+  protected: boolean;
+}
 
 export interface GitHubCurrentUserRecord {
   login: string;
@@ -601,6 +649,33 @@ export class GitHubHttpClient implements GitHubApiClient {
     );
   }
 
+  /** Internal mutation guard. A missing branch is not an authorization failure:
+   * verify the repository and applicable rules before treating it as absent. */
+  async getBranchProtection(owner: string, repository: string, branch: string,
+    context?: OperationContext): Promise<GitHubBranchProtection> {
+    const repo = await this.getRepository(owner, repository, context);
+    if (typeof repo.full_name !== "string" ||
+        repo.full_name.toLowerCase() !== (owner + "/" + repository).toLowerCase()) {
+      throw new AppError("GIT_REMOTE_CHANGED", "GitHub branch protection repository identity could not be verified.");
+    }
+    const detail = await performGitHubRequest<unknown>(this.#credentialProvider, this.#fetchImpl, {
+      method: "GET", path: repositoryResourcePath(owner, repository, ["branches", branch]),
+      mutation: false, notFoundAsUndefined: true,
+    }, context);
+    if (detail !== undefined) {
+      if (typeof detail !== "object" || detail === null || !("name" in detail) ||
+          detail.name !== branch || !("protected" in detail) || typeof detail.protected !== "boolean") {
+        throw new AppError("GIT_REMOTE_CHANGED", "GitHub branch protection could not be verified.");
+      }
+      return { exists: true, protected: detail.protected };
+    }
+    const rules = await this.readRepositoryResource(owner, repository, ["rules", "branches", branch], {}, context);
+    if (!Array.isArray(rules)) {
+      throw new AppError("GIT_REMOTE_CHANGED", "GitHub branch rules could not be verified.");
+    }
+    return { exists: false, protected: rules.length > 0 };
+  }
+
   async readRepositoryResource(owner: string, repository: string,
     resource: readonly (string | number)[], query: Readonly<Record<string, string>>,
     context?: OperationContext): Promise<unknown> {
@@ -749,6 +824,7 @@ interface FixedRequest {
   body?: object;
   mutation: boolean;
   expectedStatus?: number;
+  notFoundAsUndefined?: true;
 }
 
 async function performGitHubRequest<T>(
@@ -795,6 +871,7 @@ async function performGitHubRequest<T>(
     // Never read or reflect a GitHub error body. Only numeric HTTP status and a
     // strictly validated, non-sensitive request correlation ID can be surfaced.
     await discardBody(response);
+    if (response.status === 404 && request.method === "GET" && request.notFoundAsUndefined) return undefined as T;
     if (response.status === 401 || response.status === 403) {
       throw new AppError("AUTHENTICATION_FAILED",
         "GitHub authentication failed " + safeClientErrorDiagnostic(response));

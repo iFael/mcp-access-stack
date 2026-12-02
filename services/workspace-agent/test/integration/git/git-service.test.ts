@@ -54,6 +54,20 @@ describe("Git service", () => {
     expect(JSON.stringify(result)).not.toContain("new-secret");
   });
 
+  test("reports repository dirtiness without exposing blocked receipt paths", async () => {
+    fixture = await createFixture();
+    initializeGitRepository(fixture.workspacePath);
+    git(fixture.workspacePath, ["commit", "--allow-empty", "-m", "baseline"]);
+    const agent = await LocalAgent.create(fixture.policyPath);
+    const input = { workspaceId: "test", root: ".", diffMode: "none" as const };
+    expect(await agent.inspectGit(input)).toMatchObject({ repositoryDirty: false, status: [] });
+    await writeWorkspaceFile(fixture.workspacePath, ".runtime-private/source-control-receipts/private.json", "opaque");
+    const dirty = await agent.inspectGit(input);
+    expect(dirty).toMatchObject({ repositoryDirty: true, status: [] });
+    expect(JSON.stringify(dirty)).not.toContain("source-control-receipts");
+    expect(JSON.stringify(dirty)).not.toContain("private.json");
+  });
+
   test("filters Git results by path and allowed roots", async () => {
     fixture = await createFixture({ allowedRoots: ["src"] });
     initializeGitRepository(fixture.workspacePath);

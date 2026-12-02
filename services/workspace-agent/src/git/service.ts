@@ -75,6 +75,15 @@ export class GitService {
         deadline.signal,
       );
       const parsedStatus = parsePorcelainStatus(statusOutput);
+      // The mutation guard is repository-wide, even if the visible view is filtered.
+      const repositoryDirty = parsedStatus.length > 0 || (
+        await runGitStrict(
+          context.repositoryRoot,
+          ["status", "--porcelain=v1", "--untracked-files=normal"],
+          workspace.limits.maxDiffBytes,
+          deadline.signal,
+        )
+      ).trim().length > 0;
       const allowedStatus: Array<{
         status: ParsedGitStatus;
         repositoryPath: string;
@@ -142,6 +151,7 @@ export class GitService {
         root: authorizedRoot.logicalPath,
         branch: branch || "HEAD",
         diffMode,
+        repositoryDirty,
         status: allowedStatus.map(({ status }) => {
           const { untracked: _untracked, ...entry } = status;
           return entry;

@@ -24,6 +24,39 @@ function requestOf(fetchImpl: ReturnType<typeof jest.fn>, index = 0): {
 }
 
 describe("GitHubHttpClient fixed transport", () => {
+  it("reads the exact protected branch, including a non-main branch", async () => {
+    const fetchImpl = jest.fn(async () => jsonResponse({ full_name: "octo/repo" }));
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ full_name: "octo/repo" }))
+      .mockResolvedValueOnce(jsonResponse({ name: "dev", protected: true }));
+    const client = new GitHubHttpClient({ credentialProvider, fetchImpl: fetchImpl as typeof fetch });
+    await expect(client.getBranchProtection("octo", "repo", "dev")).resolves.toEqual({ exists: true, protected: true });
+    expect(requestOf(fetchImpl, 1).url).toBe("https://api.github.com/repos/octo/repo/branches/dev");
+    expect(requestOf(fetchImpl, 1).init.method).toBe("GET");
+  });
+
+  it("checks active rules for an absent branch without treating an unavailable API as unprotected", async () => {
+    const fetchImpl = jest.fn(async () => jsonResponse({ full_name: "octo/repo" }));
+    const client = new GitHubHttpClient({ credentialProvider, fetchImpl: fetchImpl as typeof fetch });
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ full_name: "octo/repo" }))
+      .mockResolvedValueOnce(jsonResponse({}, 404))
+      .mockResolvedValueOnce(jsonResponse([{ type: "pull_request" }]));
+    await expect(client.getBranchProtection("octo", "repo", "release/candidate")).resolves.toEqual({ exists: false, protected: true });
+    expect(requestOf(fetchImpl, 2).url).toBe("https://api.github.com/repos/octo/repo/rules/branches/release%2Fcandidate");
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ full_name: "octo/repo" }))
+      .mockResolvedValueOnce(jsonResponse({}, 404))
+      .mockResolvedValueOnce(jsonResponse({}, 403));
+    await expect(client.getBranchProtection("octo", "repo", "feature/task")).rejects.toMatchObject({ code: "AUTHENTICATION_FAILED" });
+  });
+
+  it("rejects mismatched repository and malformed branch protection evidence", async () => {
+    const fetchImpl = jest.fn(async () => jsonResponse({ full_name: "octo/other" }));
+    const client = new GitHubHttpClient({ credentialProvider, fetchImpl: fetchImpl as typeof fetch });
+    await expect(client.getBranchProtection("octo", "repo", "dev")).rejects.toMatchObject({ code: "GIT_REMOTE_CHANGED" });
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ full_name: "octo/repo" }))
+      .mockResolvedValueOnce(jsonResponse({ name: "dev", protected: null }));
+    await expect(client.getBranchProtection("octo", "repo", "dev")).rejects.toMatchObject({ code: "GIT_REMOTE_CHANGED" });
+  });
+
   it("POSTs only the native failed-job endpoint and requires HTTP 201", async () => {
     const fetchImpl = jest.fn(async () => new Response(null, {status: 201}));
     const client = new GitHubHttpClient({credentialProvider, fetchImpl: fetchImpl as typeof fetch});
