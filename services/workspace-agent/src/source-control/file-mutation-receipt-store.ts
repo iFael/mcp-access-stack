@@ -106,6 +106,21 @@ async function entryStat(filePath: string) {
   }
 }
 
+// Resolve existing ancestors before creating any directories: Windows short
+// names and junctions (and POSIX symlinks) can alias the worktree.
+async function canonicalCreationPath(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // A dangling link is not an absent directory.
+    if (await entryStat(target) !== undefined) throw migrationConflict();
+    const parent = path.dirname(target);
+    if (parent === target) throw migrationConflict();
+    return path.join(await canonicalCreationPath(parent), path.basename(target));
+  }
+}
+
 async function assertDirectory(directory: string): Promise<boolean> {
   const entry = await entryStat(directory);
   if (entry === undefined) return false;
@@ -228,7 +243,8 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
   private async initialize(): Promise<{ workspaceRoot: string; directory: string }> {
     const workspaceRoot = await realpath(path.resolve(this.workspaceRoot));
     const stateRoot = path.resolve(this.options.stateRoot ?? getDataDirectory());
-    if (!this.options.aggregate && isContained(workspaceRoot, stateRoot)) throw migrationConflict();
+    if (!this.options.aggregate && (isContained(workspaceRoot, stateRoot) ||
+        isContained(workspaceRoot, await canonicalCreationPath(stateRoot)))) throw migrationConflict();
     await mkdir(stateRoot, { recursive: true, mode: 0o700 });
     const canonicalStateRoot = await realpath(stateRoot);
     if (!this.options.aggregate && isContained(workspaceRoot, canonicalStateRoot)) throw migrationConflict();

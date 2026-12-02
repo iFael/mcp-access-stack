@@ -7,6 +7,7 @@ import {
   readdir,
   rename,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -200,6 +201,16 @@ describe("FileMutationReceiptStore", () => {
       code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
     });
     expect(await readFile(filename, "utf8")).toBe(content);
+  });
+
+  it("rejects an aliased state root before creating any directory in the worktree", async () => {
+    const alias = path.join(baseRoot, "workspace-alias");
+    await symlink(workspaceRoot, alias, "junction");
+    const store = new FileMutationReceiptStore(workspaceRoot, {
+      workspaceId: "repo", stateRoot: path.join(alias, "misconfigured", "nested"), activateExternal: true,
+    });
+    await expect(store.reserve(identity())).rejects.toMatchObject({ code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED" });
+    expect(await readdir(workspaceRoot)).toEqual([]);
   });
 
   it("leaves unrelated files at the original legacy path and refuses the migration", async () => {

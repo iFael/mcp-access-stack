@@ -67,7 +67,7 @@ describe("GitRepositoryService remote branch protection", () => {
       ...makeWorkspacePolicy(root, { profile: "full-repo-write" }),
       sourceControl: { capabilities: ["git.commit.write", "git.remote.push", "github.repository.read"], accountOwners: [], additionalRepositories: [] },
     }]);
-    const read = jest.fn(async () => ({ exists: true, protected: true }));
+    const read = jest.fn(async (_owner: string, _repository: string, _branch: string, _context?: import("@vs-code-gpt/shared").OperationContext) => ({ exists: true, protected: true }));
     const service = await GitRepositoryService.create(await WorkspaceRegistry.load(fixture!.policyPath), read);
     await expect(service.commit({ workspaceId: "test", message: "blocked", expectedHeadSha: headSha, expectedIndexTreeSha: writeTree() }))
       .rejects.toMatchObject({ code: "GIT_PROTECTED_BRANCH" });
