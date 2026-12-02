@@ -718,6 +718,17 @@ describe("LocalAgent direct authorization and mutation receipts", () => {
     expect(gitExecutor.pushBranch).toHaveBeenCalledTimes(1);
   });
 
+  it("does not extend push-only authorization to rebase", async () => {
+    const { agent, gitExecutor } = await setupAgent({
+      capabilities: ["git.remote.push"], confirmationMode: "trusted-workspace",
+    });
+    await expect((agent as any).gitPushBranch({
+      workspaceId: "test", branch: "feature/rebase",
+      expectedLocalSha: SHA_A, expectedRemoteSha: SHA_A, rebaseOntoMainSha: SHA_B,
+    }, { invocationId: "rebase-denied" })).rejects.toMatchObject({ code: "SOURCE_CONTROL_CAPABILITY_DENIED" });
+    expect(gitExecutor.pushBranch).not.toHaveBeenCalled();
+  });
+
   it("rejects changed arguments under the same idempotency key before backend invocation", async () => {
     const { agent, gitExecutor } = await setupAgent({ capabilities: ["git.index.write"] });
 

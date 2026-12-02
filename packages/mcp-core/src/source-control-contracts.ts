@@ -535,9 +535,13 @@ export const gitPushBranchInputSchema = z
     expectedLocalSha: gitShaSchema,
     remote: gitRemoteSchema.default("origin"),
     expectedRemoteSha: gitShaSchema.optional(),
+    rebaseOntoMainSha: gitShaSchema.optional(),
     confirmationId: confirmationIdSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine((value) => value.rebaseOntoMainSha === undefined ||
+    (value.remote === "origin" && value.expectedRemoteSha === value.expectedLocalSha),
+    "Rebase requires origin and matching exact local and remote branch heads.");
 export type GitPushBranchInput = z.input<typeof gitPushBranchInputSchema>;
 
 const gitPushConfirmationRequiredSchema = sourceControlConfirmationRequiredSchema.extend({
@@ -551,6 +555,11 @@ export const gitPushBranchCompletedResultSchema = z
     branch: gitBranchSchema,
     localSha: gitShaSchema,
     remoteSha: gitShaSchema,
+    rebase: z.object({
+      previousHeadSha: gitShaSchema,
+      baseSha: gitShaSchema,
+      replayedCommits: z.number().int().positive(),
+    }).strict().optional(),
   })
   .strict();
 export const gitPushBranchResultSchema = z.discriminatedUnion("status", [

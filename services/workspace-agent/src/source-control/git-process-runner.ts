@@ -105,6 +105,13 @@ export interface GitProcessExecutor {
   remoteTagSha(cwd: string, remote: string, tag: string, signal?: AbortSignal): Promise<string | undefined>;
   pushTag(cwd: string, remote: string, tag: string, commitSha: string, signal?: AbortSignal): Promise<void>;
   pushBranch(cwd: string, remote: string, branch: string, localSha: string, signal?: AbortSignal): Promise<void>;
+  assertRebaseCheckoutIdle(cwd: string, signal?: AbortSignal): Promise<void>;
+  assertSingleOrigin(cwd: string, signal?: AbortSignal): Promise<string>;
+  planLinearRebase(cwd: string, headSha: string, baseSha: string, signal?: AbortSignal): Promise<{ forkSha: string; commits: number }>;
+  rebaseExactHead(cwd: string, headSha: string, forkSha: string, baseSha: string, signal?: AbortSignal): Promise<void>;
+  countLinearCommits(cwd: string, baseSha: string, headSha: string, signal?: AbortSignal): Promise<number>;
+  attachRebasedBranch(cwd: string, branch: string, oldSha: string, newSha: string, signal?: AbortSignal): Promise<void>;
+  pushRebasedBranch(cwd: string, branch: string, oldSha: string, newSha: string, signal?: AbortSignal): Promise<void>;
   remoteUrl(cwd: string, signal?: AbortSignal): Promise<string>;
 }
 
@@ -342,10 +349,14 @@ export class HardenedGitProcessRunner implements GitProcessExecutor {
     branch: string,
     signal?: AbortSignal,
   ): Promise<string | undefined> {
-    const output = (await this.invokeSuccess(cwd, ["ls-remote", "--heads", remote, branch], signal)).trim();
+    const ref = `refs/heads/${branch}`;
+    const output = (await this.invokeSuccess(cwd, ["ls-remote", "--heads", remote, ref], signal)).trim();
     if (output.length === 0) return undefined;
-    const [sha] = output.split(/\s+/u);
-    return sha === undefined ? undefined : parseSha(sha);
+    const fields = output.split(/\s+/u);
+    if (fields.length !== 2 || fields[1] !== ref) {
+      throw new AppError("GIT_ERROR", "Remote Git branch response does not match the exact requested ref.");
+    }
+    return parseSha(fields[0]!);
   }
 
   async localTagSha(cwd: string, tag: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -398,6 +409,110 @@ export class HardenedGitProcessRunner implements GitProcessExecutor {
       undefined,
       true,
     );
+    if (result.code !== 0) throw ambiguousMutationError(result.diagnostic);
+  }
+
+  async assertRebaseCheckoutIdle(cwd: string, signal?: AbortSignal): Promise<void> {
+    if ((await this.stashStatus(cwd, signal)).length !== 0) {
+      throw new AppError("GIT_INDEX_CHANGED", "Native rebase requires a completely clean tracked and untracked checkout.");
+    }
+    for (const state of ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "BISECT_START"]) {
+      const statePath = (await this.invokeSuccess(cwd, ["rev-parse", "--path-format=absolute", "--git-path", state], signal)).trim();
+      if (!path.isAbsolute(statePath)) throw new AppError("GIT_ERROR", "Git operation state path is invalid.");
+      try {
+        await access(statePath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw new AppError("GIT_ERROR", "Git operation state could not be verified.");
+      }
+      throw new AppError("GIT_BRANCH_CONFLICT", "Another Git operation is in progress; native rebase cannot start.");
+    }
+  }
+
+  async assertSingleOrigin(cwd: string, signal?: AbortSignal): Promise<string> {
+    const fetchUrl = (await this.invokeSuccess(cwd, ["remote", "get-url", "--all", "origin"], signal)).trim();
+    const pushUrl = (await this.invokeSuccess(cwd, ["remote", "get-url", "--push", "--all", "origin"], signal)).trim();
+    if (!fetchUrl || /[\r\n]/u.test(fetchUrl) || fetchUrl !== pushUrl) {
+      throw new AppError("GIT_REMOTE_CHANGED", "Native rebase requires one identical origin fetch and push target.");
+    }
+    return fetchUrl;
+  }
+
+  async countLinearCommits(cwd: string, baseSha: string, headSha: string, signal?: AbortSignal): Promise<number> {
+    const range = `${baseSha}..${headSha}`;
+    const merges = (await this.invokeSuccess(cwd, ["rev-list", "--count", "--merges", range], signal)).trim();
+    const count = (await this.invokeSuccess(cwd, ["rev-list", "--count", range], signal)).trim();
+    if (merges !== "0" || !/^[0-9]+$/u.test(count) || !Number.isSafeInteger(Number(count))) {
+      throw new AppError("GIT_BRANCH_CONFLICT", "Native rebase only supports a verified linear commit range.");
+    }
+    return Number(count);
+  }
+
+  async planLinearRebase(cwd: string, headSha: string, baseSha: string, signal?: AbortSignal): Promise<{ forkSha: string; commits: number }> {
+    if ((await this.invokeSuccess(cwd, ["rev-parse", "--is-shallow-repository"], signal)).trim() !== "false") {
+      throw new AppError("GIT_BRANCH_CONFLICT", "Native rebase requires complete Git history.");
+    }
+    const fork = (await this.invokeSuccess(cwd, ["merge-base", "--all", headSha, baseSha], signal)).trim();
+    const forkSha = parseSha(fork);
+    if (forkSha === headSha || forkSha === baseSha) {
+      throw new AppError("GIT_BRANCH_CONFLICT", "Native rebase requires divergent branches with unique commits on both sides.");
+    }
+    const commits = await this.countLinearCommits(cwd, forkSha, headSha, signal);
+    if (commits === 0) throw new AppError("GIT_BRANCH_CONFLICT", "No feature commits to rebase.");
+
+    // Git's rebase checkout can overwrite ignored files. Reject overlap with
+    // the base checkout or any replayed commit, including transient paths.
+    const ignored = await this.listIgnoredPaths(cwd, signal);
+    if (ignored.length > 0) {
+      const basePaths = this.completeStashRecords(await this.invokeSuccess(cwd,
+        ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", headSha, baseSha], signal));
+      const featurePaths = this.completeStashRecords(await this.invokeSuccess(cwd,
+        ["log", "--format=", "--no-show-signature", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", `${forkSha}..${headSha}`], signal));
+      const normalize = (value: string) => value.replace(/\/+$/u, "").toLocaleLowerCase("en-US");
+      const paths = new Set([...basePaths, ...featurePaths].map(normalize));
+      for (const entry of ignored.map(normalize)) {
+        for (const touched of paths) {
+          if (entry === touched || entry.startsWith(touched + "/") || touched.startsWith(entry + "/")) {
+            throw new AppError("GIT_INDEX_CHANGED", "Native rebase could overwrite an ignored workspace path; no rebase was started.");
+          }
+        }
+      }
+    }
+    return { forkSha, commits };
+  }
+
+  async rebaseExactHead(cwd: string, headSha: string, forkSha: string, baseSha: string, signal?: AbortSignal): Promise<void> {
+    // The explicit commit expression detaches HEAD rather than selecting a
+    // possibly concurrently modified branch ref. Never auto-resolve conflicts.
+    await this.invoke(cwd, this.mutationArgs([
+      "-c", "rerere.enabled=false", "-c", "rerere.autoupdate=false", "-c", "submodule.recurse=false",
+      "rebase", "--merge", "--no-autostash", "--no-autosquash", "--no-update-refs",
+      "--no-rebase-merges", "--no-fork-point", "--reapply-cherry-picks", "--keep-empty", "--empty=keep",
+      "--onto", baseSha, forkSha, `${headSha}^{commit}`,
+    ]), signal, [0], true);
+  }
+
+  async attachRebasedBranch(cwd: string, branch: string, oldSha: string, newSha: string, signal?: AbortSignal): Promise<void> {
+    const ref = `refs/heads/${branch}`;
+    const worktrees = this.completeStashRecords(await this.invokeSuccess(cwd, ["worktree", "list", "--porcelain", "-z"], signal));
+    if (worktrees.includes(`branch ${ref}`)) {
+      throw new AppError("GIT_BRANCH_CONFLICT", "The original branch is checked out in another worktree.");
+    }
+    if ((await this.invoke(cwd, ["symbolic-ref", "-q", ref], signal, [0, 1])).code === 0) {
+      throw new AppError("GIT_BRANCH_CONFLICT", "Native rebase does not rewrite symbolic branch refs.");
+    }
+    await this.invoke(cwd, this.mutationArgs(["update-ref", "--no-deref", "--create-reflog", "-m", "MCP native rebase", ref, newSha, oldSha]), signal, [0], true);
+    await this.invoke(cwd, this.mutationArgs(["switch", "--no-overwrite-ignore", branch]), signal, [0], true);
+  }
+
+  async pushRebasedBranch(cwd: string, branch: string, oldSha: string, newSha: string, signal?: AbortSignal): Promise<void> {
+    // Deliberately no caller-provided force flag or refspec. This lease can
+    // rewrite only the one branch whose exact old SHA was authorized.
+    const ref = `refs/heads/${branch}`;
+    const result = await this.invoke(cwd, this.mutationArgs([
+      "push", "--no-follow-tags", "--recurse-submodules=no", `--force-with-lease=${ref}:${oldSha}`,
+      "origin", `${newSha}:${ref}`,
+    ]), signal, undefined, true);
     if (result.code !== 0) throw ambiguousMutationError(result.diagnostic);
   }
 

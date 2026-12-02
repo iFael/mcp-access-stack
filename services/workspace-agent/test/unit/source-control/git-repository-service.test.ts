@@ -1028,6 +1028,83 @@ describe("GitRepositoryService push", () => {
     return remoteRoot;
   }
 
+  async function setupDivergence(conflict = false) {
+    const { service } = await setupRepository();
+    const remoteRoot = await addBareOrigin();
+    const root = fixture!.workspacePath;
+    await writeWorkspaceFile(root, ".gitignore", "cache/\n");
+    git(root, ["add", ".gitignore"]);
+    git(root, ["commit", "-m", "ignore cache"]);
+    git(root, ["push", "origin", "main"]);
+    git(root, ["checkout", "-b", "feature/rebase"]);
+    await writeWorkspaceFile(root, "feature.txt", "feature\n");
+    git(root, ["add", "feature.txt"]);
+    git(root, ["commit", "-m", "feature/rebase"]);
+    git(root, ["commit", "--allow-empty", "-m", "feature/rebase"]);
+    const oldSha = head();
+    git(root, ["push", "origin", "feature/rebase"]);
+    git(root, ["checkout", "main"]);
+    const changedPath = conflict ? "feature.txt" : "main.txt";
+    await writeWorkspaceFile(root, changedPath, "main\n");
+    git(root, ["add", changedPath]);
+    git(root, ["commit", "-m", "main advancement"]);
+    const baseSha = head();
+    git(root, ["push", "origin", "main"]);
+    git(root, ["checkout", "feature/rebase"]);
+    const input = {
+      workspaceId: "test",
+      branch: "feature/rebase",
+      remote: "origin",
+      expectedLocalSha: oldSha,
+      expectedRemoteSha: oldSha,
+      rebaseOntoMainSha: baseSha,
+    };
+    return { service, root, remoteRoot, oldSha, baseSha, input };
+  }
+
+  it("rebases and publishes exactly the divergent feature while preserving empty commits and ignored files", async () => {
+    const { service, root, remoteRoot, oldSha, baseSha, input } = await setupDivergence();
+    await writeWorkspaceFile(root, "cache/keep.txt", "keep\n");
+    const result = await service.pushBranch(input);
+    const newSha = head();
+    expect(newSha).not.toBe(oldSha);
+    expect(result).toMatchObject({
+      status: "completed", localSha: newSha, remoteSha: newSha,
+      rebase: { previousHeadSha: oldSha, baseSha, replayedCommits: 2 },
+    });
+    expect(currentBranch()).toBe("feature/rebase");
+    expect(git(remoteRoot, ["rev-parse", "refs/heads/main"]).trim()).toBe(baseSha);
+    expect(git(remoteRoot, ["rev-parse", "refs/heads/feature/rebase"]).trim()).toBe(newSha);
+    expect(git(root, ["rev-parse", "HEAD~2"]).trim()).toBe(baseSha);
+    expect(git(root, ["rev-list", "--count", "--merges", baseSha + "..HEAD"]).trim()).toBe("0");
+    expect(await readFile(path.join(root, "feature.txt"), "utf8")).toBe("feature\n");
+    expect(await readFile(path.join(root, "main.txt"), "utf8")).toBe("main\n");
+    expect(await readFile(path.join(root, "cache/keep.txt"), "utf8")).toBe("keep\n");
+    expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+  }, 30_000);
+
+  it("rejects stale base, stale feature and dirty checkout without changing either remote ref", async () => {
+    const { service, root, remoteRoot, oldSha, baseSha, input } = await setupDivergence();
+    await expect(service.pushBranch({ ...input, rebaseOntoMainSha: oldSha })).rejects.toMatchObject({ code: "GIT_REMOTE_CHANGED" });
+    git(root, ["commit", "--allow-empty", "-m", "concurrent local"]);
+    const localSha = head();
+    await expect(service.pushBranch({ ...input, expectedLocalSha: localSha, expectedRemoteSha: localSha })).rejects.toMatchObject({ code: "GIT_REMOTE_CHANGED" });
+    await writeWorkspaceFile(root, "untracked.txt", "keep\n");
+    await expect(service.pushBranch({ ...input, expectedLocalSha: localSha, expectedRemoteSha: localSha })).rejects.toMatchObject({ code: "GIT_INDEX_CHANGED" });
+    expect(head()).toBe(localSha);
+    expect(git(remoteRoot, ["rev-parse", "refs/heads/feature/rebase"]).trim()).toBe(oldSha);
+    expect(git(remoteRoot, ["rev-parse", "refs/heads/main"]).trim()).toBe(baseSha);
+    expect(await readFile(path.join(root, "untracked.txt"), "utf8")).toBe("keep\n");
+  }, 30_000);
+
+  it("fails closed on a rebase conflict without rewriting the feature ref or publishing", async () => {
+    const { service, root, remoteRoot, oldSha, baseSha, input } = await setupDivergence(true);
+    await expect(service.pushBranch(input)).rejects.toMatchObject({ code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED" });
+    expect(git(root, ["rev-parse", "refs/heads/feature/rebase"]).trim()).toBe(oldSha);
+    expect(git(remoteRoot, ["rev-parse", "refs/heads/feature/rebase"]).trim()).toBe(oldSha);
+    expect(git(remoteRoot, ["rev-parse", "refs/heads/main"]).trim()).toBe(baseSha);
+  }, 30_000);
+
   it("pushes only the explicit feature branch and checks local/remote SHA preconditions", async () => {
     const { service } = await setupRepository();
     await addBareOrigin();

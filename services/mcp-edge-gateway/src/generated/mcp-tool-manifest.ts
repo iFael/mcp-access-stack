@@ -14924,7 +14924,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Pushes one explicit branch to a named remote after typed confirmation; main remains confirmation-bound, and ambiguous outcomes require reconciliation. Next: github_create_pull_request for a new branch; github_start_commit_checks_watch for its CI.",
+    "description": "Pushes one explicit non-main branch normally without force. Optional rebaseOntoMainSha performs a native linear rebase of the clean checked-out divergent branch onto the exact origin/main commit, then publishes only that branch with an exact expected-head lease. No generic force, no automatic conflict resolution, no main mutation. Ambiguous outcomes require reconciliation; watch CI on the returned remoteSha. Next: github_create_pull_request for a new branch; github_start_commit_checks_watch for its CI.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -14947,6 +14947,11 @@ export const EDGE_MCP_TOOL_MANIFEST = [
           "type": "string"
         },
         "expectedRemoteSha": {
+          "pattern": "^[a-fA-F0-9]{40}$",
+          "type": "string"
+        },
+        "rebaseOntoMainSha": {
+          "description": "Explicitly rebase the clean, checked-out divergent feature branch onto this exact origin/main SHA before publishing with an exact remote-head lease. Requires expectedRemoteSha equal to expectedLocalSha.",
           "pattern": "^[a-fA-F0-9]{40}$",
           "type": "string"
         },
@@ -14999,6 +15004,30 @@ export const EDGE_MCP_TOOL_MANIFEST = [
         "operation": {
           "const": "git_push_branch",
           "type": "string"
+        },
+        "rebase": {
+          "additionalProperties": false,
+          "properties": {
+            "baseSha": {
+              "pattern": "^[a-fA-F0-9]{40}$",
+              "type": "string"
+            },
+            "previousHeadSha": {
+              "pattern": "^[a-fA-F0-9]{40}$",
+              "type": "string"
+            },
+            "replayedCommits": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "previousHeadSha",
+            "baseSha",
+            "replayedCommits"
+          ],
+          "type": "object"
         },
         "remote": {
           "maxLength": 255,
@@ -33328,15 +33357,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "ee45cd49dd7650a044a53782e819bc4b1d33f615615037e758efef9589e0e04f",
-  "serverVersion": "0.4.0-catalog.cee45cd49dd76.s5926944116d8",
+  "contractRevision": "c0bdba99a8cc621290137d42cd6fe10f6f09e4ee0d4b83f0ed9c9c92a029ba8e",
+  "serverVersion": "0.4.0-catalog.cc0bdba99a8cc.s5926944116d8",
   "toolCount": 145,
   "toolSetRevision": "5926944116d8ff74c32b1af24c4e8f1ade26601f5a3c14de20c096a1d6237fc0"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.cee45cd49dd76.s5926944116d8"
+  "version": "0.4.0-catalog.cc0bdba99a8cc.s5926944116d8"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

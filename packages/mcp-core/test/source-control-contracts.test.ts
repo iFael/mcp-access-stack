@@ -512,6 +512,19 @@ describe("source-control contracts", () => {
     })).toMatchObject({ status: "completed", remoteSha: shaA });
   });
 
+  test("requires an exact local and remote feature head and origin for explicit rebase", () => {
+    const input = { workspaceId: "repo", branch: "feature/x", expectedLocalSha: shaA, expectedRemoteSha: shaA, rebaseOntoMainSha: shaB };
+    expect(gitPushBranchInputSchema.parse(input)).toMatchObject({ ...input, remote: "origin" });
+    for (const invalid of [
+      { expectedRemoteSha: undefined },
+      { expectedRemoteSha: shaB },
+      { remote: "upstream" },
+      { rebaseOntoMainSha: "main" },
+    ]) {
+      expect(() => gitPushBranchInputSchema.parse({ ...input, ...invalid })).toThrow();
+    }
+  });
+
   test("keeps GitHub repository operations on strict typed owner/repository fields", () => {
     expect(githubGetRepositoryInputSchema.parse({
       workspaceId: "repo",
