@@ -89,6 +89,8 @@ describe("source-control contracts", () => {
     expect(core.gitDetachWorktreeInputSchema).toBe(gitDetachWorktreeInputSchema);
     expect(core.gitStashPathsInputSchema).toBe(gitStashPathsInputSchema);
     expect(core.gitMergeBranchInputSchema).toBe(gitMergeBranchInputSchema);
+    expect(core.gitPushBranchInputSchema).toBe(gitPushBranchInputSchema);
+    expect(core.gitPushBranchResultSchema).toBe(gitPushBranchResultSchema);
     expect(core.githubMergePullRequestInputSchema).toBe(githubMergePullRequestInputSchema);
     expect(errorCodes).toEqual(expect.arrayContaining([
       "SOURCE_CONTROL_CAPABILITY_DENIED",
