@@ -163,6 +163,8 @@ describe("GitHubHttpClient fixed transport", () => {
     expect(body.variables).toEqual({ owner: "octo", repository: "repo", number: 7 });
     expect(body.query).toMatch(/^query/);
     expect(body.query).not.toContain("mutation");
+    expect(body.query).toContain("baseRef { name target { oid } }");
+    expect(body.query).toContain("headRef { name target { oid } }");
     fetchImpl.mockResolvedValueOnce(jsonResponse({ errors: [{ message: "private detail" }], data: { repository: { pullRequest } } }));
     await expect(client.getPullRequestMergeState("octo", "repo", 7)).rejects.toThrow("GitHub pull request merge state unavailable.");
   });

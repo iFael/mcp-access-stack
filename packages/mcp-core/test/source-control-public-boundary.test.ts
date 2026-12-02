@@ -49,6 +49,9 @@ describe("pull request diagnostic result compatibility", () => {
     const mergeReadiness = { status: "blocked", mergeable: true, githubState: "BEHIND",
       aheadBy: 2, behindBy: 1, blockers: ["branch_out_of_date"], limitations: [] };
     expect(githubPullRequestResultSchema.parse({ ...legacy, mergeReadiness })).toEqual({ ...legacy, mergeReadiness });
+    const current = { ...mergeReadiness, comparisonBaseSha: "d".repeat(40) };
+    expect(githubPullRequestResultSchema.parse({ ...legacy, mergeReadiness: current })).toEqual({ ...legacy, mergeReadiness: current });
+    expect(githubPullRequestResultSchema.safeParse({ ...legacy, mergeReadiness: { ...current, comparisonBaseSha: "invalid" } }).success).toBe(false);
     expect(githubPullRequestResultSchema.safeParse({ ...legacy, mergeReadiness: { ...mergeReadiness, behindBy: -1 } }).success).toBe(false);
     expect(githubPullRequestResultSchema.safeParse({ ...legacy, mergeReadiness: { ...mergeReadiness, rawProviderResponse: {} } }).success).toBe(false);
   });
