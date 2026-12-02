@@ -1779,7 +1779,8 @@ export function registerWorkspaceTools(
         const structuredContent = remoteHostAdminResultSchema.parse(
           await withToolOperationContext(options.operationContextFactory, extra, MAX_SYNCHRONOUS_OPERATION_TIMEOUT_MS,
             context => executor.remoteHostAdmin!(parsed, context)));
-        return { content: [{ type: "text", text: "Remote host administration: " + structuredContent.status }], structuredContent };
+        return { content: [{ type: "text", text: "Remote host administration: " + structuredContent.status +
+          (structuredContent.diagnostic ? " (" + structuredContent.diagnostic + ")" : "") }], structuredContent };
       } catch (error) { return toolError(error); }
     });
   }

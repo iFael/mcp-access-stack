@@ -1,12 +1,13 @@
-import { requestTrustedUnixSocket } from "./protected-unix-socket.js";
+import { ProtectedSocketError, requestTrustedUnixSocket } from "./protected-unix-socket.js";
 import { remoteHostAdminInputSchema, remoteHostAdminResultSchema, type RemoteHostAdminInput,
   type RemoteHostAdminResult } from "@vs-code-gpt/shared";
 
 const SOCKET = "/run/mcp-v3-remote-host-admin.sock";
 type Runner = (input: RemoteHostAdminInput, signal?: AbortSignal) => Promise<string>;
+type Diagnostic = NonNullable<RemoteHostAdminResult["diagnostic"]>;
 
 function validReceipt(input: RemoteHostAdminInput, result: RemoteHostAdminResult): boolean {
-  if (result.workspaceId !== input.workspaceId || result.target !== input.target ||
+  if (result.diagnostic !== undefined || result.workspaceId !== input.workspaceId || result.target !== input.target ||
       result.operation !== input.operation || result.operationId !== input.operationId) return false;
   if (result.status === "ready") {
     if (input.action !== "inspect" || result.swapBytes !== undefined) return false;
@@ -32,18 +33,31 @@ export class RemoteHostAdminService {
   async execute(raw: RemoteHostAdminInput, signal?: AbortSignal): Promise<RemoteHostAdminResult> {
     const input = remoteHostAdminInputSchema.parse(raw);
     const { action: _action, ...binding } = input;
-    const fallback = (status: RemoteHostAdminResult["status"]): RemoteHostAdminResult => ({ ...binding, status });
-    const unknown = () => fallback(input.action === "inspect" ? "unavailable" : "outcome_unknown");
-    if ((this.deps.platform ?? process.platform) !== "linux" || signal?.aborted) return fallback("unavailable");
+    const fallback = (status: RemoteHostAdminResult["status"], diagnostic: Diagnostic): RemoteHostAdminResult => ({ ...binding, status, diagnostic });
+    const unknown = (diagnostic: Diagnostic) => fallback(input.action === "inspect" ? "unavailable" : "outcome_unknown", diagnostic);
+    if ((this.deps.platform ?? process.platform) !== "linux") return fallback("unavailable", "linux_only");
+    if (signal?.aborted) return fallback("unavailable", "cancelled_before_dispatch");
     try {
       const run = this.deps.run ?? ((request: RemoteHostAdminInput, abort?: AbortSignal) =>
         requestTrustedUnixSocket(SOCKET, JSON.stringify(request), abort));
-      const parsed = remoteHostAdminResultSchema.safeParse(JSON.parse(await run(input, signal)));
-      return parsed.success && validReceipt(input, parsed.data) ? parsed.data : unknown();
+      const response = await run(input, signal);
+      let value: unknown;
+      try { value = JSON.parse(response); } catch { return unknown("invalid_receipt"); }
+      const parsed = remoteHostAdminResultSchema.safeParse(value);
+      if (!parsed.success || !validReceipt(input, parsed.data)) return unknown("invalid_receipt");
+      if (parsed.data.status === "unavailable" || parsed.data.status === "outcome_unknown") {
+        return { ...parsed.data, diagnostic: "broker_reported" };
+      }
+      return parsed.data;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (["ENOENT", "EACCES", "ISSUER_NOT_ENROLLED"].includes(code ?? "")) return fallback("enrollment_required");
-      return unknown();
+      const diagnostic = error instanceof ProtectedSocketError ? error.diagnostic :
+        code === "ENOENT" ? "socket_missing" : code === "EACCES" ? "socket_access_denied" : "transport_unknown";
+      if (diagnostic === "socket_missing") return fallback("enrollment_required", diagnostic);
+      if (diagnostic === "socket_untrusted" || diagnostic === "socket_access_denied") return fallback("blocked", diagnostic);
+      if (diagnostic === "socket_unreachable" || diagnostic === "cancelled_before_dispatch") return fallback("unavailable", diagnostic);
+      if (code === "ISSUER_NOT_ENROLLED") return fallback("enrollment_required", diagnostic);
+      return unknown(diagnostic);
     }
   }
 }

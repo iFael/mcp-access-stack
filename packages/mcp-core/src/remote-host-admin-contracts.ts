@@ -16,6 +16,10 @@ export const remoteHostAdminResultSchema = z.strictObject({
   operation: z.enum(["inventory", "ensure_swap_4g"]),
   status: z.enum(["ready", "succeeded", "blocked", "not_found", "busy", "operation_conflict",
     "enrollment_required", "unavailable", "outcome_unknown"]),
+  diagnostic: z.enum(["linux_only", "cancelled_before_dispatch", "cancelled", "socket_missing",
+    "socket_untrusted", "socket_access_denied", "socket_unreachable", "socket_timeout",
+    "connection_lost", "response_too_large", "invalid_receipt", "broker_reported",
+    "transport_unknown"]).optional(),
   inventory: z.strictObject({
     hostname: z.enum(["mcp-access-stack", "mcp-access-stack-free-2"]),
     memoryBytes: bytes.min(1),
