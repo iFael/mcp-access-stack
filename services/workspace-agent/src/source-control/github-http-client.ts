@@ -164,6 +164,7 @@ export interface GitHubApiClient {
     pullNumber: number,
     context?: OperationContext,
   ): Promise<GitHubPullRequestRecord>;
+  getPullRequestMergeState?(owner: string, repository: string, pullNumber: number, context?: OperationContext): Promise<unknown>;
   findPullRequests(
     owner: string,
     repository: string,
@@ -528,6 +529,23 @@ export class GitHubHttpClient implements GitHubApiClient {
       },
       context,
     );
+  }
+
+  async getPullRequestMergeState(owner: string, repository: string, pullNumber: number,
+    context?: OperationContext): Promise<unknown> {
+    const raw = await performGitHubRequest<unknown>(this.#credentialProvider, this.#fetchImpl, {
+      method: "POST", path: "/graphql", mutation: false,
+      body: {
+        query: "query($owner: String!, $repository: String!, $number: Int!) { repository(owner: $owner, name: $repository) { pullRequest(number: $number) { number state isDraft headRefOid baseRefOid mergeable mergeStateStatus reviewDecision } } }",
+        variables: { owner, repository, number: Number(positiveInteger(pullNumber)) },
+      },
+    }, context);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw unavailableError(false);
+    const response = raw as Record<string, unknown>;
+    if (Array.isArray(response.errors) && response.errors.length > 0)
+      throw new AppError("INVALID_ARGUMENT", "GitHub pull request merge state unavailable.");
+    const data = response.data as { repository?: { pullRequest?: unknown } } | undefined;
+    return data?.repository?.pullRequest;
   }
 
   async markPullRequestReadyForReview(

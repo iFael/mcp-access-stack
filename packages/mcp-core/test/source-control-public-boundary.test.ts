@@ -29,6 +29,7 @@ import {
   githubStartCommitChecksWatchInputSchema,
   githubWaitCommitChecksWatchInputSchema,
   githubGetPullRequestInputSchema,
+  githubPullRequestResultSchema,
   githubGetRepositoryInputSchema,
   githubMergePullRequestInputSchema,
   githubIssueWriteInputSchema,
@@ -39,6 +40,19 @@ import {
 
 const shaA = "a".repeat(40);
 const shaB = "b".repeat(40);
+
+describe("pull request diagnostic result compatibility", () => {
+  const legacy = { number: 7, state: "open", title: "PR", url: "https://github.com/octo/repo/pull/7",
+    headSha: shaA, baseSha: shaB, merged: false };
+  it("accepts the old result without diagnostics and the new additive result", () => {
+    expect(githubPullRequestResultSchema.parse(legacy)).toEqual(legacy);
+    const mergeReadiness = { status: "blocked", mergeable: true, githubState: "BEHIND",
+      aheadBy: 2, behindBy: 1, blockers: ["branch_out_of_date"], limitations: [] };
+    expect(githubPullRequestResultSchema.parse({ ...legacy, mergeReadiness })).toEqual({ ...legacy, mergeReadiness });
+    expect(githubPullRequestResultSchema.safeParse({ ...legacy, mergeReadiness: { ...mergeReadiness, behindBy: -1 } }).success).toBe(false);
+    expect(githubPullRequestResultSchema.safeParse({ ...legacy, mergeReadiness: { ...mergeReadiness, rawProviderResponse: {} } }).success).toBe(false);
+  });
+});
 
 const expectedPublicSourceControlNames = [
   "git_commit",

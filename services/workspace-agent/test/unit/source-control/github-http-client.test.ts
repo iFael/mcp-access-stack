@@ -151,6 +151,22 @@ describe("GitHubHttpClient fixed transport", () => {
       operation_id:op,expected_sha:"a".repeat(40),ci_run_id:"40612230756"});
   });
 
+  it("reads fixed GraphQL merge metadata without a mutation or arbitrary query", async () => {
+    const pullRequest = { number: 7, mergeStateStatus: "BEHIND" };
+    const fetchImpl = jest.fn(async () => jsonResponse({ data: { repository: { pullRequest } } }));
+    const client = new GitHubHttpClient({ credentialProvider, fetchImpl: fetchImpl as typeof fetch });
+    await expect(client.getPullRequestMergeState("octo", "repo", 7)).resolves.toEqual(pullRequest);
+    const { url, init } = requestOf(fetchImpl);
+    expect(url).toBe("https://api.github.com/graphql");
+    expect(init.method).toBe("POST");
+    const body = JSON.parse(String(init.body));
+    expect(body.variables).toEqual({ owner: "octo", repository: "repo", number: 7 });
+    expect(body.query).toMatch(/^query/);
+    expect(body.query).not.toContain("mutation");
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ errors: [{ message: "private detail" }], data: { repository: { pullRequest } } }));
+    await expect(client.getPullRequestMergeState("octo", "repo", 7)).rejects.toThrow("GitHub pull request merge state unavailable.");
+  });
+
   it("marks a PR ready using authenticated bounded GraphQL", async () => {
     const fetchImpl = jest.fn(async () => jsonResponse({
       data: { markPullRequestReadyForReview: { pullRequest: { id: "PR_kwTyped7", number: 7, isDraft: false } } },

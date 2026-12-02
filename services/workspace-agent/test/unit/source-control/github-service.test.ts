@@ -88,7 +88,73 @@ describe("GitHubService read mapping", () => {
       headSha,
       baseSha,
       merged: false,
+      mergeReadiness: { status: "blocked", mergeable: null, blockers: ["draft"], limitations: ["comparison_unavailable", "github_state_unavailable"] },
     });
+  });
+});
+
+describe("GitHubService merge readiness", () => {
+  const input = { workspaceId: "repo", owner: "octo", repository: "repo", pullNumber: 7 };
+  function api(state: Record<string, unknown> = {}, comparison: unknown = { base_commit: { sha: baseSha }, ahead_by: 2, behind_by: 1 }) {
+    return client({
+      getPullRequest: jest.fn(async () => pullRequestRecord({ draft: false, mergeable: true })),
+      getPullRequestMergeState: jest.fn(async () => ({
+        number: 7, state: "OPEN", isDraft: false, headRefOid: headSha, baseRefOid: baseSha,
+        mergeable: "MERGEABLE", mergeStateStatus: "BEHIND", reviewDecision: null, ...state,
+      })),
+      readRepositoryResource: jest.fn(async () => comparison),
+    });
+  }
+  it("reports a confirmed outdated branch and compares immutable SHAs", async () => {
+    const github = api();
+    const result = await new GitHubService(github).getPullRequest(input);
+    expect(result.mergeReadiness).toEqual({
+      status: "blocked", mergeable: true, githubState: "BEHIND", reviewDecision: null,
+      aheadBy: 2, behindBy: 1, blockers: ["branch_out_of_date"], limitations: [],
+    });
+    expect(github.readRepositoryResource).toHaveBeenCalledWith("octo", "repo", ["compare", baseSha + "..." + headSha], { per_page: "1" }, {});
+  });
+  it("distinguishes divergence from a confirmed required update", async () => {
+    const result = await new GitHubService(api({ mergeStateStatus: "CLEAN" })).getPullRequest(input);
+    expect(result.mergeReadiness).toMatchObject({ status: "no_known_blockers", behindBy: 1, blockers: [] });
+  });
+  it.each([
+    ["DIRTY", "CONFLICTING", null, ["merge_conflict"]],
+    ["BLOCKED", "MERGEABLE", "REVIEW_REQUIRED", ["github_reported_block", "review_required"]],
+    ["BLOCKED", "MERGEABLE", "CHANGES_REQUESTED", ["github_reported_block", "changes_requested"]],
+  ])("reports %s without claiming all rules are known", async (mergeStateStatus, mergeable, reviewDecision, blockers) => {
+    const result = await new GitHubService(api({ mergeStateStatus, mergeable, reviewDecision })).getPullRequest(input);
+    expect(result.mergeReadiness).toMatchObject({ status: "blocked", blockers });
+  });
+  it.each(["UNSTABLE", "HAS_HOOKS", "UNKNOWN"])("does not infer readiness from %s", async mergeStateStatus => {
+    const result = await new GitHubService(api({ mergeStateStatus })).getPullRequest(input);
+    expect(result.mergeReadiness).toMatchObject({ status: "unknown", blockers: [] });
+  });
+  it.each([{ headRefOid: mergeSha }, { baseRefOid: mergeSha }, { state: "CLOSED" }, { isDraft: true }])(
+    "does not combine concurrent snapshots (%j)", async override => {
+      const result = await new GitHubService(api(override)).getPullRequest(input);
+      expect(result.mergeReadiness).toEqual({ status: "unknown", mergeable: null, blockers: [], limitations: ["snapshot_changed"] });
+    });
+  it("keeps missing/denied diagnostics explicit without exposing provider text", async () => {
+    const github = api();
+    github.getPullRequestMergeState = jest.fn(async () => { throw new Error("private provider error"); });
+    github.readRepositoryResource = jest.fn(async () => { throw new Error("denied"); });
+    expect((await new GitHubService(github).getPullRequest(input)).mergeReadiness).toEqual({
+      status: "unknown", mergeable: true, blockers: [], limitations: ["comparison_unavailable", "github_state_unavailable"],
+    });
+  });
+  it("rejects comparison for the wrong base or malformed counts", async () => {
+    for (const comparison of [{ base_commit: { sha: mergeSha }, ahead_by: 2, behind_by: 1 }, { base_commit: { sha: baseSha }, ahead_by: -1, behind_by: 1 }]) {
+      expect((await new GitHubService(api({}, comparison)).getPullRequest(input)).mergeReadiness)
+        .toMatchObject({ limitations: ["comparison_unavailable"] });
+    }
+  });
+  it("does not diagnose closed PRs as eligible", async () => {
+    const github = api();
+    github.getPullRequest = jest.fn(async () => pullRequestRecord({ state: "closed" }));
+    expect((await new GitHubService(github).getPullRequest(input)).mergeReadiness)
+      .toEqual({ status: "closed", mergeable: null, blockers: [], limitations: [] });
+    expect(github.getPullRequestMergeState).not.toHaveBeenCalled();
   });
 });
 

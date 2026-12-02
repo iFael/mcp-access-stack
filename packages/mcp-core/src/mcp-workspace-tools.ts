@@ -171,6 +171,7 @@ import {
   sourceControlOperationNameSchema,
   type SourceControlOperationName,
   githubPullRequestOverviewSchema,
+  githubPullRequestMergeReadinessSchema,
 } from "./source-control-contracts.js";
 import type { GitHubChecksWatchExecutor, GitHubExecutor, GitHubExtendedExecutor, GitRepositoryExecutor, GitHubWorkflowExecutor } from "./source-control-executor.js";
 import { AppError as AppErrorClass, asAppError } from "./errors.js";
@@ -2972,6 +2973,7 @@ const mcpGitHubPullRequestResult = z.object({
   baseSha: mcpSourceControlSha,
   merged: z.boolean(),
   overview: githubPullRequestOverviewSchema.optional(),
+  mergeReadiness: githubPullRequestMergeReadinessSchema.optional(),
 }).strict();
 const mcpGitHubCheckStatus = z.enum([
   "queued",
