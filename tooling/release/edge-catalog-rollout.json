@@ -2,9 +2,9 @@
   "worker": "mcp-access-stack",
   "mode": "catalog",
   "origin": "https://mcp-access-stack.rafaeldamasio77.workers.dev",
-  "previousRevision": "c0bdba99a8cc621290137d42cd6fe10f6f09e4ee0d4b83f0ed9c9c92a029ba8e",
+  "previousRevision": "64326965ee66517e7d32f8289be13940261d7af47c2d096ab506facf0201828b",
   "previousToolCount": 145,
-  "targetRevision": "64326965ee66517e7d32f8289be13940261d7af47c2d096ab506facf0201828b",
+  "targetRevision": "476c93f77e3d57269fca56e75c0acd7a31318d610dab67d74a515998ee24c695",
   "targetToolCount": 145,
   "requiredTools": [
     "credential_qualification",
@@ -42,6 +42,7 @@
     "git_remove_worktree",
     "git_detach_worktree",
     "git_stash_paths",
+    "git_push_branch",
     "rename_repository",
     "http_get",
     "mcp_fluxo"
