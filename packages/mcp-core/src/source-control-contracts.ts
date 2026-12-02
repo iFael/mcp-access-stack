@@ -1013,6 +1013,18 @@ export const githubPullRequestOverviewSchema = z
   .strict();
 export type GitHubPullRequestOverview = z.infer<typeof githubPullRequestOverviewSchema>;
 
+export const githubPullRequestMergeReadinessSchema = z.object({
+  status: z.enum(["blocked", "no_known_blockers", "unknown", "closed"]),
+  mergeable: z.boolean().nullable(),
+  githubState: z.enum(["BEHIND", "BLOCKED", "CLEAN", "DIRTY", "DRAFT", "HAS_HOOKS", "UNKNOWN", "UNSTABLE"]).optional(),
+  reviewDecision: z.enum(["APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"]).nullable().optional(),
+  aheadBy: z.number().int().nonnegative().optional(),
+  behindBy: z.number().int().nonnegative().optional(),
+  blockers: z.array(z.enum(["draft", "merge_conflict", "branch_out_of_date", "review_required", "changes_requested", "github_reported_block"])).max(6),
+  limitations: z.array(z.enum(["github_state_unavailable", "comparison_unavailable", "snapshot_changed", "github_processing"])).max(4),
+}).strict();
+export type GitHubPullRequestMergeReadiness = z.infer<typeof githubPullRequestMergeReadinessSchema>;
+
 export const githubPullRequestResultSchema = z
   .object({
     number: z.number().int().positive(),
@@ -1023,6 +1035,7 @@ export const githubPullRequestResultSchema = z
     baseSha: gitShaSchema,
     merged: z.boolean(),
     overview: githubPullRequestOverviewSchema.optional(),
+    mergeReadiness: githubPullRequestMergeReadinessSchema.optional(),
   })
   .strict();
 export type GitHubPullRequestResult = z.infer<typeof githubPullRequestResultSchema>;

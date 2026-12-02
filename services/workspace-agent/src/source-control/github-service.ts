@@ -18,6 +18,8 @@ import {
   githubMergePullRequestResultSchema,
   githubPullRequestResultSchema,
   githubPullRequestOverviewSchema,
+  githubPullRequestMergeReadinessSchema,
+  type GitHubPullRequestMergeReadiness,
   type GitHubPullRequestOverview,
   githubRepositoryResultSchema,
   type GitHubCreatePullRequestInput,
@@ -153,8 +155,64 @@ export class GitHubService implements GitHubExecutor {
       operationContext,
     );
     const pullRequest = mapPullRequest(raw);
-    const overview = await this.readPullRequestOverview(parsed.owner, parsed.repository, raw, pullRequest, operationContext);
-    return overview ? { ...pullRequest, overview } : pullRequest;
+    const [overview, mergeReadiness] = await Promise.all([
+      this.readPullRequestOverview(parsed.owner, parsed.repository, raw, pullRequest, operationContext),
+      this.readPullRequestMergeReadiness(parsed.owner, parsed.repository, raw, pullRequest, operationContext),
+    ]);
+    return { ...pullRequest, ...(overview ? { overview } : {}), mergeReadiness };
+  }
+
+  private async readPullRequestMergeReadiness(owner: string, repository: string, raw: unknown,
+    pr: GitHubPullRequestResult, context: OperationContext): Promise<GitHubPullRequestMergeReadiness> {
+    const result: GitHubPullRequestMergeReadiness = {
+      status: pr.state === "closed" ? "closed" : "unknown",
+      mergeable: null, blockers: [], limitations: [],
+    };
+    if (pr.state === "closed") return result;
+
+    const record = readObject(raw);
+    if (record.draft === true) result.blockers.push("draft");
+    if (typeof record.mergeable === "boolean") result.mergeable = record.mergeable;
+    const [mergeState, comparison] = await Promise.all([
+      this.client.getPullRequestMergeState?.(owner, repository, pr.number, context).catch(() => undefined),
+      this.client.readRepositoryResource?.(owner, repository,
+        ["compare", `${pr.baseSha}...${pr.headSha}`], { per_page: "1" }, context).catch(() => undefined),
+    ]);
+    const compare = comparison && typeof comparison === "object" ? comparison as Record<string, unknown> : {};
+    const baseCommit = compare.base_commit as { sha?: unknown } | undefined;
+    if (baseCommit?.sha === pr.baseSha &&
+        typeof compare.ahead_by === "number" && Number.isSafeInteger(compare.ahead_by) && compare.ahead_by >= 0 &&
+        typeof compare.behind_by === "number" && Number.isSafeInteger(compare.behind_by) && compare.behind_by >= 0) {
+      result.aheadBy = compare.ahead_by;
+      result.behindBy = compare.behind_by;
+    } else result.limitations.push("comparison_unavailable");
+
+    if (!mergeState || typeof mergeState !== "object" || Array.isArray(mergeState)) {
+      result.limitations.push("github_state_unavailable");
+    } else {
+      const state = mergeState as Record<string, unknown>;
+      if (state.number !== pr.number || state.headRefOid !== pr.headSha || state.baseRefOid !== pr.baseSha ||
+          state.state !== "OPEN" || state.isDraft !== record.draft) {
+        // The sources describe different snapshots. Do not combine their verdicts.
+        return { status: "unknown", mergeable: null, blockers: [], limitations: ["snapshot_changed"] };
+      }
+      const parsedState = githubPullRequestMergeReadinessSchema.shape.githubState.safeParse(state.mergeStateStatus);
+      const parsedReview = githubPullRequestMergeReadinessSchema.shape.reviewDecision.safeParse(state.reviewDecision);
+      if (parsedState.success && parsedState.data !== undefined) result.githubState = parsedState.data;
+      else result.limitations.push("github_state_unavailable");
+      if (parsedReview.success && parsedReview.data !== undefined) result.reviewDecision = parsedReview.data;
+      result.mergeable = state.mergeable === "MERGEABLE" ? true : state.mergeable === "CONFLICTING" ? false : null;
+      if (result.githubState === "UNKNOWN" || result.mergeable === null) result.limitations.push("github_processing");
+      if (result.githubState === "BEHIND") result.blockers.push("branch_out_of_date");
+      if (result.githubState === "BLOCKED") result.blockers.push("github_reported_block");
+      if (result.reviewDecision === "REVIEW_REQUIRED") result.blockers.push("review_required");
+      if (result.reviewDecision === "CHANGES_REQUESTED") result.blockers.push("changes_requested");
+      if (result.githubState === "DRAFT" && !result.blockers.includes("draft")) result.blockers.push("draft");
+    }
+    if (result.mergeable === false || result.githubState === "DIRTY") result.blockers.push("merge_conflict");
+    result.status = result.blockers.length ? "blocked"
+      : result.githubState === "CLEAN" && result.mergeable === true ? "no_known_blockers" : "unknown";
+    return githubPullRequestMergeReadinessSchema.parse(result);
   }
 
   // What the pull request card in the chat shows. Best effort: the pull
