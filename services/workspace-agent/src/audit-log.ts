@@ -214,7 +214,7 @@ function elapsedMs(startedAt: number): number {
   return Math.max(0, Math.round((performance.now() - startedAt) * 1000) / 1000);
 }
 
-function getDataDirectory(): string {
+export function getDataDirectory(): string {
   if (process.env.VS_CODE_GPT_DATA_DIR) {
     return path.resolve(process.env.VS_CODE_GPT_DATA_DIR);
   }

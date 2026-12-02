@@ -368,7 +368,9 @@ export function formatInspectGitText(result: z.infer<typeof inspectGitResultSche
     `Diff mode: ${result.diffMode}`,
     result.status.length > 0
       ? `Status:\n${result.status.map((entry) => `${entry.indexStatus}${entry.workTreeStatus} ${entry.path}`).join("\n")}`
-      : "Status: clean",
+      : result.repositoryDirty === true
+        ? "Status: no visible changes; repository is dirty (changes outside the authorized view or filters)."
+        : result.repositoryDirty === false ? "Status: clean" : "Status: no visible changes",
   ];
   if (result.staged) {
     sections.push(`Staged:\n${result.staged}`);
@@ -3201,7 +3203,7 @@ const sourceControlMcpSchemas = {
     }),
   },
   git_push_branch: {
-    input: z.object({ workspaceId: mcpSourceControlWorkspaceId, root: mcpSourceControlRoot.optional(), branch: mcpSourceControlBranch, expectedLocalSha: mcpSourceControlSha, remote: z.string().min(1).max(255).optional(), expectedRemoteSha: mcpSourceControlSha.optional(), rebaseOntoMainSha: mcpSourceControlSha.optional().describe("Explicitly rebase the clean, checked-out divergent feature branch onto this exact origin/main SHA before publishing with an exact remote-head lease. Requires expectedRemoteSha equal to expectedLocalSha."), confirmationId: mcpSourceControlConfirmationId.optional() }).strict(),
+    input: z.object({ workspaceId: mcpSourceControlWorkspaceId, root: mcpSourceControlRoot.optional(), branch: mcpSourceControlBranch, expectedLocalSha: mcpSourceControlSha, remote: z.string().min(1).max(255).optional(), expectedRemoteSha: mcpSourceControlSha.optional(), rebaseOntoMainSha: mcpSourceControlSha.optional().describe("Explicitly rebase the clean, checked-out divergent feature branch onto this exact origin/main SHA before publishing with an exact remote-head lease. Requires expectedRemoteSha equal to expectedLocalSha."), rebaseOnto: z.object({ branch: mcpSourceControlBranch, sha: mcpSourceControlSha }).strict().optional().describe("Explicit exact origin base branch and SHA (for example dev or main); mutually exclusive with rebaseOntoMainSha. Requires a distinct feature branch and matching expectedLocalSha/expectedRemoteSha."), confirmationId: mcpSourceControlConfirmationId.optional() }).strict(),
     output: z.object({
       status: z.enum(["confirmation_required", "completed"]),
       ...mcpSourceControlConfirmationFields,
@@ -3912,7 +3914,7 @@ export function registerSourceControlTools(
       "git_push_branch",
       {
         title: "Push Git branch",
-        description: "Pushes one explicit non-main branch normally without force. Optional rebaseOntoMainSha performs a native linear rebase of the clean checked-out divergent branch onto the exact origin/main commit, then publishes only that branch with an exact expected-head lease. No generic force, no automatic conflict resolution, no main mutation. Ambiguous outcomes require reconciliation; watch CI on the returned remoteSha.",
+        description: "Pushes one explicit non-protected feature branch normally without force. Optional rebaseOnto identifies the exact origin base branch and SHA; legacy rebaseOntoMainSha selects main. Native linear rebase requires a clean checked-out divergent feature and publishes only that feature with an exact expected-head lease. No generic force, no automatic conflict resolution, no base mutation. Ambiguous outcomes require reconciliation; watch CI on the returned remoteSha.",
         inputSchema: sourceControlMcpSchemas.git_push_branch.input,
         outputSchema: sourceControlMcpSchemas.git_push_branch.output,
         annotations: sourceControlAnnotations.git_push_branch,

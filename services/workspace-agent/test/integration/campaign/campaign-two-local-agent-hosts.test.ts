@@ -1,4 +1,7 @@
-import { fork, type ChildProcess } from "node:child_process";
+import { execFile, fork, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "@jest/globals";
@@ -27,7 +30,11 @@ afterEach(async()=>{
 type ChildMsg={kind:"ready"|"executing"|"result"|"error";pid:number;status?:string;detail?:string;operationId?:string};
 function host(policyPath:string,stateDirectory:string,campaignId:string,native?:{head:string;index:string}){
   const child=fork(script,[policyPath,stateDirectory,campaignId,...(native?[native.head,native.index]:[])],{
-    execArgv:["--import","tsx","--import",resolver],
+    // CI builds both workspaces. Exercise the actual compiled agent, using
+    // Node 26 native type stripping for the small test harness only.
+    execArgv:["--import",resolver],
+    env:{...process.env,VS_CODE_GPT_DATA_DIR:path.join(stateDirectory,"audit"),
+      VS_CODE_GPT_BACKGROUND_TASKS_DIR:path.join(stateDirectory,"background-tasks")},
     stdio:["ignore","pipe","pipe","ipc"],
   });
   children.push(child);
@@ -69,6 +76,53 @@ describe("two isolated LocalAgent processes with the worktree-only shared build"
   it("passes a file URL to Node preload on every platform",()=>{
     expect(new URL(resolver).protocol).toBe("file:");
   });
+  it("serializes receipt migration against another live OS process and preserves replay on rollback", async () => {
+    fixture = await createFixture({profile:"full-repo-write"});
+    const stateRoot = path.join(fixture.basePath, "receipt-state");
+    const identity = {
+      workspaceId:"test", operation:"git_commit" as const, targetResource:"git:test:.",
+      canonicalArgumentsDigest:"a".repeat(64), idempotencyKey:"cross-process-transition",
+    };
+    let entered!: () => void;
+    let release!: () => void;
+    const writing = new Promise<void>(resolve => { entered = resolve; });
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const bridge = new FileMutationReceiptStore(fixture.workspacePath, {
+      workspaceId:"test", stateRoot, activateExternal:false,
+      fileOperations:{
+        ensureDirectory: async dir => { await mkdir(dir, {recursive:true}); },
+        readText: async file => {
+          try { return await readFile(file,"utf8"); }
+          catch(error) { if((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+        },
+        writeText: async (file, content) => { entered(); await hold; await writeFile(file,content,{flag:"wx"}); },
+        rename: async (from,to) => { await rename(from,to); },
+        remove: async file => { await rm(file,{force:true}); },
+      },
+    });
+    const pending = bridge.reserve(identity);
+    const moduleUrl = new URL("../../../dist/source-control/file-mutation-receipt-store.js",import.meta.url).href;
+    const childScript = [
+      'const [moduleUrl,root,stateRoot,identity]=process.argv.slice(1);',
+      'const {FileMutationReceiptStore}=await import(moduleUrl);',
+      'const store=new FileMutationReceiptStore(root,{workspaceId:"test",stateRoot,activateExternal:true});',
+      'try { console.log(JSON.stringify({disposition:(await store.reserve(JSON.parse(identity))).disposition})); }',
+      'catch(error) { console.log(JSON.stringify({code:error.code})); }',
+    ].join("\n");
+    const runChild = async () => JSON.parse((await promisify(execFile)(process.execPath,[
+      "--import",resolver,"--input-type=module","-e",childScript,moduleUrl,fixture!.workspacePath,stateRoot,JSON.stringify(identity),
+    ],{timeout:10000})).stdout);
+    try {
+      await writing;
+      expect(await runChild()).toEqual({code:"SOURCE_CONTROL_RECONCILIATION_REQUIRED"});
+    } finally { release(); }
+    expect(await pending).toMatchObject({disposition:"execute"});
+    await bridge.markExecuting(identity);
+    await bridge.markCompleted(identity,{commitSha:"b".repeat(40)});
+    expect(await runChild()).toEqual({disposition:"replay_completed"});
+    expect(await bridge.reserve(identity)).toMatchObject({disposition:"replay_completed"});
+  },30000);
+
   it("blocks the second complete host before dispatch and admits it only after verified release",async()=>{
     fixture=await createFixture({profile:"full-repo-readonly"});
     const ledger=new DelegatedCampaignLedger(fixture.basePath,ownerScope);
@@ -79,9 +133,12 @@ describe("two isolated LocalAgent processes with the worktree-only shared build"
         expectedState:"head:"+"a".repeat(40),
         argumentsDigest:createHash("sha256").update("synthetic-typed-write").digest("hex")}],
     });
+    // Start the two full agents sequentially on constrained hosts; both are
+    // alive before testing concurrent dispatch and durable ownership.
     const a=host(fixture.policyPath,fixture.basePath,ids[0]!);
+    const readyA=await a.next("ready");
     const b=host(fixture.policyPath,fixture.basePath,ids[1]!);
-    const [readyA,readyB]=await Promise.all([a.next("ready"),b.next("ready")]);
+    const readyB=await b.next("ready");
     expect(readyA.pid).not.toBe(readyB.pid);
 
     a.send("start");
@@ -129,7 +186,7 @@ describe("two isolated LocalAgent processes with the worktree-only shared build"
     }]);
     const agent=await LocalAgent.create(fixture.policyPath);
     const bound=bindGitCommit({
-      agent, nativeReceiptStore:new FileMutationReceiptStore(fixture.workspacePath),
+      agent, nativeReceiptStore:new FileMutationReceiptStore(fixture.workspacePath, { workspaceId: "test" }),
       expectedBranch:"feature/delegated",
       input:{
         workspaceId:"test",root:".",message:"Native OS campaign commit",
@@ -143,8 +200,9 @@ describe("two isolated LocalAgent processes with the worktree-only shared build"
       authorizedActions:["commit"],tasks:[{id:"write",dependsOn:[],...bound.definition}],
     });
     const a=host(fixture.policyPath,fixture.basePath,ids[0]!,{head,index});
+    const readyA=await a.next("ready");
     const b=host(fixture.policyPath,fixture.basePath,ids[1]!,{head,index});
-    const [readyA,readyB]=await Promise.all([a.next("ready"),b.next("ready")]);
+    const readyB=await b.next("ready");
     expect(readyA.pid).not.toBe(readyB.pid);
     a.send("start");
     const armedA=await a.next("executing");
@@ -188,8 +246,9 @@ describe("two isolated LocalAgent processes with the worktree-only shared build"
         argumentsDigest:createHash("sha256").update("synthetic-typed-write").digest("hex")}],
     });
     const a=host(fixture.policyPath,fixture.basePath,ids[0]!);
+    await a.next("ready");
     const b=host(fixture.policyPath,fixture.basePath,ids[1]!);
-    await Promise.all([a.next("ready"),b.next("ready")]);
+    await b.next("ready");
     a.send("start");
     const executingA=await a.next("executing");
     const exited=new Promise<void>((resolve,reject)=>{

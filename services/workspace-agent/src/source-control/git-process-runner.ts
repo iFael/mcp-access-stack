@@ -113,6 +113,7 @@ export interface GitProcessExecutor {
   attachRebasedBranch(cwd: string, branch: string, oldSha: string, newSha: string, signal?: AbortSignal): Promise<void>;
   pushRebasedBranch(cwd: string, branch: string, oldSha: string, newSha: string, signal?: AbortSignal): Promise<void>;
   remoteUrl(cwd: string, signal?: AbortSignal): Promise<string>;
+  remoteUrls(cwd: string, remote: string, signal?: AbortSignal): Promise<{ fetch: string[]; push: string[] }>;
 }
 
 interface HardenedGitProcessRunnerOptions {
@@ -514,6 +515,14 @@ export class HardenedGitProcessRunner implements GitProcessExecutor {
       "origin", `${newSha}:${ref}`,
     ]), signal, undefined, true);
     if (result.code !== 0) throw ambiguousMutationError(result.diagnostic);
+  }
+
+  async remoteUrls(cwd: string, remote: string, signal?: AbortSignal): Promise<{ fetch: string[]; push: string[] }> {
+    const names = (await this.invokeSuccess(cwd, ["remote"], signal)).trim().split(/\r?\n/u);
+    if (!names.includes(remote)) return { fetch: [], push: [] };
+    const urls = async (push: boolean) => (await this.invokeSuccess(cwd,
+      ["remote", "get-url", ...(push ? ["--push"] : []), "--all", remote], signal)).trim().split(/\r?\n/u);
+    return { fetch: await urls(false), push: await urls(true) };
   }
 
   async remoteUrl(cwd: string, signal?: AbortSignal): Promise<string> {

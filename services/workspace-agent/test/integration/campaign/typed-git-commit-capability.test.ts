@@ -33,7 +33,7 @@ async function prepare(capabilities:string[], persistent = false) {
     sourceControl:{capabilities,accountOwners:[],additionalRepositories:[]},
   }]);
   const store = persistent
-    ? new FileMutationReceiptStore(fixture.workspacePath)
+    ? new FileMutationReceiptStore(fixture.workspacePath, { workspaceId: "test" })
     : new InMemoryMutationReceiptStore();
   const agent=await LocalAgent.create(fixture.policyPath,
     persistent ? {} : {mutationReceiptStore:store});
@@ -85,7 +85,7 @@ describe("delegated Git commit through real LocalAgent and native receipt",()=>{
     expect(observation.state).toBe("succeeded");
     const actual=git(fixture!.workspacePath,["rev-parse","HEAD"]).trim();
     expect(actual).not.toBe(oldHead);
-    expect((await new FileMutationReceiptStore(fixture!.workspacePath).get(
+    expect((await new FileMutationReceiptStore(fixture!.workspacePath, { workspaceId: "test" }).get(
       `campaign:${campaignId}:${claimed.operationId}`,
     ))?.state).toBe("completed");
 
@@ -100,7 +100,7 @@ describe("delegated Git commit through real LocalAgent and native receipt",()=>{
     };
     const recovered=bindGitCommit({
       agent:defensiveAgent as unknown as Parameters<typeof bindGitCommit>[0]["agent"],
-      nativeReceiptStore:new FileMutationReceiptStore(fixture!.workspacePath),
+      nativeReceiptStore:new FileMutationReceiptStore(fixture!.workspacePath, { workspaceId: "test" }),
       input:{
         workspaceId:"test",root:".",message:"Typed delegated commit",
         expectedHeadSha:oldHead,expectedIndexTreeSha:indexSha,

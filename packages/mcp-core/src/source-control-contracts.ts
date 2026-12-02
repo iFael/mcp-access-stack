@@ -536,12 +536,24 @@ export const gitPushBranchInputSchema = z
     remote: gitRemoteSchema.default("origin"),
     expectedRemoteSha: gitShaSchema.optional(),
     rebaseOntoMainSha: gitShaSchema.optional(),
+    rebaseOnto: z.object({
+      branch: gitBranchSchema.refine((branch) => branch.toLowerCase() !== "head"),
+      sha: gitShaSchema,
+    }).strict().optional(),
     confirmationId: confirmationIdSchema.optional(),
   })
   .strict()
-  .refine((value) => value.rebaseOntoMainSha === undefined ||
-    (value.remote === "origin" && value.expectedRemoteSha === value.expectedLocalSha),
-    "Rebase requires origin and matching exact local and remote branch heads.");
+  .refine((value) => value.rebaseOntoMainSha === undefined || value.rebaseOnto === undefined,
+    "Specify only one rebase base.")
+  .refine((value) => {
+    const baseBranch = value.rebaseOnto?.branch ?? (value.rebaseOntoMainSha === undefined ? undefined : "main");
+    return baseBranch === undefined || (
+      value.remote === "origin" &&
+      value.expectedRemoteSha === value.expectedLocalSha &&
+      value.branch.toLowerCase() !== baseBranch.toLowerCase() &&
+      value.branch.toLowerCase() !== "head"
+    );
+  }, "Rebase requires distinct feature/base branches, origin and matching exact local and remote branch heads.");
 export type GitPushBranchInput = z.input<typeof gitPushBranchInputSchema>;
 
 const gitPushConfirmationRequiredSchema = sourceControlConfirmationRequiredSchema.extend({

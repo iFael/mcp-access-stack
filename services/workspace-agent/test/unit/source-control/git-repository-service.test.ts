@@ -58,6 +58,51 @@ function currentBranch(): string {
   return git(fixture!.workspacePath, ["rev-parse", "--abbrev-ref", "HEAD"]).trim();
 }
 
+describe("GitRepositoryService remote branch protection", () => {
+  it("rejects direct commit and both push modes for a remotely protected dev branch", async () => {
+    const { headSha } = await setupRepository({ branch: "dev" });
+    const root = fixture!.workspacePath;
+    git(root, ["remote", "add", "origin", "https://github.com/octo/repo.git"]);
+    await writePolicy(fixture!.policyPath, [{
+      ...makeWorkspacePolicy(root, { profile: "full-repo-write" }),
+      sourceControl: { capabilities: ["git.commit.write", "git.remote.push", "github.repository.read"], accountOwners: [], additionalRepositories: [] },
+    }]);
+    const read = jest.fn(async () => ({ exists: true, protected: true }));
+    const service = await GitRepositoryService.create(await WorkspaceRegistry.load(fixture!.policyPath), read);
+    await expect(service.commit({ workspaceId: "test", message: "blocked", expectedHeadSha: headSha, expectedIndexTreeSha: writeTree() }))
+      .rejects.toMatchObject({ code: "GIT_PROTECTED_BRANCH" });
+    for (const rebase of [undefined, { branch: "main", sha: "a".repeat(40) }]) {
+      await expect(service.pushBranch({
+        workspaceId: "test", branch: "dev", expectedLocalSha: headSha, expectedRemoteSha: headSha,
+        ...(rebase === undefined ? {} : { rebaseOnto: rebase }),
+      })).rejects.toMatchObject({ code: "GIT_PROTECTED_BRANCH" });
+    }
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read).toHaveBeenCalledWith("octo", "repo", "dev", expect.any(Object));
+    expect(head()).toBe(headSha);
+  });
+
+  it("allows a verified unprotected feature and rejects protection reads without workspace authorization", async () => {
+    const { headSha } = await setupRepository({ branch: "feature/task" });
+    const root = fixture!.workspacePath;
+    git(root, ["remote", "add", "origin", "https://github.com/octo/repo.git"]);
+    await writeWorkspaceFile(root, "change.txt", "change");
+    git(root, ["add", "change.txt"]);
+    const read = jest.fn(async () => ({ exists: true, protected: false }));
+    const input = { workspaceId: "test", message: "feature/task", expectedHeadSha: headSha, expectedIndexTreeSha: writeTree() };
+    const denied = await GitRepositoryService.create(await WorkspaceRegistry.load(fixture!.policyPath), read);
+    await expect(denied.commit(input)).rejects.toMatchObject({ code: "SOURCE_CONTROL_CAPABILITY_DENIED" });
+    expect(read).not.toHaveBeenCalled();
+    await writePolicy(fixture!.policyPath, [{
+      ...makeWorkspacePolicy(root, { profile: "full-repo-write" }),
+      sourceControl: { capabilities: ["git.commit.write", "github.repository.read"], accountOwners: [], additionalRepositories: [] },
+    }]);
+    const service = await GitRepositoryService.create(await WorkspaceRegistry.load(fixture!.policyPath), read);
+    await expect(service.commit(input)).resolves.toMatchObject({ branch: "feature/task" });
+    expect(head()).not.toBe(headSha);
+  });
+});
+
 describe("GitRepositoryService repository isolation", () => {
   it("fails closed when the selected workspace is nested inside a larger Git worktree", async () => {
     fixture = await createFixture({ profile: "full-repo-write" });
@@ -1081,6 +1126,26 @@ describe("GitRepositoryService push", () => {
     expect(await readFile(path.join(root, "main.txt"), "utf8")).toBe("main\n");
     expect(await readFile(path.join(root, "cache/keep.txt"), "utf8")).toBe("keep\n");
     expect(git(root, ["status", "--porcelain"]).trim()).toBe("");
+  }, 30_000);
+
+  it("rebases onto the exact dev base without modifying main or dev", async () => {
+    const { service, root, remoteRoot, oldSha, baseSha, input } = await setupDivergence();
+    git(root, ["branch", "dev", baseSha]);
+    git(root, ["push", "origin", "dev"]);
+    git(root, ["checkout", "main"]);
+    git(root, ["commit", "--allow-empty", "-m", "main only"]);
+    git(root, ["push", "origin", "main"]);
+    git(root, ["checkout", "feature/rebase"]);
+    const mainSha = git(remoteRoot, ["rev-parse", "refs/heads/main"]).trim();
+    expect(mainSha).not.toBe(baseSha);
+    const { rebaseOntoMainSha: _legacy, ...explicit } = input;
+    await expect(service.pushBranch({ ...explicit, rebaseOnto: { branch: "dev", sha: mainSha } })).rejects.toMatchObject({ code: "GIT_REMOTE_CHANGED" });
+    const result = await service.pushBranch({ ...explicit, rebaseOnto: { branch: "dev", sha: baseSha } });
+    expect(result).toMatchObject({ status: "completed", rebase: { previousHeadSha: oldSha, baseSha, replayedCommits: 2 } });
+    expect(git(root, ["rev-parse", "HEAD~2"]).trim()).toBe(baseSha);
+    expect(git(remoteRoot, ["rev-parse", "refs/heads/main"]).trim()).toBe(mainSha);
+    expect(git(remoteRoot, ["rev-parse", "refs/heads/dev"]).trim()).toBe(baseSha);
+    expect(git(remoteRoot, ["rev-parse", "refs/heads/feature/rebase"]).trim()).toBe(head());
   }, 30_000);
 
   it("rejects stale base, stale feature and dirty checkout without changing either remote ref", async () => {

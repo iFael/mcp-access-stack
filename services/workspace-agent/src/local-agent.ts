@@ -160,7 +160,6 @@ import {
   githubMergePullRequestInputSchema,
   githubMergePullRequestResultSchema,
   githubPullRequestResultSchema,
-  githubRepositoryFullNameSchema,
   githubRepositoryResultSchema,
   type GitCommitInput,
   type GitCommitResult,
@@ -277,7 +276,7 @@ import {
 } from "./campaign/trusted-campaign-enrollment-catalog.js";
 import { FileMutationReceiptStore } from "./source-control/file-mutation-receipt-store.js";
 import { GhCliUserCredentialProvider } from "./source-control/gh-cli-user-credential-provider.js";
-import { GitHubHttpClient, type GitHubWorkflowApiClient } from "./source-control/github-http-client.js";
+import { GitHubHttpClient, parseGitHubRepositoryOrigin, type GitHubWorkflowApiClient } from "./source-control/github-http-client.js";
 import { GitHubReleaseWorkflowOperation } from "./source-control/github-release-workflow-operation.js";
 import { GitHubCiRerun } from "./source-control/github-ci-rerun.js";
 import {inspectGitHubPublicReleaseAssets,
@@ -327,6 +326,8 @@ export interface LocalAgentOptions {
   commandConfirmationRegistry?: CommandConfirmationRegistry;
   typedConfirmationRegistry?: TypedConfirmationRegistry;
   mutationReceiptStore?: MutationReceiptStore;
+  /** Host-owned persistent directory, shared by active and handover runtimes. */
+  mutationReceiptStateRoot?: string;
   elevationBroker?: ElevationBroker;
   /** Host-owned control capability: absent unless explicitly enrolled. */
   oracleControl?: OracleControlCallerBinding;
@@ -359,6 +360,7 @@ export class LocalAgent {
   private readonly httpGetter: (input: HttpGetInput, context: OperationContext) => Promise<HttpGetResult>;
   private readonly typedConfirmationRegistry: TypedConfirmationRegistry;
   private readonly injectedMutationReceiptStore: MutationReceiptStore | undefined;
+  private readonly mutationReceiptStateRoot: string | undefined;
   private readonly mutationReceiptStores = new Map<string, MutationReceiptStore>();
   private gitRepositoryServicePromise: Promise<GitRepositoryService> | undefined;
   private gitHubExecutorPromise: Promise<GitHubExecutor> | undefined;
@@ -381,6 +383,7 @@ export class LocalAgent {
     this.injectedWorkflowClient = options.workflowClient;
     this.typedConfirmationRegistry = options.typedConfirmationRegistry ?? new TypedConfirmationRegistry();
     this.injectedMutationReceiptStore = options.mutationReceiptStore;
+    this.mutationReceiptStateRoot = options.mutationReceiptStateRoot;
     this.backgroundTaskManager = new BackgroundTaskManager({
       stateDirectory: resolveBackgroundTaskStateDirectory(),
       ...(options.onBackgroundTaskFinished === undefined
@@ -1518,7 +1521,7 @@ export class LocalAgent {
           metadata,
           beforeReceipt: async () => {
             const branch = await this.currentGitBranch(workspace, root, activeContext.signal);
-            assertTypedGitBranchMutationAllowed({ operation: "git_commit", currentBranch: branch });
+            assertTypedGitBranchMutationAllowed({ operation: "git_commit", currentBranch: branch, protectedBranches: workspace.sourceControl?.protectedBranches });
           },
           resultSchema: gitCommitResultSchema,
           backend: async () => (await this.getGitRepositoryExecutor()).commit(parsed, activeContext),
@@ -1632,8 +1635,8 @@ export class LocalAgent {
           context: activeContext,
           metadata,
           beforeReceipt: () => {
-            assertTypedGitBranchMutationAllowed({ operation: "git_push_branch", branch: parsed.branch });
-            if (parsed.rebaseOntoMainSha !== undefined) {
+            assertTypedGitBranchMutationAllowed({ operation: "git_push_branch", branch: parsed.branch, protectedBranches: workspace.sourceControl?.protectedBranches });
+            if (parsed.rebaseOntoMainSha !== undefined || parsed.rebaseOnto !== undefined) {
               for (const capability of ["git.branch.write", "git.commit.write", "git.merge.write"] as const) {
                 assertSourceControlCapability({ policy: workspace, capability, mutation: true });
               }
@@ -2559,7 +2562,11 @@ export class LocalAgent {
     }
     const existing = this.mutationReceiptStores.get(workspace.id);
     if (existing !== undefined) return existing;
-    const store = new FileMutationReceiptStore(workspace.rootPath);
+    const store = new FileMutationReceiptStore(workspace.canonicalRootPath, {
+      workspaceId: workspace.id,
+      aggregate: workspace.workspaceKind === "aggregate",
+      ...(this.mutationReceiptStateRoot === undefined ? {} : { stateRoot: this.mutationReceiptStateRoot }),
+    });
     this.mutationReceiptStores.set(workspace.id, store);
     return store;
   }
@@ -2704,47 +2711,7 @@ function readConfirmationId(input: unknown): string | undefined {
   return undefined;
 }
 
-function parseGitHubRepositoryOrigin(origin: string): string | undefined {
-  const value = origin.trim();
-  if (value.length === 0 || value.includes("?") || value.includes("#")) {
-    return undefined;
-  }
 
-  const scp = /^git@github\.com:([^/]+)\/([^/]+)$/iu.exec(value);
-  if (scp !== null) {
-    return parseGitHubOwnerRepository(scp[1], scp[2]);
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    return undefined;
-  }
-  if (
-    (parsed.protocol !== "https:" && parsed.protocol !== "ssh:") ||
-    parsed.hostname.toLocaleLowerCase("en-US") !== "github.com" ||
-    parsed.search.length > 0 ||
-    parsed.hash.length > 0
-  ) {
-    return undefined;
-  }
-  const segments = parsed.pathname.split("/").filter(Boolean);
-  if (segments.length !== 2) return undefined;
-  return parseGitHubOwnerRepository(segments[0], segments[1]);
-}
-
-function parseGitHubOwnerRepository(
-  owner: string | undefined,
-  rawRepository: string | undefined,
-): string | undefined {
-  if (owner === undefined || rawRepository === undefined) return undefined;
-  const repository = rawRepository.toLocaleLowerCase("en-US").endsWith(".git")
-    ? rawRepository.slice(0, -4)
-    : rawRepository;
-  const fullName = `${owner}/${repository}`;
-  return githubRepositoryFullNameSchema.safeParse(fullName).success ? fullName : undefined;
-}
 function resolveBackgroundTaskStateDirectory(): string {
   const explicit = process.env.VS_CODE_GPT_BACKGROUND_TASKS_DIR?.trim();
   if (explicit) return path.resolve(explicit);
