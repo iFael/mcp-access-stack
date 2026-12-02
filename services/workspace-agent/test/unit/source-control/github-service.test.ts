@@ -95,11 +95,15 @@ describe("GitHubService read mapping", () => {
 
 describe("GitHubService merge readiness", () => {
   const input = { workspaceId: "repo", owner: "octo", repository: "repo", pullNumber: 7 };
-  function api(state: Record<string, unknown> = {}, comparison: unknown = { base_commit: { sha: baseSha }, ahead_by: 2, behind_by: 1 }) {
+  const currentBaseSha = "d".repeat(40);
+  function api(state: Record<string, unknown> = {}, comparison: unknown = { base_commit: { sha: currentBaseSha }, ahead_by: 2, behind_by: 1 }) {
     return client({
-      getPullRequest: jest.fn(async () => pullRequestRecord({ draft: false, mergeable: true })),
+      getPullRequest: jest.fn(async () => pullRequestRecord({ draft: false, mergeable: true,
+        base: { sha: baseSha, ref: "release/next" }, head: { sha: headSha, ref: "feat/x" } })),
       getPullRequestMergeState: jest.fn(async () => ({
         number: 7, state: "OPEN", isDraft: false, headRefOid: headSha, baseRefOid: baseSha,
+        baseRef: { name: "release/next", target: { oid: currentBaseSha } },
+        headRef: { name: "feat/x", target: { oid: headSha } },
         mergeable: "MERGEABLE", mergeStateStatus: "BEHIND", reviewDecision: null, ...state,
       })),
       readRepositoryResource: jest.fn(async () => comparison),
@@ -110,9 +114,11 @@ describe("GitHubService merge readiness", () => {
     const result = await new GitHubService(github).getPullRequest(input);
     expect(result.mergeReadiness).toEqual({
       status: "blocked", mergeable: true, githubState: "BEHIND", reviewDecision: null,
-      aheadBy: 2, behindBy: 1, blockers: ["branch_out_of_date"], limitations: [],
+      comparisonBaseSha: currentBaseSha, aheadBy: 2, behindBy: 1, blockers: ["branch_out_of_date"], limitations: [],
     });
-    expect(github.readRepositoryResource).toHaveBeenCalledWith("octo", "repo", ["compare", baseSha + "..." + headSha], { per_page: "1" }, {});
+    expect(result.baseSha).toBe(baseSha);
+    expect(github.readRepositoryResource).toHaveBeenCalledWith("octo", "repo", ["compare", currentBaseSha + "..." + headSha], { per_page: "1" }, {});
+    expect(github.getPullRequestMergeState).toHaveBeenCalledTimes(2);
   });
   it("distinguishes divergence from a confirmed required update", async () => {
     const result = await new GitHubService(api({ mergeStateStatus: "CLEAN" })).getPullRequest(input);
@@ -144,10 +150,44 @@ describe("GitHubService merge readiness", () => {
     });
   });
   it("rejects comparison for the wrong base or malformed counts", async () => {
-    for (const comparison of [{ base_commit: { sha: mergeSha }, ahead_by: 2, behind_by: 1 }, { base_commit: { sha: baseSha }, ahead_by: -1, behind_by: 1 }]) {
+    for (const comparison of [{ base_commit: { sha: mergeSha }, ahead_by: 2, behind_by: 1 }, { base_commit: { sha: currentBaseSha }, ahead_by: -1, behind_by: 1 }]) {
       expect((await new GitHubService(api({}, comparison)).getPullRequest(input)).mergeReadiness)
         .toMatchObject({ limitations: ["comparison_unavailable"] });
     }
+  });
+  it.each([null, { name: "wrong", target: { oid: currentBaseSha } }, { name: "release/next", target: { oid: "invalid" } }])(
+    "omits comparison when the current destination ref is unavailable (%j)", async baseRef => {
+      const github = api({ baseRef });
+      const result = await new GitHubService(github).getPullRequest(input);
+      expect(result.mergeReadiness).toMatchObject({ status: "blocked", limitations: ["comparison_unavailable"] });
+      expect(result.mergeReadiness?.behindBy).toBeUndefined();
+      expect(github.readRepositoryResource).not.toHaveBeenCalledWith("octo", "repo", ["compare", baseSha + "..." + headSha], { per_page: "1" }, {});
+    });
+  it("omits contradictory BEHIND counts", async () => {
+    const result = await new GitHubService(api({}, { base_commit: { sha: currentBaseSha }, ahead_by: 1, behind_by: 0 })).getPullRequest(input);
+    expect(result.mergeReadiness).toMatchObject({ status: "blocked", limitations: ["comparison_unavailable"] });
+    expect(result.mergeReadiness?.behindBy).toBeUndefined();
+    expect(result.mergeReadiness?.comparisonBaseSha).toBeUndefined();
+  });
+  it.each([{ baseRef: { name: "release/next", target: { oid: mergeSha } } }, { headRef: { name: "feat/x", target: { oid: mergeSha } } }, { state: "CLOSED" }])(
+    "discards comparison when the snapshot changes during the request (%j)", async change => {
+      const github = api();
+      const stable = await github.getPullRequestMergeState!("octo", "repo", 7);
+      github.getPullRequestMergeState = jest.fn()
+        .mockResolvedValueOnce(stable as never)
+        .mockResolvedValueOnce({ ...(stable as object), ...change } as never) as NonNullable<GitHubApiClient["getPullRequestMergeState"]>;
+      expect((await new GitHubService(github).getPullRequest(input)).mergeReadiness)
+        .toEqual({ status: "unknown", mergeable: null, blockers: [], limitations: ["snapshot_changed"] });
+    });
+  it("omits counts when the second snapshot cannot be read", async () => {
+    const github = api();
+    const stable = await github.getPullRequestMergeState!("octo", "repo", 7);
+    github.getPullRequestMergeState = jest.fn()
+      .mockResolvedValueOnce(stable as never)
+      .mockRejectedValueOnce(new Error("unavailable") as never) as NonNullable<GitHubApiClient["getPullRequestMergeState"]>;
+    const result = await new GitHubService(github).getPullRequest(input);
+    expect(result.mergeReadiness).toMatchObject({ status: "blocked", limitations: ["comparison_unavailable"] });
+    expect(result.mergeReadiness?.aheadBy).toBeUndefined();
   });
   it("does not diagnose closed PRs as eligible", async () => {
     const github = api();

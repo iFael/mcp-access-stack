@@ -1018,6 +1018,7 @@ export const githubPullRequestMergeReadinessSchema = z.object({
   mergeable: z.boolean().nullable(),
   githubState: z.enum(["BEHIND", "BLOCKED", "CLEAN", "DIRTY", "DRAFT", "HAS_HOOKS", "UNKNOWN", "UNSTABLE"]).optional(),
   reviewDecision: z.enum(["APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"]).nullable().optional(),
+  comparisonBaseSha: z.string().regex(/^[a-fA-F0-9]{40}$/u).optional(),
   aheadBy: z.number().int().nonnegative().optional(),
   behindBy: z.number().int().nonnegative().optional(),
   blockers: z.array(z.enum(["draft", "merge_conflict", "branch_out_of_date", "review_required", "changes_requested", "github_reported_block"])).max(6),

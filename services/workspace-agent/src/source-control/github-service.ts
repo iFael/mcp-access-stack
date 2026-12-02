@@ -173,29 +173,50 @@ export class GitHubService implements GitHubExecutor {
     const record = readObject(raw);
     if (record.draft === true) result.blockers.push("draft");
     if (typeof record.mergeable === "boolean") result.mergeable = record.mergeable;
-    const [mergeState, comparison] = await Promise.all([
-      this.client.getPullRequestMergeState?.(owner, repository, pr.number, context).catch(() => undefined),
-      this.client.readRepositoryResource?.(owner, repository,
-        ["compare", `${pr.baseSha}...${pr.headSha}`], { per_page: "1" }, context).catch(() => undefined),
-    ]);
-    const compare = comparison && typeof comparison === "object" ? comparison as Record<string, unknown> : {};
-    const baseCommit = compare.base_commit as { sha?: unknown } | undefined;
-    if (baseCommit?.sha === pr.baseSha &&
-        typeof compare.ahead_by === "number" && Number.isSafeInteger(compare.ahead_by) && compare.ahead_by >= 0 &&
-        typeof compare.behind_by === "number" && Number.isSafeInteger(compare.behind_by) && compare.behind_by >= 0) {
-      result.aheadBy = compare.ahead_by;
-      result.behindBy = compare.behind_by;
-    } else result.limitations.push("comparison_unavailable");
-
+    const readState = () => this.client.getPullRequestMergeState?.(owner, repository, pr.number, context).catch(() => undefined);
+    const mergeState = await readState();
+    const changed: GitHubPullRequestMergeReadiness = {
+      status: "unknown", mergeable: null, blockers: [], limitations: ["snapshot_changed"],
+    };
     if (!mergeState || typeof mergeState !== "object" || Array.isArray(mergeState)) {
-      result.limitations.push("github_state_unavailable");
+      result.limitations.push("comparison_unavailable", "github_state_unavailable");
     } else {
       const state = mergeState as Record<string, unknown>;
-      if (state.number !== pr.number || state.headRefOid !== pr.headSha || state.baseRefOid !== pr.baseSha ||
-          state.state !== "OPEN" || state.isDraft !== record.draft) {
-        // The sources describe different snapshots. Do not combine their verdicts.
-        return { status: "unknown", mergeable: null, blockers: [], limitations: ["snapshot_changed"] };
+      const matchesPullRequest = (snapshot: Record<string, unknown>) =>
+        snapshot.number === pr.number && snapshot.headRefOid === pr.headSha &&
+        snapshot.baseRefOid === pr.baseSha && snapshot.state === "OPEN" && snapshot.isDraft === record.draft;
+      if (!matchesPullRequest(state)) return changed;
+
+      // baseRefOid can describe the PR's historical base rather than the current branch tip.
+      const baseName = readObject(record.base).ref;
+      const headName = readObject(record.head).ref;
+      const baseTip = readRefTip(state.baseRef, baseName);
+      const headTip = readRefTip(state.headRef, headName);
+      if (headTip !== undefined && headTip !== pr.headSha) return changed;
+      if (baseTip !== undefined && headTip === pr.headSha && this.client.readRepositoryResource) {
+        const comparison = await this.client.readRepositoryResource(owner, repository,
+          ["compare", `${baseTip}...${pr.headSha}`], { per_page: "1" }, context).catch(() => undefined);
+        const compare = comparison && typeof comparison === "object" && !Array.isArray(comparison)
+          ? comparison as Record<string, unknown> : {};
+        const baseCommit = compare.base_commit as { sha?: unknown } | undefined;
+        const observed = await readState();
+        if (observed && typeof observed === "object" && !Array.isArray(observed)) {
+          const current = observed as Record<string, unknown>;
+          if (!matchesPullRequest(current) || readRefTip(current.baseRef, baseName) !== baseTip ||
+              readRefTip(current.headRef, headName) !== headTip ||
+              current.mergeable !== state.mergeable || current.mergeStateStatus !== state.mergeStateStatus ||
+              current.reviewDecision !== state.reviewDecision) return changed;
+          if (baseCommit?.sha === baseTip &&
+              typeof compare.ahead_by === "number" && Number.isSafeInteger(compare.ahead_by) && compare.ahead_by >= 0 &&
+              typeof compare.behind_by === "number" && Number.isSafeInteger(compare.behind_by) && compare.behind_by >= 0 &&
+              !(state.mergeStateStatus === "BEHIND" && compare.behind_by === 0)) {
+            result.comparisonBaseSha = baseTip;
+            result.aheadBy = compare.ahead_by;
+            result.behindBy = compare.behind_by;
+          }
+        }
       }
+      if (result.comparisonBaseSha === undefined) result.limitations.push("comparison_unavailable");
       const parsedState = githubPullRequestMergeReadinessSchema.shape.githubState.safeParse(state.mergeStateStatus);
       const parsedReview = githubPullRequestMergeReadinessSchema.shape.reviewDecision.safeParse(state.reviewDecision);
       if (parsedState.success && parsedState.data !== undefined) result.githubState = parsedState.data;
@@ -738,6 +759,14 @@ function parseMergeResult(value: unknown): GitHubMergePullRequestResult {
   const parsed = githubMergePullRequestResultSchema.safeParse(value);
   if (!parsed.success) throw invalidGitHubResponse();
   return parsed.data;
+}
+
+function readRefTip(value: unknown, expectedName: unknown): string | undefined {
+  if (typeof expectedName !== "string" || !value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const ref = value as Record<string, unknown>;
+  if (ref.name !== expectedName || !ref.target || typeof ref.target !== "object" || Array.isArray(ref.target)) return undefined;
+  const oid = (ref.target as Record<string, unknown>).oid;
+  return typeof oid === "string" && /^[a-f0-9]{40}$/i.test(oid) ? oid : undefined;
 }
 
 function readObject(value: unknown): Record<string, unknown> {

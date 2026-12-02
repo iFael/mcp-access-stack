@@ -536,7 +536,7 @@ export class GitHubHttpClient implements GitHubApiClient {
     const raw = await performGitHubRequest<unknown>(this.#credentialProvider, this.#fetchImpl, {
       method: "POST", path: "/graphql", mutation: false,
       body: {
-        query: "query($owner: String!, $repository: String!, $number: Int!) { repository(owner: $owner, name: $repository) { pullRequest(number: $number) { number state isDraft headRefOid baseRefOid mergeable mergeStateStatus reviewDecision } } }",
+        query: "query($owner: String!, $repository: String!, $number: Int!) { repository(owner: $owner, name: $repository) { pullRequest(number: $number) { number state isDraft headRefOid baseRefOid baseRef { name target { oid } } headRef { name target { oid } } mergeable mergeStateStatus reviewDecision } } }",
         variables: { owner, repository, number: Number(positiveInteger(pullNumber)) },
       },
     }, context);
