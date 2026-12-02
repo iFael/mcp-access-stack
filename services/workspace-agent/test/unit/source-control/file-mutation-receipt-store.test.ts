@@ -167,7 +167,8 @@ describe("FileMutationReceiptStore", () => {
     await bridge.markCompleted(expected, { branch: "feature/task3" });
     expect(git(workspaceRoot, ["status", "--porcelain"]).trim()).not.toBe("");
 
-    const active = storeFor();
+    // Exercise the production default, not the explicit test activation seam.
+    const active = new FileMutationReceiptStore(workspaceRoot, { workspaceId: "repo", stateRoot });
     expect(await active.get("new-sync-invocation")).toBeUndefined();
     expect(git(workspaceRoot, ["status", "--porcelain"]).trim()).toBe("");
     expect(await active.get(expected.idempotencyKey)).toMatchObject({

@@ -48,10 +48,10 @@ export interface FileMutationReceiptStoreOptions {
   activateExternal?: boolean;
 }
 
-// First publish a reader/writer compatible with the legacy layout. Only the
-// following release may activate external storage; its rollback target must
-// already understand the persistent activation marker and take the same lease.
-const ACTIVATE_EXTERNAL_RECEIPTS = false;
+// The compatibility release must already be installed before activation.
+// After activation, rollback requires a marker-aware reader/writer (the bridge
+// release or later) using the same persistent state root and namespace lease.
+const ACTIVATE_EXTERNAL_RECEIPTS = true;
 const EXTERNAL_RECEIPTS_MARKER = "external-receipts-v1";
 const receiptQueues = new Map<string, Promise<unknown>>();
 const receiptLease = new CampaignRunLease();
