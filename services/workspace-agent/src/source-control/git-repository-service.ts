@@ -915,6 +915,9 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     const parsed = gitPushBranchInputSchema.parse(input);
     assertTypedGitBranchMutationAllowed({ operation: "git_push_branch", branch: parsed.branch });
     const repository = await this.resolveRepository(parsed.workspaceId, parsed.root ?? ".", context?.signal);
+    if (parsed.rebaseOntoMainSha !== undefined) {
+      return this.rebaseAndPush(repository, parsed.branch, parsed.expectedLocalSha, parsed.rebaseOntoMainSha, context?.signal);
+    }
     const localSha = await this.runner.branchSha(
       repository.repositoryRoot,
       parsed.branch,
@@ -946,6 +949,90 @@ export class GitRepositoryService implements GitRepositoryExecutor {
       return this.reconcilePush(repository, parsed.remote, parsed.branch, localSha, context?.signal, safeGitDiagnostic(error));
     }
     return this.reconcilePush(repository, parsed.remote, parsed.branch, localSha, context?.signal);
+  }
+
+  private async rebaseAndPush(
+    repository: MutationRepositoryContext,
+    branch: string,
+    oldSha: string,
+    baseSha: string,
+    signal?: AbortSignal,
+  ): Promise<GitPushBranchResult> {
+    const cwd = repository.repositoryRoot;
+    const origin = await this.runner.assertSingleOrigin(cwd, signal);
+    const assertOrigin = async () => {
+      if (await this.runner.assertSingleOrigin(cwd, signal) !== origin) {
+        throw new AppError("GIT_REMOTE_CHANGED", "Native rebase origin changed.");
+      }
+    };
+    const assertRemote = async () => {
+      await assertOrigin();
+      if (await this.runner.remoteBranchSha(cwd, "origin", branch, signal) !== oldSha ||
+          await this.runner.remoteBranchSha(cwd, "origin", "main", signal) !== baseSha) {
+        throw new AppError("GIT_REMOTE_CHANGED", "Native rebase remote feature or main SHA changed.");
+      }
+    };
+    const assertCheckout = async (expectedBranch: string, expectedSha: string) => {
+      await this.runner.assertRebaseCheckoutIdle(cwd, signal);
+      if (await this.runner.currentBranch(cwd, signal) !== expectedBranch ||
+          await this.runner.headSha(cwd, signal) !== expectedSha) {
+        throw new AppError("GIT_HEAD_MISMATCH", "Native rebase checkout is not the exact authorized branch and HEAD.");
+      }
+    };
+    await assertCheckout(branch, oldSha);
+    await assertRemote();
+    if (await this.runner.fetchBranch(cwd, "origin", branch, signal) !== oldSha ||
+        await this.runner.fetchBranch(cwd, "origin", "main", signal) !== baseSha) {
+      throw new AppError("GIT_REMOTE_CHANGED", "Native rebase fetched a different feature or main SHA.");
+    }
+    const plan = await this.runner.planLinearRebase(cwd, oldSha, baseSha, signal);
+    await assertRemote();
+    await assertCheckout(branch, oldSha);
+
+    let publicationAttempted = false;
+    try {
+      // Replay exactly the pinned commit, not a mutable branch name.
+      await this.runner.rebaseExactHead(cwd, oldSha, plan.forkSha, baseSha, signal);
+      const newSha = await this.runner.headSha(cwd, signal);
+      await assertCheckout("HEAD", newSha);
+      if (newSha === oldSha ||
+          await this.runner.branchSha(cwd, branch, signal) !== oldSha ||
+          !(await this.runner.mergeBaseIsAncestor(cwd, baseSha, newSha, signal)) ||
+          await this.runner.countLinearCommits(cwd, baseSha, newSha, signal) !== plan.commits) {
+        throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Native rebase did not preserve the authorized linear commit range.");
+      }
+
+      await assertRemote();
+      await assertCheckout("HEAD", newSha);
+      await this.runner.attachRebasedBranch(cwd, branch, oldSha, newSha, signal);
+      await assertCheckout(branch, newSha);
+      await assertRemote();
+      await assertCheckout(branch, newSha);
+
+      publicationAttempted = true;
+      let diagnostic = safeGitDiagnostic(undefined);
+      try {
+        await this.runner.pushRebasedBranch(cwd, branch, oldSha, newSha, signal);
+      } catch (error) {
+        if (!isAmbiguousGitMutation(error)) throw error;
+        diagnostic = safeGitDiagnostic(error);
+      }
+      const pushed = await this.reconcilePush(repository, "origin", branch, newSha, signal, diagnostic);
+      await assertOrigin();
+      if (await this.runner.remoteBranchSha(cwd, "origin", "main", signal) !== baseSha) {
+        throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Remote main advanced during publication; the feature was rebased onto the exact authorized base. Reconcile the new remote head.");
+      }
+      await assertCheckout(branch, newSha);
+      if (pushed.status !== "completed") {
+        throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Native rebase publication requires reconciliation.");
+      }
+      return { ...pushed, rebase: { previousHeadSha: oldSha, baseSha, replayedCommits: plan.commits } };
+    } catch (error) {
+      if (error instanceof AppError && error.code === "SOURCE_CONTROL_RECONCILIATION_REQUIRED") throw error;
+      throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", publicationAttempted
+        ? "Native rebase publication may have changed local or remote state. Reconcile the same operation before retrying."
+        : "Native rebase stopped before remote push. Inspect the checkout, original branch and any in-progress rebase; no automatic abort or retry was performed.");
+    }
   }
 
   async publishTag(

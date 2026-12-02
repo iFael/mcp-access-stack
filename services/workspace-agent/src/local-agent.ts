@@ -1633,6 +1633,11 @@ export class LocalAgent {
           metadata,
           beforeReceipt: () => {
             assertTypedGitBranchMutationAllowed({ operation: "git_push_branch", branch: parsed.branch });
+            if (parsed.rebaseOntoMainSha !== undefined) {
+              for (const capability of ["git.branch.write", "git.commit.write", "git.merge.write"] as const) {
+                assertSourceControlCapability({ policy: workspace, capability, mutation: true });
+              }
+            }
           },
           resultSchema: gitPushBranchResultSchema,
           backend: async () => (await this.getGitRepositoryExecutor()).pushBranch(parsed, activeContext),

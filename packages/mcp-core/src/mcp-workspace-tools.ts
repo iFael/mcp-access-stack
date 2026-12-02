@@ -3200,7 +3200,7 @@ const sourceControlMcpSchemas = {
     }),
   },
   git_push_branch: {
-    input: z.object({ workspaceId: mcpSourceControlWorkspaceId, root: mcpSourceControlRoot.optional(), branch: mcpSourceControlBranch, expectedLocalSha: mcpSourceControlSha, remote: z.string().min(1).max(255).optional(), expectedRemoteSha: mcpSourceControlSha.optional(), confirmationId: mcpSourceControlConfirmationId.optional() }).strict(),
+    input: z.object({ workspaceId: mcpSourceControlWorkspaceId, root: mcpSourceControlRoot.optional(), branch: mcpSourceControlBranch, expectedLocalSha: mcpSourceControlSha, remote: z.string().min(1).max(255).optional(), expectedRemoteSha: mcpSourceControlSha.optional(), rebaseOntoMainSha: mcpSourceControlSha.optional().describe("Explicitly rebase the clean, checked-out divergent feature branch onto this exact origin/main SHA before publishing with an exact remote-head lease. Requires expectedRemoteSha equal to expectedLocalSha."), confirmationId: mcpSourceControlConfirmationId.optional() }).strict(),
     output: z.object({
       status: z.enum(["confirmation_required", "completed"]),
       ...mcpSourceControlConfirmationFields,
@@ -3210,6 +3210,7 @@ const sourceControlMcpSchemas = {
       branch: mcpSourceControlBranch.optional(),
       localSha: mcpSourceControlSha.optional(),
       remoteSha: mcpSourceControlSha.optional(),
+      rebase: z.object({ previousHeadSha: mcpSourceControlSha, baseSha: mcpSourceControlSha, replayedCommits: z.number().int().positive() }).strict().optional(),
     }).strict().refine((value) => gitPushBranchResultSchema.safeParse(value).success, {
       message: "Invalid git_push_branch MCP result.",
     }),
@@ -3910,7 +3911,7 @@ export function registerSourceControlTools(
       "git_push_branch",
       {
         title: "Push Git branch",
-        description: "Pushes one explicit branch to a named remote after typed confirmation; main remains confirmation-bound, and ambiguous outcomes require reconciliation.",
+        description: "Pushes one explicit non-main branch normally without force. Optional rebaseOntoMainSha performs a native linear rebase of the clean checked-out divergent branch onto the exact origin/main commit, then publishes only that branch with an exact expected-head lease. No generic force, no automatic conflict resolution, no main mutation. Ambiguous outcomes require reconciliation; watch CI on the returned remoteSha.",
         inputSchema: sourceControlMcpSchemas.git_push_branch.input,
         outputSchema: sourceControlMcpSchemas.git_push_branch.output,
         annotations: sourceControlAnnotations.git_push_branch,
