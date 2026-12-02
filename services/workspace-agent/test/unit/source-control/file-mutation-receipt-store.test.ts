@@ -158,6 +158,26 @@ describe("FileMutationReceiptStore", () => {
     expect(await readTextOrUndefined(original)).toBeDefined();
   });
 
+  it("migrates on receipt lookup before branch synchronization checks repository cleanliness", async () => {
+    initializeGitRepository(workspaceRoot);
+    const expected = identity();
+    const bridge = storeFor("repo", undefined, false);
+    await bridge.reserve(expected);
+    await bridge.markExecuting(expected);
+    await bridge.markCompleted(expected, { branch: "feature/task3" });
+    expect(git(workspaceRoot, ["status", "--porcelain"]).trim()).not.toBe("");
+
+    const active = storeFor();
+    expect(await active.get("new-sync-invocation")).toBeUndefined();
+    expect(git(workspaceRoot, ["status", "--porcelain"]).trim()).toBe("");
+    expect(await active.get(expected.idempotencyKey)).toMatchObject({
+      state: "completed", result: { branch: "feature/task3" },
+    });
+    await writeFile(path.join(workspaceRoot, "unrelated.txt"), "keep");
+    expect(await active.get("another-sync-invocation")).toBeUndefined();
+    expect(git(workspaceRoot, ["status", "--porcelain"]).trim()).toBe("?? unrelated.txt");
+  });
+
   it("fails closed on a conflicting legacy receipt and preserves both copies", async () => {
     const expected = identity();
     await storeFor().reserve(expected);
