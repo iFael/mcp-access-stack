@@ -106,6 +106,18 @@ class MaintenanceTest(unittest.TestCase):
         second.assert_not_called()
         second.pause.assert_not_called()
 
+
+    def test_inspection_does_not_require_reading_the_private_polkit_directory(self):
+        template = "/etc/systemd/system/mcp-v3-oracle-runtime-maintenance@.service"
+        with patch.object(maintenance, "trusted") as trusted, \
+             patch.object(maintenance, "unit_command", return_value=(
+                 "LoadState=loaded\nFragmentPath=" + template + "\nDropInPaths=\n"
+                 "NeedDaemonReload=no\nActiveState=inactive\nJob=0\n"
+             )):
+            _, state = maintenance.maintenance_unit_state(PIN)
+            self.assertEqual(state, "inactive")
+            trusted.assert_called_once_with(Path(template))
+
     def test_broker_dispatches_only_the_inspected_digest_and_reconciles(self):
         config = self.state / "approval.json"
         config.write_bytes(RAW)

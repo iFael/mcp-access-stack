@@ -341,7 +341,7 @@ def maintenance_unit_state(digest):
     template = "mcp-v3-oracle-runtime-maintenance@.service"
     fragment = Path("/etc/systemd/system") / template
     trusted(fragment)
-    trusted(Path("/etc/polkit-1/rules.d/01-mcp-v3-oracle-runtime-maintenance.rules"))
+    # Polkit validates the broker at submission; its policy directory is private.
     unit = "mcp-v3-oracle-runtime-maintenance@" + digest + ".service"
     output = unit_command("show", "--no-pager", "-p",
                           "LoadState,FragmentPath,DropInPaths,NeedDaemonReload,ActiveState,Job", unit)

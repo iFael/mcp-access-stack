@@ -32,7 +32,7 @@ const CREDENTIAL_PINS = {
     "services/mcp-gateway/dist/credentials/qualification-runtime.js": "0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3",
 } as const;
 const PINS = {
-  [CAPSULE]: "c5dac6bbb8a166336d6f19278e844eebeb3c390e373853dabbdb19ca42bb1f59",
+  [CAPSULE]: "6a262e625a2a36c9f4d39eab04d49048ae88fac558dc50bfb6d4e1412825ea39",
   "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "e142a7aa9dc1e45d9877b003ade0ed09a5578d82f2930ecd7515d9487666dca7",
   "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
   "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
