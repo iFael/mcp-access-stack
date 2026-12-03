@@ -212,7 +212,8 @@ jobs:
 
       - name: Install dependencies
         if: github.event_name == 'pull_request' && (needs.impact.outputs.docsOnly != 'true')
-        run: npm ci
+        shell: bash
+        run: bash tooling/ci/install-windows-dependencies.sh
 
       - name: Verify pinned synthetic credential runtime before merge
         if: github.event_name == 'pull_request' && (needs.impact.outputs.docsOnly != 'true')
@@ -330,7 +331,8 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        shell: bash
+        run: bash tooling/ci/install-windows-dependencies.sh
 
       - name: Build shared test dependency
         run: npm run build --workspace @vs-code-gpt/shared
@@ -429,7 +431,8 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        shell: bash
+        run: bash tooling/ci/install-windows-dependencies.sh
 
       - name: Build shared test dependency
         run: npm run build --workspace @vs-code-gpt/shared
@@ -468,7 +471,8 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        shell: bash
+        run: bash tooling/ci/install-windows-dependencies.sh
 
       - name: Build shared test dependency
         run: npm run build --workspace @vs-code-gpt/shared
@@ -507,7 +511,8 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        shell: bash
+        run: bash tooling/ci/install-windows-dependencies.sh
 
       - name: Build shared test dependency
         run: npm run build --workspace @vs-code-gpt/shared
@@ -571,7 +576,8 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        shell: bash
+        run: bash tooling/ci/install-windows-dependencies.sh
 
       - name: Validate Windows distribution
         run: pwsh -NoLogo -NoProfile -File deploy/windows/Test-WindowsDistribution.ps1
@@ -637,7 +643,8 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        shell: bash
+        run: bash tooling/ci/install-windows-dependencies.sh
 
       - name: Validate runtime assurance core
         run: npm run check:runtime-assurance:core
@@ -772,7 +779,8 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        shell: bash
+        run: bash tooling/ci/install-windows-dependencies.sh
 
       - name: Install Playwright Chromium for node shard
         if: matrix.target == 'node'
@@ -844,7 +852,8 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        shell: bash
+        run: bash tooling/ci/install-windows-dependencies.sh
 
       - name: Install Playwright Chromium
         run: npx playwright install --only-shell chromium
