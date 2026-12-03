@@ -884,10 +884,17 @@ jobs:
         with:
           node-version: 26
           cache: npm
-          cache-dependency-path: package-lock.json
+          cache-dependency-path: |
+            package-lock.json
+            ${{ runner.os == 'Windows' && 'tooling/ci/install-windows-dependencies.sh' || '' }}
 
       - name: Install dependencies
+        if: runner.os != 'Windows'
         run: npm ci
+
+      - name: Install Windows dependencies
+        if: runner.os == 'Windows'
+        run: bash tooling/ci/install-windows-dependencies.sh
 
       - name: Build companion portability graph
         run: |
