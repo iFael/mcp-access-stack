@@ -35,6 +35,34 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(admin.validate(request()), request())
         self.assertEqual(admin.validate(request("submit", "ensure_swap_4g"))["action"], "submit")
 
+
+    def test_runtime_maintenance_binds_primary_digest_and_receipt(self):
+        inspect = request("inspect", "maintain_oracle_runtime", "primary")
+        submit = {**inspect, "action": "submit", "planSha256": "a" * 64}
+        details = {"planSha256": "a" * 64, "artifactSha256": "b" * 64,
+                   "sourceCommitSha": "1" * 40, "expectedCurrentSha": "2" * 40,
+                   "expiresAtUnixSeconds": 1800}
+        good = admin.receipt(submit, "succeeded", maintenance={**details, "phase": "prepared"})
+        self.assertEqual(admin.validate_receipt(submit, good), good)
+        self.assertEqual(admin.validate_receipt(inspect, admin.receipt(inspect, "ready", maintenance=details))["status"], "ready")
+        for bad in ({**inspect, "action": "submit"}, {**submit, "target": "auxiliary"},
+                    {**submit, "command": "id"}, {**submit, "path": "/tmp/archive"},
+                    {**inspect, "planSha256": "a" * 64}):
+            with self.assertRaises(ValueError):
+                admin.validate(bad)
+        for bad in ({**good, "maintenance": {**good["maintenance"], "phase": "paused"}},
+                    {**good, "maintenance": {**good["maintenance"], "planSha256": "c" * 64}},
+                    {**good, "maintenance": {**good["maintenance"], "snapshotSha256": "d" * 64}}):
+            with self.assertRaises(ValueError):
+                admin.validate_receipt(submit, bad)
+
+        def no_ssh(_):
+            self.fail("primary maintenance must stay in the primary broker")
+        observed = admin.broker(submit, "mcp-access-stack", remote=no_ssh, maintenance=lambda _: good)
+        self.assertEqual(observed, good)
+        with self.assertRaises(ValueError):
+            admin.endpoint(submit, "mcp-access-stack-free-2")
+
     def test_bound_sanitized_receipt(self):
         req = request()
         receipt = admin.receipt(req, "ready", inventory=INVENTORY)

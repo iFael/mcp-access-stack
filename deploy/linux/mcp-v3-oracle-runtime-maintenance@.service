@@ -1,0 +1,27 @@
+[Unit]
+Description=MCP V3 approved Oracle runtime maintenance
+
+[Service]
+Type=oneshot
+User=root
+Group=mcp-v3-host-admin
+WorkingDirectory=/
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/mcp-v3-oracle-runtime-maintenance.py %i
+StateDirectory=mcp-v3-oracle-runtime-maintenance
+StateDirectoryMode=0750
+TimeoutStartSec=10min
+TimeoutStopSec=10s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_CHOWN
+ReadWritePaths=/etc/systemd/system /etc/mcp-access-stack/update-control /opt/mcp-access-stack/update-control
+RestrictAddressFamilies=AF_UNIX

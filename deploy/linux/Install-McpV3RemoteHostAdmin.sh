@@ -7,7 +7,7 @@ set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 umask 077
 fail() { printf '%s\n' 'remote_host_admin_enrollment_precondition_failed' >&2; exit 1; }
-[[ "$EUID" == 0 && "$#" == 1 && ( "$1" == prepare || "$1" == activate ) ]] || fail
+[[ "$EUID" == 0 && "$#" == 1 && ( "$1" == prepare || "$1" == activate || "$1" == runtime-maintenance ) ]] || fail
 phase="$1"
 role="$(hostname)"
 [[ "$role" == mcp-access-stack || "$role" == mcp-access-stack-free-2 ]] || fail
@@ -57,7 +57,8 @@ publish() {
   check "$target" "$pin"
 }
 
-program_pin=b25f1637042f9b3ed93ea87ff1c1e6c94bf682f5f5731ed35396c0684916703d
+legacy_program_pin=b25f1637042f9b3ed93ea87ff1c1e6c94bf682f5f5731ed35396c0684916703d
+program_pin=302c44ae35791dfa3ed84bbbc39df3c684682763e245ca6598ed0f9bcb9265bf
 socket_pin=c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3
 service_pin=7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723
 shell_pin=535e93bb4b1c00209f86967e5e1358cb62eed15a239ed9cdc4ec784f03d330b4
@@ -68,6 +69,47 @@ if [[ ! -e /usr/local/libexec && ! -L /usr/local/libexec ]]; then
   install -d -o root -g root -m 0755 /usr/local/libexec
 fi
 trusted /usr/local/libexec
+
+if [[ "$phase" == runtime-maintenance ]]; then
+  # A separate root gate installs the bounded operation on an already enrolled primary.
+  [[ "$role" == mcp-access-stack && "$(id -gn "$account")" == "$account" ]] || fail
+  /usr/bin/systemctl is-active --quiet mcp-v3-remote-host-admin.socket || fail
+  trusted "$program"
+  [[ "$(stat -c '%a %h' -- "$program")" == '755 1' ]] || fail
+  read -r installed _ < <(sha256sum -- "$program")
+  [[ "$installed" == "$legacy_program_pin" || "$installed" == "$program_pin" ]] || fail
+
+  helper_source="$root/tooling/oracle-runtime-maintenance.py"
+  stager_source="$root/tooling/update-control-oracle-runtime.mjs"
+  unit_source="$root/deploy/linux/mcp-v3-oracle-runtime-maintenance@.service"
+  policy_source="$root/deploy/linux/01-mcp-v3-oracle-runtime-maintenance.rules"
+  helper_pin=687d192beef17dcefaef55af959ebea01dbf12e399509206ed6d4752eba03241
+  stager_pin=05ab393f68bd69a8efee0562c00c9bf139e065fe11cec1bdb2ffbf249f36423e
+  unit_pin=518d5bca2ee12735716afdb255ca438b4fe01b99584d9874414dae21a82b0595
+  policy_pin=d0a82e955581ce6179a6d184b9d9c175d1525d37223ba8b4ae863b230a392f17
+  check "$helper_source" "$helper_pin"
+  check "$stager_source" "$stager_pin"
+  check "$unit_source" "$unit_pin"
+  check "$policy_source" "$policy_pin"
+
+  publish "$helper_source" "$helper_pin" /usr/local/libexec/mcp-v3-oracle-runtime-maintenance.py 755
+  publish "$stager_source" "$stager_pin" /usr/local/libexec/mcp-v3-update-control-oracle-runtime.mjs 644
+  publish "$unit_source" "$unit_pin" /etc/systemd/system/mcp-v3-oracle-runtime-maintenance@.service 644
+  publish "$policy_source" "$policy_pin" /etc/polkit-1/rules.d/01-mcp-v3-oracle-runtime-maintenance.rules 644
+  /usr/bin/systemctl daemon-reload
+
+  if [[ "$installed" == "$legacy_program_pin" ]]; then
+    stage="$(mktemp "$(dirname "$program")/.mcp-host-admin.XXXXXX")"
+    stages+=("$stage")
+    install -o root -g root -m 0755 -- "$root/tooling/remote-host-admin.py" "$stage"
+    check "$stage" "$program_pin"
+    check "$program" "$legacy_program_pin"
+    mv -T -- "$stage" "$program"
+  fi
+  check "$program" "$program_pin"
+  printf '%s\n' 'oracle_runtime_maintenance_enrolled'
+  exit 0
+fi
 
 if [[ "$role" == mcp-access-stack ]]; then
   expected_shell=/usr/sbin/nologin
@@ -95,7 +137,17 @@ gid="$(id -g "$account")"
 [[ -z "$(getent passwd | awk -F: -v g="$gid" -v u="$account" '$4==g && $1!=u {print $1}')" ]] || fail
 members="$(getent group "$gid" | cut -d: -f4)"
 [[ -z "$members" || "$members" == "$account" ]] || fail
-publish "$root/tooling/remote-host-admin.py" "$program_pin" "$program" 755
+if [[ -f "$program" && ! -L "$program" ]]; then
+  read -r installed _ < <(sha256sum -- "$program")
+  if [[ "$installed" == "$legacy_program_pin" ]]; then
+    check "$program" "$legacy_program_pin"
+    [[ "$(stat -c %a -- "$program")" == 755 ]] || fail
+  else
+    publish "$root/tooling/remote-host-admin.py" "$program_pin" "$program" 755
+  fi
+else
+  publish "$root/tooling/remote-host-admin.py" "$program_pin" "$program" 755
+fi
 
 trusted /etc
 if [[ ! -e /etc/mcp-access-stack && ! -L /etc/mcp-access-stack ]]; then

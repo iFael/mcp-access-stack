@@ -1,0 +1,13 @@
+// Only the enrolled host broker may start a digest-bound maintenance unit.
+polkit.addRule(function (action, subject) {
+  if (subject.user !== "mcp-v3-host-admin" ||
+      action.id !== "org.freedesktop.systemd1.manage-units") {
+    return;
+  }
+  var unit = action.lookup("unit");
+  if (action.lookup("verb") === "start" && typeof unit === "string" &&
+      /^mcp-v3-oracle-runtime-maintenance@[a-f0-9]{64}\.service$/.test(unit)) {
+    return polkit.Result.YES;
+  }
+  return polkit.Result.NO;
+});

@@ -9,6 +9,8 @@ type Diagnostic = NonNullable<RemoteHostAdminResult["diagnostic"]>;
 function validReceipt(input: RemoteHostAdminInput, result: RemoteHostAdminResult): boolean {
   if (result.diagnostic !== undefined || result.workspaceId !== input.workspaceId || result.target !== input.target ||
       result.operation !== input.operation || result.operationId !== input.operationId) return false;
+  if (input.operation === "maintain_oracle_runtime") return validMaintenanceReceipt(input, result);
+  if (result.maintenance !== undefined || result.status === "running" || result.status === "failed") return false;
   if (result.status === "ready") {
     if (input.action !== "inspect" || result.swapBytes !== undefined) return false;
     if (input.operation === "ensure_swap_4g") return result.inventory === undefined;
@@ -26,13 +28,40 @@ function validReceipt(input: RemoteHostAdminInput, result: RemoteHostAdminResult
   return true;
 }
 
+function validMaintenanceReceipt(
+  input: Extract<RemoteHostAdminInput,{operation:"maintain_oracle_runtime"}>,
+  result: RemoteHostAdminResult,
+): boolean {
+  if (result.inventory !== undefined || result.swapBytes !== undefined) return false;
+  const details = result.maintenance;
+  if (!details) {
+    if (["ready","running","succeeded","failed"].includes(result.status)) return false;
+    if (result.status === "not_found") return input.action === "status";
+    if (result.status === "operation_conflict") return input.action !== "inspect";
+    return true;
+  }
+  if (details.expectedCurrentSha === details.sourceCommitSha) return false;
+  if (input.action === "inspect") return result.status === "ready" && details.phase === undefined;
+  if (details.planSha256 !== input.planSha256 || details.phase === undefined) return false;
+  const phases = ["queued","reserved","pausing","paused","snapshot_verified","installing"];
+  const allowed = {
+    running: phases,
+    outcome_unknown: phases,
+    blocked: ["reserved"],
+    failed: ["reader_restored"],
+    succeeded: ["prepared"],
+  } as Partial<Record<RemoteHostAdminResult["status"],readonly string[]>>;
+  return allowed[result.status]?.includes(details.phase) ?? false;
+}
+
 /** Separate enrolled host transport; never falls back to OCI or a shell. */
 export class RemoteHostAdminService {
   constructor(private readonly deps: { platform?: NodeJS.Platform; run?: Runner } = {}) {}
 
   async execute(raw: RemoteHostAdminInput, signal?: AbortSignal): Promise<RemoteHostAdminResult> {
     const input = remoteHostAdminInputSchema.parse(raw);
-    const { action: _action, ...binding } = input;
+    const { workspaceId, target, operation, operationId } = input;
+    const binding = { workspaceId, target, operation, operationId };
     const fallback = (status: RemoteHostAdminResult["status"], diagnostic: Diagnostic): RemoteHostAdminResult => ({ ...binding, status, diagnostic });
     const unknown = (diagnostic: Diagnostic) => fallback(input.action === "inspect" ? "unavailable" : "outcome_unknown", diagnostic);
     if ((this.deps.platform ?? process.platform) !== "linux") return fallback("unavailable", "linux_only");
