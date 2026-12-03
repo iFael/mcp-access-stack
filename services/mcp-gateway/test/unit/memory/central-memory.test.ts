@@ -30,6 +30,46 @@ const mutation = (overrides: Partial<MemoryMutation> = {}): MemoryMutation => ({
 });
 
 describe("Oracle Central Memory store", () => {
+  it("ranks similarly worded active and resolved records only inside the selected memory", () => {
+    const {db}=create();
+    const query="recuperacao conexao npm Windows";
+    try {
+      const active=mutation({recordId:"record:active",operationId:"operation:active",
+        title:"Recuperação de conexão Windows",content:"O npm baixou pacotes na segunda tentativa."});
+      const resolved=mutation({recordId:"record:resolved",operationId:"operation:resolved",
+        title:"Falha na conexão Windows",content:"Timeout do npm no registro da execução anterior."});
+      db.update(owner,active);
+      db.update(owner,resolved);
+      db.update(owner,{repositoryId:repo,action:"resolve",expectedRevision:1,
+        recordId:resolved.recordId,operationId:"operation:resolve-match"});
+      db.update(owner,mutation({recordId:"record:one-word",operationId:"operation:single",
+        title:"Outro assunto",content:"Windows aparece uma única vez."}));
+      db.update(owner,mutation({recordId:"record:substrings",operationId:"operation:substrings",
+        title:"Abrecuperacao buscaconexao extraWindows",content:"supernpm e nada mais."}));
+      db.update(owner,{...active,recordId:"governance:policy:matching",operationId:"operation:policy"});
+      db.update(owner,{...active,repositoryId:secondRepo,operationId:"operation:outside-repo"});
+      db.update("user:bob",active);
+
+      const matches=db.context(owner,repo,query,8,"similar");
+      expect(matches.records.map(({recordId,status})=>({recordId,status}))).toEqual([
+        {recordId:"record:active",status:"active"},
+        {recordId:"record:resolved",status:"resolved"},
+      ]);
+      expect(matches.archiveMatches).toEqual([]);
+      expect(db.context(owner,repo,query,1,"similar").records).toEqual(matches.records.slice(0,1));
+      expect(db.context(owner,repo,query).records).toEqual([]);
+      expect(db.context(owner,repo,"governance:",8).records.map(r=>r.recordId))
+        .toEqual(["governance:policy:matching"]);
+      expect(db.context(owner,repo,"recuperacao repetida",8,"similar").records).toEqual([]);
+      expect(()=>db.context(owner,repo,"Windows",8,"similar")).toThrow("MEMORY_QUERY_INVALID");
+      expect(()=>db.context(owner,repo,"governance:policy:matching",8,"similar"))
+        .toThrow("MEMORY_QUERY_INVALID");
+      expect(db.history(owner,repo,resolved.recordId).map(r=>r.revision)).toEqual([1,2]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("rejects exact active duplicates inside the same owner, repository and record namespace", () => {
     const {db,databasePath,releaseRoot}=create();
     const writer=CentralMemoryStore.open(databasePath,releaseRoot);
