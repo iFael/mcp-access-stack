@@ -26,12 +26,12 @@ describe("SQLite release ledger", () => {
     expect(ledger.get<{ journal_mode: string }>("PRAGMA journal_mode")?.journal_mode).toBe("wal");
     expect(ledger.get<{ synchronous: number }>("PRAGMA synchronous")?.synchronous).toBe(2);
     expect(ledger.all<{ version: number }>("SELECT version FROM schema_migrations ORDER BY version"))
-      .toEqual([{ version: 1 }, { version: 2 }]);
+      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
     ledger.close();
 
     ledger = SqliteReleaseLedger.open({ databasePath, releaseRoot });
     expect(ledger.all<{ version: number }>("SELECT version FROM schema_migrations ORDER BY version"))
-      .toEqual([{ version: 1 }, { version: 2 }]);
+      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
     ledger.close();
   });
 
@@ -120,6 +120,40 @@ describe("SQLite release ledger", () => {
         releaseRoot,
       }),
     ).toThrow(expect.objectContaining({ code: "LEDGER_PATH_INVALID" }));
+  });
+
+  it("replays unacknowledged events after restart and tracks destinations independently", () => {
+    const ledger = SqliteReleaseLedger.open({ databasePath, releaseRoot });
+    const orchestrator = new ReleaseOrchestrator(ledger);
+    const { run } = orchestrator.createRun({
+      blueprintId: "mcp-v3-public-release",
+      blueprintVersion: 1,
+      targetRelease: "synthetic-delivery",
+      sourceCommitSha: "0".repeat(40),
+      idempotencyKey: "delivery-test-run",
+      actorId: "test:delivery",
+    });
+    orchestrator.startRun(run.runId, "test:delivery");
+
+    const [created, started] = ledger.pendingRunDeliveries(run.runId, "progress", 2);
+    expect(created).toMatchObject({ runId: run.runId, seq: 1, eventType: "run.created" });
+    expect(started).toMatchObject({ runId: run.runId, seq: 2, eventType: "run.started" });
+    expect(() => ledger.acknowledgeRunDelivery(run.runId, "progress", 2, started!.eventId)).toThrow();
+    expect(() => ledger.acknowledgeRunDelivery(run.runId, "progress", 1, started!.eventId)).toThrow();
+    ledger.acknowledgeRunDelivery(run.runId, "progress", 1, created!.eventId);
+    orchestrator.close();
+
+    const reopened = SqliteReleaseLedger.open({ databasePath, releaseRoot });
+    try {
+      expect(reopened.pendingRunDeliveries(run.runId, "progress", 2)).toEqual([started]);
+      expect(reopened.pendingRunDeliveries(run.runId, "audit", 2)).toEqual([created, started]);
+      reopened.acknowledgeRunDelivery(run.runId, "progress", 1, created!.eventId);
+      reopened.acknowledgeRunDelivery(run.runId, "progress", 2, started!.eventId);
+      expect(reopened.pendingRunDeliveries(run.runId, "progress", 2)).toEqual([]);
+      expect(reopened.pendingRunDeliveries(run.runId, "audit", 2)).toEqual([created, started]);
+    } finally {
+      reopened.close();
+    }
   });
 
   it("prevents event log mutation", () => {

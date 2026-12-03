@@ -32,6 +32,7 @@ export interface TrustedOracleReleaseHostOptions {
     principal: TrustedReleasePrincipal,
     input: TrustedReleaseAdvanceInput,
     snapshot: ReleaseRunSnapshot,
+    effect?: ReleaseRunSnapshot["steps"][number],
   ) => Promise<boolean>;
 }
 
@@ -93,7 +94,10 @@ export function createTrustedOracleReleaseHost(
         // Compare-and-check again after asynchronous authorization: an
         // intervening caller must not inherit stale permission or state.
         assertSnapshot(orchestrator.getRun(input.runId), input);
-        return await executor.advance(input.runId, principal.authenticatedActorId);
+        return await executor.advance(input.runId, principal.authenticatedActorId, undefined, {
+          expectedLastSeq: input.expectedLastSeq,
+          authorizeEffect: (effect, current) => options.authorize(principal, input, current, effect),
+        });
       } finally {
         activeRuns.delete(input.runId);
       }

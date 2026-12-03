@@ -75,13 +75,24 @@ export class ReleaseWorkflowExecutor {
     private readonly capabilities: ReadonlyMap<ReleaseAction, ReleaseStepCapability>,
   ) {}
 
-  async advance(runId: string, actorId: string, maxSteps = 24): Promise<ReleaseExecutionResult> {
+  async advance(
+    runId: string,
+    actorId: string,
+    maxSteps = 24,
+    policy?: {
+      readonly expectedLastSeq: number;
+      authorizeEffect(step: ReleaseRunSnapshot["steps"][number], run: ReleaseRunSnapshot): Promise<boolean>;
+    },
+  ): Promise<ReleaseExecutionResult> {
     if (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > 32) {
       throw new Error("RELEASE_STEP_BUDGET_INVALID");
     }
     let executed = 0, reconciled = 0;
     let run = this.orchestrator.getRun(runId);
-    if (run.status === "planned") run = this.orchestrator.startRun(runId, actorId);
+    if (policy && run.lastSeq !== policy.expectedLastSeq) {
+      throw new Error("ORACLE_TRUSTED_HOST_EXPECTED_STATE_MISMATCH");
+    }
+    if (run.status === "planned") run = this.orchestrator.startRun(runId, actorId, run.lastSeq);
     for (let i = 0; i < maxSteps; i++) {
       run = this.orchestrator.getRun(runId);
       if (run.status === "succeeded" || run.status === "failed") {
@@ -131,7 +142,12 @@ export class ReleaseWorkflowExecutor {
       if (!(await binding.authorize(next, run))) {
         return stop("blocked_unauthorized", run, executed, reconciled);
       }
-      const attempt = this.orchestrator.beginStepAttempt(runId, next.stepId, key(runId, next.stepId), actorId);
+      if (next.executionClass === "external_effect" && policy && !await policy.authorizeEffect(next, run)) {
+        return stop("blocked_unauthorized", run, executed, reconciled);
+      }
+      const attempt = this.orchestrator.beginStepAttempt(
+        runId, next.stepId, key(runId, next.stepId), actorId, run.lastSeq,
+      );
       if (attempt.kind === "already_completed") continue;
       executed++;
       let result: ReleaseStepObservation;
