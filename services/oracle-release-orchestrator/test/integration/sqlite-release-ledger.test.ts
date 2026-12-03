@@ -26,12 +26,12 @@ describe("SQLite release ledger", () => {
     expect(ledger.get<{ journal_mode: string }>("PRAGMA journal_mode")?.journal_mode).toBe("wal");
     expect(ledger.get<{ synchronous: number }>("PRAGMA synchronous")?.synchronous).toBe(2);
     expect(ledger.all<{ version: number }>("SELECT version FROM schema_migrations ORDER BY version"))
-      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
+      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
     ledger.close();
 
     ledger = SqliteReleaseLedger.open({ databasePath, releaseRoot });
     expect(ledger.all<{ version: number }>("SELECT version FROM schema_migrations ORDER BY version"))
-      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
+      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
     ledger.close();
   });
 

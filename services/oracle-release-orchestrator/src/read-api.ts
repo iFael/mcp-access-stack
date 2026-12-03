@@ -151,7 +151,7 @@ function readRun(orchestrator: ReleaseOrchestrator, runId: string, url: URL): Re
     "invalid_evidence_cursor",
   );
   const cursor = cursorValue === null ? undefined : decodeEvidenceCursor(cursorValue);
-  const snapshot = orchestrator.getRun(runId);
+  const snapshot = orchestrator.getRunForScope(runId);
   const evidence = orchestrator.pageEvidence(runId, evidenceLimit, cursor);
   return jsonResponse({
     run: toPublicRun(snapshot),
@@ -179,7 +179,7 @@ async function readEvents(
   );
   const limit = readInteger(url.searchParams.get("limit"), 100, 1, MAX_EVENT_LIMIT, "invalid_event_limit");
   const waitMs = readInteger(url.searchParams.get("waitMs"), 0, 0, MAX_WAIT_MS, "invalid_wait");
-  const initialSnapshot = orchestrator.getRun(runId);
+  const initialSnapshot = orchestrator.getRunForScope(runId);
   if (afterSeq > initialSnapshot.lastSeq) throw new ReadApiInputError("invalid_after_seq");
   const initialEvents = orchestrator.replayEvents(runId, afterSeq, limit);
   if (initialEvents.length > 0) {
@@ -211,7 +211,7 @@ async function readEvents(
           runId,
           afterSeq,
           events: [],
-          currentSeq: orchestrator.getRun(runId).lastSeq,
+          currentSeq: orchestrator.getRunForScope(runId).lastSeq,
         });
       }
       await delay(Math.min(pollIntervalMs, remaining));
@@ -229,7 +229,7 @@ function eventResponse(
   events: readonly ReleaseRunEvent[],
   limit: number,
 ) {
-  const currentSeq = orchestrator.getRun(runId).lastSeq;
+  const currentSeq = orchestrator.getRunForScope(runId).lastSeq;
   const publicEvents = events.map(toPublicEvent);
   const lastSeq = publicEvents.at(-1)?.seq ?? afterSeq;
   return {

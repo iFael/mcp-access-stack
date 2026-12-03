@@ -49,6 +49,73 @@ describe("trusted Oracle one-writer in-process boundary",()=>{
     expectedLastSeq:run.lastSeq,
   });
 
+  const privateScope={
+    ownerScope:"user:usr_10000000-0000-4000-8000-000000000001",
+    repositoryId:"repo_10000000-0000-4000-8000-000000000001",
+    target:{kind:"materialization" as const,materializationId:"mat_10000000-0000-4000-8000-000000000001"},
+  };
+  const privateInput={
+    blueprintId:beta80ReleaseBlueprint.id,blueprintVersion:beta80ReleaseBlueprint.version,
+    targetRelease:"v1.1.0-beta.90",sourceCommitSha:SHA,
+    actorId:"test:setup",idempotencyKey:"scoped-run",
+  };
+
+  it("namespaces create replays by owner, repository and materialization",()=>{
+    const scope=privateScope;
+    const scopes=[
+      scope,
+      {...scope,ownerScope:"user:usr_10000000-0000-4000-8000-000000000002"},
+      {...scope,repositoryId:"repo_10000000-0000-4000-8000-000000000002"},
+      {...scope,target:{...scope.target,materializationId:"mat_10000000-0000-4000-8000-000000000002"}},
+      {...scope,target:{kind:"repository" as const}},
+    ];
+    const ids=scopes.map(value=>orchestrator.createRun(privateInput,value).run.runId);
+    expect(new Set(ids).size).toBe(scopes.length);
+    expect(orchestrator.createRun(privateInput).run.runId).not.toBe(ids[0]);
+    expect(()=>orchestrator.createRun({...privateInput,sourceCommitSha:"b".repeat(40)},scope))
+      .toThrow(expect.objectContaining({code:"IDEMPOTENCY_KEY_CONFLICT"}));
+    expect(()=>orchestrator.createRun(privateInput,{...scope,repositoryId:"mcp-access-stack"}))
+      .toThrow(expect.objectContaining({code:"INVALID_ARGUMENT"}));
+
+    orchestrator.close();
+    orchestrator=new ReleaseOrchestrator(SqliteReleaseLedger.open({
+      databasePath:path.join(directory,"ledger.sqlite"),releaseRoot:path.join(directory,"releases"),
+    }));
+    expect(orchestrator.createRun(privateInput,scope)).toMatchObject({created:false,run:{runId:ids[0]}});
+    expect(orchestrator.getRunForScope(ids[0]!,scope).runId).toBe(ids[0]);
+    expect(()=>orchestrator.getRunForScope(ids[0]!,scopes[1]))
+      .toThrow(expect.objectContaining({code:"RUN_NOT_FOUND"}));
+  });
+
+  it("keeps scoped runs out of the legacy read API and rejects advances from a different scope",async()=>{
+    const legacy=planned();
+    const scope=privateScope;
+    const scoped=orchestrator.createRun(privateInput,scope).run;
+    const api=createOracleReleaseReadApi({orchestrator,bearerToken:READ_TOKEN});
+    const read=(suffix:string)=>api(new Request("http://127.0.0.1/internal/v1/runs"+suffix,{
+      headers:{authorization:"Bearer "+READ_TOKEN},
+    }));
+    expect((await (await read("")).json()).runs.map((run:{runId:string})=>run.runId)).toEqual([legacy.runId]);
+    expect((await read("/"+scoped.runId)).status).toBe(404);
+    expect((await read("/"+scoped.runId+"/events")).status).toBe(404);
+    expect((await read("/"+legacy.runId)).status).toBe(200);
+
+    let policies=0;
+    const host=createTrustedOracleReleaseHost(orchestrator,{
+      workspaceId:"mcp-access-stack",capabilities:fullRegistry(),
+      authorize:async()=>{policies++;return true;},
+    });
+    await expect(host.advance(request(scoped),principal))
+      .rejects.toThrow(expect.objectContaining({code:"RUN_NOT_FOUND"}));
+    const otherScope={...scope,repositoryId:"repo_10000000-0000-4000-8000-000000000002"};
+    const owner={...principal,ownerScope:scope.ownerScope,scope};
+    await expect(host.advance(request(scoped),{...owner,scope:otherScope}))
+      .rejects.toThrow(expect.objectContaining({code:"RUN_NOT_FOUND"}));
+    expect(policies).toBe(0);
+    expect(orchestrator.getRun(scoped.runId).status).toBe("planned");
+    await expect(host.advance(request(scoped),owner)).resolves.toMatchObject({stop:"outcome_unknown"});
+  });
+
   it("rejects absent complete capabilities before any state mutation",async()=>{
     const run=planned();
     const host=createTrustedOracleReleaseHost(orchestrator,{

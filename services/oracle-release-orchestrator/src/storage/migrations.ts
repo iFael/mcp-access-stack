@@ -216,4 +216,19 @@ export const LEDGER_MIGRATIONS: readonly LedgerMigration[] = [
       );
     `,
   },
+  {
+    version: 4,
+    sql: `
+      CREATE TABLE release_run_scopes (
+        run_id TEXT PRIMARY KEY REFERENCES release_runs (run_id),
+        scope_json TEXT NOT NULL CHECK (length(scope_json) BETWEEN 1 AND 320)
+      );
+      CREATE TRIGGER release_run_scopes_no_update
+        BEFORE UPDATE ON release_run_scopes
+        BEGIN SELECT RAISE(ABORT, 'release_run_scope_is_immutable'); END;
+      CREATE TRIGGER release_run_scopes_no_delete
+        BEFORE DELETE ON release_run_scopes
+        BEGIN SELECT RAISE(ABORT, 'release_run_scope_is_immutable'); END;
+    `,
+  },
 ];
