@@ -297,6 +297,26 @@ test("provisions Playwright Chromium for the main node shard", async () => {
   );
 });
 
+test("uses the bounded registry retry for Windows CI installs", async () => {
+  const workflow = await readFile(
+    new URL("../../.github/workflows/ci.yml", import.meta.url),
+    "utf8",
+  );
+  const windowsJobs = workflow.replaceAll("\r\n", "\n")
+    .split(/\n(?= {2}[\w-]+:\n)/u)
+    .filter((job) => /^    runs-on: windows-latest$/mu.test(job));
+
+  assert.ok(windowsJobs.length > 0, "CI must have Windows jobs");
+  for (const job of windowsJobs) {
+    const name = job.split("\n", 1)[0].trim();
+    assert.match(
+      job,
+      /- name: Install dependencies(?:\n {8}if:[^\n]+)?\n {8}shell: bash\n {8}run: bash tooling\/ci\/install-windows-dependencies\.sh/u,
+      name,
+    );
+  }
+});
+
 test("parallelizes expensive PR validation lanes behind the canonical check", async () => {
   const workflow = await readFile(
     new URL("../../.github/workflows/ci.yml", import.meta.url),
