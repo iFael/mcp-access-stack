@@ -647,7 +647,7 @@ function sleep(milliseconds: number, signal: AbortSignal): Promise<void> {
       signal.removeEventListener("abort", abort);
       resolve();
     }, milliseconds);
-    timer.unref?.();
+    // The reconnect delay keeps the standalone connector alive without a socket.
     const abort = () => {
       clearTimeout(timer);
       signal.removeEventListener("abort", abort);
