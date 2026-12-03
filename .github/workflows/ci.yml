@@ -608,6 +608,7 @@ jobs:
           python3 -I -B tooling/oracle-host-admin.test.py
           python3 -I -B tooling/remote-host-admin.test.py
           python3 -I -B tooling/remote-host-enrollment.test.py
+          python3 -I -B tooling/oracle-runtime-maintenance.test.py
           bash -n deploy/linux/Install-McpV3RemoteHostAdmin.sh
           sh -n deploy/linux/mcp-v3-remote-host-admin-shell
           python3 -I -B tooling/oracle-admin-issuer.test.py
@@ -816,6 +817,7 @@ jobs:
           python3 -I -B tooling/oracle-host-admin.test.py
           python3 -I -B tooling/remote-host-admin.test.py
           python3 -I -B tooling/remote-host-enrollment.test.py
+          python3 -I -B tooling/oracle-runtime-maintenance.test.py
           bash -n deploy/linux/Install-McpV3RemoteHostAdmin.sh
           sh -n deploy/linux/mcp-v3-remote-host-admin-shell
           python3 -I -B tooling/oracle-admin-issuer.test.py
