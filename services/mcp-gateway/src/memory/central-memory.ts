@@ -164,6 +164,17 @@ function validateMutation(input: MemoryMutation): void {
 }
 
 /** Oracle-only authority; ownerScope must come from authenticated Edge context. */
+const COMMON_SEARCH_TERMS = new Set([
+  "and", "are", "for", "from", "that", "the", "this", "with",
+  "com", "como", "das", "dos", "esta", "mais", "para", "por", "que", "sem", "uma",
+]);
+
+function searchTerms(value: string): Set<string> {
+  const normalized = value.normalize("NFKD").toLowerCase().replace(/\p{M}/gu, "");
+  const words = normalized.match(/[\p{L}\p{N}]{3,}/gu) ?? [];
+  return new Set(words.filter(word => !COMMON_SEARCH_TERMS.has(word)));
+}
+
 export class CentralMemoryStore {
   private constructor(private readonly db: DatabaseSync, private readonly releaseRoot: string) {}
 
@@ -225,14 +236,18 @@ export class CentralMemoryStore {
     } catch (error) { db.close(); throw error; }
   }
 
-  context(ownerScope: string, repositoryId: string, query = "", limit = 25): MemoryContext {
+  context(
+    ownerScope: string, repositoryId: string, query = "", limit = 25, searchMode?: "similar",
+  ): MemoryContext {
     ownerValid(ownerScope); repoValid(repositoryId);
     if (query.length > 200 || !Number.isInteger(limit) || limit < 1 || limit > 50) invalid("QUERY_INVALID");
     const escaped = query.replace(/[\\%_]/gu, ch => "\\" + ch);
     const match = "%" + escaped + "%";
     // The governance namespace is an explicit logical category, independent
     // of the incident/task ranking and of accidental title/content matches.
-    const records = (query.startsWith("governance:")
+    const records = searchMode === "similar"
+      ? this.similarRecords(ownerScope,repositoryId,query,limit)
+      : (query.startsWith("governance:")
       ? this.db.prepare(
           "SELECT * FROM records WHERE owner_scope=? AND repository_id=? AND status='active' "+
           "AND kind='decision' AND confidence='user_reported' AND "+
@@ -252,7 +267,7 @@ export class CentralMemoryStore {
       "SELECT COUNT(*) AS n FROM records WHERE owner_scope=? AND repository_id=? AND status='active'",
     ).get(ownerScope,repositoryId) as {n:number};
     const archiveMatches:MemoryContext["archiveMatches"]=[];
-    if(query){
+    if(query && searchMode !== "similar"){
       const candidates=this.db.prepare(
         "SELECT surface,filename,content,content_sha256 FROM legacy_sources "+
         "WHERE owner_scope=? AND repository_id=? AND content LIKE ? ESCAPE '\\' "+
@@ -279,6 +294,31 @@ export class CentralMemoryStore {
     ).get(ownerScope,repositoryId);
     return {repositoryId,records:records.map(asRecord),totalActive:total.n,
       archiveMatches,legacyStatus:enabled?"active":imported?"imported":"none"};
+  }
+
+  private similarRecords(
+    ownerScope: string, repositoryId: string, query: string, limit: number,
+  ): Array<Record<string, unknown>> {
+    const terms = [...searchTerms(query)];
+    if (terms.length < 2 || query.trim().toLowerCase().startsWith("governance:")) invalid("QUERY_INVALID");
+    const minimumMatches = Math.max(2, Math.ceil(terms.length / 2));
+    const rows = this.db.prepare(
+      "SELECT * FROM records WHERE owner_scope=? AND repository_id=? " +
+      "AND substr(record_id,1,11)<>'governance:' " +
+      "ORDER BY status='active' DESC, updated_at DESC, record_id ASC",
+    ).iterate(ownerScope, repositoryId);
+    const candidates: Array<{row: Record<string, unknown>; score: number}> = [];
+    for (const row of rows) {
+      const title = searchTerms(row.title as string);
+      const content = searchTerms(row.content as string);
+      const titleMatches = terms.filter(term => title.has(term)).length;
+      const matches = terms.filter(term => title.has(term) || content.has(term)).length;
+      if (matches < minimumMatches) continue;
+      candidates.push({row, score: matches * 2 + titleMatches});
+      candidates.sort((a, b) => b.score - a.score);
+      if (candidates.length > limit) candidates.pop();
+    }
+    return candidates.map(candidate => candidate.row);
   }
 
   update(ownerScope: string, input: MemoryMutation): {record:MemoryRecord;replayed:boolean} {

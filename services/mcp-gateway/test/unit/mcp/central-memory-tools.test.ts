@@ -69,6 +69,30 @@ describe("public central-memory tools",()=>{
     expect(history.structuredContent).toMatchObject({history:[{revision:1}]});
   });
 
+  it("advertises and executes opt-in candidate search through memory_context",async()=>{
+    const client=await fixture("user:alice");
+    const tools=await client.listTools();
+    expect(tools.tools.find(tool=>tool.name==="memory_context")?.inputSchema.properties)
+      .toHaveProperty("searchMode");
+    const created=await client.callTool({name:"memory_update",arguments:{
+      ...updateArgs,title:"Memória operacional Oracle",
+    }});
+    expect(created.isError).toBeFalsy();
+    const params={workspaceId:"mcp-access-stack",repositoryId:repo,query:"oracle memoria"};
+    const literal=await client.callTool({name:"memory_context",arguments:params});
+    expect(literal.structuredContent).toMatchObject({records:[]});
+    const candidates=await client.callTool({name:"memory_context",arguments:{
+      ...params,searchMode:"similar",
+    }});
+    expect(candidates.isError).toBeFalsy();
+    expect(candidates.structuredContent).toMatchObject({records:[{recordId:"decision:one",revision:1}]});
+    const ambiguous=await client.callTool({name:"memory_context",arguments:{
+      ...params,searchMode:"similar",historyRecordId:"decision:one",
+    }});
+    expect(ambiguous.isError).toBe(true);
+    expect(ambiguous.content).toEqual([{type:"text",text:"MEMORY_QUERY_INVALID"}]);
+  });
+
   it("returns the exact duplicate's canonical ID and an explicit unchanged outcome",async()=>{
     const client=await fixture("user:alice");
     const created=await client.callTool({name:"memory_update",arguments:updateArgs});
