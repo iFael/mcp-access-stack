@@ -3,21 +3,49 @@ import {appendMemoryContextText,findMemoryRepositoryId,memoryContextMessage,gove
   from "../src/control-plane/central-memory-context.js";
 
 describe("automatic workspace memory context",()=>{
-  it("maps by canonical repository name or authorized materialization and fails ambiguous mappings",async()=>{
-    const repos=[
-      {repository:{id:"repo_a",name:"mcp-access-stack"}},
-      {repository:{id:"repo_b",name:"recontei"}},
+  const identity={
+    userId:"usr_owner",
+    isActiveDevice:async(deviceId:string)=>deviceId==="dev_active",
+  };
+  const repos=[
+    {repository:{id:"repo_a",name:"mcp-access-stack"}},
+    {repository:{id:"repo_b",name:"recontei"}},
+    {repository:{id:"repo_c",name:"recontei-app"}},
+    {repository:{id:"repo_d",name:"name-only"}},
+  ];
+  const registered={repositoryId:"repo_b",userId:identity.userId,workspaceId:"recontei-app"};
+
+  it("ignores display names and requires the canonical authority binding to be verified",async()=>{
+    const materializations=async(id:string)=>id==="repo_b"?[registered]:[];
+    expect(await findMemoryRepositoryId("mcp-access-stack",repos,materializations,identity))
+      .toBeNull();
+    expect(await findMemoryRepositoryId("mcp-access-stack",repos,materializations,{
+      ...identity,authorityRepositoryId:"repo_a",
+    })).toBe("repo_a");
+    expect(await findMemoryRepositoryId("mcp-access-stack",repos,materializations,{
+      ...identity,authorityRepositoryId:"repo_outside",
+    })).toBeNull();
+    expect(await findMemoryRepositoryId("mcp-access-stack",repos,async id=>
+      id==="repo_b" ? [{...registered,workspaceId:"mcp-access-stack"}] : [],
+    identity)).toBeNull();
+    expect(await findMemoryRepositoryId("recontei-app",repos,materializations,identity)).toBe("repo_b");
+    expect(await findMemoryRepositoryId("name-only",repos,materializations,identity)).toBeNull();
+    expect(await findMemoryRepositoryId("recontei-app",repos,async id=>
+      id==="repo_c" ? [{...registered,repositoryId:id}] : materializations(id),
+    identity)).toBeNull();
+  });
+
+  it("ignores foreign, revoked and mismatched records when resolving a workspace",async()=>{
+    const entries=[
+      {...registered,userId:"usr_other"},
+      {...registered,deviceId:"dev_revoked"},
+      {...registered,repositoryId:"repo_c"},
     ];
-    const materializations=async(id:string)=>
-      id==="repo_b"?[{workspaceId:"recontei-app"}]:[{workspaceId:"mcp-access-stack-local"}];
-    expect(await findMemoryRepositoryId("mcp-access-stack",repos,materializations))
-      .toBe("repo_a");
-    expect(await findMemoryRepositoryId("recontei-app",repos,materializations))
+    expect(await findMemoryRepositoryId("recontei-app",repos,async id=>id==="repo_b"?entries:[],identity))
+      .toBeNull();
+    expect(await findMemoryRepositoryId("recontei-app",repos,async id=>id==="repo_b"
+      ? [...entries,{...registered,deviceId:"dev_active"}] : [],identity))
       .toBe("repo_b");
-    expect(await findMemoryRepositoryId("unknown",repos,materializations)).toBeNull();
-    expect(await findMemoryRepositoryId("recontei-app",[
-      ...repos,{repository:{id:"repo_c",name:"recontei-app"}},
-    ],materializations)).toBeNull();
   });
 
   it("bounds untrusted context and labels it as non-authoritative",()=>{

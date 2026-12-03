@@ -1793,6 +1793,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       const governanceRepos=repositories.filter(item=>item.role==="owner" &&
         item.repository.normalizedName==="mcp-access-stack");
       let governance:string|undefined;
+      let authorityRepositoryId:string|undefined;
       if(governanceRepos.length===1){
         const authorityId=governanceRepos[0]!.repository.id;
         const policyResponse=await this.relayAuthenticatedRequest(request,JSON.stringify({
@@ -1807,12 +1808,18 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         if(!complete)return appendMemoryContextText(response,
           "MCP V3 Central Memory governance incomplete or unavailable. Do not treat old rules as current. Reconcile the authority using memory_context; native recovery and deployment diagnostics remain available.",true);
         governance=complete;
+        authorityRepositoryId=authorityId;
       }else if(governanceRepos.length>1){
         return appendMemoryContextText(response,"MCP V3 Central Memory governance authority ambiguous; reconcile repository mapping.",true);
       }
       repositoryId=await findMemoryRepositoryId(
         invocation.arguments.workspaceId,repositories,
         id=>this.accountStore.listMaterializations(principal.userId!,id),
+        {
+          userId:principal.userId,
+          isActiveDevice:async deviceId=>!!await this.accountStore.getActiveDeviceForUser(principal.userId!,deviceId),
+          ...(authorityRepositoryId===undefined?{}:{authorityRepositoryId}),
+        },
       );
       if(!repositoryId){
         if(governance){
@@ -1838,7 +1845,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         Number.isSafeInteger(previousCursor.seq) && previousCursor.seq>=0
         ?previousCursor.seq:0;
       const authorized=await this.accountStore.getRepositoryForUser(principal.userId,repositoryId);
-      const canMirror=!!authorized && authorized.role!=="viewer" && instanceId!==undefined;
+      if(!authorized)return appendMemoryContextText(response,
+        "MCP V3 Central Memory repository access no longer available. Reconcile workspace context.",true);
+      const canMirror=authorized.role!=="viewer" && instanceId!==undefined;
       let briefingData:Record<string,unknown>|null=null;
       let backupPending=false;
       for(let page=0;page<8;page++){

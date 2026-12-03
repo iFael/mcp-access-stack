@@ -1,19 +1,36 @@
-/** Repo mapping is derived from authenticated Edge account state, not model text. */
+/** Resolve repository memory from the caller's registered materialization. */
 export async function findMemoryRepositoryId(
-  workspaceId:string,
-  repositories:ReadonlyArray<{repository:{id:string;name:string}}>,
-  materializations:(repositoryId:string)=>Promise<ReadonlyArray<{workspaceId:string}>>,
-):Promise<string|null> {
-  if(!workspaceId||workspaceId.length>128)return null;
-  const matched:string[]=[];
-  for(const {repository} of repositories){
-    if(repository.name===workspaceId){
-      matched.push(repository.id);continue;
-    }
-    const physical=await materializations(repository.id);
-    if(physical.some(item=>item.workspaceId===workspaceId))matched.push(repository.id);
+  workspaceId: string,
+  repositories: ReadonlyArray<{repository: {id: string}}>,
+  materializations: (repositoryId: string) => Promise<ReadonlyArray<{
+    repositoryId: string; userId: string; workspaceId: string; deviceId?: string;
+  }>>,
+  identity: {
+    userId: string;
+    isActiveDevice: (deviceId: string) => Promise<boolean>;
+    authorityRepositoryId?: string;
+  },
+): Promise<string | null> {
+  if (!workspaceId || workspaceId.length > 128) return null;
+  // The canonical Oracle workspace is the one explicit binding, verified by
+  // the caller against the activated governance authority.
+  if (workspaceId === "mcp-access-stack") {
+    const authority = identity.authorityRepositoryId;
+    return authority && repositories.some(({repository}) => repository.id === authority) ? authority : null;
   }
-  return matched.length===1?matched[0]!:null;
+
+  let matched: string | null = null;
+  for (const {repository} of repositories) {
+    for (const item of await materializations(repository.id)) {
+      if (item.repositoryId !== repository.id || item.userId !== identity.userId ||
+          item.workspaceId !== workspaceId) continue;
+      if (item.deviceId !== undefined && !await identity.isActiveDevice(item.deviceId)) continue;
+      if (matched !== null && matched !== repository.id) return null;
+      matched = repository.id;
+      break;
+    }
+  }
+  return matched;
 }
 
 export const GOVERNANCE_QUERY = "governance:";
