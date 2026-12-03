@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -101,6 +102,35 @@ function config(overrides: Partial<OracleChannelConnectorConfig> = {}): OracleCh
     ...overrides,
   };
 }
+
+it("keeps the process alive for the next connection attempt with no other handles", () => {
+  const connectorUrl = new URL("../../src/oracle-channel-connector.ts", import.meta.url).href;
+  const program = `
+    import { OracleChannelConnector } from ${JSON.stringify(connectorUrl)};
+    const controller = new AbortController();
+    let attempts = 0;
+    const connector = new OracleChannelConnector({
+      channelUrl: new URL(${JSON.stringify(CHANNEL_URL)}),
+      channelToken: "c".repeat(48),
+      orchestratorToken: "r".repeat(48),
+    }, {
+      random: () => 0,
+      socketFactory() {
+        if (++attempts === 2) controller.abort();
+        throw new Error("synthetic connection failure");
+      },
+    });
+    connector.run(controller.signal).then(() => process.stdout.write(String(attempts)));
+  `;
+  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", program], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  expect(child.error).toBeUndefined();
+  expect(child.stderr).toBe("");
+  expect(child.status).toBe(0);
+  expect(child.stdout).toBe("2");
+}, 12_000);
 
 function requestFrame(
   method: string,
