@@ -83,7 +83,7 @@ if [[ "$phase" == runtime-maintenance ]]; then
   stager_source="$root/tooling/update-control-oracle-runtime.mjs"
   unit_source="$root/deploy/linux/mcp-v3-oracle-runtime-maintenance@.service"
   policy_source="$root/deploy/linux/01-mcp-v3-oracle-runtime-maintenance.rules"
-  helper_pin=687d192beef17dcefaef55af959ebea01dbf12e399509206ed6d4752eba03241
+  helper_pin=802b3e6ec9a689977d4b7e26fbdb2ce6b8f525a73fc1c33567e386c8818a3798
   stager_pin=05ab393f68bd69a8efee0562c00c9bf139e065fe11cec1bdb2ffbf249f36423e
   unit_pin=518d5bca2ee12735716afdb255ca438b4fe01b99584d9874414dae21a82b0595
   policy_pin=d0a82e955581ce6179a6d184b9d9c175d1525d37223ba8b4ae863b230a392f17
