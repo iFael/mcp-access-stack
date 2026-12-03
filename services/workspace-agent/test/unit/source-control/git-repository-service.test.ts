@@ -948,6 +948,96 @@ describe("GitRepositoryService sync", () => {
     expect(head()).toBe(remoteSha);
   }, 30_000);
 
+  it.each(["switch", "fast-forward", "switch-and-fast-forward"] as const)(
+    "refuses %s before changing HEAD when a target removes ignore rules",
+    async (mode) => {
+      const { service } = await setupRepository();
+      const root = fixture!.workspacePath;
+      await addBareOriginForSync();
+      await writeWorkspaceFile(root, ".gitignore", "/plans/\n");
+      git(root, ["add", ".gitignore"]);
+      git(root, ["commit", "-m", "ignore plans"]);
+      const originalSha = head();
+      git(root, ["branch", "dev"]);
+      git(root, ["checkout", "-b", "remote-dev"]);
+      git(root, ["rm", ".gitignore"]);
+      git(root, ["commit", "-m", "remove ignore"]);
+      const targetSha = head();
+      const targetBranch = mode === "fast-forward" ? "main" : "dev";
+      git(root, ["push", "origin", "HEAD:refs/heads/" + targetBranch]);
+      if (mode === "switch") git(root, ["branch", "-f", "dev", targetSha]);
+      git(root, ["checkout", "main"]);
+      await writeWorkspaceFile(root, "plans/task.txt", "preserve\n");
+
+      await expect(service.syncBranch({
+        workspaceId: "test", branch: targetBranch, remote: "origin", expectedRemoteSha: targetSha,
+      })).rejects.toMatchObject({ code: "GIT_INDEX_CHANGED" });
+      expect(currentBranch()).toBe("main");
+      expect(head()).toBe(originalSha);
+      expect(await readFile(path.join(root, "plans/task.txt"), "utf8")).toBe("preserve\n");
+      expect(git(root, ["status", "--porcelain"])).toBe("");
+      expect(git(root, ["rev-parse", targetBranch]).trim()).toBe(mode === "switch" ? targetSha : originalSha);
+    },
+  );
+
+  it("rejects an unsafe intermediate checkout even if the remote restores the ignore rule", async () => {
+    const { service } = await setupRepository();
+    const root = fixture!.workspacePath;
+    await addBareOriginForSync();
+    await writeWorkspaceFile(root, ".gitignore", "/plans/\n");
+    git(root, ["add", ".gitignore"]);
+    git(root, ["commit", "-m", "ignore plans"]);
+    const originalSha = head();
+    git(root, ["checkout", "-b", "dev"]);
+    git(root, ["rm", ".gitignore"]);
+    git(root, ["commit", "-m", "remove ignore"]);
+    const intermediateSha = head();
+    git(root, ["checkout", "-b", "remote-dev"]);
+    await writeWorkspaceFile(root, ".gitignore", "/plans/\n");
+    git(root, ["add", ".gitignore"]);
+    git(root, ["commit", "-m", "restore ignore"]);
+    const remoteSha = head();
+    git(root, ["push", "origin", "HEAD:refs/heads/dev"]);
+    git(root, ["checkout", "main"]);
+    await writeWorkspaceFile(root, "plans/task.txt", "preserve\n");
+    await expect(service.syncBranch({
+      workspaceId: "test", branch: "dev", remote: "origin", expectedRemoteSha: remoteSha,
+    })).rejects.toMatchObject({ code: "GIT_INDEX_CHANGED" });
+    expect(currentBranch()).toBe("main");
+    expect(head()).toBe(originalSha);
+    expect(git(root, ["rev-parse", "dev"]).trim()).toBe(intermediateSha);
+    expect(await readFile(path.join(root, "plans/task.txt"), "utf8")).toBe("preserve\n");
+  });
+
+  it.each([true, false])("preserves ignored files during sync (collision=%s)", async (collision) => {
+    const { service } = await setupRepository();
+    const root = fixture!.workspacePath;
+    await addBareOriginForSync();
+    await writeWorkspaceFile(root, ".gitignore", "/cache/\n");
+    git(root, ["add", ".gitignore"]);
+    git(root, ["commit", "-m", "ignore cache"]);
+    const originalSha = head();
+    git(root, ["checkout", "-b", "dev"]);
+    const targetPath = collision ? "cache/private.txt" : "remote.txt";
+    await writeWorkspaceFile(root, targetPath, "remote\n");
+    git(root, ["add", "-f", targetPath]);
+    git(root, ["commit", "-m", "remote change"]);
+    const targetSha = head();
+    git(root, ["push", "origin", "dev"]);
+    git(root, ["checkout", "main"]);
+    await writeWorkspaceFile(root, "cache/private.txt", "preserve\n");
+    const input = { workspaceId: "test", branch: "dev", remote: "origin", expectedRemoteSha: targetSha };
+    if (collision) {
+      await expect(service.syncBranch(input)).rejects.toMatchObject({ code: "GIT_INDEX_CHANGED" });
+      expect(currentBranch()).toBe("main");
+      expect(head()).toBe(originalSha);
+    } else {
+      await expect(service.syncBranch(input)).resolves.toMatchObject({ headSha: targetSha, switched: true });
+    }
+    expect(await readFile(path.join(root, "cache/private.txt"), "utf8")).toBe("preserve\n");
+    expect(git(root, ["status", "--porcelain"])).toBe("");
+  });
+
   it("refuses synchronization when the repository has untracked files", async () => {
     const { service, headSha } = await setupRepository();
     await addBareOriginForSync();

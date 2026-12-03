@@ -95,6 +95,7 @@ export interface GitProcessExecutor {
   indexIsClean(cwd: string, signal?: AbortSignal): Promise<boolean>;
   worktreeIsClean(cwd: string, signal?: AbortSignal): Promise<boolean>;
   repositoryIsClean(cwd: string, signal?: AbortSignal): Promise<boolean>;
+  assertSyncCheckoutSafe(cwd: string, headSha: string, targetSha: string, remoteSha: string, signal?: AbortSignal): Promise<void>;
   switchBranch(cwd: string, branch: string, signal?: AbortSignal): Promise<void>;
   fetchBranch(cwd: string, remote: string, branch: string, signal?: AbortSignal): Promise<string>;
   commit(cwd: string, message: string, signal?: AbortSignal): Promise<void>;
@@ -305,8 +306,34 @@ export class HardenedGitProcessRunner implements GitProcessExecutor {
     ).trim().length === 0;
   }
 
+  async assertSyncCheckoutSafe(cwd: string, headSha: string, targetSha: string, remoteSha: string, signal?: AbortSignal): Promise<void> {
+    const ignored = await this.listIgnoredPaths(cwd, signal);
+    if (ignored.length === 0) return;
+
+    // Check both transitions before switching: a temporary target checkout
+    // can expose or overwrite ignored data even if the final tree would not.
+    const normalize = (value: string) => value.replace(/\/+$/u, "").toLocaleLowerCase("en-US");
+    const overlaps = (left: string, right: string) =>
+      left === right || left.startsWith(right + "/") || right.startsWith(left + "/");
+    const ignoredPaths = ignored.map(normalize);
+    for (const [from, to] of [[headSha, targetSha], [targetSha, remoteSha]] as const) {
+      if (from === to) continue;
+      const changed = this.completeStashRecords(await this.invokeSuccess(cwd,
+        ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", from, to], signal));
+      for (const touched of changed.map(normalize)) {
+        const ignoreDirectory = touched === ".gitignore" ? "" :
+          touched.endsWith("/.gitignore") ? touched.slice(0, -"/.gitignore".length) : undefined;
+        if (ignoredPaths.some(entry => overlaps(entry, touched) ||
+          (ignoreDirectory !== undefined && (ignoreDirectory === "" || overlaps(entry, ignoreDirectory))))) {
+          throw new AppError("GIT_INDEX_CHANGED",
+            "Git synchronization could expose or overwrite ignored workspace data; no branch switch or fast-forward was started.");
+        }
+      }
+    }
+  }
+
   async switchBranch(cwd: string, branch: string, signal?: AbortSignal): Promise<void> {
-    await this.invokeSuccess(cwd, this.mutationArgs(["switch", branch]), signal);
+    await this.invokeSuccess(cwd, this.mutationArgs(["switch", "--no-overwrite-ignore", branch]), signal);
   }
 
   async fetchBranch(
@@ -341,7 +368,7 @@ export class HardenedGitProcessRunner implements GitProcessExecutor {
   }
 
   async mergeFastForward(cwd: string, sourceSha: string, signal?: AbortSignal): Promise<void> {
-    await this.invokeSuccess(cwd, this.mutationArgs(["merge", "--ff-only", sourceSha]), signal);
+    await this.invokeSuccess(cwd, this.mutationArgs(["merge", "--ff-only", "--no-overwrite-ignore", sourceSha]), signal);
   }
 
   async remoteBranchSha(

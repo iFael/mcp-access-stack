@@ -134,7 +134,7 @@ describe("HardenedGitProcessRunner", () => {
     await runner.pushTag(process.cwd(), "origin", "v1.1.0-beta.83", sha);
 
     expect(calls[0]!.slice(-5)).toEqual(["restore", "--staged", "--", "src/a.ts", "src/b.ts"]);
-    expect(calls[1]!.slice(-3)).toEqual(["merge", "--ff-only", sha]);
+    expect(calls[1]!.slice(-4)).toEqual(["merge", "--ff-only", "--no-overwrite-ignore", sha]);
     expect(calls[2]!.slice(-3)).toEqual(["push", "origin", `${sha}:refs/heads/feature/task4`]);
     expect(calls[3]!.slice(-3)).toEqual(["push", "origin", `${sha}:refs/tags/v1.1.0-beta.83`]);
     for (const call of calls) {
