@@ -113,11 +113,29 @@ def assert_settled(connection):
         raise ValueError("unreconciled execution")
 
 
-def verified_snapshot(ledger, destination):
+def offline_ledger_stamp(ledger):
+    # With both managed services stopped, only use immutable mode if there
+    # are no sidecars that might contain state not present in the main file.
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            ledger.with_name(ledger.name + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("offline ledger has SQLite sidecars")
+    info = ledger.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("unsafe offline ledger")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def verified_snapshot(ledger, destination, *, offline=False):
+    stamp = offline_ledger_stamp(ledger) if offline else None
     with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".snapshot-", delete=False) as temporary:
         stage = Path(temporary.name)
     try:
-        with closing(read_only_db(ledger)) as source, closing(sqlite3.connect(stage)) as copy:
+        source_db = (sqlite3.connect(ledger.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=5)
+                     if offline else read_only_db(ledger))
+        with closing(source_db) as source, closing(sqlite3.connect(stage)) as copy:
             assert_settled(source)
             source.backup(copy)
             if copy.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
@@ -131,6 +149,8 @@ def verified_snapshot(ledger, destination):
         with stage.open("rb") as stream:
             os.fsync(stream.fileno())
         digest = sha256(stage)
+        if offline and offline_ledger_stamp(ledger) != stamp:
+            raise ValueError("offline ledger changed during snapshot")
         os.link(stage, destination, follow_symlinks=False)
         stage.unlink()
         sync_directory(destination.parent)
@@ -296,7 +316,7 @@ class InstalledRuntime:
 
     def snapshot(self, destination):
         self.assert_inactive()
-        return verified_snapshot(known_ledger(), destination)
+        return verified_snapshot(known_ledger(), destination, offline=True)
 
     def prepare(self, plan):
         self.assert_inactive()

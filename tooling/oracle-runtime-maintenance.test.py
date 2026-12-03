@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -143,6 +144,52 @@ class MaintenanceTest(unittest.TestCase):
             self.assertEqual(maintenance.broker_request({**submit, "action": "status"})["status"], "succeeded")
             self.assertEqual(maintenance.broker_request(submit)["status"], "succeeded")
             self.assertEqual(command.call_count, 1)
+
+    def test_snapshot_of_closed_wal_database_from_read_only_directory(self):
+        source = self.state / "readonly"
+        source.mkdir()
+        database = source / "ledger.sqlite"
+        destination = self.state / "backup.sqlite"
+        connection = sqlite3.connect(database)
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.executescript(
+                "CREATE TABLE release_runs(status TEXT);"
+                "CREATE TABLE step_attempts(status TEXT);"
+                "INSERT INTO release_runs VALUES ('succeeded');"
+            )
+        finally:
+            connection.close()
+        self.assertFalse(Path(str(database) + "-wal").exists())
+        source.chmod(0o555)
+        try:
+            if os.access(source, os.W_OK):
+                self.skipTest("requires a process without permission to write to source")
+            with patch.object(maintenance, "known_ledger", return_value=database), \
+                 patch.object(maintenance.InstalledRuntime, "assert_inactive"):
+                digest = maintenance.InstalledRuntime().snapshot(destination)
+            self.assertEqual(digest, hashlib.sha256(destination.read_bytes()).hexdigest())
+            self.assertFalse(Path(str(database) + "-wal").exists())
+            with sqlite3.connect(destination.as_uri() + "?mode=ro&immutable=1", uri=True) as copy:
+                self.assertEqual(copy.execute("SELECT status FROM release_runs").fetchall(), [("succeeded",)])
+        finally:
+            source.chmod(0o700)
+
+    def test_offline_snapshot_refuses_sidecar_before_opening_database(self):
+        database = self.state / "ledger.sqlite"
+        database.touch()
+        destination = self.state / "backup.sqlite"
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix):
+                sidecar = Path(str(database) + suffix)
+                sidecar.write_bytes(b"unverified state")
+                try:
+                    with self.assertRaisesRegex(ValueError, "SQLite sidecars"):
+                        maintenance.verified_snapshot(database, destination, offline=True)
+                    self.assertFalse(destination.exists())
+                    self.assertEqual(sidecar.read_bytes(), b"unverified state")
+                finally:
+                    sidecar.unlink()
 
     def test_offline_snapshot_is_private_and_rejects_pending_effects(self):
         ledger, snapshot = self.state / "ledger.sqlite", self.state / "backup.sqlite"
