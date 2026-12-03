@@ -15,6 +15,7 @@ import type {
   ReleaseRunEvent,
   ReleaseRunPage,
   ReleaseRunRequest,
+  ReleaseRunScope,
   ReleaseRunSnapshot,
   ReleaseRunStatus,
   ReleaseStage,
@@ -93,6 +94,10 @@ const HASH_PATTERN = /^[0-9a-f]{64}$/u;
 const COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 const IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/u;
 const ACTOR_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/u;
+const SCOPED_ID = "[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
+const OWNER_SCOPE_PATTERN = new RegExp("^user:usr_" + SCOPED_ID + "$", "u");
+const REPOSITORY_ID_PATTERN = new RegExp("^repo_" + SCOPED_ID + "$", "u");
+const MATERIALIZATION_ID_PATTERN = new RegExp("^mat_" + SCOPED_ID + "$", "u");
 
 export interface CreateRunResult {
   readonly run: ReleaseRunSnapshot;
@@ -135,8 +140,13 @@ export class ReleaseOrchestrator {
     });
   }
 
-  public createRun(request: ReleaseRunRequest): CreateRunResult {
+  /** Only in-process callers may supply scope, after resolving identity and access. */
+  public createRun(request: ReleaseRunRequest, scope?: ReleaseRunScope): CreateRunResult {
     validateRunRequest(request);
+    const scopeJson = scope === undefined ? null : runScopeJson(scope);
+    // '/' is forbidden in caller idempotency keys, so legacy keys cannot alias this namespace.
+    const createKey = scopeJson === null ? request.idempotencyKey
+      : "scoped/" + sha256(canonicalJson([scopeJson, request.idempotencyKey]));
     const blueprint = this.requireBlueprint(request.blueprintId, request.blueprintVersion);
     const blueprintJson = canonicalJson(blueprint);
     const blueprintSha256 = sha256(blueprintJson);
@@ -153,7 +163,7 @@ export class ReleaseOrchestrator {
     return this.ledger.transaction(() => {
       const existing = this.ledger.get<RunRow>(
         "SELECT * FROM release_runs WHERE create_idempotency_key = ?",
-        [request.idempotencyKey],
+        [createKey],
       );
       if (existing) {
         if (existing.create_request_sha256 !== requestSha256) {
@@ -162,7 +172,7 @@ export class ReleaseOrchestrator {
             "Run idempotency key was already used with different release inputs.",
           );
         }
-        return { run: this.getRun(existing.run_id), created: false };
+        return { run: this.getRunForScope(existing.run_id, scope), created: false };
       }
 
       const registered = this.ledger.get<{ sha256: string }>(
@@ -188,12 +198,16 @@ export class ReleaseOrchestrator {
           blueprintSha256,
           request.targetRelease,
           request.sourceCommitSha,
-          request.idempotencyKey,
+          createKey,
           requestSha256,
           now,
           now,
         ],
       );
+
+      if (scopeJson !== null) {
+        this.ledger.run("INSERT INTO release_run_scopes (run_id, scope_json) VALUES (?, ?)", [runId, scopeJson]);
+      }
 
       blueprint.steps.forEach((step, ordinal) => {
         this.ledger.run(
@@ -833,7 +847,7 @@ export class ReleaseOrchestrator {
     });
   }
 
-  public listRuns(limit = 20, cursor?: ReleaseRunCursor): ReleaseRunPage {
+  public listRuns(limit = 20, cursor?: ReleaseRunCursor, scope?: ReleaseRunScope): ReleaseRunPage {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       fail("INVALID_ARGUMENT", "Run page limit must be between 1 and 100.");
     }
@@ -843,17 +857,16 @@ export class ReleaseOrchestrator {
         fail("INVALID_ARGUMENT", "Run cursor timestamp is invalid.");
       }
     }
+    const scopeJson = scope === undefined ? null : runScopeJson(scope);
+    const select = `SELECT r.run_id, r.created_at FROM release_runs r
+      LEFT JOIN release_run_scopes s ON s.run_id = r.run_id WHERE s.scope_json IS ?`;
+    const order = " ORDER BY r.created_at DESC, r.run_id DESC LIMIT ?";
     const rows = cursor
       ? this.ledger.all<{ run_id: string; created_at: string }>(
-          `SELECT run_id, created_at FROM release_runs
-           WHERE created_at < ? OR (created_at = ? AND run_id < ?)
-           ORDER BY created_at DESC, run_id DESC LIMIT ?`,
-          [cursor.createdAt, cursor.createdAt, cursor.runId, limit + 1],
+          select + " AND (r.created_at < ? OR (r.created_at = ? AND r.run_id < ?))" + order,
+          [scopeJson, cursor.createdAt, cursor.createdAt, cursor.runId, limit + 1],
         )
-      : this.ledger.all<{ run_id: string; created_at: string }>(
-          "SELECT run_id, created_at FROM release_runs ORDER BY created_at DESC, run_id DESC LIMIT ?",
-          [limit + 1],
-        );
+      : this.ledger.all<{ run_id: string; created_at: string }>(select + order, [scopeJson, limit + 1]);
     const hasMore = rows.length > limit;
     const pageRows = rows.slice(0, limit);
     const last = pageRows.at(-1);
@@ -863,6 +876,16 @@ export class ReleaseOrchestrator {
         ? { createdAt: last.created_at, runId: last.run_id }
         : null,
     };
+  }
+
+  public getRunForScope(runId: string, scope?: ReleaseRunScope): ReleaseRunSnapshot {
+    validateRunId(runId);
+    const scopeJson = scope === undefined ? null : runScopeJson(scope);
+    const stored = this.ledger.get<{ scope_json: string }>(
+      "SELECT scope_json FROM release_run_scopes WHERE run_id = ?", [runId],
+    );
+    if ((stored?.scope_json ?? null) !== scopeJson) fail("RUN_NOT_FOUND", "Release run not found.");
+    return this.getRun(runId);
   }
 
   public getRun(runId: string): ReleaseRunSnapshot {
@@ -1186,6 +1209,22 @@ export class ReleaseOrchestrator {
     );
     this.appendEvent(runId, "run.succeeded", {}, actorId, now);
   }
+}
+
+function runScopeJson(scope: ReleaseRunScope): string {
+  if (!scope || typeof scope.ownerScope !== "string" || !OWNER_SCOPE_PATTERN.test(scope.ownerScope) ||
+      typeof scope.repositoryId !== "string" || !REPOSITORY_ID_PATTERN.test(scope.repositoryId)) {
+    fail("INVALID_ARGUMENT", "Release run scope requires stable owner and repository IDs.");
+  }
+  const { target } = scope;
+  if (target?.kind === "repository") {
+    return canonicalJson([scope.ownerScope, scope.repositoryId, target.kind]);
+  }
+  if (target?.kind === "materialization" && typeof target.materializationId === "string" &&
+      MATERIALIZATION_ID_PATTERN.test(target.materializationId)) {
+    return canonicalJson([scope.ownerScope, scope.repositoryId, target.kind, target.materializationId]);
+  }
+  fail("INVALID_ARGUMENT", "Release run target requires a repository or stable materialization ID.");
 }
 
 function validateRunRequest(request: ReleaseRunRequest): void {

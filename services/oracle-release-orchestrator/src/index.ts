@@ -56,6 +56,7 @@ export type {
   ReleaseRunEvent,
   ReleaseRunPage,
   ReleaseRunRequest,
+  ReleaseRunScope,
   ReleaseRunSnapshot,
   ReleaseRunStatus,
   ReleaseStage,

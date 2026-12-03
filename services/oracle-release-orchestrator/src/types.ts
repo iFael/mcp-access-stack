@@ -91,6 +91,14 @@ export interface ReleaseWorkflowBlueprint {
   readonly steps: readonly StepDefinition[];
 }
 
+export interface ReleaseRunScope {
+  readonly ownerScope: string;
+  readonly repositoryId: string;
+  readonly target:
+    | { readonly kind: "repository" }
+    | { readonly kind: "materialization"; readonly materializationId: string };
+}
+
 export interface ReleaseRunRequest {
   readonly blueprintId: string;
   readonly blueprintVersion: number;

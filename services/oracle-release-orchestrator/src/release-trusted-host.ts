@@ -1,7 +1,7 @@
 import type { ReleaseOrchestrator } from "./engine/release-orchestrator.js";
 import type { ReleaseExecutionResult } from "./release-workflow-executor.js";
 import type { ReleaseCapabilityRegistry } from "./release-capability-registry.js";
-import type { ReleaseRunSnapshot } from "./types.js";
+import type { ReleaseRunScope, ReleaseRunSnapshot } from "./types.js";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
 const SHA = /^[a-f0-9]{40}$/u;
@@ -13,6 +13,7 @@ export interface TrustedReleasePrincipal {
   readonly workspaceId: string;
   readonly authenticatedActorId: string;
   readonly ownerScope: string;
+  readonly scope?: ReleaseRunScope;
 }
 
 export interface TrustedReleaseAdvanceInput {
@@ -64,7 +65,8 @@ export function createTrustedOracleReleaseHost(
       !principal || principal.workspaceId !== options.workspaceId ||
       !PRINCIPAL.test(principal.authenticatedActorId) ||
       typeof principal.ownerScope !== "string" || !principal.ownerScope.trim() ||
-      principal.ownerScope.length > 256) {
+      principal.ownerScope.length > 256 ||
+      (principal.scope !== undefined && principal.scope?.ownerScope !== principal.ownerScope)) {
       throw new Error("ORACLE_TRUSTED_HOST_ARGUMENT_INVALID");
     }
   }
@@ -82,10 +84,10 @@ export function createTrustedOracleReleaseHost(
     async advance(input, principal) {
       assertInput(input, principal);
       if (!executor) throw new Error("RELEASE_CAPABILITY_INCOMPLETE");
+      const snapshot = orchestrator.getRunForScope(input.runId, principal.scope);
       if (activeRuns.has(input.runId)) throw new Error("ORACLE_RELEASE_OPERATION_IN_PROGRESS");
       activeRuns.add(input.runId);
       try {
-        const snapshot = orchestrator.getRun(input.runId);
         assertSnapshot(snapshot, input);
         // Denied authorization must not even start a planned release.
         if (!await options.authorize(principal, input, snapshot)) {
@@ -93,7 +95,7 @@ export function createTrustedOracleReleaseHost(
         }
         // Compare-and-check again after asynchronous authorization: an
         // intervening caller must not inherit stale permission or state.
-        assertSnapshot(orchestrator.getRun(input.runId), input);
+        assertSnapshot(orchestrator.getRunForScope(input.runId, principal.scope), input);
         return await executor.advance(input.runId, principal.authenticatedActorId, undefined, {
           expectedLastSeq: input.expectedLastSeq,
           authorizeEffect: (effect, current) => options.authorize(principal, input, current, effect),
