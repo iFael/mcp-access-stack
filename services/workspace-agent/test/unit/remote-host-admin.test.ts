@@ -21,6 +21,32 @@ describe("Remote host administration", () => {
     expect(relayOperations).toContain("remoteHostAdmin");
     expect(relayResultSchemas.remoteHostAdmin).toBe(remoteHostAdminResultSchema);
   });
+  it("requires the primary and the inspected digest for runtime maintenance",async()=>{
+    const req = {workspaceId:"mcp-access-stack",target:"primary",operation:"maintain_oracle_runtime",
+      operationId:"33333333-3333-4333-8333-333333333333",action:"submit",planSha256:"a".repeat(64)};
+    const request = remoteHostAdminInputSchema.parse(req);
+    const binding = {workspaceId:req.workspaceId,target:req.target,operation:req.operation,operationId:req.operationId};
+    const valid = { ...binding,status:"succeeded",maintenance:{
+      planSha256:req.planSha256,artifactSha256:"b".repeat(64),sourceCommitSha:"c".repeat(40),
+      expectedCurrentSha:"d".repeat(40),expiresAtUnixSeconds:1800,phase:"prepared",
+    }};
+    const run=jest.fn(async()=>JSON.stringify(valid));
+    expect(await new RemoteHostAdminService({platform:"linux",run}).execute(request)).toEqual(valid);
+    expect(run).toHaveBeenCalledTimes(1);
+    for(const bad of [
+      {...req,target:"auxiliary"},{...req,planSha256:undefined},{...req,action:"inspect"},{...req,path:"/tmp/archive"},
+    ]) expect(remoteHostAdminInputSchema.safeParse(bad).success).toBe(false);
+    for(const bad of [
+      {...valid,maintenance:{...valid.maintenance,planSha256:"e".repeat(64)}},
+      {...valid,maintenance:{...valid.maintenance,phase:"paused"}},
+      {...valid,maintenance:undefined},
+    ]){
+      const service=new RemoteHostAdminService({platform:"linux",run:async()=>JSON.stringify(bad)});
+      expect(await service.execute(request))
+        .toEqual({...binding,status:"outcome_unknown",diagnostic:"invalid_receipt"});
+    }
+  });
+
   it("does not retry uncertain submission or route to another transport", async () => {
     const run = jest.fn(async () => { throw new Error("transport lost"); });
     const service = new RemoteHostAdminService({ platform: "linux", run });

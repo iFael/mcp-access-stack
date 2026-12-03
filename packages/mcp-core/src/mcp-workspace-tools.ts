@@ -1760,13 +1760,14 @@ export function registerWorkspaceTools(
   if (shouldInclude("remote_host_admin", include)) {
     server.registerTool("remote_host_admin", {
       title: "Inspect or administer an independently enrolled remote host",
-      description: "Owner-only protected host channel, independent of OCI Run Command. Inventory on primary or auxiliary; fixed ensure_swap_4g on auxiliary only. Requires independently enrolled broker, pinned SSH host key and dedicated restricted account. Inspect first, then submit once and reconcile status with the same operationId. Never replay or migrate an uncertain OCI operation automatically. No arbitrary commands, host addresses, credentials, paths or privilege enrollment.",
+      description: "Owner-only independently enrolled host channel. Inventory works on either host and ensure_swap_4g only on auxiliary. On primary, maintain_oracle_runtime prepares a root-approved package after pausing the read API and verifying a snapshot. Inspect returns the exact approved plan; submit requires explicit maintenance authorization and the inspected planSha256. Reconcile the same operationId and planSha256 with status until terminal. Preparation leaves both Update Control units stopped. Use the existing independently authorized service start for activation.",
       inputSchema: z.strictObject({
         workspaceId: z.literal("mcp-access-stack"),
         target: z.enum(["primary", "auxiliary"]),
-        operation: z.enum(["inventory", "ensure_swap_4g"]),
+        operation: z.enum(["inventory", "ensure_swap_4g", "maintain_oracle_runtime"]),
         action: z.enum(["inspect", "submit", "status"]),
         operationId: remoteHostAdminInputSchema.options[0].shape.operationId,
+        planSha256: remoteHostAdminInputSchema.options[2].shape.planSha256.describe("Required for maintenance submit and status. Use the digest returned by inspect."),
       }),
       outputSchema: remoteHostAdminResultSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },

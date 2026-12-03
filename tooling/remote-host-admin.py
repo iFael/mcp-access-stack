@@ -7,6 +7,7 @@ Both host identities and the transport are independently enrolled by host root.
 import base64
 import fcntl
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import os
@@ -28,6 +29,9 @@ CONFIG = Path("/etc/mcp-access-stack/remote-host-admin")
 STATE = Path("/var/lib/mcp-v3-remote-host-admin")
 HELPER = Path("/usr/local/libexec/mcp-v3-oracle-admin.py")
 HELPER_SHA = "a427cfb01111c8b6584bc2998ad54bec5b0640afd6d413c7c061f1366d2f8376"
+RUNTIME_HELPER = Path("/usr/local/libexec/mcp-v3-oracle-runtime-maintenance.py")
+RUNTIME_DIGEST = re.compile(r"[a-f0-9]{64}")
+RUNTIME_SHA = re.compile(r"[a-f0-9]{40}")
 SWAP_BYTES = 4294967296
 SWAP_ENTRY = ["/swapfile", "none", "swap", "sw", "0", "0"]
 COMMAND = "mcp-v3-host-admin"
@@ -58,7 +62,13 @@ def decode(raw):
 
 
 def validate(request):
-    if (not isinstance(request, dict) or set(request) != set(BOUND) | {"action"}
+    if not isinstance(request, dict):
+        raise ValueError("invalid_request")
+    runtime = request.get("operation") == "maintain_oracle_runtime"
+    keys = set(BOUND) | {"action"}
+    if runtime and request.get("action") != "inspect":
+        keys.add("planSha256")
+    if (set(request) != keys
             or request["workspaceId"] != "mcp-access-stack"
             or request["target"] not in HOSTS
             or not isinstance(request["operationId"], str) or not UUID.fullmatch(request["operationId"])):
@@ -68,7 +78,15 @@ def validate(request):
     if (request["operation"] == "ensure_swap_4g" and request["target"] == "auxiliary"
             and request["action"] in ("inspect", "submit", "status")):
         return request
+    if (runtime and request["target"] == "primary"
+            and request["action"] in ("inspect", "submit", "status")
+            and (request["action"] == "inspect" or matches(RUNTIME_DIGEST, request["planSha256"]))):
+        return request
     raise ValueError("invalid_operation")
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
 def receipt(request, status, **fields):
@@ -81,6 +99,8 @@ def validate_receipt(request, value):
         raise ValueError("receipt_binding")
     status = value.get("status")
     keys = set(BOUND) | {"status"}
+    if request["operation"] == "maintain_oracle_runtime":
+        return validate_runtime_receipt(request, value, keys)
     if status == "ready" and request["action"] == "inspect":
         if request["operation"] == "inventory":
             keys.add("inventory")
@@ -108,6 +128,51 @@ def validate_receipt(request, value):
     if set(value) != keys:
         raise ValueError("unexpected_receipt_fields")
     return value
+
+
+def validate_runtime_receipt(request, value, keys):
+    status, action = value["status"], request["action"]
+    details = value.get("maintenance")
+    if details is None:
+        if status not in ("blocked", "busy", "not_found", "operation_conflict",
+                          "enrollment_required", "unavailable", "outcome_unknown") or set(value) != keys:
+            raise ValueError("invalid runtime status")
+        if (status == "not_found" and action != "status") or (status == "operation_conflict" and action == "inspect"):
+            raise ValueError("invalid runtime action")
+        return value
+    detail_keys = {"planSha256", "artifactSha256", "sourceCommitSha", "expectedCurrentSha", "expiresAtUnixSeconds"}
+    if (set(value) != keys | {"maintenance"} or not isinstance(details, dict)
+            or not matches(RUNTIME_DIGEST, details.get("planSha256"))
+            or not matches(RUNTIME_DIGEST, details.get("artifactSha256"))
+            or not matches(RUNTIME_SHA, details.get("sourceCommitSha"))
+            or not matches(RUNTIME_SHA, details.get("expectedCurrentSha"))
+            or type(details.get("expiresAtUnixSeconds")) is not int
+            or not 0 < details["expiresAtUnixSeconds"] <= MAX_NUMBER
+            or details["sourceCommitSha"] == details["expectedCurrentSha"]
+            or (action != "inspect" and details["planSha256"] != request["planSha256"])):
+        raise ValueError("invalid runtime binding")
+    if action == "inspect":
+        if status != "ready" or set(details) != detail_keys:
+            raise ValueError("invalid runtime approval")
+        return value
+    phases = ("queued", "reserved", "pausing", "paused", "snapshot_verified", "installing")
+    permitted = {"running": phases, "outcome_unknown": phases, "blocked": ("reserved",),
+                 "failed": ("reader_restored",), "succeeded": ("prepared",)}
+    if set(details) != detail_keys | {"phase"} or details["phase"] not in permitted.get(status, ()):
+        raise ValueError("invalid runtime phase")
+    return value
+
+
+def runtime_maintenance(request):
+    try:
+        trusted_root_file(RUNTIME_HELPER, limit=64 * 1024)
+        spec = importlib.util.spec_from_file_location("mcp_runtime_maintenance", RUNTIME_HELPER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        result = module.broker_request(request)
+    except FileNotFoundError as error:
+        raise EnrollmentRequired("runtime maintenance is not enrolled") from error
+    return receipt(request, **result)
 
 
 def bounded_read(path, limit):
@@ -378,13 +443,17 @@ def endpoint(request, hostname, read_inventory=read_inventory, swap=None):
     return validate_receipt(request, result)
 
 
-def broker(request, hostname, read_inventory=read_inventory, remote=ssh_exchange):
+def broker(request, hostname, read_inventory=read_inventory, remote=ssh_exchange,
+           maintenance=runtime_maintenance):
     validate(request)
     if hostname != HOSTS["primary"]:
         raise ValueError("wrong_host")
     try:
-        result = (receipt(request, "ready", inventory=read_inventory())
-                  if request["target"] == "primary" else remote(request))
+        if request["operation"] == "maintain_oracle_runtime":
+            result = maintenance(request)
+        else:
+            result = (receipt(request, "ready", inventory=read_inventory())
+                      if request["target"] == "primary" else remote(request))
         return validate_receipt(request, result)
     except EnrollmentRequired:
         return receipt(request, "enrollment_required")

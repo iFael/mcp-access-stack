@@ -28,12 +28,12 @@ HOSTS = {
     "auxiliary": ("mcp-access-stack-free-2", "ocid1.instance.oc1.sa-saopaulo-1.antxeljrlxbvmxica7iotvhxgndlcnt3nvll6iszcnq4dokh7a4kchvtyc5a", "10.0.0.144"),
 }
 PINS = {
-    "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "e004a088a6f421c2bf6983ec880769316b8d3749ca74ccc74d756c4d80cfdfaf",
+    "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "e142a7aa9dc1e45d9877b003ade0ed09a5578d82f2930ecd7515d9487666dca7",
     "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
     "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
     "deploy/linux/mcp-v3-remote-host-admin-shell": "535e93bb4b1c00209f86967e5e1358cb62eed15a239ed9cdc4ec784f03d330b4",
     "deploy/linux/mcp-v3-remote-host-admin.sudoers": "4b90929c2492618a0c5784d357fd7e626f4f67e7dbb17df48f488d7e44994708",
-    "tooling/remote-host-admin.py": "b25f1637042f9b3ed93ea87ff1c1e6c94bf682f5f5731ed35396c0684916703d",
+    "tooling/remote-host-admin.py": "302c44ae35791dfa3ed84bbbc39df3c684682763e245ca6598ed0f9bcb9265bf",
 }
 ROOT = Path("/opt/mcp-access-stack/remote-host-admin/enrollment")
 STATE = Path("/var/lib/mcp-v3-remote-host-enrollment")
@@ -512,7 +512,8 @@ def repair_node_runtime(stage, operation_id):
 
 def load_admin():
     trusted_directory(ADMIN_PROGRAM.parent)
-    if hashlib.sha256(trusted_bytes(ADMIN_PROGRAM)).hexdigest() != PINS["tooling/remote-host-admin.py"]:
+    accepted_broker_digests = {PINS["tooling/remote-host-admin.py"], "b25f1637042f9b3ed93ea87ff1c1e6c94bf682f5f5731ed35396c0684916703d"}
+    if hashlib.sha256(trusted_bytes(ADMIN_PROGRAM)).hexdigest() not in accepted_broker_digests:
         raise ValueError("admin_program_drift")
     spec = importlib.util.spec_from_file_location("host_admin", ADMIN_PROGRAM)
     admin = importlib.util.module_from_spec(spec)

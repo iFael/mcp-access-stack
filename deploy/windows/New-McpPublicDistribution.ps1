@@ -145,6 +145,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Pinned credential qualification runtime build 
 foreach ($relative in @(
     'tooling\remote-host-enrollment.py',
     'tooling\remote-host-admin.py',
+    'tooling\oracle-runtime-maintenance.py',
+    'tooling\update-control-oracle-runtime.mjs',
+    'deploy\linux\mcp-v3-oracle-runtime-maintenance@.service',
+    'deploy\linux\01-mcp-v3-oracle-runtime-maintenance.rules',
     'deploy\linux\Install-McpV3RemoteHostAdmin.sh',
     'deploy\linux\mcp-v3-remote-host-admin.socket',
     'deploy\linux\mcp-v3-remote-host-admin@.service',
