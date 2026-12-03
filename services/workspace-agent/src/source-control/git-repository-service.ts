@@ -870,6 +870,15 @@ export class GitRepositoryService implements GitRepositoryExecutor {
 
     const switched = previousBranch !== parsed.branch;
     const fastForwarded = previousTargetHeadSha !== parsed.expectedRemoteSha;
+    if (switched || fastForwarded) {
+      await this.runner.assertSyncCheckoutSafe(repository.repositoryRoot, previousHeadSha,
+        previousTargetHeadSha, parsed.expectedRemoteSha, context?.signal);
+    }
+    if (await this.runner.currentBranch(repository.repositoryRoot, context?.signal) !== previousBranch ||
+        await this.runner.headSha(repository.repositoryRoot, context?.signal) !== previousHeadSha ||
+        await this.runner.branchSha(repository.repositoryRoot, parsed.branch, context?.signal) !== previousTargetHeadSha) {
+      throw new AppError("GIT_HEAD_MISMATCH", "Git checkout changed during synchronization preflight.");
+    }
     try {
       if (switched) {
         await this.runner.switchBranch(
