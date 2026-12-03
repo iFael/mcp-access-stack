@@ -922,6 +922,7 @@ export const GITHUB_OPERATION_WORKFLOWS = [
   "edge-catalog-recover-prepare.yml",
   "companion-only-distribution.yml",
   "cloudflare-version-inventory.yml",
+  "github-credential-qualification.yml",
 ] as const;
 export type GitHubOperationWorkflow = (typeof GITHUB_OPERATION_WORKFLOWS)[number];
 
@@ -939,6 +940,10 @@ export const githubWorkflowOperationInputSchema = z.object({
   stageRunId: z.number().int().positive().optional(),
   ciRunId: z.number().int().positive().optional(),
 }).strict().superRefine((input,ctx)=>{
+  if(input.workflow==="github-credential-qualification.yml" &&
+      (input.workspaceId!=="mcp-access-stack" || input.owner!=="iFael" || input.repository!=="mcp-access-stack")) {
+    ctx.addIssue({code:"custom",message:"Credential qualification is restricted to the canonical MCP V3 repository."});
+  }
   const isPublic=input.workflow==="release.yml";
   const needsTag=isPublic || input.workflow==="release-tag-bootstrap.yml";
   if((needsTag && (!input.tag || input.tag.includes("-oracle.") || input.tag.includes("-companion."))) ||

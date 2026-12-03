@@ -172,6 +172,18 @@ describe("GitHubHttpClient fixed transport", () => {
     });
   });
 
+  it("dispatches credential qualification only for the fixed repository, without credential inputs",async()=>{
+    const fetchImpl=jest.fn(async()=>new Response(null,{status:204}));
+    const client=new GitHubHttpClient({credentialProvider,fetchImpl:fetchImpl as typeof fetch});
+    const op="11111111-2222-4333-8444-555555555555";
+    await expect(client.dispatchWorkflow("octo","app","github-credential-qualification.yml","a".repeat(40),{operation_id:op})).rejects.toMatchObject({code:"INVALID_ARGUMENT"});
+    await client.dispatchWorkflow("iFael","mcp-access-stack","github-credential-qualification.yml","a".repeat(40),
+      {operation_id:op,token:"synthetic-fixture"});
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(requestOf(fetchImpl).url).toBe("https://api.github.com/repos/iFael/mcp-access-stack/actions/workflows/github-credential-qualification.yml/dispatches");
+    expect(JSON.parse(String(requestOf(fetchImpl).init.body))).toEqual({
+      ref:"main",inputs:{operation_id:op,expected_main_sha:"a".repeat(40)}});
+  });
   it("dispatches the companion publication with only the operation, main SHA and CI run inputs", async () => {
     const fetchImpl=jest.fn(async()=>new Response(null,{status:204}));
     const client=new GitHubHttpClient({credentialProvider,fetchImpl:fetchImpl as typeof fetch});

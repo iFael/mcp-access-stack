@@ -281,6 +281,18 @@ describe("Edge catalog workflows",()=>{
     expect(f.calls).toHaveLength(0);
   });
 
+  it("dispatches real credential qualification once and reconciles its exact run",async()=>{
+    const f=edgeSetup();
+    const qualification:GitHubReleaseWorkflowInput={...edge,workflow:"github-credential-qualification.yml"};
+    await expect(f.coordinator.dispatch({...qualification,repository:"other"},context)).rejects.toMatchObject({code:"INVALID_ARGUMENT"});
+    expect(await f.coordinator.dispatch(qualification,context)).toEqual({status:"submitted",operationId});
+    expect(await f.coordinator.dispatch(qualification,context)).toEqual({status:"submitted",operationId});
+    expect(f.calls).toEqual([{workflow:"github-credential-qualification.yml",details:{operation_id:operationId}}]);
+    f.addRun("github-credential-qualification.yml","mcp-github-credential-"+operationId);
+    expect(await f.coordinator.reconcile(qualification,context)).toEqual({
+      status:"observed",operationId,runId:4242001,state:"completed",conclusion:"success",
+    });
+  });
   it("forwards the stage run id to the activation and finds each run by its own title",async()=>{
     const f=edgeSetup();
     const activation:GitHubReleaseWorkflowInput={...edge,workflow:"edge-catalog-activate.yml",stageRunId:40033066092};
