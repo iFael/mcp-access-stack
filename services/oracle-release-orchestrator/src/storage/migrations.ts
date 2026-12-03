@@ -204,4 +204,16 @@ export const LEDGER_MIGRATIONS: readonly LedgerMigration[] = [
         BEGIN SELECT RAISE(ABORT, 'operation_reconciliations_are_immutable'); END;
     `,
   },
+  {
+    version: 3,
+    sql: `
+      CREATE TABLE run_delivery_checkpoints (
+        run_id TEXT NOT NULL,
+        destination TEXT NOT NULL CHECK (destination IN ('progress', 'audit')),
+        ack_seq INTEGER NOT NULL CHECK (ack_seq > 0),
+        PRIMARY KEY (run_id, destination),
+        FOREIGN KEY (run_id, ack_seq) REFERENCES run_events (run_id, seq)
+      );
+    `,
+  },
 ];

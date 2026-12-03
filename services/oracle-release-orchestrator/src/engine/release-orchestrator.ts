@@ -238,11 +238,12 @@ export class ReleaseOrchestrator {
     });
   }
 
-  public startRun(runId: string, actorId: string): ReleaseRunSnapshot {
+  public startRun(runId: string, actorId: string, expectedLastSeq?: number): ReleaseRunSnapshot {
     validateRunId(runId);
     validateActor(actorId);
     return this.ledger.transaction(() => {
       const run = this.requireRun(runId);
+      this.assertExpectedSequence(run, expectedLastSeq);
       if (run.status === "running") return this.getRun(runId);
       if (run.status !== "planned") {
         fail("INVALID_TRANSITION", `Cannot start run from ${run.status}.`);
@@ -262,6 +263,7 @@ export class ReleaseOrchestrator {
     stepId: string,
     idempotencyKey: string,
     actorId: string,
+    expectedLastSeq?: number,
   ): BeginStepResult {
     validateRunId(runId);
     validateIdentifier(stepId, "stepId");
@@ -270,6 +272,7 @@ export class ReleaseOrchestrator {
 
     return this.ledger.transaction(() => {
       const run = this.requireRun(runId);
+      this.assertExpectedSequence(run, expectedLastSeq);
       if (run.status !== "running") {
         fail(
           run.status === "paused_outcome_unknown" ? "RECONCILIATION_REQUIRED" : "INVALID_TRANSITION",
@@ -1113,6 +1116,12 @@ export class ReleaseOrchestrator {
       ids.push(evidenceId);
     }
     return ids;
+  }
+
+  private assertExpectedSequence(run: RunRow, expectedLastSeq?: number): void {
+    if (expectedLastSeq !== undefined && run.last_seq !== expectedLastSeq) {
+      fail("INVALID_TRANSITION", "Release run changed while authorization was pending.");
+    }
   }
 
   private appendEvent(

@@ -100,6 +100,33 @@ describe("trusted Oracle one-writer in-process boundary",()=>{
       .rejects.toThrow("ORACLE_TRUSTED_HOST_EXPECTED_STATE_MISMATCH");
   });
 
+  it("revalidates host policy before each effect and leaves a revoked step undispatched",async()=>{
+    const run=planned();
+    let allowed=true;
+    const dispatched:string[]=[];
+    const registry=composeReleaseCapabilities({other:beta80ReleaseBlueprint.steps.map(step=>({
+      action:step.action,executionClass:step.executionClass,
+      authorize:async()=>true,
+      execute:async()=>{
+        dispatched.push(step.id);
+        if(step.id==="publish_release_tag") allowed=false;
+        if(step.id==="build_and_sign_release") return {state:"outcome_unknown" as const};
+        return {state:"succeeded" as const,evidence:[]};
+      },
+      reconcile:async()=>({outcome:"still_unknown" as const}),
+    }))});
+    const host=createTrustedOracleReleaseHost(orchestrator,{
+      workspaceId:"mcp-access-stack",capabilities:registry,authorize:async()=>allowed,
+    });
+
+    const result=await host.advance(request(run),principal);
+
+    expect(result.stop).toBe("blocked_unauthorized");
+    expect(dispatched).toEqual(["resolve_main_commit","verify_canonical_ci","publish_release_tag"]);
+    expect(orchestrator.getRun(run.runId).steps.find(step=>step.stepId==="build_and_sign_release"))
+      .toMatchObject({status:"pending",operationId:null});
+  });
+
   it("rejects concurrent host calls to one run and rechecks CAS after asynchronous policy",async()=>{
     const run=planned();
     let releaseGate:(allow:boolean)=>void=()=>{};

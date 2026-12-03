@@ -17,6 +17,16 @@ export interface SqliteReleaseLedgerOptions {
   readonly busyTimeoutMs?: number;
 }
 
+export type RunDeliveryDestination = "progress" | "audit";
+
+export interface PendingRunDelivery {
+  readonly runId: string;
+  readonly seq: number;
+  readonly eventId: string;
+  readonly eventType: string;
+  readonly occurredAt: string;
+}
+
 export class SqliteReleaseLedger {
   private readonly database: DatabaseSync;
   private closed = false;
@@ -102,6 +112,66 @@ export class SqliteReleaseLedger {
   ): T[] {
     this.assertOpen();
     return this.database.prepare(sql).all(...parameters) as T[];
+  }
+
+  // The immutable events already commit with the state change. Consumers only
+  // persist a checkpoint after the destination durably accepts the event ID.
+  public pendingRunDeliveries(
+    runId: string,
+    destination: RunDeliveryDestination,
+    limit: number,
+  ): readonly PendingRunDelivery[] {
+    validateDestination(destination);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      fail("INVALID_ARGUMENT", "Delivery limit must be between 1 and 100.");
+    }
+    if (!this.get("SELECT 1 FROM release_runs WHERE run_id = ?", [runId])) {
+      fail("RUN_NOT_FOUND", "Release run not found.");
+    }
+    return this.all<PendingRunDelivery>(
+      `SELECT e.run_id AS runId, e.seq, e.event_id AS eventId,
+              e.event_type AS eventType, e.occurred_at AS occurredAt
+       FROM run_events e
+       LEFT JOIN run_delivery_checkpoints c ON c.run_id = e.run_id AND c.destination = ?
+       WHERE e.run_id = ? AND e.seq > COALESCE(c.ack_seq, 0)
+       ORDER BY e.seq LIMIT ?`,
+      [destination, runId, limit],
+    );
+  }
+
+  public acknowledgeRunDelivery(
+    runId: string,
+    destination: RunDeliveryDestination,
+    seq: number,
+    eventId: string,
+  ): void {
+    validateDestination(destination);
+    if (!Number.isSafeInteger(seq) || seq < 1) {
+      fail("INVALID_ARGUMENT", "Delivery acknowledgement sequence must be positive.");
+    }
+    this.transaction(() => {
+      const event = this.get<{ event_id: string }>(
+        "SELECT event_id FROM run_events WHERE run_id = ? AND seq = ?",
+        [runId, seq],
+      );
+      if (!event || event.event_id !== eventId) {
+        fail("INVALID_ARGUMENT", "Delivery acknowledgement does not match the event.");
+      }
+      const checkpoint = this.get<{ ack_seq: number }>(
+        "SELECT ack_seq FROM run_delivery_checkpoints WHERE run_id = ? AND destination = ?",
+        [runId, destination],
+      );
+      const acknowledged = checkpoint?.ack_seq ?? 0;
+      if (seq <= acknowledged) return;
+      if (seq !== acknowledged + 1) {
+        fail("INVALID_TRANSITION", "Delivery acknowledgement cannot skip events.");
+      }
+      this.run(
+        `INSERT INTO run_delivery_checkpoints (run_id, destination, ack_seq) VALUES (?, ?, ?)
+         ON CONFLICT (run_id, destination) DO UPDATE SET ack_seq = excluded.ack_seq`,
+        [runId, destination, seq],
+      );
+    });
   }
 
   public close(): void {
@@ -218,6 +288,12 @@ function assertOutside(candidate: string, root: string): void {
       "LEDGER_PATH_INVALID",
       "SQLite ledger must be stored outside the immutable release tree.",
     );
+  }
+}
+
+function validateDestination(destination: RunDeliveryDestination): void {
+  if (destination !== "progress" && destination !== "audit") {
+    fail("INVALID_ARGUMENT", "Unknown delivery destination.");
   }
 }
 
