@@ -95,7 +95,7 @@ describe("trusted Oracle one-writer in-process boundary",()=>{
     const read=(suffix:string)=>api(new Request("http://127.0.0.1/internal/v1/runs"+suffix,{
       headers:{authorization:"Bearer "+READ_TOKEN},
     }));
-    expect((await (await read("")).json()).runs.map((run:{runId:string})=>run.runId)).toEqual([legacy.runId]);
+    expect(await (await read("")).json()).toMatchObject({ runs: [{ runId: legacy.runId }] });
     expect((await read("/"+scoped.runId)).status).toBe(404);
     expect((await read("/"+scoped.runId+"/events")).status).toBe(404);
     expect((await read("/"+legacy.runId)).status).toBe(200);
