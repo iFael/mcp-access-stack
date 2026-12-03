@@ -83,7 +83,8 @@ if [[ "$phase" == runtime-maintenance ]]; then
   stager_source="$root/tooling/update-control-oracle-runtime.mjs"
   unit_source="$root/deploy/linux/mcp-v3-oracle-runtime-maintenance@.service"
   policy_source="$root/deploy/linux/01-mcp-v3-oracle-runtime-maintenance.rules"
-  helper_pin=802b3e6ec9a689977d4b7e26fbdb2ce6b8f525a73fc1c33567e386c8818a3798
+  previous_helper_pin=802b3e6ec9a689977d4b7e26fbdb2ce6b8f525a73fc1c33567e386c8818a3798
+  helper_pin=e6df40eb2c9ea4b03aafe67e53a46a6592c41b0c851a410bee18d72d859cbf7d
   stager_pin=05ab393f68bd69a8efee0562c00c9bf139e065fe11cec1bdb2ffbf249f36423e
   unit_pin=518d5bca2ee12735716afdb255ca438b4fe01b99584d9874414dae21a82b0595
   policy_pin=d0a82e955581ce6179a6d184b9d9c175d1525d37223ba8b4ae863b230a392f17
@@ -92,7 +93,23 @@ if [[ "$phase" == runtime-maintenance ]]; then
   check "$unit_source" "$unit_pin"
   check "$policy_source" "$policy_pin"
 
-  publish "$helper_source" "$helper_pin" /usr/local/libexec/mcp-v3-oracle-runtime-maintenance.py 755
+  helper=/usr/local/libexec/mcp-v3-oracle-runtime-maintenance.py
+  if [[ -e "$helper" || -L "$helper" ]]; then
+    trusted "$helper"
+    [[ "$(stat -c '%a %h' -- "$helper")" == '755 1' ]] || fail
+    read -r installed_helper _ < <(sha256sum -- "$helper")
+    if [[ "$installed_helper" == "$previous_helper_pin" ]]; then
+      # A bounded upgrade of the one known predecessor; never replace an
+      # unrecognized host binary or extend the Polkit grant.
+      stage="$(mktemp "$(dirname "$helper")/.mcp-maintenance-upgrade.XXXXXX")"
+      stages+=("$stage")
+      install -o root -g root -m 0755 -- "$helper_source" "$stage"
+      check "$stage" "$helper_pin"
+      check "$helper" "$previous_helper_pin"
+      mv -T -- "$stage" "$helper"
+    fi
+  fi
+  publish "$helper_source" "$helper_pin" "$helper" 755
   publish "$stager_source" "$stager_pin" /usr/local/libexec/mcp-v3-update-control-oracle-runtime.mjs 644
   publish "$unit_source" "$unit_pin" /etc/systemd/system/mcp-v3-oracle-runtime-maintenance@.service 644
   publish "$policy_source" "$policy_pin" /etc/polkit-1/rules.d/01-mcp-v3-oracle-runtime-maintenance.rules 644
