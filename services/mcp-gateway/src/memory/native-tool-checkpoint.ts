@@ -54,7 +54,7 @@ const SHA=/^[0-9a-f]{40}$/u;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const WORKFLOWS=new Set(["release.yml","release-tag-bootstrap.yml","edge-cas-candidate-stage.yml",
   "edge-catalog-activate.yml","edge-catalog-recover-prepare.yml",
-  "companion-only-distribution.yml","cloudflare-version-inventory.yml","edge-f09-guarded-rollout.yml"]);
+  "companion-only-distribution.yml","cloudflare-version-inventory.yml","github-credential-qualification.yml","edge-f09-guarded-rollout.yml"]);
 const WORKFLOW_FAILURES=new Set(["failure","timed_out","startup_failure"]);
 const TASK_REASONS=new Set(["timeout","client_disconnected","upstream_timeout"]);
 const TAG=/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/u;

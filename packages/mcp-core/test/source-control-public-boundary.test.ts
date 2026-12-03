@@ -160,6 +160,16 @@ describe("unified workflow bootstrap provenance",()=>{
       {workflow:"arbitrary.yml"}, {expectedMainSha:"not-a-sha"},
     ]) expect(githubWorkflowOperationInputSchema.safeParse({...inventory,...disallowed}).success).toBe(false);
   });
+  it("accepts only the canonical repository for real credential qualification, with no secret input",()=>{
+    const qualification={workspaceId:"mcp-access-stack",owner:"iFael",repository:"mcp-access-stack",
+      workflow:"github-credential-qualification.yml" as const,mode:"dispatch" as const,
+      expectedMainSha:shaA,operationId:"11111111-2222-4333-8444-555555555558"};
+    expect(githubWorkflowOperationInputSchema.safeParse(qualification).success).toBe(true);
+    expect(githubWorkflowOperationInputSchema.safeParse({...qualification,mode:"reconcile"}).success).toBe(true);
+    for(const invalid of [{workspaceId:"other"},{owner:"other"},{repository:"other"},
+      {token:"synthetic-fixture"},{tag:"v1.0.0"},{ciRunId:1},{stageRunId:1}])
+      expect(githubWorkflowOperationInputSchema.safeParse({...qualification,...invalid}).success).toBe(false);
+  });
   it("accepts the companion publication with ciRunId only, and ciRunId nowhere else",()=>{
     const companion={workspaceId:"repo",owner:"octo",repository:"app",mode:"dispatch" as const,
       workflow:"companion-only-distribution.yml" as const,

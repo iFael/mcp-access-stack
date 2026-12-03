@@ -14,7 +14,8 @@ const EDGE_ACTIVATE = "edge-catalog-activate.yml" as const;
 const EDGE_RECOVER = "edge-catalog-recover-prepare.yml" as const;
 const COMPANION = "companion-only-distribution.yml" as const;
 const CLOUDFLARE_INVENTORY = "cloudflare-version-inventory.yml" as const;
-const WORKFLOWS = [F09_WORKFLOW, TAG_BOOTSTRAP, PUBLIC_RELEASE, EDGE_STAGE, EDGE_ACTIVATE, EDGE_RECOVER, COMPANION, CLOUDFLARE_INVENTORY] as const;
+const GITHUB_CREDENTIAL_QUALIFICATION = "github-credential-qualification.yml" as const;
+const WORKFLOWS = [F09_WORKFLOW, TAG_BOOTSTRAP, PUBLIC_RELEASE, EDGE_STAGE, EDGE_ACTIVATE, EDGE_RECOVER, COMPANION, CLOUDFLARE_INVENTORY, GITHUB_CREDENTIAL_QUALIFICATION] as const;
 // Each workflow's run-name; the operation finds its own run only by this title.
 const RUN_TITLE_PREFIX: Record<(typeof WORKFLOWS)[number], string> = {
   [F09_WORKFLOW]: "mcp-release-",
@@ -25,6 +26,7 @@ const RUN_TITLE_PREFIX: Record<(typeof WORKFLOWS)[number], string> = {
   [EDGE_RECOVER]: "mcp-edge-catalog-recovery-",
   [COMPANION]: "mcp-companion-publish-",
   [CLOUDFLARE_INVENTORY]: "mcp-cloudflare-inventory-",
+  [GITHUB_CREDENTIAL_QUALIFICATION]: "mcp-github-credential-",
 };
 const PUBLIC_TAG = /^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?$/u;
 
@@ -223,6 +225,8 @@ export class GitHubReleaseWorkflowOperation {
     if(!input.workspaceId || !/^[a-zA-Z0-9-]{1,100}$/.test(input.owner) ||
       !/^[a-zA-Z0-9_.-]{1,100}$/.test(input.repository) ||
       !WORKFLOWS.includes(input.workflow) ||
+      (input.workflow===GITHUB_CREDENTIAL_QUALIFICATION &&
+        (input.workspaceId!=="mcp-access-stack" || input.owner!=="iFael" || input.repository!=="mcp-access-stack")) ||
       (input.workflow===PUBLIC_RELEASE || input.workflow===TAG_BOOTSTRAP
         ? !input.tag || !PUBLIC_TAG.test(input.tag) || input.tag.includes("-oracle.") ||
           input.tag.includes("-companion.") : input.tag!==undefined) ||
@@ -255,7 +259,7 @@ export class GitHubReleaseWorkflowOperation {
       idempotencyKey: input.workflow === F09_WORKFLOW
         ? `release-workflow:${input.workspaceId}:${input.operationId}`
         : input.workflow === EDGE_STAGE || input.workflow === EDGE_ACTIVATE || input.workflow === EDGE_RECOVER ||
-            input.workflow === COMPANION || input.workflow === CLOUDFLARE_INVENTORY
+            input.workflow === COMPANION || input.workflow === CLOUDFLARE_INVENTORY || input.workflow === GITHUB_CREDENTIAL_QUALIFICATION
           ? `release-workflow:${input.workspaceId}:${input.workflow}:${input.operationId}`
         : input.workflow === TAG_BOOTSTRAP
           ? `release-workflow:${input.workspaceId}:tag-bootstrap:${input.operationId}`
