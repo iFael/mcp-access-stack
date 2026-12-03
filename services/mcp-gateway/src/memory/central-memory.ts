@@ -311,6 +311,19 @@ export class CentralMemoryStore {
           title:input.title!,content:input.content!,evidenceRefs:input.evidenceRefs!,
           revision:currentRevision+1,updatedAt:now,
         };
+      const evidenceRefs = JSON.stringify(next.evidenceRefs);
+      if (next.status === "active") {
+        const match = this.db.prepare(
+          "SELECT record_id FROM records WHERE owner_scope=? AND repository_id=? AND status='active' " +
+          "AND kind=? AND confidence=? AND title=? AND content=? AND evidence_refs=? " +
+          "AND (substr(record_id,1,11)='governance:')=? AND (substr(record_id,1,12)='mcp-monitor:')=? " +
+          "ORDER BY CASE WHEN record_id=? THEN 0 ELSE 1 END, record_id LIMIT 1",
+        ).get(ownerScope,input.repositoryId,next.kind,next.confidence,next.title,next.content,evidenceRefs,
+          Number(next.recordId.startsWith("governance:")),Number(next.recordId.startsWith("mcp-monitor:")),
+          next.recordId) as {record_id:string}|undefined;
+        if (match?.record_id === next.recordId) invalid("UNCHANGED");
+        if (match) throw new Error("MEMORY_DUPLICATE_RECORD", {cause:match.record_id});
+      }
       if(next.recordId.startsWith("governance:") && next.status==="active"){
         const existing = this.db.prepare(
           "SELECT title,content,record_id FROM records WHERE owner_scope=? AND repository_id=? AND status='active' "+
@@ -327,7 +340,7 @@ export class CentralMemoryStore {
         "kind=excluded.kind,status=excluded.status,confidence=excluded.confidence,title=excluded.title," +
         "content=excluded.content,evidence_refs=excluded.evidence_refs,revision=excluded.revision,updated_at=excluded.updated_at",
       ).run(ownerScope,input.repositoryId,input.recordId,next.kind,next.status,next.confidence,
-        next.title,next.content,JSON.stringify(next.evidenceRefs),next.revision,now);
+        next.title,next.content,evidenceRefs,next.revision,now);
       this.db.prepare(
         "INSERT INTO events(owner_scope,repository_id,operation_id,record_id,revision,action,snapshot_json,occurred_at) " +
         "VALUES(?,?,?,?,?,?,?,?)",

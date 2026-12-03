@@ -68,6 +68,31 @@ describe("public central-memory tools",()=>{
     });
     expect(history.structuredContent).toMatchObject({history:[{revision:1}]});
   });
+
+  it("returns the exact duplicate's canonical ID and an explicit unchanged outcome",async()=>{
+    const client=await fixture("user:alice");
+    const created=await client.callTool({name:"memory_update",arguments:updateArgs});
+    expect(created.isError).toBeFalsy();
+    const duplicate=await client.callTool({name:"memory_update",arguments:{
+      ...updateArgs,recordId:"decision:duplicate",operationId:"operation:duplicate",
+    }});
+    expect(duplicate.isError).toBe(true);
+    expect(duplicate.content).toEqual([
+      {type:"text",text:"MEMORY_DUPLICATE_RECORD"},
+      {type:"text",text:"Existing record ID is decision:one."},
+    ]);
+    const unchanged=await client.callTool({name:"memory_update",arguments:{
+      ...updateArgs,action:"revise",expectedRevision:1,operationId:"operation:unchanged",
+    }});
+    expect(unchanged.isError).toBe(true);
+    expect(unchanged.content).toEqual([{type:"text",text:"MEMORY_UNCHANGED"}]);
+    const state=await client.callTool({name:"memory_context",arguments:{
+      workspaceId:"mcp-access-stack",repositoryId:repo,historyRecordId:"decision:one",
+    }});
+    expect(state.structuredContent).toMatchObject({totalActive:1,
+      history:[{recordId:"decision:one",revision:1}]});
+  });
+
   it("imports all twelve legacy sources through MCP exactly once",async()=>{
     const client=await fixture("user:alice");
     const docs=(["oracle","windows"] as const).flatMap(surface=>

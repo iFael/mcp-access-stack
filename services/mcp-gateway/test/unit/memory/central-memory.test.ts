@@ -30,6 +30,70 @@ const mutation = (overrides: Partial<MemoryMutation> = {}): MemoryMutation => ({
 });
 
 describe("Oracle Central Memory store", () => {
+  it("rejects exact active duplicates inside the same owner, repository and record namespace", () => {
+    const {db,databasePath,releaseRoot}=create();
+    const writer=CentralMemoryStore.open(databasePath,releaseRoot);
+    try {
+      expect(writer.context(owner,repo).totalActive).toBe(0);
+      const first=db.update(owner,mutation()).record;
+      const duplicate=mutation({recordId:"record:duplicate",operationId:"operation:duplicate"});
+      expect(()=>writer.update(owner,duplicate)).toThrow(expect.objectContaining({
+        message:"MEMORY_DUPLICATE_RECORD",cause:first.recordId,
+      }));
+      expect(writer.history(owner,repo,duplicate.recordId)).toEqual([]);
+      expect(writer.context(owner,repo,first.recordId).records).toEqual([first]);
+
+      const differentEvidence={...duplicate,evidenceRefs:["chat:decision:2"]};
+      expect(writer.update(owner,differentEvidence).record.revision).toBe(1);
+      expect(()=>writer.update(owner,{
+        ...duplicate,action:"revise",expectedRevision:1,operationId:"operation:duplicate-revision",
+      })).toThrow("MEMORY_DUPLICATE_RECORD");
+      expect(writer.history(owner,repo,duplicate.recordId)).toHaveLength(1);
+      expect(writer.update("user:bob",duplicate).record.repositoryId).toBe(repo);
+      expect(writer.update(owner,{...duplicate,repositoryId:secondRepo,
+        operationId:"operation:another-repo"}).record.repositoryId).toBe(secondRepo);
+      const policy=mutation({recordId:"governance:policy:reuse",operationId:"operation:governance"});
+      expect(writer.update(owner,policy).record.recordId).toBe(policy.recordId);
+
+      db.update(owner,{repositoryId:repo,recordId:first.recordId,operationId:"operation:resolve-copy",
+        action:"resolve",expectedRevision:1});
+      expect(writer.update(owner,{
+        ...duplicate,action:"revise",expectedRevision:1,operationId:"operation:allowed-revision",
+      }).record.revision).toBe(2);
+      expect(writer.history(owner,repo,first.recordId).map(r=>r.status)).toEqual(["active","resolved"]);
+    } finally {
+      writer.close();
+      db.close();
+    }
+  });
+
+  it("keeps an unchanged revision out of history while enforcing exact CAS and write replay", () => {
+    const {db,databasePath,releaseRoot}=create();
+    const unchanged=mutation({action:"revise",expectedRevision:1,operationId:"operation:unchanged"});
+    let first: ReturnType<CentralMemoryStore["update"]>;
+    try {
+      first=db.update(owner,mutation());
+      expect(()=>db.update(owner,unchanged)).toThrow("MEMORY_UNCHANGED");
+      expect(()=>db.update(owner,{...unchanged,expectedRevision:2})).toThrow("MEMORY_CAS_CONFLICT");
+      expect(db.update(owner,mutation())).toEqual({...first,replayed:true});
+      expect(db.history(owner,repo,first.record.recordId)).toEqual([first.record]);
+    } finally {
+      db.close();
+    }
+
+    const reopened=CentralMemoryStore.open(databasePath,releaseRoot);
+    try {
+      expect(()=>reopened.update(owner,unchanged)).toThrow("MEMORY_UNCHANGED");
+      const revised=reopened.update(owner,{...unchanged,operationId:"operation:meaningful",
+        content:"New verified decision"});
+      expect(revised.record.revision).toBe(2);
+      expect(()=>reopened.update(owner,unchanged)).toThrow("MEMORY_CAS_CONFLICT");
+      expect(reopened.history(owner,repo,first.record.recordId)).toEqual([first.record,revised.record]);
+    } finally {
+      reopened.close();
+    }
+  });
+
   it("activates legacy authority only after a complete import and curated decision",()=>{
     const {db,databasePath,releaseRoot}=create();
     expect(db.context(owner,repo).legacyStatus).toBe("none");

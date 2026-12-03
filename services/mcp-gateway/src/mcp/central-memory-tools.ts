@@ -246,5 +246,10 @@ export function registerCentralMemoryTools(server:McpServer, options:MemoryToolO
 function memoryError(error:unknown){
   const diagnostic=error instanceof Error?error.message:"";
   const code=/^MEMORY_[A-Z_]+$/u.test(diagnostic)?diagnostic:"MEMORY_INVALID_ARGUMENT";
-  return {isError:true,content:[{type:"text" as const,text:code}]};
+  const content=[{type:"text" as const,text:code}];
+  if(code==="MEMORY_DUPLICATE_RECORD" && error instanceof Error){
+    const canonical=recordId.safeParse(error.cause);
+    if(canonical.success) content.push({type:"text",text:"Existing record ID is "+canonical.data+"."});
+  }
+  return {isError:true,content};
 }
