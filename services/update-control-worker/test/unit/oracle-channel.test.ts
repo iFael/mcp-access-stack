@@ -360,6 +360,30 @@ describe("isolated control mode on existing Oracle channel DO implementation",()
 });
 
 describe("Update Control reverse WSS channel", () => {
+
+  it.each([
+    [503, { error: "oracle_unavailable" }, "oracle_unavailable"],
+    [504, { error: "transport_timeout" }, "transport_timeout"],
+    [502, { error: "invalid_oracle_response" }, "invalid_oracle_response"],
+    [503, { error: "untrusted-response-text" }, "unexpected_status"],
+    [200, { result: { runs: "untrusted-response-text" } }, "invalid_result"],
+  ] as const)("logs only fixed diagnostic metadata for HTTP %s / %s", async (status, body, reason) => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const client = new UpdateControlOracleChannelReadClient({
+        idFromName: () => "test",
+        get: () => ({ fetch: async () => Response.json(body, { status }) }),
+      });
+      await expect(client.listRuns({ limit: 1 })).rejects.toMatchObject({
+        code: "UPDATE_ORCHESTRATOR_UNAVAILABLE",
+      });
+      expect(warn.mock.calls).toEqual([[
+        "update_control_oracle_read", { method: "list_runs", reason, status },
+      ]]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
   it("routes the three existing read-only tools end to end without changing arguments or results", async () => {
     const h = createHarness();
     const connected = await h.connect();
