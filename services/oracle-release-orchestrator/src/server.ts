@@ -9,6 +9,7 @@ import { createTrustedOracleReleaseHost, type TrustedOracleReleaseHostOptions } 
 import { OracleReleaseControlConnector,validateOracleControlSocketConfig, type OracleControlSocketConfig } from "./oracle-control-connector.js";
 import {readCredentialFromEnvironment} from "./oracle-channel-connector.js";
 import { composeOracleHostReleaseCapabilities, type OracleHostReleaseBindings } from "./oracle-source-host-binding.js";
+import {createOracleHostApprovalGate,type OracleHostApprovalReader} from "./oracle-host-approval.js";
 
 export interface OracleReadApiServiceConfig {
   readonly ledgerPath: string;
@@ -178,6 +179,7 @@ export function resolveOracleControlTransport(
 export interface OracleHostControlEnrollment {
   readonly workspaceId: "mcp-access-stack";
   readonly bindings: OracleHostReleaseBindings;
+  readonly readApproval: OracleHostApprovalReader;
   readonly authorize: TrustedOracleReleaseHostOptions["authorize"];
 }
 
@@ -188,10 +190,11 @@ function composeTrustedExecution(
   if (enrollment.workspaceId !== "mcp-access-stack" || typeof enrollment.authorize !== "function") {
     throw new Error("ORACLE_CONTROL_HOST_POLICY_REQUIRED");
   }
+  const authorize = createOracleHostApprovalGate(enrollment.readApproval, enrollment.authorize);
   return {
     workspaceId: enrollment.workspaceId,
     capabilities: composeOracleHostReleaseCapabilities(environment, enrollment.bindings),
-    authorize: enrollment.authorize,
+    authorize,
   };
 }
 
@@ -205,6 +208,9 @@ export function startFromEnvironment(
   const port = readPort(environment.ORCHESTRATOR_READ_API_PORT?.trim() || "9381");
   const bearerToken=resolveOrchestratorReadApiToken(environment);
   const control=resolveOracleControlTransport(environment,bearerToken);
+  if (control && trustedHost && !("bindings" in trustedHost)) {
+    throw new Error("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
+  }
   const trustedExecution = trustedHost && "bindings" in trustedHost
     ? (control ? composeTrustedExecution(environment, trustedHost) : undefined)
     : trustedHost;
