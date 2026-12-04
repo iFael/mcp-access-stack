@@ -75,7 +75,8 @@ export class UpdateControlOracleChannelReadClient implements UpdateControlReadCl
           headers: { "content-type": "application/json", accept: "application/json" },
           body: requestBody,
           signal: AbortSignal.timeout(timeoutMs + 2_000),
-          redirect: "error",
+          // Workers supports manual; the response status check below rejects all 3xx.
+          redirect: "manual",
           cache: "no-store",
         },
       ));
