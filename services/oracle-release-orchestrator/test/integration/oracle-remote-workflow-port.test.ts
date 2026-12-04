@@ -1,5 +1,5 @@
 import {describe,expect,it,jest} from "@jest/globals";
-import {ORACLE_WORKFLOW_DISPATCH_PATH,parseOracleWorkflowCommand}
+import {ORACLE_WORKFLOW_DISPATCH_PATH,ORACLE_PUBLIC_RELEASE_ASSET_SUFFIXES,parseOracleWorkflowCommand}
   from "@mcp-access-stack/update-control-contract";
 import {OracleRemoteWorkflowPort} from "../../src/oracle-remote-workflow-port.js";
 
@@ -34,6 +34,29 @@ describe("isolated Oracle -> Worker authenticated workflow client",()=>{
       }},
       {method:"verify_lightweight_tag",arguments:{tag:input.tag,commitSha:sha}},
     ]);
+  });
+  it("binds the observed assets to the exact run, operation, tag and source SHA",async()=>{
+    const query={runId:123,tag:input.tag,commitSha:sha,operationId:id};
+    const observed={
+  workflowRunId:query.runId,releaseTag:query.tag,sourceCommitSha:sha,runTitle:"mcp-release-"+id,
+  releasePublished:true,integrityVerified:true,assetInventorySha256:"b".repeat(64),
+  artifactId:23,artifactSize:50,verifiedAssetCount:5,
+  assets:ORACLE_PUBLIC_RELEASE_ASSET_SUFFIXES.map(suffix=>({
+    name:query.tag+"-"+suffix,sha256:"c".repeat(64),
+  })),
+};
+    const fetchImpl=jest.fn<typeof fetch>().mockResolvedValueOnce(success(observed))
+      .mockResolvedValueOnce(success({...observed,workflowRunId:124}))
+      .mockResolvedValueOnce(success({...observed,runTitle:"mcp-release-22222222-2222-4222-8222-222222222222"}))
+      .mockResolvedValueOnce(success({...observed,assets:[...observed.assets.slice(0,4),observed.assets[0]]}));
+    const port=new OracleRemoteWorkflowPort({...repo,endpoint:url,key:async()=>key,fetchImpl});
+    await expect(port.inspectPublicDistribution(query)).resolves.toEqual(observed);
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))).toEqual({
+      method:"inspect_public_distribution",arguments:query,
+    });
+    await expect(port.inspectPublicDistribution(query)).rejects.toThrow("DISTRIBUTION_IDENTITY_MISMATCH");
+    await expect(port.inspectPublicDistribution(query)).rejects.toThrow("DISTRIBUTION_IDENTITY_MISMATCH");
+    await expect(port.inspectPublicDistribution(query)).rejects.toThrow("RESULT_INVALID");
   });
   it("rejects foreign repository, invalid release dispatch, mismatch and untrusted URL",async()=>{
     expect(()=>new OracleRemoteWorkflowPort({...repo,endpoint:

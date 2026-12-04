@@ -1,4 +1,6 @@
 import {createHash} from "node:crypto";
+import {ORACLE_PUBLIC_RELEASE_ASSET_SUFFIXES as ASSET_SUFFIXES,ORACLE_PUBLIC_ARTIFACT_MAX_BYTES,
+  type OraclePublicDistributionInspection} from "@mcp-access-stack/update-control-contract";
 import type {OperationContext} from "@vs-code-gpt/shared";
 import type {GitHubWorkflowApiClient} from "../source-control/github-http-client.js";
 
@@ -6,23 +8,10 @@ const SHA=/^[a-f0-9]{40}$/u;
 const DIGEST=/^[a-f0-9]{64}$/u;
 const TAG=/^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$/u;
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
-const ASSET_SUFFIXES=[
-  "windows-x64.zip","linux-x64.tar.gz","linux-arm64.tar.gz",
-  "linux-amd64.deb","linux-arm64.deb",
-] as const;
+
 const hash=(data:string)=>createHash("sha256").update(data,"utf8").digest("hex");
 
-export interface GitHubPublicDistributionInspection {
-  readonly sourceCommitSha:string;
-  readonly releaseTag:string;
-  readonly workflowRunId:number;
-  /** Independently observed GitHub Release publication, not signature proof. */
-  readonly releasePublished:true;
-  /** Authenticated GitHub metadata and SHA-256 sidecars checked. */
-  readonly integrityVerified:true;
-  readonly verifiedAssetCount:number;
-  readonly assetInventorySha256:string;
-}
+export type GitHubPublicDistributionInspection=OraclePublicDistributionInspection;
 
 /** Authenticated GitHub metadata and small checksum sidecars are verified
  * without shell, downloads of unbounded binaries or blind trust in CI status.
@@ -86,7 +75,10 @@ export async function inspectGitHubPublicReleaseAssets(
       digest:asset.digest,state:asset.state});
   }
 
-  const inventory:string[]=[];
+  const tarball=assetByName.get(tag+"-linux-x64.tar.gz");
+  if(!tarball || tarball.size>ORACLE_PUBLIC_ARTIFACT_MAX_BYTES)
+    throw new Error("GITHUB_PUBLIC_INSPECTION_ARTIFACT_SIZE_INVALID");
+  const assets:{name:string;sha256:string}[]=[];
   for(const suffix of ASSET_SUFFIXES){
     const filename=tag+"-"+suffix;
     const artifact=assetByName.get(filename);
@@ -106,9 +98,10 @@ export async function inspectGitHubPublicReleaseAssets(
     if(!line.startsWith(prefix+" ") ||
       ![prefix+" *"+filename,prefix+"  "+filename].includes(line))
       throw new Error("GITHUB_PUBLIC_INSPECTION_PACKAGE_DIGEST_MISMATCH");
-    inventory.push(filename+":"+prefix);
+    assets.push({name:filename,sha256:prefix});
   }
   return {sourceCommitSha:commitSha,releaseTag:tag,workflowRunId:runId,
-    releasePublished:true,integrityVerified:true,verifiedAssetCount:ASSET_SUFFIXES.length,
-    assetInventorySha256:hash(inventory.join("\n"))};
+    runTitle:run.display_title,releasePublished:true,integrityVerified:true,
+    verifiedAssetCount:assets.length,artifactId:tarball.id,artifactSize:tarball.size,assets,
+    assetInventorySha256:hash(assets.map(a=>a.name+":"+a.sha256).join("\n"))};
 }

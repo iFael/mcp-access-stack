@@ -37,6 +37,26 @@ describe("separate authenticated Oracle release workflow transport",()=>{
       ...command.arguments,workflow:"release.yml",bootstrapOperationId:id,
     }})).toMatchObject({method:"workflow_operation"});
   });
+  it("admits only an exact distribution read under the workflow HMAC while dispatch is off",async()=>{
+    const read={method:"inspect_public_distribution",arguments:{
+      runId:12,tag:command.arguments.tag,commitSha:sha,operationId:id,
+    }} as const;
+    expect(parseOracleWorkflowCommand(read)).toEqual(read);
+    expect(()=>parseOracleWorkflowCommand({...read,arguments:{...read.arguments,repository:"elsewhere"}})).toThrow();
+    expect(()=>parseOracleWorkflowCommand({...read,arguments:{...read.arguments,runId:0}})).toThrow();
+    const env={
+      UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY:key,
+      UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN:"w".repeat(48),
+      UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED:"0",
+      UPDATE_CONTROL_ORACLE_CHANNEL:{idFromName:(scope:string)=>scope,get:()=>({fetch:async(forwarded:Request)=>{
+        expect(await forwarded.json()).toEqual(read);
+        return Response.json({result:"forwarded"});
+      }})},
+    };
+    const signed=await signOracleWorkflowRequest(read,key);
+    expect((await worker.fetch(request(signed.body,signed.authorization),env as never)).status).toBe(200);
+    expect((await worker.fetch(request(signed.body,""),env as never)).status).toBe(401);
+  });
   it("validates run identity, terminal status and strict result shape",()=>{
     const success={status:"observed",operationId:id,runId:12,state:"completed",conclusion:"success"};
     expect(parseOracleWorkflowResult("workflow_operation",success)).toEqual(success);

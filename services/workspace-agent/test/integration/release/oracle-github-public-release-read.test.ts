@@ -59,7 +59,11 @@ describe("audited MCP GitHub distribution inspection",()=>{
       workspaceId,owner:"octo",repository:"repo",
     },runId,tag,sha,{ownerScope:"trusted:release-operator"});
     expect(result).toMatchObject({releasePublished:true,integrityVerified:true,
-      verifiedAssetCount:5,sourceCommitSha:sha});
+      verifiedAssetCount:5,sourceCommitSha:sha,
+      runTitle:"mcp-release-11111111-2222-4333-8444-555555555555",
+      artifactId:3,artifactSize:1000,
+      assets:suffixes.map(suffix=>({name:tag+"-"+suffix,sha256:"a".repeat(64)})),
+    });
     expect(called).toHaveBeenCalledTimes(1);
   });
   it("rejects an unauthorized repository read before any GitHub requests",async()=>{

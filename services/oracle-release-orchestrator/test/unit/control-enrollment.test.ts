@@ -3,6 +3,7 @@ import {tmpdir} from "node:os";
 import path from "node:path";
 import {afterEach,describe,expect,it} from "@jest/globals";
 import {resolveOracleControlTransport,startFromEnvironment} from "../../src/server.js";
+import {readOracleAttestationToken} from "../../src/oracle-source-host-binding.js";
 
 let folder:string|undefined;
 afterEach(()=>{if(folder)rmSync(folder,{recursive:true,force:true});folder=undefined;});
@@ -56,6 +57,20 @@ describe("Oracle single-writer secure control enrollment",()=>{
       ...config,UPDATE_CONTROL_ORACLE_CONTROL_TOKEN_FILE:linked,
     })).toThrow("unavailable or invalid");
   });
+  it("requires an independent protected credential for GitHub attestations",()=>{
+    const config=setup();
+    const file=path.join(folder!,"attestation-token");
+    const token="a".repeat(48);
+    writeFileSync(file,token+"\n",{mode:0o600});
+    const env={...config,UPDATE_CONTROL_ORACLE_ATTESTATION_TOKEN_FILE:file};
+    expect(readOracleAttestationToken(env)).toBe(token);
+    expect(()=>readOracleAttestationToken({...env,
+      UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_FILE:file})).toThrow("ORACLE_ATTESTATION_CREDENTIAL_REUSED");
+    expect(()=>readOracleAttestationToken({...env,
+      UPDATE_CONTROL_ORCHESTRATOR_TOKEN:token})).toThrow("ORACLE_ATTESTATION_CREDENTIAL_REUSED");
+    writeFileSync(file,"c".repeat(48)+"\n");
+    expect(()=>readOracleAttestationToken(env)).toThrow("ORACLE_ATTESTATION_CREDENTIAL_REUSED");
+  });
   it("requires the host approval reader before opening the ledger for control",()=>{
     const config=setup();
     const ledger=path.join(folder!,"ledger.sqlite");
@@ -96,10 +111,7 @@ describe("Oracle single-writer secure control enrollment",()=>{
     const env={...config,ORCHESTRATOR_LEDGER_PATH:ledger,
       ORCHESTRATOR_RELEASE_ROOT:path.join(folder!,"releases"),
       UPDATE_CONTROL_ORCHESTRATOR_TOKEN:"r".repeat(48)};
-    const bindings={attestedPublicDistribution:{
-      observeRelease:async()=>{throw new Error("unexpected read");},
-      getReadToken:async()=>{throw new Error("unexpected credential access");},
-    }};
+    const bindings={attestedPublicDistribution:true} as const;
     const host={workspaceId:"mcp-access-stack",authorize:async()=>true,bindings} as const;
     expect(()=>startFromEnvironment(env,{...host,readApproval:async()=>undefined}))
       .toThrow("ORACLE_CONTROL_DISTRIBUTION_ROOT_APPROVAL_REQUIRED");

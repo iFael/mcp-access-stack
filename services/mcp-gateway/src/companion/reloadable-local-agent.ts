@@ -1,3 +1,4 @@
+import type {OraclePublicDistributionRequest} from "@mcp-access-stack/update-control-contract";
 import {
   AppError,
   TypedConfirmationRegistry,
@@ -93,9 +94,13 @@ export class ReloadableLocalAgent {
         agent.githubWorkflowOperation(input,context)),
       releaseVerifyGitHubLightweightTag:(input,tag,sha,context)=>checked(agent=>
         agent.releaseVerifyGitHubLightweightTag(input,tag,sha,context)),
+      releaseInspectGitHubPublicDistribution:(input,runId,tag,sha,context)=>checked(agent=>
+        agent.releaseInspectGitHubPublicDistribution(input,runId,tag,sha,context)),
     },config,{
       authorizeWorkflow:input=>checked(async()=>policy.authorizeWorkflow(input)),
       authorizeTagRead:(tag,sha)=>checked(async()=>policy.authorizeTagRead(tag,sha)),
+      authorizeDistributionRead:input=>checked(async()=>
+        await policy.authorizeDistributionRead?.(input)===true),
     });
     // A workflow frame can never select the GitHub account, repository, scope
     // or workspace: these exist only in the trusted host enrollment.
@@ -106,6 +111,8 @@ export class ReloadableLocalAgent {
           repository:config.repository,
         }),
       verifyLightweightTag:(tag:string,sha:string)=>pinned.verifyLightweightTag(tag,sha),
+      inspectPublicDistribution:(input:OraclePublicDistributionRequest)=>
+        pinned.inspectPublicDistribution(input),
     };
   }
 

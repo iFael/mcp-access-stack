@@ -3,7 +3,8 @@ import {
   ORACLE_WORKFLOW_CONNECT_PATH,ORACLE_WORKFLOW_ORIGIN,
   ORACLE_WORKFLOW_MAX_RESULT_BYTES,
   parseOracleWorkflowCommand,parseOracleWorkflowResult,
-  type OracleWorkflowCommand, type OracleWorkflowObservation,
+  type OraclePublicDistributionInspection,type OraclePublicDistributionRequest,
+  type OracleWorkflowCommand,type OracleWorkflowObservation,type OracleWorkflowResult,
 } from "@mcp-access-stack/update-control-contract";
 
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
@@ -11,6 +12,7 @@ export interface OracleWorkflowProviderPort {
   workflowOperation(input:Extract<OracleWorkflowCommand,{method:"workflow_operation"}>["arguments"]):
     Promise<OracleWorkflowObservation>;
   verifyLightweightTag(tag:string,commitSha:string):Promise<boolean>;
+  inspectPublicDistribution?(input:OraclePublicDistributionRequest):Promise<OraclePublicDistributionInspection>;
 }
 export interface OracleWorkflowProviderOptions {
   readonly url:URL;
@@ -105,16 +107,22 @@ export class OracleWorkflowProviderConnector {
         }catch{socket.close(1008,"invalid request");return;}
         const id=(value as {requestId:string}).requestId;
         inFlight.add(id);
-        const action=Promise.resolve().then(async():Promise<OracleWorkflowObservation|boolean>=>{
+        const action=Promise.resolve().then(async():Promise<OracleWorkflowResult>=>{
           if(command.method==="workflow_operation"){
             return await this.options.port.workflowOperation(command.arguments);
           }
-          return await this.options.port.verifyLightweightTag(command.arguments.tag,command.arguments.commitSha);
+          if(command.method==="verify_lightweight_tag"){
+            return await this.options.port.verifyLightweightTag(command.arguments.tag,command.arguments.commitSha);
+          }
+          if(!this.options.port.inspectPublicDistribution)
+            throw new Error("ORACLE_RELEASE_DISTRIBUTION_READ_UNAVAILABLE");
+          return await this.options.port.inspectPublicDistribution(command.arguments);
         });
         void action.then(result=>{
           const validated=parseOracleWorkflowResult(command.method,result);
           if(command.method==="workflow_operation" &&
-            (typeof validated!=="object" || validated.operationId!==command.arguments.operationId))
+            (typeof validated!=="object" || !("operationId" in validated) ||
+              validated.operationId!==command.arguments.operationId))
             throw new Error("ORACLE_WORKFLOW_RECEIPT_MISMATCH");
           send({version:1,type:"response",requestId:id,outcome:"success",result:validated});
         }).catch(()=>{
