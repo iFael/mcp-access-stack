@@ -44,6 +44,21 @@ describe("Oracle source read-only signed Worker route",()=>{
     const forwarded=fetch.mock.calls[0]![0] as Request;
     expect(await forwarded.json()).toEqual({method:"read_main_head",arguments:{}});
   });
+  it("rejects an internal redirect without forwarding its body or location",async()=>{
+    const signed=await signOracleSourceRequest(cmd,key);
+    const fetch=jest.fn(async(_request:Request)=>new Response("internal redirect details",{
+      status:302,headers:{location:"https://redirect.invalid/"},
+    }));
+    const env={
+      UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY:key,
+      UPDATE_CONTROL_ORACLE_CHANNEL:{idFromName:()=>ORACLE_SOURCE_SCOPE,get:()=>({fetch})},
+    };
+    const response=await worker.fetch(req(signed.body,signed.authorization),env as never);
+    expect(fetch.mock.calls[0]![0].redirect).toBe("manual");
+    expect(response.status).toBe(503);
+    expect(response.headers.get("location")).toBeNull();
+    expect(await response.json()).toEqual({error:"oracle_source_unavailable"});
+  });
   it("rejects any shared admin/control HMAC before DO dispatch",async()=>{
     const fetch=jest.fn(async()=>new Response("{}"));
     const signed=await signOracleSourceRequest(cmd,key);

@@ -139,8 +139,12 @@ const updateControlWorker = {
       const rpc=await channel.get(channel.idFromName(ORACLE_SOURCE_SCOPE)).fetch(new Request(
         "https://oracle-source.internal"+ORACLE_SOURCE_RPC_PATH,{
           method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(command),
-          redirect:"error",cache:"no-store",
+          redirect:"manual",cache:"no-store",
         }));
+      if (rpc.status >= 300 && rpc.status < 400) {
+        await rpc.body?.cancel().catch(() => {});
+        return jsonResponse({error:"oracle_source_unavailable"},503);
+      }
       const length=rpc.headers.get("content-length");
       if(length && (!/^\d+$/u.test(length) || Number(length)>ORACLE_SOURCE_MAX_RESULT_BYTES))
         return jsonResponse({error:"oracle_source_unavailable"},503);
@@ -186,8 +190,12 @@ const updateControlWorker = {
       const rpc=await channel.get(channel.idFromName(ORACLE_WORKFLOW_SCOPE)).fetch(new Request(
         "https://oracle-workflow.internal"+ORACLE_WORKFLOW_RPC_PATH,{
           method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(command),
-          redirect:"error",cache:"no-store",
+          redirect:"manual",cache:"no-store",
         }));
+      if (rpc.status >= 300 && rpc.status < 400) {
+        await rpc.body?.cancel().catch(() => {});
+        return jsonResponse({error:"oracle_workflow_unavailable"},503);
+      }
       const length=rpc.headers.get("content-length");
       if(length && (!/^\d+$/u.test(length) || Number(length)>ORACLE_WORKFLOW_MAX_RESULT_BYTES))
         return jsonResponse({error:"oracle_workflow_unavailable"},503);
@@ -237,8 +245,12 @@ const updateControlWorker = {
       const rpc=await channel.get(channel.idFromName(ORACLE_CONTROL_SCOPE))
         .fetch(new Request("https://oracle-control.internal"+ORACLE_CONTROL_RPC_PATH,{
           method:"POST",headers:{"content-type":"application/json"},
-          body:JSON.stringify(command),redirect:"error",cache:"no-store",
+          body:JSON.stringify(command),redirect:"manual",cache:"no-store",
         }));
+      if (rpc.status >= 300 && rpc.status < 400) {
+        await rpc.body?.cancel().catch(() => {});
+        return jsonResponse({error:"oracle_control_unavailable"},503);
+      }
       const bytes=new Uint8Array(await rpc.arrayBuffer());
       if(bytes.byteLength>4096)return jsonResponse({error:"oracle_control_unavailable"},503);
       return new Response(bytes,{status:rpc.status,headers:{
