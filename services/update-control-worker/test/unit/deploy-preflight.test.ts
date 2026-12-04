@@ -85,6 +85,39 @@ describe("Update Control deploy configuration preflight", () => {
     expect(diagnostics).not.toContain("short");
   });
 
+  it("keeps source enrollment optional and requires both independent credentials together", () => {
+    const token = "e".repeat(64);
+    const hmac = "f".repeat(64);
+    expect(validateUpdateControlDeployEnvironment({
+      ...VALID_ENV, UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN: token,
+      UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY: hmac,
+    })).toEqual([]);
+    expect(validateUpdateControlDeployEnvironment({
+      ...VALID_ENV, UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN: token,
+    })).toEqual(["Required GitHub Environment secret UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY is missing."]);
+    expect(validateUpdateControlDeployEnvironment({
+      ...VALID_ENV, UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY: hmac,
+    })).toEqual(["Required GitHub Environment secret UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN is missing."]);
+  });
+
+  it("rejects invalid or reused source enrollment credentials by name only", () => {
+    const hmac = "f".repeat(64);
+    for (const [token, key] of [
+      ["invalid-provider-fixture", hmac],
+      ["e".repeat(64), "invalid-hmac-fixture"],
+      [hmac, hmac],
+      ["e".repeat(64), VALID_ENV.UPDATE_CONTROL_ADMIN_HMAC_KEY],
+    ]) {
+      const errors = validateUpdateControlDeployEnvironment({
+        ...VALID_ENV, UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN: token,
+        UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY: key,
+      });
+      expect(errors).not.toEqual([]);
+      expect(errors.join("\n")).not.toContain(token);
+      expect(errors.join("\n")).not.toContain(key);
+    }
+  });
+
   it("removes legacy human-owner credentials from the deploy contract", () => {
     const names = [...UPDATE_CONTROL_DEPLOY_SECRET_INPUTS, ...UPDATE_CONTROL_DEPLOY_VARIABLE_INPUTS];
     expect(names).not.toContain("MCP_OWNER_TOKEN");
