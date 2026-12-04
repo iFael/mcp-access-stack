@@ -45,6 +45,13 @@ export function createOracleHostApprovalGate(
       return false;
     try{
       if(!await authorize(principal,input,snapshot,effect))return false;
+      // The signing dispatch also publishes. Check the publication policy
+      // before dispatch, then read the latest root approval for both effects.
+      if(effect?.action==="build_and_sign_release"){
+        const publication=snapshot.steps.find(step=>step.action==="publish_signed_release" &&
+          step.executionClass==="external_effect");
+        if(!publication || !await authorize(principal,input,snapshot,publication))return false;
+      }
       const approval=await readApproval(operationId);
       const current=now();
       if(!approval || approval.operationId!==operationId ||
@@ -59,6 +66,8 @@ export function createOracleHostApprovalGate(
         return false;
       return !effect || (effect.executionClass==="external_effect" &&
         approval.allowedEffects.includes(effect.action) &&
+        (effect.action!=="build_and_sign_release" ||
+          approval.allowedEffects.includes("publish_signed_release")) &&
         snapshot.steps.some(step=>step.stepId===effect.stepId &&
           step.action===effect.action && step.executionClass==="external_effect"));
     }catch{

@@ -196,6 +196,9 @@ function composeTrustedExecution(
   if ((typeof enrollment.readApproval==="function") === (typeof enrollment.approvalDirectory==="string")) {
     throw new Error("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
   }
+  if (enrollment.bindings.attestedPublicDistribution && enrollment.approvalDirectory===undefined) {
+    throw new Error("ORACLE_CONTROL_DISTRIBUTION_ROOT_APPROVAL_REQUIRED");
+  }
   const reader = enrollment.approvalDirectory === undefined
     ? enrollment.readApproval
     : createOracleApprovalFileReader(enrollment.approvalDirectory);
