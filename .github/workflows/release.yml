@@ -1,6 +1,6 @@
 name: Public release
 
-run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.operation_id != '' && format('mcp-release-{0}', inputs.operation_id) || inputs.tag || github.ref_name }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_mode == 'verify_provenance' && format('mcp-provenance-proof-{0}', inputs.operation_id) || github.event_name == 'workflow_dispatch' && inputs.operation_id != '' && format('mcp-release-{0}', inputs.operation_id) || inputs.tag || github.ref_name }}
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing SemVer tag to publish
+        description: Existing SemVer tag to publish, or provenance-proof for verification only
         required: true
         type: string
       expected_main_sha:
@@ -28,6 +28,7 @@ on:
         options:
           - full
           - build_publish
+          - verify_provenance
 
 permissions:
   contents: read
@@ -37,9 +38,39 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-provenance:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_mode == 'verify_provenance' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Generate non-release provenance proof
+        shell: bash
+        env:
+          OPERATION_ID: ${{ inputs.operation_id }}
+          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          VALIDATION_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$VALIDATION_TAG" == "provenance-proof" ]]
+          [[ "$OPERATION_ID" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]]
+          [[ "$EXPECTED_MAIN_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$GITHUB_SHA" == "$EXPECTED_MAIN_SHA" && "$GITHUB_RUN_ATTEMPT" == "1" ]]
+          printf 'mcp-provenance-proof-v1\ncommit=%s\nrun=%s\noperation=%s\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$OPERATION_ID" > provenance-proof.txt
+          sha256sum -- provenance-proof.txt
+      - name: Attest only the provenance proof
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: provenance-proof.txt
+          create-storage-record: false
+
   signing-preflight:
     # Reserved Oracle/Companion tags are excluded; connector tags run only via typed build_publish.
-    if: ${{ !contains(github.ref_name, '-oracle.') && !contains(inputs.tag, '-oracle.') && !contains(github.ref_name, '-companion.') && !contains(inputs.tag, '-companion.') && ((!contains(github.ref_name, '-connector.') && !contains(inputs.tag, '-connector.')) || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'build_publish' && inputs.operation_id != '')) }}
+    if: ${{ inputs.release_mode != 'verify_provenance' && !contains(github.ref_name, '-oracle.') && !contains(inputs.tag, '-oracle.') && !contains(github.ref_name, '-companion.') && !contains(inputs.tag, '-companion.') && ((!contains(github.ref_name, '-connector.') && !contains(inputs.tag, '-connector.')) || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'build_publish' && inputs.operation_id != '')) }}
     runs-on: ubuntu-latest
     environment: public-release
     steps:
@@ -652,7 +683,7 @@ jobs:
       - edge
     # The typed signing phase may publish only after verified platform builds.
     # Legacy full releases still require Edge success before publication.
-    if: ${{ always() && needs.metadata.result == 'success' && needs.package.result == 'success' && needs['unix-packages'].result == 'success' && (needs.edge.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'build_publish' && needs.edge.result == 'skipped')) }}
+    if: ${{ always() && inputs.release_mode != 'verify_provenance' && needs.metadata.result == 'success' && needs.package.result == 'success' && needs['unix-packages'].result == 'success' && (needs.edge.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.release_mode == 'build_publish' && needs.edge.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
