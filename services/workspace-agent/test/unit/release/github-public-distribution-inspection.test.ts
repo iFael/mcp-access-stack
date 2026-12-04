@@ -8,7 +8,7 @@ const tag="v1.1.0-beta.90",sha="a".repeat(40),runId=555;
 const suffixes=["windows-x64.zip","linux-x64.tar.gz","linux-arm64.tar.gz",
   "linux-amd64.deb","linux-arm64.deb"];
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
-const checksum=(name:string)=>"a".repeat(64)+" *"+name+"\n";
+const checksum=(name:string)=>"a".repeat(64)+" *"+name+(name.endsWith(".zip")?"\r\n":"\n");
 const assets=suffixes.flatMap((suffix,index)=>[
   {id:index*2+1,name:tag+"-"+suffix,size:1000,digest:"sha256:"+"a".repeat(64),
     state:"uploaded"},
@@ -40,7 +40,7 @@ function client(overrides:{
   };
 }
 describe("authenticated GitHub release asset integrity inspector",()=>{
-  it("binds exact workflow run, tag ref, published release and checksum sidecars",async()=>{
+  it("binds the exact published release and checks both LF and Windows CRLF sidecars",async()=>{
     const api=client();
     const proof=await inspectGitHubPublicReleaseAssets(api as unknown as GitHubWorkflowApiClient,
       "octo","repo",runId,tag,sha);
