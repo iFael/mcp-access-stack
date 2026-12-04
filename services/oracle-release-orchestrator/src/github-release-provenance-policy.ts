@@ -1,10 +1,13 @@
-import {execFile} from "node:child_process";
+import {execFile,execFileSync} from "node:child_process";
+import {lstatSync} from "node:fs";
 import {createHash} from "node:crypto";
 import {lstat} from "node:fs/promises";
-import {basename,isAbsolute} from "node:path";
+import {basename,dirname,isAbsolute} from "node:path";
 import {promisify} from "node:util";
 
 const REPO="iFael/mcp-access-stack";
+const VERIFIER="/opt/mcp-access-stack/attestation-verifier/gh";
+const CLI_ENV={PATH:"/usr/bin:/bin",GH_PROMPT_DISABLED:"1",GH_NO_UPDATE_NOTIFIER:"1",GH_TELEMETRY:"false"};
 const SIGNER=`https://github.com/${REPO}/.github/workflows/release.yml@refs/heads/main`;
 const SHA=/^[a-f0-9]{40}$/u;
 const DIGEST=/^[a-f0-9]{64}$/u;
@@ -57,7 +60,38 @@ export function bindVerifiedReleaseStatement(input:{
   return invalid();
 }
 
-/** Execute the OS-managed verifier without a shell. A dedicated read token
+/** The host installs the qualified binary at a fixed root-owned path. Check
+ * every ancestor so the service user cannot replace the directory or binary. */
+function trustedVerifierPath():string {
+  try {
+    if(process.platform==="linux") {
+      for(let path=dirname(VERIFIER);;path=dirname(path)){
+        const directory=lstatSync(path);
+        if(!directory.isDirectory() || directory.uid!==0 || (directory.mode&0o022)!==0)
+          throw new Error();
+        if(dirname(path)===path)break;
+      }
+      const file=lstatSync(VERIFIER);
+      if(file.isFile() && file.uid===0 && file.nlink===1 && file.size>0 &&
+        ((file.mode&0o7777)===0o755 || (file.mode&0o7777)===0o555))return VERIFIER;
+    }
+  } catch {/* A missing or untrusted executable is a startup no-go. */}
+  throw new Error("ORACLE_RELEASE_PROVENANCE_VERIFIER_UNAVAILABLE");
+}
+
+export function assertOracleAttestationVerifierReady():void {
+  const binary=trustedVerifierPath();
+  try {
+    const help=execFileSync(binary,["attestation","verify","--help"],{
+      encoding:"utf8",timeout:5_000,maxBuffer:64*1024,env:CLI_ENV,
+    });
+    if(["--cert-identity","--source-ref","--source-digest","--deny-self-hosted-runners","--format"]
+      .every(flag=>help.includes(flag+" ")))return;
+  } catch {/* Prevent dispatch when the installed verifier cannot enforce policy. */}
+  throw new Error("ORACLE_RELEASE_PROVENANCE_VERIFIER_INCOMPATIBLE");
+}
+
+/** Execute the protected host verifier without a shell. A dedicated read token
  * comes from the trusted host, not the release or its approval JSON. */
 export async function verifyGitHubReleaseAssetProvenance(
   input:Parameters<typeof bindVerifiedReleaseStatement>[0],
@@ -72,12 +106,12 @@ export async function verifyGitHubReleaseAssetProvenance(
     throw new Error("ORACLE_RELEASE_PROVENANCE_ARTIFACT_INVALID");
   let verified:unknown;
   try {
-    const {stdout}=await promisify(execFile)("/usr/bin/gh",[
+    const {stdout}=await promisify(execFile)(trustedVerifierPath(),[
       "attestation","verify",artifactPath,"--repo",REPO,"--hostname","github.com",
       "--cert-identity",SIGNER,"--source-ref","refs/heads/main",
       "--source-digest",input.commitSha,"--deny-self-hosted-runners","--format","json",
     ],{timeout:45_000,maxBuffer:256*1024,env:{
-      PATH:"/usr/bin:/bin",GH_TOKEN:readToken,GH_PROMPT_DISABLED:"1",GH_NO_UPDATE_NOTIFIER:"1",
+      ...CLI_ENV,GH_TOKEN:readToken,
     }});
     verified=JSON.parse(stdout) as unknown;
   } catch {
@@ -97,12 +131,14 @@ interface AuthenticatedReleaseObservation extends InspectionIdentity {
   readonly artifactPath:string;
 }
 
-/** Host wiring point: these inputs must come from the authenticated GitHub
- * reader and its bounded staging, never from the release request. */
-export function createAttestedGitHubDistributionInspector(dependencies:{
+/** Inputs come from the authenticated GitHub reader and its bounded staging. */
+export interface AttestedGitHubDistributionDependencies {
   observeRelease(identity:InspectionIdentity):Promise<AuthenticatedReleaseObservation>;
   getReadToken():Promise<string>;
-}):import("./release-public-distribution-capability.js").TypedPublicDistributionPort["inspectDistribution"] {
+}
+export function createAttestedGitHubDistributionInspector(
+  dependencies:AttestedGitHubDistributionDependencies,
+):import("./release-public-distribution-capability.js").TypedPublicDistributionPort["inspectDistribution"] {
   return async(runId,tag,commitSha,operationId)=>{
     const observed=await dependencies.observeRelease({runId,tag,commitSha});
     if(observed.runId!==runId || observed.commitSha!==commitSha || observed.tag!==tag ||

@@ -38,15 +38,24 @@ describe("host-owned Oracle approval with an isolated one-writer ledger",()=>{
         operationId,issuedAtMs:1000,expiresAtMs:5000,allowedEffects:[effect.action,"build_and_sign_release"]} satisfies OracleHostApproval;
       let approval:OracleHostApproval|undefined=before;
       let independent=true;
+      let publicationAllowed=true;
       let unavailable=false;
       const authorize=createOracleHostApprovalGate(async id=>{
         if(unavailable)throw new Error("approval unavailable");
         return id===operationId ? approval : undefined;
-      },async()=>independent,()=>2000);
+      },async(_principal,_input,_run,step)=>independent &&
+        (step?.action!=="publish_signed_release" || publicationAllowed),()=>2000);
 
       expect(await authorize(principal,input,run,effect)).toBe(true);
       expect(await authorize(principal,input,{...run,lastSeq:run.lastSeq+1},effect)).toBe(true);
       expect(await authorize(principal,input,run,{...effect,action:"publish_signed_release"})).toBe(false);
+      const signing=run.steps.find(step=>step.action==="build_and_sign_release")!;
+      expect(await authorize(principal,input,run,signing)).toBe(false);
+      approval={...before,allowedEffects:[...before.allowedEffects,"publish_signed_release"]};
+      publicationAllowed=false;
+      expect(await authorize(principal,input,run,signing)).toBe(false);
+      publicationAllowed=true;
+      expect(await authorize(principal,input,run,signing)).toBe(true);
       for(const change of [{expectedLastSeq:run.lastSeq+1},{sourceCommitSha:"b".repeat(40)},
         {authenticatedActorId:"operator:other"},{expiresAtMs:2000},{issuedAtMs:2001},
         {scope:{...scope,repositoryId:"repo_other"}},
