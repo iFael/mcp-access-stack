@@ -67,6 +67,14 @@ describe("Oracle single-writer secure control enrollment",()=>{
       .toThrow("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
     expect(()=>startFromEnvironment(env,{...enrollment,workspaceId:"mcp-access-stack",
       readApproval:async()=>undefined})).toThrow("ORACLE_CONTROL_REQUIRES_AUTHORIZED_CAPABILITIES");
+    expect(()=>startFromEnvironment(env,{...enrollment,workspaceId:"mcp-access-stack",
+      approvalDirectory:"/etc/mcp-access-stack/update-control/approvals"}))
+      .toThrow("ORACLE_CONTROL_REQUIRES_AUTHORIZED_CAPABILITIES");
+    expect(()=>startFromEnvironment(env,{...enrollment,workspaceId:"mcp-access-stack",
+      approvalDirectory:"relative/approvals"})).toThrow("ORACLE_CONTROL_APPROVAL_DIRECTORY_INVALID");
+    expect(()=>Reflect.apply(startFromEnvironment,null,[env,{...enrollment,
+      approvalDirectory:"/etc/mcp-access-stack/update-control/approvals",readApproval:async()=>undefined}]))
+      .toThrow("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
     expect(existsSync(ledger)).toBe(false);
   });
   it("cannot start any mutating Oracle channel without complete typed capability registry",()=>{
