@@ -83,14 +83,24 @@ function trustedVerifierPath():string {
   throw new Error("ORACLE_RELEASE_PROVENANCE_VERIFIER_UNAVAILABLE");
 }
 
+export function assertAttestationVerifierHelp(help:string):void {
+  const declarations=new Set(help.split(/\r?\n/u).map(line=>
+    /^[ \t]*(?:-[A-Za-z0-9],[ \t]+)?(--[a-z0-9-]+)(?=[ \t]|$)/u.exec(line)?.[1],
+  ));
+  if(!["--cert-identity","--source-ref","--source-digest","--deny-self-hosted-runners","--format"]
+    .every(flag=>declarations.has(flag))) {
+    throw new Error("ORACLE_RELEASE_PROVENANCE_VERIFIER_INCOMPATIBLE");
+  }
+}
+
 export function assertOracleAttestationVerifierReady():void {
   const binary=trustedVerifierPath();
   try {
     const help=execFileSync(binary,["attestation","verify","--help"],{
       encoding:"utf8",timeout:5_000,maxBuffer:64*1024,env:CLI_ENV,
     });
-    if(["--cert-identity","--source-ref","--source-digest","--deny-self-hosted-runners","--format"]
-      .every(flag=>help.includes(flag+" ")))return;
+    assertAttestationVerifierHelp(help);
+    return;
   } catch {/* Prevent dispatch when the installed verifier cannot enforce policy. */}
   throw new Error("ORACLE_RELEASE_PROVENANCE_VERIFIER_INCOMPATIBLE");
 }
