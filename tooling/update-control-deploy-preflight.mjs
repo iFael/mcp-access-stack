@@ -78,6 +78,25 @@ export function validateUpdateControlDeployEnvironment(env) {
     if (error) errors.push(error);
   }
 
+  const sourceSecrets = [
+    "UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN",
+    "UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY",
+  ];
+  const present = sourceSecrets.some((name) => env[name] !== undefined && env[name] !== "");
+  if (present) {
+    const otherSecrets = UPDATE_CONTROL_DEPLOY_SECRET_INPUTS.map((name) => env[name]);
+    for (const name of sourceSecrets) {
+      const error = settingError("secret", name, env[name], (value) => /^[0-9a-f]{64}$/u.test(value));
+      if (error) errors.push(error);
+      else if (otherSecrets.includes(env[name])) {
+        errors.push(`Required GitHub Environment secret ${name} must not reuse an existing deployment secret.`);
+      }
+    }
+    if (!isMissing(env[sourceSecrets[0]]) && env[sourceSecrets[0]] === env[sourceSecrets[1]]) {
+      errors.push("Oracle source provider and signing credentials must be distinct.");
+    }
+  }
+
   const variableValidators = {
     CLOUDFLARE_ACCOUNT_ID: (value) => /^[a-f0-9]{32}$/iu.test(value),
     MCP_UPDATE_CONTROL_PUBLIC_URL: isWorkersDevOrigin,
