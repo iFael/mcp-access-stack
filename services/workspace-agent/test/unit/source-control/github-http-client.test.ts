@@ -48,6 +48,52 @@ describe("GitHubHttpClient fixed transport", () => {
     await expect(client.getBranchProtection("octo", "repo", "feature/task")).rejects.toMatchObject({ code: "AUTHENTICATION_FAILED" });
   });
 
+  const planMessage = "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+  const privateRepository = { full_name: "octo/repo", visibility: "private", private: true, fork: false };
+
+  it("recognizes explicit ruleset plan unavailability for a new branch in a private non-fork repository", async () => {
+    const fetchImpl = jest.fn(async () => jsonResponse({}));
+    fetchImpl.mockResolvedValueOnce(jsonResponse(privateRepository))
+      .mockResolvedValueOnce(jsonResponse({}, 404))
+      .mockResolvedValueOnce(jsonResponse({ message: planMessage }, 403));
+    const client = new GitHubHttpClient({ credentialProvider, fetchImpl: fetchImpl as typeof fetch });
+    await expect(client.getBranchProtection("octo", "repo", "chore/add-ci"))
+      .resolves.toEqual({ exists: false, protected: false, rulesUnavailableOnPlan: true });
+    expect(requestOf(fetchImpl, 2).url).toBe("https://api.github.com/repos/octo/repo/rules/branches/chore%2Fadd-ci");
+  });
+
+  it.each([
+    ["ordinary permission denial", privateRepository, { message: "Resource not accessible by integration" }, 403],
+    ["non-exact message", privateRepository, { message: planMessage + " Extra text" }, 403],
+    ["malformed response", privateRepository, { error: planMessage }, 403],
+    ["authentication failure", privateRepository, { message: planMessage }, 401],
+    ["public repository", { ...privateRepository, visibility: "public", private: false }, { message: planMessage }, 403],
+    ["internal repository", { ...privateRepository, visibility: "internal" }, { message: planMessage }, 403],
+    ["fork", { ...privateRepository, fork: true }, { message: planMessage }, 403],
+    ["unknown fork status", { full_name: "octo/repo", visibility: "private", private: true }, { message: planMessage }, 403],
+  ] as const)("fails closed for %s", async (_scenario, repo, body, status) => {
+    const fetchImpl = jest.fn(async () => jsonResponse({}));
+    fetchImpl.mockResolvedValueOnce(jsonResponse(repo))
+      .mockResolvedValueOnce(jsonResponse({}, 404))
+      .mockResolvedValueOnce(jsonResponse(body, status));
+    const client = new GitHubHttpClient({ credentialProvider, fetchImpl: fetchImpl as typeof fetch });
+    await expect(client.getBranchProtection("octo", "repo", "feature/task"))
+      .rejects.toMatchObject({ code: "AUTHENTICATION_FAILED" });
+  });
+
+  it("does not apply the plan exception to branch detail or unrelated repository resources", async () => {
+    const fetchImpl = jest.fn(async () => jsonResponse({}));
+    fetchImpl.mockResolvedValueOnce(jsonResponse(privateRepository))
+      .mockResolvedValueOnce(jsonResponse({ message: planMessage }, 403));
+    const client = new GitHubHttpClient({ credentialProvider, fetchImpl: fetchImpl as typeof fetch });
+    await expect(client.getBranchProtection("octo", "repo", "feature/task"))
+      .rejects.toMatchObject({ code: "AUTHENTICATION_FAILED" });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    fetchImpl.mockResolvedValueOnce(jsonResponse({ message: planMessage }, 403));
+    await expect(client.readRepositoryResource("octo", "repo", ["rules", "branches", "feature/task"], {}))
+      .rejects.toMatchObject({ code: "AUTHENTICATION_FAILED" });
+  });
+
   it("rejects mismatched repository and malformed branch protection evidence", async () => {
     const fetchImpl = jest.fn(async () => jsonResponse({ full_name: "octo/other" }));
     const client = new GitHubHttpClient({ credentialProvider, fetchImpl: fetchImpl as typeof fetch });
