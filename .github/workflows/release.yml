@@ -656,6 +656,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download Windows release assets
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
@@ -676,6 +678,38 @@ jobs:
           pattern: linux-deb-*
           path: release-assets
           merge-multiple: true
+
+      - name: Hash the exact typed public release package set
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_mode == 'build_publish' }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          packages=("$RELEASE_TAG-windows-x64.zip" "$RELEASE_TAG-linux-x64.tar.gz"
+            "$RELEASE_TAG-linux-arm64.tar.gz" "$RELEASE_TAG-linux-amd64.deb" "$RELEASE_TAG-linux-arm64.deb")
+          entries=(*)
+          [[ ${#entries[@]} -eq 10 ]]
+          for file in "${packages[@]}"; do
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+            [[ -f "$file.sha256" && ! -L "$file.sha256" && -s "$file.sha256" ]]
+            [[ $(wc -c < "$file.sha256") -le 512 ]]
+            mapfile -t rows < "$file.sha256"
+            [[ ${#rows[@]} -eq 1 ]]
+            actual=$(sha256sum -- "$file")
+            digest=${actual%% *}
+            stated=${rows[0]%$'\r'}
+            [[ "$stated" == "$digest  $file" || "$stated" == "$digest *$file" ]]
+            printf '%s\n' "$actual"
+          done > "$RUNNER_TEMP/mcp-release-provenance.sha256"
+
+      - name: Attest exact typed public release packages
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_mode == 'build_publish' }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/mcp-release-provenance.sha256
+          create-storage-record: false
 
       - name: Publish immutable GitHub Release
         shell: bash

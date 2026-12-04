@@ -32,6 +32,7 @@ describe("Oracle ledger public signing linked to original bootstrap operation",(
       sourceCommitSha:sha,actorId:actor,idempotencyKey:"test-signed-public"}).run;
     const operations:PublicWorkflowRequest[]=[];
     let dispatches=0,integrityVerified=true,releasePublished=true;
+    let provenance:"valid"|"absent"|"wrong-operation"|"wrong-inventory"="valid";
     const dist={
       workspaceId:"mcp-access-stack",owner:"iFael",repository:"mcp-access-stack",
       authorized:async()=>true,
@@ -49,6 +50,11 @@ describe("Oracle ledger public signing linked to original bootstrap operation",(
           workflowRunId:runId,sourceCommitSha:sha,releaseTag:tag,
           integrityVerified,releasePublished,
           manifestSha256:"b".repeat(64),assetDigestSha256:"c".repeat(64),
+          ...(provenance==="absent"?{}:{provenance:{
+            verifiedStatementSha256:"d".repeat(64),
+            operationId:provenance==="wrong-operation"?"00000000-0000-4000-8000-000000000001":operations[0]!.operationId,
+            assetDigestSha256:(provenance==="wrong-inventory"?"e":"c").repeat(64),
+          }}),
         }),
       },
     };
@@ -76,7 +82,8 @@ describe("Oracle ledger public signing linked to original bootstrap operation",(
     const executor=new ReleaseWorkflowExecutor(orchestrator,capabilities);
     return {run,executor,operations,dispatches:()=>dispatches,
       setIntegrity:(value:boolean)=>{integrityVerified=value;},
-      setPublished:(value:boolean)=>{releasePublished=value;},dist};
+      setPublished:(value:boolean)=>{releasePublished=value;},
+      setProvenance:(value:typeof provenance)=>{provenance=value;},dist};
   }
   it("uses two independent UUIDs and never POSTs twice for signature and publication",async()=>{
     const f=setup();
@@ -116,6 +123,20 @@ describe("Oracle ledger public signing linked to original bootstrap operation",(
     expect(f.dispatches()).toBe(1);
     f.setPublished(true);
     expect((await f.executor.advance(f.run.runId,actor)).run.steps[4]?.status).toBe("succeeded");
+  });
+  it("does not turn checksum-only or mismatched provenance into a signed receipt",async()=>{
+    const f=setup();
+    await f.executor.advance(f.run.runId,actor);
+    await f.executor.advance(f.run.runId,actor);
+    f.setProvenance("absent");
+    expect((await f.executor.advance(f.run.runId,actor)).run.steps[3]?.status).toBe("outcome_unknown");
+    f.setProvenance("wrong-operation");
+    expect((await f.executor.advance(f.run.runId,actor)).run.steps[3]?.status).toBe("outcome_unknown");
+    f.setProvenance("wrong-inventory");
+    expect((await f.executor.advance(f.run.runId,actor)).run.steps[3]?.status).toBe("outcome_unknown");
+    f.setProvenance("valid");
+    expect((await f.executor.advance(f.run.runId,actor)).run.steps[3]?.status).toBe("succeeded");
+    expect(f.dispatches()).toBe(1);
   });
   it("refuses duplicate signing implementations in one canonical registry",()=>{
     const f=setup();

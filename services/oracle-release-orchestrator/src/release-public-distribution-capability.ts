@@ -36,10 +36,18 @@ export interface PublicDistributionProof {
   readonly releasePublished: boolean;
   readonly manifestSha256: string;
   readonly assetDigestSha256: string;
+  /** Produced only by an independent cryptographic verifier of the trusted
+   * publication workflow. Metadata and checksums alone cannot populate it. */
+  readonly provenance?: {
+    readonly operationId: string;
+    readonly verifiedStatementSha256: string;
+    readonly assetDigestSha256: string;
+  };
 }
 export interface TypedPublicDistributionPort {
   workflowOperation(input:PublicWorkflowRequest):Promise<PublicWorkflowObservation>;
-  inspectDistribution(runId:number,tag:string,commitSha:string):Promise<PublicDistributionProof>;
+  inspectDistribution(runId:number,tag:string,commitSha:string,
+    operationId:string):Promise<PublicDistributionProof>;
 }
 export interface PublicDistributionBinding {
   readonly workspaceId: string;
@@ -66,16 +74,20 @@ function workflowRequest(input:PublicDistributionBinding,
     workflow:"release.yml",mode,tag:run.targetRelease,
     expectedMainSha:run.sourceCommitSha,operationId,bootstrapOperationId};
 }
-function proofIsValid(p:PublicDistributionProof,run:ReleaseRunSnapshot,runId:number):boolean {
+function proofIsValid(p:PublicDistributionProof,run:ReleaseRunSnapshot,runId:number,
+  operationId:string):boolean {
   return p.sourceCommitSha===run.sourceCommitSha &&
     p.releaseTag===run.targetRelease && p.workflowRunId===runId &&
     p.integrityVerified===true && DIGEST.test(p.manifestSha256) &&
-    DIGEST.test(p.assetDigestSha256);
+    DIGEST.test(p.assetDigestSha256) && p.provenance?.operationId===operationId &&
+    p.provenance.assetDigestSha256===p.assetDigestSha256 &&
+    DIGEST.test(p.provenance.verifiedStatementSha256);
 }
 function evidence(action:PublicAction,run:ReleaseRunSnapshot,runId:number,
   p:PublicDistributionProof):EvidenceInput {
   const body={action,runId,tag:run.targetRelease,sha:run.sourceCommitSha,
-    manifestSha256:p.manifestSha256,assetDigestSha256:p.assetDigestSha256};
+    manifestSha256:p.manifestSha256,assetDigestSha256:p.assetDigestSha256,
+    verifiedStatementSha256:p.provenance?.verifiedStatementSha256};
   return {kind:action==="build_and_sign_release"?"signed_build_receipt":"release_publication_receipt",
     source:"mcp_v3_verified_github_release",
     sha256:createHash("sha256").update(JSON.stringify(body)).digest("hex"),
@@ -114,8 +126,8 @@ export function bindReleasePublicDistribution(
         !Number.isSafeInteger(observation.runId) || observation.runId<1)
         return {outcome:"still_unknown" as const};
       const proof=await binding.port.inspectDistribution(
-        observation.runId,run.targetRelease,run.sourceCommitSha);
-      if(!proofIsValid(proof,run,observation.runId) ||
+        observation.runId,run.targetRelease,run.sourceCommitSha,request.operationId);
+      if(!proofIsValid(proof,run,observation.runId,request.operationId) ||
         (action==="publish_signed_release" && !proof.releasePublished))
         return {outcome:"still_unknown" as const};
       return {outcome:"applied" as const,
