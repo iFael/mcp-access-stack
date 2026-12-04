@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import { AppError, type GitStashPathsInput } from "@vs-code-gpt/shared";
 import { GitRepositoryService } from "../../../src/source-control/git-repository-service.js";
-import type { GitProcessExecutor } from "../../../src/source-control/git-process-runner.js";
+import { HardenedGitProcessRunner, type GitProcessExecutor } from "../../../src/source-control/git-process-runner.js";
+import { GitHubHttpClient } from "../../../src/source-control/github-http-client.js";
 import { WorkspaceRegistry } from "../../../src/workspace-registry.js";
 import {
   createFixture,
@@ -80,6 +81,41 @@ describe("GitRepositoryService remote branch protection", () => {
     expect(read).toHaveBeenCalledTimes(3);
     expect(read).toHaveBeenCalledWith("octo", "repo", "dev", expect.any(Object));
     expect(head()).toBe(headSha);
+  });
+
+  it("commits a new branch when GitHub explicitly lacks plan support, only after confirming remote absence", async () => {
+    const { headSha } = await setupRepository({ branch: "chore/add-ci" });
+    const root = fixture!.workspacePath;
+    git(root, ["remote", "add", "origin", "https://github.com/octo/repo.git"]);
+    await writePolicy(fixture!.policyPath, [{
+      ...makeWorkspacePolicy(root, { profile: "full-repo-write" }),
+      sourceControl: { capabilities: ["git.commit.write", "github.repository.read"], accountOwners: [], additionalRepositories: [] },
+    }]);
+    await writeWorkspaceFile(root, "change.txt", "change");
+    git(root, ["add", "change.txt"]);
+    const input = { workspaceId: "test", message: "chore/add-ci", expectedHeadSha: headSha, expectedIndexTreeSha: writeTree() };
+    const client = new GitHubHttpClient({
+      credentialProvider: { getCredential: async () => ({ token: "unit-test-token", source: "gh-cli-user" }) },
+      fetchImpl: (async (url) => {
+        const endpoint = String(url);
+        if (endpoint.endsWith("/rules/branches/chore%2Fadd-ci")) {
+          return Response.json({ message: "Upgrade to GitHub Pro or make this repository public to enable this feature." }, { status: 403 });
+        }
+        if (endpoint.endsWith("/branches/chore%2Fadd-ci")) return Response.json({}, { status: 404 });
+        return Response.json({ full_name: "octo/repo", visibility: "private", private: true, fork: false });
+      }) as typeof fetch,
+    });
+    const runner = await HardenedGitProcessRunner.create();
+    const remoteRead = jest.spyOn(runner, "remoteBranchSha")
+      .mockResolvedValueOnce(headSha)
+      .mockResolvedValueOnce(undefined);
+    const service = new GitRepositoryService(await WorkspaceRegistry.load(fixture!.policyPath), runner, client.getBranchProtection.bind(client));
+    await expect(service.commit(input)).rejects.toMatchObject({ code: "GIT_REMOTE_CHANGED" });
+    expect(head()).toBe(headSha);
+    expect(writeTree()).toBe(input.expectedIndexTreeSha);
+    await expect(service.commit(input)).resolves.toMatchObject({ branch: "chore/add-ci" });
+    expect(head()).not.toBe(headSha);
+    expect(remoteRead).toHaveBeenCalledTimes(2);
   });
 
   it("allows a verified unprotected feature and rejects protection reads without workspace authorization", async () => {

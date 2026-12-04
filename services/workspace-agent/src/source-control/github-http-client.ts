@@ -10,6 +10,8 @@ const GITHUB_API_BASE_URL = "https://api.github.com";
 const GITHUB_ACCEPT = "application/vnd.github+json";
 const GITHUB_API_VERSION = "2022-11-28";
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const RULES_PLAN_UNAVAILABLE_MESSAGE = "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+const RULES_PLAN_UNAVAILABLE = Symbol("rules-plan-unavailable");
 
 export function parseGitHubRepositoryOrigin(origin: string): string | undefined {
   const value = origin.trim();
@@ -56,6 +58,7 @@ function parseGitHubOwnerRepository(
 export interface GitHubBranchProtection {
   exists: boolean;
   protected: boolean;
+  rulesUnavailableOnPlan?: true;
 }
 
 export interface GitHubCurrentUserRecord {
@@ -68,6 +71,8 @@ export interface GitHubRepositoryRecord {
   full_name: string;
   default_branch: string;
   visibility: string;
+  private?: boolean;
+  fork?: boolean;
   html_url: string;
 }
 
@@ -672,7 +677,18 @@ export class GitHubHttpClient implements GitHubApiClient {
       }
       return { exists: true, protected: detail.protected };
     }
-    const rules = await this.readRepositoryResource(owner, repository, ["rules", "branches", branch], {}, context);
+    const rules = await performGitHubRequest<unknown>(this.#credentialProvider, this.#fetchImpl, {
+      method: "GET", path: repositoryResourcePath(owner, repository, ["rules", "branches", branch]),
+      mutation: false,
+      // Private repositories without a plan supporting protections cannot have
+      // active branch rules. Do not infer this from a generic 403, or for forks
+      // that may inherit protections from another repository.
+      ...(repo.visibility === "private" && repo.private === true && repo.fork === false
+        ? { recognizeRulesPlanUnavailability: true as const } : {}),
+    }, context);
+    if (rules === RULES_PLAN_UNAVAILABLE) {
+      return { exists: false, protected: false, rulesUnavailableOnPlan: true };
+    }
     if (!Array.isArray(rules)) {
       throw new AppError("GIT_REMOTE_CHANGED", "GitHub branch rules could not be verified.");
     }
@@ -828,6 +844,7 @@ interface FixedRequest {
   mutation: boolean;
   expectedStatus?: number;
   notFoundAsUndefined?: true;
+  recognizeRulesPlanUnavailability?: true;
 }
 
 async function performGitHubRequest<T>(
@@ -853,6 +870,7 @@ async function performGitHubRequest<T>(
   const init: RequestInit = {
     method: request.method,
     headers,
+    ...(request.recognizeRulesPlanUnavailability ? { redirect: "error" as const } : {}),
     ...(signal === undefined ? {} : { signal }),
   };
   if (request.body !== undefined) {
@@ -871,8 +889,12 @@ async function performGitHubRequest<T>(
   }
 
   if (!response.ok) {
-    // Never read or reflect a GitHub error body. Only numeric HTTP status and a
-    // strictly validated, non-sensitive request correlation ID can be surfaced.
+    // Only the fixed private-repository rules lookup may classify this exact
+    // documented entitlement failure. Never reflect GitHub error bodies.
+    if (response.status === 403 && request.recognizeRulesPlanUnavailability &&
+        await isRulesPlanUnavailable(response)) {
+      return RULES_PLAN_UNAVAILABLE as T;
+    }
     await discardBody(response);
     if (response.status === 404 && request.method === "GET" && request.notFoundAsUndefined) return undefined as T;
     if (response.status === 401 || response.status === 403) {
@@ -934,7 +956,21 @@ async function discardBody(response: Response): Promise<void> {
   } catch {}
 }
 
-async function readResponseTextBounded(response: Response): Promise<string> {
+async function isRulesPlanUnavailable(response: Response): Promise<boolean> {
+  if (response.redirected ||
+      response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    return false;
+  }
+  try {
+    const body: unknown = JSON.parse(await readResponseTextBounded(response, 4096));
+    return typeof body === "object" && body !== null && !Array.isArray(body) &&
+      "message" in body && body.message === RULES_PLAN_UNAVAILABLE_MESSAGE;
+  } catch {
+    return false;
+  }
+}
+
+async function readResponseTextBounded(response: Response, maxBytes = MAX_RESPONSE_BYTES): Promise<string> {
   if (!response.body) return "";
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -945,7 +981,7 @@ async function readResponseTextBounded(response: Response): Promise<string> {
       if (done) break;
       if (!value) continue;
       total += value.byteLength;
-      if (total > MAX_RESPONSE_BYTES) {
+      if (total > maxBytes) {
         await reader.cancel();
         throw new AppError("LIMIT_EXCEEDED", "GitHub response exceeded the configured limit.");
       }
