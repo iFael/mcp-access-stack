@@ -10,6 +10,7 @@ import { OracleReleaseControlConnector,validateOracleControlSocketConfig, type O
 import {readCredentialFromEnvironment} from "./oracle-channel-connector.js";
 import { composeOracleHostReleaseCapabilities, type OracleHostReleaseBindings } from "./oracle-source-host-binding.js";
 import {createOracleHostApprovalGate,type OracleHostApprovalReader} from "./oracle-host-approval.js";
+import {createOracleApprovalFileReader} from "./oracle-host-approval-source.js";
 
 export interface OracleReadApiServiceConfig {
   readonly ledgerPath: string;
@@ -176,12 +177,14 @@ export function resolveOracleControlTransport(
 }
 
 /** Passed only by a trusted in-process host, never from an HTTP request or env. */
-export interface OracleHostControlEnrollment {
+export type OracleHostControlEnrollment = {
   readonly workspaceId: "mcp-access-stack";
   readonly bindings: OracleHostReleaseBindings;
-  readonly readApproval: OracleHostApprovalReader;
   readonly authorize: TrustedOracleReleaseHostOptions["authorize"];
-}
+} & (
+  | { readonly readApproval: OracleHostApprovalReader; readonly approvalDirectory?: never }
+  | { readonly approvalDirectory: string; readonly readApproval?: never }
+);
 
 function composeTrustedExecution(
   environment: NodeJS.ProcessEnv,
@@ -190,7 +193,13 @@ function composeTrustedExecution(
   if (enrollment.workspaceId !== "mcp-access-stack" || typeof enrollment.authorize !== "function") {
     throw new Error("ORACLE_CONTROL_HOST_POLICY_REQUIRED");
   }
-  const authorize = createOracleHostApprovalGate(enrollment.readApproval, enrollment.authorize);
+  if ((typeof enrollment.readApproval==="function") === (typeof enrollment.approvalDirectory==="string")) {
+    throw new Error("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
+  }
+  const reader = enrollment.approvalDirectory === undefined
+    ? enrollment.readApproval
+    : createOracleApprovalFileReader(enrollment.approvalDirectory);
+  const authorize = createOracleHostApprovalGate(reader, enrollment.authorize);
   return {
     workspaceId: enrollment.workspaceId,
     capabilities: composeOracleHostReleaseCapabilities(environment, enrollment.bindings),
