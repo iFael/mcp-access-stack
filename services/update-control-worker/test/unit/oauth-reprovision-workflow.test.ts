@@ -88,7 +88,12 @@ describe("Update Control operational workflows", () => {
       "cancel-in-progress": false,
     });
     const serialized = JSON.stringify(deploy);
-    expect(Object.keys(definition.on.workflow_dispatch.inputs ?? {})).toEqual([]);
+    expect(definition.on.workflow_dispatch.inputs.operation).toMatchObject({
+      default: "deploy",
+      type: "choice",
+      options: ["deploy", "oracle-workflow-read-enrollment"],
+    });
+    expect(deploy.if).toContain("inputs.operation == 'deploy'");
     expect(serialized).not.toMatch(/confirm_deploy|DEPLOY_UPDATE_CONTROL/u);
     expect(serialized).toContain("UPDATE_CONTROL_ADMIN_HMAC_KEY");
     expect(serialized).toContain("UPDATE_CONTROL_TOTP_ENCRYPTION_KEY");
@@ -101,6 +106,30 @@ describe("Update Control operational workflows", () => {
     expect(serialized).not.toContain("MCP_OWNER_TOKEN");
     expect(serialized).not.toContain("UPDATE_CONTROL_OWNER_TOKEN_NEXT");
     expect(serialized).not.toContain("UPDATE_CONTROL_OAUTH_REPROVISION_HMAC_KEY");
+  });
+
+  it("enrolls workflow credentials separately without redeploying code or replacing source secrets", () => {
+    const definition = workflow("../../../../.github/workflows/update-control-deploy.yml");
+    const enroll = definition.jobs["enroll-workflow-read"];
+    expect(enroll.if).toContain("github.ref == 'refs/heads/main'");
+    expect(enroll.if).toContain("inputs.operation == 'oracle-workflow-read-enrollment'");
+    expect(enroll.environment.name).toBe("update-control-production");
+    expect(enroll.permissions).toEqual({ contents: "read" });
+    expect(enroll.steps[0].with).toMatchObject({ ref: "${{ github.sha }}", "persist-credentials": false });
+    const preflight = enroll.steps.find(
+      (step: {run?: string}) => step.run?.includes("--oracle-workflow-enrollment"),
+    );
+    expect(preflight.env).toMatchObject({
+      UPDATE_CONTROL_EXPECTED_MAIN_SHA: "${{ inputs.expected_main_sha }}",
+      UPDATE_CONTROL_ACTUAL_MAIN_SHA: "${{ github.sha }}",
+    });
+    const serialized = JSON.stringify(enroll);
+    expect(Array.from(serialized.matchAll(/wrangler secret put ([A-Z_]+)/gu), (match) => match[1])).toEqual([
+      "UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN",
+      "UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY",
+    ]);
+    expect(serialized).not.toContain("wrangler deploy");
+    expect(serialized).not.toContain("UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED");
   });
 
   it("diagnoses and applies reprovision using the same operation id without replacement credentials", async () => {

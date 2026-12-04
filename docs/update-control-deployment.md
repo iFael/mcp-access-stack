@@ -44,3 +44,9 @@ Status: versioned deployment preparation only. This documentation does not provi
 - `mcp-v3-oracle-read-api.service` listens only on `127.0.0.1:9381`, reads the protected Orchestrator bearer from systemd credentials, and stores its ledger outside the versioned release tree.
 - `mcp-v3-update-control-oracle-channel.service` is a separate outbound connector. It reads the WSS URL from `/etc/mcp-access-stack/update-control/oracle-channel.env` and channel/API credentials through protected systemd credential files. It has no inbound listener, offline RPC queue, or run cache.
 - The units and credential paths are versioned templates only. They are not installed, enabled, started, or restarted by this code-only change.
+
+## Oracle workflow bridge read enrollment
+
+`Update Control deploy` has a separate `oracle-workflow-read-enrollment` operation. This operation binds enrollment to the requested full `main` SHA and the existing `update-control-production` environment. It validates and installs just the dedicated workflow provider token and signing key. The existing Worker code, Oracle source-read credentials, and control settings are outside this operation. Wrangler secret changes can create Worker configuration versions.
+
+Stage the independent workflow provider token on the connector host and the independent HMAC on the Oracle host using the existing protected file requirements. Confirm `MCP_V3_ORACLE_WORKFLOW_PROVIDER_DISPATCH_ENABLED=0` on the connector and leave `UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED` unset on the Worker. Use a known existing lightweight GitHub tag and its exact commit to prove `verify_lightweight_tag` over the workflow bridge, then verify `update_list_runs` on the existing read surface. Dispatch requires both a separate Worker switch and the connector's release gate and repository ACL. Validate permissions and obtain separate approval before enabling either write switch.

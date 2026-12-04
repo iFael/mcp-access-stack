@@ -24,7 +24,19 @@ on:
       - tooling/update-control-oracle-runtime.test.mjs
       - package.json
       - package-lock.json
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Publish Update Control or enroll the Oracle workflow bridge credentials
+        type: choice
+        default: deploy
+        options:
+          - deploy
+          - oracle-workflow-read-enrollment
+      expected_main_sha:
+        description: Required full main commit SHA for workflow credential enrollment
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -66,7 +78,7 @@ jobs:
         run: systemd-analyze verify deploy/linux/mcp-v3-oracle-read-api.service deploy/linux/mcp-v3-update-control-oracle-channel.service
 
   deploy:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation == 'deploy' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
@@ -151,3 +163,53 @@ jobs:
         run: |
           set -euo pipefail
           npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler deploy --cwd ../.. --config services/update-control-worker/wrangler.jsonc --var "MCP_UPDATE_CONTROL_PUBLIC_URL:$MCP_UPDATE_CONTROL_PUBLIC_URL" --var "UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL:$UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL"
+
+  enroll-workflow-read:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation == 'oracle-workflow-read-enrollment' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: update-control-production
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the exact main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31be5020 # v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Verify the commit and independent enrollment credentials
+        env:
+          UPDATE_CONTROL_EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          UPDATE_CONTROL_ACTUAL_MAIN_SHA: ${{ github.sha }}
+          UPDATE_CONTROL_CF_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN: ${{ secrets.UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN }}
+          UPDATE_CONTROL_ADMIN_HMAC_KEY: ${{ secrets.UPDATE_CONTROL_ADMIN_HMAC_KEY }}
+          UPDATE_CONTROL_TOTP_ENCRYPTION_KEY: ${{ secrets.UPDATE_CONTROL_TOTP_ENCRYPTION_KEY }}
+          UPDATE_CONTROL_ORACLE_CONTROL_TOKEN: ${{ secrets.UPDATE_CONTROL_ORACLE_CONTROL_TOKEN }}
+          UPDATE_CONTROL_ORACLE_CONTROL_HMAC_KEY: ${{ secrets.UPDATE_CONTROL_ORACLE_CONTROL_HMAC_KEY }}
+          UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN: ${{ secrets.UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN }}
+          UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY: ${{ secrets.UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY }}
+          UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN: ${{ secrets.UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN }}
+          UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY: ${{ secrets.UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY }}
+        run: node tooling/update-control-deploy-preflight.mjs --oracle-workflow-enrollment
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Install only the workflow bridge credentials using locked Wrangler stdin
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN: ${{ secrets.UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN }}
+          UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY: ${{ secrets.UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN" | npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler secret put UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN --cwd ../.. --config services/update-control-worker/wrangler.jsonc
+          printf '%s' "$UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY" | npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler secret put UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY --cwd ../.. --config services/update-control-worker/wrangler.jsonc

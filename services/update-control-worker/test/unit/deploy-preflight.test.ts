@@ -3,6 +3,7 @@ import {
   UPDATE_CONTROL_DEPLOY_SECRET_INPUTS,
   UPDATE_CONTROL_DEPLOY_VARIABLE_INPUTS,
   validateUpdateControlDeployEnvironment,
+  validateOracleWorkflowEnrollmentEnvironment,
 } from "../../../../tooling/update-control-deploy-preflight.mjs";
 
 const VALID_ENV = {
@@ -116,6 +117,32 @@ describe("Update Control deploy configuration preflight", () => {
       expect(errors.join("\n")).not.toContain(token);
       expect(errors.join("\n")).not.toContain(key);
     }
+  });
+
+  it("enrolls only an independent workflow credential pair on the approved main commit", () => {
+    const expected = "1".repeat(40);
+    const workflow = {
+      ...VALID_ENV,
+      UPDATE_CONTROL_EXPECTED_MAIN_SHA: expected,
+      UPDATE_CONTROL_ACTUAL_MAIN_SHA: expected,
+      UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN: "2".repeat(64),
+      UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY: "3".repeat(64),
+    };
+    expect(validateOracleWorkflowEnrollmentEnvironment(workflow)).toEqual([]);
+    expect(validateOracleWorkflowEnrollmentEnvironment({
+      ...workflow, UPDATE_CONTROL_EXPECTED_MAIN_SHA: "wrong",
+    })).toContain("Workflow enrollment must match the approved main commit.");
+    expect(validateOracleWorkflowEnrollmentEnvironment({
+      ...workflow, UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY: "",
+    })).toContain("Required GitHub Environment secret UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY is missing.");
+    const reused = validateOracleWorkflowEnrollmentEnvironment({
+      ...workflow, UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY: workflow.UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY,
+    });
+    expect(reused.join("\n")).toContain("UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY");
+    expect(reused.join("\n")).not.toContain(workflow.UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY);
+    expect(validateOracleWorkflowEnrollmentEnvironment({
+      ...workflow, UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN: workflow.UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY,
+    })).toContain("Oracle workflow provider and signing credentials must be distinct.");
   });
 
   it("removes legacy human-owner credentials from the deploy contract", () => {

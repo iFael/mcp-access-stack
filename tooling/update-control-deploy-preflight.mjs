@@ -109,9 +109,48 @@ export function validateUpdateControlDeployEnvironment(env) {
   return errors;
 }
 
+export function validateOracleWorkflowEnrollmentEnvironment(env) {
+  const errors = [];
+  const sha = env.UPDATE_CONTROL_EXPECTED_MAIN_SHA;
+  if (typeof sha !== "string" || !/^[a-f0-9]{40}$/u.test(sha) ||
+      sha !== env.UPDATE_CONTROL_ACTUAL_MAIN_SHA) {
+    errors.push("Workflow enrollment must match the approved main commit.");
+  }
+
+  const tokenError = settingError("secret", "UPDATE_CONTROL_CF_API_TOKEN", env.UPDATE_CONTROL_CF_API_TOKEN,
+    (value) => value.length <= 4096 && !containsControlCharacters(value));
+  if (tokenError) errors.push(tokenError);
+  const accountError = settingError("variable", "CLOUDFLARE_ACCOUNT_ID", env.CLOUDFLARE_ACCOUNT_ID,
+    (value) => /^[a-f0-9]{32}$/iu.test(value));
+  if (accountError) errors.push(accountError);
+
+  const providerToken = "UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN";
+  const signingKey = "UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY";
+  const otherSecrets = [
+    ...UPDATE_CONTROL_DEPLOY_SECRET_INPUTS,
+    "UPDATE_CONTROL_ORACLE_CONTROL_TOKEN",
+    "UPDATE_CONTROL_ORACLE_CONTROL_HMAC_KEY",
+    "UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN",
+    "UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY",
+  ].map((name) => env[name]);
+  for (const name of [providerToken, signingKey]) {
+    const error = settingError("secret", name, env[name], (value) => /^[0-9a-f]{64}$/u.test(value));
+    if (error) errors.push(error);
+    else if (otherSecrets.includes(env[name])) {
+      errors.push(`Required GitHub Environment secret ${name} must not reuse an existing deployment secret.`);
+    }
+  }
+  if (!isMissing(env[providerToken]) && env[providerToken] === env[signingKey]) {
+    errors.push("Oracle workflow provider and signing credentials must be distinct.");
+  }
+  return errors;
+}
+
 const invokedPath = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : undefined;
 if (invokedPath === import.meta.url) {
-  const errors = validateUpdateControlDeployEnvironment(process.env);
+  const validate = process.argv[2] === "--oracle-workflow-enrollment"
+    ? validateOracleWorkflowEnrollmentEnvironment : validateUpdateControlDeployEnvironment;
+  const errors = validate(process.env);
   if (errors.length > 0) {
     for (const error of errors) console.error(`::error::${error}`);
     process.exitCode = 1;
