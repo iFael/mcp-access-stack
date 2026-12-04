@@ -898,6 +898,45 @@ describe("McpSession explicit contract preparation persistence", () => {
 });
 
 describe("McpSession Browser runtime routing", () => {
+  it("reuses the default personal task within a session without joining another session or explicit task", async () => {
+    const storage = new MemoryStorage();
+    const session = await createSession(storage);
+    const relayed: Array<Record<string, unknown>> = [];
+    const internals = session as unknown as {
+      getReadyCompanionsForUser: () => unknown[];
+      getExecutionReadyConnector: () => unknown;
+      getOrCreatePrimaryRuntimeId: () => Promise<string>;
+      relayAuthenticatedRequestTo: (...args: unknown[]) => Promise<Response>;
+    };
+    internals.getReadyCompanionsForUser = () => [{
+      webSocket: {}, attachment: { deviceId: DEVICE_ID, capabilities: ["browser"] },
+    }];
+    internals.getExecutionReadyConnector = () => null;
+    internals.getOrCreatePrimaryRuntimeId = async () => RUNTIME_ID;
+    internals.relayAuthenticatedRequestTo = async (_request, raw) => {
+      const { params } = JSON.parse(String(raw));
+      relayed.push(params.arguments);
+      return Response.json({ result: { structuredContent: { taskId: params.arguments.taskId } } });
+    };
+    const call = async (name: string, args: Record<string, unknown>, sessionId?: string) => {
+      const body = toolCall(name, args);
+      if (sessionId) (body.params as Record<string, unknown>)._meta = { "openai/session": sessionId };
+      await callBrowserRouter(session, body, name, args);
+    };
+    await call("browser_open", { url: "https://example.com/" }, "session-a");
+    await call("browser_open", { url: "https://example.org/" }, "session-a");
+    await call("browser_open", { url: "https://example.com/" }, "session-b");
+    await call("browser_open", { url: "https://example.com/", taskId: "explicit" }, "session-a");
+    await call("browser_open", { url: "https://example.com/" });
+    await call("browser_finish_task", {}, "session-a");
+    expect(relayed[0]?.taskId).toEqual(expect.any(String));
+    expect(relayed[1]?.taskId).toBe(relayed[0]?.taskId);
+    expect(relayed[2]?.taskId).toEqual(expect.any(String));
+    expect(relayed[2]?.taskId).not.toBe(relayed[0]?.taskId);
+    expect(relayed[3]?.taskId).toBe("explicit");
+    expect(relayed[4]).not.toHaveProperty("taskId");
+    expect(relayed[5]?.taskId).toBe(relayed[0]?.taskId);
+  });
   it("does not fall back to the remote runtime when a companion-owned task is offline", async () => {
     const storage = new MemoryStorage();
     storage.set(

@@ -481,7 +481,7 @@ function definitions(
       () => e.viewport(assumeParsed(v)),
       (activeContext) => e.viewport(assumeParsed(v), activeContext),
     )),
-    d("browser_open", "Opens or safely reuses an MCP-owned browser tab. On the local companion, browserMode defaults to personal and operates in the existing authenticated Chrome profile through the MCP V3 extension; managed mode is unavailable without a managed provider. The selected mode stays bound to the returned tab/task; about:blank is rejected and private sites require browser_open_authorized_site. In personal Chrome every tab belongs to a task and its tab group: without a taskId it starts a task, returned as tab.taskId; a task holds at most 20 tabs.", c.browserOpenInputSchema, c.browserTabResultSchema, false, (v, context) => callWithOptionalContext(
+    d("browser_open", "Opens or safely reuses an MCP-owned browser tab. On the local companion, browserMode defaults to personal and operates in the existing authenticated Chrome profile through the MCP V3 extension; managed mode is unavailable without a managed provider. The selected mode stays bound to the returned tab/task; about:blank is rejected and private sites require browser_open_authorized_site. In personal Chrome every tab belongs to a task and its tab group. Omit taskId to reuse the current conversation's default task when its session is available; always reuse the returned tab.taskId for additional tabs of that task. A new explicit taskId creates a separate task; a task holds at most 20 tabs.", c.browserOpenInputSchema, c.browserTabResultSchema, false, (v, context) => callWithOptionalContext(
       context,
       () => e.open(assumeParsed(v)),
       (activeContext) => e.open(assumeParsed(v), activeContext),
@@ -621,7 +621,7 @@ function definitions(
       () => e.closeTab(assumeParsed(v)),
       (activeContext) => e.closeTab(assumeParsed(v), activeContext),
     ), true),
-    d("browser_finish_task", "Call when browser work is complete. By default it closes every MCP tab for the task. For an explicit personal-browser task only, keepOpen=true releases its tabs from MCP ownership and leaves them open for the user, and pause=true keeps them open in the task's collapsed tab group to come back to: nothing acts there until browser_open resumes the task with its taskId, and a pause left for 24 hours ends like a finished task. Managed mode rejects keepOpen and pause. protected/sticky affect browser_close_tab, not default task finalization.", c.browserFinishTaskInputSchema, c.browserFinishTaskResultSchema, false, (v, context) => callWithOptionalContext(
+    d("browser_finish_task", "Call when browser work is complete, using the taskId returned by browser_open. In personal Chrome an omitted taskId with an identified conversation targets its default task. By default it closes every MCP tab for the selected task. For an explicit personal-browser task only, keepOpen=true releases its tabs from MCP ownership and leaves them open for the user, and pause=true keeps them open in the task's collapsed tab group to come back to: nothing acts there until browser_open resumes the task with its taskId, and a pause left for 24 hours ends like a finished task. Managed mode rejects keepOpen and pause. protected/sticky affect browser_close_tab, not default task finalization.", c.browserFinishTaskInputSchema, c.browserFinishTaskResultSchema, false, (v, context) => callWithOptionalContext(
       context,
       () => e.finishTask(assumeParsed(v)),
       (activeContext) => e.finishTask(assumeParsed(v), activeContext),

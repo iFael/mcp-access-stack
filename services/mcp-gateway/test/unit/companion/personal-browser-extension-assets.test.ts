@@ -80,7 +80,7 @@ describe("personal browser extension assets", () => {
       action: { default_popup?: string; default_title: string };
       options_page: string; version: string; permissions: string[];
     };
-    expect(manifest.version).toBe("1.17.22");
+    expect(manifest.version).toBe("1.17.23");
     expect(manifest.action).not.toHaveProperty("default_popup");
     expect(manifest.action.default_title).toContain("compartilhar");
     expect(manifest.permissions).toContain("contextMenus");
@@ -5493,7 +5493,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     );
     const parsedManifest = JSON.parse(manifest) as { version: string; permissions: string[];
       content_security_policy: { extension_pages: string } };
-    expect(parsedManifest.version).toBe("1.17.22");
+    expect(parsedManifest.version).toBe("1.17.23");
     // Notification icons are data: URLs that Chrome fetches under this policy.
     expect(parsedManifest.content_security_policy.extension_pages)
       .toBe("script-src 'self'; object-src 'self'; connect-src 'self' data: ws://127.0.0.1:3361");
@@ -6403,7 +6403,7 @@ ${extractFunction(serviceWorker, "mcpTaskGroupStyle")}`, context);
     const owned: Record<string, unknown> = {};
     await expect(assignMcpTaskGroup(41, "task-a", owned)).resolves.toBe(17);
     owned["41"] = { taskId: "task-a", mcpGroupId: 17 };
-    await expect(assignMcpTaskGroup(42, "task-a", owned)).resolves.toBe(17);
+    await expect(assignMcpTaskGroup(42, "task-a", { groupId: 17, windowId: 4 })).resolves.toBe(17);
 
     expect(groupCalls).toEqual([
       { tabIds: 41 },
@@ -6412,7 +6412,7 @@ ${extractFunction(serviceWorker, "mcpTaskGroupStyle")}`, context);
     expect(updates).toEqual([{ groupId: 17, value: { title: "MCP", color: expect.any(String) } }]);
   });
 
-  it("recovers a task group from persisted MCP-owned metadata after worker state loss", async () => {
+  it("joins a verified existing task group after worker state loss", async () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
     const groupCalls: Array<Record<string, unknown>> = [];
     const context = vm.createContext({
@@ -6438,10 +6438,7 @@ ${extractFunction(serviceWorker, "mcpTaskGroupStyle")}`, context);
       context,
     ) as (tabId: number, taskId: string, owned: Record<string, unknown>) => Promise<number>;
 
-    await expect(assignMcpTaskGroup(52, "task-recovered", {
-      "51": { taskId: "task-recovered", mcpGroupId: 23 },
-      "90": { taskId: "other-task", mcpGroupId: 99 },
-    })).resolves.toBe(23);
+    await expect(assignMcpTaskGroup(52, "task-recovered", { groupId: 23, windowId: 4 })).resolves.toBe(23);
 
     expect(groupCalls).toEqual([{ tabIds: 52, groupId: 23 }]);
   });
@@ -6466,7 +6463,7 @@ ${extractConst(serviceWorker, "MAX_MCP_GROUP_LABEL_CHARS")}`, context);
     expect(colors.has("grey")).toBe(false);
   });
 
-  it("gives a tab opened without a taskId its own task and group", async () => {
+  it("keeps anonymous opens isolated and reuses only the named task", async () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
     const groupCalls: Array<{ tabId: number; taskId: string }> = [];
     let owned: Record<string, Record<string, unknown>> = {};
@@ -6498,6 +6495,7 @@ ${extractConst(serviceWorker, "MAX_MCP_GROUP_LABEL_CHARS")}`, context);
       coded: (code: string, message: string) => Object.assign(new Error(message), { code }),
     });
     vm.runInContext(`const PERSONAL_PREFIX = "personal:";
+${extractFunction(serviceWorker, "findPersonalTaskPlacement")}
 ${extractFunction(serviceWorker, "toBrowserTab")}
 ${extractFunction(serviceWorker, "registerOpenedPersonalTab")}`, context);
     const open = vm.runInContext(`(${extractFunction(serviceWorker, "open")})`, context) as (
@@ -6507,21 +6505,104 @@ ${extractFunction(serviceWorker, "registerOpenedPersonalTab")}`, context);
     const first = await open({ url: "https://example.com/", reusable: true });
     const second = await open({ url: "https://example.com/" });
     const named = await open({ url: "https://example.com/", taskId: "task-named" });
-    const restored = await open({ url: "https://example.com/", reusable: true });
+    const restored = await open({ url: "https://example.com/", taskId: "task-named", reusable: true });
+    const anonymous = await open({ url: "https://example.com/", reusable: true });
 
     expect(first.tab).toMatchObject({ taskId: "task-uuid-80", lifecycle: "task-scoped" });
     expect(first.tab).not.toHaveProperty("generatedTaskId");
     expect(second.tab.taskId).toBe("task-uuid-81");
     expect(named.tab.taskId).toBe("task-named");
-    expect(restored).toMatchObject({ restoredFromCache: true, tab: { tabId: "personal:80" } });
+    expect(restored).toMatchObject({ restoredFromCache: true, tab: { tabId: "personal:82" } });
+    expect(anonymous.tab.taskId).toBe("task-uuid-83");
+    expect(anonymous.restoredFromCache).toBeUndefined();
     expect(groupCalls).toEqual([
       { tabId: 80, taskId: "task-uuid-80" },
       { tabId: 81, taskId: "task-uuid-81" },
       { tabId: 82, taskId: "task-named" },
+      { tabId: 83, taskId: "task-uuid-83" },
     ]);
   });
 
-  it("never fails an open because Chrome refused to group or title the tab", async () => {
+  it("opens another tab in the live task group's window instead of the focused window", async () => {
+    const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
+    let owned: Record<string, Record<string, unknown>> = {
+      "9": { taskId: "task-a", ownership: "mcp", mcpGroupId: 99 },
+      "10": { taskId: "task-a", ownership: "mcp", mcpGroupId: 17 },
+      "11": { taskId: "task-b", ownership: "mcp", mcpGroupId: 18 },
+    };
+    const tabs = new Map([
+      [9, { id: 9, windowId: 9, groupId: 98, url: "https://example.com/" }],
+      [10, { id: 10, windowId: 4, groupId: 17, url: "https://example.com/" }],
+      [11, { id: 11, windowId: 9, groupId: 18, url: "https://example.org/" }],
+    ]);
+    const creates: Array<Record<string, unknown>> = [];
+    const groups: Array<Record<string, unknown>> = [];
+    let rejectJoin = false;
+    const context = vm.createContext({
+      chrome: {
+        tabs: {
+          get: async (id: number) => {
+            const tab = tabs.get(id);
+            if (!tab) throw new Error("No tab");
+            return tab;
+          },
+          create: async (input: Record<string, unknown>) => {
+            creates.push(input);
+            const tab = { id: 12 + creates.length, windowId: Number(input.windowId ?? 9),
+              groupId: -1, url: String(input.url) };
+            tabs.set(tab.id, tab);
+            return tab;
+          },
+          group: async (input: Record<string, unknown>) => {
+            groups.push(input);
+            const tab = tabs.get(Number(input.tabIds))!;
+            if (input.groupId === 17 && (tab.windowId !== 4 || rejectJoin)) throw new Error("Group unavailable");
+            tab.groupId = Number(input.groupId ?? 19);
+            return tab.groupId;
+          },
+          remove: async (id: number) => { tabs.delete(id); },
+        },
+        tabGroups: { update: async () => undefined },
+      },
+      assertPersonalNavigationTarget: (url: string) => url,
+      throwIfAborted: () => undefined,
+      waitForTabComplete: async () => undefined,
+      withOwnershipLock: async <T>(work: () => Promise<T>) => work(),
+      readOwnedTabs: async () => structuredClone(owned),
+      writeOwnedTabs: async (next: typeof owned) => { owned = structuredClone(next); },
+      pendingMcpTabs: new Set(),
+      resumePersonalTask: async () => 0,
+      enforcePersonalTaskTabLimit: () => undefined,
+      coded: (code: string, message: string) => Object.assign(new Error(message), { code }),
+      taskGroups: new Map(),
+      rememberMcpGroup: async () => undefined,
+    });
+    vm.runInContext(`const PERSONAL_PREFIX = "personal:";
+${extractConst(serviceWorker, "MCP_TASK_GROUP_COLORS")}
+${extractConst(serviceWorker, "MAX_MCP_GROUP_LABEL_CHARS")}
+${extractFunction(serviceWorker, "mcpTaskGroupStyle")}
+${extractFunction(serviceWorker, "assignMcpTaskGroup")}
+${extractFunction(serviceWorker, "findPersonalTaskPlacement")}
+${extractFunction(serviceWorker, "toBrowserTab")}
+${extractFunction(serviceWorker, "registerOpenedPersonalTab")}`, context);
+    const open = vm.runInContext(`(${extractFunction(serviceWorker, "open")})`, context) as (
+      input: Record<string, unknown>,
+    ) => Promise<{ tab: Record<string, unknown> }>;
+    await open({ url: "https://example.net/", taskId: "task-a" });
+    expect(creates).toEqual([{ url: "https://example.net/", active: true, windowId: 4 }]);
+    expect(groups).toEqual([{ tabIds: 13, groupId: 17 }]);
+    expect(owned["13"]?.mcpGroupId).toBe(17);
+    expect(tabs.get(11)?.groupId).toBe(18);
+    rejectJoin = true;
+    await expect(open({ url: "https://example.net/next", taskId: "task-a" }))
+      .rejects.toMatchObject({ code: "STATE_NOT_REACHED" });
+    expect(groups).toEqual([{ tabIds: 13, groupId: 17 }, { tabIds: 14, groupId: 17 }]);
+    expect(tabs.has(14)).toBe(false);
+    expect(owned["14"]).toBeUndefined();
+    expect(tabs.get(10)?.groupId).toBe(17);
+  });
+
+  it("tolerates Chrome refusing first-time grouping or title", async () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
     let groupFails = true;
     const context = vm.createContext({
