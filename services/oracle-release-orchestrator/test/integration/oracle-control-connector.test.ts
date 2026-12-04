@@ -9,7 +9,8 @@ import {bindOracleControlScope,createOracleHostApprovalGate,type OracleHostAppro
 import {ReleaseOrchestrator} from "../../src/engine/release-orchestrator.js";
 import {SqliteReleaseLedger} from "../../src/storage/sqlite-release-ledger.js";
 import {composeReleaseCapabilities} from "../../src/release-capability-registry.js";
-import {createTrustedOracleReleaseHost} from "../../src/release-trusted-host.js";
+import {createTrustedOracleReleaseHost,type TrustedOracleReleaseHostOptions}
+  from "../../src/release-trusted-host.js";
 import {beta80ReleaseBlueprint} from "../../src/workflows/beta80-sequence.v1.js";
 import {ORACLE_CONTROL_CONNECT_PATH,ORACLE_CONTROL_ORIGIN}
   from "@mcp-access-stack/update-control-contract";
@@ -101,7 +102,7 @@ describe("Oracle control connector fixed outbound WSS boundary",()=>{
         if(revokeBeforeAuthorization)current=undefined;
         return value;
       };
-      const policy=jest.fn(async()=>true);
+      const policy=jest.fn<TrustedOracleReleaseHostOptions["authorize"]>(async()=>true);
       const authorize=createOracleHostApprovalGate(readApproval,policy,()=>2000);
       const effects:string[]=[];
       const capabilities=composeReleaseCapabilities({other:beta80ReleaseBlueprint.steps.map(step=>({
