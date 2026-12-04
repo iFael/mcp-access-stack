@@ -77,6 +77,36 @@ describe("Oracle single-writer secure control enrollment",()=>{
       .toThrow("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
     expect(existsSync(ledger)).toBe(false);
   });
+  it("rejects a host-supplied distribution proof before opening the ledger",()=>{
+    const config=setup();
+    const ledger=path.join(folder!,"ledger.sqlite");
+    const env={...config,ORCHESTRATOR_LEDGER_PATH:ledger,
+      ORCHESTRATOR_RELEASE_ROOT:path.join(folder!,"releases"),
+      UPDATE_CONTROL_ORCHESTRATOR_TOKEN:"r".repeat(48)};
+    expect(()=>Reflect.apply(startFromEnvironment,null,[env,{
+      workspaceId:"mcp-access-stack",authorize:async()=>true,
+      approvalDirectory:"/etc/mcp-access-stack/update-control/approvals",
+      bindings:{publicDistribution:{port:{inspectDistribution:async()=>({integrityVerified:true})}}},
+    }])).toThrow("ORACLE_CONTROL_ATTESTED_DISTRIBUTION_REQUIRED");
+    expect(existsSync(ledger)).toBe(false);
+  });
+  it("requires the root approval source when enrolling public distribution",()=>{
+    const config=setup();
+    const ledger=path.join(folder!,"ledger.sqlite");
+    const env={...config,ORCHESTRATOR_LEDGER_PATH:ledger,
+      ORCHESTRATOR_RELEASE_ROOT:path.join(folder!,"releases"),
+      UPDATE_CONTROL_ORCHESTRATOR_TOKEN:"r".repeat(48)};
+    const bindings={attestedPublicDistribution:{
+      observeRelease:async()=>{throw new Error("unexpected read");},
+      getReadToken:async()=>{throw new Error("unexpected credential access");},
+    }};
+    const host={workspaceId:"mcp-access-stack",authorize:async()=>true,bindings} as const;
+    expect(()=>startFromEnvironment(env,{...host,readApproval:async()=>undefined}))
+      .toThrow("ORACLE_CONTROL_DISTRIBUTION_ROOT_APPROVAL_REQUIRED");
+    expect(()=>startFromEnvironment(env,{...host,approvalDirectory:"/etc/mcp-access-stack/update-control/approvals"}))
+      .toThrow("ORACLE_CONTROL_DISTRIBUTION_WORKFLOW_REQUIRED");
+    expect(existsSync(ledger)).toBe(false);
+  });
   it("cannot start any mutating Oracle channel without complete typed capability registry",()=>{
     const config=setup();
     expect(()=>startFromEnvironment({

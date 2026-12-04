@@ -4,6 +4,8 @@ import {composeReleaseCapabilities, type ReleaseCapabilityComposition, type Rele
 import type {ReleaseRunSnapshot} from "./types.js";
 import {OracleRemoteSourceReadPort} from "./oracle-remote-source-read-port.js";
 import {resolveOracleRemoteWorkflowPort} from "./oracle-workflow-host-binding.js";
+import {assertOracleAttestationVerifierReady,createAttestedGitHubDistributionInspector,
+  type AttestedGitHubDistributionDependencies} from "./github-release-provenance-policy.js";
 
 /** Opt-in host-owned read capability. Never part of the Oracle GET-only API.
  * The release registry must still be fully populated and authorized before
@@ -39,7 +41,8 @@ export function resolveOracleRemoteSourceReadPort(
  * port. No arbitrary `other` capabilities or implicit allow policy are accepted.
  * Incomplete composition remains NO-GO for the single Oracle writer. */
 export interface OracleHostReleaseBindings
-  extends Omit<ReleaseCapabilityComposition,"sourceControl"|"other"> {
+  extends Omit<ReleaseCapabilityComposition,"sourceControl"|"other"|"publicDistribution"> {
+  readonly attestedPublicDistribution?: AttestedGitHubDistributionDependencies;
   readonly authorizeRead?: (run:ReleaseRunSnapshot)=>Promise<boolean>;
   readonly authorizeWorkflow?: (run:ReleaseRunSnapshot)=>Promise<boolean>;
 }
@@ -47,6 +50,8 @@ export function composeOracleHostReleaseCapabilities(
   environment:Readonly<Record<string,string|undefined>>,
   bindings:OracleHostReleaseBindings,
 ):ReleaseCapabilityRegistry {
+  if("publicDistribution" in bindings)
+    throw new Error("ORACLE_CONTROL_ATTESTED_DISTRIBUTION_REQUIRED");
   const source=resolveOracleRemoteSourceReadPort(environment);
   if(source && typeof bindings.authorizeRead!=="function") {
     throw new Error("ORACLE_SOURCE_HOST_AUTH_REQUIRED");
@@ -58,6 +63,20 @@ export function composeOracleHostReleaseCapabilities(
   if(workflow && bindings.tagBootstrap) {
     throw new Error("ORACLE_WORKFLOW_HOST_DUPLICATE_BOOTSTRAP");
   }
+  const distribution=bindings.attestedPublicDistribution;
+  let publicDistribution:ReleaseCapabilityComposition["publicDistribution"];
+  if(distribution) {
+    if(!workflow || workflow.owner!=="iFael" || workflow.repository!=="mcp-access-stack")
+      throw new Error("ORACLE_CONTROL_DISTRIBUTION_WORKFLOW_REQUIRED");
+    if(typeof distribution.observeRelease!=="function" || typeof distribution.getReadToken!=="function")
+      throw new Error("ORACLE_CONTROL_DISTRIBUTION_READER_REQUIRED");
+    assertOracleAttestationVerifierReady();
+    const authorizeWorkflow=bindings.authorizeWorkflow!;
+    publicDistribution={workspaceId:workflow.workspaceId,owner:workflow.owner,
+      repository:workflow.repository,authorized:(_action,run)=>authorizeWorkflow(run),
+      port:{workflowOperation:request=>workflow.workflowOperation(request),
+        inspectDistribution:createAttestedGitHubDistributionInspector(distribution)}};
+  }
   return composeReleaseCapabilities({
     ...(source ? {sourceControl:{port:source,authorizeRead:bindings.authorizeRead!}} : {}),
     ...(bindings.cleanup ? {cleanup:bindings.cleanup} : {}),
@@ -67,6 +86,6 @@ export function composeOracleHostReleaseCapabilities(
       bindings.tagBootstrap ? {tagBootstrap:bindings.tagBootstrap} : {}),
     ...(bindings.verifications ? {verifications:bindings.verifications} : {}),
     ...(bindings.effects ? {effects:bindings.effects} : {}),
-    ...(bindings.publicDistribution ? {publicDistribution:bindings.publicDistribution} : {}),
+    ...(publicDistribution ? {publicDistribution} : {}),
   });
 }
