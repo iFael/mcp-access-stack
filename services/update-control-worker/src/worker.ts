@@ -51,6 +51,7 @@ export interface UpdateControlWorkerEnv extends UpdateControlEnvironment {
   readonly UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN?: string;
   readonly UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY?: string;
   readonly UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN?: string;
+  readonly UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED?: string;
   readonly UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY?: string;
 }
 
@@ -185,6 +186,10 @@ const updateControlWorker = {
         return jsonResponse({error:"oracle_workflow_not_configured"},503);
       const command=await verifyOracleWorkflowRequest(request,key);
       if(!command)return operationAuthRequired();
+      if (command.method === "workflow_operation" && command.arguments.mode === "dispatch" &&
+          env.UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED !== "1") {
+        return jsonResponse({error:"oracle_workflow_dispatch_disabled"},403);
+      }
       const channel=env.UPDATE_CONTROL_ORACLE_CHANNEL;
       if(!channel)return jsonResponse({error:"oracle_workflow_not_configured"},503);
       const rpc=await channel.get(channel.idFromName(ORACLE_WORKFLOW_SCOPE)).fetch(new Request(

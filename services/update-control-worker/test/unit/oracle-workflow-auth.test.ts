@@ -57,6 +57,7 @@ describe("separate authenticated Oracle release workflow transport",()=>{
     const env={
       UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY:key,
       UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN:"w".repeat(48),
+      UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED:"1",
       UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY:other,
       UPDATE_CONTROL_ADMIN_HMAC_KEY:"d".repeat(64),
       UPDATE_CONTROL_ORACLE_CONTROL_HMAC_KEY:"e".repeat(64),
@@ -77,6 +78,30 @@ describe("separate authenticated Oracle release workflow transport",()=>{
     } as never);
     expect(spoofed.status).toBe(503);
     expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+  it("defaults to read-only after enrollment, even for signed dispatch requests",async()=>{
+    const forward=jest.fn(async(_request:Request)=>Response.json({result:true}));
+    const base={
+      UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY:key,
+      UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN:"w".repeat(48),
+      UPDATE_CONTROL_ORACLE_CHANNEL:{idFromName:(scope:string)=>scope,get:()=>({fetch:forward})},
+    };
+    const dispatch=await signOracleWorkflowRequest(command,key);
+    const denied=await worker.fetch(request(dispatch.body,dispatch.authorization),base as never);
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toEqual({error:"oracle_workflow_dispatch_disabled"});
+    expect(forward).not.toHaveBeenCalled();
+
+    const read={method:"verify_lightweight_tag" as const,
+      arguments:{tag:command.arguments.tag,commitSha:sha}};
+    const signedRead=await signOracleWorkflowRequest(read,key);
+    const response=await worker.fetch(request(signedRead.body,signedRead.authorization),base as never);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({result:true});
+    expect(await forward.mock.calls[0]![0].json()).toEqual(read);
+    const unsigned=await worker.fetch(request(signedRead.body,""),base as never);
+    expect(unsigned.status).toBe(401);
+    expect(forward).toHaveBeenCalledTimes(1);
   });
   it("verifies domain-separated HMAC and rejects tamper, query, expired and wrong key",async()=>{
     const signed=await signOracleWorkflowRequest(command,key);
