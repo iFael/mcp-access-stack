@@ -1306,6 +1306,45 @@ async function main(): Promise<void> {
       return;
     }
 
+    // Exercise actual Chrome group and window IDs, not just bridge task metadata.
+    const groupTask = "personal-group-continuity";
+    const groupUrl = `http://capture-site.test:${sitePort}/`;
+    const firstGroupTab = (await bridge.open({ url: groupUrl, taskId: groupTask })).tab.tabId;
+    const groupWorker = context.serviceWorkers().find(candidate => candidate.url().startsWith("chrome-extension://") && new URL(candidate.url()).pathname === "/service-worker.js");
+    if (!groupWorker) throw new Error("Smoke extension worker unavailable.");
+    const placement = (tabId: string) => groupWorker.evaluate(
+      `chrome.tabs.get(${Number(tabId.split(":")[1])}).then(t => ({ windowId: t.windowId, groupId: t.groupId }))`
+    ) as Promise<{ windowId: number; groupId: number }>;
+    const initialPlacement = await placement(firstGroupTab);
+    const otherWindowId = await groupWorker.evaluate('chrome.windows.create({ url: "about:blank", focused: true }).then(w => w.id)') as number;
+    const otherGroupTask = "personal-group-continuity-other";
+    try {
+      const otherGroupTab = (await bridge.open({ url: groupUrl + "?other=1", taskId: otherGroupTask })).tab.tabId;
+      const otherPlacement = await placement(otherGroupTab);
+      if (otherPlacement.windowId !== otherWindowId || otherPlacement.windowId === initialPlacement.windowId ||
+          otherPlacement.groupId < 0 || initialPlacement.groupId < 0 || otherPlacement.groupId === initialPlacement.groupId) {
+        throw new Error("Separate task/window fixture not established.");
+      }
+      const windowCount = () => groupWorker.evaluate('chrome.windows.getAll({ windowTypes: ["normal"] }).then(w => w.length)') as Promise<number>;
+      const beforeWindows = await windowCount();
+      const secondGroupTab = (await bridge.open({ url: groupUrl + "?second=1", taskId: groupTask })).tab.tabId;
+      const secondPlacement = await placement(secondGroupTab);
+      const afterWindows = await windowCount();
+      const unchangedOther = await placement(otherGroupTab);
+      report("personal Chrome group continuity", { initialPlacement, secondPlacement, otherPlacement, unchangedOther, beforeWindows, afterWindows });
+      if (firstGroupTab === secondGroupTab || secondPlacement.windowId !== initialPlacement.windowId ||
+          secondPlacement.groupId !== initialPlacement.groupId || beforeWindows !== afterWindows ||
+          unchangedOther.windowId !== otherPlacement.windowId || unchangedOther.groupId !== otherPlacement.groupId) {
+        throw new Error("Same task did not preserve its Chrome window/group or disturbed another task.");
+      }
+      await bridge.finishTask({ taskId: groupTask });
+      await placement(otherGroupTab);
+    } finally {
+      await bridge.finishTask({ taskId: groupTask });
+      await bridge.finishTask({ taskId: otherGroupTask });
+      await groupWorker.evaluate(`chrome.windows.remove(${otherWindowId})`);
+    }
+
     // Include both regressions in the existing full headless/headful CI smoke.
     await verifyRichFrames(context);
     await verifyBackgroundCapture(context);

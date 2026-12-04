@@ -260,7 +260,7 @@ const GUIDES: Record<OperationGuideTopic, GuideBody> = {
     summary: "browser_open connects on its own; common browser tasks need no plan popup or prior browser approval.",
     steps: [
       "Personal Chrome: begin directly with browser_open, including ordinary navigation, reading, filling and interaction. No plan popup is necessary; sensitive actions still use their separate one-use confirmation.",
-      "Open: browser_open (browser_open_authorized_site for private sites), then browser_snapshot or browser_find for refs. Every tab belongs to a task: without a taskId, browser_open starts a new one and returns it as tab.taskId; pass that taskId on the task's later calls.",
+      "Open: browser_open (browser_open_authorized_site for private sites), then browser_snapshot or browser_find for refs. Every tab belongs to a task: personal Chrome reuses the default task of an identified conversation. Always pass the returned tab.taskId for additional tabs of the same task; create a distinct explicit taskId only for intentionally separate work. New tabs reuse the task's existing Chrome window and group.",
       "Act with browser_click, browser_fill or browser_sequence; read-only work uses browser_extract directly.",
       "When a click has a known text, absentText or URL postcondition, use browser_click with expect instead of a separate browser_wait. Require a verified result; if unverified, observe the current state before deciding what to do, never replay the click blindly. Reuse returned semantic state and request deltas with knownRevision when suitable.",
       "For FRAMESET or pages with nested frames, first capture browser_screenshot to understand the visual page. Inspect browser_profile_page for the frame graph; browser_snapshot may cover only the top document.",
@@ -271,7 +271,7 @@ const GUIDES: Record<OperationGuideTopic, GuideBody> = {
       "For viewport emulation or reset refused because the owned tab is hidden, select that tab explicitly with browser_select_tab, then retry. Do not activate unrelated tabs. Login, CAPTCHA or a step only the user should do: explain it in the conversation, use browser_wait with forUser and a short reason; the toolbar can hand back the tab without a popup.",
       "Every job using MCP V3 gets one mcp_fluxo card; update that card with browser_progress_update instead of opening duplicates. Never ask for a browser plan or site approval just to access the web or use browser tools.",
       "The user can write to you while you work, from the MCP V3 reply card in ChatGPT. Their messages arrive with the result of your next call (browser, files, commands, git). To ask them something without ending your turn, browser_user_messages with question and the taskId, then keep working and read the answer with browser_user_messages (waitMs to wait for it). When they must choose before you can go on, ask in the conversation; do not wait in a loop or rely on a PC notification.",
-      "Finish: browser_finish_task; pause=true instead when you will come back to the same tabs, then resume with browser_open and the original taskId.",
+      "Finish: browser_finish_task with the original taskId; pause=true instead when you will come back to the same tabs, then resume with browser_open and the original taskId.",
     ],
     rules: [
       "Do not call browser_connect as a preflight; it is diagnostic only.",

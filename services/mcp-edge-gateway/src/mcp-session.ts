@@ -2136,9 +2136,18 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     const tabId = typeof invocation.arguments.tabId === "string"
       ? invocation.arguments.tabId
       : undefined;
+    // An omitted taskId is scoped to the originating conversation, never to
+    // the owner or the currently focused Chrome window. Explicit task IDs
+    // remain independent and remote/managed browser semantics are unchanged.
+    const defaultTaskId = invocation.arguments.taskId === undefined &&
+        requestedRuntimeId === undefined &&
+        (invocation.arguments.browserMode === undefined || invocation.arguments.browserMode === "personal") &&
+        (invocation.name === "browser_open" || invocation.name === "browser_finish_task")
+      ? await personalBrowserSessionTaskId(request, body, principal.userId)
+      : undefined;
     const taskId = typeof invocation.arguments.taskId === "string"
       ? invocation.arguments.taskId
-      : undefined;
+      : defaultTaskId;
 
     const affinityDeviceIds = new Set<string>();
     let affinityRuntime: BrowserRuntimeAffinity | undefined;
@@ -2218,9 +2227,12 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       );
     }
     const selectedDeviceId = selected.deviceId;
+    const scopedBody = defaultTaskId && isRecord(body) && isRecord(body.params)
+      ? { ...body, params: { ...body.params, arguments: { ...invocation.arguments, taskId: defaultTaskId } } }
+      : body;
     const response = await this.relayAuthenticatedRequestTo(
       request,
-      JSON.stringify(body),
+      JSON.stringify(scopedBody),
       principal,
       selected.target.webSocket,
       COMPANION_PROTOCOL_VERSION,
@@ -4404,6 +4416,18 @@ async function readMcpStructuredContent(
   if (!isRecord(body) || !isRecord(body.result) || body.result.isError === true ||
       !isRecord(body.result.structuredContent)) return null;
   return body.result.structuredContent;
+}
+
+async function personalBrowserSessionTaskId(request: Request, body: unknown, userId: string): Promise<string | undefined> {
+  const session = progressSession(body);
+  const header = request.headers.get("x-openai-session")?.trim();
+  const source = session ? ["conversation", session]
+    : header && header.length <= 200 ? ["openai-session", header] : undefined;
+  // With no originating session, do not guess from another agent's active task.
+  if (!source) return undefined;
+  const bytes = new TextEncoder().encode(JSON.stringify(["personal-browser-task:v1", userId, ...source]));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return "task-session-" + Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function browserAffinityKey(

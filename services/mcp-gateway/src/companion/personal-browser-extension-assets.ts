@@ -137,7 +137,6 @@ let reconnectFailures = 0;
 let ownershipTail = Promise.resolve();
 const inFlightRequests = new Map();
 const mutationQueues = new Map();
-const taskGroups = new Map();
 const axTargetsByTab = new Map();
 const personalConsoleEntries = new Map();
 const personalNetworkEntries = new Map();
@@ -766,7 +765,7 @@ async function personalTabSharingDispatch(message) {
     await setPersonalSharedBadge(tab.id, true);
     pendingMcpTabs.add(tab.id);
     try {
-      const groupId = await assignMcpTaskGroup(tab.id, groupKey, {}, url);
+      const groupId = await assignMcpTaskGroup(tab.id, groupKey, undefined, url);
       if (Number.isInteger(groupId)) await attachSharedTabToTask(tab.id, groupKey, groupId);
     } finally {
       pendingMcpTabs.delete(tab.id);
@@ -1802,7 +1801,7 @@ async function open(input, signal) {
     const restored = await withOwnershipLock(async () => {
       const owned = await readOwnedTabs();
       for (const [key, metadata] of Object.entries(owned)) {
-        const sameTask = generatedTaskId ? metadata.generatedTaskId === true : metadata.taskId === taskId;
+        const sameTask = metadata.taskId === taskId;
         if (!sameTask || metadata.purpose !== (input.purpose ?? targetUrl)) continue;
         const chromeTabId = Number(key);
         const existing = await chrome.tabs.get(chromeTabId).catch(() => undefined);
@@ -1823,21 +1822,32 @@ async function open(input, signal) {
   }
 
   throwIfAborted(signal, "open", false);
-  await withOwnershipLock(async () => enforcePersonalTaskTabLimit(await readOwnedTabs(), taskId));
-  const tab = await chrome.tabs.create({ url: targetUrl, active: true });
+  const placement = await withOwnershipLock(async () => {
+    const owned = await readOwnedTabs();
+    enforcePersonalTaskTabLimit(owned, taskId);
+    return findPersonalTaskPlacement(taskId, owned);
+  });
+  const tab = await chrome.tabs.create({ url: targetUrl, active: true,
+    ...(placement ? { windowId: placement.windowId } : {}) });
   if (typeof tab?.id !== "number") throw coded("INTERNAL_ERROR", "Chrome did not return a tab id.");
   pendingMcpTabs.add(tab.id);
   try {
-    return await registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, targetUrl, signal);
+    return await registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, targetUrl, signal, placement);
   } finally {
     pendingMcpTabs.delete(tab.id);
   }
 }
 
-async function registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, targetUrl, signal) {
+async function registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, targetUrl, signal, placement) {
   // Group before the page loads so a slow page never sits outside the MCP group.
-  const mcpGroupId = await withOwnershipLock(async () =>
-    assignMcpTaskGroup(tab.id, taskId, await readOwnedTabs(), input.purpose ?? targetUrl));
+  let mcpGroupId;
+  try {
+    mcpGroupId = await withOwnershipLock(async () =>
+      assignMcpTaskGroup(tab.id, taskId, placement, input.purpose ?? targetUrl));
+  } catch (error) {
+    await chrome.tabs.remove(tab.id).catch(() => undefined);
+    throw error;
+  }
   try {
     await waitForTabComplete(tab.id, 30000, signal);
   } catch (error) {
@@ -6808,8 +6818,6 @@ async function finishTask(input) {
       for (const target of targets) delete owned[String(target.chromeTabId)];
       await writeOwnedTabs(owned);
     });
-    if (typeof input.taskId === "string") taskGroups.delete(input.taskId);
-    else taskGroups.clear();
     return {
       completed: true,
       taskId: input.taskId,
@@ -6842,8 +6850,6 @@ async function finishTask(input) {
     for (const target of targets) delete owned[String(target.chromeTabId)];
     await writeOwnedTabs(owned);
   });
-  if (typeof input.taskId === "string") taskGroups.delete(input.taskId);
-  else taskGroups.clear();
   await notifyPersonalTaskFinished(input.taskId, closing.length, released.length);
   await clearPersonalTaskQuestion(input.taskId).catch(() => undefined);
   await clearPersonalTaskApprovals(input.taskId, targets.map((target) => target.chromeTabId));
@@ -6880,20 +6886,36 @@ function mcpTaskGroupStyle(taskId, label) {
   };
 }
 
-// Grouping is cosmetic: a failure is reported as no group, never as a failed open.
-async function assignMcpTaskGroup(chromeTabId, taskId, owned, label) {
-  const persistedGroupId = Object.values(owned || {})
-    .find((metadata) => metadata?.taskId === taskId && Number.isInteger(metadata?.mcpGroupId))
-    ?.mcpGroupId;
-  const existingGroupId = taskGroups.get(taskId) ?? persistedGroupId;
+// Resolve placement from a live tab still belonging to this exact task's
+// group, not from Chrome focus, a cached group ID or another task.
+async function findPersonalTaskPlacement(taskId, owned) {
+  let windowId;
+  for (const [key, metadata] of Object.entries(owned)) {
+    if (metadata?.taskId !== taskId) continue;
+    const tab = await chrome.tabs.get(Number(key)).catch(() => undefined);
+    if (!tab || !Number.isInteger(tab.windowId) || tab.windowId < 0) continue;
+    if (Number.isInteger(metadata.mcpGroupId) && metadata.mcpGroupId >= 0 &&
+        tab.groupId === metadata.mcpGroupId) {
+      return { windowId: tab.windowId, groupId: tab.groupId };
+    }
+    if (metadata.ownership === "mcp" && !Number.isInteger(metadata.mcpGroupId) && tab.groupId === -1) {
+      windowId ??= tab.windowId;
+    }
+  }
+  return windowId === undefined ? undefined : { windowId };
+}
+
+// First grouping remains best effort. Once a live group exists, never
+// silently create a second group when Chrome rejects joining the first.
+async function assignMcpTaskGroup(chromeTabId, taskId, placement, label) {
+  const existingGroupId = placement?.groupId;
   if (Number.isInteger(existingGroupId)) {
     try {
       const groupId = await chrome.tabs.group({ tabIds: chromeTabId, groupId: existingGroupId });
-      taskGroups.set(taskId, groupId);
       await rememberMcpGroup(groupId, taskId);
       return groupId;
     } catch {
-      taskGroups.delete(taskId);
+      throw coded("STATE_NOT_REACHED", "The task's Chrome group changed or could not accept the new tab. No replacement group was created.");
     }
   }
   let groupId;
@@ -6907,7 +6929,6 @@ async function assignMcpTaskGroup(chromeTabId, taskId, owned, label) {
   } catch {
     // The tab is grouped even when Chrome refuses the title or color.
   }
-  taskGroups.set(taskId, groupId);
   await rememberMcpGroup(groupId, taskId);
   return groupId;
 }
