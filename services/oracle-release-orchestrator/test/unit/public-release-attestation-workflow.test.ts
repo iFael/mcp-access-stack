@@ -25,6 +25,21 @@ it("signs only the typed release, after hashing and before publication",()=>{
   expect(attestation).toContain("subject-checksums:");
 });
 
+it("isolates provenance verification from releases and deploys",()=>{
+  const proof=yaml.slice(yaml.indexOf("  verify-provenance:"),yaml.indexOf("  signing-preflight:"));
+  expect(proof).toContain("inputs.release_mode == 'verify_provenance' && github.ref == 'refs/heads/main'");
+  expect(proof).toContain('[[ "$VALIDATION_TAG" == "provenance-proof" ]]');
+  expect(proof).toContain('"$GITHUB_SHA" == "$EXPECTED_MAIN_SHA"');
+  expect(proof).toContain('"$GITHUB_RUN_ATTEMPT" == "1"');
+  expect(proof).toMatch(/actions\/attest@[a-f0-9]{40}/u);
+  expect(proof).toContain("subject-path: provenance-proof.txt");
+  expect(yaml).toContain("mcp-provenance-proof-{0}");
+  expect(proof).not.toMatch(/contents: write|secrets\.|gh release|wrangler/u);
+  expect(yaml.slice(yaml.indexOf("  signing-preflight:"),yaml.indexOf("  metadata:")))
+    .toContain("inputs.release_mode != 'verify_provenance'");
+  expect(yaml.slice(yaml.indexOf("  publish:"))).toContain("inputs.release_mode != 'verify_provenance'");
+});
+
 const linuxTest=process.platform==="linux"?it:it.skip;
 linuxTest("hashes all five real fixture files and refuses a wrong or multi-line sidecar",()=>{
   expect(script).not.toBe("");
