@@ -118,7 +118,7 @@ test("typed public signing phase is isolated from Edge mutation and legacy full 
 test("reserved Oracle-only tags cannot invoke the existing public Edge release jobs", () => {
   const release = readFileSync(".github/workflows/release.yml", "utf8").replace(/\r\n/g, "\n");
   const reserved = "if: " + "$" +
-    "{{ !contains(github.ref_name, '-oracle.') && !contains(inputs.tag, '-oracle.') && !contains(github.ref_name, '-companion.') && !contains(inputs.tag, '-companion.') && ";
+    "{{ inputs.release_mode != 'verify_provenance' && !contains(github.ref_name, '-oracle.') && !contains(inputs.tag, '-oracle.') && !contains(github.ref_name, '-companion.') && !contains(inputs.tag, '-companion.') && ";
   assert.ok(release.includes(reserved), "Oracle-only and Companion-only tags must remain excluded");
   const connectorGate = "((!contains(github.ref_name, '-connector.') && !contains(inputs.tag, '-connector.')) || " +
     "(github.event_name == 'workflow_dispatch' && inputs.release_mode == 'build_publish' && inputs.operation_id != '')) }}";
