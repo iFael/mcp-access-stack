@@ -9,7 +9,8 @@ import { createTrustedOracleReleaseHost, type TrustedOracleReleaseHostOptions } 
 import { OracleReleaseControlConnector,validateOracleControlSocketConfig, type OracleControlSocketConfig } from "./oracle-control-connector.js";
 import {readCredentialFromEnvironment} from "./oracle-channel-connector.js";
 import { composeOracleHostReleaseCapabilities, type OracleHostReleaseBindings } from "./oracle-source-host-binding.js";
-import {createOracleHostApprovalGate,type OracleHostApprovalReader} from "./oracle-host-approval.js";
+import {bindOracleControlScope,createOracleHostApprovalGate,type OracleHostApprovalReader}
+  from "./oracle-host-approval.js";
 import {createOracleApprovalFileReader} from "./oracle-host-approval-source.js";
 
 export interface OracleReadApiServiceConfig {
@@ -24,7 +25,10 @@ export function startOracleReleaseReadApiService(
   config: OracleReadApiServiceConfig,
   trustedExecution?: TrustedOracleReleaseHostOptions,
   controlTransport?: OracleControlSocketConfig,
+  readControlApproval?: OracleHostApprovalReader,
 ): { close(): Promise<void>; trustedControl: ReturnType<typeof createTrustedOracleReleaseHost> | null } {
+  if(controlTransport && typeof readControlApproval!=="function")
+    throw new Error("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
   if(controlTransport && (!trustedExecution || !trustedExecution.capabilities.ready))
     throw new Error("ORACLE_CONTROL_REQUIRES_AUTHORIZED_CAPABILITIES");
   validateConfig(config);
@@ -37,13 +41,16 @@ export function startOracleReleaseReadApiService(
   try {
     orchestrator.recoverInterruptedOperations("system:oracle-startup");
     // Share this EXACT Oracle ledger instance; do not instantiate a second writer.
-    const trustedControl = trustedExecution
-      ? createTrustedOracleReleaseHost(orchestrator, trustedExecution) : null;
+    const trustedControl = trustedExecution ? createTrustedOracleReleaseHost(orchestrator,
+      controlTransport && readControlApproval ? {...trustedExecution,
+        authorize:createOracleHostApprovalGate(readControlApproval,trustedExecution.authorize),
+      } : trustedExecution) : null;
     // An opt-in outbound control connection stays inside this SAME ledger process.
     // No credential is read from the GET-only read API environment.
     const controlAbort=new AbortController();
-    const connection=controlTransport && trustedControl
-      ? new OracleReleaseControlConnector(controlTransport,trustedControl) : null;
+    const connection=controlTransport && trustedControl && readControlApproval
+      ? new OracleReleaseControlConnector(controlTransport,
+        bindOracleControlScope(trustedControl,readControlApproval)) : null;
     const handler = createOracleReleaseReadApi({
       orchestrator,
       bearerToken: config.bearerToken,
@@ -189,7 +196,7 @@ export type OracleHostControlEnrollment = {
 function composeTrustedExecution(
   environment: NodeJS.ProcessEnv,
   enrollment: OracleHostControlEnrollment,
-): TrustedOracleReleaseHostOptions {
+): {options:TrustedOracleReleaseHostOptions;readApproval:OracleHostApprovalReader} {
   if (enrollment.workspaceId !== "mcp-access-stack" || typeof enrollment.authorize !== "function") {
     throw new Error("ORACLE_CONTROL_HOST_POLICY_REQUIRED");
   }
@@ -199,14 +206,16 @@ function composeTrustedExecution(
   if (enrollment.bindings.attestedPublicDistribution && enrollment.approvalDirectory===undefined) {
     throw new Error("ORACLE_CONTROL_DISTRIBUTION_ROOT_APPROVAL_REQUIRED");
   }
-  const reader = enrollment.approvalDirectory === undefined
+  const readApproval = enrollment.approvalDirectory === undefined
     ? enrollment.readApproval
     : createOracleApprovalFileReader(enrollment.approvalDirectory);
-  const authorize = createOracleHostApprovalGate(reader, enrollment.authorize);
   return {
-    workspaceId: enrollment.workspaceId,
-    capabilities: composeOracleHostReleaseCapabilities(environment, enrollment.bindings),
-    authorize,
+    options:{
+      workspaceId:enrollment.workspaceId,
+      capabilities:composeOracleHostReleaseCapabilities(environment,enrollment.bindings),
+      authorize:enrollment.authorize,
+    },
+    readApproval,
   };
 }
 
@@ -223,9 +232,10 @@ export function startFromEnvironment(
   if (control && trustedHost && !("bindings" in trustedHost)) {
     throw new Error("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
   }
-  const trustedExecution = trustedHost && "bindings" in trustedHost
-    ? (control ? composeTrustedExecution(environment, trustedHost) : undefined)
-    : trustedHost;
+  const enrollment=control && trustedHost && "bindings" in trustedHost
+    ? composeTrustedExecution(environment,trustedHost) : undefined;
+  const trustedExecution=trustedHost && "bindings" in trustedHost
+    ? enrollment?.options : trustedHost;
   if(control && (!trustedExecution || !trustedExecution.capabilities.ready)) {
     throw new Error("ORACLE_CONTROL_REQUIRES_AUTHORIZED_CAPABILITIES");
   }
@@ -235,7 +245,7 @@ export function startFromEnvironment(
     bearerToken,
     host,
     port,
-  },trustedExecution,control);
+  },trustedExecution,control,enrollment?.readApproval);
 }
 
 async function main(): Promise<void> {

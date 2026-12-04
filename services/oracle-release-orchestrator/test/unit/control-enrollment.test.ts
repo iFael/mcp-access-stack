@@ -2,7 +2,7 @@ import {chmodSync,existsSync,mkdtempSync,rmSync,symlinkSync,writeFileSync} from 
 import {tmpdir} from "node:os";
 import path from "node:path";
 import {afterEach,describe,expect,it} from "@jest/globals";
-import {resolveOracleControlTransport,startFromEnvironment} from "../../src/server.js";
+import {resolveOracleControlTransport,startFromEnvironment,startOracleReleaseReadApiService} from "../../src/server.js";
 import {readOracleAttestationToken} from "../../src/oracle-source-host-binding.js";
 
 let folder:string|undefined;
@@ -91,6 +91,15 @@ describe("Oracle single-writer secure control enrollment",()=>{
       approvalDirectory:"/etc/mcp-access-stack/update-control/approvals",readApproval:async()=>undefined}]))
       .toThrow("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
     expect(existsSync(ledger)).toBe(false);
+  });
+  it("refuses an outbound socket without an approval source at the service entry point",()=>{
+    const transport=resolveOracleControlTransport(setup());
+    const ledgerPath=path.join(folder!,"ledger.sqlite");
+    expect(()=>startOracleReleaseReadApiService({
+      ledgerPath,releaseRoot:path.join(folder!,"releases"),host:"127.0.0.1",port:9381,
+      bearerToken:"r".repeat(48),
+    },undefined,transport)).toThrow("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
+    expect(existsSync(ledgerPath)).toBe(false);
   });
   it("rejects a host-supplied distribution proof before opening the ledger",()=>{
     const config=setup();
