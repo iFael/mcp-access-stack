@@ -19,10 +19,11 @@ async function setup(capabilities:string[]){
     ...makeWorkspacePolicy(fixture.workspacePath,{profile:"full-repo-write"}),
     sourceControl:{capabilities,accountOwners:[],additionalRepositories:["octo/repo"]},
   }]);
-  const called=jest.fn(async()=>({id:runId,workflow_id:42,name:"Public release",
-    path:"octo/repo/.github/workflows/release.yml@refs/heads/main",head_sha:sha,
+  const runTitle="mcp-release-11111111-2222-4333-8444-555555555555";
+  const called=jest.fn(async()=>({id:runId,workflow_id:42,name:runTitle,
+    path:".github/workflows/release.yml",head_sha:sha,
     head_branch:"main",event:"workflow_dispatch",status:"completed",conclusion:"success",
-    run_attempt:1,display_title:"mcp-release-11111111-2222-4333-8444-555555555555",
+    run_attempt:1,display_title:runTitle,
   }));
   const workflowClient={getWorkflowRun:called} as unknown as GitHubWorkflowApiClient;
   const agent=await LocalAgent.create(fixture.policyPath,{

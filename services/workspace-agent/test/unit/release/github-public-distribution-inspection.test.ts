@@ -16,11 +16,12 @@ const assets=suffixes.flatMap((suffix,index)=>[
     digest:"sha256:"+hash(checksum(tag+"-"+suffix)),
     state:"uploaded"},
 ]);
-const baseRun={id:runId,workflow_id:10,name:"Public release",
-  path:"octo/repo/.github/workflows/release.yml@refs/heads/main",
+const runTitle="mcp-release-11111111-2222-4333-8444-555555555555";
+const baseRun={id:runId,workflow_id:10,name:runTitle,
+  path:".github/workflows/release.yml",
   head_sha:sha,head_branch:"main",event:"workflow_dispatch",
   status:"completed",conclusion:"success",run_attempt:1,
-  display_title:"mcp-release-11111111-2222-4333-8444-555555555555"};
+  display_title:runTitle};
 const release={tag_name:tag,draft:false,published_at:"2026-10-12T21:00:00Z",
   assets,prerelease:true};
 function client(overrides:{
@@ -52,7 +53,10 @@ describe("authenticated GitHub release asset integrity inspector",()=>{
   });
   it.each([
     ["wrong sha",{run:{head_sha:"b".repeat(40)}}],
-    ["wrong workflow",{run:{path:"octo/repo/.github/workflows/evil.yml@refs/heads/main"}}],
+    ["wrong workflow",{run:{path:".github/workflows/other.yml"}}],
+    ["untyped title",{run:{display_title:"Public release"}}],
+    ["wrong branch",{run:{head_branch:"dev"}}],
+    ["tag push",{run:{event:"push"}}],
     ["run rerun",{run:{run_attempt:2}}],
     ["status",{run:{conclusion:"failure"}}],
     ["draft",{release:{draft:true}}],
