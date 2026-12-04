@@ -62,6 +62,8 @@ describe("root-owned Oracle approval files",()=>{
     await expect(createOracleApprovalFileReader(directory,io)("../approval")).resolves.toBeUndefined();
     expect(f.opens).toBe(0);
     expect(()=>createOracleApprovalFileReader("/etc/../tmp",io)).toThrow();
+    expect(()=>createOracleApprovalFileReader("C:\\ProgramData\\approvals",io))
+      .toThrow("ORACLE_CONTROL_APPROVAL_DIRECTORY_INVALID");
   });
   it("rejects an inode swap, unknown fields, overlong grants, invalid scope and effects",async()=>{
     const {f,io}=fixture();f.changed=true;

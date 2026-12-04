@@ -1,10 +1,12 @@
 import {constants,type Stats} from "node:fs";
 import {lstat,open} from "node:fs/promises";
-import {dirname,isAbsolute,join,resolve} from "node:path";
+import {posix} from "node:path";
 import {TextDecoder} from "node:util";
 import type {OracleHostApproval,OracleHostApprovalReader} from "./oracle-host-approval.js";
 import {beta80ReleaseBlueprint} from "./workflows/beta80-sequence.v1.js";
 
+// Approval paths are Oracle Linux paths even when the contract is tested on Windows.
+const {dirname,isAbsolute,join,resolve}=posix;
 const MAX_BYTES=4096;
 const MAX_LIFETIME_MS=30*60*1000;
 const ID="[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
@@ -91,7 +93,7 @@ export function createOracleApprovalFileReader(
     if(dirname(current)===current)break;
   }
   return async operationId=>{
-    if(!matches(operationId,uuid))return undefined;
+    if(!matches(operationId,uuid) || (io===filesystem && process.platform!=="linux"))return undefined;
     try{
       for(const ancestor of directories)if(!trustedDirectory(await io.lstat(ancestor)))return undefined;
       const path=join(directory,operationId+".json");
