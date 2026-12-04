@@ -8,6 +8,7 @@ import { SqliteReleaseLedger } from "./storage/sqlite-release-ledger.js";
 import { createTrustedOracleReleaseHost, type TrustedOracleReleaseHostOptions } from "./release-trusted-host.js";
 import { OracleReleaseControlConnector,validateOracleControlSocketConfig, type OracleControlSocketConfig } from "./oracle-control-connector.js";
 import {readCredentialFromEnvironment} from "./oracle-channel-connector.js";
+import { composeOracleHostReleaseCapabilities, type OracleHostReleaseBindings } from "./oracle-source-host-binding.js";
 
 export interface OracleReadApiServiceConfig {
   readonly ledgerPath: string;
@@ -173,9 +174,30 @@ export function resolveOracleControlTransport(
   }
 }
 
+/** Passed only by a trusted in-process host, never from an HTTP request or env. */
+export interface OracleHostControlEnrollment {
+  readonly workspaceId: "mcp-access-stack";
+  readonly bindings: OracleHostReleaseBindings;
+  readonly authorize: TrustedOracleReleaseHostOptions["authorize"];
+}
+
+function composeTrustedExecution(
+  environment: NodeJS.ProcessEnv,
+  enrollment: OracleHostControlEnrollment,
+): TrustedOracleReleaseHostOptions {
+  if (enrollment.workspaceId !== "mcp-access-stack" || typeof enrollment.authorize !== "function") {
+    throw new Error("ORACLE_CONTROL_HOST_POLICY_REQUIRED");
+  }
+  return {
+    workspaceId: enrollment.workspaceId,
+    capabilities: composeOracleHostReleaseCapabilities(environment, enrollment.bindings),
+    authorize: enrollment.authorize,
+  };
+}
+
 export function startFromEnvironment(
   environment: NodeJS.ProcessEnv = process.env,
-  trustedExecution?: TrustedOracleReleaseHostOptions,
+  trustedHost?: TrustedOracleReleaseHostOptions | OracleHostControlEnrollment,
 ): { close(): Promise<void> } {
   const ledgerPath = resolve(requireEnv("ORCHESTRATOR_LEDGER_PATH", environment));
   const releaseRoot = resolve(requireEnv("ORCHESTRATOR_RELEASE_ROOT", environment));
@@ -183,6 +205,9 @@ export function startFromEnvironment(
   const port = readPort(environment.ORCHESTRATOR_READ_API_PORT?.trim() || "9381");
   const bearerToken=resolveOrchestratorReadApiToken(environment);
   const control=resolveOracleControlTransport(environment,bearerToken);
+  const trustedExecution = trustedHost && "bindings" in trustedHost
+    ? (control ? composeTrustedExecution(environment, trustedHost) : undefined)
+    : trustedHost;
   if(control && (!trustedExecution || !trustedExecution.capabilities.ready)) {
     throw new Error("ORACLE_CONTROL_REQUIRES_AUTHORIZED_CAPABILITIES");
   }
