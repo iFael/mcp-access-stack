@@ -8,13 +8,13 @@ describe("attestation verifier help",()=>{
     "      --source-digest string",
     "      --format string",
   ];
-  it.each(["\tFail verification for attestations generated on self-hosted runners",""])(
+  it.each(["[=true|false]   Fail verification for attestations generated on self-hosted runners","\tFail verification for attestations generated on self-hosted runners",""])(
     "accepts a boolean option without a literal space after its name (%j)",(tail)=>{
       expect(()=>assertAttestationVerifierHelp([...flags,"      --deny-self-hosted-runners"+tail].join("\n")))
         .not.toThrow();
     },
   );
-  it.each(["See --deny-self-hosted-runners for details","      --deny-self-hosted-runners-extra"])(
+  it.each(["See --deny-self-hosted-runners for details","      --deny-self-hosted-runners-extra","      --deny-self-hosted-runners[=true|false]-extra"])(
     "rejects help that doesn't declare the exact required flag (%j)",(line)=>{
       expect(()=>assertAttestationVerifierHelp([...flags,line].join("\n")))
         .toThrow("ORACLE_RELEASE_PROVENANCE_VERIFIER_INCOMPATIBLE");

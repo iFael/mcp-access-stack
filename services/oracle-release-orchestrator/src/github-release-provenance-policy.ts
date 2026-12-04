@@ -85,7 +85,7 @@ function trustedVerifierPath():string {
 
 export function assertAttestationVerifierHelp(help:string):void {
   const declarations=new Set(help.split(/\r?\n/u).map(line=>
-    /^[ \t]*(?:-[A-Za-z0-9],[ \t]+)?(--[a-z0-9-]+)(?=[ \t]|$)/u.exec(line)?.[1],
+    /^[ \t]*(?:-[A-Za-z0-9],[ \t]+)?(--[a-z0-9-]+)(?:\[=true\|false\])?(?=[ \t]|$)/u.exec(line)?.[1],
   ));
   if(!["--cert-identity","--source-ref","--source-digest","--deny-self-hosted-runners","--format"]
     .every(flag=>declarations.has(flag))) {
