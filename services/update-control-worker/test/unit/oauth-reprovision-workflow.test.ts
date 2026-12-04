@@ -115,6 +115,10 @@ describe("Update Control operational workflows", () => {
     expect(enroll.if).toContain("inputs.operation == 'oracle-workflow-read-enrollment'");
     expect(enroll.environment.name).toBe("update-control-production");
     expect(enroll.permissions).toEqual({ contents: "read" });
+    const setupNode = (job: { steps: Array<{ uses?: string }> }) =>
+      job.steps.find((step) => step.uses?.startsWith("actions/setup-node@"))?.uses;
+    expect(setupNode(definition.jobs.deploy)).toMatch(/^actions\/setup-node@[0-9a-f]{40}$/u);
+    expect(setupNode(enroll)).toBe(setupNode(definition.jobs.deploy));
     expect(enroll.steps[0].with).toMatchObject({ ref: "${{ github.sha }}", "persist-credentials": false });
     const preflight = enroll.steps.find(
       (step: {run?: string}) => step.run?.includes("--oracle-workflow-enrollment"),
