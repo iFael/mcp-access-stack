@@ -50,9 +50,12 @@ export async function inspectGitHubPublicReleaseAssets(
     client.getReleaseByTag(owner,repository,tag,context),
     client.getTagRef(owner,repository,tag,context),
   ]);
+  // The Actions API may report run-name in `name`. Bind to the exact
+  // workflow path and typed operation title, not the workflow display name.
+  const workflowPath=".github/workflows/release.yml";
+  const qualifiedWorkflowPath=owner+"/"+repository+"/"+workflowPath+"@refs/heads/main";
   if(run.id!==runId || !Number.isSafeInteger(run.workflow_id) || run.workflow_id<1 ||
-    run.name!=="Public release" ||
-    run.path!==owner+"/"+repository+"/.github/workflows/release.yml@refs/heads/main" ||
+    (run.path!==workflowPath && run.path!==qualifiedWorkflowPath) ||
     run.head_sha!==commitSha || run.head_branch!=="main" ||
     run.event!=="workflow_dispatch" || run.run_attempt!==1 ||
     run.status!=="completed" || run.conclusion!=="success" ||
