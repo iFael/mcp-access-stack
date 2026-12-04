@@ -1,8 +1,11 @@
-import {chmodSync,mkdtempSync,rmSync,symlinkSync,writeFileSync} from "node:fs";
+import {chmodSync,existsSync,mkdtempSync,rmSync,symlinkSync,writeFileSync} from "node:fs";
 import path from "node:path";
 import {tmpdir} from "node:os";
 import {afterEach,describe,expect,it} from "@jest/globals";
 import {composeOracleHostReleaseCapabilities,resolveOracleRemoteSourceReadPort} from "../../src/oracle-source-host-binding.js";
+
+import {ORACLE_CONTROL_CONNECT_PATH} from "@mcp-access-stack/update-control-contract";
+import {startFromEnvironment} from "../../src/server.js";
 
 let dir:string|undefined;
 afterEach(()=>{if(dir)rmSync(dir,{recursive:true,force:true});dir=undefined;});
@@ -17,6 +20,60 @@ function config(){
     UPDATE_CONTROL_ORACLE_SOURCE_HMAC_FILE:file,
   };
 }
+
+describe("Oracle control startup with host-owned bindings", () => {
+  function controlConfig() {
+    const source = config();
+    const token = path.join(dir!, "control-bearer");
+    writeFileSync(token, "c".repeat(64) + "\n", { mode: 0o600 });
+    return {
+      ...source,
+      ORCHESTRATOR_LEDGER_PATH: path.join(dir!, "ledger.sqlite"),
+      ORCHESTRATOR_RELEASE_ROOT: path.join(dir!, "release"),
+      UPDATE_CONTROL_ORCHESTRATOR_TOKEN: "a".repeat(64),
+      UPDATE_CONTROL_ORACLE_CONTROL_ENABLED: "1",
+      UPDATE_CONTROL_ORACLE_CONTROL_URL:
+        "wss://mcp-v3-update-control.workers.dev" + ORACLE_CONTROL_CONNECT_PATH,
+      UPDATE_CONTROL_ORACLE_CONTROL_TOKEN_FILE: token,
+    };
+  }
+
+  it("requires the source policy and then the full host registry before touching SQLite", () => {
+    const env = controlConfig();
+    const enrollment = { workspaceId: "mcp-access-stack", bindings: {}, authorize: async () => false } as const;
+    expect(() => startFromEnvironment(env, enrollment)).toThrow("ORACLE_SOURCE_HOST_AUTH_REQUIRED");
+    expect(() => startFromEnvironment(env, {
+      ...enrollment, bindings: { authorizeRead: async () => false },
+    })).toThrow("ORACLE_CONTROL_REQUIRES_AUTHORIZED_CAPABILITIES");
+    expect(existsSync(env.ORCHESTRATOR_LEDGER_PATH)).toBe(false);
+    expect(existsSync(env.ORCHESTRATOR_RELEASE_ROOT)).toBe(false);
+  });
+
+  it("does not compose control bindings when the control transport is disabled", () => {
+    const env = {
+      ...config(),
+      ORCHESTRATOR_LEDGER_PATH: path.join(dir!, "ledger.sqlite"),
+      ORCHESTRATOR_RELEASE_ROOT: path.join(dir!, "release"),
+      ORCHESTRATOR_READ_API_HOST: "0.0.0.0",
+      UPDATE_CONTROL_ORCHESTRATOR_TOKEN: "a".repeat(64),
+    };
+    expect(() => startFromEnvironment(env, {
+      workspaceId: "mcp-access-stack",
+      bindings: {},
+      authorize: async () => false,
+    })).toThrow("ORCHESTRATOR_READ_API_HOST must be 127.0.0.1 or ::1.");
+    expect(existsSync(env.ORCHESTRATOR_LEDGER_PATH)).toBe(false);
+  });
+
+  it("requires a host policy before composing a requested control connection", () => {
+    const env = controlConfig();
+    expect(() => Reflect.apply(startFromEnvironment, null, [
+      env, { workspaceId: "mcp-access-stack", bindings: {} },
+    ])).toThrow("ORACLE_CONTROL_HOST_POLICY_REQUIRED");
+    expect(existsSync(env.ORCHESTRATOR_LEDGER_PATH)).toBe(false);
+  });
+});
+
 describe("Oracle source read-only host enrollment",()=>{
   it("defaults disabled and rejects partial opt-in or wrong endpoint",()=>{
     expect(resolveOracleRemoteSourceReadPort({})).toBeUndefined();
