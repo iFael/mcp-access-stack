@@ -4,8 +4,28 @@ import {composeReleaseCapabilities, type ReleaseCapabilityComposition, type Rele
 import type {ReleaseRunSnapshot} from "./types.js";
 import {OracleRemoteSourceReadPort} from "./oracle-remote-source-read-port.js";
 import {resolveOracleRemoteWorkflowPort} from "./oracle-workflow-host-binding.js";
-import {assertOracleAttestationVerifierReady,createAttestedGitHubDistributionInspector,
-  type AttestedGitHubDistributionDependencies} from "./github-release-provenance-policy.js";
+import {assertOracleAttestationVerifierReady,createAttestedGitHubDistributionInspector}
+  from "./github-release-provenance-policy.js";
+import {ORACLE_PUBLIC_RELEASE_REPOSITORY,assertGitHubAttestationReadToken}
+  from "./github-release-artifact-staging.js";
+
+const ATTESTATION_TOKEN="UPDATE_CONTROL_ORACLE_ATTESTATION_TOKEN_FILE";
+const SEPARATE_CREDENTIALS=[
+  "UPDATE_CONTROL_ORACLE_SOURCE_HMAC_FILE","UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_FILE",
+  "UPDATE_CONTROL_ORACLE_CONTROL_TOKEN_FILE","UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN_FILE",
+  "UPDATE_CONTROL_ORCHESTRATOR_TOKEN_FILE",
+] as const;
+
+export function readOracleAttestationToken(environment:Readonly<Record<string,string|undefined>>):string {
+  const token=readCredentialFromEnvironment(environment,ATTESTATION_TOKEN);
+  assertGitHubAttestationReadToken(token);
+  if(environment.UPDATE_CONTROL_ORCHESTRATOR_TOKEN?.trim()===token ||
+    SEPARATE_CREDENTIALS.some(name=>environment[name]?.trim() &&
+      (resolve(environment[name]!)===resolve(environment[ATTESTATION_TOKEN]!) ||
+        readCredentialFromEnvironment(environment,name)===token)))
+    throw new Error("ORACLE_ATTESTATION_CREDENTIAL_REUSED");
+  return token;
+}
 
 /** Opt-in host-owned read capability. Never part of the Oracle GET-only API.
  * The release registry must still be fully populated and authorized before
@@ -42,7 +62,8 @@ export function resolveOracleRemoteSourceReadPort(
  * Incomplete composition remains NO-GO for the single Oracle writer. */
 export interface OracleHostReleaseBindings
   extends Omit<ReleaseCapabilityComposition,"sourceControl"|"other"|"publicDistribution"> {
-  readonly attestedPublicDistribution?: AttestedGitHubDistributionDependencies;
+  /** Explicit in-process opt-in. The host supplies the protected read token. */
+  readonly attestedPublicDistribution?: true;
   readonly authorizeRead?: (run:ReleaseRunSnapshot)=>Promise<boolean>;
   readonly authorizeWorkflow?: (run:ReleaseRunSnapshot)=>Promise<boolean>;
 }
@@ -66,16 +87,19 @@ export function composeOracleHostReleaseCapabilities(
   const distribution=bindings.attestedPublicDistribution;
   let publicDistribution:ReleaseCapabilityComposition["publicDistribution"];
   if(distribution) {
-    if(!workflow || workflow.owner!=="iFael" || workflow.repository!=="mcp-access-stack")
+    if(!workflow || workflow.owner+"/"+workflow.repository!==ORACLE_PUBLIC_RELEASE_REPOSITORY)
       throw new Error("ORACLE_CONTROL_DISTRIBUTION_WORKFLOW_REQUIRED");
-    if(typeof distribution.observeRelease!=="function" || typeof distribution.getReadToken!=="function")
-      throw new Error("ORACLE_CONTROL_DISTRIBUTION_READER_REQUIRED");
+    if(distribution!==true)throw new Error("ORACLE_CONTROL_ATTESTED_DISTRIBUTION_REQUIRED");
+    const getReadToken=()=>readOracleAttestationToken(environment);
+    getReadToken();
     assertOracleAttestationVerifierReady();
     const authorizeWorkflow=bindings.authorizeWorkflow!;
     publicDistribution={workspaceId:workflow.workspaceId,owner:workflow.owner,
       repository:workflow.repository,authorized:(_action,run)=>authorizeWorkflow(run),
       port:{workflowOperation:request=>workflow.workflowOperation(request),
-        inspectDistribution:createAttestedGitHubDistributionInspector(distribution)}};
+        inspectDistribution:createAttestedGitHubDistributionInspector({
+          inspect:input=>workflow.inspectPublicDistribution(input),getReadToken,
+        })}};
   }
   return composeReleaseCapabilities({
     ...(source ? {sourceControl:{port:source,authorizeRead:bindings.authorizeRead!}} : {}),

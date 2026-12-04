@@ -10,6 +10,10 @@ export const ORACLE_WORKFLOW_MAX_BODY_BYTES=768;
 export const ORACLE_WORKFLOW_MAX_RESULT_BYTES=4*1024;
 export const ORACLE_WORKFLOW_TIMEOUT_MS=15_000;
 
+export const ORACLE_PUBLIC_RELEASE_ASSET_SUFFIXES=["windows-x64.zip","linux-x64.tar.gz",
+  "linux-arm64.tar.gz","linux-amd64.deb","linux-arm64.deb"] as const;
+export const ORACLE_PUBLIC_ARTIFACT_MAX_BYTES=256*1024*1024;
+
 const SHA=/^[a-f0-9]{40}$/u;
 const DIGEST=/^[a-f0-9]{64}$/u;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -32,12 +36,36 @@ export type OracleWorkflowCommand=
  }}
  | {readonly method:"verify_lightweight_tag";readonly arguments:{
     readonly tag:string;readonly commitSha:string;
+ }}
+ | {readonly method:"inspect_public_distribution";readonly arguments:{
+    readonly runId:number;readonly tag:string;readonly commitSha:string;readonly operationId:string;
  }};
 export type OracleWorkflowObservation=
  | {readonly status:"submitted"|"outcome_unknown";readonly operationId:string}
  | {readonly status:"observed";readonly operationId:string;readonly runId:number;
     readonly state:"queued"|"in_progress"|"completed";readonly conclusion:string|null};
 
+export type OraclePublicDistributionRequest=Extract<OracleWorkflowCommand,
+  {method:"inspect_public_distribution"}>["arguments"];
+export interface OraclePublicDistributionInspection {
+  readonly sourceCommitSha:string;
+  readonly releaseTag:string;
+  readonly workflowRunId:number;
+  readonly runTitle:string;
+  readonly releasePublished:true;
+  readonly integrityVerified:true;
+  readonly verifiedAssetCount:number;
+  readonly assetInventorySha256:string;
+  readonly assets:readonly {readonly name:string;readonly sha256:string}[];
+  /** The fixed Linux x64 tarball, identified by GitHub's numeric asset ID. */
+  readonly artifactId:number;
+  readonly artifactSize:number;
+}
+export type OracleWorkflowResult=OracleWorkflowObservation|OraclePublicDistributionInspection|boolean;
+
+function positiveInteger(value:unknown):value is number {
+  return typeof value==="number" && Number.isSafeInteger(value) && value>0;
+}
 export function parseOracleWorkflowCommand(value:unknown):OracleWorkflowCommand {
   if(!record(value) || !keys(value,["method","arguments"]) || !record(value.arguments))
     throw new Error("ORACLE_WORKFLOW_COMMAND_INVALID");
@@ -45,6 +73,14 @@ export function parseOracleWorkflowCommand(value:unknown):OracleWorkflowCommand 
   if(value.method==="verify_lightweight_tag" && keys(a,["tag","commitSha"]) &&
     validTag(a.tag) && typeof a.commitSha==="string" && SHA.test(a.commitSha)){
     return {method:"verify_lightweight_tag",arguments:{tag:a.tag,commitSha:a.commitSha}};
+  }
+  if(value.method==="inspect_public_distribution" &&
+    keys(a,["runId","tag","commitSha","operationId"]) && positiveInteger(a.runId) &&
+    validTag(a.tag) && typeof a.commitSha==="string" && SHA.test(a.commitSha) &&
+    typeof a.operationId==="string" && UUID.test(a.operationId)){
+    return {method:"inspect_public_distribution",arguments:{
+      runId:a.runId,tag:a.tag,commitSha:a.commitSha,operationId:a.operationId,
+    }};
   }
   if(value.method==="workflow_operation" &&
     (keys(a,["workflow","mode","tag","expectedMainSha","operationId"]) ||
@@ -66,8 +102,41 @@ export function parseOracleWorkflowCommand(value:unknown):OracleWorkflowCommand 
   throw new Error("ORACLE_WORKFLOW_COMMAND_INVALID");
 }
 
+function parseDistributionInspection(value:unknown):OraclePublicDistributionInspection {
+  if(!record(value) || !keys(value,["sourceCommitSha","releaseTag","workflowRunId","runTitle",
+    "releasePublished","integrityVerified","verifiedAssetCount","assetInventorySha256","assets",
+    "artifactId","artifactSize"]) ||
+    typeof value.sourceCommitSha!=="string" || !SHA.test(value.sourceCommitSha) ||
+    !validTag(value.releaseTag) || !positiveInteger(value.workflowRunId) ||
+    typeof value.runTitle!=="string" || !value.runTitle.startsWith("mcp-release-") ||
+    !UUID.test(value.runTitle.slice("mcp-release-".length)) ||
+    value.releasePublished!==true || value.integrityVerified!==true ||
+    value.verifiedAssetCount!==ORACLE_PUBLIC_RELEASE_ASSET_SUFFIXES.length ||
+    typeof value.assetInventorySha256!=="string" || !DIGEST.test(value.assetInventorySha256) ||
+    !positiveInteger(value.artifactId) || !positiveInteger(value.artifactSize) ||
+    value.artifactSize>ORACLE_PUBLIC_ARTIFACT_MAX_BYTES ||
+    !Array.isArray(value.assets) || value.assets.length!==ORACLE_PUBLIC_RELEASE_ASSET_SUFFIXES.length)
+    throw new Error("ORACLE_WORKFLOW_RESULT_INVALID");
+  const tag=value.releaseTag;
+  const assets=ORACLE_PUBLIC_RELEASE_ASSET_SUFFIXES.map((suffix,index)=>{
+    const asset:unknown=(value.assets as unknown[])[index];
+    const name=tag+"-"+suffix;
+    if(!record(asset) || !keys(asset,["name","sha256"]) || asset.name!==name ||
+      typeof asset.sha256!=="string" || !DIGEST.test(asset.sha256))
+      throw new Error("ORACLE_WORKFLOW_RESULT_INVALID");
+    return {name,sha256:asset.sha256};
+  });
+  return {
+    sourceCommitSha:value.sourceCommitSha,releaseTag:tag,workflowRunId:value.workflowRunId,
+    runTitle:value.runTitle,releasePublished:true,integrityVerified:true,
+    verifiedAssetCount:value.verifiedAssetCount,assetInventorySha256:value.assetInventorySha256,
+    assets,artifactId:value.artifactId,artifactSize:value.artifactSize,
+  };
+}
+
 export function parseOracleWorkflowResult(method:OracleWorkflowCommand["method"],value:unknown):
-  OracleWorkflowObservation|boolean {
+  OracleWorkflowResult {
+  if(method==="inspect_public_distribution")return parseDistributionInspection(value);
   if(method==="verify_lightweight_tag"){
     if(typeof value!=="boolean")throw new Error("ORACLE_WORKFLOW_RESULT_INVALID");
     return value;

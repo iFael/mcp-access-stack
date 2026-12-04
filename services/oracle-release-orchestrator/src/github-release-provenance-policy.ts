@@ -5,14 +5,18 @@ import {lstat} from "node:fs/promises";
 import {basename,dirname,isAbsolute} from "node:path";
 import {promisify} from "node:util";
 
-const REPO="iFael/mcp-access-stack";
+import {
+  ORACLE_PUBLIC_ARTIFACT_MAX_BYTES,ORACLE_PUBLIC_RELEASE_ASSET_SUFFIXES as SUFFIXES,
+  type OraclePublicDistributionInspection,type OraclePublicDistributionRequest,
+} from "@mcp-access-stack/update-control-contract";
+import {ORACLE_PUBLIC_RELEASE_REPOSITORY as REPO,assertGitHubAttestationReadToken,
+  withStagedGitHubReleaseArtifact} from "./github-release-artifact-staging.js";
+
 const VERIFIER="/opt/mcp-access-stack/attestation-verifier/gh";
 const CLI_ENV={PATH:"/usr/bin:/bin",GH_PROMPT_DISABLED:"1",GH_NO_UPDATE_NOTIFIER:"1",GH_TELEMETRY:"false"};
 const SIGNER=`https://github.com/${REPO}/.github/workflows/release.yml@refs/heads/main`;
 const SHA=/^[a-f0-9]{40}$/u;
 const DIGEST=/^[a-f0-9]{64}$/u;
-const SUFFIXES=["windows-x64.zip","linux-x64.tar.gz","linux-arm64.tar.gz",
-  "linux-amd64.deb","linux-arm64.deb"] as const;
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
 const record=(value:unknown):Record<string,unknown>|undefined =>
   value!==null && typeof value==="object" && !Array.isArray(value)
@@ -99,10 +103,11 @@ export async function verifyGitHubReleaseAssetProvenance(
 ):Promise<ReturnType<typeof bindVerifiedReleaseStatement>> {
   if(process.platform!=="linux" || !isAbsolute(artifactPath) ||
     !input.assets.some(asset=>asset.name===basename(artifactPath)) ||
-    !SHA.test(input.commitSha) || readToken.length<1 || readToken.length>512 ||
-    /\s/u.test(readToken)) throw new Error("ORACLE_RELEASE_PROVENANCE_INPUT_INVALID");
+
+    !SHA.test(input.commitSha)) throw new Error("ORACLE_RELEASE_PROVENANCE_INPUT_INVALID");
+  assertGitHubAttestationReadToken(readToken);
   const stat=await lstat(artifactPath);
-  if(!stat.isFile() || stat.isSymbolicLink() || stat.size<1 || stat.size>256*1024*1024)
+  if(!stat.isFile() || stat.size<1 || stat.size>ORACLE_PUBLIC_ARTIFACT_MAX_BYTES)
     throw new Error("ORACLE_RELEASE_PROVENANCE_ARTIFACT_INVALID");
   let verified:unknown;
   try {
@@ -120,33 +125,24 @@ export async function verifyGitHubReleaseAssetProvenance(
   return bindVerifiedReleaseStatement(input,verified);
 }
 
-type InspectionIdentity = Pick<Parameters<typeof bindVerifiedReleaseStatement>[0],
-  "runId"|"commitSha"|"tag">;
-interface AuthenticatedReleaseObservation extends InspectionIdentity {
-  readonly runTitle:string;
-  readonly releasePublished:true;
-  readonly assets:Parameters<typeof bindVerifiedReleaseStatement>[0]["assets"];
-  readonly assetInventorySha256:string;
-  /** One bounded artifact from the exact release, staged by the trusted host. */
-  readonly artifactPath:string;
-}
-
-/** Inputs come from the authenticated GitHub reader and its bounded staging. */
-export interface AttestedGitHubDistributionDependencies {
-  observeRelease(identity:InspectionIdentity):Promise<AuthenticatedReleaseObservation>;
-  getReadToken():Promise<string>;
-}
-export function createAttestedGitHubDistributionInspector(
-  dependencies:AttestedGitHubDistributionDependencies,
-):import("./release-public-distribution-capability.js").TypedPublicDistributionPort["inspectDistribution"] {
+/** The host's authenticated bridge supplies metadata only. The verifier's
+ * own read credential stages exactly one asset inside the Oracle process. */
+export function createAttestedGitHubDistributionInspector(dependencies:{
+  inspect(input:OraclePublicDistributionRequest):Promise<OraclePublicDistributionInspection>;
+  getReadToken():string;
+}):import("./release-public-distribution-capability.js").TypedPublicDistributionPort["inspectDistribution"] {
   return async(runId,tag,commitSha,operationId)=>{
-    const observed=await dependencies.observeRelease({runId,tag,commitSha});
-    if(observed.runId!==runId || observed.commitSha!==commitSha || observed.tag!==tag ||
-      observed.releasePublished!==true || !DIGEST.test(observed.assetInventorySha256))
+    const observed=await dependencies.inspect({runId,tag,commitSha,operationId});
+    if(observed.workflowRunId!==runId || observed.sourceCommitSha!==commitSha ||
+      observed.releaseTag!==tag || observed.runTitle!=="mcp-release-"+operationId ||
+      observed.releasePublished!==true || observed.integrityVerified!==true ||
+      !DIGEST.test(observed.assetInventorySha256))
       throw new Error("ORACLE_RELEASE_PROVENANCE_OBSERVATION_INVALID");
-    const provenance=await verifyGitHubReleaseAssetProvenance({
-      runId,tag,commitSha,operationId,runTitle:observed.runTitle,assets:observed.assets,
-    },observed.artifactPath,await dependencies.getReadToken());
+    const token=dependencies.getReadToken();
+    const provenance=await withStagedGitHubReleaseArtifact(observed,token,path=>
+      verifyGitHubReleaseAssetProvenance({
+        runId,tag,commitSha,operationId,runTitle:observed.runTitle,assets:observed.assets,
+      },path,token));
     if(provenance.assetDigestSha256!==observed.assetInventorySha256)
       throw new Error("ORACLE_RELEASE_PROVENANCE_OBSERVATION_INVALID");
     return {workflowRunId:runId,sourceCommitSha:commitSha,releaseTag:tag,

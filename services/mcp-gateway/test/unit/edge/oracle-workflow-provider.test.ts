@@ -3,7 +3,7 @@ import {describe,expect,it,jest} from "@jest/globals";
 import type WebSocket from "ws";
 import {OracleWorkflowProviderConnector,validateOracleWorkflowProviderOptions}
   from "../../../src/edge/oracle-workflow-provider.js";
-import {ORACLE_WORKFLOW_CONNECT_PATH,ORACLE_WORKFLOW_ORIGIN}
+import {ORACLE_WORKFLOW_CONNECT_PATH,ORACLE_WORKFLOW_ORIGIN,ORACLE_PUBLIC_RELEASE_ASSET_SUFFIXES}
   from "@mcp-access-stack/update-control-contract";
 
 const url=new URL("wss://mcp-v3-update-control.workers.dev"+ORACLE_WORKFLOW_CONNECT_PATH);
@@ -24,14 +24,24 @@ class Socket extends EventEmitter {
 }
 async function flush(){for(let i=0;i<80;i++)await Promise.resolve();}
 describe("separately authenticated Oracle GitHub workflow provider WSS",()=>{
-  it("only forwards typed workflow and tag commands and returns validated receipts",async()=>{
+  it("only forwards typed workflow, tag and asset reads and returns validated observations",async()=>{
     const socket=new Socket();
     const workflow=jest.fn(async(_input:unknown)=>({status:"observed" as const,operationId,runId:77,
       state:"completed" as const,conclusion:"success"}));
     const tag=jest.fn(async(_tag:string,_commitSha:string)=>true);
+    const read={runId:77,tag:argumentsForWorkflow.tag,commitSha:sha,operationId};
+    const distribution={
+  workflowRunId:read.runId,releaseTag:read.tag,sourceCommitSha:sha,runTitle:"mcp-release-"+operationId,
+  releasePublished:true,integrityVerified:true,assetInventorySha256:"b".repeat(64),
+  artifactId:23,artifactSize:50,verifiedAssetCount:5,
+  assets:ORACLE_PUBLIC_RELEASE_ASSET_SUFFIXES.map(suffix=>({
+    name:read.tag+"-"+suffix,sha256:"c".repeat(64),
+  })),
+} as const;
+    const inspectPublicDistribution=jest.fn(async(_input:unknown)=>distribution);
     const ctrl=new AbortController();
     const connector=new OracleWorkflowProviderConnector({url,token,port:{
-      workflowOperation:workflow,verifyLightweightTag:tag,
+      workflowOperation:workflow,verifyLightweightTag:tag,inspectPublicDistribution,
     }},{socketFactory:(_url,opts)=>{
       expect(opts.origin).toBe(ORACLE_WORKFLOW_ORIGIN);
       expect(opts.headers).toEqual({authorization:"Bearer "+token});
@@ -55,6 +65,14 @@ describe("separately authenticated Oracle GitHub workflow provider WSS",()=>{
     expect(JSON.parse(socket.sent[1]!)).toMatchObject({
       requestId:id2,outcome:"success",result:true,
     });
+    const id3="11111111-2222-4333-8444-555555555557";
+    socket.feed({version:1,type:"request",requestId:id3,method:"inspect_public_distribution",arguments:read});
+    await flush();
+    expect(inspectPublicDistribution).toHaveBeenCalledWith(read);
+    expect(JSON.parse(socket.sent[2]!)).toMatchObject({
+      requestId:id3,outcome:"success",result:distribution,
+    });
+    expect(workflow).toHaveBeenCalledTimes(1);
     ctrl.abort();await task;
   });
   it("rejects caller-selected repository, invalid method and duplicate identity",async()=>{

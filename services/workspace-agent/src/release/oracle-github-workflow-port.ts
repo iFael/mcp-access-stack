@@ -5,16 +5,19 @@ import {
   type GitHubWorkflowOperationInput,
   type OperationContext,
 } from "@vs-code-gpt/shared";
+import type {OraclePublicDistributionRequest} from "@mcp-access-stack/update-control-contract";
 import type {LocalAgent} from "../local-agent.js";
 import {assertOracleReleaseGitHubConfig,
   type OracleReleaseGitHubReadConfig} from "./oracle-github-read-port.js";
 
-type WorkflowHost=Pick<LocalAgent,"githubWorkflowOperation"|"releaseVerifyGitHubLightweightTag">;
+type WorkflowHost=Pick<LocalAgent,"githubWorkflowOperation"|"releaseVerifyGitHubLightweightTag"> &
+  Partial<Pick<LocalAgent,"releaseInspectGitHubPublicDistribution">>;
 type WorkflowInput=Omit<GitHubWorkflowOperationInput,"root">;
 export interface OracleReleaseGitHubWorkflowPolicy {
   /** Distinct host-owned release gate, rechecked for dispatch and reconcile. */
   authorizeWorkflow(input:GitHubWorkflowOperationInput):Promise<boolean>;
   authorizeTagRead(tag:string,sha:string):Promise<boolean>;
+  authorizeDistributionRead?(input:OraclePublicDistributionRequest):Promise<boolean>;
 }
 
 /** Host-local provider for the existing Oracle bootstrap/publication workflow
@@ -60,6 +63,17 @@ export function createOracleReleaseGitHubWorkflowPort(
         throw new Error("ORACLE_RELEASE_WORKFLOW_RECEIPT_MISMATCH");
       }
       return output;
+    },
+    async inspectPublicDistribution(input:OraclePublicDistributionRequest){
+      if(!host.releaseInspectGitHubPublicDistribution ||
+        !await policy.authorizeDistributionRead?.(input)){
+        throw new Error("ORACLE_RELEASE_DISTRIBUTION_READ_NOT_AUTHORIZED");
+      }
+      const result=await host.releaseInspectGitHubPublicDistribution(
+        repo,input.runId,input.tag,input.commitSha,context);
+      if(result.runTitle!=="mcp-release-"+input.operationId)
+        throw new Error("ORACLE_RELEASE_DISTRIBUTION_OPERATION_MISMATCH");
+      return result;
     },
     async verifyLightweightTag(tag:string,commitSha:string){
       if(!/^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$/u.test(tag) ||
