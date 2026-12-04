@@ -361,6 +361,27 @@ describe("isolated control mode on existing Oracle channel DO implementation",()
 
 describe("Update Control reverse WSS channel", () => {
 
+  it("uses the Workers-compatible manual redirect policy and rejects 3xx", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const fetch = jest.fn(async (_request: Request) => Response.json(
+      { result: { runs: [], nextCursor: null, hasMore: false } },
+      { status: 302, headers: { location: "https://redirect.invalid/" } },
+    ));
+    try {
+      const client = new UpdateControlOracleChannelReadClient({
+        idFromName: () => "test",
+        get: () => ({ fetch }),
+      });
+      await expect(client.listRuns({ limit: 1 })).rejects.toMatchObject({
+        code: "UPDATE_ORCHESTRATOR_UNAVAILABLE",
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch.mock.calls[0]?.[0].redirect).toBe("manual");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it.each([
     [503, { error: "oracle_unavailable" }, "oracle_unavailable"],
     [504, { error: "transport_timeout" }, "transport_timeout"],
