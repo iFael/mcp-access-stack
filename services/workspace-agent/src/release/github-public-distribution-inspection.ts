@@ -96,7 +96,9 @@ export async function inspectGitHubPublicReleaseAssets(
     if(typeof body!=="string" || Buffer.byteLength(body,"utf8")>512 ||
       hash(body)!==sidecar.digest.slice(7))
       throw new Error("GITHUB_PUBLIC_INSPECTION_SIDECAR_DIGEST_MISMATCH");
-    const line=body.endsWith("\n")?body.slice(0,-1):body;
+    // Windows packages publish CRLF; normalize only after hashing the original bytes.
+    const line=body.endsWith("\r\n")?body.slice(0,-2):
+      body.endsWith("\n")?body.slice(0,-1):body;
     const prefix=artifact.digest.slice(7);
     if(!line.startsWith(prefix+" ") ||
       ![prefix+" *"+filename,prefix+"  "+filename].includes(line))
