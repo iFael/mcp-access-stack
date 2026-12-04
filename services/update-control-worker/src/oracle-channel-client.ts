@@ -37,14 +37,14 @@ export class UpdateControlOracleChannelReadClient implements UpdateControlReadCl
   }
 
   async listRuns(input: UpdateListRunsArguments): Promise<UpdateListRunsResult> {
-    const value = await this.call("list_runs", input, DEFAULT_RPC_TIMEOUT_MS);
-    if (!isListRunsResult(value)) throw unavailable();
+    const { value, status } = await this.call("list_runs", input, DEFAULT_RPC_TIMEOUT_MS);
+    if (!isListRunsResult(value)) throw diagnosedUnavailable("list_runs", "invalid_result", status);
     return value;
   }
 
   async getRun(input: UpdateGetRunArguments): Promise<UpdateGetRunResult> {
-    const value = await this.call("get_run", input, DEFAULT_RPC_TIMEOUT_MS);
-    if (!isGetRunResult(value)) throw unavailable();
+    const { value, status } = await this.call("get_run", input, DEFAULT_RPC_TIMEOUT_MS);
+    if (!isGetRunResult(value)) throw diagnosedUnavailable("get_run", "invalid_result", status);
     return value;
   }
 
@@ -53,16 +53,18 @@ export class UpdateControlOracleChannelReadClient implements UpdateControlReadCl
       MAX_WAIT_RPC_TIMEOUT_MS,
       (input.timeoutSeconds ?? 10) * 1_000 + WAIT_RPC_GRACE_MS,
     );
-    const value = await this.call("wait_events", input, timeoutMs);
-    if (!isWaitEventsResult(value, input)) throw unavailable();
+    const { value, status } = await this.call("wait_events", input, timeoutMs);
+    if (!isWaitEventsResult(value, input)) throw diagnosedUnavailable("wait_events", "invalid_result", status);
     return value;
   }
 
   private async call(
-    method: "list_runs" | "get_run" | "wait_events",
+    method: ReadMethod,
     args: UpdateListRunsArguments | UpdateGetRunArguments | UpdateWaitEventsArguments,
     timeoutMs: number,
-  ): Promise<unknown> {
+  ): Promise<{ value: unknown; status: number }> {
+    let status: number | null = null;
+    let reason: DiagnosticReason = "transport_error";
     try {
       const requestBody = JSON.stringify({ method, arguments: args });
       if (new TextEncoder().encode(requestBody).byteLength > 4 * 1024) throw unavailable();
@@ -77,29 +79,32 @@ export class UpdateControlOracleChannelReadClient implements UpdateControlReadCl
           cache: "no-store",
         },
       ));
+      status = response.status;
+      reason = "invalid_response";
       const contentType = response.headers.get("content-type") ?? "";
-      if (!contentType.toLowerCase().startsWith("application/json")) throw unavailable();
-      if (response.status === 404) {
-        const notFound = JSON.parse(
-          await readBoundedText(response, ORACLE_CHANNEL_MAX_FRAME_BYTES),
-        ) as unknown;
-        if (isRecord(notFound) && hasExactKeys(notFound, ["error"]) &&
-            notFound.error === "RUN_NOT_FOUND") {
-          throw new UpdateControlClientError("RUN_NOT_FOUND");
-        }
+      if (!contentType.toLowerCase().startsWith("application/json")) {
+        await response.body?.cancel();
         throw unavailable();
       }
-      if (!response.ok) throw unavailable();
-      const body = await readBoundedText(response, ORACLE_CHANNEL_MAX_FRAME_BYTES);
-      const payload = JSON.parse(body) as unknown;
+      const payload = JSON.parse(
+        await readBoundedText(response, ORACLE_CHANNEL_MAX_FRAME_BYTES),
+      ) as unknown;
+      if (!response.ok) {
+        const error = isRecord(payload) && hasExactKeys(payload, ["error"]) ? payload.error : undefined;
+        if (status === 404 && error === "RUN_NOT_FOUND") {
+          throw new UpdateControlClientError("RUN_NOT_FOUND");
+        }
+        reason = rpcFailureReason(status, error);
+        throw unavailable();
+      }
       if (!isRecord(payload) || !hasExactKeys(payload, ["result"]) ||
           !Object.hasOwn(payload, "result")) {
         throw unavailable();
       }
-      return payload.result;
+      return { value: payload.result, status };
     } catch (error) {
-      if (error instanceof UpdateControlClientError) throw error;
-      throw unavailable();
+      if (error instanceof UpdateControlClientError && error.code === "RUN_NOT_FOUND") throw error;
+      throw diagnosedUnavailable(method, reason, status);
     }
   }
 }
@@ -259,6 +264,30 @@ function hasExactKeys(value: Record<string, unknown>, expected: readonly string[
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+type ReadMethod = "list_runs" | "get_run" | "wait_events";
+type DiagnosticReason = "transport_error" | "transport_timeout" | "invalid_response" |
+  "invalid_result" | "oracle_unavailable" | "oracle_channel_unavailable" |
+  "oracle_channel_busy" | "oracle_read_failed" | "invalid_oracle_response" | "unexpected_status";
+
+function rpcFailureReason(status: number, error: unknown): DiagnosticReason {
+  if (status === 504 && error === "transport_timeout") return "transport_timeout";
+  if (status === 502 && error === "invalid_oracle_response") return "invalid_oracle_response";
+  if (status === 503) {
+    if (error === "UPDATE_ORCHESTRATOR_UNAVAILABLE") return "oracle_read_failed";
+    if (error === "oracle_unavailable" || error === "oracle_channel_unavailable" ||
+        error === "oracle_channel_busy") return error;
+  }
+  return "unexpected_status";
+}
+
+function diagnosedUnavailable(
+  method: ReadMethod, reason: DiagnosticReason, status: number | null,
+): UpdateControlClientError {
+  // Fixed labels only. Never log request arguments, responses, headers, or exceptions.
+  console.warn("update_control_oracle_read", { method, reason, status });
+  return unavailable();
 }
 
 function unavailable(): UpdateControlClientError {
