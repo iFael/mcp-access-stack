@@ -2,7 +2,7 @@ import {chmodSync,existsSync,mkdtempSync,rmSync,symlinkSync,writeFileSync} from 
 import {tmpdir} from "node:os";
 import path from "node:path";
 import {afterEach,describe,expect,it} from "@jest/globals";
-import {resolveOracleControlTransport,startFromEnvironment,type OracleHostControlEnrollment} from "../../src/server.js";
+import {resolveOracleControlTransport,startFromEnvironment} from "../../src/server.js";
 
 let folder:string|undefined;
 afterEach(()=>{if(folder)rmSync(folder,{recursive:true,force:true});folder=undefined;});
@@ -63,7 +63,7 @@ describe("Oracle single-writer secure control enrollment",()=>{
       ORCHESTRATOR_RELEASE_ROOT:path.join(folder!,"releases"),
       UPDATE_CONTROL_ORCHESTRATOR_TOKEN:"r".repeat(48)};
     const enrollment={workspaceId:"mcp-access-stack",bindings:{},authorize:async()=>true};
-    expect(()=>startFromEnvironment(env,enrollment as OracleHostControlEnrollment))
+    expect(()=>Reflect.apply(startFromEnvironment,null,[env,enrollment]))
       .toThrow("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
     expect(()=>startFromEnvironment(env,{...enrollment,workspaceId:"mcp-access-stack",
       readApproval:async()=>undefined})).toThrow("ORACLE_CONTROL_REQUIRES_AUTHORIZED_CAPABILITIES");

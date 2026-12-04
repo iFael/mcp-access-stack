@@ -55,8 +55,11 @@ describe("host-owned Oracle approval with an isolated one-writer ledger",()=>{
         expect(await authorize(principal,input,run)).toBe(false);
       }
       approval=before;
-      await expect(authorize({...principal,scope:undefined},input,run)).resolves.toBe(false);
-      await expect(authorize(principal,{...input,requestOperationId:undefined},run)).resolves.toBe(false);
+      await expect(authorize({workspaceId:principal.workspaceId,
+        authenticatedActorId:principal.authenticatedActorId,ownerScope:principal.ownerScope},input,run))
+        .resolves.toBe(false);
+      await expect(authorize(principal,{runId:input.runId,expectedSourceSha:input.expectedSourceSha,
+        expectedLastSeq:input.expectedLastSeq},run)).resolves.toBe(false);
       independent=false;
       await expect(authorize(principal,input,run)).resolves.toBe(false);
       independent=true;
