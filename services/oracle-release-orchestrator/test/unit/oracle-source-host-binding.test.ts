@@ -40,7 +40,8 @@ describe("Oracle control startup with host-owned bindings", () => {
 
   it("requires the source policy and then the full host registry before touching SQLite", () => {
     const env = controlConfig();
-    const enrollment = { workspaceId: "mcp-access-stack", bindings: {}, authorize: async () => false } as const;
+    const enrollment = { workspaceId: "mcp-access-stack", bindings: {},
+      readApproval: async () => undefined, authorize: async () => false } as const;
     expect(() => startFromEnvironment(env, enrollment)).toThrow("ORACLE_SOURCE_HOST_AUTH_REQUIRED");
     expect(() => startFromEnvironment(env, {
       ...enrollment, bindings: { authorizeRead: async () => false },
@@ -60,6 +61,7 @@ describe("Oracle control startup with host-owned bindings", () => {
     expect(() => startFromEnvironment(env, {
       workspaceId: "mcp-access-stack",
       bindings: {},
+      readApproval: async () => undefined,
       authorize: async () => false,
     })).toThrow("ORCHESTRATOR_READ_API_HOST must be 127.0.0.1 or ::1.");
     expect(existsSync(env.ORCHESTRATOR_LEDGER_PATH)).toBe(false);

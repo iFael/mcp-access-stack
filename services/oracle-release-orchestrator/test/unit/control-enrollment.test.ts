@@ -1,8 +1,8 @@
-import {chmodSync,mkdtempSync,rmSync,symlinkSync,writeFileSync} from "node:fs";
+import {chmodSync,existsSync,mkdtempSync,rmSync,symlinkSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import path from "node:path";
 import {afterEach,describe,expect,it} from "@jest/globals";
-import {resolveOracleControlTransport,startFromEnvironment} from "../../src/server.js";
+import {resolveOracleControlTransport,startFromEnvironment,type OracleHostControlEnrollment} from "../../src/server.js";
 
 let folder:string|undefined;
 afterEach(()=>{if(folder)rmSync(folder,{recursive:true,force:true});folder=undefined;});
@@ -55,6 +55,19 @@ describe("Oracle single-writer secure control enrollment",()=>{
     expect(()=>resolveOracleControlTransport({
       ...config,UPDATE_CONTROL_ORACLE_CONTROL_TOKEN_FILE:linked,
     })).toThrow("unavailable or invalid");
+  });
+  it("requires the host approval reader before opening the ledger for control",()=>{
+    const config=setup();
+    const ledger=path.join(folder!,"ledger.sqlite");
+    const env={...config,ORCHESTRATOR_LEDGER_PATH:ledger,
+      ORCHESTRATOR_RELEASE_ROOT:path.join(folder!,"releases"),
+      UPDATE_CONTROL_ORCHESTRATOR_TOKEN:"r".repeat(48)};
+    const enrollment={workspaceId:"mcp-access-stack",bindings:{},authorize:async()=>true};
+    expect(()=>startFromEnvironment(env,enrollment as OracleHostControlEnrollment))
+      .toThrow("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
+    expect(()=>startFromEnvironment(env,{...enrollment,workspaceId:"mcp-access-stack",
+      readApproval:async()=>undefined})).toThrow("ORACLE_CONTROL_REQUIRES_AUTHORIZED_CAPABILITIES");
+    expect(existsSync(ledger)).toBe(false);
   });
   it("cannot start any mutating Oracle channel without complete typed capability registry",()=>{
     const config=setup();

@@ -1,0 +1,69 @@
+import type {ReleaseAction,ReleaseRunScope} from "./types.js";
+import type {TrustedOracleReleaseHostOptions} from "./release-trusted-host.js";
+
+/** An approval from the host's independent authority, not from the control
+ * message, read bearer, or Oracle ledger. The reader must return fresh state. */
+export interface OracleHostApproval {
+  readonly operationId: string;
+  readonly workspaceId: string;
+  readonly authenticatedActorId: string;
+  readonly scope: ReleaseRunScope;
+  readonly runId: string;
+  readonly sourceCommitSha: string;
+  readonly expectedLastSeq: number;
+  readonly issuedAtMs: number;
+  readonly expiresAtMs: number;
+  readonly allowedEffects: readonly ReleaseAction[];
+}
+export type OracleHostApprovalReader =
+  (operationId: string) => Promise<OracleHostApproval | undefined>;
+
+function sameScope(left:ReleaseRunScope,right:ReleaseRunScope):boolean{
+  return left.ownerScope===right.ownerScope && left.repositoryId===right.repositoryId &&
+    (left.target.kind==="repository"
+      ? right.target.kind==="repository"
+      : right.target.kind==="materialization" &&
+        left.target.materializationId===right.target.materializationId);
+}
+
+/** Require both the existing host policy and an exact, current approval.
+ * Grants are never cached: revocation is checked again before each effect.
+ * The existing ledger CAS and mutation receipts remain the replay authority. */
+export function createOracleHostApprovalGate(
+  readApproval:OracleHostApprovalReader,
+  authorize:TrustedOracleReleaseHostOptions["authorize"],
+  now:()=>number=Date.now,
+):TrustedOracleReleaseHostOptions["authorize"]{
+  if(typeof readApproval!=="function" || typeof authorize!=="function")
+    throw new Error("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
+  return async (principal,input,snapshot,effect)=>{
+    const operationId=input.requestOperationId;
+    const scope=principal.scope;
+    if(!operationId || !scope || scope.ownerScope!==principal.ownerScope ||
+      snapshot.runId!==input.runId || snapshot.sourceCommitSha!==input.expectedSourceSha ||
+      (effect ? snapshot.lastSeq<input.expectedLastSeq : snapshot.lastSeq!==input.expectedLastSeq))
+      return false;
+    try{
+      if(!await authorize(principal,input,snapshot,effect))return false;
+      const approval=await readApproval(operationId);
+      const current=now();
+      if(!approval || approval.operationId!==operationId ||
+        approval.workspaceId!==principal.workspaceId ||
+        approval.authenticatedActorId!==principal.authenticatedActorId ||
+        !sameScope(approval.scope,scope) || approval.runId!==input.runId ||
+        approval.sourceCommitSha!==input.expectedSourceSha ||
+        approval.expectedLastSeq!==input.expectedLastSeq ||
+        !Number.isSafeInteger(approval.issuedAtMs) || !Number.isSafeInteger(approval.expiresAtMs) ||
+        !Number.isSafeInteger(current) || approval.issuedAtMs>current ||
+        current>=approval.expiresAtMs || !Array.isArray(approval.allowedEffects))
+        return false;
+      return !effect || (effect.executionClass==="external_effect" &&
+        approval.allowedEffects.includes(effect.action) &&
+        snapshot.steps.some(step=>step.stepId===effect.stepId &&
+          step.action===effect.action && step.executionClass==="external_effect"));
+    }catch{
+      // An unavailable authority is not an approval.
+      return false;
+    }
+  };
+}
