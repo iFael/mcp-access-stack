@@ -1,8 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
+import { constants } from "node:fs";
 import {
   link,
   lstat,
   mkdir,
+  open,
+  opendir,
   readFile,
   readdir,
   realpath,
@@ -241,6 +244,55 @@ const nodeFileOperations: MutationReceiptFileOperations = {
   },
 };
 
+export type MutationReceiptInventory =
+  | { state: "absent"; count: 0 }
+  | { state: "blocked"; reason: "busy_or_inconsistent" | "inaccessible" }
+  | { state: "ready"; layout: "legacy" | "external"; count: number; digest: string;
+      counts: Record<MutationReceipt["state"], number> };
+
+const INVENTORY_MAX_FILES = 10_000;
+const INVENTORY_MAX_BYTES = 512 * 1024;
+const INVENTORY_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+const RECEIPT_FILE = /^[a-f0-9]{64}\.json$/u;
+
+async function inventoryNames(directory: string, allowMarker = false): Promise<string[]> {
+  if (!(await assertDirectory(directory))) throw migrationConflict();
+  const dir = await opendir(directory);
+  const names: string[] = [];
+  for await (const child of dir) {
+    if (!child.isFile() || child.isSymbolicLink()) throw migrationConflict();
+    if (allowMarker && child.name === EXTERNAL_RECEIPTS_MARKER) continue;
+    if (!RECEIPT_FILE.test(child.name) || names.length >= INVENTORY_MAX_FILES) throw migrationConflict();
+    names.push(child.name);
+  }
+  return names.sort();
+}
+
+async function boundedReceiptForInventory(filename: string, budget: number): Promise<Buffer> {
+  const before = await lstat(filename, { bigint: true });
+  if (!before.isFile() || before.nlink !== 1n || before.size < 1n ||
+      before.size > BigInt(Math.min(INVENTORY_MAX_BYTES, budget))) throw migrationConflict();
+  const same = (current: typeof before) => current.isFile() && current.nlink === 1n &&
+    current.dev === before.dev && current.ino === before.ino && current.size === before.size &&
+    current.mtimeNs === before.mtimeNs && current.ctimeNs === before.ctimeNs;
+  const handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    if (!same(await handle.stat({ bigint: true }))) throw migrationConflict();
+    const bytes = Buffer.alloc(Number(before.size) + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, length, bytes.length - length, null);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length !== Number(before.size) || !same(await handle.stat({ bigint: true })) ||
+        !same(await lstat(filename, { bigint: true }))) throw migrationConflict();
+    return bytes.subarray(0, length);
+  } finally {
+    await handle.close();
+  }
+}
+
 export class FileMutationReceiptStore implements MutationReceiptStore {
   private readonly fileOperations: MutationReceiptFileOperations;
   private namespacePromise: Promise<{ workspaceRoot: string; directory: string }> | undefined;
@@ -306,6 +358,83 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
     await mkdir(legacy, { recursive: true, mode: 0o700 });
     await assertDirectory(legacy);
     return legacy;
+  }
+
+  /**
+   * Inspect a host-scoped receipt namespace with no writes, locks, initialization
+   * or migration. The caller supplies scope through the existing trusted store
+   * options. Observable changes block the snapshot; cutover still needs a fence.
+   */
+  async inventory(): Promise<MutationReceiptInventory> {
+    try {
+      const workspaceRoot = await realpath(path.resolve(this.workspaceRoot));
+      const stateRoot = path.resolve(this.options.stateRoot ?? getDataDirectory());
+      const canonicalState = await canonicalCreationPath(stateRoot);
+      if (!this.options.aggregate && (isContained(workspaceRoot, stateRoot) ||
+          isContained(workspaceRoot, canonicalState))) throw migrationConflict();
+      const privateRoot = path.join(canonicalState, ".runtime-private");
+      const externalParent = path.join(privateRoot, "source-control-receipt-state");
+      const namespace = receiptDigest(JSON.stringify([this.options.workspaceId, comparablePath(workspaceRoot)]));
+      const external = path.join(externalParent, namespace);
+      const legacyParent = path.join(workspaceRoot, ".runtime-private");
+      const legacy = path.join(legacyParent, "source-control-receipts");
+
+      const layout = async () => {
+        const legacyExists = await assertDirectory(legacyParent) && await assertDirectory(legacy);
+        if (await entryStat(legacy + ".migrating")) throw migrationConflict();
+        const externalExists = await assertDirectory(privateRoot) &&
+          await assertDirectory(externalParent) && await assertDirectory(external);
+        if (externalExists && (await entryStat(path.join(external, ".receipt.lock")) ||
+            await entryStat(path.join(external, ".receipt.lock.recovery.lock")))) throw migrationConflict();
+        const markerFile = path.join(external, EXTERNAL_RECEIPTS_MARKER);
+        const marker = externalExists && await entryStat(markerFile) !== undefined;
+        if (marker) {
+          const markerBytes = await boundedReceiptForInventory(markerFile, 2);
+          if (markerBytes.toString("utf8") !== "1\n" || legacyExists) throw migrationConflict();
+          return "external" as const;
+        }
+        // During the compatibility release an empty external namespace can
+        // coexist with legacy; any files without a marker make it ambiguous.
+        if (externalExists && (await inventoryNames(external)).length !== 0) throw migrationConflict();
+        return legacyExists ? "legacy" as const : "absent" as const;
+      };
+
+      const mode = await layout();
+      if (mode === "absent") {
+        if (await layout() !== mode) throw migrationConflict();
+        return { state: "absent", count: 0 };
+      }
+      const dir = mode === "external" ? external : legacy;
+      const scan = async () => {
+        const names = await inventoryNames(dir, mode === "external");
+        const hashes: string[] = [];
+        const counts = { reserved: 0, executing: 0, completed: 0, reconciliation_required: 0 };
+        let budget = INVENTORY_MAX_TOTAL_BYTES;
+        for (const name of names) {
+          const content = await boundedReceiptForInventory(path.join(dir, name), budget);
+          budget -= content.length;
+          let receipt: MutationReceipt;
+          try { receipt = parseMutationReceipt(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(content)) as unknown); }
+          catch { throw migrationConflict(); }
+          if (receipt.identity.workspaceId !== this.options.workspaceId ||
+              name !== receiptDigest(receipt.identity.idempotencyKey) + ".json") throw migrationConflict();
+          counts[receipt.state]++;
+          hashes.push(name + ":" + createHash("sha256").update(content).digest("hex"));
+        }
+        if (JSON.stringify(names) !== JSON.stringify(await inventoryNames(dir, mode === "external"))) throw migrationConflict();
+        return { count: names.length, counts, digest: receiptDigest(JSON.stringify([namespace, hashes])) };
+      };
+
+      const first = await scan();
+      if (await layout() !== mode) throw migrationConflict();
+      const second = await scan();
+      if (first.digest !== second.digest || await layout() !== mode) throw migrationConflict();
+      return { state: "ready", layout: mode, ...second };
+    } catch (error) {
+      const errno = (error as NodeJS.ErrnoException)?.code;
+      return { state: "blocked", reason: errno === "EACCES" || errno === "EPERM" || errno === "EIO" ?
+        "inaccessible" : "busy_or_inconsistent" };
+    }
   }
 
   async reserve(

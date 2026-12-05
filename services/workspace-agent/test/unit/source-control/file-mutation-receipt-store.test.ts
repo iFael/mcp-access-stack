@@ -368,3 +368,60 @@ describe("FileMutationReceiptStore", () => {
     expect(persisted.toLowerCase()).not.toContain("authorization");
   });
 });
+
+
+describe("read-only mutation receipt inventory", () => {
+  it("distinguishes uninitialized from initialized and never creates the state root", async () => {
+    expect(await storeFor().inventory()).toEqual({ state: "absent", count: 0 });
+    expect(await readdir(baseRoot)).toEqual(["workspace"]);
+    expect(await readdir(workspaceRoot)).toEqual([]);
+  });
+
+  it("reports a stable digest and state counts without returning private receipt data", async () => {
+    const store = storeFor();
+    const ids = [identity(), identity({ idempotencyKey:"private-executing" }), identity({ idempotencyKey:"private-unknown" })];
+    for (const id of ids) await store.reserve(id);
+    await store.markExecuting(ids[0]!);
+    await store.markCompleted(ids[0]!, { branch: "non-exported-result" });
+    await store.markExecuting(ids[1]!);
+    await store.markExecuting(ids[2]!);
+    await store.markReconciliationRequired(ids[2]!);
+    const found = await store.inventory();
+    expect(found).toMatchObject({state:"ready",layout:"external",count:3,digest:expect.stringMatching(/^[a-f0-9]{64}$/u),
+      counts:{reserved:0,executing:1,completed:1,reconciliation_required:1}});
+    expect(await store.inventory()).toEqual(found);
+    expect(JSON.stringify(found)).not.toMatch(/private-executing|non-exported-result|persistent-task3-key/u);
+  });
+
+  it("reads the legacy layout without activating it, and blocks an unfinished layout transition", async () => {
+    initializeGitRepository(workspaceRoot);
+    const store = storeFor("repo", undefined, false);
+    await store.reserve(identity());
+    const dir = await receiptDirectory();
+    expect(await storeFor().inventory()).toMatchObject({state:"ready",layout:"legacy",count:1});
+    expect(await readdir(dir)).toEqual([]);
+    await rename(legacyDirectory(), legacyDirectory() + ".migrating");
+    expect(await storeFor().inventory()).toMatchObject({state:"blocked"});
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("does not take a held lease or accept a partial or mismatched inventory", async () => {
+    const store = storeFor();
+    await store.reserve(identity());
+    const dir = await receiptDirectory();
+    const lock = path.join(dir, ".receipt.lock");
+    await new CampaignRunLease().run(lock, async () => {
+      expect(await store.inventory()).toEqual({state:"blocked",reason:"busy_or_inconsistent"});
+      expect(await readTextOrUndefined(lock)).toBeDefined();
+    });
+    const file = path.join(dir, receiptName());
+    const original = await readFile(file, "utf8");
+    await writeFile(file, "{");
+    expect(await store.inventory()).toMatchObject({state:"blocked"});
+    expect(await readFile(file, "utf8")).toBe("{");
+    await writeFile(file, original);
+    expect(await store.inventory()).toMatchObject({state:"ready",count:1});
+    await writeFile(file, original.replace('"workspaceId":"repo"', '"workspaceId":"wrong"'));
+    expect(await store.inventory()).toMatchObject({state:"blocked"});
+  });
+});
