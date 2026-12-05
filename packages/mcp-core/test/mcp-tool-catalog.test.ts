@@ -10,8 +10,8 @@ import {
 
 describe("MCP tool catalog identity", () => {
   it("keeps the public tool-name set complete and unique", () => {
-    expect(MCP_FULL_TOOL_CATALOG_NAMES).toHaveLength(145);
-    expect(new Set(MCP_FULL_TOOL_CATALOG_NAMES).size).toBe(145);
+    expect(MCP_FULL_TOOL_CATALOG_NAMES).toHaveLength(146);
+    expect(new Set(MCP_FULL_TOOL_CATALOG_NAMES).size).toBe(146);
     expect(MCP_FULL_TOOL_CATALOG_NAMES).not.toContain("browser_plan");
     expect(MCP_FULL_TOOL_CATALOG_NAMES).toEqual(
       expect.arrayContaining([

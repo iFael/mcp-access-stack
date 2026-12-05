@@ -14,6 +14,10 @@ import {
   type WorkspaceDependencyInstallInput,
   writeBackgroundTaskStdinInputSchema,
   inspectGitInputSchema,
+  gitReceiptInventoryInputSchema,
+  gitReceiptInventoryResultSchema,
+  type GitReceiptInventoryInput,
+  type GitReceiptInventoryResult,
   getWorkspaceContextInputSchema,
   listFilesInputSchema,
   listWorkspaceRootsInputSchema,
@@ -1235,6 +1239,27 @@ export class LocalAgent {
       }),
       (workspace, parsed, activeContext) =>
         this.fileService.searchFiles(workspace, parsed, activeContext.signal),
+    );
+  }
+
+  async gitReceiptInventory(
+    input: GitReceiptInventoryInput,
+    context: OperationContext = {},
+  ): Promise<GitReceiptInventoryResult> {
+    return this.runValidatedAudited(
+      "gitReceiptInventory", "read", gitReceiptInventoryInputSchema, input, context,
+      () => ({}),
+      async (workspace) => {
+        if (workspace.workspaceKind === "aggregate") return { state: "unsupported" };
+        const store = this.mutationReceiptStoreFor(workspace);
+        if (!(store instanceof FileMutationReceiptStore)) return { state: "unsupported" };
+        const result = await store.inventory();
+        if (result.state !== "ready") return result;
+        // Do not expose the local fingerprint, paths, or receipt identities.
+        return gitReceiptInventoryResultSchema.parse({
+          state: result.state, layout: result.layout, count: result.count, counts: result.counts,
+        });
+      },
     );
   }
 

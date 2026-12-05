@@ -150,6 +150,10 @@ export class SubprocessWorkspaceExecutor implements WorkspaceExecutor, GitReposi
       Promise.reject(this.notImplemented("searchFiles"));
   }
 
+  gitReceiptInventory(...args: Parameters<NonNullable<WorkspaceExecutor["gitReceiptInventory"]>>) {
+    return this.fallback?.gitReceiptInventory?.(...args) ?? Promise.resolve({ state: "unsupported" as const });
+  }
+
   inspectGit(...args: Parameters<WorkspaceExecutor["inspectGit"]>) {
     return this.fallback?.inspectGit(...args) ??
       Promise.reject(this.notImplemented("inspectGit"));

@@ -628,6 +628,32 @@ export const gitDiffModeSchema = z.enum(["none", "summary", "full"]);
 
 export type GitDiffMode = z.infer<typeof gitDiffModeSchema>;
 
+const receiptInventoryCount = z.number().int().min(0).max(10_000);
+export const gitReceiptInventoryInputSchema = z.object({ workspaceId: workspaceIdSchema }).strict();
+export type GitReceiptInventoryInput = z.infer<typeof gitReceiptInventoryInputSchema>;
+export const gitReceiptInventoryResultSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("absent"), count: z.literal(0) }).strict(),
+  z.object({ state: z.literal("unsupported") }).strict(),
+  z.object({
+    state: z.literal("blocked"),
+    reason: z.enum(["busy_or_inconsistent", "inaccessible"]),
+  }).strict(),
+  z.object({
+    state: z.literal("ready"),
+    layout: z.enum(["legacy", "external"]),
+    count: receiptInventoryCount,
+    counts: z.object({
+      reserved: receiptInventoryCount,
+      executing: receiptInventoryCount,
+      completed: receiptInventoryCount,
+      reconciliation_required: receiptInventoryCount,
+    }).strict(),
+  }).strict(),
+]).refine((value) => value.state !== "ready" ||
+  Object.values(value.counts).reduce((sum, count) => sum + count, 0) === value.count,
+  "Receipt totals must match the inventory count.");
+export type GitReceiptInventoryResult = z.infer<typeof gitReceiptInventoryResultSchema>;
+
 export const inspectGitInputSchema = z
   .object({
     workspaceId: workspaceIdSchema,
@@ -970,6 +996,7 @@ export const relayOperations = [
   "runCommand",
   "searchFiles",
   "inspectGit",
+  "gitReceiptInventory",
   "getWorkspaceContext",
   "startBackgroundTask",
   "getBackgroundTask",
@@ -1078,6 +1105,11 @@ export const relayRequestSchema = z.discriminatedUnion("operation", [
     ...relayRequestBase,
     operation: z.literal("searchFiles"),
     input: searchFilesInputSchema,
+  }).strict(),
+  z.object({
+    ...relayRequestBase,
+    operation: z.literal("gitReceiptInventory"),
+    input: gitReceiptInventoryInputSchema,
   }).strict(),
   z.object({
     ...relayRequestBase,
@@ -1250,6 +1282,7 @@ export const relayResultSchemas = {
   runCommand: runCommandResultSchema,
   searchFiles: searchFilesResultSchema,
   inspectGit: inspectGitResultSchema,
+  gitReceiptInventory: gitReceiptInventoryResultSchema,
   getWorkspaceContext: getWorkspaceContextResultSchema,
   startBackgroundTask: startBackgroundTaskResultSchema,
   getBackgroundTask: backgroundTaskResultSchema,

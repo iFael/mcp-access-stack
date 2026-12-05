@@ -213,6 +213,10 @@ export class InProcessWorkspaceExecutor implements WorkspaceExecutor, GitReposit
     return this.agent.searchFiles(input, context);
   }
 
+  gitReceiptInventory(...args: Parameters<NonNullable<WorkspaceExecutor["gitReceiptInventory"]>>) {
+    return this.agent.gitReceiptInventory(...args);
+  }
+
   inspectGit(input: InspectGitInput, context?: OperationContext): Promise<InspectGitResult> {
     return this.agent.inspectGit(input, context);
   }

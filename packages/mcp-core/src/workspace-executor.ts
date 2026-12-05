@@ -32,6 +32,8 @@ import type {
   GetWorkspaceContextResult,
   HttpGetInput,
   HttpGetResult,
+  GitReceiptInventoryInput,
+  GitReceiptInventoryResult,
   InspectGitInput,
   InspectGitResult,
   ListFilesInput,
@@ -133,6 +135,7 @@ export interface WorkspaceExecutor {
     context?: OperationContext,
   ): Promise<ServiceStartResult>;
   searchFiles(input: SearchFilesInput, context?: OperationContext): Promise<SearchFilesResult>;
+  gitReceiptInventory?(input: GitReceiptInventoryInput, context?: OperationContext): Promise<GitReceiptInventoryResult>;
   inspectGit(input: InspectGitInput, context?: OperationContext): Promise<InspectGitResult>;
   getWorkspaceContext(
     input: GetWorkspaceContextInput,
