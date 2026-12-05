@@ -449,4 +449,189 @@ if ($script:mockStarts -ne 2) {
     throw 'Companion recovery started a task on an unsafe path.'
 }
 
+
+# Execute the actual handoff publishing block with a simulated scheduler state.
+# No real task, identity, installation or release is touched.
+$handoffBlockStart = $updateHandoff.IndexOf('$updaterActions = @($existingTask.Actions)')
+if ($handoffBlockStart -lt 0) { throw 'Updater handoff publication block is missing.' }
+$handoffBlock = [scriptblock]::Create($updateHandoff.Substring($handoffBlockStart))
+$handoffFixture = Join-Path ([IO.Path]::GetTempPath()) ("mcp-handoff-test-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $handoffFixture | Out-Null
+try {
+    $state = $handoffFixture
+    $requestPath = Join-Path $state 'update-request.v1.json'
+    $Tag = 'v1.1.0-companion.456'
+    $UpdaterTaskName = 'MCP V3 local updater'
+    $reinstall = 'fixture'
+    $currentState = [pscustomobject]@{ active = [pscustomobject]@{ releaseId = '1.1.0-companion.123' } }
+    $existingTask = [pscustomobject]@{
+        State = 'Running'
+        Settings = [pscustomobject]@{ Enabled = $true; MultipleInstances = 'IgnoreNew' }
+        Actions = @([pscustomobject]@{ Arguments = '-File "C:\fixture\updater\Invoke-McpV3LocalActiveUpdater.ps1"' })
+    }
+    $accepted = & $handoffBlock | ConvertFrom-Json
+    $pending = Get-Content -LiteralPath $requestPath -Raw
+    $request = $pending | ConvertFrom-Json
+    if ($accepted.status -ne 'accepted' -or $accepted.operationId -ne $request.operationId -or $request.tag -ne $Tag) {
+        throw 'A running periodic updater did not accept the exact request.'
+    }
+    try {
+        $null = & $handoffBlock
+        throw 'A second handoff overwrote an existing request.'
+    }
+    catch {
+        if ($_.Exception.Message -notmatch 'already pending') { throw }
+    }
+    if ((Get-Content -LiteralPath $requestPath -Raw) -cne $pending) {
+        throw 'Duplicate handoff altered the first request.'
+    }
+    Remove-Item -LiteralPath $requestPath
+    $existingTask.State = 'Ready'
+    $ready = & $handoffBlock | ConvertFrom-Json
+    if ($ready.status -ne 'accepted' -or $ready.operationId -eq $accepted.operationId) {
+        throw 'A ready updater did not accept a new request.'
+    }
+    Remove-Item -LiteralPath $requestPath
+    $existingTask.State = 'Unknown'
+    try {
+        $null = & $handoffBlock
+        throw 'Unknown updater state was accepted.'
+    }
+    catch {
+        if ($_.Exception.Message -notmatch 'not available') { throw }
+    }
+    $existingTask.State = 'Running'
+    $existingTask.Settings.MultipleInstances = 'Parallel'
+    try {
+        $null = & $handoffBlock
+        throw 'Concurrent updater task instances were accepted.'
+    }
+    catch {
+        if ($_.Exception.Message -notmatch 'multiple instances') { throw }
+    }
+    if (Test-Path -LiteralPath $requestPath) { throw 'A rejected handoff published a request.' }
+    if (@(Get-ChildItem -LiteralPath $state -Filter 'update-request.v1.json.*.tmp').Count -ne 0) {
+        throw 'Handoff left unpublished temporary requests.'
+    }
+}
+finally {
+    Remove-Item -LiteralPath $handoffFixture -Recurse -Force
+}
+
+
+# The periodic updater may be running, but it must not race a staged
+# promotion or consume a request before it owns the existing lifecycle mutex.
+$guardAst = $runnerAst.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Get-McpV3AutomaticUpdateDeferral'
+}, $true)
+if ($null -eq $guardAst) { throw 'Automatic update deferral guard is missing.' }
+. ([scriptblock]::Create($guardAst.Extent.Text))
+& {
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ("mcp-updater-guard-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $fixture | Out-Null
+    try {
+        $requestPath = Join-Path $fixture 'update-request.v1.json'
+        $script:guardCandidate = $null
+        function Read-McpWindowsExecutionNodeState {
+            param($Path)
+            return [pscustomobject]@{ active = [pscustomobject]@{ releaseId = '1.1.0-companion.123' }; candidate = $script:guardCandidate }
+        }
+        if ($null -ne (Get-McpV3AutomaticUpdateDeferral -InstallationRoot $fixture -RequestPath $requestPath)) {
+            throw 'Automatic update unexpectedly deferred without a candidate or request.'
+        }
+        $script:guardCandidate = [pscustomobject]@{ releaseId = '1.1.0-companion.456' }
+        if ((Get-McpV3AutomaticUpdateDeferral -InstallationRoot $fixture -RequestPath $requestPath) -ne 'candidate-pending') {
+            throw 'Automatic updater may overwrite a staged candidate.'
+        }
+        $script:guardCandidate = $null
+        [IO.File]::WriteAllText($requestPath, '{"fixture":true}')
+        if ((Get-McpV3AutomaticUpdateDeferral -InstallationRoot $fixture -RequestPath $requestPath) -ne 'request-pending') {
+            throw 'Periodic poll may race a newly queued explicit request.'
+        }
+        $runnerStart = $updateRunner.IndexOf('$operationMutex = $null')
+        if ($runnerStart -lt 0) { throw 'Updater lifecycle mutex guard is missing.' }
+        $runnerBlock = [scriptblock]::Create($updateRunner.Substring($runnerStart))
+        function Enter-McpWindowsExecutionNodeOperationMutex {
+            param($InstallationRoot, [switch]$TryAcquire)
+            if (-not $TryAcquire) { throw 'Updater must defer rather than consume a busy request.' }
+            return $null
+        }
+        function Exit-McpWindowsExecutionNodeOperationMutex {
+            param($Mutex)
+            if ($null -ne $Mutex) { throw 'Busy updater released a mutex it did not own.' }
+        }
+        $installation = $fixture
+        $request = $null
+        $busy = & $runnerBlock | ConvertFrom-Json
+        if ($busy.status -ne 'idle' -or $busy.reason -ne 'lifecycle-busy' -or
+            [IO.File]::ReadAllText($requestPath) -cne '{"fixture":true}') {
+            throw 'Busy lifecycle did not preserve the pending request.'
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $fixture -Recurse -Force
+    }
+}
+
+# Exercise the real, re-entrant mutex helper in separate PowerShell runspaces.
+# Nested staging/cutover can take the same mutex; another thread cannot.
+& {
+    $common = Read-ProjectFile 'deploy\windows\WindowsExecutionNode.Common.ps1'
+    $tokens = $null
+    $errors = $null
+    $commonAst = [Management.Automation.Language.Parser]::ParseInput($common, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -gt 0) { throw 'Lifecycle mutex source has syntax errors.' }
+    $mutexSource = @($commonAst.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -in @('Enter-McpWindowsExecutionNodeOperationMutex', 'Exit-McpWindowsExecutionNodeOperationMutex')
+    }, $true) | ForEach-Object { $_.Extent.Text }) -join [Environment]::NewLine
+    . ([scriptblock]::Create($mutexSource))
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ("mcp-mutex-" + [guid]::NewGuid().ToString('N'))
+    $first = Enter-McpWindowsExecutionNodeOperationMutex -InstallationRoot $fixture
+    $nested = $null
+    $other = [powershell]::Create()
+    try {
+        $nested = Enter-McpWindowsExecutionNodeOperationMutex -InstallationRoot $fixture
+        $null = $other.AddScript('param($source,$root); . ([scriptblock]::Create($source)); $m = Enter-McpWindowsExecutionNodeOperationMutex -InstallationRoot $root -TryAcquire; try { $null -eq $m } finally { Exit-McpWindowsExecutionNodeOperationMutex -Mutex $m }').AddArgument($mutexSource).AddArgument($fixture)
+        $result = @($other.Invoke())
+        if ($other.HadErrors -or $result.Count -ne 1 -or $result[0] -ne $true) {
+            throw 'Concurrent updater acquired a mutex held by another runspace.'
+        }
+    }
+    finally {
+        $other.Dispose()
+        Exit-McpWindowsExecutionNodeOperationMutex -Mutex $nested
+        Exit-McpWindowsExecutionNodeOperationMutex -Mutex $first
+    }
+    $after = Enter-McpWindowsExecutionNodeOperationMutex -InstallationRoot $fixture -TryAcquire
+    if ($null -eq $after) { throw 'Lifecycle mutex was not released after nested operations.' }
+    Exit-McpWindowsExecutionNodeOperationMutex -Mutex $after
+}
+
+# The explicit updater must preserve a candidate for a different release.
+& {
+    $updater = Read-ProjectFile 'deploy\windows\Update-McpV3Local.ps1'
+    $guardStart = $updater.IndexOf('# A queued update must not replace a candidate')
+    $guardEnd = $updater.IndexOf('$targetReleaseRoot =', $guardStart)
+    if ($guardStart -lt 0 -or $guardEnd -le $guardStart) { throw 'Explicit candidate guard is missing.' }
+    $guard = [scriptblock]::Create($updater.Substring($guardStart, $guardEnd - $guardStart))
+    $expectedReleaseId = '1.1.0-companion.456'
+    $currentState = [pscustomobject]@{ candidate = [pscustomobject]@{ releaseId = '1.1.0-companion.789' } }
+    try {
+        & $guard
+        throw 'A different staged candidate was accepted.'
+    }
+    catch {
+        if ($_.Exception.Message -notmatch 'cannot replace a different staged candidate') { throw }
+    }
+    if ($currentState.candidate.releaseId -ne '1.1.0-companion.789') { throw 'Different candidate was mutated.' }
+    $currentState.candidate.releaseId = $expectedReleaseId
+    & $guard
+    $currentState.candidate = $null
+    & $guard
+}
+
 Write-Output 'MCP V3 local lifecycle contracts passed.'

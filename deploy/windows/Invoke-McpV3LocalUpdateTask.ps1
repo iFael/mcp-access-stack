@@ -132,7 +132,33 @@ function Ensure-McpV3LocalCompanionRunning {
     throw 'MCP V3 local companion task did not remain running after recovery.'
 }
 
+function Get-McpV3AutomaticUpdateDeferral {
+    param(
+        [Parameter(Mandatory = $true)][string]$InstallationRoot,
+        [Parameter(Mandatory = $true)][string]$RequestPath
+    )
+    if (Test-Path -LiteralPath $RequestPath) {
+        return 'request-pending'
+    }
+    $releaseState = Read-McpWindowsExecutionNodeState -Path (Get-McpWindowsExecutionNodeStatePath -InstallationRoot $InstallationRoot)
+    if ($null -eq $releaseState -or $null -eq $releaseState.active) {
+        throw 'Automatic update requires initialized active release state.'
+    }
+    if ($null -ne $releaseState.candidate) {
+        return 'candidate-pending'
+    }
+    return $null
+}
+
+# The existing lifecycle mutex also fences the full updater transaction.
+# A busy staging/cutover leaves the pending request untouched for the next poll.
+$operationMutex = $null
 try {
+    $operationMutex = Enter-McpWindowsExecutionNodeOperationMutex -InstallationRoot $installation -TryAcquire
+    if ($null -eq $operationMutex) {
+        [pscustomobject]@{ status = 'idle'; reason = 'lifecycle-busy' } | ConvertTo-Json -Compress
+        return
+    }
     if (Test-Path -LiteralPath $requestPath -PathType Leaf) {
         $request = Get-Content -LiteralPath $requestPath -Raw | ConvertFrom-Json
         if ([int]$request.version -ne 1) {
@@ -158,6 +184,11 @@ try {
         }
         if (-not $autoUpdate) {
             [pscustomobject]@{ status = 'idle'; reason = 'no-request-and-auto-update-off'; companionRecovery = $companionRecovery } | ConvertTo-Json -Compress
+            return
+        }
+        $deferral = Get-McpV3AutomaticUpdateDeferral -InstallationRoot $installation -RequestPath $requestPath
+        if ($null -ne $deferral) {
+            [pscustomobject]@{ status = 'idle'; reason = $deferral; companionRecovery = $companionRecovery } | ConvertTo-Json -Compress
             return
         }
         # The task also runs every few minutes to pick up requests; the release
@@ -228,7 +259,12 @@ catch {
     throw
 }
 finally {
-    if ($null -ne $request) {
-        Remove-Item -LiteralPath $requestPath -Force -ErrorAction SilentlyContinue
+    try {
+        if ($null -ne $request) {
+            Remove-Item -LiteralPath $requestPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    finally {
+        Exit-McpWindowsExecutionNodeOperationMutex -Mutex $operationMutex
     }
 }

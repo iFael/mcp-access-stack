@@ -77,8 +77,13 @@ if ($updaterActions.Count -ne 1 -or
     [string]$updaterActions[0].Arguments -notlike '*-File "*\updater\Invoke-McpV3LocalActiveUpdater.ps1"') {
     throw "MCP V3 updater task predates update request pickup: $UpdaterTaskName. $reinstall"
 }
-if ([string]$existingTask.State -eq 'Running') {
-    throw 'The MCP V3 local updater task is already running.'
+# A running periodic poll is not a competing promotion. The scheduler's
+# IgnoreNew policy and the single pending-request slot serialize delivery.
+if ([string]$existingTask.Settings.MultipleInstances -ne 'IgnoreNew') {
+    throw 'The MCP V3 local updater must disallow multiple instances.'
+}
+if ([string]$existingTask.State -notin @('Ready', 'Running')) {
+    throw 'The MCP V3 local updater task is not available for request pickup.'
 }
 
 $operationId = [guid]::NewGuid().ToString('N')
@@ -92,37 +97,38 @@ $request = [ordered]@{
     restoreEnabled = $true
     requestedAt = [DateTimeOffset]::UtcNow.ToString('O')
 }
-$requestCreated = $false
-
+# Publish a complete request atomically without replacing an existing one.
+# A scheduler poll must never observe the file while its JSON is being written.
+$temporaryRequest = "$requestPath.$operationId.tmp"
 try {
     $requestJson = ($request | ConvertTo-Json -Depth 4) + [Environment]::NewLine
     $requestBytes = [Text.UTF8Encoding]::new($false).GetBytes($requestJson)
+    $stream = [IO.File]::Open(
+        $temporaryRequest,
+        [IO.FileMode]::CreateNew,
+        [IO.FileAccess]::Write,
+        [IO.FileShare]::None
+    )
     try {
-        $stream = [IO.File]::Open(
-            $requestPath,
-            [IO.FileMode]::CreateNew,
-            [IO.FileAccess]::Write,
-            [IO.FileShare]::None
-        )
-        try {
-            $stream.Write($requestBytes, 0, $requestBytes.Length)
-            $stream.Flush($true)
-            $requestCreated = $true
-        }
-        finally {
-            $stream.Dispose()
-        }
+        $stream.Write($requestBytes, 0, $requestBytes.Length)
+        $stream.Flush($true)
+    }
+    finally {
+        $stream.Dispose()
+    }
+    try {
+        [IO.File]::Move($temporaryRequest, $requestPath)
     }
     catch [IO.IOException] {
-        throw 'An MCP V3 local update request is already pending.'
+        if (Test-Path -LiteralPath $requestPath) {
+            throw 'An MCP V3 local update request is already pending.'
+        }
+        throw
     }
-
 }
-catch {
-    if ($requestCreated) {
-        Remove-Item -LiteralPath $requestPath -Force -ErrorAction SilentlyContinue
-    }
-    throw
+finally {
+    # Never remove the published request, which may already be consumed.
+    Remove-Item -LiteralPath $temporaryRequest -Force -ErrorAction SilentlyContinue
 }
 
 [pscustomobject]@{
