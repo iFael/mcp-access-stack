@@ -47,10 +47,16 @@ interface ConnectorRuntimeConfig {
 }
 
 async function main(): Promise<void> {
+  const startupStarted = performance.now();
+  const startupPhase = (phase: string): void => {
+    writeLog({ event: "edge_connector_startup_phase", phase, elapsedMs: Math.round(performance.now() - startupStarted) });
+  };
+  startupPhase("entry");
   const connectorInstanceId = randomUUID();
   const processStartedAt = new Date().toISOString();
   const runtime = loadConnectorRuntimeConfig(process.env);
   const memoryStore = CentralMemoryStore.open(path.join(runtime.runtimeRoot,"central-memory","memory.sqlite"),runtime.releaseRoot);
+  startupPhase("memory-open");
   const connectorToken = await readConnectorToken(runtime.tokenFile);
   const gatewayConfig = loadGatewayConfig({
     ...process.env,
@@ -109,6 +115,7 @@ async function main(): Promise<void> {
     onChanged: reloadPrimaryRuntime,
   });
   await reloadPrimaryRuntime();
+  startupPhase("local-agent-ready");
   const hasEffectiveCapability = (capability: "github.pull_request.ready" | "git.worktree.write") =>
     effectivePolicy.workspaces.some((item) => item.id === "mcp-access-stack" &&
       (item.sourceControl?.capabilities.includes(capability) ?? false));
@@ -162,6 +169,7 @@ async function main(): Promise<void> {
       error: asAppError(error).toJSON(),
     });
   }
+  startupPhase("browser-probed");
   const browserEpoch = browserPool === undefined ? undefined : randomUUID();
 
   const workspaceExecutor = reloadable.workspaceExecutor;
@@ -202,6 +210,7 @@ async function main(): Promise<void> {
   });
   const loopback = await startLoopbackGateway(gateway.app);
   const localBaseUrl = loopback.baseUrl;
+  startupPhase("loopback-listening");
   // A timer in the Oracle process observes runtime signals even without MCP calls.
   // It does not execute autonomous code changes or infer an unverified cause.
   let edgeConnectorReady = false;
@@ -238,6 +247,7 @@ async function main(): Promise<void> {
   sendProgress = (update) => connector.sendProgress(update);
   requestCompanionUpdate = (request) => connector.requestCompanionUpdate(request);
   await mcpUpdates.recover();
+  startupPhase("update-recovered");
 
   const controller = new AbortController();
   const operationalMonitor = new CentralMemoryOperationalMonitor(memoryStore,

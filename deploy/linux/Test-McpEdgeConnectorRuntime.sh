@@ -99,8 +99,8 @@ fi
 grep -Fq 'Invoke-McpAccessStackCutoverBroker.ps1' "$root/deploy/linux/Start-McpAccessStackCutover.sh"
 grep -Fq 'systemd-run --user' "$root/deploy/linux/Start-McpAccessStackCutover.sh"
 grep -Fq "MCP_CONNECTOR_HANDOVER='1'" "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
-grep -Fq 'Wait-Selected $edgeBaseUrl $activeRevision @($previousId) 45' "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
-grep -Fq 'Wait-Candidate $edgeBaseUrl $activeRevision $candidateRevision $previousId 45' "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
+grep -Fq 'Wait-Selected $edgeBaseUrl $activeRevision @($previousId) 120 -ConnectorProcess $handover' "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
+grep -Fq 'Wait-Candidate $edgeBaseUrl $activeRevision $candidateRevision $previousId 120 -ConnectorProcess $handover' "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
 if grep -Fq 'MCP_CONNECTOR_HANDOVER' "$unit"; then
   echo 'persistent service must not inherit handover heartbeat' >&2
   exit 1
@@ -137,6 +137,10 @@ systemd-analyze verify "$unit_fixture" >/dev/null 2>&1 || {
   systemd-analyze verify "$unit_fixture" >&2 || true
   exit 1
 }
+
+if command -v pwsh >/dev/null 2>&1; then
+  pwsh -NoLogo -NoProfile -NonInteractive -File "$root/deploy/linux/Test-McpAccessStackCutoverHealth.ps1"
+fi
 
 node --test "$root/deploy/linux/archive-release-candidate.test.mjs" "$root/deploy/common/prune-mcp-v3-local.test.mjs"
 

@@ -35,11 +35,12 @@ function Health([string]$Base,[int]$Attempts=1) {
     }
   }
 }
-function Wait-Selected([string]$Base,[string]$Revision,[string[]]$Excluded=@(),[int]$Timeout=30) {
+function Wait-Selected([string]$Base,[string]$Revision,[string[]]$Excluded=@(),[int]$Timeout=30,$ConnectorProcess=$null) {
   $deadline=[DateTimeOffset]::UtcNow.AddSeconds($Timeout)
   $expectedRevision=$Revision.Trim()
   $last='no health response'
   do {
+    if ($null -ne $ConnectorProcess -and $ConnectorProcess.HasExited) { throw 'Handover connector exited before readiness.' }
     try {
       $h=Health $Base
       $r=Optional $h 'runtime'
@@ -56,19 +57,21 @@ function Wait-Selected([string]$Base,[string]$Revision,[string[]]$Excluded=@(),[
       $activeMatch=[StringComparer]::Ordinal.Equals($active,$expectedRevision)
       $candidateEmpty=[string]::IsNullOrWhiteSpace($candidate)
       $matches=$ready -and $execution -and $compatible -and -not $isExcluded -and $idPresent -and $catalogMatch -and $activeMatch -and $candidateEmpty
-      if ($matches) {
+      if ($matches -and ($null -eq $ConnectorProcess -or -not $ConnectorProcess.HasExited)) {
         return [pscustomobject]@{connectorInstanceId=$id;catalogContractRevision=$catalog;activeContractRevision=$active;executionPlaneReady=$execution;connectorReady=$ready;contractCompatible=$compatible}
       }
       $last="execution=$execution ready=$ready compatible=$compatible expected=$expectedRevision active=$active activeMatch=$activeMatch candidate=$candidate candidateEmpty=$candidateEmpty catalog=$catalog catalogMatch=$catalogMatch id=$id idPresent=$idPresent excluded=$isExcluded"
     } catch { $last=$_.Exception.Message }
+    if ($null -ne $ConnectorProcess -and $ConnectorProcess.HasExited) { throw 'Handover connector exited before readiness.' }
     Start-Sleep -Milliseconds 500
   } while ([DateTimeOffset]::UtcNow -lt $deadline)
   throw "Selected health gate failed. Last observation: $last"
 }
-function Wait-Candidate([string]$Base,[string]$Active,[string]$Candidate,[string]$Previous,[int]$Timeout=30) {
+function Wait-Candidate([string]$Base,[string]$Active,[string]$Candidate,[string]$Previous,[int]$Timeout=30,$ConnectorProcess=$null) {
   $deadline=[DateTimeOffset]::UtcNow.AddSeconds($Timeout)
   $last='no candidate health response'
   do {
+    if ($null -ne $ConnectorProcess -and $ConnectorProcess.HasExited) { throw 'Handover connector exited before readiness.' }
     try {
       $h=Health $Base
       $r=Optional $h 'candidateRuntime'
@@ -77,11 +80,12 @@ function Wait-Candidate([string]$Base,[string]$Active,[string]$Candidate,[string
       $candidateReady=[bool](Optional $h 'candidateConnectorReady')
       $active=[string](Optional $h 'activeContractRevision')
       $candidate=[string](Optional $h 'candidateContractRevision')
-      if ($candidateReady -and -not [string]::IsNullOrWhiteSpace($id) -and $id -ne $Previous -and $active -eq $Active -and $candidate -eq $Candidate -and $catalog -eq $Candidate) {
+      if ($candidateReady -and -not [string]::IsNullOrWhiteSpace($id) -and $id -ne $Previous -and $active -eq $Active -and $candidate -eq $Candidate -and $catalog -eq $Candidate -and ($null -eq $ConnectorProcess -or -not $ConnectorProcess.HasExited)) {
         return [pscustomobject]@{connectorInstanceId=$id;catalogContractRevision=$catalog;activeContractRevision=$active;candidateContractRevision=$candidate}
       }
       $last="ready=$candidateReady active=$active candidate=$candidate catalog=$catalog id=$id"
     } catch { $last=$_.Exception.Message }
+    if ($null -ne $ConnectorProcess -and $ConnectorProcess.HasExited) { throw 'Handover connector exited before readiness.' }
     Start-Sleep -Milliseconds 500
   } while ([DateTimeOffset]::UtcNow -lt $deadline)
   throw "Candidate health gate failed. Last observation: $last"
@@ -251,12 +255,13 @@ try {
 
   $failureStage='handover-health';$failureCode='HANDOVER_HEALTH_FAILED'
   $handover=Start-Connector $candidateReleaseRoot (Join-Path $runRoot 'handover-runtime') (Join-Path $runRoot 'handover')
-  # Allow cold startup plus a bounded transport recovery (2s heartbeat, 4s dead-peer detection).
-  # The persistent connector and all readiness/contract/identity checks remain unchanged.
+  # Cold startup on the 1 GiB Oracle host can consume the entire former 45s
+  # budget before registration. Permit a bounded 120s startup, but stop if
+  # the transient process exits. Identity and health gates remain mandatory.
   if ($promotionRequired) {
-    $handoverHealth=Wait-Candidate $edgeBaseUrl $activeRevision $candidateRevision $previousId 45
+    $handoverHealth=Wait-Candidate $edgeBaseUrl $activeRevision $candidateRevision $previousId 120 -ConnectorProcess $handover
   } else {
-    $handoverHealth=Wait-Selected $edgeBaseUrl $activeRevision @($previousId) 45
+    $handoverHealth=Wait-Selected $edgeBaseUrl $activeRevision @($previousId) 120 -ConnectorProcess $handover
   }
   $handoverId=[string]$handoverHealth.connectorInstanceId
 
@@ -282,7 +287,8 @@ try {
 
   $expectedRevision=if($promotionRequired){$candidateRevision}else{$activeRevision}
   $failureStage='post-cutover-health';$failureCode='CUTOVER_POST_HEALTH_FAILED'
-  $healthGate=Wait-Selected $edgeBaseUrl $expectedRevision @($previousId,$handoverId) 45
+  # The persistent process also cold-starts; the outer broker remains bounded to 600s.
+  $healthGate=Wait-Selected $edgeBaseUrl $expectedRevision @($previousId,$handoverId) 120
   Stop-Connector $handover
   $handover=$null
   $final=Wait-Selected $edgeBaseUrl $expectedRevision @($previousId,$handoverId)
