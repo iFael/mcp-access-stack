@@ -631,9 +631,23 @@ export const gitDiffModeSchema = z.enum(["none", "summary", "full"]);
 export type GitDiffMode = z.infer<typeof gitDiffModeSchema>;
 
 const receiptInventoryCount = z.number().int().min(0).max(10_000);
-export const gitReceiptInventoryInputSchema = z.object({ workspaceId: workspaceIdSchema }).strict();
+export const gitReceiptInventoryInputSchema = z.strictObject({
+  workspaceId: workspaceIdSchema,
+  includeDiagnostic: z.boolean().optional(),
+});
 export type GitReceiptInventoryInput = z.infer<typeof gitReceiptInventoryInputSchema>;
 const receiptInventoryReason = z.enum(["busy_or_inconsistent", "inaccessible"]);
+const receiptInventoryDiagnostic = z.enum([
+  "layout_conflict",
+  "migration_incomplete",
+  "lease_present",
+  "unexpected_entry",
+  "inventory_limit",
+  "invalid_receipt",
+  "identity_mismatch",
+  "snapshot_changed",
+]);
+export type GitReceiptInventoryDiagnostic = z.infer<typeof receiptInventoryDiagnostic>;
 const receiptInventoryLayout = z.enum(["legacy", "external"]);
 const receiptInventoryCounts = z.strictObject({
   reserved: receiptInventoryCount,
@@ -644,7 +658,11 @@ const receiptInventoryCounts = z.strictObject({
 export const gitReceiptInventoryResultSchema = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("absent"), count: z.literal(0) }),
   z.strictObject({ state: z.literal("unsupported") }),
-  z.strictObject({ state: z.literal("blocked"), reason: receiptInventoryReason }),
+  z.strictObject({
+    state: z.literal("blocked"),
+    reason: receiptInventoryReason,
+    diagnostic: receiptInventoryDiagnostic.optional(),
+  }),
   z.strictObject({
     state: z.literal("ready"),
     layout: receiptInventoryLayout,
@@ -661,6 +679,7 @@ export type GitReceiptInventoryResult = z.infer<typeof gitReceiptInventoryResult
 export const gitReceiptInventoryMcpOutputSchema = z.strictObject({
   state: z.enum(["absent", "unsupported", "blocked", "ready"]),
   reason: receiptInventoryReason.optional(),
+  diagnostic: receiptInventoryDiagnostic.optional(),
   layout: receiptInventoryLayout.optional(),
   count: receiptInventoryCount.optional(),
   counts: receiptInventoryCounts.optional(),

@@ -2793,7 +2793,7 @@ export function registerWorkspaceTools(
   if (shouldInclude("git_receipt_inventory", include)) {
     server.registerTool("git_receipt_inventory", {
       title: "Count Git mutation receipts",
-      description: "Read-only aggregate receipt counts for one authorized concrete workspace. No paths, receipt contents or keys. Absent, blocked, and unsupported are not interchangeable. This observation does not reserve, migrate or fence the store.",
+      description: "Read-only aggregate receipt counts for one authorized concrete workspace. Set includeDiagnostic for a fixed reason when available. No paths, receipt contents or keys. Absent, blocked, and unsupported are not interchangeable. This observation does not reserve, migrate or fence the store.",
       inputSchema: gitReceiptInventoryInputSchema,
       outputSchema: gitReceiptInventoryMcpOutputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -2808,7 +2808,9 @@ export function registerWorkspaceTools(
             (context) => executor.gitReceiptInventory?.(parsed, context) ??
               Promise.resolve({ state: "unsupported" as const })),
         );
-        return { content: [{ type: "text", text: "Receipt inventory: " + structuredContent.state }], structuredContent };
+        const diagnostic = structuredContent.state === "blocked" ? structuredContent.diagnostic : undefined;
+        const text = "Receipt inventory: " + structuredContent.state + (diagnostic ? " (" + diagnostic + ")" : "");
+        return { content: [{ type: "text", text }], structuredContent };
       } catch (error) {
         return toolError(error);
       }

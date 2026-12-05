@@ -571,6 +571,16 @@ describe("registerWorkspaceTools", () => {
       .toEqual({ state: "absent", count: 0 });
     expect((await tool.handler({ workspaceId: "ws", root: "other" }, extra)).isError).toBe(true);
     expect(inventory).toHaveBeenCalledTimes(1);
+    const diagnostic = { state: "blocked", reason: "busy_or_inconsistent", diagnostic: "lease_present" };
+    Object.assign(executor, { gitReceiptInventory: async () => diagnostic });
+    expect((await tool.handler({ workspaceId: "ws", includeDiagnostic: true }, extra)).structuredContent)
+      .toEqual(diagnostic);
+    Object.assign(executor, {
+      gitReceiptInventory: async () => ({ ...diagnostic, diagnostic: "fixture-sensitive" }),
+    });
+    const invalidDiagnostic = await tool.handler({ workspaceId: "ws", includeDiagnostic: true }, extra);
+    expect(invalidDiagnostic.isError).toBe(true);
+    expect(JSON.stringify(invalidDiagnostic)).not.toContain("fixture-sensitive");
     Object.assign(executor, {
       gitReceiptInventory: async () => ({ state: "absent", count: 0, key: "fixture-sensitive" }),
     });

@@ -1260,11 +1260,14 @@ export class LocalAgent {
     return this.runValidatedAudited(
       "gitReceiptInventory", "read", gitReceiptInventoryInputSchema, input, context,
       () => ({}),
-      async (workspace) => {
+      async (workspace, parsed) => {
         if (workspace.workspaceKind === "aggregate") return { state: "unsupported" };
         const store = this.mutationReceiptStoreFor(workspace);
         if (!(store instanceof FileMutationReceiptStore)) return { state: "unsupported" };
         const result = await store.inventory();
+        if (result.state === "blocked" && !parsed.includeDiagnostic) {
+          return { state: result.state, reason: result.reason };
+        }
         if (result.state !== "ready") return result;
         // Do not expose the local fingerprint, paths, or receipt identities.
         return gitReceiptInventoryResultSchema.parse({
