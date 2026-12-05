@@ -224,6 +224,8 @@ async function main(): Promise<void> {
       hostPid: process.ppid,
     },
     ...(runtime.maxConcurrentRequests === undefined ? {} : { maxConcurrentRequests: runtime.maxConcurrentRequests }),
+    // The temporary cutover connector must detect a dead transport within the broker's health budget.
+    ...(process.env.MCP_CONNECTOR_HANDOVER === "1" ? { heartbeatIntervalMs: 2_000 } : {}),
     log: entry => {
       if (entry.event === "edge_connector_ready") edgeConnectorReady = true;
       if (["edge_connector_disconnected", "edge_connector_heartbeat_timeout",
@@ -243,7 +245,7 @@ async function main(): Promise<void> {
     code => writeLog({event: "mcp_operational_monitor_error", reason: code}));
   operationalMonitor.start(controller.signal);
   const stop = (signal: NodeJS.Signals) => {
-    writeLog({ event: "edge_connector_process_signal", signal });
+    writeLog({ event: "edge_connector_process_signal", signal, at: new Date().toISOString(), connectorInstanceId });
     controller.abort();
     connector.stop();
   };

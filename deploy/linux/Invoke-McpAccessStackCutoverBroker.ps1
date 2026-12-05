@@ -140,6 +140,7 @@ function Start-Connector([string]$ReleaseRoot,[string]$RuntimeRoot,[string]$LogP
     MCP_CONNECTOR_TOKEN_FILE=$connectorTokenFile
     VS_CODE_GPT_POLICY_PATH=$policyPath
     MCP_NODE_BINARY='/usr/local/bin/node'
+    MCP_CONNECTOR_HANDOVER='1'
     MCP_CONNECTOR_MAX_CONCURRENT_REQUESTS=[string]$maxConcurrentRequests
     ALLOWED_ORIGINS=$allowedOrigins
   }
@@ -236,10 +237,12 @@ try {
 
   $failureStage='handover-health';$failureCode='HANDOVER_HEALTH_FAILED'
   $handover=Start-Connector $candidateReleaseRoot (Join-Path $runRoot 'handover-runtime') (Join-Path $runRoot 'handover')
+  # Allow cold startup plus a bounded transport recovery (2s heartbeat, 4s dead-peer detection).
+  # The persistent connector and all readiness/contract/identity checks remain unchanged.
   if ($promotionRequired) {
-    $handoverHealth=Wait-Candidate $edgeBaseUrl $activeRevision $candidateRevision $previousId
+    $handoverHealth=Wait-Candidate $edgeBaseUrl $activeRevision $candidateRevision $previousId 45
   } else {
-    $handoverHealth=Wait-Selected $edgeBaseUrl $activeRevision @($previousId)
+    $handoverHealth=Wait-Selected $edgeBaseUrl $activeRevision @($previousId) 45
   }
   $handoverId=[string]$handoverHealth.connectorInstanceId
 

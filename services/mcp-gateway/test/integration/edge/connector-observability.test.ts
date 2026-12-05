@@ -180,6 +180,36 @@ describe("EdgeConnector resilience observability", () => {
     }
   });
 
+  it("recovers a silent ready transport on the transient handover heartbeat", async () => {
+    const logs: EdgeConnectorLog[] = [];
+    const edgeHttp = createServer();
+    const edgeWss = new WebSocketServer({ server: edgeHttp, path: "/connector", autoPong: false });
+    const edgePort = await listen(edgeHttp);
+    servers.push({ close: () => stopWebSocketServer(edgeWss, edgeHttp) });
+    let connections = 0;
+    edgeWss.on("connection", (socket) => {
+      connections += 1;
+      if (connections > 1) socket.on("ping", (data) => socket.pong(data));
+      socket.send(JSON.stringify({ type: "edge-hello", protocolVersion: EDGE_PROTOCOL_VERSION }));
+    });
+    const controller = new AbortController();
+    const connector = new EdgeConnector({
+      ...connectorOptions(edgePort, (entry) => logs.push(entry)),
+      heartbeatIntervalMs: 2_000,
+    });
+    const runPromise = connector.run(controller.signal);
+    try {
+      await waitForLog(logs, "edge_connector_ready", (entry) => entry.generation === 1);
+      await waitForLog(logs, "edge_connector_heartbeat_timeout", (entry) => entry.generation === 1, 7_000);
+      const recovered = await waitForLog(logs, "edge_connector_ready", (entry) => entry.generation === 2, 3_000);
+      expect(recovered.connectorInstanceId).toBe(RUNTIME_IDENTITY.connectorInstanceId);
+      expect(recovered.consecutiveFailures).toBe(0);
+    } finally {
+      controller.abort();
+      await runPromise;
+    }
+  }, 15_000);
+
   it("backs off consecutive pre-ready failures and resets after a healthy protocol handshake", async () => {
     const logs: EdgeConnectorLog[] = [];
     const edgeHttp = createServer();
