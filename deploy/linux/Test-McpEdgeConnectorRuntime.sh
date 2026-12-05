@@ -98,6 +98,13 @@ if command -v pwsh >/dev/null 2>&1; then
 fi
 grep -Fq 'Invoke-McpAccessStackCutoverBroker.ps1' "$root/deploy/linux/Start-McpAccessStackCutover.sh"
 grep -Fq 'systemd-run --user' "$root/deploy/linux/Start-McpAccessStackCutover.sh"
+grep -Fq "MCP_CONNECTOR_HANDOVER='1'" "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
+grep -Fq 'Wait-Selected $edgeBaseUrl $activeRevision @($previousId) 45' "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
+grep -Fq 'Wait-Candidate $edgeBaseUrl $activeRevision $candidateRevision $previousId 45' "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
+if grep -Fq 'MCP_CONNECTOR_HANDOVER' "$unit"; then
+  echo 'persistent service must not inherit handover heartbeat' >&2
+  exit 1
+fi
 grep -Fq 'Test-PersistentServiceActive' "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
 grep -Fq 'Stop-PersistentService' "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
 grep -Fq 'if ($persistentServiceWasActive)' "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
