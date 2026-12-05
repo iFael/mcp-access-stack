@@ -80,7 +80,7 @@ describe("personal browser extension assets", () => {
       action: { default_popup?: string; default_title: string };
       options_page: string; version: string; permissions: string[];
     };
-    expect(manifest.version).toBe("1.17.23");
+    expect(manifest.version).toBe("1.17.24");
     expect(manifest.action).not.toHaveProperty("default_popup");
     expect(manifest.action.default_title).toContain("compartilhar");
     expect(manifest.permissions).toContain("contextMenus");
@@ -4578,6 +4578,109 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     expect(transitions.size).toBe(0);
   });
 
+  it.each([false, true])("retires its own debugger after failed Page.enable (detach fails=%s)", async (failDetach) => {
+    const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
+    const calls: string[] = [];
+    const transitions = new Map();
+    const held = new Map();
+    let attached = false;
+    let failSetup = true;
+    const ctx = vm.createContext({
+      setTimeout, clearTimeout,
+      coded: (code: string, message: string) => Object.assign(new Error(message), { code }),
+      __mcpV3PersonalDebuggerTransitions: transitions, __mcpV3PersonalTaskDebuggers: held,
+      holdPersonalTaskDebugger: () => { held.set("7", { arm: () => undefined }); },
+      chrome: { debugger: {
+        attach: async () => {
+          calls.push("attach");
+          if (attached) throw new Error("duplicate attach");
+          attached = true;
+        },
+        detach: async () => { calls.push("detach"); if (failDetach) throw new Error("detach failed"); attached = false; },
+        onEvent: {},
+        sendCommand: async (_: unknown, method: string) => {
+          calls.push(method);
+          if (failSetup) throw new Error("setup failed");
+        },
+      } },
+    });
+    for (const name of ["borrowPersonalDebugger", "attachGuardedDebugger"]) vm.runInContext(extractFunction(serviceWorker, name), ctx);
+    const attach = vm.runInContext("attachGuardedDebugger", ctx) as (target: { tabId: number }) => Promise<boolean>;
+    await expect(attach({ tabId: 7 })).rejects.toMatchObject({ code: failDetach ? "EXECUTION_STATE_INVALID" : "BROWSER_CAPABILITY_UNSUPPORTED" });
+    expect(calls).toEqual(["attach", "Page.enable", "detach"]);
+    if (failDetach) {
+      expect(held.get("7").ready).toBe(false);
+      await expect(attach({ tabId: 7 })).rejects.toMatchObject({ code: "EXECUTION_STATE_INVALID" });
+      expect(calls).toEqual(["attach", "Page.enable", "detach"]);
+      return;
+    }
+    expect(held.size).toBe(0);
+    expect(transitions.size).toBe(0);
+    failSetup = false;
+    await expect(attach({ tabId: 7 })).resolves.toBe(false);
+    expect(calls).toEqual(["attach", "Page.enable", "detach", "attach", "Page.enable"]);
+  });
+
+  it("does not detach a debugger after Chrome rejects attach", async () => {
+    const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
+    const calls: string[] = [];
+    const held = new Map();
+    const transitions = new Map();
+    const ctx = vm.createContext({
+      setTimeout, clearTimeout,
+      coded: (code: string, message: string) => Object.assign(new Error(message), { code }),
+      __mcpV3PersonalDebuggerTransitions: transitions, __mcpV3PersonalTaskDebuggers: held,
+      chrome: { debugger: {
+        attach: async () => { calls.push("attach"); throw new Error("another debugger"); },
+        detach: async () => { calls.push("detach"); },
+      } },
+    });
+    for (const name of ["borrowPersonalDebugger", "attachGuardedDebugger"]) vm.runInContext(extractFunction(serviceWorker, name), ctx);
+    const attach = vm.runInContext("attachGuardedDebugger", ctx) as (target: { tabId: number }) => Promise<boolean>;
+    await expect(attach({ tabId: 7 })).rejects.toMatchObject({ code: "BROWSER_CAPABILITY_UNSUPPORTED" });
+    expect(calls).toEqual(["attach"]);
+    expect(held.size).toBe(0);
+    expect(transitions.size).toBe(0);
+  });
+
+  it("retires a debugger whose Page.enable completes after the deadline", async () => {
+    const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
+    const enabled = deferred<void>();
+    const started = deferred<void>();
+    const timers = new Map<number, () => void>();
+    let timerId = 0;
+    const calls: string[] = [];
+    const transitions = new Map();
+    const held = new Map();
+    const ctx = vm.createContext({
+      setTimeout: (fn: () => void) => { timers.set(++timerId, fn); return timerId; },
+      clearTimeout: (id: number) => timers.delete(id),
+      coded: (code: string, message: string) => Object.assign(new Error(message), { code }),
+      __mcpV3PersonalDebuggerTransitions: transitions, __mcpV3PersonalTaskDebuggers: held,
+      holdPersonalTaskDebugger: () => { held.set("7", { arm: () => undefined }); },
+      chrome: { debugger: {
+        attach: async () => { calls.push("attach"); },
+        detach: async () => { calls.push("detach"); },
+        onEvent: {},
+        sendCommand: async (_: unknown, method: string) => { calls.push(method); started.resolve(); return enabled.promise; },
+      } },
+    });
+    for (const name of ["borrowPersonalDebugger", "attachGuardedDebugger"]) vm.runInContext(extractFunction(serviceWorker, name), ctx);
+    const attach = vm.runInContext("attachGuardedDebugger", ctx) as (target: { tabId: number }) => Promise<boolean>;
+    const first = attach({ tabId: 7 }).catch((error: { code: string }) => error.code);
+    await started.promise;
+    const transition = transitions.get("7");
+    for (const callback of [...timers.values()]) callback();
+    expect(await first).toBe("BROWSER_WORKER_TIMEOUT");
+    expect(held.get("7").ready).toBe(false);
+    expect(transitions.has("7")).toBe(true);
+    enabled.resolve();
+    await transition;
+    expect(calls).toEqual(["attach", "Page.enable", "detach"]);
+    expect(held.size).toBe(0);
+    expect(transitions.size).toBe(0);
+  });
+
   it("serializes concurrent debugger attachments on the same Chrome tab", async () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
     const calls: string[] = [];
@@ -5493,7 +5596,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     );
     const parsedManifest = JSON.parse(manifest) as { version: string; permissions: string[];
       content_security_policy: { extension_pages: string } };
-    expect(parsedManifest.version).toBe("1.17.23");
+    expect(parsedManifest.version).toBe("1.17.24");
     // Notification icons are data: URLs that Chrome fetches under this policy.
     expect(parsedManifest.content_security_policy.extension_pages)
       .toBe("script-src 'self'; object-src 'self'; connect-src 'self' data: ws://127.0.0.1:3361");

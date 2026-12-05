@@ -224,10 +224,35 @@ async function attachGuardedDebugger(target) {
     holdPersonalTaskDebugger(target.tabId);
     const session = held.get(key);
     session.ready = false;
-    if (chrome.debugger.onEvent) await chrome.debugger.sendCommand(target, "Page.enable");
-    if (held.get(key) !== session) throw coded("EXECUTION_STATE_INVALID", "Chrome debugger detached during initialization.");
-    session.ready = true;
+    // A failed or abandoned initialization must retire the exact session we
+    // attached, inside this same transition, before another action may attach.
+    // Never detach a borrowed session or one whose ownership has changed.
+    try {
+      if (chrome.debugger.onEvent) await chrome.debugger.sendCommand(target, "Page.enable");
+      if (held.get(key) !== session) throw coded("EXECUTION_STATE_INVALID", "Chrome debugger detached during initialization.");
+      if (!abandoned) {
+        session.ready = true;
+        return false;
+      }
+    } catch {
+      if (held.get(key) !== session) throw coded("EXECUTION_STATE_INVALID", "Chrome debugger detached during initialization; no input was dispatched.");
+    }
+    // Failed setup or a Page.enable response arriving after the deadline.
+    // Keep the transition fenced until Chrome confirms retirement.
+    try {
+      await chrome.debugger.detach(target);
+    } catch {
+      throw coded("EXECUTION_STATE_INVALID", "Chrome debugger setup did not complete and its retirement is unconfirmed; no input was dispatched.");
+    }
+    if (held.get(key) === session) {
+      held.delete(key);
+      clearTimeout(session.timer);
+      if (session.listener) chrome.debugger.onEvent?.removeListener(session.listener);
+    }
+    if (!abandoned) throw coded("BROWSER_CAPABILITY_UNSUPPORTED", "Chrome debugger Page.enable failed; the task session was retired. No input was dispatched.");
     return false;
+  }, () => {
+    throw coded("BROWSER_CAPABILITY_UNSUPPORTED", "Chrome debugger attach was rejected; no input was dispatched. Check whether another debugger owns this tab.");
   });
   transitions?.set(key, attaching);
   const clear = () => { if (transitions?.get(key) === attaching) transitions.delete(key); };
