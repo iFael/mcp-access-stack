@@ -29,6 +29,8 @@ import {
   directRunCommandInputSchema,
   getWorkspaceContextInputSchema,
   getWorkspaceContextResultSchema,
+  gitReceiptInventoryInputSchema,
+  gitReceiptInventoryResultSchema,
   inspectGitInputSchema,
   inspectGitResultSchema,
   listFilesInputSchema,
@@ -301,6 +303,7 @@ const BASE_WORKSPACE_TOOL_NAMES = [
   "search_files",
   "search_files_batch",
   "inspect_workspace_git",
+  "git_receipt_inventory",
   "get_workspace_context",
   "start_background_task",
   "get_background_task",
@@ -2760,6 +2763,31 @@ export function registerWorkspaceTools(
     );
   }
 
+  if (shouldInclude("git_receipt_inventory", include)) {
+    server.registerTool("git_receipt_inventory", {
+      title: "Count Git mutation receipts",
+      description: "Read-only aggregate receipt counts for one authorized concrete workspace. No paths, receipt contents or keys. Absent, blocked, and unsupported are not interchangeable. This observation does not reserve, migrate or fence the store.",
+      inputSchema: gitReceiptInventoryInputSchema,
+      outputSchema: gitReceiptInventoryResultSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: meta,
+    }, async (input, extra) => {
+      const authError = validateAuthentication(options, extra.authInfo);
+      if (authError) return authError;
+      try {
+        const parsed = gitReceiptInventoryInputSchema.parse(input);
+        const structuredContent = gitReceiptInventoryResultSchema.parse(
+          await withToolOperationContext(options.operationContextFactory, extra, QUICK_OPERATION_TIMEOUT_MS,
+            (context) => executor.gitReceiptInventory?.(parsed, context) ??
+              Promise.resolve({ state: "unsupported" as const })),
+        );
+        return { content: [{ type: "text", text: "Receipt inventory: " + structuredContent.state }], structuredContent };
+      } catch (error) {
+        return toolError(error);
+      }
+    });
+  }
+
   if (shouldInclude("inspect_workspace_git", include)) {
     server.registerTool(
       "inspect_workspace_git",
@@ -4444,6 +4472,7 @@ export const relayOperationToToolName: Record<RelayOperation, WorkspaceToolName>
   runCommand: "run_command",
   searchFiles: "search_files",
   inspectGit: "inspect_workspace_git",
+  gitReceiptInventory: "git_receipt_inventory",
   getWorkspaceContext: "get_workspace_context",
   startBackgroundTask: "start_background_task",
   getBackgroundTask: "get_background_task",

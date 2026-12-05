@@ -548,6 +548,32 @@ function registeredTools(server: McpServer): Record<string, RegisteredTool> {
 }
 
 describe("registerWorkspaceTools", () => {
+  it("returns aggregate receipt inventory only and never substitutes another capability", async () => {
+    const executor = new MockWorkspaceExecutor();
+    const inventory = jest.fn(async () => ({ state: "absent" as const, count: 0 as const }));
+    const server = new McpServer({ name: "test", version: "0.0.0" }, { capabilities: { tools: {} } });
+    registerWorkspaceTools(server, executor, {
+      includeTools: ["git_receipt_inventory"], securitySchemes: [{ type: "noauth" }],
+    });
+    const tool = registeredTools(server).git_receipt_inventory!;
+    const extra = { signal: new AbortController().signal };
+    expect(tool.annotations?.readOnlyHint).toBe(true);
+    expect((await tool.handler({ workspaceId: "ws" }, extra)).structuredContent)
+      .toEqual({ state: "unsupported" });
+    Object.assign(executor, { gitReceiptInventory: inventory });
+    expect((await tool.handler({ workspaceId: "ws" }, extra)).structuredContent)
+      .toEqual({ state: "absent", count: 0 });
+    expect((await tool.handler({ workspaceId: "ws", root: "other" }, extra)).isError).toBe(true);
+    expect(inventory).toHaveBeenCalledTimes(1);
+    Object.assign(executor, {
+      gitReceiptInventory: async () => ({ state: "absent", count: 0, key: "fixture-sensitive" }),
+    });
+    const invalid = await tool.handler({ workspaceId: "ws" }, extra);
+    expect(invalid.isError).toBe(true);
+    expect(JSON.stringify(invalid)).not.toContain("fixture-sensitive");
+    expect(executor.calls).toEqual([]);
+    await server.close();
+  });
   it("registers one release facade, keeps strict Oracle CAS, and never substitutes a shell tool",async()=>{
     const executor=new MockWorkspaceExecutor();
     const server=new McpServer({name:"test",version:"0.0.0"},{capabilities:{tools:{}}});
@@ -2159,8 +2185,8 @@ describe("registerSourceControlTools", () => {
       "github_issue_write",
     ]);
     expect(SOURCE_CONTROL_TOOL_NAMES).toHaveLength(29);
-    expect(WORKSPACE_TOOL_NAMES).toHaveLength(79);
-    expect(new Set(WORKSPACE_TOOL_NAMES).size).toBe(79);
+    expect(WORKSPACE_TOOL_NAMES).toHaveLength(80);
+    expect(new Set(WORKSPACE_TOOL_NAMES).size).toBe(80);
     expect(WORKSPACE_TOOL_NAMES).toContain("oracle_credential_service_provision");
     expect(WORKSPACE_TOOL_NAMES).toContain("oracle_admin");
     expect(WORKSPACE_TOOL_NAMES).toContain("remote_host_admin");
