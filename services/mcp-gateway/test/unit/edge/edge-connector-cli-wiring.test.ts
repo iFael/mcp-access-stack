@@ -9,6 +9,19 @@ describe("edge connector CLI wiring", () => {
     expect(source).toContain('event: "edge_connector_process_signal", signal, at: new Date().toISOString()');
   });
 
+  it("emits bounded startup phase timings before connector registration", () => {
+    const source = readFileSync(fileURLToPath(new URL("../../../src/edge-connector-cli.ts", import.meta.url)), "utf8");
+    const phases = ["entry", "memory-open", "local-agent-ready", "browser-probed", "loopback-listening", "update-recovered"];
+    let previous = -1;
+    for (const phase of phases) {
+      const offset = source.indexOf(`startupPhase("${phase}")`);
+      expect(offset).toBeGreaterThan(previous);
+      expect(offset).toBeLessThan(source.indexOf("await connector.run(controller.signal)"));
+      previous = offset;
+    }
+    expect(source).toContain('event: "edge_connector_startup_phase", phase, elapsedMs:');
+  });
+
   it("reuses repository, workspace and Browser Worker components on the remote runtime", () => {
     const sourcePath = fileURLToPath(new URL("../../../src/edge-connector-cli.ts", import.meta.url));
     const source = readFileSync(sourcePath, "utf8");
