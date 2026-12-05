@@ -11884,7 +11884,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only aggregate receipt counts for one authorized concrete workspace. No paths, receipt contents or keys. Absent, blocked, and unsupported are not interchangeable. This observation does not reserve, migrate or fence the store. Next: Use counts only for inventory; reconcile blocked or unsupported hosts before migration.",
+    "description": "Read-only aggregate receipt counts for one authorized concrete workspace. Set includeDiagnostic for a fixed reason when available. No paths, receipt contents or keys. Absent, blocked, and unsupported are not interchangeable. This observation does not reserve, migrate or fence the store. Next: Use counts only for inventory; reconcile blocked or unsupported hosts before migration.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -11892,6 +11892,9 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "$schema": "http://json-schema.org/draft-07/schema#",
       "additionalProperties": false,
       "properties": {
+        "includeDiagnostic": {
+          "type": "boolean"
+        },
         "workspaceId": {
           "minLength": 1,
           "type": "string"
@@ -11943,6 +11946,19 @@ export const EDGE_MCP_TOOL_MANIFEST = [
             "reconciliation_required"
           ],
           "type": "object"
+        },
+        "diagnostic": {
+          "enum": [
+            "layout_conflict",
+            "migration_incomplete",
+            "lease_present",
+            "unexpected_entry",
+            "inventory_limit",
+            "invalid_receipt",
+            "identity_mismatch",
+            "snapshot_changed"
+          ],
+          "type": "string"
         },
         "layout": {
           "enum": [
@@ -33688,15 +33704,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "dc962020903953ac1013e557e0714ebbbaffb41639841f77066133551b6ba554",
-  "serverVersion": "0.4.0-catalog.cdc9620209039.s4bc9bae3bd04",
+  "contractRevision": "688eb9b766b330298ee5ed5ff7d77409636cd9f3e0d147256e3c398840ad7a6b",
+  "serverVersion": "0.4.0-catalog.c688eb9b766b3.s4bc9bae3bd04",
   "toolCount": 147,
   "toolSetRevision": "4bc9bae3bd049a696bf215430c2cbb5b672a469d5004be9116d266a0de56b032"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.cdc9620209039.s4bc9bae3bd04"
+  "version": "0.4.0-catalog.c688eb9b766b3.s4bc9bae3bd04"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@jest/globals";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { InProcessWorkspaceExecutor } from "../../src/in-process-workspace-executor.js";
 import { LocalAgent } from "../../src/local-agent.js";
@@ -28,6 +29,16 @@ describe("typed workspace receipt inventory", () => {
       });
       await expect(executor.gitReceiptInventory({ workspaceId: "other" })).rejects.toMatchObject({
         code: "WORKSPACE_NOT_FOUND",
+      });
+      await mkdir(path.join(fixture.workspacePath, ".runtime-private", "source-control-receipts.migrating"), {
+        recursive: true,
+      });
+      expect(await executor.gitReceiptInventory(input)).toEqual({
+        state: "blocked", reason: "busy_or_inconsistent",
+      });
+      const withDiagnostic = { ...input, includeDiagnostic: true };
+      expect(await executor.gitReceiptInventory(withDiagnostic)).toEqual({
+        state: "blocked", reason: "busy_or_inconsistent", diagnostic: "migration_incomplete",
       });
       const withPath = { ...input, path: "../other" };
       await expect(executor.gitReceiptInventory(withPath)).rejects.toMatchObject({

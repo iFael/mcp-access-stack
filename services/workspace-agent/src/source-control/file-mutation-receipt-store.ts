@@ -23,6 +23,7 @@ import {
   markMutationReceiptReconciliationRequired,
   parseMutationReceipt,
   reserveMutationReceipt,
+  type GitReceiptInventoryDiagnostic,
   type MutationReceipt,
   type MutationReceiptIdentity,
   type MutationReceiptReservation,
@@ -136,11 +137,11 @@ async function canonicalCreationPath(target: string): Promise<string> {
   }
 }
 
-async function assertDirectory(directory: string): Promise<boolean> {
+async function assertDirectory(directory: string, conflict: () => Error = migrationConflict): Promise<boolean> {
   const entry = await entryStat(directory);
   if (entry === undefined) return false;
-  if (!entry.isDirectory() || entry.isSymbolicLink()) throw migrationConflict();
-  if (comparablePath(await realpath(directory)) !== comparablePath(directory)) throw migrationConflict();
+  if (!entry.isDirectory() || entry.isSymbolicLink()) throw conflict();
+  if (comparablePath(await realpath(directory)) !== comparablePath(directory)) throw conflict();
   return true;
 }
 
@@ -246,7 +247,7 @@ const nodeFileOperations: MutationReceiptFileOperations = {
 
 export type MutationReceiptInventory =
   | { state: "absent"; count: 0 }
-  | { state: "blocked"; reason: "busy_or_inconsistent" | "inaccessible" }
+  | { state: "blocked"; reason: "busy_or_inconsistent" | "inaccessible"; diagnostic?: GitReceiptInventoryDiagnostic }
   | { state: "ready"; layout: "legacy" | "external"; count: number; digest: string;
       counts: Record<MutationReceipt["state"], number> };
 
@@ -255,14 +256,25 @@ const INVENTORY_MAX_BYTES = 512 * 1024;
 const INVENTORY_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 const RECEIPT_FILE = /^[a-f0-9]{64}\.json$/u;
 
+class ReceiptInventoryBlocked extends Error {
+  constructor(readonly diagnostic: GitReceiptInventoryDiagnostic) {
+    super(diagnostic);
+  }
+}
+
+function assertInventoryDirectory(directory: string): Promise<boolean> {
+  return assertDirectory(directory, () => new ReceiptInventoryBlocked("layout_conflict"));
+}
+
 async function inventoryNames(directory: string, allowMarker = false): Promise<string[]> {
-  if (!(await assertDirectory(directory))) throw migrationConflict();
+  if (!(await assertInventoryDirectory(directory))) throw new ReceiptInventoryBlocked("snapshot_changed");
   const dir = await opendir(directory);
   const names: string[] = [];
   for await (const child of dir) {
-    if (!child.isFile() || child.isSymbolicLink()) throw migrationConflict();
+    if (!child.isFile() || child.isSymbolicLink()) throw new ReceiptInventoryBlocked("unexpected_entry");
     if (allowMarker && child.name === EXTERNAL_RECEIPTS_MARKER) continue;
-    if (!RECEIPT_FILE.test(child.name) || names.length >= INVENTORY_MAX_FILES) throw migrationConflict();
+    if (!RECEIPT_FILE.test(child.name)) throw new ReceiptInventoryBlocked("unexpected_entry");
+    if (names.length >= INVENTORY_MAX_FILES) throw new ReceiptInventoryBlocked("inventory_limit");
     names.push(child.name);
   }
   return names.sort();
@@ -270,14 +282,18 @@ async function inventoryNames(directory: string, allowMarker = false): Promise<s
 
 async function boundedReceiptForInventory(filename: string, budget: number): Promise<Buffer> {
   const before = await lstat(filename, { bigint: true });
-  if (!before.isFile() || before.nlink !== 1n || before.size < 1n ||
-      before.size > BigInt(Math.min(INVENTORY_MAX_BYTES, budget))) throw migrationConflict();
+  if (!before.isFile() || before.nlink !== 1n || before.size < 1n) {
+    throw new ReceiptInventoryBlocked("unexpected_entry");
+  }
+  if (before.size > BigInt(Math.min(INVENTORY_MAX_BYTES, budget))) {
+    throw new ReceiptInventoryBlocked("inventory_limit");
+  }
   const same = (current: typeof before) => current.isFile() && current.nlink === 1n &&
     current.dev === before.dev && current.ino === before.ino && current.size === before.size &&
     current.mtimeNs === before.mtimeNs && current.ctimeNs === before.ctimeNs;
   const handle = await open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    if (!same(await handle.stat({ bigint: true }))) throw migrationConflict();
+    if (!same(await handle.stat({ bigint: true }))) throw new ReceiptInventoryBlocked("snapshot_changed");
     const bytes = Buffer.alloc(Number(before.size) + 1);
     let length = 0;
     while (length < bytes.length) {
@@ -286,7 +302,7 @@ async function boundedReceiptForInventory(filename: string, budget: number): Pro
       length += bytesRead;
     }
     if (length !== Number(before.size) || !same(await handle.stat({ bigint: true })) ||
-        !same(await lstat(filename, { bigint: true }))) throw migrationConflict();
+        !same(await lstat(filename, { bigint: true }))) throw new ReceiptInventoryBlocked("snapshot_changed");
     return bytes.subarray(0, length);
   } finally {
     await handle.close();
@@ -371,7 +387,7 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
       const stateRoot = path.resolve(this.options.stateRoot ?? getDataDirectory());
       const canonicalState = await canonicalCreationPath(stateRoot);
       if (!this.options.aggregate && (isContained(workspaceRoot, stateRoot) ||
-          isContained(workspaceRoot, canonicalState))) throw migrationConflict();
+          isContained(workspaceRoot, canonicalState))) throw new ReceiptInventoryBlocked("layout_conflict");
       const privateRoot = path.join(canonicalState, ".runtime-private");
       const externalParent = path.join(privateRoot, "source-control-receipt-state");
       const namespace = receiptDigest(JSON.stringify([this.options.workspaceId, comparablePath(workspaceRoot)]));
@@ -380,28 +396,34 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
       const legacy = path.join(legacyParent, "source-control-receipts");
 
       const layout = async () => {
-        const legacyExists = await assertDirectory(legacyParent) && await assertDirectory(legacy);
-        if (await entryStat(legacy + ".migrating")) throw migrationConflict();
-        const externalExists = await assertDirectory(privateRoot) &&
-          await assertDirectory(externalParent) && await assertDirectory(external);
+        const legacyExists = await assertInventoryDirectory(legacyParent) && await assertInventoryDirectory(legacy);
+        if (await entryStat(legacy + ".migrating")) throw new ReceiptInventoryBlocked("migration_incomplete");
+        const externalExists = await assertInventoryDirectory(privateRoot) &&
+          await assertInventoryDirectory(externalParent) && await assertInventoryDirectory(external);
         if (externalExists && (await entryStat(path.join(external, ".receipt.lock")) ||
-            await entryStat(path.join(external, ".receipt.lock.recovery.lock")))) throw migrationConflict();
+            await entryStat(path.join(external, ".receipt.lock.recovery.lock")))) {
+          throw new ReceiptInventoryBlocked("lease_present");
+        }
         const markerFile = path.join(external, EXTERNAL_RECEIPTS_MARKER);
         const marker = externalExists && await entryStat(markerFile) !== undefined;
         if (marker) {
           const markerBytes = await boundedReceiptForInventory(markerFile, 2);
-          if (markerBytes.toString("utf8") !== "1\n" || legacyExists) throw migrationConflict();
+          if (markerBytes.toString("utf8") !== "1\n" || legacyExists) {
+            throw new ReceiptInventoryBlocked("layout_conflict");
+          }
           return "external" as const;
         }
         // During the compatibility release an empty external namespace can
         // coexist with legacy; any files without a marker make it ambiguous.
-        if (externalExists && (await inventoryNames(external)).length !== 0) throw migrationConflict();
+        if (externalExists && (await inventoryNames(external)).length !== 0) {
+          throw new ReceiptInventoryBlocked("layout_conflict");
+        }
         return legacyExists ? "legacy" as const : "absent" as const;
       };
 
       const mode = await layout();
       if (mode === "absent") {
-        if (await layout() !== mode) throw migrationConflict();
+        if (await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
         return { state: "absent", count: 0 };
       }
       const dir = mode === "external" ? external : legacy;
@@ -415,22 +437,29 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
           budget -= content.length;
           let receipt: MutationReceipt;
           try { receipt = parseMutationReceipt(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(content)) as unknown); }
-          catch { throw migrationConflict(); }
+          catch { throw new ReceiptInventoryBlocked("invalid_receipt"); }
           if (receipt.identity.workspaceId !== this.options.workspaceId ||
-              name !== receiptDigest(receipt.identity.idempotencyKey) + ".json") throw migrationConflict();
+              name !== receiptDigest(receipt.identity.idempotencyKey) + ".json") {
+            throw new ReceiptInventoryBlocked("identity_mismatch");
+          }
           counts[receipt.state]++;
           hashes.push(name + ":" + createHash("sha256").update(content).digest("hex"));
         }
-        if (JSON.stringify(names) !== JSON.stringify(await inventoryNames(dir, mode === "external"))) throw migrationConflict();
+        if (JSON.stringify(names) !== JSON.stringify(await inventoryNames(dir, mode === "external"))) {
+          throw new ReceiptInventoryBlocked("snapshot_changed");
+        }
         return { count: names.length, counts, digest: receiptDigest(JSON.stringify([namespace, hashes])) };
       };
 
       const first = await scan();
-      if (await layout() !== mode) throw migrationConflict();
+      if (await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
       const second = await scan();
-      if (first.digest !== second.digest || await layout() !== mode) throw migrationConflict();
+      if (first.digest !== second.digest || await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
       return { state: "ready", layout: mode, ...second };
     } catch (error) {
+      if (error instanceof ReceiptInventoryBlocked) {
+        return { state: "blocked", reason: "busy_or_inconsistent", diagnostic: error.diagnostic };
+      }
       const errno = (error as NodeJS.ErrnoException)?.code;
       return { state: "blocked", reason: errno === "EACCES" || errno === "EPERM" || errno === "EIO" ?
         "inaccessible" : "busy_or_inconsistent" };

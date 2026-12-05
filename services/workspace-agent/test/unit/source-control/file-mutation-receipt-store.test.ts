@@ -401,7 +401,9 @@ describe("read-only mutation receipt inventory", () => {
     expect(await storeFor().inventory()).toMatchObject({state:"ready",layout:"legacy",count:1});
     expect(await readdir(dir)).toEqual([]);
     await rename(legacyDirectory(), legacyDirectory() + ".migrating");
-    expect(await storeFor().inventory()).toMatchObject({state:"blocked"});
+    expect(await storeFor().inventory()).toEqual({
+      state: "blocked", reason: "busy_or_inconsistent", diagnostic: "migration_incomplete",
+    });
     expect(await readdir(dir)).toEqual([]);
   });
 
@@ -411,17 +413,23 @@ describe("read-only mutation receipt inventory", () => {
     const dir = await receiptDirectory();
     const lock = path.join(dir, ".receipt.lock");
     await new CampaignRunLease().run(lock, async () => {
-      expect(await store.inventory()).toEqual({state:"blocked",reason:"busy_or_inconsistent"});
+      expect(await store.inventory()).toEqual({
+        state: "blocked", reason: "busy_or_inconsistent", diagnostic: "lease_present",
+      });
       expect(await readTextOrUndefined(lock)).toBeDefined();
     });
     const file = path.join(dir, receiptName());
     const original = await readFile(file, "utf8");
     await writeFile(file, "{");
-    expect(await store.inventory()).toMatchObject({state:"blocked"});
+    expect(await store.inventory()).toEqual({
+      state: "blocked", reason: "busy_or_inconsistent", diagnostic: "invalid_receipt",
+    });
     expect(await readFile(file, "utf8")).toBe("{");
     await writeFile(file, original);
     expect(await store.inventory()).toMatchObject({state:"ready",count:1});
     await writeFile(file, original.replace('"workspaceId":"repo"', '"workspaceId":"wrong"'));
-    expect(await store.inventory()).toMatchObject({state:"blocked"});
+    expect(await store.inventory()).toEqual({
+      state: "blocked", reason: "busy_or_inconsistent", diagnostic: "identity_mismatch",
+    });
   });
 });
