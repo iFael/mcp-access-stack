@@ -58,6 +58,9 @@ export function projectUpdateJournal({source,binding,record}) {
   const identity={ownerId:binding.ownerId,repositoryId:binding.repositoryId,materializationId:binding.materializationId};
   // Missing legacy owner binding or uncertainty in a live gate fails closed.
   // Approval tokens and host cutover receipt filesystem paths are not portable.
+  if(source==="oracle" && binding.oracleWorkspaceId!==undefined && record.workspaceId!==binding.oracleWorkspaceId) {
+    invalid("MIGRATION_WORKSPACE_BINDING_MISMATCH");
+  }
   if(source==="oracle" && record.ownerScope!==undefined && record.ownerScope!==binding.oracleOwnerScope) {
     invalid("MIGRATION_OWNER_BINDING_MISMATCH");
   }

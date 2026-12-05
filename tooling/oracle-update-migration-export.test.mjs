@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportUpdateJournal } from "./oracle-update-migration-export.mjs";
+import { createJournalBindingResolver } from "./oracle-update-migration-binding.mjs";
 import { openMigrationStaging } from "./oracle-update-migration-staging.mjs";
 
 const id=n=>"upd_00000000-0000-4000-8000-"+String(n).padStart(12,"0");
@@ -88,4 +89,25 @@ test("fails closed for a transient save, oversized record and linked record",asy
   await symlink(f.file("windows",1),f.file("oracle",1));
   await assert.rejects(()=>f.run("oracle"),/MIGRATION_UNEXPECTED_SOURCE_ENTRY/u);
  }
+});
+
+test("binds snapshots to explicit host, materialization, owner and workspace evidence",async t=>{
+ const f=await fixture(t);
+ const entry={updateId:id(1),ownerId:"owner",repositoryId:"repo",oracleHostId:"host-primary",
+  oracleWorkspaceId:"oracle-ws",oracleOwnerScope:"scope",windowsHostId:"win-primary",windowsWorkspaceId:"windows-ws",
+  targetMaterializationId:"stable-installation-id",verifiedHistoricalScope:true};
+ const context={source:"oracle",hostId:"host-primary",workspaceId:"oracle-ws",ownerId:"owner",repositoryId:"repo"};
+ const windows={...context,source:"windows",hostId:"win-primary",workspaceId:"windows-ws"};
+ await f.save("oracle",oracle(1,{workspaceId:"oracle-ws"}));
+ await f.save("windows",win(1));
+ const source=createJournalBindingResolver(context,[entry]);
+ const a=await f.run("oracle",source), b=await f.run("windows",createJournalBindingResolver(windows,[entry]));
+ assert.equal(a.records[0].materializationId,b.records[0].materializationId);
+ assert.equal(a.records[0].ownerId,"owner");
+ assert.equal(source({source:"windows",updateId:id(1)}),undefined);
+ assert.throws(()=>createJournalBindingResolver(windows,[{...entry,windowsHostId:"unrelated-companion"}]),/MIGRATION_HOST_BINDING_MISMATCH/u);
+ assert.throws(()=>createJournalBindingResolver(context,[{...entry,verifiedHistoricalScope:false}]),/MIGRATION_INVALID_BINDING_INVENTORY/u);
+ assert.throws(()=>createJournalBindingResolver(context,[entry,{...entry,targetMaterializationId:"ambiguous"}]),/MIGRATION_INVALID_BINDING_INVENTORY/u);
+ await f.save("oracle",oracle(1,{workspaceId:"other-workspace"}));
+ await assert.rejects(()=>f.run("oracle",source),/MIGRATION_WORKSPACE_BINDING_MISMATCH/u);
 });
