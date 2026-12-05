@@ -31,6 +31,7 @@ import {
   getWorkspaceContextResultSchema,
   gitReceiptInventoryInputSchema,
   gitReceiptInventoryResultSchema,
+  gitReceiptInventoryMcpOutputSchema,
   inspectGitInputSchema,
   inspectGitResultSchema,
   listFilesInputSchema,
@@ -2768,7 +2769,7 @@ export function registerWorkspaceTools(
       title: "Count Git mutation receipts",
       description: "Read-only aggregate receipt counts for one authorized concrete workspace. No paths, receipt contents or keys. Absent, blocked, and unsupported are not interchangeable. This observation does not reserve, migrate or fence the store.",
       inputSchema: gitReceiptInventoryInputSchema,
-      outputSchema: gitReceiptInventoryResultSchema,
+      outputSchema: gitReceiptInventoryMcpOutputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       _meta: meta,
     }, async (input, extra) => {
