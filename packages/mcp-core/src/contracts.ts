@@ -631,28 +631,39 @@ export type GitDiffMode = z.infer<typeof gitDiffModeSchema>;
 const receiptInventoryCount = z.number().int().min(0).max(10_000);
 export const gitReceiptInventoryInputSchema = z.object({ workspaceId: workspaceIdSchema }).strict();
 export type GitReceiptInventoryInput = z.infer<typeof gitReceiptInventoryInputSchema>;
+const receiptInventoryReason = z.enum(["busy_or_inconsistent", "inaccessible"]);
+const receiptInventoryLayout = z.enum(["legacy", "external"]);
+const receiptInventoryCounts = z.strictObject({
+  reserved: receiptInventoryCount,
+  executing: receiptInventoryCount,
+  completed: receiptInventoryCount,
+  reconciliation_required: receiptInventoryCount,
+});
 export const gitReceiptInventoryResultSchema = z.discriminatedUnion("state", [
-  z.object({ state: z.literal("absent"), count: z.literal(0) }).strict(),
-  z.object({ state: z.literal("unsupported") }).strict(),
-  z.object({
-    state: z.literal("blocked"),
-    reason: z.enum(["busy_or_inconsistent", "inaccessible"]),
-  }).strict(),
-  z.object({
+  z.strictObject({ state: z.literal("absent"), count: z.literal(0) }),
+  z.strictObject({ state: z.literal("unsupported") }),
+  z.strictObject({ state: z.literal("blocked"), reason: receiptInventoryReason }),
+  z.strictObject({
     state: z.literal("ready"),
-    layout: z.enum(["legacy", "external"]),
+    layout: receiptInventoryLayout,
     count: receiptInventoryCount,
-    counts: z.object({
-      reserved: receiptInventoryCount,
-      executing: receiptInventoryCount,
-      completed: receiptInventoryCount,
-      reconciliation_required: receiptInventoryCount,
-    }).strict(),
-  }).strict(),
+    counts: receiptInventoryCounts,
+  }),
 ]).refine((value) => value.state !== "ready" ||
   Object.values(value.counts).reduce((sum, count) => sum + count, 0) === value.count,
   "Receipt totals must match the inventory count.");
 export type GitReceiptInventoryResult = z.infer<typeof gitReceiptInventoryResultSchema>;
+
+// The MCP SDK publishes output schemas with an object root. Keep the strict
+// state-specific contract for execution and use the same validator here.
+export const gitReceiptInventoryMcpOutputSchema = z.strictObject({
+  state: z.enum(["absent", "unsupported", "blocked", "ready"]),
+  reason: receiptInventoryReason.optional(),
+  layout: receiptInventoryLayout.optional(),
+  count: receiptInventoryCount.optional(),
+  counts: receiptInventoryCounts.optional(),
+}).refine((value) => gitReceiptInventoryResultSchema.safeParse(value).success,
+  "Receipt inventory must match its state.");
 
 export const inspectGitInputSchema = z
   .object({
