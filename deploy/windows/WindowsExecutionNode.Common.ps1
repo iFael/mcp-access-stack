@@ -645,7 +645,8 @@ function Assert-McpWindowsExecutionNodePointer {
 function Enter-McpWindowsExecutionNodeOperationMutex {
     param(
         [Parameter(Mandatory = $true)][string]$InstallationRoot,
-        [ValidateRange(0, 60000)][int]$TimeoutMs = 0
+        [ValidateRange(0, 60000)][int]$TimeoutMs = 0,
+        [switch]$TryAcquire
     )
 
     $resolvedRoot = [IO.Path]::GetFullPath($InstallationRoot).TrimEnd('\', '/').ToLowerInvariant()
@@ -669,6 +670,10 @@ function Enter-McpWindowsExecutionNodeOperationMutex {
             $acquired = $true
         }
         if (-not $acquired) {
+            if ($TryAcquire) {
+                $mutex.Dispose()
+                return $null
+            }
             throw 'Another execution-node lifecycle operation is already active.'
         }
         return $mutex

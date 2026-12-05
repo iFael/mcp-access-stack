@@ -82,6 +82,10 @@ if ($currentReleaseId -eq $expectedReleaseId) {
     return
 }
 
+# A queued update must not replace a candidate staged for another objective.
+if ($null -ne $currentState.candidate -and [string]$currentState.candidate.releaseId -ne $expectedReleaseId) {
+    throw 'MCP V3 local updater cannot replace a different staged candidate.'
+}
 $targetReleaseRoot = Join-Path $installation ("releases\$expectedReleaseId")
 
 # prepare_release already staged and hashed this candidate: promote goes
