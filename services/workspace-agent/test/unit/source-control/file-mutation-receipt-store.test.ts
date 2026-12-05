@@ -23,6 +23,7 @@ import {
 } from "../../../src/source-control/file-mutation-receipt-store.js";
 
 import { git, initializeGitRepository } from "../../support/helpers.js";
+import { CampaignRunLease } from "../../../src/campaign/campaign-run-lease.js";
 
 let baseRoot = "";
 let workspaceRoot = "";
@@ -179,6 +180,33 @@ describe("FileMutationReceiptStore", () => {
     expect(git(workspaceRoot, ["status", "--porcelain"]).trim()).toBe("?? unrelated.txt");
   });
 
+  it("distinguishes a live cross-process receipt lease from a migration conflict", async () => {
+    const store = storeFor();
+    await store.get(identity().idempotencyKey);
+    const lock = path.join(await receiptDirectory(), ".receipt.lock");
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const active = new CampaignRunLease().run(lock, async () => {
+      entered();
+      await hold;
+    });
+    await started;
+    try {
+      const original = await readFile(lock, "utf8");
+      await expect(store.reserve(identity())).rejects.toMatchObject({
+        code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
+        details: { reason: "receipt_lease_unavailable", retryable: true },
+      });
+      expect(await readFile(lock, "utf8")).toBe(original);
+    } finally {
+      release();
+      await active;
+    }
+    expect(await store.reserve(identity())).toMatchObject({ disposition: "execute" });
+  });
+
   it("fails closed on a conflicting legacy receipt and preserves both copies", async () => {
     const expected = identity();
     await storeFor().reserve(expected);
@@ -190,6 +218,9 @@ describe("FileMutationReceiptStore", () => {
     const originalContent = await readFile(original, "utf8");
     await expect(storeFor().get(expected.idempotencyKey)).rejects.toMatchObject({
       code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
+    });
+    await expect(storeFor().get(expected.idempotencyKey)).rejects.toMatchObject({
+      details: { reason: "receipt_store_conflict", retryable: false },
     });
     expect(await readFile(original, "utf8")).toBe(originalContent);
     expect(await readTextOrUndefined(path.join(legacy, receiptName()))).toBeDefined();

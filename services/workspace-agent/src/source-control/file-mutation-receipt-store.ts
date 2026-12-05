@@ -57,10 +57,21 @@ const receiptQueues = new Map<string, Promise<unknown>>();
 const receiptLease = new CampaignRunLease();
 
 async function withReceiptLease<T>(lockPath: string, task: () => Promise<T>): Promise<T> {
+  let entered = false;
   try {
-    return await receiptLease.run(lockPath, task);
+    return await receiptLease.run(lockPath, () => {
+      entered = true;
+      return task();
+    });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw migrationConflict();
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      // Only acquisition failure is retryable. An error after the callback
+      // entered may follow a durable receipt transition; never hide it.
+      if (!entered) throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED",
+        "The source-control receipt lease is unavailable; retry acquisition without bypassing the lease.",
+        { details: { reason: "receipt_lease_unavailable", retryable: true } });
+      throw migrationConflict();
+    }
     throw error;
   }
 }
@@ -94,7 +105,8 @@ function comparablePath(value: string): string {
 
 function migrationConflict(): AppError {
   return new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED",
-    "The source-control receipt store is locked or cannot be safely reconciled; explicit reconciliation is required.");
+    "The source-control receipt store cannot be safely reconciled; explicit reconciliation is required.",
+    { details: { reason: "receipt_store_conflict", retryable: false } });
 }
 
 async function entryStat(filePath: string) {
