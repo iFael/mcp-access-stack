@@ -91,7 +91,58 @@ export function createLocalAgentMcpUpdatePort(agent: () => LocalAgent, callbacks
 }
 
 /** prepare_release and promote_release in one workspace of the current LocalAgent, as an agent would call them. */
-export function createLocalAgentReleasePort(agent: () => LocalAgent, workspaceId: string): ReleaseInstallPort {
+export function createLocalAgentReleasePort(agent: () => LocalAgent, workspaceId: string, platform = process.platform): ReleaseInstallPort {
+  const local = platform === "win32";
+  const unknown = (message: string) => new AppError("EXECUTION_OUTCOME_UNKNOWN", message);
+  const boundedJson = async (file: string): Promise<Record<string, unknown> | null> => {
+    let info;
+    try { info = await lstat(file); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+    if (!info.isFile() || info.size > 65_536) throw unknown("Cutover evidence is not a bounded regular file.");
+    let value: unknown;
+    try { value = JSON.parse(await readFile(file, "utf8")); }
+    catch { throw unknown("Cutover evidence is not readable JSON."); }
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw unknown("Cutover evidence is invalid.");
+    return value as Record<string, unknown>;
+  };
+  const observe = async (receipt: CutoverReceipt) => {
+    if ((!local && workspaceId !== WORKSPACE_ID) ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(receipt.requestId)) {
+      throw unknown("Invalid cutover receipt identity.");
+    }
+    const installed = await agent().getReleaseState({ workspaceId });
+    if (path.resolve(installed.installationRoot) !== path.resolve(receipt.installationRoot)) {
+      throw unknown("Cutover installation root changed since handoff.");
+    }
+    const stateRoot = local
+      ? path.resolve(process.env.MCP_V3_STATE_ROOT?.trim() || path.dirname(installed.installationRoot))
+      : path.resolve(installed.installationRoot, "state");
+    const operationId = receipt.requestId.replaceAll("-", "");
+    const expectedPath = local
+      ? path.join(stateRoot, "updates", `result-${operationId}.json`)
+      : path.join(stateRoot, "linux-cutover-runs", receipt.requestId, "result.json");
+    if (path.resolve(receipt.resultPath) !== expectedPath) throw unknown("Cutover result path does not match its handoff.");
+    const result = await boundedJson(expectedPath);
+    if (result === null) return null;
+    if (local) {
+      if (result.version !== 1 || result.operationId !== operationId || result.tag !== `v${receipt.releaseId}` ||
+          !["running", "succeeded", "failed"].includes(String(result.status))) throw unknown("Windows cutover receipt is invalid.");
+      if (result.status === "running") return null;
+      // The request remains the ownership fence until the updater has finished.
+      const pending = await boundedJson(path.join(stateRoot, "update-request.v1.json"));
+      if (pending?.operationId === operationId) return null;
+      return { installed, result, status: result.status === "succeeded" ? "passed" as const : "failed" as const,
+        request: null, pending: pending !== null };
+    }
+    if (result.schemaVersion !== 1 || result.requestId !== receipt.requestId || result.releaseId !== receipt.releaseId ||
+        (result.status !== "passed" && result.status !== "failed")) throw unknown("Oracle cutover terminal receipt is invalid.");
+    return { installed, result, status: result.status === "passed" ? "passed" as const : "failed" as const,
+      request: path.join(path.dirname(expectedPath), "request.json"), pending: false };
+  };
+
   const confirmation = (value: { confirmationId?: string | undefined; reasons?: string[] | undefined; expiresAt?: string | undefined }) => {
     if (value.confirmationId === undefined) throw new AppError("INTERNAL_ERROR", "A confirmation without a confirmationId.");
     return { status: "confirmation_required" as const, confirmationId: value.confirmationId, reasons: value.reasons ?? [], expiresAt: value.expiresAt ?? "" };
@@ -121,40 +172,23 @@ export function createLocalAgentReleasePort(agent: () => LocalAgent, workspaceId
         releaseId: result.releaseId, requestId: result.requestId,
         installationRoot: result.installationRoot, resultPath: result.resultPath,
       };
-      return { status: "handover_started", ...(workspaceId === WORKSPACE_ID ? { cutoverReceipt } : {}) };
+      return { status: "handover_started", ...(workspaceId === WORKSPACE_ID || local ? { cutoverReceipt } : {}) };
     },
-    cutoverStatus: async (receipt) => {
-      if (workspaceId !== WORKSPACE_ID ||
-          !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(receipt.requestId)) {
-        throw new AppError("EXECUTION_OUTCOME_UNKNOWN", "Invalid Oracle cutover receipt identity.");
-      }
-      const installed = await agent().getReleaseState({ workspaceId });
-      if (path.resolve(installed.installationRoot) !== path.resolve(receipt.installationRoot)) {
-        throw new AppError("EXECUTION_OUTCOME_UNKNOWN", "Oracle cutover installation root changed since handoff.");
-      }
-      const expectedPath = path.resolve(receipt.installationRoot, "state", "linux-cutover-runs", receipt.requestId, "result.json");
-      if (path.resolve(receipt.resultPath) !== expectedPath) {
-        throw new AppError("EXECUTION_OUTCOME_UNKNOWN", "Oracle cutover result path does not match its handoff.");
-      }
-      let info;
-      try { info = await lstat(expectedPath); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-        throw error;
-      }
-      if (!info.isFile() || info.size > 65_536) {
-        throw new AppError("EXECUTION_OUTCOME_UNKNOWN", "Oracle cutover result is not a bounded regular file.");
-      }
-      let result: unknown;
-      try { result = JSON.parse(await readFile(expectedPath, "utf8")); }
-      catch { throw new AppError("EXECUTION_OUTCOME_UNKNOWN", "Oracle cutover result is not readable JSON."); }
-      if (!result || typeof result !== "object" || !("schemaVersion" in result) || result.schemaVersion !== 1 ||
-          !("requestId" in result) ||
-          result.requestId !== receipt.requestId || !("releaseId" in result) || result.releaseId !== receipt.releaseId ||
-          !("status" in result) || (result.status !== "passed" && result.status !== "failed")) {
-        throw new AppError("EXECUTION_OUTCOME_UNKNOWN", "Oracle cutover terminal receipt is invalid.");
-      }
-      return result.status;
+    requiresCutoverReceipt: workspaceId === WORKSPACE_ID || local,
+    cutoverStatus: async (receipt) => (await observe(receipt))?.status ?? null,
+    canRetryCutover: async (receipt, activeBefore) => {
+      const observed = await observe(receipt);
+      if (!observed || observed.status !== "failed" || observed.pending || observed.result.recoveryVerified !== true ||
+          typeof observed.result.completedAt !== "string" || !Number.isFinite(Date.parse(observed.result.completedAt))) return false;
+      const { state, stateSha256 } = observed.installed;
+      if (!stateSha256 || !/^[a-f0-9]{64}$/u.test(stateSha256) || state.active?.releaseId !== activeBefore ||
+          state.candidate?.releaseId !== receipt.releaseId) return false;
+      if (local) return observed.result.beforeStateSha256 === stateSha256 &&
+        observed.result.activeBefore === activeBefore && observed.result.candidateManifestSha256 === state.candidate.manifestSha256;
+      const request = await boundedJson(observed.request!);
+      return request !== null && request.schemaVersion === 1 && request.requestId === receipt.requestId &&
+        request.releaseId === receipt.releaseId && request.installationRoot === receipt.installationRoot &&
+        request.expectedStateSha256 === stateSha256 && request.candidateManifestSha256 === state.candidate.manifestSha256;
     },
   };
 }
