@@ -65,6 +65,8 @@ export interface ReleaseInstallPort {
   requiresCutoverReceipt?: boolean;
   /** Read-only terminal result for the same cutover, when its receipt is known. */
   cutoverStatus?(receipt: CutoverReceipt): Promise<"passed" | "failed" | null>;
+  /** Sanitized native terminal diagnostic for the exact same receipt. */
+  cutoverFailureSummary?(receipt: CutoverReceipt): Promise<string | null>;
   /** Native proof that the terminal failed attempt restored the exact staged state. */
   canRetryCutover?(receipt: CutoverReceipt, activeBefore: string): Promise<boolean>;
 }
@@ -171,7 +173,9 @@ export async function promoteOnce(context: ReleaseInstallContext, releaseId: str
           retry = true;
           return true;
         }
-        throw new StopUpdate("CUTOVER_FAILED", `Cutover broker ${receipt.requestId} reported failed.`);
+        // Supplemental diagnostics cannot replace an already known terminal result.
+        const summary = await port.cutoverFailureSummary?.(receipt).catch(() => null);
+        throw new StopUpdate("CUTOVER_FAILED", `Cutover broker ${receipt.requestId} reported failed.${summary ? ` ${summary}` : ""}`);
       }
       // An active pointer can appear before the broker's final health gate.
       // Legacy handoffs without receipts still use the original state reconciliation.

@@ -9,11 +9,13 @@ param(
     [string]$Tag,
 
     [switch]$Execute,
-    [switch]$AllowUnsignedDevelopment
+    [switch]$AllowUnsignedDevelopment,
+    [ref]$DiagnosticStage
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($null -ne $DiagnosticStage) { $DiagnosticStage.Value = 'local-update-preflight' }
 
 if (-not $Execute) {
     throw 'MCP V3 local update is intentionally gated. Re-run with -Execute.'
@@ -95,6 +97,7 @@ $alreadyStaged = $null -ne $currentState.candidate -and
     [string]$currentState.candidate.releaseId -eq $expectedReleaseId -and
     (Test-Path -LiteralPath $targetReleaseRoot -PathType Container)
 if (-not $alreadyStaged) {
+    if ($null -ne $DiagnosticStage) { $DiagnosticStage.Value = 'local-prepare' }
     $genericUpdater = Join-Path $PSScriptRoot 'Update-McpAccessStack.ps1'
     Assert-McpPublicFile -Path $genericUpdater -AllowUnsignedDevelopment:$AllowUnsignedDevelopment
 
@@ -103,6 +106,7 @@ if (-not $alreadyStaged) {
         throw 'MCP V3 local updater did not prepare the expected signed release.'
     }
 }
+if ($null -ne $DiagnosticStage) { $DiagnosticStage.Value = 'local-cutover' }
 $switchScript = Join-Path $targetReleaseRoot 'deploy\windows\Invoke-McpV3LocalReleaseSwitch.ps1'
 Assert-McpPublicFile -Path $switchScript -AllowUnsignedDevelopment:$AllowUnsignedDevelopment
 

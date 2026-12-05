@@ -47,6 +47,33 @@ interface ReleaseBackgroundTaskManager {
   hasActiveTasksForWorkspace?: BackgroundTaskManager["hasActiveTasksForWorkspace"];
 }
 
+// Translate only fixed native preflight refusals. Shell output may contain
+// private paths or credentials; no raw text is returned to an agent.
+function bootstrapFailure(execution: RunCommandResult, local: boolean): string {
+  const diagnostics: ReadonlyArray<readonly [string, string]> = local ? [
+    ["An MCP V3 local update request is already pending.", "UPDATE_REQUEST_PENDING"],
+    ["The MCP V3 local updater task is already running.", "UPDATER_RUNNING"],
+    ["MCP V3 updater task is missing:", "UPDATER_TASK_MISSING"],
+    ["Refusing to use MCP V3 updater task owned by another user:", "UPDATER_OWNER_MISMATCH"],
+    ["MCP V3 updater task is disabled,", "UPDATER_TASK_DISABLED"],
+    ["MCP V3 updater task predates update request pickup:", "UPDATER_TASK_OUTDATED"],
+    ["The MCP V3 local updater must disallow multiple instances.", "UPDATER_CONCURRENCY_UNSAFE"],
+    ["The MCP V3 local updater task is not available for request pickup.", "UPDATER_UNAVAILABLE"],
+  ] : [
+    ["mcp-linux-cutover: Another Oracle lifecycle operation is active.", "LIFECYCLE_BUSY"],
+    ["mcp-linux-cutover: Release retention or archive requires reconciliation.", "RETENTION_RECONCILIATION_REQUIRED"],
+    ["mcp-linux-cutover: An Oracle cutover for this release has no terminal receipt.", "CUTOVER_RECONCILIATION_REQUIRED"],
+    ["mcp-linux-cutover: An Oracle cutover for this release has an invalid terminal receipt.", "CUTOVER_RECONCILIATION_REQUIRED"],
+    ["mcp-linux-cutover: Cutover candidate does not match expected release.", "CANDIDATE_MISMATCH"],
+    ["mcp-linux-cutover: Candidate Linux release manifest hash mismatch.", "CANDIDATE_MANIFEST_MISMATCH"],
+    ["mcp-linux-cutover: Archived release identity cannot be staged or promoted again.", "CANDIDATE_ARCHIVED"],
+  ];
+  const stderr = execution.status === "executed" ? execution.stderr.slice(-32_768) : "";
+  const matched = diagnostics.filter(([message]) => stderr.includes(message));
+  const code = matched.length === 1 ? matched[0]![1] : "unknown";
+  return `${local ? "Local release handoff" : "Release cutover"} bootstrap did not complete successfully. stage=handoff-bootstrap; failureCode=${code}`;
+}
+
 const PREPARE_TIMEOUT_MS = 30 * 60 * 1_000;
 const PROMOTE_TIMEOUT_MS = 60_000;
 
@@ -392,7 +419,7 @@ export class ReleaseLifecycleService {
       if (execution.status !== "executed" || execution.exitCode !== 0) {
         throw new AppError(
           "SHELL_FAILED",
-          "Local release handoff bootstrap did not complete successfully.",
+          bootstrapFailure(execution, true),
         );
       }
       const handoff = parseLastJsonObject(
@@ -488,7 +515,7 @@ export class ReleaseLifecycleService {
     if (execution.status !== "executed" || execution.exitCode !== 0) {
       throw new AppError(
         "SHELL_FAILED",
-        "Release cutover bootstrap did not complete successfully.",
+        bootstrapFailure(execution, false),
       );
     }
 
