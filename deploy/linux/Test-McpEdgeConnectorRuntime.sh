@@ -138,4 +138,6 @@ systemd-analyze verify "$unit_fixture" >/dev/null 2>&1 || {
   exit 1
 }
 
+node --test "$root/deploy/linux/archive-release-candidate.test.mjs" "$root/deploy/common/prune-mcp-v3-local.test.mjs"
+
 printf 'LINUX_EDGE_CONNECTOR_RUNTIME_TEST=PASS\n'

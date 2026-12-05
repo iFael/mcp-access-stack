@@ -100,6 +100,8 @@ import {
   prepareReleaseResultSchema,
   promoteReleaseInputSchema,
   promoteReleaseResultSchema,
+  archiveReleaseCandidateInputSchema,
+  archiveReleaseCandidateResultSchema,
 } from "./release-lifecycle-contracts.js";
 import { pruneReleasesInputSchema, pruneReleasesResultSchema } from "./release-prune-contracts.js";
 import {oracleReleaseAdvanceInputSchema,oracleReleaseAdvanceResultSchema} from "./release-orchestrator-contracts.js";
@@ -1002,6 +1004,7 @@ export const relayOperations = [
   "mcpUpdate",
   "prepareRelease",
   "promoteRelease",
+  "archiveReleaseCandidate",
   "pruneReleases",
   "runValidation",
   "runCommand",
@@ -1101,6 +1104,7 @@ export const relayRequestSchema = z.discriminatedUnion("operation", [
     operation: z.literal("promoteRelease"),
     input: promoteReleaseInputSchema,
   }).strict(),
+  z.object({ ...relayRequestBase, operation: z.literal("archiveReleaseCandidate"), input: archiveReleaseCandidateInputSchema }).strict(),
   z.object({ ...relayRequestBase, operation: z.literal("pruneReleases"), input: pruneReleasesInputSchema }).strict(),
   z.object({
     ...relayRequestBase,
@@ -1288,6 +1292,7 @@ export const relayResultSchemas = {
   mcpUpdate:mcpUpdateResultSchema,
   prepareRelease: prepareReleaseResultSchema,
   promoteRelease: promoteReleaseResultSchema,
+  archiveReleaseCandidate: archiveReleaseCandidateResultSchema,
   pruneReleases: pruneReleasesResultSchema,
   runValidation: runWorkspaceValidationResultSchema,
   runCommand: runCommandResultSchema,

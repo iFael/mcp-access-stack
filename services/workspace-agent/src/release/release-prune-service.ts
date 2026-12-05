@@ -91,6 +91,23 @@ export class ReleasePruneService {
     const protectedIds = new Set(
       [active.releaseId, previous.releaseId, state.candidate?.releaseId].filter((v): v is string => !!v),
     );
+    // A prepared archive receipt protects its evidence even if the archive
+    // crashed before clearing the candidate or publishing completion.
+    const archiveRoot = path.join(root, "state", "release-candidate-archives");
+    const archiveInfo = await lstat(archiveRoot).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (archiveInfo) {
+      await this.requirePhysicalDirectory(archiveRoot, archiveRoot);
+      for (const entry of await readdir(archiveRoot, { withFileTypes: true })) {
+        if (entry.name.endsWith(".tmp")) continue;
+        const releaseId = entry.name.slice(0, -5);
+        if (!entry.name.endsWith(".json") || !entry.isFile() || entry.isSymbolicLink() ||
+            !RELEASE_ID.test(releaseId) || releaseId.includes("..")) deny("Invalid archive receipt inventory.");
+        protectedIds.add(releaseId);
+      }
+    }
     const fingerprint = SHA(JSON.stringify({
       ...(input.selection ? { selection: input.selection } : {}),
       targets: input.targets,

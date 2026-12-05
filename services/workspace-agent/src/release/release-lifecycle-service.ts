@@ -1,4 +1,5 @@
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, lstat, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { constants as fsConstants } from "node:fs";
@@ -12,6 +13,9 @@ import {
   redactSensitiveText,
   remainingOperationTimeMs,
   promoteReleaseResultSchema,
+  archiveReleaseCandidateResultSchema,
+  type ArchiveReleaseCandidateInput,
+  type ArchiveReleaseCandidateResult,
   runCommandInputSchema,
   startBackgroundTaskInputSchema,
   windowsExecutionNodeStateSchema,
@@ -104,7 +108,7 @@ export class ReleaseLifecycleService {
   async getState(workspace: ResolvedWorkspace): Promise<GetReleaseStateResult> {
     assertReleaseStateWorkspace(workspace, this.platform);
     const installationRoot = resolveInstallationRoot();
-    const state = await readLifecycleState(installationRoot);
+    const { state, stateSha256 } = await readLifecycleSnapshot(installationRoot);
     const activeReleaseId = state.active?.releaseId;
     const bootstrap = resolveLifecycleBootstrap(
       this.platform,
@@ -121,11 +125,87 @@ export class ReleaseLifecycleService {
       workspaceId: workspace.id,
       installationRoot,
       state,
+      stateSha256,
       activeBootstrap: {
         updateScriptPresent,
         cutoverScriptPresent,
       },
     };
+  }
+
+  async archive(workspace: ResolvedWorkspace, input: ArchiveReleaseCandidateInput, context: OperationContext): Promise<ArchiveReleaseCandidateResult> {
+    if (this.platform !== "linux" || workspace.id !== "mcp-access-stack" || !releaseAutonomyEnabled(workspace)) {
+      throw new AppError("PERMISSION_DENIED", "Candidate archive requires the canonical trusted Oracle workspace.");
+    }
+    assertReleaseWorkspace(workspace, this.platform);
+    await assertReleaseShellAllowed(workspace, "pwsh");
+    const installationRoot = resolveInstallationRoot();
+    const { state } = await readLifecycleSnapshot(installationRoot);
+    if (!state.active) throw new AppError("EXECUTION_STATE_INVALID", "Active Oracle release is required.");
+    const relativeScript = "deploy/linux/archive-release-candidate.mjs";
+    const activeRoot = path.join(installationRoot, "releases", state.active.releaseId);
+    const script = path.join(activeRoot, relativeScript);
+    await assertBootstrapPresent(script, "archive-release-candidate.mjs");
+    const manifest = await readFile(path.join(activeRoot, "linux-release-manifest.json"));
+    const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+    if (digest(manifest) !== state.active.manifestSha256 || await realpath(script) !== script) {
+      throw new AppError("EXECUTION_STATE_INVALID", "Active Oracle archive bootstrap identity is invalid.");
+    }
+    const parsedManifest = z.object({
+      releaseId: z.string(), platform: z.literal("linux-x64"),
+      artifacts: z.array(z.object({ path: z.string(), sha256: z.string() })),
+    }).parse(JSON.parse(manifest.toString("utf8")));
+    const starterRelative = "deploy/linux/Start-McpAccessStackCutover.sh";
+    const starter = path.join(activeRoot, starterRelative);
+    const starterBytes = await readFile(starter);
+    const starterEntries = parsedManifest.artifacts.filter(artifact => artifact.path === starterRelative);
+    const archiveEntries = parsedManifest.artifacts.filter(artifact => artifact.path === relativeScript);
+    // An older active updater builds the first new release and does not yet
+    // list the new bootstrap in its manifest. The existing, manifest-bound
+    // cutover starter pins the exact archive bytes in that transition too.
+    const pin = /^# MCP_ARCHIVE_BOOTSTRAP_SHA256=([a-f0-9]{64})$/mu.exec(starterBytes.toString("utf8"))?.[1];
+    if (parsedManifest.releaseId !== state.active.releaseId || await realpath(starter) !== starter ||
+        starterEntries.length !== 1 || starterEntries[0]!.sha256 !== digest(starterBytes) ||
+        pin !== digest(await readFile(script)) || archiveEntries.length > 1 ||
+        (archiveEntries.length === 1 && archiveEntries[0]!.sha256 !== pin)) {
+      throw new AppError("EXECUTION_STATE_INVALID", "Archive bootstrap is not bound to the active release manifest.");
+    }
+    const stateRoot = path.join(installationRoot, "state");
+    const lockFile = path.join(stateRoot, "release-lifecycle.lock");
+    if (await realpath(stateRoot) !== stateRoot) throw new AppError("PERMISSION_DENIED", "Oracle lifecycle state is not canonical.");
+    const lockInfo = await lstat(lockFile).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (lockInfo && (!lockInfo.isFile() || lockInfo.isSymbolicLink())) {
+      throw new AppError("PERMISSION_DENIED", "Oracle lifecycle lock is not a physical file.");
+    }
+    const command = [
+      "/usr/bin/flock", "-n", "-E", "75", "--close", quotePowerShell(lockFile),
+      "/usr/local/bin/node", quotePowerShell(script), quotePowerShell(installationRoot),
+      quotePowerShell(JSON.stringify(input)),
+    ].join(" ");
+    const execution = await runAuthorizedReleaseCommand(this.shellService, workspace, runCommandInputSchema.parse({
+      workspaceId: workspace.id, shell: "pwsh", cwd: ".", command, timeoutMs: PROMOTE_TIMEOUT_MS,
+    }), context);
+    if (execution.status === "executed" && execution.exitCode === 75 && !execution.timedOut) {
+      throw new AppError("EXECUTION_STATE_INVALID", "Oracle release lifecycle is busy.");
+    }
+    if (execution.status !== "executed" || execution.timedOut || execution.exitCode !== 0) {
+      throw new AppError("EXECUTION_OUTCOME_UNKNOWN", "Candidate archive outcome is uncertain; reconcile the same operationId.");
+    }
+    const result = parseLastJsonObject(execution.stdout, z.union([
+      archiveReleaseCandidateResultSchema,
+      z.object({ status: z.literal("refused"), reason: z.string().regex(/^ARCHIVE_[A-Z_]+$/u) }).strict(),
+    ]));
+    if (result.status === "refused") {
+      throw new AppError(result.reason === "ARCHIVE_RECONCILIATION_REQUIRED" ? "EXECUTION_OUTCOME_UNKNOWN" : "EXECUTION_STATE_INVALID", result.reason);
+    }
+    if (result.operationId !== input.operationId || result.releaseId !== input.releaseId ||
+        result.manifestSha256 !== input.manifestSha256 || result.requestId !== input.requestId) {
+      throw new AppError("EXECUTION_OUTCOME_UNKNOWN", "Candidate archive returned a different operation identity.");
+    }
+    return result;
   }
 
   async prune(workspace: ResolvedWorkspace, input: PruneReleasesInput, signal?: AbortSignal): Promise<PruneReleasesResult> {
@@ -562,10 +642,14 @@ function resolveInstallationRoot(): string {
 }
 
 async function readLifecycleState(installationRoot: string) {
+  return (await readLifecycleSnapshot(installationRoot)).state;
+}
+
+async function readLifecycleSnapshot(installationRoot: string) {
   const statePath = path.join(installationRoot, "state", "lifecycle-state.v1.json");
-  let raw: string;
+  let raw: Buffer;
   try {
-    raw = await readFile(statePath, "utf8");
+    raw = await readFile(statePath);
   } catch {
     throw new AppError(
       "FILE_NOT_FOUND",
@@ -573,7 +657,8 @@ async function readLifecycleState(installationRoot: string) {
     );
   }
   try {
-    return windowsExecutionNodeStateSchema.parse(JSON.parse(raw));
+    return { state: windowsExecutionNodeStateSchema.parse(JSON.parse(raw.toString("utf8"))),
+      stateSha256: createHash("sha256").update(raw).digest("hex") };
   } catch {
     throw new AppError(
       "EXECUTION_STATE_INVALID",

@@ -26,6 +26,9 @@ import {
   getReleaseStateInputSchema,
   prepareReleaseInputSchema,
   promoteReleaseInputSchema,
+  archiveReleaseCandidateInputSchema,
+  type ArchiveReleaseCandidateInput,
+  type ArchiveReleaseCandidateResult,
   pruneReleasesInputSchema,
   readFileInputSchema,
   readBinaryFileInputSchema,
@@ -792,6 +795,14 @@ export class LocalAgent {
       (parsed) => ({ query: parsed.releaseId }),
       (workspace, parsed, activeContext) =>
         this.releaseLifecycleService.promote(workspace, parsed, activeContext),
+    );
+  }
+
+  async archiveReleaseCandidate(input: ArchiveReleaseCandidateInput, context: OperationContext = {}): Promise<ArchiveReleaseCandidateResult> {
+    return this.runValidatedAudited(
+      "archiveReleaseCandidate", "shell", archiveReleaseCandidateInputSchema, input, context,
+      parsed => ({ query: parsed.operationId, targetResource: "oracle-release-candidate:" + parsed.releaseId }),
+      (workspace, parsed, activeContext) => this.releaseLifecycleService.archive(workspace, parsed, activeContext),
     );
   }
 

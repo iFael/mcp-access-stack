@@ -147,6 +147,20 @@ test("Oracle retention drains signed Linux releases, retains active and rollback
   await assert.rejects(lstat(path.join(root,"state","release-prune.lock")));
 });
 
+test("Oracle retention preserves archived release evidence across subsequent updates",
+  {skip:process.platform!=="linux"},async t=>{
+  const root=await oracleFixture(t);
+  const receiptRoot=path.join(root,"state","release-candidate-archives");
+  await mkdir(receiptRoot);
+  await writeFile(path.join(receiptRoot,old[0]+".json"),JSON.stringify({status:"prepared"}));
+  const input={installationRoot:root,activeReleaseId:active,previousReleaseId:previous,
+    distribution:"oracle",processCheck:async()=>false};
+  const result=await drainLocalReleases(input);
+  assert.deepEqual(result.removedReleases,[old[1]]);
+  assert.ok(await lstat(path.join(root,"releases",old[0])));
+  assert.ok(await lstat(path.join(receiptRoot,old[0]+".json")));
+});
+
 test("Oracle retention reports every deleted release across batches",
   {skip:process.platform!=="linux"},async t=>{
   const root=await oracleFixture(t);

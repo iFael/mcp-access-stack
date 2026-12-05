@@ -271,6 +271,12 @@ class MockWorkspaceExecutor implements WorkspaceExecutor {
     };
   }
 
+  async archiveReleaseCandidate(input: import("@vs-code-gpt/shared").ArchiveReleaseCandidateInput): Promise<import("@vs-code-gpt/shared").ArchiveReleaseCandidateResult> {
+    this.calls.push("archiveReleaseCandidate");
+    return { status:"archived", operationId:input.operationId, requestId:input.requestId, releaseId:input.releaseId,
+      manifestSha256:input.manifestSha256, receiptSha256:"2".repeat(64), stateSha256:"3".repeat(64) };
+  }
+
   async pruneReleases(input: import("@vs-code-gpt/shared").PruneReleasesInput): Promise<import("@vs-code-gpt/shared").PruneReleasesResult> {
     this.calls.push("pruneReleases");
     return {
@@ -1664,6 +1670,28 @@ describe("registerWorkspaceTools", () => {
     ]);
   });
 
+  it("restricts typed candidate archive to authenticated owner and exact Oracle input", async () => {
+    const executor = new MockWorkspaceExecutor();
+    const payload = { workspaceId:"mcp-access-stack", releaseId:"1.1.0-beta.999",
+      manifestSha256:"a".repeat(64), expectedStateSha256:"b".repeat(64),
+      operationId:"123e4567-e89b-42d3-a456-426614174001", requestId:"123e4567-e89b-42d3-a456-426614174002" };
+    for (const authenticatedOwner of [false,true]) {
+      const server = new McpServer({ name:"test",version:"0.0.0" },{capabilities:{tools:{}}});
+      registerWorkspaceTools(server, executor, {includeTools:["archive_release_candidate"],securitySchemes:[{type:"noauth"}], authenticatedOwner});
+      const tool = registeredTools(server)["archive_release_candidate"]!;
+      expect(tool.annotations).toMatchObject({destructiveHint:true,openWorldHint:false,idempotentHint:true});
+      const reply = await tool.handler(payload,{signal:new AbortController().signal});
+      if (authenticatedOwner) {
+        expect(reply.isError).not.toBe(true);
+        expect(reply.structuredContent).toMatchObject({status:"archived",operationId:payload.operationId});
+      } else {
+        expect(reply.isError).toBe(true);
+        expect(executor.calls).not.toContain("archiveReleaseCandidate");
+      }
+    }
+    expect(executor.calls.filter(call=>call==="archiveReleaseCandidate")).toHaveLength(1);
+  });
+
   it("publishes prune_releases as a destructive, typed CAS operation", async () => {
     const executor = new MockWorkspaceExecutor();
     const server = new McpServer({ name:"test",version:"0.0.0" },{capabilities:{tools:{}}});
@@ -2185,8 +2213,8 @@ describe("registerSourceControlTools", () => {
       "github_issue_write",
     ]);
     expect(SOURCE_CONTROL_TOOL_NAMES).toHaveLength(29);
-    expect(WORKSPACE_TOOL_NAMES).toHaveLength(80);
-    expect(new Set(WORKSPACE_TOOL_NAMES).size).toBe(80);
+    expect(WORKSPACE_TOOL_NAMES).toHaveLength(81);
+    expect(new Set(WORKSPACE_TOOL_NAMES).size).toBe(81);
     expect(WORKSPACE_TOOL_NAMES).toContain("oracle_credential_service_provision");
     expect(WORKSPACE_TOOL_NAMES).toContain("oracle_admin");
     expect(WORKSPACE_TOOL_NAMES).toContain("remote_host_admin");

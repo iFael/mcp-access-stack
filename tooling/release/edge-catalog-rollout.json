@@ -2,10 +2,10 @@
   "worker": "mcp-access-stack",
   "mode": "catalog",
   "origin": "https://mcp-access-stack.rafaeldamasio77.workers.dev",
-  "previousRevision": "4163b534573bf2166e820b8ceb1e36e8a2f3b86d9a59a8dd36523d5d12740e9e",
-  "previousToolCount": 145,
-  "targetRevision": "26f7234f5556a9b6cf5cbfb1ef37a2d32a9216d4a7b4ae00d94896984c4fbfcc",
-  "targetToolCount": 146,
+  "previousRevision": "26f7234f5556a9b6cf5cbfb1ef37a2d32a9216d4a7b4ae00d94896984c4fbfcc",
+  "previousToolCount": 146,
+  "targetRevision": "dc962020903953ac1013e557e0714ebbbaffb41639841f77066133551b6ba554",
+  "targetToolCount": 147,
   "requiredTools": [
     "credential_qualification",
     "oracle_credential_service_provision",
@@ -44,6 +44,7 @@
     "git_stash_paths",
     "git_push_branch",
     "git_receipt_inventory",
+    "archive_release_candidate",
     "rename_repository",
     "http_get",
     "mcp_fluxo"

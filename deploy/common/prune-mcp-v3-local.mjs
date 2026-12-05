@@ -103,6 +103,19 @@ export async function pruneLocalReleases({
   }
   const manifestName = oracle ? "linux-release-manifest.json" : "mcp-v3-local-manifest.json";
   const protectedIds = new Set([activeReleaseId, previousReleaseId, candidate].filter(Boolean));
+  if (oracle) {
+    const archiveRoot = path.join(stateRoot, "release-candidate-archives");
+    const archiveInfo = await lstat(archiveRoot).catch(e => e?.code === "ENOENT" ? null : Promise.reject(e));
+    if (archiveInfo) {
+      await physicalDirectory(archiveRoot);
+      for (const entry of await readdir(archiveRoot, { withFileTypes: true })) {
+        if (entry.name.endsWith(".tmp")) continue;
+        const releaseId = entry.name.slice(0, -5);
+        if (!entry.name.endsWith(".json") || !entry.isFile() || entry.isSymbolicLink() || !validRelease(releaseId)) abort();
+        protectedIds.add(releaseId);
+      }
+    }
+  }
   const allNames = [];
   for (const entry of await readdir(releases, { withFileTypes: true })) {
     if (!validRelease(entry.name) || protectedIds.has(entry.name)) continue;

@@ -90,6 +90,8 @@ import {
   prepareReleaseResultSchema,
   promoteReleaseInputSchema,
   promoteReleaseResultSchema,
+  archiveReleaseCandidateInputSchema,
+  archiveReleaseCandidateResultSchema,
 } from "./release-lifecycle-contracts.js";
 import { pruneReleasesInputSchema, pruneReleasesResultSchema } from "./release-prune-contracts.js";
 import { oracleListInstancesInputSchema, oracleListInstancesResultSchema } from "./oracle-instance-contracts.js";
@@ -286,6 +288,7 @@ const BASE_WORKSPACE_TOOL_NAMES = [
   "mcp_fluxo",
   "prepare_release",
   "promote_release",
+  "archive_release_candidate",
   "prune_releases",
   "service_get_status",
   "oracle_list_instances",
@@ -1534,6 +1537,29 @@ export function registerWorkspaceTools(
         }
       },
     );
+  }
+
+  if (shouldInclude("archive_release_candidate", include)) {
+    server.registerTool("archive_release_candidate", {
+      title: "Archive failed Oracle release candidate",
+      description: "Owner-only administrative operation. Requires explicit owner authorization for the exact candidate, manifest digest, lifecycle state SHA and terminal failed cutover request. Releases the candidate slot without deleting packages, changing active/previous, promoting a contract or transferring write authority. Reuse the same operationId and all arguments after an uncertain result. Never archives a running or unreconciled promotion.",
+      inputSchema: archiveReleaseCandidateInputSchema,
+      outputSchema: archiveReleaseCandidateResultSchema,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      _meta: meta,
+    }, async (input, extra) => {
+      const authError = validateAuthentication(options, extra.authInfo);
+      if (authError) return authError;
+      try {
+        if (!options.authenticatedOwner) throw new AppErrorClass("PERMISSION_DENIED", "Authenticated owner is required to archive a release candidate.");
+        if (!executor.archiveReleaseCandidate) throw new AppErrorClass("CAPABILITY_UNSUPPORTED", "Release candidate archive is unavailable.");
+        const parsed = archiveReleaseCandidateInputSchema.parse(input);
+        const structuredContent = archiveReleaseCandidateResultSchema.parse(
+          await withToolOperationContext(options.operationContextFactory, extra, MAX_SYNCHRONOUS_OPERATION_TIMEOUT_MS,
+            context => executor.archiveReleaseCandidate!(parsed, context)));
+        return { content: [{ type: "text", text: "Oracle candidate archive: " + structuredContent.status }], structuredContent };
+      } catch (error) { return toolError(error); }
+    });
   }
 
   if (shouldInclude("prune_releases", include)) {
@@ -4468,6 +4494,7 @@ export const relayOperationToToolName: Record<RelayOperation, WorkspaceToolName>
   mcpUpdate:"mcp_update",
   prepareRelease: "prepare_release",
   promoteRelease: "promote_release",
+  archiveReleaseCandidate: "archive_release_candidate",
   pruneReleases: "prune_releases",
   runValidation: "run_workspace_validation",
   runCommand: "run_command",

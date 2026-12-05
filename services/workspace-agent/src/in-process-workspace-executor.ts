@@ -30,6 +30,8 @@ import type {
   PromoteReleaseResult,
   PruneReleasesInput,
   PruneReleasesResult,
+  ArchiveReleaseCandidateInput,
+  ArchiveReleaseCandidateResult,
   ReadBackgroundTaskLogsInput,
   ReadBackgroundTaskOutputInput,
   ReadFileInput,
@@ -178,6 +180,10 @@ export class InProcessWorkspaceExecutor implements WorkspaceExecutor, GitReposit
     context?: OperationContext,
   ): Promise<PromoteReleaseResult> {
     return this.agent.promoteRelease(input, context);
+  }
+
+  archiveReleaseCandidate(input: ArchiveReleaseCandidateInput, context?: OperationContext): Promise<ArchiveReleaseCandidateResult> {
+    return this.agent.archiveReleaseCandidate(input, context);
   }
 
   pruneReleases(input: PruneReleasesInput, context?: OperationContext): Promise<PruneReleasesResult> {

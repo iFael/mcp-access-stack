@@ -82,6 +82,16 @@ describe("ReleasePruneService (isolated physical fixture)", () => {
       .rejects.toMatchObject({code:"PERMISSION_DENIED"});
   });
 
+  it("protects archived release packages and staging from explicit and eligible pruning",async()=>{
+    const receipts=path.join(root,"state","release-candidate-archives");
+    await mkdir(receipts);
+    await writeFile(path.join(receipts,old+".json"),JSON.stringify({status:"prepared"}));
+    await expect(service.prune(makeInput(true))).rejects.toMatchObject({code:"PERMISSION_DENIED"});
+    const plan=await service.prune({workspaceId:"ws",operationId:randomUUID(),dryRun:true,selection:"eligible"});
+    expect(plan.items.some(item=>item.name===old || item.name===stage)).toBe(false);
+    expect(await exists(path.join(root,"releases",old))).toBe(true);
+  });
+
   it("fails closed for stale CAS, invalid names, duplicate targets and no execute-CAS",async()=>{
     const digest=(await service.prune(makeInput(true))).stateSha256;
     await writeState({...state(),updatedAt:"2026-10-08T00:00:00Z"});

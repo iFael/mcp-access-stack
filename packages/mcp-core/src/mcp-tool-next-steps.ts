@@ -63,6 +63,7 @@ export const MCP_TOOL_NEXT_STEPS: Record<McpToolName, string> = {
   mcp_update: "mcp_update action=read with the same updateId until terminal; notifications are best-effort.",
   prepare_release: "wait_background_task with the taskId; then get_release_state and promote_release once the user agrees.",
   promote_release: "get_release_state until the candidate is empty (the swap may restart the connection).",
+  archive_release_candidate: "read get_release_state to verify the slot; reconcile uncertainty with the exact same operationId and arguments.",
   prune_releases: "check the plan, then call it again with the plan to delete.",
   oracle_list_instances: "",
   oracle_disk_audit: "If nextStart is non-null, repeat with the same group and nextStart. Unavailable privileged access requires the host policy installer, not sudo via shell.",

@@ -208,6 +208,20 @@ if ([string]$stateBefore.candidate.releaseId -ne $releaseId) { throw 'Linux cuto
 $previousReleaseId=[string]$stateBefore.active.releaseId
 $previousReleaseRoot=Join-Path $installationRoot ("releases/$previousReleaseId")
 $candidateReleaseRoot=Join-Path $installationRoot ("releases/$releaseId")
+$requestStateSha=[string](Optional $request 'expectedStateSha256')
+$requestManifestSha=[string](Optional $request 'candidateManifestSha256')
+$requestBound=$false
+# The first upgrade from a legacy starter may omit both fields. Such a
+# request can run its existing cutover but cannot prove an archive attempt.
+if ($requestStateSha -or $requestManifestSha) {
+  if ($requestStateSha -cnotmatch '^[a-f0-9]{64}$' -or $requestManifestSha -cnotmatch '^[a-f0-9]{64}$' -or
+      (Get-FileHash -LiteralPath $statePath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $requestStateSha -or
+      [string]$stateBefore.candidate.manifestSha256 -cne $requestManifestSha -or
+      (Get-FileHash -LiteralPath (Join-Path $candidateReleaseRoot 'linux-release-manifest.json') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $requestManifestSha) {
+    throw 'Linux cutover request state or manifest binding changed.'
+  }
+  $requestBound=$true
+}
 $persistentServiceWasActive=Test-PersistentServiceActive $edgeTaskName
 
 $handover=$null
@@ -411,7 +425,17 @@ catch {
 
   $message=$failure.Exception.Message
   if ($recoveryErrors.Count-gt0) { $message+='. Recovery errors: '+($recoveryErrors-join'; ') }
-  $result=[ordered]@{schemaVersion=1;requestId=$requestId;releaseId=$releaseId;status='failed';startedAt=$startedAt;completedAt=[DateTimeOffset]::UtcNow.ToString('O');failureStage=$failureStage;failureCode=$failureCode;rollback=[ordered]@{attempted=[bool]$localCommitted;restoredReleaseId=if($localCommitted){$previousReleaseId}else{$null}};contractRollback=[ordered]@{attempted=[bool]$contractPromoted;status=$contractRollbackStatus;handoverRetained=[bool]$retainHandover;rollbackConnectorRetained=[bool]$retainRollback};error=$message}
+  $recoveryVerified=$false
+  if ($requestBound -and $recoveryErrors.Count -eq 0 -and -not$retainHandover -and -not$retainRollback -and
+      ($failureStage -ne 'contract-promotion' -or $contractPromoted) -and
+      (-not$contractPromoted -or $contractRollbackStatus -in @('rolled-back','reconciled'))) {
+    try {
+      $observedStateSha=(Get-FileHash -LiteralPath $statePath -Algorithm SHA256).Hash.ToLowerInvariant()
+      $observedCurrent=(& /usr/bin/readlink -f -- (Join-Path $installationRoot 'current'))
+      $recoveryVerified=$LASTEXITCODE -eq 0 -and $observedStateSha -ceq $requestStateSha -and $observedCurrent -ceq $previousReleaseRoot
+    } catch { $recoveryVerified=$false }
+  }
+  $result=[ordered]@{schemaVersion=1;requestId=$requestId;releaseId=$releaseId;status='failed';recoveryVerified=[bool]$recoveryVerified;startedAt=$startedAt;completedAt=[DateTimeOffset]::UtcNow.ToString('O');failureStage=$failureStage;failureCode=$failureCode;rollback=[ordered]@{attempted=[bool]$localCommitted;restoredReleaseId=if($localCommitted){$previousReleaseId}else{$null}};contractRollback=[ordered]@{attempted=[bool]$contractPromoted;status=$contractRollbackStatus;handoverRetained=[bool]$retainHandover;rollbackConnectorRetained=[bool]$retainRollback};error=$message}
   Write-JsonAtomic $ResultPath $result
   [Console]::Error.WriteLine($message)
   exit 1

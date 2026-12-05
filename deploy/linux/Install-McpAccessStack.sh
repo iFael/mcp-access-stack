@@ -114,6 +114,8 @@ required_files=(
   "runtime/native-libs/packages.v1.tsv"
   "deploy/linux/Start-McpAccessStackCutover.sh"
   "deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"
+  "deploy/linux/release-lifecycle-lock.sh"
+  "deploy/linux/archive-release-candidate.mjs"
   "deploy/common/prune-mcp-v3-local.mjs"
   "deploy/linux/mcp-access-stack-edge-connector.service"
 )
@@ -198,6 +200,8 @@ const files = [
   "runtime/native-libs/packages.v1.tsv",
   "deploy/linux/Start-McpAccessStackCutover.sh",
   "deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1",
+  "deploy/linux/release-lifecycle-lock.sh",
+  "deploy/linux/archive-release-candidate.mjs",
   "deploy/common/prune-mcp-v3-local.mjs",
   "deploy/linux/mcp-access-stack-edge-connector.service",
 ];

@@ -79,7 +79,8 @@ const GUIDES: Record<OperationGuideTopic, GuideBody> = {
       "When the user asks to update or publish MCP V3 on the execution node, mcp_fluxo operation=update_mcp action=start does the Edge catalog (topic edge_catalog), these steps, the /health check and the Windows companion (topic companion) by itself, in this order: call it with expectedMainSha (it shows the plan card by itself), reconcile the same updateId with mcp_fluxo operation=update_mcp action=read. Automatic chat resumption requires the Windows ChatGPT app and an exact verified conversation ID, and is not guaranteed. Do not end solely in reliance on a notification. When it stops with an error, find and fix its cause yourself and call mcp_fluxo operation=update_mcp action=resume, which continues from that step, without waiting for the user; then tell them what failed and what you did. Do the steps by hand only when the user asks for that.",
       "Use the nextStep returned by get_release_state when unsure which phase comes next.",
       "Each phase is a separate authorization; do not chain into the next phase unless the user asked for it.",
-      "Never run Update-McpAccessStack.sh, Start-McpAccessStackCutover.sh or systemctl through a shell: prepare_release and promote_release are the only supported routes.",
+      "Never run release scripts or systemctl through a shell: use the typed lifecycle tools.",
+      "A failed Oracle candidate can be archived only after explicit owner authorization, with exact release ID, manifest SHA, state SHA, failed cutover request ID and operation ID. Unknown outcomes or active cutovers cannot be archived. Reconcile the same operation ID; the archived package and evidence are preserved outside retention.",
       "If a dispatch returns outcome_unknown, only reconcile with the same operationId.",
       "A failed run is diagnosed with github_read: kind=run_jobs with the runId, then kind=job_logs with the failing jobId.",
       "Each main commit gets at most one public release: if release.yml already ran for that SHA, the dispatch returns outcome_unknown without starting a run. A new release needs a new main commit and a new tag.",
@@ -94,6 +95,7 @@ const GUIDES: Record<OperationGuideTopic, GuideBody> = {
       "wait_background_task",
       "read_background_task_output",
       "promote_release",
+      "archive_release_candidate",
     ],
   },
   edge_catalog: {
@@ -304,7 +306,7 @@ export function describeReleaseNextStep(
     }
     return {
       tool: "promote_release",
-      summary: `Candidate ${state.candidate.releaseId} is ready. With the user's explicit go-ahead, call promote_release with releaseId=${state.candidate.releaseId}, then read get_release_state until the candidate is empty.`,
+      summary: `Candidate ${state.candidate.releaseId} is ready. With the user's explicit go-ahead, call promote_release with releaseId=${state.candidate.releaseId}, then read get_release_state until the candidate is empty. For an Oracle candidate with a proven terminal failed cutover, archive_release_candidate is an alternative only with explicit owner authorization.`,
     };
   }
   if (!activeBootstrap.updateScriptPresent) {

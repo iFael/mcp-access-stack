@@ -88,11 +88,23 @@ state_root="$installation_root/state"
 state_path="$state_root/lifecycle-state.v1.json"
 [[ -f "$state_path" ]] || fail 'Lifecycle state is unavailable.'
 
+# The previous updater's manifest already binds this starter. This pin
+# binds the new archive bootstrap on the very first rollout as well.
+# MCP_ARCHIVE_BOOTSTRAP_SHA256=dece355cdfb841775d83ef2cf3c945946288a1f91ecd1f0c718cf167e8569f66
+lifecycle_helper="$(dirname -- "${BASH_SOURCE[0]}")/release-lifecycle-lock.sh"
+[[ "$(sha256sum "$lifecycle_helper" | awk '{print $1}')" == "757bff7ba5966aa197acd9a390dc186f788cb920c705208e9744b8f224ae1639" ]] ||
+  fail 'Oracle lifecycle lock helper digest mismatch.'
+source "$lifecycle_helper"
+acquire_release_lifecycle_lock "$state_root"
+
 active_id="$(jq -r '.active.releaseId // empty' "$state_path")"
 candidate_id="$(jq -r '.candidate.releaseId // empty' "$state_path")"
 candidate_sha="$(jq -r '.candidate.manifestSha256 // empty' "$state_path")"
 [[ -n "$active_id" ]] || fail 'Cutover requires an active release.'
 [[ "$candidate_id" == "$expected_release_id" ]] || fail 'Cutover candidate does not match expected release.'
+assert_not_archived "$state_root" "$candidate_id"
+assert_no_unfinished_cutover "$state_root" "$candidate_id"
+expected_state_sha="$(sha256sum "$state_path" | awk '{print $1}')"
 
 candidate_root="$installation_root/releases/$expected_release_id"
 manifest="$candidate_root/linux-release-manifest.json"
@@ -117,6 +129,8 @@ chmod 700 "$handover_root"
 jq -n \
   --arg requestId "$request_id" \
   --arg releaseId "$expected_release_id" \
+  --arg candidateManifestSha256 "$candidate_sha" \
+  --arg expectedStateSha256 "$expected_state_sha" \
   --arg installationRoot "$installation_root" \
   --arg projectRoot "$project_root" \
   --arg edgeRuntimeRoot "$edge_runtime_root" \
@@ -131,6 +145,8 @@ jq -n \
     schemaVersion:1,
     requestId:$requestId,
     releaseId:$releaseId,
+    candidateManifestSha256:$candidateManifestSha256,
+    expectedStateSha256:$expectedStateSha256,
     installationRoot:$installationRoot,
     projectRoot:$projectRoot,
     edgeRuntimeRoot:$edgeRuntimeRoot,
@@ -152,7 +168,7 @@ systemd-run --user \
   --unit "$transient_unit" \
   --property=Type=exec \
   --property=RuntimeMaxSec=600 \
-  pwsh -NoLogo -NoProfile -NonInteractive -File "$broker" -RequestPath "$request_path" -ResultPath "$result_path"
+  flock --close --timeout 30 "$lifecycle_lock" pwsh -NoLogo -NoProfile -NonInteractive -File "$broker" -RequestPath "$request_path" -ResultPath "$result_path"
 
 jq -cn \
   --arg requestId "$request_id" \
