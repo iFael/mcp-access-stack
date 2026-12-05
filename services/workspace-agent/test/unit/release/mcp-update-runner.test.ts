@@ -605,16 +605,31 @@ describe("the autonomous MCP update on the execution node", () => {
       expect(value).toEqual(receipt);
       return "failed";
     };
+    Object.assign(env.port, { cutoverFailureSummary: async () => "stage=post-cutover-health; failureCode=CUTOVER_POST_HEALTH_FAILED; recovery=unverified" });
     const updates = runner(env.port);
     const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
     expect(done).toMatchObject({
-      status: "failed", step: "oracle_promote", error: { code: "CUTOVER_FAILED" },
+      status: "failed", step: "oracle_promote", error: { code: "CUTOVER_FAILED",
+        message: expect.stringContaining("failureCode=CUTOVER_POST_HEALTH_FAILED") },
       data: { cutoverReceipt: receipt },
     });
     expect(promotes).toBe(1);
     expect(env.state).toEqual({
       active: "1.1.0-beta.102-connector.1", candidate: "1.1.0-beta.103-connector.1",
     });
+  });
+
+  it("retains the known terminal failure when its supplementary diagnostic cannot be read", async () => {
+    const env = world();
+    const receipt = { requestId: "00000000-0000-4000-8000-000000000136",
+      releaseId: "1.1.0-beta.103-connector.1", installationRoot: "/runtime", resultPath: "/runtime/result.json" };
+    env.port.promote = async () => ({ status: "handover_started", cutoverReceipt: receipt });
+    env.port.cutoverStatus = async () => "failed";
+    env.port.cutoverFailureSummary = async () => { throw new Error("private diagnostic fixture"); };
+    const updates = runner(env.port);
+    const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(done).toMatchObject({ status: "failed", error: { code: "CUTOVER_FAILED" }, data: { cutoverReceipt: receipt } });
+    expect(done.error?.message).not.toContain("private diagnostic fixture");
   });
 
   it("retries one verified failed cutover within the same update and retains the original receipt", async () => {

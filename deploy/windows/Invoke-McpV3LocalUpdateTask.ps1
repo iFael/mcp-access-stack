@@ -53,6 +53,7 @@ $effectCompleted = $false
 $beforeStateSha256 = $null
 $activeBefore = $null
 $candidateManifestSha256 = $null
+$failureStage = 'updater-bootstrap'
 
 function Write-McpV3UpdateResult {
     param([Parameter(Mandatory = $true)][object]$Value)
@@ -284,6 +285,7 @@ try {
         TaskName = $CompanionTaskName
         Execute = $true
         AllowUnsignedDevelopment = [bool]$AllowUnsignedDevelopment
+        DiagnosticStage = [ref]$failureStage
     }
     if (-not [string]::IsNullOrWhiteSpace($requestedTag)) {
         $updaterArguments.Tag = $requestedTag
@@ -308,7 +310,13 @@ catch {
     # If the effect returned but its receipt could not be persisted, retain
     # the running marker rather than invent a terminal failure or replay it.
     if ($receiptStarted -and -not $terminalReceiptWritten -and -not $effectCompleted) {
-        $failure = $_
+        $failureCode = switch ($failureStage) {
+            'updater-bootstrap' { 'UPDATER_BOOTSTRAP_FAILED' }
+            'local-update-preflight' { 'LOCAL_UPDATE_PREFLIGHT_FAILED' }
+            'local-prepare' { 'LOCAL_PREPARE_FAILED' }
+            'local-cutover' { 'LOCAL_CUTOVER_FAILED' }
+            default { $failureStage = 'unknown'; 'unknown' }
+        }
         $recoveryVerified = $false
         if ($null -ne $candidateManifestSha256 -and $null -ne $beforeStateSha256) {
             try {
@@ -327,7 +335,9 @@ catch {
             candidateManifestSha256 = $candidateManifestSha256
             tag = if ([string]::IsNullOrWhiteSpace($requestedTag)) { $null } else { $requestedTag }
             completedAt = [DateTimeOffset]::UtcNow.ToString('O')
-            error = $failure.Exception.Message
+            failureStage = $failureStage
+            failureCode = $failureCode
+            error = "Local update failed at $failureStage ($failureCode)."
         })
         $terminalReceiptWritten = $true
     }

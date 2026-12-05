@@ -144,6 +144,21 @@ describe("verified cutover recovery", () => {
       }
       await expect(port.cutoverStatus!(receipt)).resolves.toBe("failed");
       await expect(port.canRetryCutover!(receipt, activeBefore)).resolves.toBe(true);
+      const diagnostic = local
+        ? { failureStage: "local-cutover", failureCode: "LOCAL_CUTOVER_FAILED" }
+        : { failureStage: "post-cutover-health", failureCode: "CUTOVER_POST_HEALTH_FAILED",
+            contractRollback: { status: "rolled-back" } };
+      await writeFile(resultPath, JSON.stringify({ ...result, ...diagnostic, error: "private diagnostic fixture" }));
+      const summary = await port.cutoverFailureSummary!(receipt);
+      expect(summary).toContain(`stage=${diagnostic.failureStage}`);
+      expect(summary).toContain(`failureCode=${diagnostic.failureCode}`);
+      expect(summary).toContain("recovery=verified");
+      expect(summary).not.toContain("private diagnostic fixture");
+      if (!local) expect(summary).toContain("contractRollback=rolled-back");
+      await writeFile(resultPath, JSON.stringify({ ...result, failureStage: "private diagnostic fixture",
+        failureCode: "PRIVATE_DIAGNOSTIC_FIXTURE", recoveryVerified: false, error: "private diagnostic fixture" }));
+      expect(await port.cutoverFailureSummary!(receipt)).toBe("stage=unknown; failureCode=unknown; recovery=unverified");
+      await writeFile(resultPath, JSON.stringify(result));
       installed.stateSha256 = "c".repeat(64);
       await expect(port.canRetryCutover!(receipt, activeBefore)).resolves.toBe(false);
       installed.stateSha256 = stateSha256;

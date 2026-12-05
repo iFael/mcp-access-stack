@@ -750,4 +750,53 @@ if ($null -eq $guardAst) { throw 'Automatic update deferral guard is missing.' }
     }
 }
 
+
+# The native updater exposes its actual phase by reference, even when it
+# refuses before effects. No Execute flag or Scheduled Task is involved.
+& {
+    $stage = 'updater-bootstrap'
+    try {
+        $null = & (Join-Path $root 'deploy\windows\Update-McpV3Local.ps1') -DiagnosticStage ([ref]$stage)
+        throw 'Ungated updater unexpectedly accepted.'
+    }
+    catch {
+        if ($_.Exception.Message -notmatch 'intentionally gated') { throw }
+    }
+    if ($stage -ne 'local-update-preflight') { throw 'Updater did not expose its actual failure stage.' }
+
+    $clause = $runnerAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.CatchClauseAst] -and
+            $node.Body.Extent.Text.Contains('$failureCode = switch ($failureStage)')
+    }, $true)
+    if ($null -eq $clause) { throw 'Native failure receipt handler is missing.' }
+    $body = $clause.Body.Extent.Text
+    $failureBlock = [scriptblock]::Create("try { throw 'private diagnostic fixture' } catch $body")
+    $receiptStarted = $true
+    $terminalReceiptWritten = $false
+    $effectCompleted = $false
+    $candidateManifestSha256 = $null
+    $beforeStateSha256 = $null
+    $activeBefore = '1.1.0-companion.123'
+    $operationId = '00000000000040008000000000000001'
+    $requestedTag = 'v1.1.0-companion.456'
+    function Write-McpV3UpdateResult { param($Value) $script:capturedFailure = $Value }
+    foreach ($pair in @(
+        @{ stage = 'updater-bootstrap'; code = 'UPDATER_BOOTSTRAP_FAILED' },
+        @{ stage = 'local-update-preflight'; code = 'LOCAL_UPDATE_PREFLIGHT_FAILED' },
+        @{ stage = 'local-prepare'; code = 'LOCAL_PREPARE_FAILED' },
+        @{ stage = 'local-cutover'; code = 'LOCAL_CUTOVER_FAILED' }
+    )) {
+        $failureStage = $pair.stage
+        $script:capturedFailure = $null
+        try { & $failureBlock }
+        catch { if ($_.Exception.Message -ne 'private diagnostic fixture') { throw } }
+        if ($null -eq $script:capturedFailure -or $script:capturedFailure.status -ne 'failed' -or
+            $script:capturedFailure.failureStage -ne $pair.stage -or $script:capturedFailure.failureCode -ne $pair.code -or
+            $script:capturedFailure.recoveryVerified -ne $false -or $script:capturedFailure.error -match 'private diagnostic fixture') {
+            throw 'Native failure receipt lost its safe stage/code or exposed raw exception text.'
+        }
+    }
+}
+
 Write-Output 'MCP V3 local lifecycle contracts passed.'

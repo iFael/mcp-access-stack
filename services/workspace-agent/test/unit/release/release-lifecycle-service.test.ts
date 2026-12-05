@@ -608,6 +608,24 @@ describe("ReleaseLifecycleService", () => {
     expect(executedInput.command).not.toContain("AllowUnsignedDevelopment");
   });
 
+  it("returns a bounded native bootstrap refusal without forwarding shell output", async () => {
+    await writeState({ candidate: { releaseId: CANDIDATE, manifestSha256: "1".repeat(64), materializedAt: ISO } });
+    await writeBootstrap("Start-McpAccessStackCutover.sh", "linux");
+    await writeRecoveryConfig();
+    const shell = { runCommand: async () => ({ status: "executed", shell: "pwsh", cwd: ".", exitCode: 1,
+      timedOut: false, stdout: "private stdout fixture",
+      stderr: "mcp-linux-cutover: Another Oracle lifecycle operation is active.\nprivate stderr fixture" }) };
+    const service = new ReleaseLifecycleService(shell as any, {} as any, "linux");
+    try {
+      await service.promote(workspace, { workspaceId: "ws", releaseId: CANDIDATE }, {});
+      throw new Error("bootstrap unexpectedly accepted");
+    } catch (error) {
+      expect(error).toMatchObject({ code: "SHELL_FAILED",
+        message: expect.stringContaining("failureCode=LIFECYCLE_BUSY") });
+      expect(String(error)).not.toContain("private");
+    }
+  });
+
   it("fails closed when persisted recovery projectRoot differs from the canonical workspace", async () => {
     await writeState({
       candidate: {

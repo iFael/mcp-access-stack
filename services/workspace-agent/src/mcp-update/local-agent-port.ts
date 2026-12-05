@@ -143,6 +143,36 @@ export function createLocalAgentReleasePort(agent: () => LocalAgent, workspaceId
       request: path.join(path.dirname(expectedPath), "request.json"), pending: false };
   };
 
+  const cutoverFailureSummary = async (receipt: CutoverReceipt): Promise<string | null> => {
+    const observed = await observe(receipt);
+    if (!observed || observed.status !== "failed") return null;
+    const result = observed.result;
+    // Only known native pairs may cross the update reporting boundary. Never
+    // forward raw exception text, stdout, paths or arbitrary receipt fields.
+    const stages: ReadonlyArray<readonly [string, string]> = local ? [
+      ["updater-bootstrap", "UPDATER_BOOTSTRAP_FAILED"],
+      ["local-update-preflight", "LOCAL_UPDATE_PREFLIGHT_FAILED"],
+      ["local-prepare", "LOCAL_PREPARE_FAILED"],
+      ["local-cutover", "LOCAL_CUTOVER_FAILED"],
+    ] : [
+      ["preflight-health", "EDGE_HEALTH_FAILED"],
+      ["handover-health", "HANDOVER_HEALTH_FAILED"],
+      ["contract-promotion", "CONTRACT_PROMOTION_FAILED"],
+      ["local-cutover", "LOCAL_CUTOVER_FAILED"],
+      ["post-cutover-health", "CUTOVER_POST_HEALTH_FAILED"],
+    ];
+    const pair = stages.find(([stage, code]) => stage === result.failureStage && code === result.failureCode);
+    const recovery = result.recoveryVerified === true ? "verified" : result.recoveryVerified === false ? "unverified" : "unknown";
+    const fields = [`stage=${pair?.[0] ?? "unknown"}`, `failureCode=${pair?.[1] ?? "unknown"}`, `recovery=${recovery}`];
+    if (!local && result.contractRollback && typeof result.contractRollback === "object") {
+      const status = (result.contractRollback as Record<string, unknown>).status;
+      if (typeof status === "string" && ["not-attempted", "rolled-back", "reconciled", "failed"].includes(status)) {
+        fields.push(`contractRollback=${status}`);
+      }
+    }
+    return fields.join("; ");
+  };
+
   const confirmation = (value: { confirmationId?: string | undefined; reasons?: string[] | undefined; expiresAt?: string | undefined }) => {
     if (value.confirmationId === undefined) throw new AppError("INTERNAL_ERROR", "A confirmation without a confirmationId.");
     return { status: "confirmation_required" as const, confirmationId: value.confirmationId, reasons: value.reasons ?? [], expiresAt: value.expiresAt ?? "" };
@@ -176,6 +206,7 @@ export function createLocalAgentReleasePort(agent: () => LocalAgent, workspaceId
     },
     requiresCutoverReceipt: workspaceId === WORKSPACE_ID || local,
     cutoverStatus: async (receipt) => (await observe(receipt))?.status ?? null,
+    cutoverFailureSummary,
     canRetryCutover: async (receipt, activeBefore) => {
       const observed = await observe(receipt);
       if (!observed || observed.status !== "failed" || observed.pending || observed.result.recoveryVerified !== true ||
