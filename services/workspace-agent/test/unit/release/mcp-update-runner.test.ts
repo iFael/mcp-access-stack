@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "@jest/globals";
+import { AppError } from "@vs-code-gpt/shared";
 import { CompanionUpdateRunner, type CompanionUpdateRequest } from "../../../src/mcp-update/companion-update-runner.js";
 import type { ReleaseInstallPort } from "../../../src/mcp-update/release-install.js";
 import {
@@ -418,6 +419,86 @@ describe("the autonomous MCP update on the execution node", () => {
     const after = await second.settled((await second.start({ mainSha: MAIN, planId: PLAN })).updateId);
     expect(after.status).toBe("succeeded");
     expect(refused.windows.active).toBe("1.1.0-companion.4242");
+  });
+
+  it("recovers a companion dispatch blocked before receipt reservation, with the original identity", async () => {
+    const env = world();
+    const dispatch = env.port.dispatch;
+    let blocked: McpUpdateWorkflowCall | undefined;
+    env.port.dispatch = async (call) => {
+      if (call.workflow === "companion-only-distribution.yml" && blocked === undefined) {
+        blocked = call;
+        throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Receipt lease unavailable",
+          { details: { reason: "receipt_lease_unavailable", retryable: true } });
+      }
+      return dispatch(call);
+    };
+    const updates = runner(env.port);
+    const started = await updates.start({ mainSha: MAIN, planId: PLAN, ownerScope: "owner:test" });
+    const done = await updates.settled(started.updateId);
+    expect(done.status).toBe("succeeded");
+    expect(env.dispatched.filter(call => call.workflow === "companion-only-distribution.yml")).toEqual([blocked]);
+    expect(done.data.companion?.operationId).toBe(blocked?.operationId);
+    expect(env.dispatched).toHaveLength(5);
+  });
+
+  it("reconciles a response lost after dispatch without submitting a second POST", async () => {
+    const env = world();
+    const dispatch = env.port.dispatch;
+    env.port.dispatch = async (call) => {
+      const result = await dispatch(call);
+      if (call.workflow === "companion-only-distribution.yml") {
+        throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Receipt lease unavailable after submission",
+          { details: { reason: "receipt_lease_unavailable", retryable: true } });
+      }
+      return result;
+    };
+    const updates = runner(env.port);
+    const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(done.status).toBe("succeeded");
+    expect(env.dispatched.filter(call => call.workflow === "companion-only-distribution.yml")).toHaveLength(1);
+  });
+
+  it("bounds lease recovery and resumes the same saved workflow after contention clears", async () => {
+    const env = world();
+    const dispatch = env.port.dispatch;
+    let blocked = true;
+    const attempts: McpUpdateWorkflowCall[] = [];
+    env.port.dispatch = async (call) => {
+      if (call.workflow === "companion-only-distribution.yml") {
+        attempts.push(call);
+        if (blocked) throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Receipt lease unavailable",
+          { details: { reason: "receipt_lease_unavailable", retryable: true } });
+      }
+      return dispatch(call);
+    };
+    const updates = runner(env.port);
+    const failed = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(failed).toMatchObject({ status: "failed", step: "companion_release",
+      error: { code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED" } });
+    expect(attempts).toHaveLength(7);
+    expect(new Set(attempts.map(call => call.operationId))).toEqual(new Set([failed.data.companion?.operationId]));
+    blocked = false;
+    await updates.resume(failed.updateId);
+    const done = await updates.settled(failed.updateId);
+    expect(done.status).toBe("succeeded");
+    expect(attempts).toHaveLength(8);
+    expect(env.dispatched).toHaveLength(5);
+    expect(done.data.companion?.operationId).toBe(failed.data.companion?.operationId);
+  });
+
+  it("does not automatically retry a receipt migration conflict", async () => {
+    const env = world();
+    let calls = 0;
+    env.port.dispatch = async () => {
+      calls++;
+      throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Receipt conflict",
+        { details: { reason: "receipt_store_conflict", retryable: false } });
+    };
+    const updates = runner(env.port);
+    const failed = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(failed.status).toBe("failed");
+    expect(calls).toBe(1);
   });
 
   it("waits for the user's confirmation and goes on with it, without a second unconfirmed prepare", async () => {

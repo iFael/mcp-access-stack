@@ -77,6 +77,13 @@ describe("GitHub release workflow operation using canonical mutation receipts",(
     expect((await f.receipts.get("release-workflow:mcp-access-stack:"+operationId))?.state).toBe("completed");
   });
 
+  it("does not submit when the run inventory is incomplete despite a missing matching run",async()=>{
+    const f=setup();
+    f.setTotal(1);
+    expect(await f.coordinator.dispatch(input,context)).toEqual({status:"outcome_unknown",operationId});
+    expect(f.dispatched()).toBe(0);
+  });
+
   it("fails closed for main SHA mismatch, absent gate and changed identity",async()=>{
     const f=setup();
     f.setAuthorized(false);

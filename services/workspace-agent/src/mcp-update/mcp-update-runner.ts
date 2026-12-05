@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AppError } from "@vs-code-gpt/shared";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import type { CompanionUpdateRequest, CompanionUpdateStatus } from "./companion-update-runner.js";
@@ -19,8 +20,9 @@ import {
 // promote of that release here, then the Windows companion's release, which
 // the user's companion installs when the node asks it through the Edge. Each
 // step is the same typed operation an agent would call, in a fixed order,
-// with the same one-shot rules: a dispatch is never repeated (an uncertain one
-// is only reconciled), and prepare is retried only after a verified terminal
+// with the same one-shot rules: a POST is never repeated for an uncertain
+// receipt; interrupted dispatch admission is reconciled with the same identity,
+// and prepare is retried only after a verified terminal
 // failure on explicit resume. Any surprise stops the update for the agent.
 // The record is written before each effect so a new process can resume it.
 
@@ -555,7 +557,7 @@ export class McpUpdateRunner {
     });
   }
 
-  /** Dispatches once (the operationId is saved first) and follows the run to success. */
+  /** Saves the identity first; the typed receipt guard is the sole authority for submitting a POST. */
   private async workflow(
     record: McpUpdateRecord,
     key: "stage" | "activate" | "bootstrap" | "release" | "companion",
@@ -565,18 +567,41 @@ export class McpUpdateRunner {
     let run = record.data[key];
     const full = (operationId: string): McpUpdateWorkflowCall => ({ ...call, expectedMainSha: record.mainSha, operationId,
       ...(record.ownerScope === undefined ? {} : { ownerScope: record.ownerScope }) });
+    let reconcileFirst = run !== undefined;
     if (run === undefined) {
       run = { operationId: this.newId() };
       await this.save({ ...record, data: { ...record.data, [key]: run } });
-      const dispatched = await port.dispatch(full(run.operationId));
-      if (dispatched.status === "observed" && dispatched.state === "completed" && dispatched.conclusion !== "success") {
-        throw new StopUpdate("WORKFLOW_FAILED", `${call.workflow} ended ${dispatched.conclusion}.`);
-      }
     }
     const operationId = run.operationId;
-    let runId: number | undefined;
+    // A crash or failed receipt acquisition can leave a saved operationId
+    // without a remote dispatch. Reconcile first, then admit the SAME identity
+    // via the native receipt guard. Existing receipts prohibit a second POST.
+    let admissionPending = run.runId === undefined;
+    let leaseFailures = 0;
+    let runId: number | undefined = run.runId;
     await this.until(record, "WORKFLOW_TIMEOUT", call.workflow, async () => {
-      const observed = await port.reconcile(full(operationId));
+      let observed: McpUpdateWorkflowObservation;
+      try {
+        observed = reconcileFirst
+          ? await port.reconcile(full(operationId))
+          : { status: "outcome_unknown" };
+        reconcileFirst = true;
+        if (observed.status === "observed") admissionPending = false;
+        if (admissionPending) {
+          const dispatched = await port.dispatch(full(operationId));
+          admissionPending = false;
+          observed = dispatched.status === "observed" ? dispatched : await port.reconcile(full(operationId));
+        }
+      } catch (error) {
+        if (!(error instanceof AppError) || error.code !== "SOURCE_CONTROL_RECONCILIATION_REQUIRED" ||
+            error.details?.reason !== "receipt_lease_unavailable" || error.details.retryable !== true) throw error;
+        // Bounded wait spans the previous process's 90-second lease after
+        // handover. Reacquire normally; never steal or delete a lease.
+        if (++leaseFailures >= 7) throw new StopUpdate(error.code, error.message);
+        this.wait(record, "Esperando a liberação segura do recibo", runId, false);
+        return false;
+      }
+      leaseFailures = 0;
       if (observed.status !== "observed") {
         this.wait(record, "Esperando o GitHub mostrar o run", undefined, false);
         return false;

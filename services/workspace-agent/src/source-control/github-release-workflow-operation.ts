@@ -203,7 +203,7 @@ export class GitHubReleaseWorkflowOperation {
     const response=await this.options.client.getWorkflowRuns(input.owner,input.repository,input.workflow,input.expectedMainSha,context);
     if (!Number.isSafeInteger(response.total_count) || response.total_count<0 ||
         response.total_count>=100 || !Array.isArray(response.workflow_runs) ||
-        response.workflow_runs.length>100 || response.workflow_runs.length>response.total_count) {
+        response.workflow_runs.length>100 || response.workflow_runs.length!==response.total_count) {
       throw new Error("RELEASE_WORKFLOW_RUNS_NOT_EXHAUSTIVE");
     }
     const title=RUN_TITLE_PREFIX[input.workflow]+input.operationId;
