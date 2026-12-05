@@ -449,6 +449,41 @@ if ($script:mockStarts -ne 2) {
     throw 'Companion recovery started a task on an unsafe path.'
 }
 
+# Verification for a retry must observe, not restart, the old companion.
+& {
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ("mcp-recovery-proof-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path (Join-Path $fixture 'state') | Out-Null
+    $originalArguments = $script:mockTask.Actions[0].Arguments
+    try {
+        $argsForProof = $recoveryArgs.Clone()
+        $argsForProof.StateRoot = $fixture
+        $script:mockTask.Actions[0].Arguments = "MCP_V3_RELEASE_ROOT=$($script:mockReleaseRoot) MCP_V3_STATE_ROOT=$fixture companion-cli.js"
+        $script:mockTask.State = 'Ready'
+        if ((Ensure-McpV3LocalCompanionRunning @argsForProof -VerifyOnly) -ne 'unverified' -or $script:mockStarts -ne 2) {
+            throw 'Read-only proof attempted to restart the companion.'
+        }
+        $script:mockTask.State = 'Running'
+        $lockPath = Join-Path $fixture 'state\companion-instance.v1.json'
+        @{ instanceId = 'fixture'; pid = 42; releaseRoot = $script:mockReleaseRoot } |
+            ConvertTo-Json | Set-Content -LiteralPath $lockPath
+        $script:mockProofPath = Join-Path $script:mockReleaseRoot 'runtime\node\node.exe'
+        function Get-Process { param($Id, $ErrorAction) return [pscustomobject]@{ Path = $script:mockProofPath } }
+        if ((Ensure-McpV3LocalCompanionRunning @argsForProof -VerifyOnly) -ne 'running') {
+            throw 'Exact live companion recovery proof was rejected.'
+        }
+        $script:mockProofPath = Join-Path $fixture 'different.exe'
+        if ((Ensure-McpV3LocalCompanionRunning @argsForProof -VerifyOnly) -ne 'unverified') {
+            throw 'Recovery proof accepted a different executable.'
+        }
+        if ($script:mockStarts -ne 2) { throw 'Recovery verification changed task state.' }
+    }
+    finally {
+        $script:mockTask.Actions[0].Arguments = $originalArguments
+        Remove-Item -LiteralPath $fixture -Recurse -Force
+    }
+}
+
+
 
 # Execute the actual handoff publishing block with a simulated scheduler state.
 # No real task, identity, installation or release is touched.
@@ -564,6 +599,8 @@ if ($null -eq $guardAst) { throw 'Automatic update deferral guard is missing.' }
         }
         $installation = $fixture
         $request = $null
+        $receiptStarted = $false
+        $terminalReceiptWritten = $false
         $busy = & $runnerBlock | ConvertFrom-Json
         if ($busy.status -ne 'idle' -or $busy.reason -ne 'lifecycle-busy' -or
             [IO.File]::ReadAllText($requestPath) -cne '{"fixture":true}') {
@@ -632,6 +669,85 @@ if ($null -eq $guardAst) { throw 'Automatic update deferral guard is missing.' }
     & $guard
     $currentState.candidate = $null
     & $guard
+}
+
+
+# An already admitted request must never be executed again after a crash.
+& {
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ("mcp-receipt-replay-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $fixture | Out-Null
+    try {
+        $installation = $fixture
+        $state = $fixture
+        $requestPath = Join-Path $fixture 'update-request.v1.json'
+        $updatesRoot = Join-Path $fixture 'updates'
+        New-Item -ItemType Directory -Path $updatesRoot | Out-Null
+        $id = '00000000000040008000000000000001'
+        $tag = 'v1.1.0-companion.456'
+        $receiptPath = Join-Path $updatesRoot "result-$id.json"
+        $requestJson = @{ version = 1; operationId = $id; tag = $tag } | ConvertTo-Json -Compress
+        $runnerBlock = [scriptblock]::Create($updateRunner.Substring($updateRunner.IndexOf('$operationMutex = $null')))
+        function Enter-McpWindowsExecutionNodeOperationMutex { param($InstallationRoot, [switch]$TryAcquire) return 'fixture-mutex' }
+        function Exit-McpWindowsExecutionNodeOperationMutex { param($Mutex) if ($Mutex -ne 'fixture-mutex') { throw 'Invalid fixture mutex.' } }
+        function Write-McpV3UpdateResult { param($Value) throw 'Existing receipt must not be rewritten.' }
+        $request = $null
+        $receiptStarted = $false
+        $terminalReceiptWritten = $false
+        foreach ($status in @('running', 'failed', 'succeeded')) {
+            [IO.File]::WriteAllText($requestPath, $requestJson)
+            $receiptJson = @{ version = 1; operationId = $id; tag = $tag; status = $status } | ConvertTo-Json -Compress
+            [IO.File]::WriteAllText($receiptPath, $receiptJson)
+            if ($status -eq 'running') {
+                try {
+                    $null = & $runnerBlock
+                    throw 'A running receipt was replayed.'
+                }
+                catch {
+                    if ($_.Exception.Message -notmatch 'requires reconciliation') { throw }
+                }
+                if (-not (Test-Path -LiteralPath $requestPath)) { throw 'Uncertain request was removed.' }
+            }
+            else {
+                $result = & $runnerBlock | ConvertFrom-Json
+                if ($result.reason -ne 'request-already-terminal' -or (Test-Path -LiteralPath $requestPath)) {
+                    throw 'Terminal request was not reconciled without replay.'
+                }
+            }
+            if ([IO.File]::ReadAllText($receiptPath) -cne $receiptJson) { throw 'Existing receipt was modified.' }
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $fixture -Recurse -Force
+    }
+}
+
+
+# Exercise the actual receipt writer without any Scheduled Task effects.
+& {
+    $fixture = Join-Path ([IO.Path]::GetTempPath()) ("mcp-receipt-write-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $fixture | Out-Null
+    try {
+        $writer = $runnerAst.Find({
+            param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Write-McpV3UpdateResult'
+        }, $true)
+        if ($null -eq $writer) { throw 'Updater receipt writer is missing.' }
+        . ([scriptblock]::Create($writer.Extent.Text))
+        $script:resultPath = Join-Path $fixture 'result.json'
+        Write-McpV3UpdateResult -Value @{ version = 1; status = 'running' }
+        if ((Get-Content -LiteralPath $script:resultPath -Raw | ConvertFrom-Json).status -ne 'running') {
+            throw 'Admission marker was not persisted.'
+        }
+        Write-McpV3UpdateResult -Value @{ version = 1; status = 'succeeded' }
+        if ((Get-Content -LiteralPath $script:resultPath -Raw | ConvertFrom-Json).status -ne 'succeeded' -or
+            @(Get-ChildItem -LiteralPath $fixture).Count -ne 1) {
+            throw 'Terminal receipt replacement was not complete.'
+        }
+    }
+    finally {
+        $script:resultPath = $null
+        Remove-Item -LiteralPath $fixture -Recurse -Force
+    }
 }
 
 Write-Output 'MCP V3 local lifecycle contracts passed.'

@@ -74,6 +74,29 @@ describe("the Windows half of an MCP update on the companion", () => {
     expect(await runner.settled(UPDATE)).toMatchObject({ state: "failed", phase: "promote", error: { code: "ROLLED_BACK" } });
   });
 
+  it("retries a terminal verified Windows rollback within the same install", async () => {
+    const env = device();
+    const receipt = { requestId: "00000000-0000-4000-8000-000000000331", releaseId: TAG.slice(1),
+      installationRoot: "/runtime", resultPath: "/runtime/first.json" };
+    const recovered = { ...receipt, requestId: "00000000-0000-4000-8000-000000000332", resultPath: "/runtime/second.json" };
+    let attempts = 0;
+    env.port.promote = async (releaseId) => {
+      attempts += 1;
+      if (attempts === 1) return { status: "handover_started", cutoverReceipt: receipt };
+      Object.assign(env.state, { active: releaseId, candidate: null });
+      return { status: "handover_started", cutoverReceipt: recovered };
+    };
+    env.port.cutoverStatus = async (value) => value.requestId === receipt.requestId ? "failed" : "passed";
+    Object.assign(env.port, { canRetryCutover: async () => true });
+    const runner = companion(env.port);
+    await runner.handle({ updateId: UPDATE, tag: TAG });
+    expect(await runner.settled(UPDATE)).toMatchObject({ state: "succeeded", data: {
+      cutoverReceipt: recovered, failedCutoverReceipts: [receipt],
+    } });
+    await runner.handle({ updateId: UPDATE, tag: TAG, attempt: 1 });
+    expect(attempts).toBe(2);
+  });
+
   it("is done at once when the release is already active, and installs one update at a time", async () => {
     const env = device();
     env.state.active = "1.1.0-companion.4242";

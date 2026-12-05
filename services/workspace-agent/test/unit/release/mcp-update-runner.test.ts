@@ -21,6 +21,7 @@ const NEW = "1".repeat(64);
 let directory: string;
 /** The runner the companion answers, as the Edge would relay it. */
 let answering: McpUpdateRunner | undefined;
+const closeWorlds: Array<() => Promise<void>> = [];
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** An execution node, GitHub, Edge and Windows companion that behave, with knobs to make them not. */
@@ -53,6 +54,9 @@ function world(overrides: Partial<McpUpdatePort> = {}) {
     stateDirectory: path.join(directory, "companion"), port: () => windowsPort,
     report: (status) => answering?.observeCompanionUpdate(status), sleep: tick, pollMs: 1,
   });
+  let closed = false;
+  let lastRequest = Promise.resolve();
+  closeWorlds.push(async () => { closed = true; await lastRequest; });
   let runId = 100;
   const runs = new Map<string, number>();
   const port: McpUpdatePort = {
@@ -98,8 +102,9 @@ function world(overrides: Partial<McpUpdatePort> = {}) {
     ciRun: async () => 4242,
     companionReleased: async () => false,
     requestCompanionUpdate: (request) => {
+      if (closed) return;
       requests.push(request);
-      void companion.handle(request);
+      lastRequest = companion.handle(request);
     },
     progress: (_planId, title, steps, activity) => progress.push({ title, steps, activity }),
     finished: (record) => finished.push(record),
@@ -120,7 +125,12 @@ describe("the autonomous MCP update on the execution node", () => {
   };
 
   beforeEach(async () => { directory = await mkdtemp(path.join(os.tmpdir(), "mcp-update-")); });
-  afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
+  afterEach(async () => {
+    // Drain the companion's serialized receive queue before removing its ledger.
+    await Promise.all(closeWorlds.splice(0).map((close) => close()));
+    answering = undefined;
+    await rm(directory, { recursive: true, force: true });
+  });
 
   it("publishes MAIN step by step, moves the plan card and wakes the agent once at the end", async () => {
     const env = world();
@@ -607,6 +617,82 @@ describe("the autonomous MCP update on the execution node", () => {
     });
   });
 
+  it("retries one verified failed cutover within the same update and retains the original receipt", async () => {
+    const env = world();
+    const promote = env.port.promote;
+    const failedReceipt = {
+      requestId: "00000000-0000-4000-8000-000000000130",
+      releaseId: "1.1.0-beta.103-connector.1",
+      installationRoot: "/runtime",
+      resultPath: "/runtime/state/linux-cutover-runs/00000000-0000-4000-8000-000000000130/result.json",
+    };
+    const recoveredReceipt = { ...failedReceipt, requestId: "00000000-0000-4000-8000-000000000131",
+      resultPath: "/runtime/state/linux-cutover-runs/00000000-0000-4000-8000-000000000131/result.json" };
+    let attempts = 0;
+    env.port.promote = async (releaseId) => {
+      attempts += 1;
+      if (attempts === 1) return { status: "handover_started", cutoverReceipt: failedReceipt };
+      return { ...(await promote(releaseId)), cutoverReceipt: recoveredReceipt };
+    };
+    env.port.cutoverStatus = async (receipt) => receipt.requestId === failedReceipt.requestId ? "failed" : "passed";
+    Object.assign(env.port, { canRetryCutover: async (receipt: typeof failedReceipt, activeBefore: string) =>
+      receipt.requestId === failedReceipt.requestId && activeBefore === "1.1.0-beta.102-connector.1" });
+    const updates = runner(env.port);
+    const started = await updates.start({ mainSha: MAIN, planId: PLAN });
+    const done = await updates.settled(started.updateId);
+    expect(done).toMatchObject({ updateId: started.updateId, status: "succeeded",
+      data: { cutoverReceipt: recoveredReceipt, failedCutoverReceipts: [failedReceipt] } });
+    expect(attempts).toBe(2);
+    expect(env.dispatched).toHaveLength(5);
+  });
+
+  it("does not retry a second terminal cutover failure even with verified recovery", async () => {
+    const env = world();
+    const receipts = [130, 131].map((suffix) => {
+      const requestId = `00000000-0000-4000-8000-000000000${suffix}`;
+      return { requestId, releaseId: "1.1.0-beta.103-connector.1", installationRoot: "/runtime",
+        resultPath: `/runtime/state/linux-cutover-runs/${requestId}/result.json` };
+    });
+    let attempts = 0;
+    env.port.promote = async () => ({ status: "handover_started", cutoverReceipt: receipts[attempts++]! });
+    env.port.cutoverStatus = async () => "failed";
+    Object.assign(env.port, { canRetryCutover: async () => true });
+    const updates = runner(env.port);
+    const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(done).toMatchObject({ status: "failed", step: "oracle_promote", error: { code: "CUTOVER_FAILED" },
+      data: { cutoverReceipt: receipts[1], failedCutoverReceipts: [receipts[0]] } });
+    expect(attempts).toBe(2);
+    await updates.resume(done.updateId);
+    expect(await updates.settled(done.updateId)).toMatchObject({ status: "failed", error: { code: "CUTOVER_FAILED" } });
+    expect(attempts).toBe(2);
+  });
+
+  it("does not dispatch again when the recovery proof changes after admission", async () => {
+    const env = world();
+    const receipt = { requestId: "00000000-0000-4000-8000-000000000132",
+      releaseId: "1.1.0-beta.103-connector.1", installationRoot: "/runtime", resultPath: "/runtime/result.json" };
+    let attempts = 0;
+    env.port.promote = async () => { attempts += 1; return { status: "handover_started", cutoverReceipt: receipt }; };
+    env.port.cutoverStatus = async () => "failed";
+    let checks = 0;
+    Object.assign(env.port, { canRetryCutover: async () => ++checks === 1 });
+    const updates = runner(env.port);
+    const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(done).toMatchObject({ status: "failed", error: { code: "PROMOTE_RECONCILIATION_REQUIRED" },
+      data: { promoteRequested: false, failedCutoverReceipts: [receipt] } });
+    expect(attempts).toBe(1);
+  });
+
+  it("does not accept a new native handoff without its receipt even when the pointer changed", async () => {
+    const env = world();
+    Object.assign(env.port, { requiresCutoverReceipt: true });
+    const updates = runner(env.port);
+    const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(done).toMatchObject({ status: "failed", error: { code: "PROMOTE_OUTCOME_UNKNOWN" },
+      data: { promoteRequested: true, cutoverReceipt: null } });
+    expect(env.calls.filter((call) => call.startsWith("promote "))).toHaveLength(1);
+  });
+
   it("accepts a successful broker receipt only when the release is active", async () => {
     const env = world();
     const receipt = {
@@ -641,12 +727,12 @@ describe("the autonomous MCP update on the execution node", () => {
     let observations = 0;
     env.port.cutoverStatus = async () => {
       observations += 1;
-      return null;
+      return observations === 1 ? null : "passed";
     };
     const updates = runner(env.port);
     const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
-    expect(done.status).toBe("succeeded"); // The active release is independent positive evidence.
-    expect(observations).toBeGreaterThan(0);
+    expect(done.status).toBe("succeeded");
+    expect(observations).toBeGreaterThanOrEqual(2); // The active pointer alone precedes the final broker gate.
     expect(env.calls.filter((call) => call.startsWith("promote "))).toHaveLength(1);
   });
 

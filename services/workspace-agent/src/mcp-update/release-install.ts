@@ -1,8 +1,6 @@
-// prepare_release and promote_release of one release, each requested once,
-// for the execution node and for the Windows companion alike. What was
-// requested is saved before the call, so a process that dies in between, or
-// that the promote itself replaces, never asks again: its successor only
-// waits for the outcome.
+// Prepare and promote for the execution node and Windows companion. Intent
+// is persisted before each request; a lost reply is never replayed. Only a
+// terminal failed cutover with verified recovery can admit one new attempt.
 
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
@@ -63,8 +61,12 @@ export interface ReleaseInstallPort {
   prepare(tag: string, confirmationId?: string, ownerScope?: string): Promise<ReleaseConfirmation | { status: "started"; taskId: string }>;
   task(taskId: string, ownerScope?: string): Promise<"running" | "succeeded" | "failed">;
   promote(releaseId: string, confirmationId?: string): Promise<ReleaseConfirmation | { status: "handover_started"; cutoverReceipt?: CutoverReceipt }>;
+  /** New native handoffs must retain their exact receipt; legacy records may lack it. */
+  requiresCutoverReceipt?: boolean;
   /** Read-only terminal result for the same cutover, when its receipt is known. */
   cutoverStatus?(receipt: CutoverReceipt): Promise<"passed" | "failed" | null>;
+  /** Native proof that the terminal failed attempt restored the exact staged state. */
+  canRetryCutover?(receipt: CutoverReceipt, activeBefore: string): Promise<boolean>;
 }
 
 export interface ReleaseInstallData {
@@ -76,7 +78,8 @@ export interface ReleaseInstallData {
   failedPrepareTaskIds?: string[];
   promoteRequested?: boolean;
   promoteStartedAt?: string;
-  cutoverReceipt?: CutoverReceipt;
+  cutoverReceipt?: CutoverReceipt | null;
+  failedCutoverReceipts?: CutoverReceipt[];
 }
 
 export interface ReleaseInstallContext {
@@ -123,38 +126,65 @@ export async function prepareOnce(context: ReleaseInstallContext, tag: string, d
   return { ...data, prepareRequested: true, prepareTaskId: taskId };
 }
 
-/** Promotes once and waits for the release to be active; usually across the replacement of this process. */
+/** Waits for the same handoff across process replacement; retries only one proven terminal failure. */
 export async function promoteOnce(context: ReleaseInstallContext, releaseId: string, data: ReleaseInstallData): Promise<ReleaseInstallData> {
-  const { port, confirmationId } = context;
+  const { port } = context;
+  let confirmationId = context.confirmationId;
   let promoted = data;
-  if (!data.promoteRequested || confirmationId !== undefined) {
-    promoted = { ...data, promoteRequested: true, promoteStartedAt: context.now().toISOString() };
-    await context.save(promoted);
-    const result = await port.promote(releaseId, confirmationId);
-    if (result.status === "confirmation_required") {
-      throw new StopUpdate("CONFIRMATION_REQUIRED", "promote_release asks for confirmation.", {
-        confirmationId: result.confirmationId, reasons: result.reasons, expiresAt: result.expiresAt,
-      });
-    }
-    if (result.cutoverReceipt) {
-      if (result.cutoverReceipt.releaseId !== releaseId) {
-        throw new StopUpdate("CUTOVER_IDENTITY_MISMATCH", "The cutover handoff returned a different release.");
+  for (;;) {
+    if (!promoted.promoteRequested || confirmationId !== undefined) {
+      const previous = promoted.failedCutoverReceipts?.at(-1);
+      if (previous && (!promoted.activeBefore || !port.canRetryCutover ||
+          !await port.canRetryCutover(previous, promoted.activeBefore))) {
+        throw new StopUpdate("PROMOTE_RECONCILIATION_REQUIRED", "The failed cutover recovery evidence no longer matches the release state.");
       }
-      promoted = { ...promoted, cutoverReceipt: result.cutoverReceipt };
+      // Persist intent before the effect. A lost reply is never grounds for another dispatch.
+      promoted = { ...promoted, promoteRequested: true, promoteStartedAt: context.now().toISOString(), cutoverReceipt: null };
       await context.save(promoted);
+      const result = await port.promote(releaseId, confirmationId);
+      confirmationId = undefined;
+      if (result.status === "confirmation_required") {
+        throw new StopUpdate("CONFIRMATION_REQUIRED", "promote_release asks for confirmation.", {
+          confirmationId: result.confirmationId, reasons: result.reasons, expiresAt: result.expiresAt,
+        });
+      }
+      if (result.cutoverReceipt) {
+        if (result.cutoverReceipt.releaseId !== releaseId ||
+            promoted.failedCutoverReceipts?.some((receipt) => receipt.requestId === result.cutoverReceipt!.requestId)) {
+          throw new StopUpdate("CUTOVER_IDENTITY_MISMATCH", "The cutover handoff returned a different release or reused a failed request.");
+        }
+        promoted = { ...promoted, cutoverReceipt: result.cutoverReceipt };
+        await context.save(promoted);
+      } else if (port.requiresCutoverReceipt) {
+        throw new StopUpdate("PROMOTE_OUTCOME_UNKNOWN", "The native handoff returned no receipt; do not dispatch another promotion.");
+      }
     }
+    let retry = false;
+    await context.until("PROMOTE_TIMEOUT", "the promote", async () => {
+      const state = await port.releaseState();
+      const receipt = promoted.cutoverReceipt;
+      const status = receipt && port.cutoverStatus ? await port.cutoverStatus(receipt) : null;
+      if (status === "failed" && receipt) {
+        if (!promoted.failedCutoverReceipts?.length && promoted.activeBefore &&
+            state.active === promoted.activeBefore && state.candidate === releaseId &&
+            port.canRetryCutover && await port.canRetryCutover(receipt, promoted.activeBefore)) {
+          retry = true;
+          return true;
+        }
+        throw new StopUpdate("CUTOVER_FAILED", `Cutover broker ${receipt.requestId} reported failed.`);
+      }
+      // An active pointer can appear before the broker's final health gate.
+      // Legacy handoffs without receipts still use the original state reconciliation.
+      const awaitingReceipt = receipt === null && port.requiresCutoverReceipt;
+      if (state.active === releaseId) return state.candidate === null && !awaitingReceipt && (!receipt || !port.cutoverStatus || status === "passed");
+      if (!receipt && !awaitingReceipt && state.active === promoted.activeBefore && state.candidate === null) {
+        throw new StopUpdate("ROLLED_BACK", `The runtime went back to ${state.active}.`);
+      }
+      return false;
+    }, promoted.promoteStartedAt);
+    if (!retry) return promoted;
+    promoted = { ...promoted, promoteRequested: false, cutoverReceipt: null,
+      failedCutoverReceipts: [promoted.cutoverReceipt!] };
+    await context.save(promoted);
   }
-  await context.until("PROMOTE_TIMEOUT", "the promote", async () => {
-    const state = await port.releaseState();
-    if (promoted.cutoverReceipt && port.cutoverStatus &&
-        await port.cutoverStatus(promoted.cutoverReceipt) === "failed") {
-      throw new StopUpdate("CUTOVER_FAILED", `Cutover broker ${promoted.cutoverReceipt.requestId} reported failed.`);
-    }
-    if (state.active === releaseId) return true;
-    if (state.active === data.activeBefore && state.candidate === null) {
-      throw new StopUpdate("ROLLED_BACK", `The runtime went back to ${state.active}.`);
-    }
-    return false;
-  }, promoted.promoteStartedAt);
-  return promoted;
 }

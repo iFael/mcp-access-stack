@@ -72,7 +72,7 @@ describe("Oracle cutover broker terminal receipts", () => {
         brokerTaskName: "systemd-user:broker", projectRoot: directory,
       }),
     } as unknown as LocalAgent;
-    const port = createLocalAgentReleasePort(() => agent, "mcp-access-stack");
+    const port = createLocalAgentReleasePort(() => agent, "mcp-access-stack", "linux");
     try {
       const started = await port.promote(releaseId);
       expect(started.status).toBe("handover_started");
@@ -98,6 +98,66 @@ describe("Oracle cutover broker terminal receipts", () => {
       installedRoot = path.dirname(directory);
       await expect(port.cutoverStatus(receipt)).rejects.toMatchObject({ code: "EXECUTION_OUTCOME_UNKNOWN" });
     } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("verified cutover recovery", () => {
+  it.each(["linux", "win32"] as const)("requires a terminal bound receipt and unchanged state on %s", async (platform) => {
+    const directory = await mkdtemp(path.join(tmpdir(), "mcp-cutover-retry-"));
+    const oldRoot = process.env.MCP_V3_STATE_ROOT;
+    process.env.MCP_V3_STATE_ROOT = directory;
+    const local = platform === "win32";
+    const installationRoot = local ? path.join(directory, "App") : directory;
+    const requestId = "00000000-0000-4000-8000-000000000322";
+    const operationId = requestId.replaceAll("-", "");
+    const releaseId = local ? "1.1.0-companion.4242" : "1.1.0-beta.151-connector.1";
+    const activeBefore = local ? "1.1.0-companion.40000" : "1.1.0-beta.150-connector.1";
+    const stateSha256 = "a".repeat(64);
+    const manifestSha256 = "b".repeat(64);
+    const runRoot = local ? path.join(directory, "updates") : path.join(directory, "state", "linux-cutover-runs", requestId);
+    const resultPath = path.join(runRoot, local ? `result-${operationId}.json` : "result.json");
+    const receipt = { requestId, releaseId, installationRoot, resultPath };
+    const state = { active: { releaseId: activeBefore }, candidate: { releaseId, manifestSha256 } };
+    const installed = { installationRoot, state, stateSha256 };
+    const agent = { getReleaseState: async () => installed, promoteRelease: async () => ({ status: "handover_started", ...receipt }) } as unknown as LocalAgent;
+    const port = createLocalAgentReleasePort(() => agent, local ? "local-companion" : "mcp-access-stack", platform);
+    const result = { schemaVersion: 1, version: 1, requestId, operationId, releaseId, tag: `v${releaseId}`,
+      status: "failed", recoveryVerified: true, beforeStateSha256: stateSha256, activeBefore,
+      candidateManifestSha256: manifestSha256, completedAt: "2026-12-05T00:00:00Z" };
+    try {
+      await expect(port.promote(releaseId)).resolves.toMatchObject({ cutoverReceipt: receipt });
+      await expect(port.cutoverStatus!(receipt)).resolves.toBeNull();
+      await mkdir(runRoot, { recursive: true });
+      await writeFile(resultPath, JSON.stringify(result));
+      if (local) {
+        const pending = path.join(directory, "update-request.v1.json");
+        await writeFile(pending, JSON.stringify({ operationId }));
+        await expect(port.cutoverStatus!(receipt)).resolves.toBeNull();
+        await expect(port.canRetryCutover!(receipt, activeBefore)).resolves.toBe(false);
+        await rm(pending);
+      } else {
+        await expect(port.canRetryCutover!(receipt, activeBefore)).resolves.toBe(false);
+        await writeFile(path.join(runRoot, "request.json"), JSON.stringify({ schemaVersion: 1, requestId, releaseId,
+          installationRoot, expectedStateSha256: stateSha256, candidateManifestSha256: manifestSha256 }));
+      }
+      await expect(port.cutoverStatus!(receipt)).resolves.toBe("failed");
+      await expect(port.canRetryCutover!(receipt, activeBefore)).resolves.toBe(true);
+      installed.stateSha256 = "c".repeat(64);
+      await expect(port.canRetryCutover!(receipt, activeBefore)).resolves.toBe(false);
+      installed.stateSha256 = stateSha256;
+      state.candidate.manifestSha256 = "d".repeat(64);
+      await expect(port.canRetryCutover!(receipt, activeBefore)).resolves.toBe(false);
+      state.candidate.manifestSha256 = manifestSha256;
+      await writeFile(resultPath, JSON.stringify({ ...result, recoveryVerified: false }));
+      await expect(port.canRetryCutover!(receipt, activeBefore)).resolves.toBe(false);
+      await writeFile(resultPath, JSON.stringify({ ...result, status: local ? "succeeded" : "passed" }));
+      await expect(port.cutoverStatus!(receipt)).resolves.toBe("passed");
+      await expect(port.canRetryCutover!(receipt, activeBefore)).resolves.toBe(false);
+    } finally {
+      if (oldRoot === undefined) delete process.env.MCP_V3_STATE_ROOT;
+      else process.env.MCP_V3_STATE_ROOT = oldRoot;
       await rm(directory, { recursive: true, force: true });
     }
   });

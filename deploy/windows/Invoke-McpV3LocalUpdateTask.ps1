@@ -47,6 +47,12 @@ $request = $null
 $operationId = $null
 $requestedTag = $null
 $resultPath = $null
+$receiptStarted = $false
+$terminalReceiptWritten = $false
+$effectCompleted = $false
+$beforeStateSha256 = $null
+$activeBefore = $null
+$candidateManifestSha256 = $null
 
 function Write-McpV3UpdateResult {
     param([Parameter(Mandatory = $true)][object]$Value)
@@ -54,16 +60,23 @@ function Write-McpV3UpdateResult {
         return
     }
     $temporary = "$($script:resultPath).tmp.$([guid]::NewGuid().ToString('N'))"
+    $backup = "$temporary.previous"
     try {
-        [IO.File]::WriteAllText(
-            $temporary,
-            (($Value | ConvertTo-Json -Depth 6) + [Environment]::NewLine),
-            [Text.UTF8Encoding]::new($false)
-        )
-        Move-Item -LiteralPath $temporary -Destination $script:resultPath -Force
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($Value | ConvertTo-Json -Depth 6) + [Environment]::NewLine)
+        $stream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        }
+        finally { $stream.Dispose() }
+        # Never remove an existing admission marker while publishing its result.
+        if ([IO.File]::Exists($script:resultPath)) {
+            [IO.File]::Replace($temporary, $script:resultPath, $backup)
+        }
+        else { [IO.File]::Move($temporary, $script:resultPath) }
     }
     finally {
-        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $temporary, $backup -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -76,7 +89,8 @@ function Ensure-McpV3LocalCompanionRunning {
         [Parameter(Mandatory = $true)][string]$StateRoot,
         [Parameter(Mandatory = $true)][string]$TaskName,
         [Parameter(Mandatory = $true)][string]$CurrentUser,
-        [switch]$AllowUnsignedDevelopment
+        [switch]$AllowUnsignedDevelopment,
+        [switch]$VerifyOnly
     )
 
     $tasks = @(Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop)
@@ -111,8 +125,25 @@ function Ensure-McpV3LocalCompanionRunning {
     }
 
     if ([string]$task.State -eq 'Running') {
+        if ($VerifyOnly) {
+            if (-not [bool]$task.Settings.Enabled) { return 'disabled' }
+            Assert-McpPublicFile -Path $launcher -AllowUnsignedDevelopment:$AllowUnsignedDevelopment
+            $lockPath = Join-Path $StateRoot 'state\companion-instance.v1.json'
+            $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json
+            if ([string]::IsNullOrWhiteSpace([string]$lock.instanceId) -or [int]$lock.pid -le 0 -or
+                [IO.Path]::GetFullPath([string]$lock.releaseRoot) -ne $releaseRoot) {
+                return 'unverified'
+            }
+            $process = Get-Process -Id ([int]$lock.pid) -ErrorAction SilentlyContinue
+            $expectedNode = Join-Path $releaseRoot 'runtime\node\node.exe'
+            if ($null -eq $process -or [string]::IsNullOrWhiteSpace([string]$process.Path) -or
+                [IO.Path]::GetFullPath([string]$process.Path) -ne [IO.Path]::GetFullPath($expectedNode)) {
+                return 'unverified'
+            }
+        }
         return 'running'
     }
+    if ($VerifyOnly) { return 'unverified' }
     if (-not [bool]$task.Settings.Enabled -or [string]$task.State -eq 'Disabled') {
         return 'disabled'
     }
@@ -174,6 +205,32 @@ try {
             throw 'MCP V3 local update request tag is invalid.'
         }
         $resultPath = Join-Path $updatesRoot ("result-$operationId.json")
+        if (Test-Path -LiteralPath $resultPath) {
+            $existing = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+            if ([int]$existing.version -ne 1 -or [string]$existing.operationId -ne $operationId -or
+                [string]$existing.tag -ne $requestedTag) { throw 'Existing update receipt identity does not match.' }
+            if ([string]$existing.status -in @('succeeded', 'failed')) {
+                $terminalReceiptWritten = $true
+                [pscustomobject]@{ status = 'idle'; reason = 'request-already-terminal'; operationId = $operationId } | ConvertTo-Json -Compress
+                return
+            }
+            throw 'An earlier update execution requires reconciliation; refusing to replay it.'
+        }
+        $statePath = Get-McpWindowsExecutionNodeStatePath -InstallationRoot $installation
+        $before = Read-McpWindowsExecutionNodeState -Path $statePath
+        if ($null -eq $before -or $null -eq $before.active) { throw 'Update requires an active release.' }
+        $beforeStateSha256 = (Get-FileHash -LiteralPath $statePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $activeBefore = [string]$before.active.releaseId
+        if ($null -ne $before.candidate -and $requestedTag -eq "v$($before.candidate.releaseId)") {
+            $candidateManifestSha256 = [string]$before.candidate.manifestSha256
+        }
+        # Persist admission before effects; a crash must never replay this request.
+        Write-McpV3UpdateResult -Value ([ordered]@{
+            version = 1; operationId = $operationId; status = 'running'
+            tag = if ([string]::IsNullOrWhiteSpace($requestedTag)) { $null } else { $requestedTag }
+            startedAt = [DateTimeOffset]::UtcNow.ToString('O')
+        })
+        $receiptStarted = $true
     }
     else {
         $companionRecovery = Ensure-McpV3LocalCompanionRunning -InstallationRoot $installation -StateRoot $state -TaskName $CompanionTaskName -CurrentUser ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -AllowUnsignedDevelopment:$AllowUnsignedDevelopment
@@ -233,6 +290,7 @@ try {
     }
 
     $output = @(& $updater @updaterArguments)
+    $effectCompleted = $true
     if ($null -ne $request) {
         Write-McpV3UpdateResult -Value ([ordered]@{
             version = 1
@@ -242,25 +300,42 @@ try {
             completedAt = [DateTimeOffset]::UtcNow.ToString('O')
             updaterOutput = ($output -join [Environment]::NewLine)
         })
+        $terminalReceiptWritten = $true
     }
     $output
 }
 catch {
-    if ($null -ne $request) {
+    # If the effect returned but its receipt could not be persisted, retain
+    # the running marker rather than invent a terminal failure or replay it.
+    if ($receiptStarted -and -not $terminalReceiptWritten -and -not $effectCompleted) {
+        $failure = $_
+        $recoveryVerified = $false
+        if ($null -ne $candidateManifestSha256 -and $null -ne $beforeStateSha256) {
+            try {
+                $recoveryVerified = (Get-FileHash -LiteralPath $statePath -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $beforeStateSha256 -and
+                    (Ensure-McpV3LocalCompanionRunning -InstallationRoot $installation -StateRoot $state -TaskName $CompanionTaskName -CurrentUser ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -AllowUnsignedDevelopment:$AllowUnsignedDevelopment -VerifyOnly) -eq 'running'
+            }
+            catch { $recoveryVerified = $false }
+        }
         Write-McpV3UpdateResult -Value ([ordered]@{
             version = 1
             operationId = $operationId
             status = 'failed'
+            recoveryVerified = [bool]$recoveryVerified
+            beforeStateSha256 = $beforeStateSha256
+            activeBefore = $activeBefore
+            candidateManifestSha256 = $candidateManifestSha256
             tag = if ([string]::IsNullOrWhiteSpace($requestedTag)) { $null } else { $requestedTag }
             completedAt = [DateTimeOffset]::UtcNow.ToString('O')
-            error = $_.Exception.Message
+            error = $failure.Exception.Message
         })
+        $terminalReceiptWritten = $true
     }
     throw
 }
 finally {
     try {
-        if ($null -ne $request) {
+        if ($terminalReceiptWritten) {
             Remove-Item -LiteralPath $requestPath -Force -ErrorAction SilentlyContinue
         }
     }
