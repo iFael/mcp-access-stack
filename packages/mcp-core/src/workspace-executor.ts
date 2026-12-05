@@ -22,6 +22,8 @@ import type {
   PrepareReleaseResult,
   PromoteReleaseInput,
   PromoteReleaseResult,
+  ArchiveReleaseCandidateInput,
+  ArchiveReleaseCandidateResult,
 } from "./release-lifecycle-contracts.js";
 import type { OracleListInstancesInput, OracleListInstancesResult } from "./oracle-instance-contracts.js";
 import type { OracleDiskAuditInput, OracleDiskAuditResult, OracleDiskAuditProvisionInput, OracleDiskAuditProvisionResult } from "./oracle-disk-contracts.js";
@@ -120,6 +122,7 @@ export interface WorkspaceExecutor {
     input: PromoteReleaseInput,
     context?: OperationContext,
   ): Promise<PromoteReleaseResult>;
+  archiveReleaseCandidate?(input: ArchiveReleaseCandidateInput, context?: OperationContext): Promise<ArchiveReleaseCandidateResult>;
   pruneReleases(input: PruneReleasesInput, context?: OperationContext): Promise<PruneReleasesResult>;
   runValidation(
     input: RunWorkspaceValidationInput,

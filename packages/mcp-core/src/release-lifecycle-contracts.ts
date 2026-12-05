@@ -36,6 +36,7 @@ export const getReleaseStateResultSchema = z
     workspaceId: workspaceIdSchema,
     installationRoot: z.string().min(1),
     state: windowsExecutionNodeStateSchema,
+    stateSha256: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
     activeBootstrap: z
       .object({
         updateScriptPresent: z.boolean(),
@@ -148,3 +149,26 @@ export const promoteReleaseResultSchema = z
   .refine((value) => promoteReleaseResultValueSchema.safeParse(value).success, {
     message: "Invalid promote_release MCP result.",
   }) as z.ZodType<PromoteReleaseResult>;
+
+const archiveDigestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
+const archiveOperationIdSchema = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+export const archiveReleaseCandidateInputSchema = z.object({
+  workspaceId: z.literal("mcp-access-stack"),
+  releaseId: releaseIdSchema.refine(id => /^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?$/u.test(id) && !id.includes("..")),
+  manifestSha256: archiveDigestSchema,
+  expectedStateSha256: archiveDigestSchema,
+  requestId: archiveOperationIdSchema,
+  operationId: archiveOperationIdSchema,
+}).strict();
+export type ArchiveReleaseCandidateInput = z.infer<typeof archiveReleaseCandidateInputSchema>;
+
+export const archiveReleaseCandidateResultSchema = z.object({
+  status: z.enum(["archived", "already_archived"]),
+  operationId: archiveOperationIdSchema,
+  releaseId: releaseIdSchema,
+  manifestSha256: archiveDigestSchema,
+  requestId: archiveOperationIdSchema,
+  receiptSha256: archiveDigestSchema,
+  stateSha256: archiveDigestSchema,
+}).strict();
+export type ArchiveReleaseCandidateResult = z.infer<typeof archiveReleaseCandidateResultSchema>;

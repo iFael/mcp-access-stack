@@ -121,6 +121,11 @@ export class SubprocessWorkspaceExecutor implements WorkspaceExecutor, GitReposi
       Promise.reject(this.notImplemented("promoteRelease"));
   }
 
+  archiveReleaseCandidate(...args: Parameters<NonNullable<WorkspaceExecutor["archiveReleaseCandidate"]>>) {
+    return this.fallback?.archiveReleaseCandidate?.(...args) ??
+      Promise.reject(this.notImplemented("archiveReleaseCandidate"));
+  }
+
   pruneReleases(...args: Parameters<WorkspaceExecutor["pruneReleases"]>) {
     return this.fallback?.pruneReleases(...args) ?? Promise.reject(this.notImplemented("pruneReleases"));
   }

@@ -1,4 +1,5 @@
 import os from "node:os";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it } from "@jest/globals";
@@ -80,6 +81,57 @@ describe("ReleaseLifecycleService", () => {
     const other={...workspace,rootPath:path.join(installationRoot,"other")} as ResolvedWorkspace;
     await expect(new ReleaseLifecycleService({} as any,{} as any,"linux")
       .prune(other,payload)).rejects.toMatchObject({code:"PERMISSION_DENIED"});
+  });
+
+  it("binds archive to the trusted Oracle host, manifest-pinned bootstrap and exact state digest", async () => {
+    installationRoot = await realpath(installationRoot);
+    process.env.MCP_ACCESS_STACK_INSTALLATION_ROOT = installationRoot;
+    workspace.rootPath = path.join(installationRoot,"project");
+    process.env.VS_CODE_GPT_STACK_ROOT = workspace.rootPath;
+    const trusted = { ...workspace, id:"mcp-access-stack", confirmationMode:"trusted-workspace",
+      permissionProfile:"full-repo-write", canonicalRootPath:workspace.rootPath,
+      allowedRoots:[{logicalPath:".",absolutePath:workspace.rootPath,canonicalPath:workspace.rootPath,kind:"directory"}],
+      blockedGlobs:[],allowWrites:["."],allowShell:["."],allowedShells:["pwsh"] } as ResolvedWorkspace;
+    const sha = (value:string) => createHash("sha256").update(value).digest("hex");
+    const activeRoot = path.join(installationRoot,"releases",ACTIVE);
+    const script = path.join(activeRoot,"deploy","linux","archive-release-candidate.mjs");
+    const scriptBytes = "# archive bootstrap fixture";
+    const starter = "# MCP_ARCHIVE_BOOTSTRAP_SHA256=" + sha(scriptBytes) + "\n";
+    await mkdir(path.dirname(script),{recursive:true});
+    await writeFile(script,scriptBytes);
+    await writeFile(path.join(path.dirname(script),"Start-McpAccessStackCutover.sh"),starter);
+    // Old updater manifests list the starter, but not the new script.
+    const manifest = JSON.stringify({releaseId:ACTIVE,platform:"linux-x64",artifacts:[
+      {path:"deploy/linux/Start-McpAccessStackCutover.sh",sha256:sha(starter)}]});
+    await writeFile(path.join(activeRoot,"linux-release-manifest.json"),manifest);
+    const stateRoot = path.join(installationRoot,"state");
+    await mkdir(stateRoot,{recursive:true});
+    const state = JSON.stringify({version:1,active:{releaseId:ACTIVE,manifestSha256:sha(manifest),materializedAt:ISO},
+      candidate:{releaseId:CANDIDATE,manifestSha256:"1".repeat(64),materializedAt:ISO},previous:null,updatedAt:ISO});
+    await writeFile(path.join(stateRoot,"lifecycle-state.v1.json"),state);
+    const input = {workspaceId:"mcp-access-stack" as const,releaseId:CANDIDATE,manifestSha256:"1".repeat(64),
+      expectedStateSha256:sha(state),operationId:"123e4567-e89b-42d3-a456-426614174001",
+      requestId:"123e4567-e89b-42d3-a456-426614174002"};
+    let executed = 0;
+    const shell = {runAuthorizedCommandToFiles:async (_workspace:ResolvedWorkspace,cmd:any)=>{
+      executed++;
+      expect(cmd.command).toContain("/usr/bin/flock");
+      expect(cmd.command).toContain("archive-release-candidate.mjs");
+      expect(cmd.command).toContain(input.operationId);
+      return {status:"executed",shell:"pwsh",cwd:".",exitCode:0,stdout:JSON.stringify({
+        status:"archived",releaseId:input.releaseId,operationId:input.operationId,requestId:input.requestId,
+        manifestSha256:input.manifestSha256,receiptSha256:"2".repeat(64),stateSha256:"3".repeat(64)}),
+        stderr:"",timedOut:false};
+    }};
+    const service = new ReleaseLifecycleService(shell as any,{} as any,"linux");
+    expect((await service.getState(trusted)).stateSha256).toBe(sha(state));
+    await expect(service.archive(workspace,input,{})).rejects.toMatchObject({code:"PERMISSION_DENIED"});
+    await expect(new ReleaseLifecycleService(shell as any,{} as any,"win32").archive(trusted,input,{}))
+      .rejects.toMatchObject({code:"PERMISSION_DENIED"});
+    await expect(service.archive(trusted,input,{})).resolves.toMatchObject({status:"archived"});
+    await writeFile(script,"tampered archive bootstrap");
+    await expect(service.archive(trusted,input,{})).rejects.toMatchObject({code:"EXECUTION_STATE_INVALID"});
+    expect(executed).toBe(1);
   });
 
   it("reads R10 local lifecycle state without the legacy stack root", async () => {

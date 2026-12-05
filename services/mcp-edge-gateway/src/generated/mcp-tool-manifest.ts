@@ -1965,6 +1965,10 @@ export const EDGE_MCP_TOOL_MANIFEST = [
           ],
           "type": "object"
         },
+        "stateSha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
         "workspaceId": {
           "minLength": 1,
           "type": "string"
@@ -2222,6 +2226,10 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                     "updatedAt"
                   ],
                   "type": "object"
+                },
+                "stateSha256": {
+                  "pattern": "^[a-f0-9]{64}$",
+                  "type": "string"
                 },
                 "workspaceId": {
                   "minLength": 1,
@@ -3683,6 +3691,117 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "type": "object"
     },
     "title": "Promote release"
+  },
+  {
+    "_meta": {
+      "io.github.ifael/next-step": "read get_release_state to verify the slot; reconcile uncertainty with the exact same operationId and arguments.",
+      "securitySchemes": [
+        {
+          "scopes": [
+            "workspaces:read"
+          ],
+          "type": "oauth2"
+        }
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Owner-only administrative operation. Requires explicit owner authorization for the exact candidate, manifest digest, lifecycle state SHA and terminal failed cutover request. Releases the candidate slot without deleting packages, changing active/previous, promoting a contract or transferring write authority. Reuse the same operationId and all arguments after an uncertain result. Never archives a running or unreconciled promotion. Next: read get_release_state to verify the slot; reconcile uncertainty with the exact same operationId and arguments.",
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "expectedStateSha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "manifestSha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "operationId": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "releaseId": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+        },
+        "requestId": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "workspaceId": {
+          "const": "mcp-access-stack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "releaseId",
+        "manifestSha256",
+        "expectedStateSha256",
+        "requestId",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "name": "archive_release_candidate",
+    "outputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "manifestSha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "operationId": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "receiptSha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "releaseId": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+        },
+        "requestId": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "stateSha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "archived",
+            "already_archived"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "operationId",
+        "releaseId",
+        "manifestSha256",
+        "requestId",
+        "receiptSha256",
+        "stateSha256"
+      ],
+      "type": "object"
+    },
+    "title": "Archive failed Oracle release candidate"
   },
   {
     "_meta": {
@@ -33569,15 +33688,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "26f7234f5556a9b6cf5cbfb1ef37a2d32a9216d4a7b4ae00d94896984c4fbfcc",
-  "serverVersion": "0.4.0-catalog.c26f7234f5556.s9c61a0b06e4a",
-  "toolCount": 146,
-  "toolSetRevision": "9c61a0b06e4a3770bba42ad844bfbdbf6e5b7ca178a0f2d257797f469e6f8cee"
+  "contractRevision": "dc962020903953ac1013e557e0714ebbbaffb41639841f77066133551b6ba554",
+  "serverVersion": "0.4.0-catalog.cdc9620209039.s4bc9bae3bd04",
+  "toolCount": 147,
+  "toolSetRevision": "4bc9bae3bd049a696bf215430c2cbb5b672a469d5004be9116d266a0de56b032"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.c26f7234f5556.s9c61a0b06e4a"
+  "version": "0.4.0-catalog.cdc9620209039.s4bc9bae3bd04"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

@@ -34,6 +34,7 @@ $execute || fail 'Update preparation is intentionally gated. Re-run with --execu
 [[ -d "$installation_root" ]] || fail "Installation root was not found: $installation_root"
 
 installation_root="$(readlink -f -- "$installation_root")"
+script_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 # Paths are absolute from here on; leave the caller's directory, which the
 # service account may not be able to read (find then fails on exit).
 cd /
@@ -44,6 +45,12 @@ staging_root="$installation_root/staging"
 home_root="$installation_root/home"
 [[ -f "$state_path" ]] || fail 'Execution-node lifecycle state is not initialized.'
 
+lifecycle_helper="$script_root/release-lifecycle-lock.sh"
+[[ "$(sha256sum "$lifecycle_helper" | awk '{print $1}')" == "757bff7ba5966aa197acd9a390dc186f788cb920c705208e9744b8f224ae1639" ]] ||
+  fail 'Oracle lifecycle lock helper digest mismatch.'
+source "$lifecycle_helper"
+acquire_release_lifecycle_lock "$state_root"
+
 for command in git node npm sha256sum mktemp jq; do
   command -v "$command" >/dev/null 2>&1 || fail "Required command was not found: $command"
 done
@@ -53,6 +60,11 @@ release_id="${tag#v}"
 active_release="$(jq -r '.active.releaseId // empty' "$state_path")"
 [[ -n "$active_release" ]] || fail 'Release preparation requires an active release.'
 [[ "$active_release" != "$release_id" ]] || fail 'Candidate release must differ from the active release.'
+candidate_release="$(jq -r '.candidate.releaseId // empty' "$state_path")"
+[[ -z "$candidate_release" || "$candidate_release" == "$release_id" ]] ||
+  fail 'Another candidate is pending; reconcile it before preparing a different release.'
+assert_not_archived "$state_root" "$release_id"
+assert_no_unfinished_cutover "$state_root" "$candidate_release"
 
 remote_url="https://github.com/$repository.git"
 peeled_sha="$(git ls-remote "$remote_url" "refs/tags/$tag^{}" | awk 'NR==1 {print $1}')"
@@ -131,7 +143,7 @@ else
     fail 'Prepared release Browser font bundle contains no TrueType fonts.'
   [[ -s "$native_manifest" ]] || fail 'Prepared release is missing the Browser native package manifest.'
 
-  for required in     "services/mcp-gateway/dist/edge-connector-cli.js"     "services/browser-worker/dist/server.js"     "services/workspace-agent/dist/index.js"     "packages/mcp-core/dist/index.js"     "packages/edge-protocol/dist/index.js"     "deploy/linux/Start-McpEdgeConnector.sh"     "deploy/linux/Install-McpAccessStack.sh"     "deploy/linux/Update-McpAccessStack.sh"     "deploy/linux/Prepare-McpBrowserRuntime.sh"     "deploy/linux/Start-McpAccessStackCutover.sh"     "deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"     "deploy/common/prune-mcp-v3-local.mjs"; do
+  for required in     "services/mcp-gateway/dist/edge-connector-cli.js"     "services/browser-worker/dist/server.js"     "services/workspace-agent/dist/index.js"     "packages/mcp-core/dist/index.js"     "packages/edge-protocol/dist/index.js"     "deploy/linux/Start-McpEdgeConnector.sh"     "deploy/linux/Install-McpAccessStack.sh"     "deploy/linux/Update-McpAccessStack.sh"     "deploy/linux/Prepare-McpBrowserRuntime.sh"     "deploy/linux/Start-McpAccessStackCutover.sh"     "deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1"     "deploy/linux/release-lifecycle-lock.sh"     "deploy/linux/archive-release-candidate.mjs"     "deploy/common/prune-mcp-v3-local.mjs"; do
     [[ -f "$source_root/$required" ]] || fail "Built release is missing required runtime file: $required"
   done
 
@@ -161,6 +173,8 @@ const files = [
   "runtime/native-libs/packages.v1.tsv",
   "deploy/linux/Start-McpAccessStackCutover.sh",
   "deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1",
+  "deploy/linux/release-lifecycle-lock.sh",
+  "deploy/linux/archive-release-candidate.mjs",
   "deploy/common/prune-mcp-v3-local.mjs",
   "deploy/linux/mcp-access-stack-edge-connector.service",
 ];
