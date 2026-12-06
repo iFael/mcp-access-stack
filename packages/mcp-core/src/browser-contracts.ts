@@ -104,7 +104,7 @@ export const browserTabSchema = z
     lockedUrl: z.url().optional(),
     viewerUrl: z.url().optional(),
     paused: z.boolean().optional(),
-    localHtmlReadOnly: z.literal(true).optional(),
+    localHtmlShared: z.literal(true).optional(),
   })
   .strict();
 export type BrowserTab = z.infer<typeof browserTabSchema>;

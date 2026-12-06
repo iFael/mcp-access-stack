@@ -2,7 +2,7 @@
 export const PERSONAL_DOM_SETTLE_SOURCE = String.raw`
 async function settlePersonalDom(tabId, signal) {
   throwIfAborted(signal, "dom-settle", false);
-  const [result] = await chrome.scripting.executeScript({
+  const [result] = await executeOwnedPersonalScript({
     target: { tabId: chromeTabIdFrom(tabId) },
     func: observePersonalDomQuiet,
     args: [70, 300, 3000],
@@ -16,7 +16,7 @@ async function revalidatePersonalClickAfterAttach(chromeTabId, target, input, po
   // Chrome's debugger infobar can move the viewport after initial hit-testing.
   await settlePersonalViewport(target, signal);
   throwIfAborted(signal, "click", false);
-  const [check] = await chrome.scripting.executeScript({
+  const [check] = await executeOwnedPersonalScript({
     target: { tabId: chromeTabId },
     func: pixel ? probePersonalPixelTarget : probeGuardedElement,
     args: pixel

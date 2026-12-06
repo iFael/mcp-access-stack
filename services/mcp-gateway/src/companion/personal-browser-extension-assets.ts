@@ -149,6 +149,7 @@ const personalTaskDebuggers = new Map();
 const personalLegacyRefsByTab = new Map();
 const personalDebuggerTransitions = new Map();
 globalThis.__mcpV3PersonalPendingInput = new Map();
+globalThis.__mcpV3LocalHtmlScopes = new Map();
 globalThis.__mcpV3PersonalDebuggerTransitions = personalDebuggerTransitions;
 globalThis.__mcpV3PersonalViewportSessions = personalViewportSessions;
 globalThis.__mcpV3PersonalTaskDebuggers = personalTaskDebuggers;
@@ -230,7 +231,7 @@ async function attachGuardedDebugger(target) {
     // attached, inside this same transition, before another action may attach.
     // Never detach a borrowed session or one whose ownership has changed.
     try {
-      if (chrome.debugger.onEvent) await chrome.debugger.sendCommand(target, "Page.enable");
+      if (chrome.debugger.onEvent) await sendScopedPersonalCommand(target, "Page.enable");
       if (held.get(key) !== session) throw coded("EXECUTION_STATE_INVALID", "Chrome debugger detached during initialization.");
       if (!abandoned) {
         session.ready = true;
@@ -344,7 +345,7 @@ function holdPersonalTaskDebugger(chromeTabId) {
     held.dialog = dialog;
     held.dialogHandling = undefined;
     if (type === "alert" && !manuallyArmed) {
-      held.dialogHandling = chrome.debugger.sendCommand({ tabId: chromeTabId },
+      held.dialogHandling = sendScopedPersonalCommand({ tabId: chromeTabId },
         "Page.handleJavaScriptDialog", { accept: true }).then(() => {
           dialog.state = "handled";
         }, () => {
@@ -615,13 +616,28 @@ async function runRequest(operation, input, signal, timing, reportPhase) {
     reportPhase?.("ownership");
     await refuseDuringPersonalHandoff(operation, input);
     await refusePausedPersonalTab(operation, input);
+    // Bind local operations to the selected file and current document before
+    // dispatch. Privileged cross-file and cross-frame operations stay blocked.
+    const local = await guardLocalHtmlOperation(operation, input);
     throwIfAborted(signal, operation, false);
     if (queueKey && typeof input?.tabId === "string" && !["closeTab", "dialog", "videoStop"].includes(operation) &&
         globalThis.__mcpV3PersonalPendingInput?.has(String(chromeTabIdFrom(input.tabId)))) {
       throw coded("EXECUTION_STATE_INVALID", "Previous CDP input is unresolved; no new tab operation was dispatched.");
     }
-    try { return await perform(operation, input, signal, timing, reportPhase); }
-    finally { if (timing) timing.actionMs += Math.max(0, performance.now() - started - (timing.snapshotMs - previousSnapshot)); }
+    const releaseLocal = local ? acquireLocalHtmlScope(local) : undefined;
+    try {
+      const result = await perform(operation, input, signal, timing, reportPhase);
+      if (local && operation !== "navigate") {
+        try { await assertLocalHtmlGrant(local.tabId, local.grant); }
+        catch { throw coded(queueKey ? "EXECUTION_OUTCOME_UNKNOWN" : "ACTION_BLOCKED_BY_POLICY",
+          "The shared HTML document changed during the operation; no result from another document is returned."); }
+      }
+      return result;
+    }
+    finally {
+      releaseLocal?.();
+      if (timing) timing.actionMs += Math.max(0, performance.now() - started - (timing.snapshotMs - previousSnapshot));
+    }
   };
   if (!queueKey) {
     throwIfAborted(signal, operation, false);
@@ -1515,7 +1531,7 @@ async function finalizePersonalDialog(chromeTabId, dismiss) {
   clearTimeout(session.timer);
   chrome.debugger.onEvent.removeListener(session.listener);
   if (dismiss && session.open) {
-    await chrome.debugger.sendCommand({ tabId: chromeTabId }, "Page.handleJavaScriptDialog", {
+    await sendScopedPersonalCommand({ tabId: chromeTabId }, "Page.handleJavaScriptDialog", {
       accept: false,
     }).catch(() => undefined);
   }
@@ -1561,7 +1577,7 @@ async function observePersonalDialog(input, signal) {
           (input.promptText !== undefined && held.dialogType !== "prompt")) {
         throw coded("BROWSER_CONFIRMATION_INVALID", "Dialog page or expected input changed.");
       }
-      await chrome.debugger.sendCommand({ tabId: chromeTabId }, "Page.handleJavaScriptDialog", {
+      await sendScopedPersonalCommand({ tabId: chromeTabId }, "Page.handleJavaScriptDialog", {
         accept: input.response === "accept",
         ...(input.response === "accept" && held.dialogType === "prompt"
           ? { promptText: input.promptText ?? "" } : {}),
@@ -1586,7 +1602,7 @@ async function observePersonalDialog(input, signal) {
     }
     let responded = false;
     try {
-      await chrome.debugger.sendCommand({ tabId: chromeTabId }, "Page.handleJavaScriptDialog", {
+      await sendScopedPersonalCommand({ tabId: chromeTabId }, "Page.handleJavaScriptDialog", {
         accept: input.response === "accept",
         ...(input.response === "accept" && current.open.type === "prompt"
           ? { promptText: input.promptText ?? "" } : {}),
@@ -1627,7 +1643,7 @@ async function observePersonalDialog(input, signal) {
       borrowers: 0, closing: false, timer: undefined };
     personalDialogArms.set(key, session);
     chrome.debugger.onEvent.addListener(listener);
-    await chrome.debugger.sendCommand(target, "Page.enable");
+    await sendScopedPersonalCommand(target, "Page.enable");
     timer = setTimeout(() => { void finalizePersonalDialog(chromeTabId, true); }, 30_000);
     session.timer = timer;
     return describe(session);
@@ -1650,10 +1666,10 @@ async function resetPersonalViewport(chromeTabId, tabId = "personal:" + chromeTa
     }
     const target = { tabId: chromeTabId };
     try {
-      await chrome.debugger.sendCommand(target, "Emulation.clearDeviceMetricsOverride");
-      await chrome.debugger.sendCommand(target, "Emulation.setTouchEmulationEnabled", { enabled: false });
-      await chrome.debugger.sendCommand(target, "Emulation.setEmulatedMedia", { media: "", features: [] });
-      await chrome.debugger.sendCommand(target, "Emulation.setUserAgentOverride", {
+      await sendScopedPersonalCommand(target, "Emulation.clearDeviceMetricsOverride");
+      await sendScopedPersonalCommand(target, "Emulation.setTouchEmulationEnabled", { enabled: false });
+      await sendScopedPersonalCommand(target, "Emulation.setEmulatedMedia", { media: "", features: [] });
+      await sendScopedPersonalCommand(target, "Emulation.setUserAgentOverride", {
         userAgent: session.original.userAgent, platform: session.original.platform,
       });
     } finally {
@@ -1664,7 +1680,7 @@ async function resetPersonalViewport(chromeTabId, tabId = "personal:" + chromeTa
   // Cleanup callers do not need a rendered page; explicit reset does.
   if (!measure) return;
   {
-    const [baseline] = await chrome.scripting.executeScript({
+    const [baseline] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId }, func: () => ({
         width: window.innerWidth, height: window.innerHeight,
         userAgent: navigator.userAgent, dpr: window.devicePixelRatio,
@@ -1694,7 +1710,7 @@ async function resizePersonalWindow(chromeTabId, input, signal) {
   }
   if (personalViewportSessions.has(String(chromeTabId))) {
     // A hidden metrics reset can also stop the compositor.
-    const [page] = await chrome.scripting.executeScript({
+    const [page] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId }, func: () => ({ visibility: document.visibilityState }),
     });
     if (page?.result?.visibility !== "visible") {
@@ -1702,7 +1718,7 @@ async function resizePersonalWindow(chromeTabId, input, signal) {
     }
     await resetPersonalViewport(chromeTabId, input.tabId, false);
   }
-  const readPage = async () => (await chrome.scripting.executeScript({
+  const readPage = async () => (await executeOwnedPersonalScript({
     target: { tabId: chromeTabId }, func: () => ({
       width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio,
       userAgent: navigator.userAgent, touch: (navigator.maxTouchPoints || 0) > 0,
@@ -1787,7 +1803,7 @@ async function configurePersonalViewport(input, signal) {
   // while hidden. Refuse before modifying the existing debugger session.
   if (input.preset !== "window" &&
       (input.preset !== "reset" || personalViewportSessions.has(String(chromeTabId)))) {
-    const [page] = await chrome.scripting.executeScript({
+    const [page] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId }, func: () => ({ visibility: document.visibilityState }),
     });
     if (page?.result?.visibility !== "visible") {
@@ -1819,7 +1835,7 @@ async function configurePersonalViewport(input, signal) {
   try {
     if (!session) {
       attached = await attachGuardedDebugger(target);
-      const evaluation = await chrome.debugger.sendCommand(target, "Runtime.evaluate", {
+      const evaluation = await sendScopedPersonalCommand(target, "Runtime.evaluate", {
         expression: "({ ua: navigator.userAgent, platform: navigator.platform })",
         returnByValue: true,
       });
@@ -1838,16 +1854,16 @@ async function configurePersonalViewport(input, signal) {
         (input.preset === "mobile" ? " Mobile " : " ") + "Safari/537.36"
       : session.original.userAgent;
     const userAgent = input.userAgent ?? mobileUA;
-    await chrome.debugger.sendCommand(target, "Emulation.setDeviceMetricsOverride", {
+    await sendScopedPersonalCommand(target, "Emulation.setDeviceMetricsOverride", {
       width, height, deviceScaleFactor, mobile, screenWidth: width, screenHeight: height,
     });
-    await chrome.debugger.sendCommand(target, "Emulation.setTouchEmulationEnabled", {
+    await sendScopedPersonalCommand(target, "Emulation.setTouchEmulationEnabled", {
       enabled: touch, maxTouchPoints: touch ? 5 : 1,
     });
-    await chrome.debugger.sendCommand(target, "Emulation.setEmulatedMedia", {
+    await sendScopedPersonalCommand(target, "Emulation.setEmulatedMedia", {
       media: "screen", features: [{ name: "prefers-color-scheme", value: colorScheme }],
     });
-    await chrome.debugger.sendCommand(target, "Emulation.setUserAgentOverride", {
+    await sendScopedPersonalCommand(target, "Emulation.setUserAgentOverride", {
       userAgent, platform: mobile ? "Android" : session.original.platform,
     });
     throwIfAborted(signal, "viewport", true);
@@ -1980,6 +1996,7 @@ async function navigate(input, signal) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
   axTargetsByTab.delete(chromeTabId);
   const metadata = await requireOwnedMetadata(chromeTabId);
+  if (metadata.localHtmlGrant) return reloadSharedLocalHtml(chromeTabId, metadata, input, signal);
   const targetUrl = assertPersonalNavigationTarget(input.url);
   if (metadata.sticky && metadata.lockedUrl && targetUrl !== metadata.lockedUrl) {
     throw coded("NAVIGATION_BLOCKED", "The sticky personal browser tab cannot navigate away from its locked URL.");
@@ -2034,14 +2051,8 @@ function describePersonalFrameCompact() {
 
 async function snapshot(input, signal, reportPhase) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
-  const metadata = await requireOwnedMetadata(chromeTabId, false, true);
+  const metadata = await requireOwnedMetadata(chromeTabId);
   throwIfAborted(signal, "snapshot", false);
-  if (metadata?.localHtmlGrant) {
-    const page = await readSharedLocalHtml(chromeTabId, metadata.localHtmlGrant);
-    throwIfAborted(signal, "snapshot", false);
-    return { tabId: input.tabId, url: page.url, title: page.title.slice(0, 500),
-      content: "Local HTML — read-only observation. " + page.text, refs: [] };
-  }
   // Automatic action observations use compact snapshots. Let panels, dialogs
   // and asynchronous controls settle before capturing their new state.
   if (input.compact === true) {
@@ -2050,7 +2061,7 @@ async function snapshot(input, signal, reportPhase) {
   }
   reportPhase?.("snapshot-script");
   const generation = crypto.randomUUID().replaceAll("-", "");
-  const [injection] = await chrome.scripting.executeScript({
+  const [injection] = await executeOwnedPersonalScript({
     target: { tabId: chromeTabId },
     func: snapshotPage,
     args: [generation, input.compact === true],
@@ -2061,9 +2072,9 @@ async function snapshot(input, signal, reportPhase) {
   reportPhase?.("snapshot-frames");
   const frames = await chrome.webNavigation?.getAllFrames?.({ tabId: chromeTabId }).catch(() => []);
   throwIfAborted(signal, "snapshot", false);
-  if (frames?.length > 1) {
+  if (!metadata?.localHtmlGrant && frames?.length > 1) {
     reportPhase?.("snapshot-frame-summary");
-    const descriptions = await chrome.scripting.executeScript({
+    const descriptions = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId, allFrames: true }, func: describePersonalFrameCompact,
     }).catch(() => []);
     const children = descriptions.filter((entry) => entry.frameId !== 0 && entry.result).slice(0, 16);
@@ -2081,7 +2092,7 @@ async function snapshot(input, signal, reportPhase) {
   let pointTarget;
   if (input.point) {
     reportPhase?.("snapshot-point");
-    const [target] = await chrome.scripting.executeScript({
+    const [target] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId }, func: inspectPointInDocument,
       args: [input.point.x, input.point.y],
     });
@@ -2090,7 +2101,7 @@ async function snapshot(input, signal, reportPhase) {
   throwIfAborted(signal, "snapshot", false);
   axTargetsByTab.delete(chromeTabId);
   if (input.includeAccessibility) reportPhase?.("snapshot-ax");
-  const native = input.includeAccessibility
+  const native = input.includeAccessibility && !metadata?.localHtmlGrant
     ? await readNativeAccessibility(chromeTabId, injection.result.url, injection.result.pageInstanceId, signal)
     : undefined;
   const nativeRefs = native?.refs ?? [];
@@ -2123,10 +2134,10 @@ async function readNativeAccessibility(chromeTabId, expectedUrl, pageInstanceId,
   try {
     throwIfAborted(signal, "snapshot", false);
     attached = await attachGuardedDebugger(target);
-    await chrome.debugger.sendCommand(target, "Accessibility.enable");
+    await sendScopedPersonalCommand(target, "Accessibility.enable");
     throwIfAborted(signal, "snapshot", false);
-    const tree = await chrome.debugger.sendCommand(target, "Accessibility.getFullAXTree");
-    const frames = await chrome.debugger.sendCommand(target, "Page.getFrameTree");
+    const tree = await sendScopedPersonalCommand(target, "Accessibility.getFullAXTree");
+    const frames = await sendScopedPersonalCommand(target, "Page.getFrameTree");
     const result = summarizeCdpAccessibility(tree, frames);
     const refs = [];
     const targets = new Map();
@@ -2165,7 +2176,7 @@ async function readNativeAccessibility(chromeTabId, expectedUrl, pageInstanceId,
 
 async function evaluatePage(input, signal) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
-  await requireOwnedMetadata(chromeTabId);
+  const metadata = await requireOwnedMetadata(chromeTabId);
   const current = await chrome.tabs.get(chromeTabId);
   if (!input.guard || input.guard.url !== current.url || input.ref) {
     throw coded("BROWSER_CAPABILITY_UNSUPPORTED", "Chrome page evaluation requires a current page guard and no ref.");
@@ -2179,8 +2190,13 @@ async function evaluatePage(input, signal) {
   let attached = false;
   try {
     attached = await attachGuardedDebugger(target);
-    const output = await chrome.debugger.sendCommand(target, "Runtime.evaluate", {
-      expression: "(" + source + ")()",
+    const output = await sendScopedPersonalCommand(target, "Runtime.evaluate", {
+      // Evaluate in the ordinary page world, never the extension's
+      // privileged isolated world. Check the URL inside the same evaluation.
+      expression: metadata?.localHtmlGrant
+        ? "(() => { if (location.href !== " + JSON.stringify(metadata.localHtmlGrant.url) +
+          ") throw Error('Shared HTML changed'); return (" + source + ")(); })()"
+        : "(" + source + ")()",
       awaitPromise: true,
       returnByValue: true,
       userGesture: false,
@@ -2211,7 +2227,7 @@ async function resolveGuardedAxPoint(chromeTabId, ref, guard, target, focus) {
       guard.role !== bound.role || guard.name !== bound.name) {
     throw coded("BROWSER_CONFIRMATION_INVALID", "The native accessibility reference is stale or not authorized.");
   }
-  const [page] = await chrome.scripting.executeScript({
+  const [page] = await executeOwnedPersonalScript({
     target: { tabId: chromeTabId },
     func: () => globalThis.__mcpV3PageInstanceId ?? null,
   });
@@ -2221,8 +2237,8 @@ async function resolveGuardedAxPoint(chromeTabId, ref, guard, target, focus) {
   if (focus && !["textbox", "searchbox", "spinbutton", "combobox"].includes(bound.role)) {
     throw coded("BROWSER_CONFIRMATION_INVALID", "Native accessibility reference is not an editable field.");
   }
-  await chrome.debugger.sendCommand(target, "Accessibility.enable");
-  const refreshed = await chrome.debugger.sendCommand(target, "Accessibility.getPartialAXTree", {
+  await sendScopedPersonalCommand(target, "Accessibility.enable");
+  const refreshed = await sendScopedPersonalCommand(target, "Accessibility.getPartialAXTree", {
     backendNodeId: bound.backendDOMNodeId, fetchRelatives: false,
   });
   const current = (refreshed?.nodes ?? []).find((node) => node.backendDOMNodeId === bound.backendDOMNodeId);
@@ -2230,7 +2246,7 @@ async function resolveGuardedAxPoint(chromeTabId, ref, guard, target, focus) {
       String(current.name?.value ?? "").replace(/\\s+/gu, " ").trim().slice(0, 500) !== bound.name) {
     throw coded("BROWSER_CONFIRMATION_INVALID", "The native accessibility control changed.");
   }
-  const box = await chrome.debugger.sendCommand(target, "DOM.getBoxModel", {
+  const box = await sendScopedPersonalCommand(target, "DOM.getBoxModel", {
     backendNodeId: bound.backendDOMNodeId,
   });
   const quad = box?.model?.content;
@@ -2239,12 +2255,12 @@ async function resolveGuardedAxPoint(chromeTabId, ref, guard, target, focus) {
   }
   const x = (quad[0] + quad[2] + quad[4] + quad[6]) / 4;
   const y = (quad[1] + quad[3] + quad[5] + quad[7]) / 4;
-  const metrics = await chrome.debugger.sendCommand(target, "Page.getLayoutMetrics");
+  const metrics = await sendScopedPersonalCommand(target, "Page.getLayoutMetrics");
   const viewport = metrics?.cssVisualViewport ?? metrics?.visualViewport;
   if (!viewport || x < 0 || y < 0 || x >= viewport.clientWidth || y >= viewport.clientHeight) {
     throw coded("BROWSER_CONFIRMATION_INVALID", "The native accessibility target is outside the viewport.");
   }
-  const hit = await chrome.debugger.sendCommand(target, "DOM.getNodeForLocation", {
+  const hit = await sendScopedPersonalCommand(target, "DOM.getNodeForLocation", {
     x: Math.round(x), y: Math.round(y), ignorePointerEventsNone: true,
   });
   if (hit?.backendNodeId !== bound.backendDOMNodeId) {
@@ -2354,7 +2370,7 @@ async function click(input, signal, reportPhase) {
     if (input.guard?.url !== tab.url) {
       throw coded("BROWSER_CONFIRMATION_INVALID", "Pixel preflight requires the observed tab URL.");
     }
-    const [probe] = await chrome.scripting.executeScript({
+    const [probe] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId }, func: inspectPersonalPixelSemanticTarget,
       args: [tab.url, input.x, input.y],
     });
@@ -2373,7 +2389,7 @@ async function click(input, signal, reportPhase) {
     if (tab.url !== input.guard.url) {
       throw coded("BROWSER_CONFIRMATION_INVALID", "The Chrome page changed since the confirmed screenshot.");
     }
-    const [injection] = await chrome.scripting.executeScript({
+    const [injection] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId },
       func: probePersonalPixelTarget,
       args: [input.x, input.y, input.guard.url],
@@ -2383,7 +2399,7 @@ async function click(input, signal, reportPhase) {
       throw coded("BROWSER_CONFIRMATION_INVALID", "Pixel target is stale, empty or outside the observed page.");
     }
     if (input.guard.inspected) {
-      const [semantic] = await chrome.scripting.executeScript({
+      const [semantic] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId }, func: inspectPersonalPixelSemanticTarget,
         args: [input.guard.url, input.x, input.y],
       });
@@ -2392,7 +2408,7 @@ async function click(input, signal, reportPhase) {
       }
     }
   } else if (!input.ref.startsWith("ax-")) {
-    const [injection] = await chrome.scripting.executeScript({
+    const [injection] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId },
       func: probeGuardedElement,
       args: [input.ref, input.guard, false, input.x ?? null, input.y ?? null],
@@ -2414,7 +2430,7 @@ async function click(input, signal, reportPhase) {
     if (!pixel && input.ref.startsWith("ax-")) point = await resolveGuardedAxPoint(chromeTabId, input.ref, input.guard, target, false);
     else point = await revalidatePersonalClickAfterAttach(chromeTabId, target, input, point, pixel, attached, signal);
     if (pixel && input.guard.inspected) {
-      const [semantic] = await chrome.scripting.executeScript({
+      const [semantic] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId }, func: inspectPersonalPixelSemanticTarget,
         args: [input.guard.url, input.x, input.y],
       });
@@ -2429,7 +2445,7 @@ async function click(input, signal, reportPhase) {
     const clickStartedAt = Date.now();
     throwIfAborted(signal, "click", false);
     reportPhase?.("cdp-move");
-    await waitPersonalInputAcknowledgement(chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+    await waitPersonalInputAcknowledgement(sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
       type: "mouseMoved", x: point.x, y: point.y, modifiers,
     }), signal, "click", onInterrupted);
     reportPhase?.("click-revalidate");
@@ -2443,7 +2459,7 @@ async function click(input, signal, reportPhase) {
     // Hover handlers can replace the hit target. Bind the final click to the
     // exact observed element, not merely a matching label in the same frame.
     if (pixel && input.guard.inspected) {
-      const [semantic] = await chrome.scripting.executeScript({
+      const [semantic] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId }, func: inspectPersonalPixelSemanticTarget,
         args: [input.guard.url, input.x, input.y],
       });
@@ -2456,7 +2472,7 @@ async function click(input, signal, reportPhase) {
         throw coded("BROWSER_CONFIRMATION_INVALID", "The accessibility target moved after hover. No click was dispatched.");
       }
     } else {
-      const [check] = await chrome.scripting.executeScript({
+      const [check] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId },
         func: pixel ? probePersonalPixelTarget : probeGuardedElement,
         args: pixel ? [point.x, point.y, input.guard.url] :
@@ -2471,7 +2487,7 @@ async function click(input, signal, reportPhase) {
     }
     throwIfAborted(signal, "click", false);
     reportPhase?.("cdp-press");
-    await waitPersonalInputAcknowledgement(chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+    await waitPersonalInputAcknowledgement(sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
       type: "mousePressed", x: point.x, y: point.y, button, buttons, clickCount, modifiers,
     }), signal, "click", onInterrupted);
     // The dialog may interrupt the release; neither path proves the effect.
@@ -2480,7 +2496,7 @@ async function click(input, signal, reportPhase) {
     if (held) held.dialogWaiter = notify;
     try {
       reportPhase?.("cdp-release");
-      const released = chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      const released = sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
         type: "mouseReleased", x: point.x, y: point.y, button, buttons: 0, clickCount, modifiers,
       });
       await waitPersonalInputAcknowledgement(released, signal, "click", onInterrupted, opened);
@@ -2531,7 +2547,7 @@ async function hover(input, signal) {
   if (pixel) {
     const tab = await chrome.tabs.get(chromeTabId);
     if (tab.url !== input.guard.url) throw coded("BROWSER_CONFIRMATION_INVALID", "Page changed before hover.");
-    const [probe] = await chrome.scripting.executeScript({
+    const [probe] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId }, func: probePersonalPixelTarget,
       args: [input.x, input.y, input.guard.url],
     });
@@ -2540,7 +2556,7 @@ async function hover(input, signal) {
       throw coded("BROWSER_CONFIRMATION_INVALID", "Hover pixel is stale or outside the viewport.");
     }
   } else if (!input.ref.startsWith("ax-")) {
-    const [injection] = await chrome.scripting.executeScript({
+    const [injection] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId }, func: probeGuardedElement,
       args: [input.ref, input.guard, false, input.x ?? null, input.y ?? null],
     });
@@ -2562,7 +2578,7 @@ async function hover(input, signal) {
         point, pixel, attached, signal);
     }
     throwIfAborted(signal, "hover", false);
-    const pending = chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+    const pending = sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
       type: "mouseMoved", x: point.x, y: point.y, button: "none",
     });
     await waitPersonalInputAcknowledgement(pending, signal, "hover", value => { interrupted = value; });
@@ -2591,7 +2607,7 @@ async function drag(input, signal) {
       if (tab.url !== guard.url) {
         throw coded("BROWSER_CONFIRMATION_INVALID", "The page changed since the pixel drag screenshot.");
       }
-      const [probe] = await chrome.scripting.executeScript({
+      const [probe] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId },
         func: probePersonalPixelTarget,
         args: [endpoint.x, endpoint.y, guard.url],
@@ -2605,7 +2621,7 @@ async function drag(input, signal) {
       throw coded("BROWSER_CONFIRMATION_INVALID", "Drag reference changed since the snapshot.");
     }
     if (endpoint.ref.startsWith("ax-")) return undefined;
-    const [probe] = await chrome.scripting.executeScript({
+    const [probe] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId },
       func: probeGuardedElement,
       args: [endpoint.ref, guard, false, endpoint.x ?? null, endpoint.y ?? null],
@@ -2629,7 +2645,7 @@ async function drag(input, signal) {
   const sendInput = (method, params) => {
     throwIfAborted(signal, "drag", pressed);
     return waitPersonalInputAcknowledgement(
-      chrome.debugger.sendCommand(target, method, params), signal, "drag",
+      sendScopedPersonalCommand(target, method, params), signal, "drag",
       value => { interrupted = value; });
   };
   let pressed = false;
@@ -2707,7 +2723,7 @@ async function drag(input, signal) {
       try {
         if (intercepting) {
           await waitPersonalInputAcknowledgement(
-            chrome.debugger.sendCommand(target, "Input.setInterceptDrags", { enabled: false }),
+            sendScopedPersonalCommand(target, "Input.setInterceptDrags", { enabled: false }),
             signal, "drag", value => { interrupted = value; });
         }
       } catch {
@@ -2723,7 +2739,7 @@ async function drag(input, signal) {
 // consecutive reads 50 ms apart.
 async function settlePersonalViewport(target, signal) {
   const read = async () => {
-    const metrics = await chrome.debugger.sendCommand(target, "Page.getLayoutMetrics").catch(() => undefined);
+    const metrics = await sendScopedPersonalCommand(target, "Page.getLayoutMetrics").catch(() => undefined);
     const viewport = metrics?.cssLayoutViewport;
     return viewport ? viewport.clientWidth + "x" + viewport.clientHeight : "";
   };
@@ -2819,7 +2835,7 @@ async function scroll(input, signal, reportPhase) {
   requireScrollReady(await chrome.tabs.get(chromeTabId));
   let point;
   if (input.ref && !input.ref.startsWith("ax-")) {
-    const [injection] = await chrome.scripting.executeScript({
+    const [injection] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId },
       func: probeGuardedElement,
       args: [input.ref, input.guard, false],
@@ -2832,7 +2848,7 @@ async function scroll(input, signal, reportPhase) {
     // to the guarded page before accepting a point.
     for (let attempt = 0; attempt <= 20; attempt += 1) {
       throwIfAborted(signal, "scroll", false);
-      const [injection] = await chrome.scripting.executeScript({
+      const [injection] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId },
         func: (x, y, expectedUrl) => {
           if (location.href !== expectedUrl) return { stale: true };
@@ -2881,7 +2897,7 @@ async function scroll(input, signal, reportPhase) {
     held = globalThis.__mcpV3PersonalTaskDebuggers?.get(String(chromeTabId));
     // Issue exactly one wheel event. Cancellation bounds the wait, not the
     // browser's effect; a missing acknowledgement is never success.
-    const pending = chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+    const pending = sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
       type: "mouseWheel", x: point.x, y: point.y, deltaX, deltaY,
     });
     await waitPersonalInputAcknowledgement(pending, signal, "scroll", value => { interrupted = value; });
@@ -3001,7 +3017,7 @@ async function fill(input, signal) {
     throw coded("BROWSER_CONFIRMATION_INVALID", "Chrome field input requires a bound element guard.");
   }
   if (!input.ref.startsWith("ax-")) {
-    const [injection] = await chrome.scripting.executeScript({
+    const [injection] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId },
       func: probeGuardedElement,
       args: [input.ref, input.guard, true],
@@ -3019,7 +3035,7 @@ async function fill(input, signal) {
   const sendInput = (method, params) => {
     if (signal?.aborted) throwIfAborted(signal, "fill", true);
     return waitPersonalInputAcknowledgement(
-      chrome.debugger.sendCommand(target, method, params), signal, "fill",
+      sendScopedPersonalCommand(target, method, params), signal, "fill",
       value => { interrupted = value; });
   };
   try {
@@ -3031,7 +3047,7 @@ async function fill(input, signal) {
     if (!ax) {
       // Revalidate and focus after attaching the debugger: its infobar can
       // change the viewport or the currently focused editor.
-      const [revalidated] = await chrome.scripting.executeScript({
+      const [revalidated] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId }, func: probeGuardedElement,
         args: [input.ref, input.guard, true],
       });
@@ -3041,7 +3057,7 @@ async function fill(input, signal) {
       editablePoint = revalidated.result;
     } else {
       point = await resolveGuardedAxPoint(chromeTabId, input.ref, input.guard, target, true);
-      const [tokens] = await chrome.scripting.executeScript({
+      const [tokens] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId },
         func: (x, y) => {
           const top = document.elementFromPoint(x, y);
@@ -3068,7 +3084,7 @@ async function fill(input, signal) {
       }
       point = await resolveGuardedAxPoint(chromeTabId, input.ref, input.guard, target, true);
     }
-    let [before] = await chrome.scripting.executeScript({
+    let [before] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId }, func: observePersonalEditableMutation,
       args: ["before", observedRef, input.value, "replace", point ?? null],
     });
@@ -3079,7 +3095,7 @@ async function fill(input, signal) {
       await sendInput("Input.dispatchMouseEvent", {
         type: "mouseMoved", x: editablePoint.x, y: editablePoint.y, button: "none",
       });
-      const [hovered] = await chrome.scripting.executeScript({
+      const [hovered] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId }, func: probeGuardedElement,
         args: [input.ref, input.guard, true, editablePoint.x, editablePoint.y, true],
       });
@@ -3093,7 +3109,7 @@ async function fill(input, signal) {
           type, x: editablePoint.x, y: editablePoint.y, button: "left", clickCount: 1,
         });
       }
-      [before] = await chrome.scripting.executeScript({
+      [before] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId }, func: observePersonalEditableMutation,
         args: ["before", observedRef, input.value, "replace", null],
       });
@@ -3116,7 +3132,7 @@ async function fill(input, signal) {
     else await sendInput("Input.insertText", { text: input.value });
     let verified = false;
     for (let attempt = 0; attempt < 4; attempt += 1) {
-      const [after] = await chrome.scripting.executeScript({
+      const [after] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId }, func: observePersonalEditableMutation,
         args: ["after", observedRef, input.value],
       }).catch(() => []);
@@ -3130,7 +3146,7 @@ async function fill(input, signal) {
     if (error?.code) throw error;
     throw coded("BROWSER_CAPABILITY_UNSUPPORTED", "Chrome debugger is unavailable or occupied by DevTools.");
   } finally {
-    const cleanup = () => chrome.scripting.executeScript({ target: { tabId: chromeTabId },
+    const cleanup = () => executeOwnedPersonalScript({ target: { tabId: chromeTabId },
       func: observePersonalEditableMutation, args: ["cleanup", null, null] }).catch(() => undefined);
     if (interrupted) await recoverInterruptedPersonalInput(target, attached, held, interrupted, cleanup);
     else {
@@ -3179,13 +3195,13 @@ async function formInput(input, signal) {
   let inspected;
   let point;
   if (!ax) {
-    const [observed] = await chrome.scripting.executeScript({
+    const [observed] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId }, func: probeGuardedElement,
       args: [input.ref, input.guard, false],
     });
     point = observed?.result;
     if (!point || point.error) throw coded("BROWSER_CONFIRMATION_INVALID", "Form control is stale or obscured.");
-    const [detail] = await chrome.scripting.executeScript({
+    const [detail] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId }, func: inspectGuardedForm, args: [input.ref],
     });
     inspected = detail?.result;
@@ -3203,7 +3219,7 @@ async function formInput(input, signal) {
         kind === "textbox" || kind === "searchbox" || kind === "spinbutton" ? "text" : "unsupported" };
       if (kind === "checkbox" || kind === "radio") {
         const record = axTargetsByTab.get(chromeTabId)?.targets.get(input.ref);
-        const state = await chrome.debugger.sendCommand(target, "Accessibility.getPartialAXTree", {
+        const state = await sendScopedPersonalCommand(target, "Accessibility.getPartialAXTree", {
           backendNodeId: record.backendDOMNodeId, fetchRelatives: false,
         });
         const checked = state?.nodes?.[0]?.properties?.find((property) => property.name === "checked")?.value?.value;
@@ -3217,14 +3233,14 @@ async function formInput(input, signal) {
     }
     const dispatchKey = async (key, code, keyCode, modifiers = 0) => {
       for (const kind of ["keyDown", "keyUp"]) {
-        await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+        await sendScopedPersonalCommand(target, "Input.dispatchKeyEvent", {
           type: kind, key, code, windowsVirtualKeyCode: keyCode, modifiers,
         });
       }
     };
     const clickPoint = async () => {
       for (const kind of ["mouseMoved", "mousePressed", "mouseReleased"]) {
-        await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+        await sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
           type: kind, x: point.x, y: point.y, button: kind === "mouseMoved" ? "none" : "left",
           clickCount: 1,
         });
@@ -3271,7 +3287,7 @@ async function formInput(input, signal) {
       await clickPoint();
       await dispatchKey("a", "KeyA", 65, 2);
       await dispatchKey("Backspace", "Backspace", 8);
-      await chrome.debugger.sendCommand(target, "Input.insertText", { text: String(value) });
+      await sendScopedPersonalCommand(target, "Input.insertText", { text: String(value) });
     } else if (inspected.kind === "range" && typeof value === "number") {
       const { min, max, step } = inspected;
       if (!Number.isFinite(min) || !Number.isFinite(max) || !Number.isFinite(step) || step <= 0 ||
@@ -3349,7 +3365,7 @@ function imeComposedCharacter(character) {
 }
 
 // Use native keyboard events for legacy controls whose filters depend on keyup.
-async function insertPersonalTextWithKeys(target, text, signal, sendInput = (method, params) => chrome.debugger.sendCommand(target, method, params)) {
+async function insertPersonalTextWithKeys(target, text, signal, sendInput = (method, params) => sendScopedPersonalCommand(target, method, params)) {
   if (Array.from(text).length > 2000 || /[\\r\\n]/u.test(text)) {
     throw coded("LIMIT_EXCEEDED", "Legacy key-event input must be at most 2,000 characters without Enter.");
   }
@@ -3396,7 +3412,7 @@ async function typeText(input, signal) {
   const sendInput = (method, params) => {
     if (signal?.aborted) throwIfAborted(signal, "type", true);
     return waitPersonalInputAcknowledgement(
-      chrome.debugger.sendCommand(target, method, params), signal, "type",
+      sendScopedPersonalCommand(target, method, params), signal, "type",
       value => { interrupted = value; });
   };
   let composing;
@@ -3406,7 +3422,7 @@ async function typeText(input, signal) {
     held = globalThis.__mcpV3PersonalTaskDebuggers?.get(String(chromeTabId));
     const verifyTypedChange = input.text.length > 0 && !input.submit && !/[\\r\\n\\t]/u.test(input.text);
     if (verifyTypedChange) {
-      focused = (await chrome.scripting.executeScript({
+      focused = (await executeOwnedPersonalScript({
         target: { tabId: chromeTabId, allFrames: true }, func: observePersonalEditableMutation,
         args: ["before", null, input.text, "insert"],
       })).filter((entry) => entry.result?.ready === true);
@@ -3464,7 +3480,7 @@ async function typeText(input, signal) {
     if (verifyTypedChange) {
       let verified = false;
       for (let attempt = 0; attempt < 4; attempt += 1) {
-        const observed = await chrome.scripting.executeScript({
+        const observed = await executeOwnedPersonalScript({
           target: { tabId: chromeTabId, frameIds: [focused[0].frameId] },
           func: observePersonalEditableMutation, args: ["after", null, input.text, "insert"],
         }).catch(() => []);
@@ -3487,7 +3503,7 @@ async function typeText(input, signal) {
     if (composing !== undefined && !interrupted) {
       // Cancel an acknowledged composition, but never send compensating input
       // while a previous native command has an unresolved outcome.
-      const reset = chrome.debugger.sendCommand(target, "Input.imeSetComposition", {
+      const reset = sendScopedPersonalCommand(target, "Input.imeSetComposition", {
         text: "", selectionStart: 0, selectionEnd: 0,
       });
       await waitPersonalInputAcknowledgement(reset, undefined, "type",
@@ -3500,7 +3516,7 @@ async function typeText(input, signal) {
   } finally {
     const cleanup = async () => {
       for (const entry of focused ?? []) {
-        await chrome.scripting.executeScript({
+        await executeOwnedPersonalScript({
           target: { tabId: chromeTabId, frameIds: [entry.frameId] },
           func: observePersonalEditableMutation, args: ["cleanup", null, null],
         }).catch(() => undefined);
@@ -3536,13 +3552,13 @@ async function press(input, signal) {
     for (let n = 0; n < repeat; n += 1) {
       for (const key of keys) {
         throwIfAborted(signal, "press", true);
-        const down = chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+        const down = sendScopedPersonalCommand(target, "Input.dispatchKeyEvent", {
           type: "keyDown", key: key.key, code: key.code,
           windowsVirtualKeyCode: key.keyCode, nativeVirtualKeyCode: key.keyCode,
           modifiers: key.modifiers, ...(key.text ? { text: key.text } : {}),
         });
         await waitPersonalInputAcknowledgement(down, signal, "press", value => { interrupted = value; });
-        const up = chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+        const up = sendScopedPersonalCommand(target, "Input.dispatchKeyEvent", {
           type: "keyUp", key: key.key, code: key.code,
           windowsVirtualKeyCode: key.keyCode, nativeVirtualKeyCode: key.keyCode,
           modifiers: key.modifiers,
@@ -3578,7 +3594,7 @@ async function readPersonalWaitState(chromeTabId, input, observeMs, timeoutMs, s
         if (typeof tab?.url !== "string" || (tab.pendingUrl && tab.pendingUrl !== tab.url)) return null;
         return tab.url === input.url;
       }
-      const [result] = await chrome.scripting.executeScript({
+      const [result] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId }, func: waitProbe,
         args: [input.text ?? null, input.ref ?? null, input.url ?? null, input.absentText ?? null, observeMs],
       });
@@ -3617,22 +3633,17 @@ async function wait(input, signal) {
 
 async function extract(input, signal) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
-  const metadata = await requireOwnedMetadata(chromeTabId, false, true);
+  const metadata = await requireOwnedMetadata(chromeTabId);
   throwIfAborted(signal, "extract", false);
-  if (metadata?.localHtmlGrant) {
-    if (input.ref || input.selector || (input.format && input.format !== "text") ||
-        input.completion === "document-and-safe-pagination") {
-      throw coded("ACTION_BLOCKED_BY_POLICY", "Local HTML supports only main-document text observation.");
-    }
-    const page = await readSharedLocalHtml(chromeTabId, metadata.localHtmlGrant);
-    throwIfAborted(signal, "extract", false);
-    return { tabId: input.tabId, format: "text", value: page.text };
+  if (metadata?.localHtmlGrant && input.completion === "document-and-safe-pagination") {
+    throw coded("ACTION_BLOCKED_BY_POLICY", "Local HTML cannot navigate to another document through pagination.");
   }
   if (input.completion === "document-and-safe-pagination") {
     return extractWithSafePagination(input, chromeTabId, signal);
   }
   const tab = await chrome.tabs.get(chromeTabId);
-  assertPersonalNavigationTarget(tab.url);
+  if (metadata?.localHtmlGrant) await assertLocalHtmlGrant(chromeTabId, metadata.localHtmlGrant, tab);
+  else assertPersonalNavigationTarget(tab.url);
   const result = await readPersonalExtraction(chromeTabId, input, tab.url, input.completion === "document");
   throwIfAborted(signal, "extract", false);
   return {
@@ -3646,7 +3657,7 @@ async function extract(input, signal) {
 async function readPersonalExtraction(chromeTabId, input, expectedUrl, complete) {
   let result;
   try {
-    [result] = await chrome.scripting.executeScript({
+    [result] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId },
       func: complete ? extractCompletePersonalFrame : extractPage,
       args: [input.ref ?? null, input.selector ?? null, input.format ?? "text", expectedUrl],
@@ -3774,7 +3785,7 @@ function boundPersonalText(value, maxBytes) {
 }
 
 async function probePersonalNextPage(chromeTabId, expectedUrl) {
-  const [result] = await chrome.scripting.executeScript({
+  const [result] = await executeOwnedPersonalScript({
     target: { tabId: chromeTabId },
     func: readPersonalNextPageLink,
     args: [expectedUrl],
@@ -3909,7 +3920,7 @@ async function frameExtract(input, signal) {
   }
   let frames;
   try {
-    frames = await chrome.scripting.executeScript({
+    frames = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId, allFrames: true },
       func: describePersonalFrame,
     });
@@ -3932,7 +3943,7 @@ async function frameExtract(input, signal) {
   throwIfAborted(signal, "frameExtract", false);
   let extracted;
   try {
-    [extracted] = await chrome.scripting.executeScript({
+    [extracted] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId, frameIds: [matched.frameId] },
       func: input.completion === "document" ? extractCompletePersonalFrame : extractPage,
       args: [null, input.selector ?? null, input.format ?? "text", matched.result.url],
@@ -4045,7 +4056,7 @@ async function directFrameAction(input, signal, filling) {
   throwIfAborted(signal, operation, false);
   let discovery;
   try {
-    discovery = await chrome.scripting.executeScript({
+    discovery = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId, allFrames: true }, func: describePersonalFrame,
     });
   } catch {
@@ -4066,7 +4077,7 @@ async function directFrameAction(input, signal, filling) {
   assertPersonalNavigationTarget(frame.result.url);
   let candidate;
   try {
-    [candidate] = await chrome.scripting.executeScript({
+    [candidate] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId, frameIds: [frame.frameId] },
       func: probeDirectFrameControl,
       args: [frame.result.url, input.selector ?? null, input.text ?? null,
@@ -4088,7 +4099,7 @@ async function directFrameAction(input, signal, filling) {
   }
   let parent;
   try {
-    [parent] = await chrome.scripting.executeScript({
+    [parent] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId }, func: probeDirectFrameElement,
       args: [input.guard.url, frame.result.url, point],
     });
@@ -4112,7 +4123,7 @@ async function directFrameAction(input, signal, filling) {
     if (params.type === "mousePressed" || params.type === "keyDown") pressed = true;
     dispatched = true;
     await waitPersonalInputAcknowledgement(
-      chrome.debugger.sendCommand(target, method, params), signal, operation,
+      sendScopedPersonalCommand(target, method, params), signal, operation,
       value => { interrupted = value; });
     if (params.type === "mouseReleased" || params.type === "keyUp") pressed = false;
   };
@@ -4132,7 +4143,7 @@ async function directFrameAction(input, signal, filling) {
       if (current.url !== input.guard.url) {
         throw coded("BROWSER_CONFIRMATION_INVALID", "The frame host navigated before input.");
       }
-      const [focused] = await chrome.scripting.executeScript({
+      const [focused] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId, frameIds: [frame.frameId] },
         func: confirmDirectFrameFocus, args: [frame.result.url, input.selector ?? null],
       });
@@ -4149,7 +4160,7 @@ async function directFrameAction(input, signal, filling) {
       await sendInput("Input.dispatchKeyEvent", {
         type: "keyUp", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2,
       });
-      const [keyEvents] = await chrome.scripting.executeScript({
+      const [keyEvents] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId, frameIds: [frame.frameId] },
         func: personalFocusedFieldNeedsKeys, args: [frame.result.url],
       });
@@ -4219,7 +4230,7 @@ async function inspectPersonalFrameGraph(chromeTabId) {
   assertPersonalNavigationTarget(tab.url);
   const [navigation, observations] = await Promise.all([
     chrome.webNavigation.getAllFrames({ tabId: chromeTabId }),
-    chrome.scripting.executeScript({
+    executeOwnedPersonalScript({
       target: { tabId: chromeTabId, allFrames: true },
       func: inspectPersonalLegacyDocument,
     }),
@@ -4487,7 +4498,7 @@ async function domIndex(input, signal) {
   }
   let result;
   try {
-    [result] = await chrome.scripting.executeScript({
+    [result] = await executeOwnedPersonalScript({
       target: { tabId: chromeTabId, frameIds: [frame.frameId] },
       func: collectPersonalLegacyIndex,
       args: [frame.url, {
@@ -4848,7 +4859,7 @@ async function revealPersonalFrameChain(chromeTabId, graph, frame) {
     current = parent;
   }
   for (const { parent, child } of chain) {
-    await chrome.scripting.executeScript({
+    await executeOwnedPersonalScript({
       target: { tabId: chromeTabId, frameIds: [parent.frameId] },
       func: revealPersonalChildFrame,
       args: [parent.url, { name: child.data?.name || "", url: child.url }],
@@ -4879,7 +4890,7 @@ async function mapPersonalFramePoint(chromeTabId, graph, frame, localPoint, view
     }
     let mapped;
     try {
-      [mapped] = await chrome.scripting.executeScript({
+      [mapped] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId, frameIds: [parent.frameId] },
         func: probePersonalChildFramePoint,
         args: [parent.url, { name: current.data?.name || "", url: current.url,
@@ -5009,7 +5020,7 @@ async function probePersonalLegacyTarget(input, chromeTabId, step, describeOnly,
     }
     let observation;
     try {
-      [observation] = await chrome.scripting.executeScript({
+      [observation] = await executeOwnedPersonalScript({
         target: { tabId: chromeTabId, frameIds: [frame.frameId] },
         func: probePersonalLegacyReadStep,
         args: [frame.url, { ...step, describeOnly, expectedElementToken }, selector ?? null],
@@ -5094,7 +5105,7 @@ async function runPersonalLegacyMutation(input, chromeTabId, index, step, expect
     if (params.type === "mousePressed" || params.type === "keyDown") pressed = true;
     dispatched = true;
     await waitPersonalInputAcknowledgement(
-      chrome.debugger.sendCommand(debuggee, method, params), signal, "frameSequence",
+      sendScopedPersonalCommand(debuggee, method, params), signal, "frameSequence",
       value => { interrupted = value; });
     if (params.type === "mouseReleased" || params.type === "keyUp") pressed = false;
   };
@@ -5152,7 +5163,7 @@ async function runPersonalLegacyMutation(input, chromeTabId, index, step, expect
     // renderer applies it, so focus/value checks poll briefly before failing.
     const verify = async (mode, value) => {
       for (let attempt = 0; ; attempt += 1) {
-        const [check] = await chrome.scripting.executeScript({
+        const [check] = await executeOwnedPersonalScript({
           target: { tabId: chromeTabId, frameIds: [resolved.frame.frameId] },
           func: verifyPersonalLegacyActionTarget, args: [resolved.frame.url, mode, value ?? null],
         });
@@ -5357,7 +5368,7 @@ async function frameSequence(input, signal) {
       }
       let observation;
       try {
-        [observation] = await chrome.scripting.executeScript({
+        [observation] = await executeOwnedPersonalScript({
           target: { tabId: chromeTabId, frameIds: [frame.frameId] },
           func: probePersonalLegacyReadStep,
           args: [frame.url, { ...step, expectedElementToken }, selector ?? null],
@@ -5687,8 +5698,8 @@ async function collectPersonalConsole(chromeTabId, history, signal) {
     chrome.debugger.onEvent.addListener(listener);
     const target = { tabId: chromeTabId };
     attached = await attachGuardedDebugger(target);
-    await chrome.debugger.sendCommand(target, "Runtime.enable");
-    await chrome.debugger.sendCommand(target, "Log.enable");
+    await sendScopedPersonalCommand(target, "Runtime.enable");
+    await sendScopedPersonalCommand(target, "Log.enable");
     await new Promise((resolve) => setTimeout(resolve, 120));
     throwIfAborted(signal, "console", false);
     personalConsoleEntries.set(String(chromeTabId), history);
@@ -5697,8 +5708,8 @@ async function collectPersonalConsole(chromeTabId, history, signal) {
     // A debugger that stays attached replays the page's console on the next
     // enable only after a disable.
     if (!attached) {
-      await chrome.debugger.sendCommand({ tabId: chromeTabId }, "Runtime.disable").catch(() => undefined);
-      await chrome.debugger.sendCommand({ tabId: chromeTabId }, "Log.disable").catch(() => undefined);
+      await sendScopedPersonalCommand({ tabId: chromeTabId }, "Runtime.disable").catch(() => undefined);
+      await sendScopedPersonalCommand({ tabId: chromeTabId }, "Log.disable").catch(() => undefined);
     }
     await detachGuardedDebugger({ tabId: chromeTabId }, attached).catch(() => undefined);
   }
@@ -5813,7 +5824,7 @@ async function startPersonalNetworkCapture(chromeTabId, input) {
       }
       const target = { tabId: chromeTabId };
       const record = entry;
-      const pending = chrome.debugger.sendCommand(target, "Network.getResponseBody", { requestId: id })
+      const pending = sendScopedPersonalCommand(target, "Network.getResponseBody", { requestId: id })
         .then((result) => {
           if (!result || typeof result.body !== "string") return;
           if (result.body.length > 400000) {
@@ -5842,7 +5853,7 @@ async function startPersonalNetworkCapture(chromeTabId, input) {
   try {
     chrome.debugger.onEvent.addListener(listener);
     attached = await attachGuardedDebugger({ tabId: chromeTabId });
-    await chrome.debugger.sendCommand({ tabId: chromeTabId }, "Network.enable", {
+    await sendScopedPersonalCommand({ tabId: chromeTabId }, "Network.enable", {
       maxTotalBufferSize: 8 * 1024 * 1024, maxResourceBufferSize: 256 * 1024,
     });
     state.attached = attached;
@@ -5868,7 +5879,7 @@ async function stopPersonalNetworkCapture(chromeTabId) {
   await Promise.allSettled([...state.pending]);
   personalNetworkEntries.set(key, { entries: state.entries, truncated: state.truncated });
   if (state.attached !== true) {
-    await chrome.debugger.sendCommand({ tabId: chromeTabId }, "Network.disable").catch(() => undefined);
+    await sendScopedPersonalCommand({ tabId: chromeTabId }, "Network.disable").catch(() => undefined);
   }
   await detachGuardedDebugger({ tabId: chromeTabId }, state.attached === true).catch(() => undefined);
 }
@@ -6111,7 +6122,7 @@ async function downloadPersonalFile(input, signal) {
       chrome.downloads.onDeterminingFilename.addListener(filenameListener);
       let point;
       if (!input.ref.startsWith("ax-")) {
-        const [hit] = await chrome.scripting.executeScript({
+        const [hit] = await executeOwnedPersonalScript({
           target, func: probeGuardedElement,
           args: [input.ref, input.guard, false],
         });
@@ -6121,12 +6132,12 @@ async function downloadPersonalFile(input, signal) {
         }
       }
       attached = await attachGuardedDebugger(target);
-      await chrome.debugger.sendCommand(target, "Page.enable");
+      await sendScopedPersonalCommand(target, "Page.enable");
       if (input.ref.startsWith("ax-")) {
         point = await resolveGuardedAxPoint(chromeTabId, input.ref, input.guard, target, false);
       }
       for (const [type, buttons] of [["mouseMoved", 0], ["mousePressed", 1], ["mouseReleased", 0]]) {
-        await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+        await sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
           type, x: point.x, y: point.y, button: type === "mouseMoved" ? "none" : "left",
           buttons, clickCount: 1,
         });
@@ -6222,9 +6233,9 @@ async function uploadPersonalFiles(input, signal) {
   let chooserIntercepted = false;
   try {
     attached = await attachGuardedDebugger(target);
-    await chrome.debugger.sendCommand(target, "DOM.enable");
+    await sendScopedPersonalCommand(target, "DOM.enable");
     const verifiedFileNode = async (options) => {
-      const described = await chrome.debugger.sendCommand(target, "DOM.describeNode", options);
+      const described = await sendScopedPersonalCommand(target, "DOM.describeNode", options);
       const node = described?.node;
       if (!node || String(node.nodeName ?? "").toUpperCase() !== "INPUT") {
         throw coded("BROWSER_CONFIRMATION_INVALID", "Selected upload target is not a file input.");
@@ -6243,7 +6254,7 @@ async function uploadPersonalFiles(input, signal) {
       if (input.dropRef.startsWith("ax-")) {
         point = await resolveGuardedAxPoint(chromeTabId, input.dropRef, input.guard, target, false);
       } else {
-        const [hit] = await chrome.scripting.executeScript({
+        const [hit] = await executeOwnedPersonalScript({
           target: { tabId: chromeTabId }, func: probeGuardedElement,
           args: [input.dropRef, input.guard, false, null, null],
         });
@@ -6255,7 +6266,7 @@ async function uploadPersonalFiles(input, signal) {
       const data = { items: [], files: input.files.map((item) => item.path), dragOperationsMask: 19 };
       for (const type of ["dragEnter", "dragOver", "drop"]) {
         throwIfAborted(signal, "upload", type === "drop");
-        await chrome.debugger.sendCommand(target, "Input.dispatchDragEvent", {
+        await sendScopedPersonalCommand(target, "Input.dispatchDragEvent", {
           type, x: point.x, y: point.y, data,
         });
       }
@@ -6265,8 +6276,8 @@ async function uploadPersonalFiles(input, signal) {
     let node;
     if (input.triggerRef) {
       // CDP intercepts the page's real file chooser; no synthetic file input events.
-      await chrome.debugger.sendCommand(target, "Page.enable");
-      await chrome.debugger.sendCommand(target, "Page.setInterceptFileChooserDialog", { enabled: true });
+      await sendScopedPersonalCommand(target, "Page.enable");
+      await sendScopedPersonalCommand(target, "Page.setInterceptFileChooserDialog", { enabled: true });
       chooserIntercepted = true;
       let resolveChooser;
       const chooser = new Promise((resolve, reject) => {
@@ -6287,7 +6298,7 @@ async function uploadPersonalFiles(input, signal) {
       if (input.triggerRef.startsWith("ax-")) {
         point = await resolveGuardedAxPoint(chromeTabId, input.triggerRef, input.guard, target, false);
       } else {
-        const [hit] = await chrome.scripting.executeScript({
+        const [hit] = await executeOwnedPersonalScript({
           target: { tabId: chromeTabId }, func: probeGuardedElement,
           args: [input.triggerRef, input.guard, false],
         });
@@ -6296,14 +6307,14 @@ async function uploadPersonalFiles(input, signal) {
           throw coded("BROWSER_CONFIRMATION_INVALID", "File chooser trigger is stale or obscured.");
         }
       }
-      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      await sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
         type: "mouseMoved", x: point.x, y: point.y,
       });
-      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      await sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
         type: "mousePressed", x: point.x, y: point.y,
         button: "left", buttons: 1, clickCount: 1,
       });
-      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      await sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
         type: "mouseReleased", x: point.x, y: point.y,
         button: "left", buttons: 0, clickCount: 1,
       });
@@ -6320,7 +6331,7 @@ async function uploadPersonalFiles(input, signal) {
       let selector = input.selector;
       let position = 0;
       if (input.inputRef) {
-        const [injection] = await chrome.scripting.executeScript({
+        const [injection] = await executeOwnedPersonalScript({
           target: { tabId: chromeTabId },
           func: (ref) => {
             const element = globalThis.__mcpV3OwnedRefElements?.get(ref);
@@ -6341,14 +6352,14 @@ async function uploadPersonalFiles(input, signal) {
       if (!selector || selector.length > 2000) {
         throw coded("INVALID_ARGUMENT", "A valid upload input selector is required.");
       }
-      const document = await chrome.debugger.sendCommand(target, "DOM.getDocument", {
+      const document = await sendScopedPersonalCommand(target, "DOM.getDocument", {
         depth: 1, pierce: true,
       });
       const rootId = document?.root?.nodeId;
       if (!Number.isInteger(rootId)) {
         throw coded("BROWSER_CAPABILITY_UNSUPPORTED", "Chrome DOM root is unavailable for native upload.");
       }
-      const matches = await chrome.debugger.sendCommand(target, "DOM.querySelectorAll", {
+      const matches = await sendScopedPersonalCommand(target, "DOM.querySelectorAll", {
         nodeId: rootId, selector,
       });
       const ids = matches?.nodeIds;
@@ -6359,7 +6370,7 @@ async function uploadPersonalFiles(input, signal) {
       node = await verifiedFileNode({ nodeId: ids[position] });
     }
     throwIfAborted(signal, "upload", false);
-    await chrome.debugger.sendCommand(target, "DOM.setFileInputFiles", {
+    await sendScopedPersonalCommand(target, "DOM.setFileInputFiles", {
       ...node, files: input.files.map((item) => item.path),
     });
     throwIfAborted(signal, "upload", true);
@@ -6371,7 +6382,7 @@ async function uploadPersonalFiles(input, signal) {
   } finally {
     if (chooserListener) chrome.debugger.onEvent.removeListener(chooserListener);
     if (chooserIntercepted) {
-      await chrome.debugger.sendCommand(target, "Page.setInterceptFileChooserDialog", {
+      await sendScopedPersonalCommand(target, "Page.setInterceptFileChooserDialog", {
         enabled: false,
       }).catch(() => undefined);
     }
@@ -6387,8 +6398,8 @@ async function printPersonalPdf(input, signal) {
   let attached = false;
   try {
     attached = await attachGuardedDebugger(target);
-    await chrome.debugger.sendCommand(target, "Page.enable");
-    const response = await chrome.debugger.sendCommand(target, "Page.printToPDF", {
+    await sendScopedPersonalCommand(target, "Page.enable");
+    const response = await sendScopedPersonalCommand(target, "Page.printToPDF", {
       printBackground: true,
       preferCSSPageSize: true,
       transferMode: "ReturnAsBase64",
@@ -6479,7 +6490,7 @@ async function capturePersonalRecordingFrame(state) {
   const handoff = await readPersonalHandoff(state.chromeTabId);
   if (handoff && !handoff.done) return;
   const target = { tabId: state.chromeTabId };
-  const metrics = await chrome.debugger.sendCommand(target, "Page.getLayoutMetrics");
+  const metrics = await sendScopedPersonalCommand(target, "Page.getLayoutMetrics");
   const view = metrics?.cssVisualViewport ?? metrics?.visualViewport;
   const width = Number(view?.clientWidth);
   const height = Number(view?.clientHeight);
@@ -6488,7 +6499,7 @@ async function capturePersonalRecordingFrame(state) {
     ? Math.min(2, state.width / width, state.height / height)
     : Math.min(1, 1280 / width, 720 / height);
   const shot = await Promise.race([
-    chrome.debugger.sendCommand(target, "Page.captureScreenshot", {
+    sendScopedPersonalCommand(target, "Page.captureScreenshot", {
       format: "jpeg", quality: 80, optimizeForSpeed: true,
       clip: { x: Number(view.pageX) || 0, y: Number(view.pageY) || 0, width, height, scale },
     }),
@@ -6598,7 +6609,7 @@ function personalBytesBase64(bytes) {
 
 async function screenshot(input, signal, reportPhase) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
-  const metadata = await requireOwnedMetadata(chromeTabId, false, true);
+  const metadata = await requireOwnedMetadata(chromeTabId);
   throwIfAborted(signal, "screenshot", false);
   const localGrant = metadata?.localHtmlGrant;
   let localNavigated = false;
@@ -6621,7 +6632,7 @@ async function screenshot(input, signal, reportPhase) {
     if (!cleanup) throwIfAborted(signal, "screenshot", false);
     let timer;
     let onAbort;
-    const pending = chrome.debugger.sendCommand(target, method, params);
+    const pending = sendScopedPersonalCommand(target, method, params);
     const markInterrupted = () => {
       interrupted = interrupted ? Promise.allSettled([interrupted, pending]) : pending;
     };
@@ -6744,7 +6755,7 @@ async function screenshot(input, signal, reportPhase) {
             method !== "Page.screencastFrame" || !Number.isInteger(params?.sessionId) ||
             acknowledging) return;
         acknowledging = true;
-        void chrome.debugger.sendCommand(target, "Page.screencastFrameAck", {
+        void sendScopedPersonalCommand(target, "Page.screencastFrameAck", {
           sessionId: params.sessionId,
         }).then(() => acknowledgeFirstFrame(), () => {}).finally(() => { acknowledging = false; });
       };
@@ -6796,7 +6807,7 @@ async function screenshot(input, signal, reportPhase) {
     }
     throwIfAborted(signal, "screenshot", false);
     if (localGrant) {
-      const current = await requireOwnedMetadata(chromeTabId, false, true);
+      const current = await requireOwnedMetadata(chromeTabId);
       if (localNavigated || current.localHtmlGrant?.documentId !== localGrant.documentId ||
           current.localHtmlGrant?.url !== localGrant.url) {
         throw coded("ACTION_BLOCKED_BY_POLICY", "The shared local HTML document changed during capture.");
@@ -7418,9 +7429,6 @@ async function refusePausedPersonalTab(operation, input) {
     return;
   }
   const metadata = (await readOwnedTabs())[String(chromeTabId)];
-  if (metadata?.localHtmlGrant && !["snapshot", "extract", "screenshot"].includes(operation)) {
-    throw coded("ACTION_BLOCKED_BY_POLICY", "A shared local HTML document permits observation only.");
-  }
   if (metadata?.paused !== true) return;
   throw coded("ACTION_BLOCKED_BY_POLICY", "Task " + metadata.taskId +
     " is paused. Call browser_open with its taskId to resume its tabs.");
@@ -7435,7 +7443,7 @@ async function sweepPausedPersonalTasks() {
   for (const taskId of expired) if (typeof taskId === "string") await finishTask({ taskId }).catch(() => undefined);
 }
 
-async function requireOwnedMetadata(chromeTabId, forCleanup = false, allowLocalObservation = false) {
+async function requireOwnedMetadata(chromeTabId, forCleanup = false) {
   return withOwnershipLock(async () => {
     const owned = await readOwnedTabs();
     const metadata = owned[String(chromeTabId)];
@@ -7454,9 +7462,6 @@ async function requireOwnedMetadata(chromeTabId, forCleanup = false, allowLocalO
         throw coded("TAB_NOT_OWNED", "The tab left its registered MCP group; share it explicitly again.");
       }
       if (metadata.localHtmlGrant) {
-        if (!allowLocalObservation) {
-          throw coded("ACTION_BLOCKED_BY_POLICY", "A shared local HTML document permits observation only.");
-        }
         await assertLocalHtmlGrant(chromeTabId, metadata.localHtmlGrant, tab);
       } else assertPersonalNavigationTarget(tab.url);
     }
@@ -7506,7 +7511,7 @@ function toBrowserTab(metadata, tab) {
     pausedAt: _pausedAt, ...publicMetadata } = metadata;
   return {
     ...publicMetadata,
-    ...(localHtmlGrant ? { localHtmlReadOnly: true } : {}),
+    ...(localHtmlGrant ? { localHtmlShared: true } : {}),
     ...(typeof tab.url === "string" &&
       (tab.url.startsWith("http://") || tab.url.startsWith("https://") || localHtmlGrant?.url === tab.url)
       ? { url: tab.url }
@@ -8088,26 +8093,130 @@ async function readLocalHtmlGrant(tab) {
 async function assertLocalHtmlGrant(chromeTabId, grant, tab) {
   const live = tab ?? await chrome.tabs.get(chromeTabId);
   const current = await readLocalHtmlGrant(live);
-  if (current.url !== grant.url || current.documentId !== grant.documentId) {
-    throw coded("ACTION_BLOCKED_BY_POLICY", "The shared local HTML document changed; share it again.");
+  const owned = (await readOwnedTabs())[String(chromeTabId)];
+  if (current.url !== grant.url || current.documentId !== grant.documentId ||
+      owned?.ownership !== "user" || owned.localHtmlGrant?.url !== grant.url ||
+      owned.localHtmlGrant?.documentId !== grant.documentId ||
+      !Number.isInteger(owned.mcpGroupId) || live.groupId !== owned.mcpGroupId) {
+    throw coded("ACTION_BLOCKED_BY_POLICY", "The shared local HTML document or ownership changed; share it again.");
   }
 }
 
-async function readSharedLocalHtml(chromeTabId, grant) {
-  const injections = await chrome.scripting.executeScript({
-    target: { tabId: chromeTabId, documentIds: [grant.documentId] },
-    func: () => ({ url: location.href, title: document.title,
-      text: (document.body?.innerText ?? "").slice(0, 200000) }),
-  }).catch(() => undefined);
-  const injection = injections?.[0];
-  if (!injection) throw coded("FRAME_NOT_READY", "Chrome did not allow reading the shared HTML document.");
-  const current = await requireOwnedMetadata(chromeTabId, false, true);
-  if (current.localHtmlGrant?.documentId !== grant.documentId ||
-      current.localHtmlGrant?.url !== grant.url ||
-      injection?.documentId !== grant.documentId || injection?.result?.url !== grant.url) {
-    throw coded("ACTION_BLOCKED_BY_POLICY", "The shared local HTML document changed during observation.");
+function acquireLocalHtmlScope(local) {
+  const scopes = globalThis.__mcpV3LocalHtmlScopes;
+  const key = String(local.tabId);
+  let scope = scopes.get(key);
+  if (scope && (scope.grant.documentId !== local.grant.documentId || scope.grant.url !== local.grant.url)) {
+    throw coded("EXECUTION_STATE_INVALID", "Another operation still owns the previous local document.");
   }
-  return injection.result;
+  if (!scope) {
+    scope = { grant: local.grant, count: 0 };
+    scopes.set(key, scope);
+  }
+  scope.count++;
+  return () => {
+    if (--scope.count === 0 && scopes.get(key) === scope) scopes.delete(key);
+  };
+}
+
+// Keep the existing native CDP action implementation. Only local requests
+// add this dispatch fence, including successive key/mouse events.
+function sendScopedPersonalCommand(target, method, params) {
+  const scope = globalThis.__mcpV3LocalHtmlScopes?.get(String(target.tabId));
+  const cleanup = ["Page.stopScreencast", "Page.screencastFrameAck", "Runtime.disable",
+    "Network.disable", "Log.disable", "Accessibility.disable", "Emulation.clearDeviceMetricsOverride"].includes(method) ||
+    (method === "Input.setInterceptDrags" && params?.enabled === false) ||
+    (method === "Page.setInterceptFileChooserDialog" && params?.enabled === false);
+  if (!scope || cleanup) return chrome.debugger.sendCommand(target, method, params);
+  return assertLocalHtmlGrant(target.tabId, scope.grant).then(() =>
+    chrome.debugger.sendCommand(target, method, params));
+}
+
+async function guardLocalHtmlOperation(operation, input) {
+  if (typeof input?.tabId !== "string" || ["closeTab", "finishTask"].includes(operation)) return;
+  const tabId = chromeTabIdFrom(input.tabId);
+  const metadata = (await readOwnedTabs())[String(tabId)];
+  if (!metadata?.localHtmlGrant) return;
+  // Normal main-document interaction; no history, other frames, arbitrary
+  // downloads/uploads, or network body retrieval from the local file context.
+  if (!["selectTab", "navigate", "snapshot", "evaluate", "click", "hover", "drag",
+    "scroll", "fill", "formInput", "type", "press", "wait", "extract",
+    "screenshot", "console", "viewport", "dialog", "sequence"].includes(operation)) {
+    throw coded("ACTION_BLOCKED_BY_POLICY", "This operation exceeds the shared HTML document boundary.");
+  }
+  if (operation === "sequence" && input.steps?.some(step => !["click", "hover", "drag", "scroll",
+    "fill", "formInput", "type", "press", "wait", "extract"].includes(step.action))) {
+    throw coded("ACTION_BLOCKED_BY_POLICY", "Local HTML sequences must remain in the shared document.");
+  }
+  await assertLocalHtmlGrant(tabId, metadata.localHtmlGrant);
+  return { tabId, grant: metadata.localHtmlGrant };
+}
+
+async function reloadSharedLocalHtml(chromeTabId, metadata, input, signal) {
+  const grant = metadata.localHtmlGrant;
+  if (input.url !== grant.url) {
+    throw coded("NAVIGATION_BLOCKED", "A shared local HTML tab can reload only its exact authorized file.");
+  }
+  throwIfAborted(signal, "navigate", false);
+  await assertLocalHtmlGrant(chromeTabId, grant);
+  await chrome.tabs.reload(chromeTabId);
+  await waitForTabComplete(chromeTabId, 30000, signal);
+  const tab = await chrome.tabs.get(chromeTabId);
+  const refreshed = await readLocalHtmlGrant(tab);
+  if (refreshed.url !== grant.url || refreshed.documentId === grant.documentId) {
+    throw coded("NAVIGATION_TIMEOUT", "Chrome did not confirm a new document for the exact shared HTML file.");
+  }
+  await withOwnershipLock(async () => {
+    const owned = await readOwnedTabs();
+    const current = owned[String(chromeTabId)];
+    if (current?.localHtmlGrant?.documentId !== grant.documentId ||
+        current.localHtmlGrant.url !== grant.url || current.mcpGroupId !== tab.groupId) {
+      throw coded("TAB_NOT_OWNED", "The local sharing grant changed during reload.");
+    }
+    owned[String(chromeTabId)] = { ...current, localHtmlGrant: refreshed, lastUsedAt: new Date().toISOString() };
+    await writeOwnedTabs(owned);
+  });
+  return { tab: toBrowserTab({ ...metadata, localHtmlGrant: refreshed }, tab) };
+}
+
+// Once file access is enabled, never let the extension's broad file host
+// permission inject into an unrelated file or local child frame. A local
+// request is pinned to the granted document, not merely the Chrome tab ID.
+async function executeOwnedPersonalScript(details) {
+  if (!(await chrome.extension?.isAllowedFileSchemeAccess?.()) &&
+      !globalThis.__mcpV3LocalHtmlScopes?.has(String(details.target.tabId))) {
+    return chrome.scripting.executeScript(details);
+  }
+  const tabId = details.target.tabId;
+  const tab = await chrome.tabs.get(tabId);
+  const metadata = (await readOwnedTabs())[String(tabId)];
+  const scope = globalThis.__mcpV3LocalHtmlScopes?.get(String(tabId));
+  if (scope || metadata?.localHtmlGrant) {
+    const grant = scope?.grant ?? metadata.localHtmlGrant;
+    await assertLocalHtmlGrant(tabId, grant, tab);
+    if (details.target.allFrames || details.target.frameIds?.some(id => id !== 0) ||
+        details.target.documentIds?.some(id => id !== grant.documentId)) {
+      throw coded("ACTION_BLOCKED_BY_POLICY", "Only the explicitly shared HTML document may be inspected.");
+    }
+    const results = await chrome.scripting.executeScript({ ...details,
+      target: { tabId, documentIds: [grant.documentId] } });
+    await assertLocalHtmlGrant(tabId, grant);
+    if (results.some(result => result.documentId !== grant.documentId)) {
+      throw coded("ACTION_BLOCKED_BY_POLICY", "Chrome returned a different document.");
+    }
+    return results;
+  }
+  if (/^file:/i.test(tab.url || "")) throw coded("NAVIGATION_BLOCKED", "Local HTML requires explicit sharing.");
+  const frames = await chrome.webNavigation.getAllFrames({ tabId });
+  if (!Array.isArray(frames)) throw coded("FRAME_NOT_READY", "Chrome frame inventory is unavailable.");
+  const requested = frames.filter(frame => details.target.allFrames ||
+    (details.target.documentIds ? details.target.documentIds.includes(frame.documentId) :
+      (details.target.frameIds ?? [0]).includes(frame.frameId)));
+  const permitted = requested.filter(frame => /^https?:/i.test(frame.url) && typeof frame.documentId === "string");
+  if (!permitted.length || (!details.target.allFrames && permitted.length !== requested.length)) {
+    throw coded("NAVIGATION_BLOCKED", "The requested frame is not an authorized web document.");
+  }
+  return chrome.scripting.executeScript({ ...details, target: { tabId, documentIds: permitted.map(frame => frame.documentId) } });
 }
 
 function personalShareTarget(rawUrl) {

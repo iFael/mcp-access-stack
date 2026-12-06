@@ -461,7 +461,7 @@ function definitions(
       () => e.connect(assumeParsed(v)),
       (activeContext) => e.connect(assumeParsed(v), activeContext),
     )),
-    d("browser_tabs", "Lists registered task tabs without launching Chrome. Omit taskId to discover existing eligible groups across conversations; reuse the original taskId only for the same authorized objective. Unknown tabs remain user-owned. Personal Chrome sharing diagnostics distinguish unregistered groups, detached tabs and refused sharing without exposing unshared contents. Explicitly shared HTML files are read-only observations of one document, not arbitrary file access. MCP never closes user-shared tabs. openTabs requires explicit user opt-in; otherwise open your own tab when needed.", c.browserTabsInputSchema, c.browserTabsResultSchema, true, (v, context) => callWithOptionalContext(
+    d("browser_tabs", "Lists registered task tabs without launching Chrome. Omit taskId to discover existing eligible groups across conversations; reuse the original taskId only for the same authorized objective. Unknown tabs remain user-owned. Personal Chrome sharing diagnostics distinguish unregistered groups, detached tabs and refused sharing without exposing unshared contents. Explicitly shared local HTML supports normal main-document interactions under existing action policies, scoped to the selected file, not arbitrary file access. MCP never closes user-shared tabs. openTabs requires explicit user opt-in; otherwise open your own tab when needed.", c.browserTabsInputSchema, c.browserTabsResultSchema, true, (v, context) => callWithOptionalContext(
       context,
       () => e.tabs(assumeParsed(v)),
       (activeContext) => e.tabs(assumeParsed(v), activeContext),
@@ -491,7 +491,7 @@ function definitions(
       () => e.openAuthorizedSite(assumeParsed(v)),
       (activeContext) => e.openAuthorizedSite(assumeParsed(v), activeContext),
     )),
-    d("browser_navigate", "Navigates an explicit MCP-owned tab and returns its updated semantic state in the same call. Batch additional known steps in browser_sequence only when no intermediate observation is needed; obtain fresh refs after navigation.", c.browserNavigateInputSchema, c.browserTabResultSchema, false, (v, context) => callWithOptionalContext(
+    d("browser_navigate", "Navigates an explicit MCP-owned tab and returns its updated semantic state in the same call. For explicitly shared local HTML, navigate to its exact current file URL to reload it; other files are blocked. Batch additional known steps in browser_sequence only when no intermediate observation is needed; obtain fresh refs after navigation.", c.browserNavigateInputSchema, c.browserTabResultSchema, false, (v, context) => callWithOptionalContext(
       context,
       () => e.navigate(assumeParsed(v)),
       (activeContext) => e.navigate(assumeParsed(v), activeContext),

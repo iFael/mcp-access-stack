@@ -4,7 +4,7 @@
   "origin": "https://mcp-access-stack.rafaeldamasio77.workers.dev",
   "previousRevision": "b525e56b6e23b786b17c52c05755454b2f730adf9d24c3ece2e0ab42c7d42f7b",
   "previousToolCount": 147,
-  "targetRevision": "320652aded34990da8e4b0d99dd17d0e0e8c0c7af741af113dd9c76bead48445",
+  "targetRevision": "8134c1deee2bec499c76b9be262581d96a708c2feca75754b4aa5ae14de555f9",
   "targetToolCount": 147,
   "requiredTools": [
     "credential_qualification",
