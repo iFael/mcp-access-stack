@@ -1064,7 +1064,7 @@ describe("PersonalBrowserBridge", () => {
   });
 
 
-  it("resolves viewport coordinates to authenticated structured refs before clicking or hovering", async () => {
+  it.each(["https://example.com/", "file:///C:/Users/test/Downloads/preview.html"])("resolves viewport coordinates to authenticated structured refs before clicking or hovering on %s", async (url) => {
     const { bridge, extension, close } = await startAuthenticatedBridge();
     const requests: Array<{ operation?: string; input: Record<string, unknown> }> = [];
     let target = { ref: "p-7", role: "link", name: "Help" };
@@ -1074,7 +1074,7 @@ describe("PersonalBrowserBridge", () => {
       requests.push({ ...(message.operation ? { operation: message.operation } : {}), input: message.input as Record<string, unknown> });
       const result = message.operation === "snapshot"
         ? {
-          tabId: "personal:7", url: "https://example.com/",
+          tabId: "personal:7", url,
           content: "- " + target.role + " " + JSON.stringify(target.name) + " [ref=" + target.ref + "]",
           refs: [target],
           pointTarget: target,

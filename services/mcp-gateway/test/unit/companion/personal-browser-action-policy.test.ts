@@ -19,6 +19,42 @@ function prepare() {
 }
 
 describe("personal browser authorization", () => {
+  it("accepts an authenticated local HTML snapshot without broadening file or site authorization", () => {
+    const policy = new PersonalBrowserActionPolicy();
+    const url = "file:///C:/Users/test/Downloads/preview.html";
+    const tabId = sample.tabId;
+    policy.observeTab({ tabId, url });
+    expect(() => policy.guardPage(tabId)).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
+    policy.observeSnapshot({ ...sample, url });
+    expect(policy.guardClick({ tabId, ref: "p-2" })).toMatchObject({ url, ref: "p-2" });
+    expect(policy.guardReference(tabId, "p-2")).toMatchObject({ url, ref: "p-2" });
+    expect(policy.guardPixelHover({ tabId, x: 20, y: 40 }, url)).toEqual({ url, pixel: true, x: 20, y: 40 });
+    policy.observeTab({ tabId, url });
+    expect(policy.guardPage(tabId)).toEqual({ url });
+    expect(() => policy.guardReference(tabId, "forged")).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
+    policy.setSiteApprovals({ grants: [{ tabId, origin: "null", category: "execute-script" }], autoSites: [""] });
+    expect(() => policy.guardEvaluate({ tabId, function: "() => document.title" }))
+      .toThrow(expect.objectContaining({ code: "ACTION_REQUIRES_CONFIRMATION" }));
+    expect(() => policy.guardClick({ tabId, ref: "p-1" }))
+      .toThrow(expect.objectContaining({ code: "ACTION_REQUIRES_CONFIRMATION" }));
+    expect(() => policy.guardPixelHover({ tabId, x: 20, y: 40 }, "file:///C:/other.html"))
+      .toThrow(expect.objectContaining({ code: "BROWSER_CONFIRMATION_INVALID" }));
+    policy.observeTab({ tabId, url: "file:///C:/other.html" });
+    expect(() => policy.guardPage(tabId)).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
+    policy.observeSnapshot({ ...sample, url, refs: [{ ref: "p-new", role: "link", name: "Help" }] });
+    expect(() => policy.guardReference(tabId, "p-2")).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
+    expect(policy.guardReference(tabId, "p-new")).toMatchObject({ url });
+    policy.discard([tabId]);
+    expect(() => policy.guardPage(tabId)).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
+  });
+
+  it.each(["file:///C:/secret.txt", "file://server/share/page.html", "file:///C:/page.html?x=1",
+    "file:///C:/page.html#fragment", "file:///C:/folder%2Fpage.html", "file:///C:/page%00.html",
+    "chrome://settings/", "about:blank"])("rejects an unsupported observed URL %s", (url) => {
+    const policy = new PersonalBrowserActionPolicy();
+    policy.observeSnapshot({ ...sample, url });
+    expect(() => policy.guardPage(sample.tabId)).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
+  });
   it("authorizes scripts on the explicitly shared tab and origin without granting typed writes", () => {
     const policy = prepare();
     const script = { tabId: sample.tabId, function: "() => document.title" };

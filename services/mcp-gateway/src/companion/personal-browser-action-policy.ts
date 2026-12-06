@@ -79,10 +79,25 @@ export interface PersonalLegacyFrameTarget {
   consultationDocumentId?: string;
 }
 
+// The extension admits only the exact user-shared HTML document and
+// revalidates its grant before dispatch. Accept that same canonical URL shape
+// only after an authenticated snapshot, never as a general file-origin grant.
+function isLocalHtmlSnapshotUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    return url.href === rawUrl && url.protocol === "file:" && !url.host &&
+      !url.pathname.startsWith("//") && !url.search && !url.hash &&
+      !/%(?:2f|5c|00)/iu.test(url.pathname) &&
+      /\.html?$/iu.test(decodeURIComponent(url.pathname));
+  } catch {
+    return false;
+  }
+}
+
 export class PersonalBrowserActionPolicy {
   private readonly confirmations = new BrowserConfirmationRegistry();
   private readonly interactions = new BrowserInteractionContextService();
-  private readonly pages = new Map<string, { url: string; title?: string; refs: Set<string>; taskId?: string }>();
+  private readonly pages = new Map<string, { url: string; title?: string; refs: Set<string>; taskId?: string; localHtmlObserved?: true }>();
   private siteApprovals: PersonalSiteApprovals | undefined;
   private sequenceConfirmations: Array<{ confirmationId: string; binding: BrowserConfirmationBinding }> | undefined;
 
@@ -99,6 +114,7 @@ export class PersonalBrowserActionPolicy {
       url: tab.url,
       ...(title ? { title } : {}),
       refs: prior?.url === tab.url ? prior.refs : new Set(),
+      ...(prior?.url === tab.url && prior.localHtmlObserved ? { localHtmlObserved: true as const } : {}),
       ...((tab.taskId ?? prior?.taskId) ? { taskId: (tab.taskId ?? prior?.taskId)! } : {}),
     });
   }
@@ -111,6 +127,7 @@ export class PersonalBrowserActionPolicy {
       url: result.url,
       ...(result.title ? { title: result.title } : {}),
       refs: new Set(result.refs.map((ref) => ref.ref)),
+      ...(isLocalHtmlSnapshotUrl(result.url) ? { localHtmlObserved: true as const } : {}),
       ...(prior?.taskId ? { taskId: prior.taskId } : {}),
     });
     this.confirmations.discardTabs([result.tabId]);
@@ -533,7 +550,7 @@ export class PersonalBrowserActionPolicy {
 
   private requirePage(tabId: string): { url: string; title?: string; refs: Set<string> } {
     const page = this.pages.get(tabId);
-    if (!page || !/^https?:\/\//u.test(page.url)) {
+    if (!page || (!/^https?:\/\//u.test(page.url) && !page.localHtmlObserved)) {
       throw new AppError("INVALID_ARGUMENT", "Capture a fresh browser_snapshot for this personal Chrome tab before interacting.");
     }
     return page;
