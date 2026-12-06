@@ -713,7 +713,10 @@ export class McpUpdateRunner {
       const runId = (run === undefined ? undefined : record.data[run]?.runId) ??
         (waiting?.step === step ? waiting.runId : undefined);
       const detail = state === "failed" ? record.error?.message.slice(0, 160)
-        : state === "doing" && waiting?.step === step ? waiting.detail : undefined;
+        : state === "doing" && waiting?.step === step ? waiting.detail
+          : record.status === "succeeded" && step === "edge_activate" && state === "done"
+            ? "Catálogo alterado. Atualize as ferramentas no ChatGPT e verifique a descoberta real."
+            : undefined;
       return {
         text: STEP_TEXT[step],
         state,
