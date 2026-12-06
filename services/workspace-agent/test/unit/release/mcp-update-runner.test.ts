@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "@jest/globals";
@@ -763,6 +763,96 @@ describe("the autonomous MCP update on the execution node", () => {
     const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
     expect(done).toMatchObject({ status: "failed", step: "oracle_verify", error: { code: "HEALTH_MISMATCH" } });
     expect(done.error!.message).toContain("toolCount 119");
+  });
+
+  it("admits only one concurrent start and reuses its exact SHA and owner without changing its plan", async () => {
+    const env = world({ checks: async () => "pending" });
+    const updates = runner(env.port, () => new Promise(() => undefined));
+    const otherPlan = "plan_00000000-0000-4000-8000-000000000002";
+    const requests = await Promise.allSettled([
+      updates.start({ mainSha: MAIN, planId: PLAN, ownerScope: "owner:a" }),
+      updates.start({ mainSha: MAIN, planId: otherPlan, ownerScope: "owner:a" }),
+      updates.start({ mainSha: "b".repeat(40), ownerScope: "owner:a" }),
+      updates.start({ mainSha: MAIN, ownerScope: "owner:b" }),
+    ]);
+    expect(requests[0].status).toBe("fulfilled");
+    expect(requests[1]).toEqual(requests[0]);
+    expect(requests[2]).toMatchObject({ status: "rejected", reason: { code: "UPDATE_IN_PROGRESS" } });
+    expect(requests[3]).toMatchObject({ status: "rejected", reason: { code: "UPDATE_IN_PROGRESS" } });
+    const active = await updates.read(undefined, "owner:a");
+    expect(active).toMatchObject({ mainSha: MAIN, planId: PLAN, ownerScope: "owner:a" });
+    expect(await updates.read(active!.updateId, "owner:b")).toBeNull();
+    expect(await updates.read(undefined, "owner:b")).toBeNull();
+    await expect(updates.resume(active!.updateId, "owner:b")).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(updates.confirm(active!.updateId, "confirmation", "owner:b")).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(env.dispatched).toHaveLength(0);
+  });
+
+  it("refuses admission when an existing ledger record is unreadable or invalid", async () => {
+    const env = world({ checks: async () => "pending" });
+    const updates = runner(env.port, () => new Promise(() => undefined));
+    const root = path.join(directory, "node");
+    await mkdir(root);
+    const file = path.join(root, "upd_00000000-0000-4000-8000-000000000999.json");
+    for (const value of ["{", "{}", JSON.stringify({ status: "succeeded" })]) {
+      await writeFile(file, value);
+      await expect(updates.start({ mainSha: MAIN })).rejects.toMatchObject({ code: "UPDATE_LEDGER_UNAVAILABLE" });
+      expect(await readFile(file, "utf8")).toBe(value);
+    }
+    expect(env.dispatched).toHaveLength(0);
+  });
+
+  it("serializes concurrent resume and start against the same ledger", async () => {
+    const env = world({ checks: async () => "failed" });
+    const updates = runner(env.port);
+    const failed = await updates.settled((await updates.start({ mainSha: MAIN, ownerScope: "owner:a" })).updateId);
+    expect(failed.status).toBe("failed");
+    env.port.checks = async () => "pending";
+    const results = await Promise.allSettled([
+      updates.resume(failed.updateId, "owner:a"),
+      updates.start({ mainSha: "b".repeat(40), ownerScope: "owner:a" }),
+      updates.resume(failed.updateId, "owner:a"),
+    ]);
+    expect(results[0]).toMatchObject({ status: "fulfilled", value: { updateId: failed.updateId, status: "running" } });
+    expect(results[1]).toMatchObject({ status: "rejected", reason: { code: "UPDATE_IN_PROGRESS" } });
+    expect(results[2]).toMatchObject({ status: "rejected", reason: { code: "UPDATE_NOT_FAILED" } });
+    env.port.checks = async () => "passed";
+    expect((await updates.settled(failed.updateId)).status).toBe("succeeded");
+    expect(env.dispatched.filter(call => call.workflow === "release.yml")).toHaveLength(1);
+  });
+
+  it("reuses a scoped exact-SHA failed or completed update rather than dispatching a new one", async () => {
+    const env = world({ checks: async () => "failed" });
+    const updates = runner(env.port);
+    const input = { mainSha: MAIN, ownerScope: "owner:a" };
+    const failed = await updates.settled((await updates.start(input)).updateId);
+    expect(failed.status).toBe("failed");
+    expect(await updates.start(input)).toEqual(failed);
+    await expect(updates.start({ ...input, ownerScope: "owner:b" })).rejects.toMatchObject({ code: "UPDATE_ALREADY_EXISTS" });
+    env.port.checks = async () => "passed";
+    await updates.resume(failed.updateId, input.ownerScope);
+    const done = await updates.settled(failed.updateId);
+    expect(done.status).toBe("succeeded");
+    expect(await updates.start(input)).toEqual(done);
+    expect(env.dispatched.filter(call => call.workflow === "release.yml")).toHaveLength(1);
+  });
+
+  it("fails closed on recovery when the ledger has multiple active publications", async () => {
+    const env = world({ checks: async () => "pending" });
+    const updates = runner(env.port);
+    const root = path.join(directory, "node");
+    await mkdir(root);
+    for (const suffix of ["001", "002"]) {
+      const updateId = "upd_00000000-0000-4000-8000-000000000" + suffix;
+      await writeFile(path.join(root, updateId + ".json"), JSON.stringify({
+        version: 1, updateId, workspaceId: "mcp-access-stack", mainSha: MAIN,
+        ownerScope: "owner:a", status: "running", step: "precheck", skipped: [], data: {},
+        createdAt: "2026-12-06T00:00:00.000Z", updatedAt: "2026-12-06T00:00:00.000Z",
+      }));
+    }
+    await expect(updates.recover()).rejects.toMatchObject({ code: "UPDATE_LEDGER_UNAVAILABLE" });
+    await expect(updates.start({ mainSha: MAIN, ownerScope: "owner:a" })).rejects.toMatchObject({ code: "UPDATE_LEDGER_UNAVAILABLE" });
+    expect(env.dispatched).toHaveLength(0);
   });
 
   it("keeps one update at a time and names the next connector release", async () => {

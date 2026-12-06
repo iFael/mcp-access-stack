@@ -194,6 +194,28 @@ export class McpUpdateRunner {
   private readonly stepTimeoutMs: number;
   private readonly companionAnswerMs: number;
   private readonly driving = new Set<string>();
+  // The persistent connector has one runner shared by every policy generation.
+  // Serialize the ledger check and admission, not the long-running rollout.
+  private admission: Promise<void> = Promise.resolve();
+
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.admission.then(operation);
+    this.admission = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private async openUpdate(records?: McpUpdateRecord[]): Promise<McpUpdateRecord | undefined> {
+    const open = (records ?? await this.list()).filter((record) => record.status === "running" || record.status === "needs_confirmation");
+    if (open.length > 1) throw new StopUpdate("UPDATE_LEDGER_UNAVAILABLE", "Multiple active publications require reconciliation.");
+    return open[0];
+  }
+
+  private busy(open: McpUpdateRecord, ownerScope?: string): never {
+    const message = open.ownerScope === ownerScope
+      ? `Update ${open.updateId} is ${open.status}; read the same update instead of starting another.`
+      : "A publication is already active; reconcile before starting another.";
+    throw new StopUpdate("UPDATE_IN_PROGRESS", message);
+  }
   /** The latest answer of the companion for each update; it answers again whenever asked. */
   private readonly companionStatus = new Map<string, { status: CompanionUpdateStatus; observedAt: number }>();
   /** What the step in progress waits for, shown under it on the card; not kept across restarts. */
@@ -214,18 +236,33 @@ export class McpUpdateRunner {
   }
 
   /** Picks up an update the previous process left running, usually across its own promote. */
-  async recover(): Promise<void> {
-    for (const record of await this.list()) {
-      if (record.status === "running") this.drive(record.updateId);
-    }
+  recover(): Promise<void> {
+    return this.serialize(async () => {
+      const open = await this.openUpdate();
+      if (open?.status === "running") this.drive(open.updateId);
+    });
   }
 
-  async start(input: { mainSha: string; planId?: string; ownerScope?: string }): Promise<McpUpdateRecord> {
+  start(input: { mainSha: string; planId?: string; ownerScope?: string }): Promise<McpUpdateRecord> {
+    return this.serialize(() => this.admitStart(input));
+  }
+
+  private async admitStart(input: { mainSha: string; planId?: string; ownerScope?: string }): Promise<McpUpdateRecord> {
     if (!SHA.test(input.mainSha)) throw new StopUpdate("INVALID_ARGUMENT", "expectedMainSha must be a full commit SHA.");
     if (input.planId !== undefined && !PLAN_ID.test(input.planId)) throw new StopUpdate("INVALID_ARGUMENT", "planId must come from browser_progress.");
-    const open = (await this.list()).find((record) => record.status === "running" || record.status === "needs_confirmation");
+    const records = await this.list();
+    const open = await this.openUpdate(records);
     if (open) {
-      throw new StopUpdate("UPDATE_IN_PROGRESS", `Update ${open.updateId} is ${open.status}; resume or read it instead of starting another.`);
+      if (input.ownerScope !== undefined && open.ownerScope === input.ownerScope && open.mainSha === input.mainSha) return open;
+      this.busy(open, input.ownerScope);
+    }
+    // A scoped retry of start is a lookup, even after the original operation
+    // stopped. Failed updates retain their native resume/reconciliation rules.
+    const prior = records.filter(record => record.mainSha === input.mainSha)
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0];
+    if (prior && input.ownerScope !== undefined) {
+      if (prior.ownerScope === input.ownerScope) return prior;
+      throw new StopUpdate("UPDATE_ALREADY_EXISTS", "A publication for this exact MAIN already exists; reconcile with its owner.");
     }
     const at = this.now().toISOString();
     const record: McpUpdateRecord = {
@@ -248,8 +285,15 @@ export class McpUpdateRunner {
   }
 
   /** Continues an update that waits for a confirmation, with the confirmationId the user approved. */
-  async confirm(updateId: string, confirmationId: string): Promise<McpUpdateRecord> {
-    const record = await this.require(updateId);
+  confirm(updateId: string, confirmationId: string, ownerScope?: string): Promise<McpUpdateRecord> {
+    return this.serialize(() => this.admitConfirm(updateId, confirmationId, ownerScope));
+  }
+
+  private async admitConfirm(updateId: string, confirmationId: string, ownerScope?: string): Promise<McpUpdateRecord> {
+    const record = await this.requireOwned(updateId, ownerScope);
+    const open = await this.openUpdate();
+    if (open && open.updateId !== updateId) this.busy(open, ownerScope);
+    if (this.driving.has(updateId)) throw new StopUpdate("UPDATE_IN_PROGRESS", "The previous update step is still settling.");
     if (record.status !== "needs_confirmation" || record.confirmation?.confirmationId !== confirmationId) {
       throw new StopUpdate("CONFIRMATION_MISMATCH", "This update does not wait for that confirmationId.");
     }
@@ -265,11 +309,16 @@ export class McpUpdateRunner {
    * prepare retries only after confirming its task and unchanged release state.
    * All preceding successful steps stay intact.
    */
-  async resume(updateId: string): Promise<McpUpdateRecord> {
-    const record = await this.require(updateId);
+  resume(updateId: string, ownerScope?: string): Promise<McpUpdateRecord> {
+    return this.serialize(() => this.admitResume(updateId, ownerScope));
+  }
+
+  private async admitResume(updateId: string, ownerScope?: string): Promise<McpUpdateRecord> {
+    const record = await this.requireOwned(updateId, ownerScope);
     if (record.status !== "failed") throw new StopUpdate("UPDATE_NOT_FAILED", `Update ${updateId} is ${record.status}; only a failed update resumes.`);
-    const open = (await this.list()).find((other) => other.status === "running" || other.status === "needs_confirmation");
-    if (open) throw new StopUpdate("UPDATE_IN_PROGRESS", `Update ${open.updateId} is ${open.status}.`);
+    const open = await this.openUpdate();
+    if (open) this.busy(open, ownerScope);
+    if (this.driving.has(updateId)) throw new StopUpdate("UPDATE_IN_PROGRESS", "The previous update step is still settling.");
     // Edge stage may have uploaded an immutable Worker version before its
     // verification failed. The terminal workflow status cannot prove no upload.
     // A second stage is prohibited until inventory reconciliation exists.
@@ -324,10 +373,22 @@ export class McpUpdateRunner {
     return resumed;
   }
 
-  async read(updateId?: string): Promise<McpUpdateRecord | null> {
-    if (updateId !== undefined) return this.load(updateId);
-    const records = await this.list();
+  async read(updateId?: string, ownerScope?: string): Promise<McpUpdateRecord | null> {
+    if (updateId !== undefined) {
+      const record = await this.load(updateId);
+      return record && record.ownerScope === ownerScope ? record : null;
+    }
+    const all = await this.list();
+    const open = await this.openUpdate(all);
+    if (open && open.ownerScope === ownerScope) return open;
+    const records = all.filter(record => record.ownerScope === ownerScope);
     return records.sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0] ?? null;
+  }
+
+  private async requireOwned(updateId: string, ownerScope?: string): Promise<McpUpdateRecord> {
+    const record = await this.read(updateId, ownerScope);
+    if (!record) throw new StopUpdate("NOT_FOUND", "No update for this owner.");
+    return record;
   }
 
   /** Resolves when the update stops driving; for tests and shutdown. */
@@ -687,9 +748,22 @@ export class McpUpdateRunner {
   private async load(updateId: string): Promise<McpUpdateRecord | null> {
     if (!UPDATE_FILE.test(`${updateId}.json`)) return null;
     try {
-      return JSON.parse(await readFile(this.file(updateId), "utf8")) as McpUpdateRecord;
-    } catch {
-      return null;
+      const record = JSON.parse(await readFile(this.file(updateId), "utf8")) as McpUpdateRecord;
+      if (!record || record.version !== 1 || record.updateId !== updateId ||
+          record.workspaceId !== this.options.workspaceId || typeof record.mainSha !== "string" || !SHA.test(record.mainSha) ||
+          !["running", "succeeded", "failed", "needs_confirmation"].includes(record.status) ||
+          !MCP_UPDATE_STEPS.includes(record.step) || !Array.isArray(record.skipped) ||
+          !record.skipped.every(step => MCP_UPDATE_STEPS.includes(step)) ||
+          !Number.isFinite(Date.parse(record.createdAt)) || !Number.isFinite(Date.parse(record.updatedAt)) ||
+          (record.ownerScope !== undefined && (typeof record.ownerScope !== "string" || !record.ownerScope)) ||
+          (record.planId !== undefined && (typeof record.planId !== "string" || !PLAN_ID.test(record.planId))) ||
+          !record.data || typeof record.data !== "object" || Array.isArray(record.data)) {
+        throw new Error("Invalid update record");
+      }
+      return record;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw new StopUpdate("UPDATE_LEDGER_UNAVAILABLE", "An update record could not be read or validated; reconcile the ledger.");
     }
   }
 
@@ -703,13 +777,15 @@ export class McpUpdateRunner {
     let names: string[];
     try {
       names = await readdir(this.options.stateDirectory);
-    } catch {
-      return [];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw new StopUpdate("UPDATE_LEDGER_UNAVAILABLE", "The update ledger could not be listed; reconcile before publication.");
     }
     const records: McpUpdateRecord[] = [];
     for (const name of names.filter((entry) => UPDATE_FILE.test(entry))) {
       const record = await this.load(name.slice(0, -".json".length));
-      if (record) records.push(record);
+      if (!record) throw new StopUpdate("UPDATE_LEDGER_UNAVAILABLE", "An update record disappeared while listing the ledger.");
+      records.push(record);
     }
     return records;
   }

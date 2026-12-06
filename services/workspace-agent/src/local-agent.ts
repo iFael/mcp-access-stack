@@ -320,9 +320,9 @@ export interface LocalAgentOptions {
    */
   mcpUpdates?: {
     start(input: { mainSha: string; planId?: string; ownerScope?: string }): Promise<McpUpdateRecord>;
-    confirm(updateId: string, confirmationId: string): Promise<McpUpdateRecord>;
-    resume(updateId: string): Promise<McpUpdateRecord>;
-    read(updateId?: string): Promise<McpUpdateRecord | null>;
+    confirm(updateId: string, confirmationId: string, ownerScope?: string): Promise<McpUpdateRecord>;
+    resume(updateId: string, ownerScope?: string): Promise<McpUpdateRecord>;
+    read(updateId?: string, ownerScope?: string): Promise<McpUpdateRecord | null>;
   };
   gitRepositoryExecutor?: GitRepositoryExecutor;
   gitOriginResolver?: GitOriginResolver;
@@ -714,10 +714,10 @@ export class LocalAgent {
             ? await updates.start({ mainSha: parsed.expectedMainSha, ...(parsed.planId === undefined ? {} : { planId: parsed.planId }),
               ...(context.ownerScope === undefined ? {} : { ownerScope: context.ownerScope }) })
             : parsed.action === "confirm"
-              ? await updates.confirm(parsed.updateId, parsed.confirmationId)
+              ? await updates.confirm(parsed.updateId, parsed.confirmationId, context.ownerScope)
               : parsed.action === "resume"
-                ? await updates.resume(parsed.updateId)
-                : await updates.read(parsed.updateId);
+                ? await updates.resume(parsed.updateId, context.ownerScope)
+                : await updates.read(parsed.updateId, context.ownerScope);
           return mcpUpdateResultSchema.parse({ update: record === null ? null : publicMcpUpdate(record) });
         } catch (error) {
           if (error instanceof Error && "code" in error && typeof error.code === "string" && !(error instanceof AppError)) {
