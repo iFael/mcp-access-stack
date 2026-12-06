@@ -19432,7 +19432,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Lists registered task tabs without launching Chrome. Omit taskId to discover existing eligible groups across conversations; reuse the original taskId only for the same authorized objective. Unknown tabs remain user-owned. Personal Chrome sharing diagnostics distinguish unregistered groups, detached tabs and refused sharing without exposing unshared contents. Explicitly shared HTML files are read-only observations of one document, not arbitrary file access. MCP never closes user-shared tabs. openTabs requires explicit user opt-in; otherwise open your own tab when needed. Next: browser_select_tab or browser_open with a tabId.",
+    "description": "Lists registered task tabs without launching Chrome. Omit taskId to discover existing eligible groups across conversations; reuse the original taskId only for the same authorized objective. Unknown tabs remain user-owned. Personal Chrome sharing diagnostics distinguish unregistered groups, detached tabs and refused sharing without exposing unshared contents. Explicitly shared local HTML supports normal main-document interactions under existing action policies, scoped to the selected file, not arbitrary file access. MCP never closes user-shared tabs. openTabs requires explicit user opt-in; otherwise open your own tab when needed. Next: browser_select_tab or browser_open with a tabId.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -19581,7 +19581,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                 ],
                 "type": "string"
               },
-              "localHtmlReadOnly": {
+              "localHtmlShared": {
                 "const": true,
                 "type": "boolean"
               },
@@ -19834,7 +19834,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
               ],
               "type": "string"
             },
-            "localHtmlReadOnly": {
+            "localHtmlShared": {
               "const": true,
               "type": "boolean"
             },
@@ -20428,7 +20428,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
               ],
               "type": "string"
             },
-            "localHtmlReadOnly": {
+            "localHtmlShared": {
               "const": true,
               "type": "boolean"
             },
@@ -20862,7 +20862,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Navigates an explicit MCP-owned tab and returns its updated semantic state in the same call. Batch additional known steps in browser_sequence only when no intermediate observation is needed; obtain fresh refs after navigation. Next: act on the returned state; browser_snapshot when you need fresh refs.",
+    "description": "Navigates an explicit MCP-owned tab and returns its updated semantic state in the same call. For explicitly shared local HTML, navigate to its exact current file URL to reload it; other files are blocked. Batch additional known steps in browser_sequence only when no intermediate observation is needed; obtain fresh refs after navigation. Next: act on the returned state; browser_snapshot when you need fresh refs.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -21038,7 +21038,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
               ],
               "type": "string"
             },
-            "localHtmlReadOnly": {
+            "localHtmlShared": {
               "const": true,
               "type": "boolean"
             },
@@ -29880,7 +29880,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
               ],
               "type": "string"
             },
-            "localHtmlReadOnly": {
+            "localHtmlShared": {
               "const": true,
               "type": "boolean"
             },
@@ -30157,7 +30157,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
               ],
               "type": "string"
             },
-            "localHtmlReadOnly": {
+            "localHtmlShared": {
               "const": true,
               "type": "boolean"
             },
@@ -33836,15 +33836,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "320652aded34990da8e4b0d99dd17d0e0e8c0c7af741af113dd9c76bead48445",
-  "serverVersion": "0.4.0-catalog.c320652aded34.s4bc9bae3bd04",
+  "contractRevision": "8134c1deee2bec499c76b9be262581d96a708c2feca75754b4aa5ae14de555f9",
+  "serverVersion": "0.4.0-catalog.c8134c1deee2b.s4bc9bae3bd04",
   "toolCount": 147,
   "toolSetRevision": "4bc9bae3bd049a696bf215430c2cbb5b672a469d5004be9116d266a0de56b032"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.c320652aded34.s4bc9bae3bd04"
+  "version": "0.4.0-catalog.c8134c1deee2b.s4bc9bae3bd04"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

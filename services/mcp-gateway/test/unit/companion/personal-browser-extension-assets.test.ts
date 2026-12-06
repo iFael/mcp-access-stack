@@ -1575,6 +1575,7 @@ describe("personal browser extension assets", () => {
       __mcpV3PersonalPendingInput: fences,
       __mcpV3PersonalViewportSessions: new Map(shared ? [["7", viewport]] : []),
       refuseDuringPersonalHandoff: async () => undefined, refusePausedPersonalTab: async () => undefined,
+      readOwnedTabs: async () => ({}),
       cancellationError: () => Object.assign(new Error("generic cancellation"), { code: "EXECUTION_OUTCOME_UNKNOWN" }),
       chrome: {
         tabs: { get: async () => ({ url: guard.url }) },
@@ -2173,6 +2174,7 @@ describe("personal browser extension assets", () => {
       chromeTabIdFrom: (id: string) => Number(id.split(":")[1]),
       refuseDuringPersonalHandoff: async () => undefined,
       refusePausedPersonalTab: async () => undefined,
+      readOwnedTabs: async () => ({}),
       throwIfAborted: () => undefined,
       mutationQueueKey: (_operation: string, input: { tabId: string }) => "tab:" + input.tabId,
       perform: async () => { events.push("perform"); return "ready"; },
@@ -2435,8 +2437,11 @@ describe("personal browser extension assets", () => {
     }
   });
 
-  it("dispatches guarded click, fill and keyboard through Chrome CDP rather than synthetic DOM events", async () => {
+  it.each([false, true])("dispatches guarded native click, fill and keyboard (local HTML: %s)", async local => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
+    const url = local ? "file:///C:/preview.html" : "https://example.com/";
+    const grant = { url, documentId: "doc-local" };
+    const metadata = local ? { ownership: "user", mcpGroupId: 10, localHtmlGrant: grant } : {};
     const commands: Array<{ method: string; params: Record<string, unknown> }> = [];
     let attachCount = 0;
     let detachCount = 0;
@@ -2448,15 +2453,24 @@ describe("personal browser extension assets", () => {
       probeGuardedElement: () => ({ x: 30, y: 40 }),
       revalidatePersonalClickAfterAttach: async (_tab: unknown, _target: unknown,
         _input: unknown, point: unknown) => point,
-      requireOwnedMetadata: async () => ({}),
+      requireOwnedMetadata: async () => metadata,
+      readOwnedTabs: async () => ({ "7": metadata }),
+      URL,
+      __mcpV3LocalHtmlScopes: new Map(local ? [["7", { grant, count: 1 }]] : []),
       throwIfAborted: () => undefined,
       coded: (code: string, message: string) => Object.assign(new Error(message), { code }),
       chrome: {
-        tabs: { get: async () => ({ url: "https://example.com/" }) },
-        scripting: { executeScript: async (input: { func: { name: string } }) => [{ result:
+        tabs: { get: async () => ({ id: 7, url, groupId: 10 }) },
+        extension: { isAllowedFileSchemeAccess: async () => local },
+        permissions: { contains: async () => local },
+        webNavigation: { getFrame: async () => ({ url, documentId: grant.documentId, documentLifecycle: "active" }) },
+        scripting: { executeScript: async (input: { func: { name: string }; target: { documentIds?: string[] } }) => {
+          if (local) expect(input.target.documentIds).toEqual([grant.documentId]);
+          return [{ documentId: grant.documentId, result:
           input.func.name === "observePersonalEditableMutation"
             ? { ready: true, changed: true } : targetChangedOnHover && commands.at(-1)?.params.type === "mouseMoved"
-              ? { error: "target_changed" } : { x: 30, y: 40 } }] },
+              ? { error: "target_changed" } : { x: 30, y: 40 } }];
+        } },
         debugger: {
           attach: async () => { attachCount += 1; },
           detach: async () => { detachCount += 1; },
@@ -2466,15 +2480,15 @@ describe("personal browser extension assets", () => {
         },
       },
     });
-    for (const fn of ["parseChromeKey", "observePersonalEditableMutation", "click", "fill", "press"]) {
+    for (const fn of ["localHtmlUrl", "readLocalHtmlGrant", "assertLocalHtmlGrant", "parseChromeKey", "observePersonalEditableMutation", "click", "fill", "press"]) {
       vm.runInContext(extractFunction(serviceWorker, fn), context);
     }
     const guardedClick = vm.runInContext("click", context) as (arg: unknown) => Promise<unknown>;
     const guardedFill = vm.runInContext("fill", context) as (arg: unknown) => Promise<unknown>;
     const guardedPress = vm.runInContext("press", context) as (arg: unknown) => Promise<unknown>;
-    await expect(guardedClick({ tabId: "personal:7", ref: "target", guard: { url: "https://example.com/", ref: "target" } })).resolves.toMatchObject({ completed: true, unverified: true });
-    await expect(guardedFill({ tabId: "personal:7", ref: "target", value: "secret", guard: { url: "https://example.com/", ref: "target" } })).resolves.toMatchObject({ completed: true, unverified: true });
-    await guardedPress({ tabId: "personal:7", key: "Ctrl+A", guard: { url: "https://example.com/" } });
+    await expect(guardedClick({ tabId: "personal:7", ref: "target", guard: { url, ref: "target" } })).resolves.toMatchObject({ completed: true, unverified: true });
+    await expect(guardedFill({ tabId: "personal:7", ref: "target", value: "secret", guard: { url, ref: "target" } })).resolves.toMatchObject({ completed: true, unverified: true });
+    await guardedPress({ tabId: "personal:7", key: "Ctrl+A", guard: { url } });
     expect(commands.map((entry) => entry.method)).toEqual([
       "Input.dispatchMouseEvent", "Input.dispatchMouseEvent", "Input.dispatchMouseEvent",
       "Input.dispatchKeyEvent", "Input.dispatchKeyEvent", "Input.dispatchKeyEvent", "Input.dispatchKeyEvent",
@@ -2491,7 +2505,7 @@ describe("personal browser extension assets", () => {
     expect(attachCount).toBe(3);
     targetChangedOnHover = true;
     const countBeforeHover = commands.length;
-    await expect(guardedClick({ tabId: "personal:7", ref: "target", guard: { url: "https://example.com/", ref: "target" } })).rejects.toMatchObject({ code: "BROWSER_CONFIRMATION_INVALID" });
+    await expect(guardedClick({ tabId: "personal:7", ref: "target", guard: { url, ref: "target" } })).rejects.toMatchObject({ code: "BROWSER_CONFIRMATION_INVALID" });
     expect(commands.slice(countBeforeHover).map((event) => event.params.type)).toEqual(["mouseMoved"]);
     targetChangedOnHover = false;
     const parseChromeKey = vm.runInContext("parseChromeKey", context) as (key: string) => unknown;
@@ -2501,7 +2515,7 @@ describe("personal browser extension assets", () => {
     // Exercise the generated worker, not only parseChromeKey: template literal
     // escaping must preserve whitespace splitting for keys containing "s".
     await guardedPress({ tabId: "personal:7", key: "Backspace Delete",
-      guard: { url: "https://example.com/" } });
+      guard: { url } });
     expect(commands.slice(-4)).toEqual([
       { method: "Input.dispatchKeyEvent", params: expect.objectContaining({
         type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8,
@@ -5713,6 +5727,10 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     ]);
     const context = vm.createContext({
       URL, String, Number, Object, Array, Set, Date, Promise,
+      chromeTabIdFrom: (id: string) => Number(id.split(":")[1]),
+      throwIfAborted: () => undefined,
+      waitForTabComplete: async () => undefined,
+      __mcpV3LocalHtmlScopes: new Map(),
       crypto: { randomUUID: () => "uuid-1" },
       withOwnershipLock: async (fn: () => Promise<unknown>) => fn(),
       readOwnedTabs: async () => owned,
@@ -5721,6 +5739,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
       releasePersonalTaskDebugger: async () => undefined,
       assignMcpTaskGroup: async (tabId: number, taskId: string) => {
         sharedGroups.push([tabId, taskId]);
+        openTabs.get(tabId)!.groupId = 40;
         return 40;
       },
       finalizePersonalDialog: async () => undefined,
@@ -5732,11 +5751,18 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
       clearPersonalTabApprovals: async () => undefined,
       coded: (code: string, message: string) => Object.assign(new Error(message), { code }),
       chrome: {
+        debugger: { sendCommand: async () => ({ sent: true }) },
         extension: { isAllowedFileSchemeAccess: async () => filePermission },
         permissions: { contains: async () => filePermission },
-        webNavigation: { getFrame: async ({ tabId }: { tabId: number }) => ({
-          url: openTabs.get(tabId)?.url, documentId, documentLifecycle: "active",
-        }) },
+        webNavigation: {
+          getFrame: async ({ tabId }: { tabId: number }) => ({
+            url: openTabs.get(tabId)?.url, documentId, documentLifecycle: "active",
+          }),
+          getAllFrames: async ({ tabId }: { tabId: number }) => [
+            { frameId: 0, url: openTabs.get(tabId)?.url, documentId },
+            { frameId: 1, url: "file:///C:/other.html", documentId: "other-doc" },
+          ],
+        },
         tabGroups: {
           get: async (id: number) => ({ id, title: visualGroups.get(id) }),
           query: async () => [...visualGroups].map(([id, title]) => ({ id, title })),
@@ -5754,6 +5780,10 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
           query: async () => {
             if (inventoryFails) throw Error("Chrome inventory unavailable");
             return [...openTabs.values()];
+          },
+          reload: async (id: number) => {
+            expect(id).toBe(11);
+            documentId = "local-document-reloaded";
           },
           remove: async (id: number) => { removed.push(id); openTabs.delete(id); },
           ungroup: async () => undefined,
@@ -5869,19 +5899,45 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     expect(owned["11"]).toBeDefined();
     inventoryFails = false;
     const localTab = (await listTabs({})).tabs.find(tab => tab.tabId === "personal:11");
-    expect(localTab).toMatchObject({ url: localUrl, localHtmlReadOnly: true });
+    expect(localTab).toMatchObject({ url: localUrl, localHtmlShared: true });
     expect(localTab).not.toHaveProperty("localHtmlGrant");
     expect(localTab).not.toHaveProperty("mcpGroupKey");
     const requireOwned = vm.runInContext("requireOwnedMetadata", context) as
-      (id: number, cleanup?: boolean, observe?: boolean) => Promise<Record<string, unknown>>;
-    await expect(requireOwned(11)).rejects.toMatchObject({ code: "ACTION_BLOCKED_BY_POLICY" });
-    const observe = vm.runInContext("readSharedLocalHtml", context) as (id: number, grant: unknown) => Promise<unknown>;
-    await expect(observe(11, owned["11"].localHtmlGrant)).resolves.toMatchObject({ text: "Rendered HTML" });
+      (id: number, cleanup?: boolean) => Promise<Record<string, unknown>>;
+    await expect(requireOwned(11)).resolves.toMatchObject({ localHtmlGrant: { url: localUrl, documentId } });
+    const guard = vm.runInContext("guardLocalHtmlOperation", context) as (op: string, input: unknown) => Promise<unknown>;
+    for (const op of ["snapshot", "click", "fill", "formInput", "press", "type", "evaluate", "console", "screenshot"]) {
+      await expect(guard(op, { tabId: "personal:11" })).resolves.toMatchObject({ tabId: 11 });
+    }
+    for (const op of ["frameExtract", "frameClick", "goBack", "goForward", "download", "upload"]) {
+      await expect(guard(op, { tabId: "personal:11" })).rejects.toMatchObject({ code: "ACTION_BLOCKED_BY_POLICY" });
+    }
+    const inject = vm.runInContext("executeOwnedPersonalScript", context) as (details: unknown) => Promise<unknown>;
+    await expect(inject({ target: { tabId: 11 }, func: () => null })).resolves.toMatchObject([{ result: { text: "Rendered HTML" } }]);
+    await expect(inject({ target: { tabId: 11, allFrames: true }, func: () => null })).rejects.toMatchObject({ code: "ACTION_BLOCKED_BY_POLICY" });
+    await expect(inject({ target: { tabId: 11, documentIds: ["other-doc"] }, func: () => null })).rejects.toMatchObject({ code: "ACTION_BLOCKED_BY_POLICY" });
+    // File permission must not broaden the ordinary HTTP frame inspector.
+    openTabs.set(15, { id: 15, url: "https://example.com/" });
+    await expect(inject({ target: { tabId: 15, allFrames: true }, func: () => null })).resolves.toHaveLength(1);
+    await expect(inject({ target: { tabId: 15, frameIds: [1] }, func: () => null })).rejects.toMatchObject({ code: "NAVIGATION_BLOCKED" });
+    openTabs.set(16, { id: 16, url: "file:///C:/other.html" });
+    await expect(inject({ target: { tabId: 16 }, func: () => null })).rejects.toMatchObject({ code: "NAVIGATION_BLOCKED" });
+    openTabs.get(11)!.groupId = 40;
+    const reload = vm.runInContext("reloadSharedLocalHtml", context) as (id: number, metadata: unknown, input: unknown) => Promise<unknown>;
+    await expect(reload(11, owned["11"], { url: "file:///C:/other.html" })).rejects.toMatchObject({ code: "NAVIGATION_BLOCKED" });
+    await expect(reload(11, owned["11"], { url: localUrl })).resolves.toMatchObject({ tab: { localHtmlShared: true, url: localUrl } });
+    expect(owned["11"]).toMatchObject({ localHtmlGrant: { url: localUrl, documentId: "local-document-reloaded" } });
+    const scoped = vm.runInContext("acquireLocalHtmlScope", context) as (local: unknown) => () => void;
+    const send = vm.runInContext("sendScopedPersonalCommand", context) as (target: unknown, method: string, params?: unknown) => Promise<unknown>;
+    const release = scoped(await guard("click", { tabId: "personal:11" }));
+    await expect(send({ tabId: 11 }, "Input.dispatchMouseEvent", { type: "mousePressed" })).resolves.toEqual({ sent: true });
     filePermission = false;
-    await expect(requireOwned(11, false, true)).rejects.toMatchObject({ code: "LOCAL_FILE_ACCESS_REQUIRED" });
+    await expect(send({ tabId: 11 }, "Input.dispatchMouseEvent", { type: "mouseReleased" })).rejects.toMatchObject({ code: "LOCAL_FILE_ACCESS_REQUIRED" });
+    await expect(requireOwned(11)).rejects.toMatchObject({ code: "LOCAL_FILE_ACCESS_REQUIRED" });
+    release();
     filePermission = true;
     documentId = "local-document-2";
-    await expect(requireOwned(11, false, true)).rejects.toMatchObject({ code: "ACTION_BLOCKED_BY_POLICY" });
+    await expect(requireOwned(11)).rejects.toMatchObject({ code: "ACTION_BLOCKED_BY_POLICY" });
     expect((await listTabs({})).tabs).toEqual([]);
     await expect(dispatch({ type: "mcp-tab-unshare", tabId: 11 })).resolves.toMatchObject({ shared: false });
     expect(openTabs.has(11)).toBe(true);
@@ -7168,7 +7224,11 @@ function extractFunction(source: string, name: string): string {
     else if (char === "}") {
       depth -= 1;
       if (depth === 0) {
-        const body = source.slice(start, index + 1);
+        const original = source.slice(start, index + 1);
+        const dependencies = ["executeOwnedPersonalScript", "guardLocalHtmlOperation", "acquireLocalHtmlScope", "sendScopedPersonalCommand"]
+          .filter(helper => name !== helper && original.includes(helper + "("))
+          .map(helper => extractFunction(source, helper));
+        const body = [...dependencies, original].join("\n");
         if (["attachGuardedDebugger", "detachPersonalDebugger"].includes(name)) {
           return extractFunction(source, "waitPersonalDebuggerTransition") + "\n" + body;
         }
@@ -7314,7 +7374,8 @@ const GROUP_SUPPORT_CONSTANTS = ["PERSONAL_GROUP_TASKS_KEY", "PERSONAL_PENDING_S
 const GROUP_SUPPORT_FUNCTIONS = ["readSessionMap", "changeSessionMap", "rememberMcpGroup", "mcpGroupTask",
   "forgetMcpTaskGroups", "countPersonalTaskTabs", "enforcePersonalTaskTabLimit", "followPersonalTabGroup", "isPopupShareGroup",
   "attachSharedTabToTask", "releasePersonalGroupTab", "joinPersonalTaskGroup", "sharePersonalTabWithTask", "personalShareTarget",
-  "localHtmlUrl", "readLocalHtmlGrant", "assertLocalHtmlGrant", "readSharedLocalHtml",
+  "localHtmlUrl", "readLocalHtmlGrant", "assertLocalHtmlGrant", "guardLocalHtmlOperation", "executeOwnedPersonalScript", "reloadSharedLocalHtml",
+  "acquireLocalHtmlScope", "sendScopedPersonalCommand",
   "isMcpVisualGroup", "personalSharingDiagnostics", "recordPersonalShareRefusal",
   "readPendingPersonalShare", "answerPersonalShare", "refusePersonalGroupShare", "notifyPersonalShare", "personalDragShareNeedsConfirmation",
   "mcpGroupTitle",
