@@ -79,7 +79,9 @@ async function main(): Promise<void> {
   let requestCompanionUpdate: (request: CompanionUpdateRequest) => void = () => undefined;
   // One runner for the process: every policy generation shares it, and the
   // process this update's promote starts resumes it from the same records.
-  const mcpUpdates: McpUpdateRunner = new McpUpdateRunner({
+  // A transient handover has an isolated runtime; only the persistent service
+  // may admit and recover publications from the canonical ledger.
+  const mcpUpdates = process.env.MCP_CONNECTOR_HANDOVER === "1" ? undefined : new McpUpdateRunner({
     stateDirectory: path.join(runtime.runtimeRoot, "mcp-updates"),
     workspaceId: "mcp-access-stack",
     port: createLocalAgentMcpUpdatePort((): LocalAgent => reloadable.localAgent(), {
@@ -91,7 +93,7 @@ async function main(): Promise<void> {
     }),
   });
   const reloadable: ReloadableLocalAgent = new ReloadableLocalAgent({
-    mcpUpdates,
+    ...(mcpUpdates ? { mcpUpdates } : {}),
     mutationReceiptStateRoot: runtime.installationRoot,
     ...(oracleControl ? { oracleControl } : {}),
     onBackgroundTaskFinished: (event) => sendWakeEvent({ kind: "task", taskId: event.taskId,
@@ -241,12 +243,18 @@ async function main(): Promise<void> {
         "edge_connector_reconnecting"].includes(entry.event)) edgeConnectorReady = false;
       writeLog(entry);
     },
-    onCompanionUpdateStatus: (status) => mcpUpdates.observeCompanionUpdate(status),
+    onCompanionUpdateStatus: (status) => mcpUpdates?.observeCompanionUpdate(status),
   });
   sendWakeEvent = (event) => connector.sendWakeEvent(event);
   sendProgress = (update) => connector.sendProgress(update);
   requestCompanionUpdate = (request) => connector.requestCompanionUpdate(request);
-  await mcpUpdates.recover();
+  try {
+    await mcpUpdates?.recover();
+  } catch {
+    // Keep the execution plane reachable for diagnosis. Admission remains
+    // fail-closed against the same unavailable/inconsistent ledger.
+    writeLog({ event: "mcp_update_recovery_blocked", reason: "UPDATE_LEDGER_UNAVAILABLE" });
+  }
   startupPhase("update-recovered");
 
   const controller = new AbortController();

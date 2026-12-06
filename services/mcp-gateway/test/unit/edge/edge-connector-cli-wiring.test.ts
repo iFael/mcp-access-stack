@@ -9,6 +9,13 @@ describe("edge connector CLI wiring", () => {
     expect(source).toContain('event: "edge_connector_process_signal", signal, at: new Date().toISOString()');
   });
 
+  it("does not admit or recover publications on a temporary handover connector", () => {
+    const source = readFileSync(fileURLToPath(new URL("../../../src/edge-connector-cli.ts", import.meta.url)), "utf8");
+    expect(source).toContain('const mcpUpdates = process.env.MCP_CONNECTOR_HANDOVER === "1" ? undefined : new McpUpdateRunner(');
+    expect(source).toContain('...(mcpUpdates ? { mcpUpdates } : {})');
+    expect(source).toContain('await mcpUpdates?.recover()');
+  });
+
   it("emits bounded startup phase timings before connector registration", () => {
     const source = readFileSync(fileURLToPath(new URL("../../../src/edge-connector-cli.ts", import.meta.url)), "utf8");
     const phases = ["entry", "memory-open", "local-agent-ready", "browser-probed", "loopback-listening", "update-recovered"];
