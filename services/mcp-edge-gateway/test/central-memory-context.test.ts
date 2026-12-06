@@ -123,6 +123,43 @@ describe("automatic workspace memory context",()=>{
     expect(reads.needsRead("other","chat-a","repo")).toBe(false);
   });
 
+  it("distinguishes missing, incomplete, idle, maximum-age and clock-regression receipts",()=>{
+    let now=1;
+    const reads=new WorkspaceMemoryReads(()=>now);
+    expect(reads.requiredReason("owner","chat-a","repo")).toBe("receipt_missing");
+    const seq=reads.beginRead("owner","chat-a","repo");
+    expect(reads.requiredReason("owner","chat-a","repo")).toBe("read_not_completed");
+    reads.markRead("owner","chat-a","repo",seq);
+    expect(reads.requiredReason("owner","chat-a","repo")).toBeNull();
+    now+=30*60_000;
+    expect(reads.requiredReason("owner","chat-a","repo")).toBe("idle_expired");
+    reads.markRead("owner","chat-a","repo",reads.beginRead("owner","chat-a","repo"));
+    for(let i=0;i<4;i++){now+=25*60_000;expect(reads.requiredReason("owner","chat-a","repo")).toBeNull();}
+    now+=20*60_000;
+    expect(reads.requiredReason("owner","chat-a","repo")).toBe("maximum_age");
+    reads.markRead("owner","chat-a","repo",reads.beginRead("owner","chat-a","repo"));
+    now--;
+    expect(reads.requiredReason("owner","chat-a","repo")).toBe("clock_regression");
+  });
+
+  it("does not invalidate another owner's in-flight context read",()=>{
+    const reads=new WorkspaceMemoryReads(()=>1);
+    const other=reads.beginRead("other","chat-a","repo");
+    reads.invalidateUser("owner");
+    reads.markRead("other","chat-a","repo",other);
+    expect(reads.needsRead("other","chat-a","repo")).toBe(false);
+  });
+
+  it("does not accept an older concurrent read after a newer read begins",()=>{
+    const reads=new WorkspaceMemoryReads(()=>1);
+    const older=reads.beginRead("owner","chat-a","repo");
+    const newer=reads.beginRead("owner","chat-a","repo");
+    reads.markRead("owner","chat-a","repo",older);
+    expect(reads.needsRead("owner","chat-a","repo")).toBe(true);
+    reads.markRead("owner","chat-a","repo",newer);
+    expect(reads.needsRead("owner","chat-a","repo")).toBe(false);
+  });
+
   it("adds a memory note without changing structuredContent or errors",async()=>{
     const base={jsonrpc:"2.0",id:7,result:{
       content:[{type:"text",text:"2 instruction files"}],

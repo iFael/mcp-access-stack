@@ -117,6 +117,27 @@ describe("public central-memory tools",()=>{
       history:[{recordId:"decision:one",revision:1}]});
   });
 
+  it("reports the actual UTF-8 content limit without exposing content or mutating memory",async()=>{
+    const client=await fixture("user:alice");
+    const rejected=await client.callTool({name:"memory_update",arguments:{
+      ...updateArgs,content:"é".repeat(12_001),
+    }});
+    expect(rejected.isError).toBe(true);
+    expect(rejected.content).toEqual([
+      {type:"text",text:"MEMORY_CONTENT_INVALID"},
+      {type:"text",text:"Record content is 24002 UTF-8 bytes; maximum is 24000. No mutation was applied."},
+    ]);
+    const before=await client.callTool({name:"memory_context",arguments:{
+      workspaceId:"mcp-access-stack",repositoryId:repo,
+    }});
+    expect(before.structuredContent).toMatchObject({totalActive:0,records:[]});
+    const accepted=await client.callTool({name:"memory_update",arguments:{
+      ...updateArgs,content:"é".repeat(12_000),
+    }});
+    expect(accepted.isError).toBeFalsy();
+    expect(accepted.structuredContent).toMatchObject({record:{revision:1},replayed:false});
+  });
+
   it("imports all twelve legacy sources through MCP exactly once",async()=>{
     const client=await fixture("user:alice");
     const docs=(["oracle","windows"] as const).flatMap(surface=>

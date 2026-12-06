@@ -3,6 +3,7 @@ import { chmodSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync
 import path from "node:path";
 import { DatabaseSync, backup } from "node:sqlite";
 
+export const MEMORY_CONTENT_MAX_BYTES = 24_000;
 export const LEGACY_CODEX_FILES = [
   "CURRENT_TASK.md","DECISIONS.md","HANDOFF.md","KNOWN_ISSUES.md",
   "NEXT_STEPS.md","PROJECT_CONTEXT.md",
@@ -152,11 +153,14 @@ function validateMutation(input: MemoryMutation): void {
     return;
   }
   if (input.recordId.startsWith("governance:") && (input.kind !== "decision" || input.confidence !== "user_reported")) invalid("GOVERNANCE_RECORD_INVALID");
+  if (typeof input.content === "string") {
+    const bytes=Buffer.byteLength(input.content,"utf8");
+    if(bytes>MEMORY_CONTENT_MAX_BYTES)throw new Error("MEMORY_CONTENT_INVALID",{cause:bytes});
+  }
   if (!["decision","context","task","issue","note"].includes(input.kind ?? "") ||
       !["user_reported","inferred"].includes(input.confidence ?? "") ||
       typeof input.title !== "string" || input.title.length < 1 || input.title.length > 200 ||
       typeof input.content !== "string" || input.content.length < 1 ||
-      Buffer.byteLength(input.content,"utf8") > 24_000 ||
       !Array.isArray(input.evidenceRefs) || input.evidenceRefs.length > 8 ||
       input.evidenceRefs.some(ref => typeof ref !== "string" || ref.length > 250)) {
     invalid("CONTENT_INVALID");
