@@ -1426,7 +1426,7 @@ export function registerWorkspaceTools(
     server.registerTool<typeof mcpFluxoResultSchema | typeof mcpUpdateResultSchema, typeof mcpFluxoInputSchema | typeof mcpUpdatePublishedInputSchema>(name, {
       title: generic ? "MCP Fluxo" : "MCP update (compatibility)",
       description: generic
-        ? "Single Fluxo card for every MCP V3 job. Call action=open once per conversation (title and steps optional), or action=show with planId to recover it. Use browser_progress_update to update the existing card without remounting. Native tools contribute observed progress, including correlated runtime outcomes. For an authorized MCP release only, set operation=update_mcp, workspaceId=mcp-access-stack and action=start with exact expectedMainSha; read, confirm and resume use the same updateId and the native release ledger. Never start a second release to recover an uncertain outcome. The Edge handles plan actions; release permissions and confirmations remain unchanged."
+        ? "Single Fluxo card for every MCP V3 job. Call action=open once per conversation (title and steps optional), or action=show with planId to recover it. Use browser_progress_update to update the existing card without remounting. Native tools contribute observed progress, including correlated runtime outcomes. For an authorized MCP release only, set operation=update_mcp, workspaceId=mcp-access-stack and action=start with exact expectedMainSha; read, confirm and resume use the same updateId and the native release ledger. Never start a second release to recover an uncertain outcome. The Edge handles plan actions; release permissions and confirmations remain unchanged. After a catalog-changing release, refresh the ChatGPT MCP connection and verify actual tool discovery; an unchanged catalog does not require a refresh for that release."
         : "Compatibility entry for MCP releases during catalog migration. Prefer mcp_fluxo operation=update_mcp. Retains the exact native release contract and ledger.",
       inputSchema: generic ? mcpFluxoInputSchema : mcpUpdatePublishedInputSchema,
       outputSchema: generic ? mcpFluxoResultSchema : mcpUpdateResultSchema,
@@ -1449,7 +1449,9 @@ export function registerWorkspaceTools(
           ` Next: ${name} ${JSON.stringify({ ...(generic ? { operation: "update_mcp" } : {}), action, workspaceId: "mcp-access-stack", updateId: update.updateId, ...extra })}.`;
         const text = update === null ? "No MCP update yet."
           : update.status === "running" ? `MCP update ${update.updateId} is running (${update.step}). Reconcile the same updateId until terminal. Notifications are best-effort; automatic chat resumption is not guaranteed.${next("read")}`
-            : update.status === "succeeded" ? `MCP update ${update.updateId} succeeded (${update.tag ?? "no tag"}).`
+            : update.status === "succeeded" ? `MCP update ${update.updateId} succeeded (${update.tag ?? "no tag"}). ${update.skipped.includes("edge_stage") && update.skipped.includes("edge_activate")
+              ? "Catalog unchanged; no refresh is required for this update."
+              : "Catalog changed. Refresh the ChatGPT MCP connection and verify the actual tools and schemas; server readiness alone does not prove client refresh."}`
               : update.status === "needs_confirmation" ? `MCP update ${update.updateId} waits for confirmation at ${update.step}; show the reasons to the user and, once they approve,${next("confirm", { confirmationId: update.confirmation?.confirmationId ?? "" }).slice(0, -1)}.`
                 : `MCP update ${update.updateId} stopped at ${update.step}: ${update.error?.code}: ${update.error?.message}. Find and fix the cause yourself, then resume.${next("resume")}`;
         return { content: [{ type: "text", text }], structuredContent };

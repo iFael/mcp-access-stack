@@ -279,7 +279,7 @@ describe("Edge MCP control plane availability", () => {
     const controlPlane = createMcpControlPlane({
       authenticator: { authenticate: async () => principal },
       execution,
-      manifest,
+      manifest: [...manifest, { name: "get_operation_guide" }, { name: "read_file" }],
       catalogMetadata,
       serverIdentity,
       localTools: {
@@ -298,13 +298,42 @@ describe("Edge MCP control plane availability", () => {
     });
 
     const local = await controlPlane.handle(mcpRequest(jsonRpc(1, "tools/call", { name: "get_operation_guide", arguments: {} })));
-    expect(await local.json()).toMatchObject({ result: { content: [{ text: "guide" }, { text: "note" }] } });
+    expect(await local.json()).toMatchObject({ result: { content: [{ text: "guide" }, { text: expect.stringMatching(/^Card: /u) }, { text: "note" }] } });
     await controlPlane.handle(mcpRequest(jsonRpc(2, "tools/call", { name: "read_file", arguments: {} })));
     execution.ready = true;
     execution.generation = 1;
     await controlPlane.handle(mcpRequest(jsonRpc(3, "tools/call", { name: "read_file", arguments: {} })));
     await controlPlane.handle(mcpRequest(jsonRpc(4, "ping", {})));
     expect(finished).toEqual(["get_operation_guide", "read_file", "read_file"]);
+  });
+
+  it("distinguishes a tool absent from the active catalog from an unavailable execution plane", async () => {
+    const execution = new FakeExecutionTransport();
+    let localCalls = 0;
+    const controlPlane = createMcpControlPlane({
+      authenticator: { authenticate: async () => principal },
+      execution, manifest, catalogMetadata, serverIdentity,
+      localTools: { handle: async () => { localCalls++; return null; } },
+    });
+    for (const ready of [false, true]) {
+      execution.ready = ready;
+      const result = await controlPlane.handle(mcpRequest(jsonRpc(11, "tools/call", {
+        name: "retired_tool", arguments: {},
+      })));
+      expect(await result.json()).toMatchObject({
+        error: { code: -32602, data: {
+          code: "TOOL_NOT_IN_ACTIVE_CATALOG",
+          contractRevision: catalogMetadata.contractRevision,
+        } },
+      });
+      expect(getMcpResponseDiagnostic(result)).toMatchObject({
+        mcpErrorDataCode: "TOOL_NOT_IN_ACTIVE_CATALOG",
+        catalogContractRevision: catalogMetadata.contractRevision,
+      });
+    }
+    expect(localCalls).toBe(0);
+    expect(execution.waitUntilReadyCalls).toBe(0);
+    expect(execution.forwardedCalls).toHaveLength(0);
   });
 
   it("keeps ping and notifications/initialized local while execution is offline", async () => {
@@ -406,7 +435,7 @@ describe("Edge MCP control plane reply card", () => {
     });
 
     expect(await (await controlPlane.handle(initialize())).json()).toMatchObject({
-      result: { capabilities: { tools: { listChanged: true }, resources: {} } },
+      result: { capabilities: { tools: { listChanged: false }, resources: {} } },
     });
     const listed = await (await controlPlane.handle(mcpRequest(jsonRpc(2, "resources/list", {})))).json() as {
       result: { resources: Array<Record<string, unknown>> };

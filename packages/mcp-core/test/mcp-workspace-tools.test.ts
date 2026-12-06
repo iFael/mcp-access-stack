@@ -661,6 +661,33 @@ describe("registerWorkspaceTools", () => {
     expect(executor.calls).toEqual(["mcpUpdate:start"]);
   });
 
+  it("reports the catalog refresh requirement only for a successful update that changed the catalog", async () => {
+    const executor = new MockWorkspaceExecutor();
+    const server = new McpServer({name:"test",version:"0.0.0"},{capabilities:{tools:{}}});
+    registerWorkspaceTools(server,executor,{includeTools:["mcp_fluxo","mcp_update"],securitySchemes:[{type:"noauth"}]});
+    const tools = registeredTools(server);
+    const extra = {signal:new AbortController().signal};
+    for (const changed of [true, false]) {
+      const result: import("@vs-code-gpt/shared").McpUpdateResult = {update:{
+        updateId:"upd_00000000-0000-4000-8000-000000000001", mainSha:"a".repeat(40),
+        status:"succeeded",step:"windows_promote",skipped:changed ? [] : ["edge_stage","edge_activate"],
+        workflows:{},createdAt:"2026-10-29T03:00:00.000Z",updatedAt:"2026-10-29T03:01:00.000Z",
+      }};
+      const spy = jest.spyOn(executor,"mcpUpdate").mockResolvedValue(result);
+      for (const name of ["mcp_fluxo","mcp_update"] as const) {
+        const reply = await tools[name]!.handler({
+          ...(name === "mcp_fluxo" ? {operation:"update_mcp"} : {}),
+          action:"read",workspaceId:"mcp-access-stack",updateId:result.update!.updateId,
+        },extra);
+        expect(reply.structuredContent).toEqual(result);
+        expect((reply.content as Array<{text:string}>)[0]!.text).toContain(changed
+          ? "Refresh the ChatGPT MCP connection"
+          : "Catalog unchanged; no refresh is required for this update");
+      }
+      spy.mockRestore();
+    }
+  });
+
   it("registers only the requested subset", async () => {
     const executor = new MockWorkspaceExecutor();
     const server = new McpServer(
