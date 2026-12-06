@@ -86,6 +86,15 @@ describe("operation guide", () => {
   it("points server instructions at the guide", () => {
     expect(MCP_AGENT_INSTRUCTIONS).toContain("get_operation_guide");
   });
+
+  it("requires real MCP discovery and a read-only availability check before reporting unavailable", () => {
+    expect(MCP_AGENT_INSTRUCTIONS).toContain("discover the MCP V3 tools");
+    expect(MCP_AGENT_INSTRUCTIONS).toContain("rediscover once");
+    expect(MCP_AGENT_INSTRUCTIONS).toContain("call list_workspaces");
+    expect(MCP_AGENT_INSTRUCTIONS).toContain("AGENT_UNAVAILABLE");
+    expect(MCP_AGENT_INSTRUCTIONS).toContain("report the actual error");
+    expect(MCP_AGENT_INSTRUCTIONS).toContain("Do not use unrelated tools as a fallback");
+  });
 });
 
 describe("release next step", () => {

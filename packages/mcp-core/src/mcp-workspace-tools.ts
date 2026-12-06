@@ -491,7 +491,9 @@ export function registerWorkspaceTools(
       {
         title: "List workspaces",
         description:
-          "Lists enabled top-level workspaces authorized in the connected local agent. Use this for initial workspace discovery. " +
+          "Lists enabled top-level workspaces authorized in the connected local agent. Use for initial MCP V3 workspace discovery " +
+          "or to verify actual availability before claiming MCP access is unavailable. If tools are initially missing, rediscover MCP V3 through the host; " +
+          "distinguish discovery failure from AGENT_UNAVAILABLE and workspace access errors. " +
           "workspaceKind distinguishes repository from aggregate; when an aggregate root is not already known, use list_workspace_roots next instead of recursive traversal.",
         inputSchema: z.object({}).strict(),
         outputSchema: listWorkspacesOutputSchema,
