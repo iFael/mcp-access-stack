@@ -79,6 +79,7 @@ export const MCP_TOOL_NEXT_STEPS: Record<McpToolName, string> = {
   // Git and GitHub
   inspect_workspace_git: "git_create_branch before changing files on main; git_commit_paths for the change.",
   git_receipt_inventory: "Use counts only for inventory; reconcile blocked or unsupported hosts before migration.",
+  git_receipt_origin: "Use only as historical scope evidence for the first mismatch. Never migrate or replay from this result; reconcile every remaining receipt and writer gate separately.",
   git_create_branch: "patch_files for the change, then git_commit_paths.",
   git_create_worktree: "inspect_workspace_git with root set to the returned destination; the original checkout is not synchronized.",
   git_remove_worktree: "inspect_workspace_git and the Git worktree inventory; the source branch is preserved.",

@@ -1,6 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL } from "@mcp-access-stack/edge-protocol";
 import {
   AppError,
+  gitReceiptOriginProbeInputSchema,
+  gitReceiptOriginProbeResultSchema,
   MCP_AGENT_INSTRUCTIONS,
   MCP_SERVER_BASE_VERSION,
   MCP_SERVER_NAME,
@@ -52,6 +55,8 @@ export interface McpServerOptions {
   /** Individual identity from the signed Edge assertion, independent of owner-admin authority. */
   memoryUserId?: string | undefined;
   authenticatedUserId?: string | undefined;
+  /** Set only by the gateway for the dedicated authenticated internal relay principal. */
+  internalReceiptOriginUserId?: string | undefined;
   auth?: McpServerAuthOptions | undefined;
   operationContextFactory?: ToolOperationContextFactory | undefined;
   /** Each tool call with the ChatGPT conversation that made it (the companion's chat wake). */
@@ -128,6 +133,25 @@ export function createMcpServer(options: McpServerOptions): McpServer {
       : { operationContextFactory: options.operationContextFactory }),
   });
 
+  if (options.internalReceiptOriginUserId && options.companionRepositoryBinder) {
+    const userId = options.internalReceiptOriginUserId;
+    server.registerTool(COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, {
+      title: "Internal legacy receipt origin projection",
+      description: "Private authenticated Edge-to-companion read.",
+      inputSchema: gitReceiptOriginProbeInputSchema,
+      outputSchema: gitReceiptOriginProbeResultSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, async (input, extra) => {
+      let structuredContent = gitReceiptOriginProbeResultSchema.parse({ state: "unavailable" });
+      try {
+        const probe = await options.workspaceExecutor.gitReceiptOriginProbe?.(input, {
+          ownerScope: "user:" + userId, signal: extra.signal,
+        });
+        if (probe) structuredContent = gitReceiptOriginProbeResultSchema.parse(probe);
+      } catch { /* Do not relay local errors, paths, or receipt contents. */ }
+      return { content: [{ type: "text", text: "Internal receipt origin observation." }], structuredContent };
+    });
+  }
   if (options.companionRepositoryBinder) {
     registerCompanionInternalRepositoryTools(server, options.companionRepositoryBinder);
   }

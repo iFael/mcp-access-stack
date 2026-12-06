@@ -36,6 +36,8 @@ import type {
   HttpGetResult,
   GitReceiptInventoryInput,
   GitReceiptInventoryResult,
+  GitReceiptOriginProbeInput,
+  GitReceiptOriginProbeResult,
   InspectGitInput,
   InspectGitResult,
   ListFilesInput,
@@ -139,6 +141,8 @@ export interface WorkspaceExecutor {
   ): Promise<ServiceStartResult>;
   searchFiles(input: SearchFilesInput, context?: OperationContext): Promise<SearchFilesResult>;
   gitReceiptInventory?(input: GitReceiptInventoryInput, context?: OperationContext): Promise<GitReceiptInventoryResult>;
+  /** Internal companion projection only; not an agent operation or public tool. */
+  gitReceiptOriginProbe?(input: GitReceiptOriginProbeInput, context?: OperationContext): Promise<GitReceiptOriginProbeResult>;
   inspectGit(input: InspectGitInput, context?: OperationContext): Promise<InspectGitResult>;
   getWorkspaceContext(
     input: GetWorkspaceContextInput,

@@ -86,6 +86,35 @@ async function readTextOrUndefined(filePath: string): Promise<string | undefined
 }
 
 describe("FileMutationReceiptStore", () => {
+  it("projects only the stable first legacy mismatch and never mutates its bytes or layout", async () => {
+    initializeGitRepository(workspaceRoot);
+    const previousWorkspace = "fixture-old-private";
+    const repository = "fixture-owner/fixture-repository";
+    const targetResource = "github:" + repository + ":pulls:feature->main";
+    const old = identity({
+      workspaceId: previousWorkspace, operation: "github_create_pull_request", targetResource,
+    });
+    await storeFor(previousWorkspace, undefined, false).reserve(old);
+    const filename = path.join(legacyDirectory(), receiptName());
+    const before = await readFile(filename);
+    const store = storeFor();
+    expect(await store.legacyOriginProbe(repository)).toEqual({
+      state: "candidate",
+      workspaceDigest: createHash("sha256").update(JSON.stringify(["receipt-origin-workspace-v1", previousWorkspace])).digest("hex"),
+      operationTargetDigest: createHash("sha256").update(JSON.stringify(["receipt-origin-operation-target-v1", "githubCreatePullRequest", targetResource])).digest("hex"),
+      canonicalRepository: repository, repositoryTarget: "matching",
+    });
+    expect(await readFile(filename)).toEqual(before);
+    expect(await readdir(legacyDirectory())).toEqual([receiptName()]);
+    expect(await store.inventory()).toEqual({
+      state: "blocked", reason: "busy_or_inconsistent", diagnostic: "identity_mismatch",
+      identityMismatch: { layout: "legacy", workspaceIdMismatch: true, filenameDigestMismatch: false },
+    });
+    expect((await store.legacyOriginProbe("other/repo")).repositoryTarget).toBe("divergent");
+    await rename(filename, path.join(legacyDirectory(), "f".repeat(64) + ".json"));
+    expect(await store.legacyOriginProbe(repository)).toEqual({ state: "no_eligible_receipt" });
+  });
+
   it("persists receipts outside the worktree and reloads completed replay", async () => {
     const store = storeFor();
     const expected = identity();

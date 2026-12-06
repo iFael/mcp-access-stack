@@ -26,6 +26,7 @@ import {
   type GitReceiptInventoryDiagnostic,
   type GitReceiptInventoryIdentityMismatch,
   type GitReceiptInventoryResult,
+  type GitReceiptOriginProbeResult,
   type MutationReceipt,
   type MutationReceiptIdentity,
   type MutationReceiptReservation,
@@ -386,7 +387,31 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
    * or migration. The caller supplies scope through the existing trusted store
    * options. Observable changes block the snapshot; cutover still needs a fence.
    */
-  async inventory(): Promise<MutationReceiptInventory> {
+  /** Read only the first eligible mismatch, using the inventory's path and
+   * snapshot checks. The public inventory never returns these projections. */
+  async legacyOriginProbe(canonicalRepository: string): Promise<GitReceiptOriginProbeResult> {
+    let identity: MutationReceiptIdentity | undefined;
+    const result = await this.inventory(candidate => { identity = candidate; });
+    if (!identity || result.state !== "blocked" || result.diagnostic !== "identity_mismatch") {
+      return { state: result.state === "blocked" && result.diagnostic !== "identity_mismatch"
+        ? "unavailable" : "no_eligible_receipt" };
+    }
+    const legacy = identity as MutationReceiptIdentity;
+    const targetRepo = /^github:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?=:|$)/u.exec(legacy.targetResource)?.[1];
+    const repositoryTarget = targetRepo === undefined ? "unproven" :
+      targetRepo.toLowerCase() === canonicalRepository.toLowerCase() ? "matching" : "divergent";
+    return {
+      state: "candidate",
+      workspaceDigest: receiptDigest(JSON.stringify(["receipt-origin-workspace-v1", legacy.workspaceId])),
+      operationTargetDigest: receiptDigest(JSON.stringify(["receipt-origin-operation-target-v1",
+        legacy.operation.replace(/_([a-z])/gu, (_, letter: string) => letter.toUpperCase()),
+        legacy.targetResource])),
+      canonicalRepository,
+      repositoryTarget,
+    };
+  }
+
+  async inventory(onLegacyMismatch?: (identity: MutationReceiptIdentity) => void): Promise<MutationReceiptInventory> {
     try {
       const workspaceRoot = await realpath(path.resolve(this.workspaceRoot));
       const stateRoot = path.resolve(this.options.stateRoot ?? getDataDirectory());
@@ -432,7 +457,10 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
         return { state: "absent", count: 0 };
       }
       const dir = mode === "external" ? external : legacy;
-      const scan = async () => {
+      const scan = async (): Promise<{
+        count: number; counts: Record<MutationReceipt["state"], number>; digest: string;
+        mismatch?: MutationReceiptIdentity;
+      }> => {
         const names = await inventoryNames(dir, mode === "external");
         const hashes: string[] = [];
         const counts = { reserved: 0, executing: 0, completed: 0, reconciliation_required: 0 };
@@ -446,6 +474,17 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
           const workspaceIdMismatch = receipt.identity.workspaceId !== this.options.workspaceId;
           const filenameDigestMismatch = name !== receiptDigest(receipt.identity.idempotencyKey) + ".json";
           if (workspaceIdMismatch || filenameDigestMismatch) {
+            if (onLegacyMismatch && mode === "legacy" && workspaceIdMismatch && !filenameDigestMismatch) {
+              // The prefix and the first mismatching receipt must remain stable
+              // across both scans. Do not continue past an untrusted identity.
+              hashes.push(name + ":" + createHash("sha256").update(content).digest("hex"));
+              if (JSON.stringify(names) !== JSON.stringify(await inventoryNames(dir))) {
+                throw new ReceiptInventoryBlocked("snapshot_changed");
+              }
+              return { count: names.length, counts,
+                digest: receiptDigest(JSON.stringify([namespace, names, hashes])),
+                mismatch: receipt.identity };
+            }
             throw new ReceiptInventoryBlocked("identity_mismatch", {
               layout: mode, workspaceIdMismatch, filenameDigestMismatch,
             });
@@ -463,7 +502,15 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
       if (await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
       const second = await scan();
       if (first.digest !== second.digest || await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
-      return { state: "ready", layout: mode, ...second };
+      if (second.mismatch) {
+        if (!first.mismatch || !onLegacyMismatch) throw new ReceiptInventoryBlocked("snapshot_changed");
+        onLegacyMismatch(second.mismatch);
+        throw new ReceiptInventoryBlocked("identity_mismatch", {
+          layout: "legacy", workspaceIdMismatch: true, filenameDigestMismatch: false,
+        });
+      }
+      if (first.mismatch) throw new ReceiptInventoryBlocked("snapshot_changed");
+      return { state: "ready", layout: mode, count: second.count, counts: second.counts, digest: second.digest };
     } catch (error) {
       if (error instanceof ReceiptInventoryBlocked) {
         return {

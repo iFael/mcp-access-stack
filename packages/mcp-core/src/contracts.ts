@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { repositoryIdSchema } from "./repository-contracts.js";
 import { oracleListInstancesInputSchema, oracleListInstancesResultSchema } from "./oracle-instance-contracts.js";
 import { oracleDiskAuditInputSchema, oracleDiskAuditResultSchema, oracleDiskAuditProvisionInputSchema, oracleDiskAuditProvisionResultSchema } from "./oracle-disk-contracts.js";
 import { oracleAptMaintenanceInputSchema, oracleAptMaintenanceResultSchema } from "./oracle-apt-contracts.js";
@@ -698,6 +699,47 @@ export const gitReceiptInventoryMcpOutputSchema = z.strictObject({
   counts: receiptInventoryCounts.optional(),
 }).refine((value) => gitReceiptInventoryResultSchema.safeParse(value).success,
   "Receipt inventory must match its state.");
+
+// The public query is served by Edge, which owns the account-scoped audit.
+export const gitReceiptOriginInputSchema = z.strictObject({
+  workspaceId: workspaceIdSchema,
+  repositoryId: repositoryIdSchema,
+});
+export const gitReceiptOriginResultSchema = z.strictObject({
+  status: z.enum(["verified", "insufficient", "ambiguous", "unavailable"]),
+  reason: z.enum([
+    "historical_scope_match", "no_eligible_receipt", "scope_unresolved",
+    "device_mismatch", "repository_mismatch", "repository_binding_unproven",
+    "history_missing_or_expired", "audit_incomplete", "conflicting_evidence",
+    "unsupported_or_unavailable",
+  ]),
+}).refine(value =>
+  value.status === "verified" ? value.reason === "historical_scope_match" :
+  value.status === "ambiguous" ? value.reason === "conflicting_evidence" :
+  value.status === "unavailable" ? value.reason === "unsupported_or_unavailable" :
+  !["historical_scope_match", "conflicting_evidence", "unsupported_or_unavailable"].includes(value.reason),
+  "Receipt origin reason must match its status.");
+export type GitReceiptOriginResult = z.infer<typeof gitReceiptOriginResultSchema>;
+
+// Internal Edge-to-companion projection, never a public MCP output schema.
+// Do not include receipt contents, keys, paths, or the historical workspace ID.
+export const gitReceiptOriginProbeInputSchema = z.strictObject({ workspaceId: workspaceIdSchema });
+export type GitReceiptOriginProbeInput = z.infer<typeof gitReceiptOriginProbeInputSchema>;
+const originDigest = z.string().regex(/^[a-f0-9]{64}$/u);
+const originRepository = z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u).max(200);
+export const gitReceiptOriginProbeResultSchema = z.strictObject({
+  state: z.enum(["candidate", "no_eligible_receipt", "scope_unresolved", "unavailable"]),
+  workspaceDigest: originDigest.optional(),
+  operationTargetDigest: originDigest.optional(),
+  canonicalRepository: originRepository.optional(),
+  repositoryTarget: z.enum(["matching", "divergent", "unproven"]).optional(),
+}).refine(value => value.state === "candidate"
+  ? value.workspaceDigest !== undefined && value.operationTargetDigest !== undefined &&
+    value.canonicalRepository !== undefined && value.repositoryTarget !== undefined
+  : value.workspaceDigest === undefined && value.operationTargetDigest === undefined &&
+    value.canonicalRepository === undefined && value.repositoryTarget === undefined,
+  "Only an eligible legacy receipt can carry an internal origin projection.");
+export type GitReceiptOriginProbeResult = z.infer<typeof gitReceiptOriginProbeResultSchema>;
 
 export const inspectGitInputSchema = z
   .object({

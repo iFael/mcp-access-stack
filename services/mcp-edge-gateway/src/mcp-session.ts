@@ -2,6 +2,8 @@ import { DurableObject } from "cloudflare:workers";
 import {
   BROWSER_LATENCY_ID_HEADER, browserLatencyOperation, createBrowserLatencyRecorder, latencyId,
   COMPANION_INTERNAL_BIND_REPOSITORIES_TOOL,
+  COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL,
+  COMPANION_RECEIPT_ORIGIN_SCOPE,
   COMPANION_INTERNAL_MATERIALIZE_REPOSITORY_TOOL,
   COMPANION_INTERNAL_RELOCATE_REPOSITORY_TOOL,
   COMPANION_INTERNAL_TAKE_USER_MESSAGES_TOOL,
@@ -52,7 +54,7 @@ import { mirrorLegacyImportResponse } from "./control-plane/central-memory-legac
 import { findMemoryRepositoryId, memoryContextMessage, appendMemoryContextText, governanceBriefing, GOVERNANCE_QUERY, WorkspaceMemoryReads } from "./control-plane/central-memory-context.js";
 import { authorizeCentralMemory } from "./control-plane/central-memory-access.js";
 import { DeviceAdminDashboard } from "./control-plane/device-admin-dashboard.js";
-import { CloudAuditStore } from "./control-plane/cloud-audit-store.js";
+import { CloudAuditStore, parseReceiptOriginProbe, receiptOriginRepositoryMatches, type ReceiptOriginEvidence } from "./control-plane/cloud-audit-store.js";
 import { CredentialOperationLedger } from "./control-plane/credential-operation-ledger.js";
 import { encryptSyntheticQualification } from "./control-plane/synthetic-qualification.js";
 import { ProgressPlans, progressSession } from "./control-plane/progress-card.js";
@@ -1904,6 +1906,82 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
   }
 
+  private async handleGitReceiptOrigin(
+    request: Request, body: unknown, principal: AuthenticatedEdgePrincipal,
+    args: Record<string, unknown>,
+  ): Promise<Response> {
+    if (principal.ownerScope !== "owner" || !principal.userId || !parseAuthenticatedEdgePrincipal(principal)) {
+      return mcpToolError(body, "PERMISSION_DENIED", "Individual repository owner authentication is required.");
+    }
+    const { workspaceId, repositoryId } = args;
+    if (Object.keys(args).sort().join(",") !== "repositoryId,workspaceId" ||
+        typeof workspaceId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/u.test(workspaceId) ||
+        typeof repositoryId !== "string" ||
+        !/^repo_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(repositoryId)) {
+      return mcpToolError(body, "INVALID_ARGUMENT", "Select only the current workspace and repository.");
+    }
+    const userId = principal.userId;
+    const safe = (result: ReceiptOriginEvidence) => mcpToolSuccess(body, result);
+    const unavailable = () => safe({ status: "unavailable", reason: "unsupported_or_unavailable" });
+    const unresolved = () => safe({ status: "insufficient", reason: "scope_unresolved" });
+    try {
+      const access = await this.accountStore.getRepositoryForUser(userId, repositoryId);
+      if (!access || access.role !== "owner" || access.repository.ownerUserId !== userId) {
+        return mcpToolError(body, "PERMISSION_DENIED", "Repository ownership is required.");
+      }
+      const readBinding = async () => {
+        const current = await this.accountStore.getRepositoryForUser(userId, repositoryId);
+        if (!current || current.role !== "owner" || current.repository.ownerUserId !== userId) return null;
+        const materials = (await this.accountStore.listMaterializations(userId, repositoryId))
+          .filter(value => value.workspaceId === workspaceId && value.repositoryId === repositoryId && value.userId === userId);
+        if (materials.length !== 1) return null;
+        const material = materials[0]!;
+        if (!material.deviceId || material.platform !== "windows" ||
+            (await this.accountStore.getActiveDeviceForUser(userId, material.deviceId))?.platform !== "windows") return null;
+        const mapped = await findMemoryRepositoryId(workspaceId, await this.accountStore.listRepositories(userId),
+          id => this.accountStore.listMaterializations(userId, id),
+          { userId, isActiveDevice: async id => !!await this.accountStore.getActiveDeviceForUser(userId, id) });
+        if (mapped !== repositoryId) return null;
+        return { repository: current.repository, material, deviceId: material.deviceId };
+      };
+      const binding = await readBinding();
+      if (!binding) return unresolved();
+      const primaryIds = await this.ensurePrimaryWorkspaceIds(request, principal);
+      if (!primaryIds) return unavailable();
+      const select = () => selectWorkspaceRuntime(this.getCompanionRouteCandidates(userId), workspaceId, primaryIds);
+      const route = select();
+      if (route.kind === "collision") return safe({ status: "ambiguous", reason: "conflicting_evidence" });
+      if (route.kind !== "companion" || route.candidate.deviceId !== binding.deviceId ||
+          route.candidate.target.attachment.platform !== "windows") return unavailable();
+      // The old identity is obtained only from the selected companion's
+      // validated receipt store. Never accept a historical ID or a digest
+      // from public arguments, and never forward the internal response.
+      const reply = await this.relayAuthenticatedRequestTo(request, JSON.stringify({
+        jsonrpc: "2.0", id: "edge-receipt-origin-" + crypto.randomUUID(), method: "tools/call",
+        params: { name: COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, arguments: { workspaceId } },
+      }), {
+        subject: "receipt-origin:" + userId, scopes: [COMPANION_RECEIPT_ORIGIN_SCOPE], ownerScope: "owner", userId,
+      }, route.candidate.target.webSocket, COMPANION_PROTOCOL_VERSION);
+      const probe = parseReceiptOriginProbe(await readMcpStructuredContent(reply));
+      if (!probe || probe.state === "unavailable") return unavailable();
+      if (probe.state !== "candidate") return safe({ status: "insufficient", reason: probe.state });
+      if (!receiptOriginRepositoryMatches(binding.repository.remoteUrls, probe.canonicalRepository)) return unresolved();
+      const result = await new CloudAuditStore(this.ctx.storage).verifyLegacyReceiptOrigin(userId, binding.deviceId, probe);
+      // Re-check owner, materialization and connection after the read; a
+      // historical match must not be assigned to a remapped current workspace.
+      const after = await readBinding();
+      const currentRoute = select();
+      if (!after || after.deviceId !== binding.deviceId || after.material.id !== binding.material.id ||
+          after.material.path !== binding.material.path ||
+          after.material.updatedAt !== binding.material.updatedAt ||
+          JSON.stringify(after.repository.remoteUrls) !== JSON.stringify(binding.repository.remoteUrls) ||
+          currentRoute.kind !== "companion" ||
+          currentRoute.candidate.target.webSocket !== route.candidate.target.webSocket ||
+          currentRoute.candidate.deviceId !== binding.deviceId) return unresolved();
+      return safe(result);
+    } catch { return unavailable(); }
+  }
+
   private async tryRelayCompanionMcpRequest(
     request: Request,
     body: unknown,
@@ -1912,6 +1990,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   ): Promise<Response | null> {
     const invocation = readMcpToolInvocation(body);
     if (!invocation) return null;
+    if (invocation.name === "git_receipt_origin") {
+      return this.handleGitReceiptOrigin(request, body, principal, invocation.arguments);
+    }
     if (invocation.name === "credential_qualification") {
       return this.handleCredentialQualificationTool(request, body, principal, invocation.arguments);
     }

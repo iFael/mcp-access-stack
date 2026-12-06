@@ -18,6 +18,10 @@ import {
   gitReceiptInventoryResultSchema,
   type GitReceiptInventoryInput,
   type GitReceiptInventoryResult,
+  gitReceiptOriginProbeInputSchema,
+  gitReceiptOriginProbeResultSchema,
+  type GitReceiptOriginProbeInput,
+  type GitReceiptOriginProbeResult,
   getWorkspaceContextInputSchema,
   listFilesInputSchema,
   listWorkspaceRootsInputSchema,
@@ -1274,6 +1278,29 @@ export class LocalAgent {
         return gitReceiptInventoryResultSchema.parse({
           state: result.state, layout: result.layout, count: result.count, counts: result.counts,
         });
+      },
+    );
+  }
+
+  /** Internal companion read; public calls are resolved by the Edge audit authority. */
+  async gitReceiptOriginProbe(
+    input: GitReceiptOriginProbeInput,
+    context: OperationContext = {},
+  ): Promise<GitReceiptOriginProbeResult> {
+    return this.runValidatedAudited(
+      "gitReceiptOriginProbe", "read", gitReceiptOriginProbeInputSchema, input, context,
+      () => ({}),
+      async (workspace, _parsed, activeContext) => {
+        if (workspace.workspaceKind === "aggregate") return { state: "unavailable" };
+        const store = this.mutationReceiptStoreFor(workspace);
+        if (!(store instanceof FileMutationReceiptStore)) return { state: "unavailable" };
+        const repository = await this.canonicalGitHubRepository(workspace.id, ".", activeContext.signal);
+        if (!repository) return { state: "scope_unresolved" };
+        const probe = await store.legacyOriginProbe(repository);
+        if (repository !== await this.canonicalGitHubRepository(workspace.id, ".", activeContext.signal)) {
+          return { state: "scope_unresolved" };
+        }
+        return gitReceiptOriginProbeResultSchema.parse(probe);
       },
     );
   }

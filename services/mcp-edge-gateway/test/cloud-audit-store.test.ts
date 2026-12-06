@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@jest/globals";
+import { createHash } from "node:crypto";
 import type { CompanionAuditBatchMessage } from "@mcp-access-stack/edge-protocol";
-import { CloudAuditStore } from "../src/control-plane/cloud-audit-store.js";
+import { CloudAuditStore, parseReceiptOriginProbe, receiptOriginRepositoryMatches, type ReceiptOriginCandidate } from "../src/control-plane/cloud-audit-store.js";
 
 class MemoryStorage {
   readonly values = new Map<string, unknown>();
@@ -28,6 +29,103 @@ const batch = (batchId: string): CompanionAuditBatchMessage => ({
     status: "allowed",
     correlationId: "c1",
   }],
+});
+
+const legacyWorkspace = "fixture-legacy-private";
+const repository = "fixture-owner/fixture-repository";
+const targetResource = "github:" + repository + ":pulls:feature->main";
+const fingerprint = (parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+const candidate: ReceiptOriginCandidate = {
+  state: "candidate",
+  workspaceDigest: fingerprint(["receipt-origin-workspace-v1", legacyWorkspace]),
+  operationTargetDigest: fingerprint(["receipt-origin-operation-target-v1", "githubCreatePullRequest", targetResource]),
+  canonicalRepository: repository,
+  repositoryTarget: "matching",
+};
+const originBatch = (batchId: string, options: Partial<CompanionAuditBatchMessage["entries"][number]> = {}) => ({
+  ...batch(batchId),
+  entries: [{
+    timestamp: new Date().toISOString(), operation: "githubCreatePullRequest",
+    workspaceId: legacyWorkspace, durationMs: 10, status: "allowed" as const,
+    sourceControlCapability: "github.pull_request.create", targetResource,
+    idempotencyOutcome: "executed", ...options,
+  }],
+});
+const OTHER_DEVICE = "dev_44444444-4444-4444-8444-444444444444";
+
+describe("legacy Git receipt origin evidence", () => {
+  it("verifies only the exact historical scope and does not modify or expose audit rows", async () => {
+    const storage = new MemoryStorage();
+    const store = new CloudAuditStore(storage);
+    await store.append(U1, DEVICE, originBatch("match"));
+    const before = JSON.stringify([...storage.values]);
+    const result = await store.verifyLegacyReceiptOrigin(U1, DEVICE, candidate);
+    expect(result).toEqual({ status: "verified", reason: "historical_scope_match" });
+    expect(JSON.stringify([...storage.values])).toBe(before);
+    expect(await store.verifyLegacyReceiptOrigin(U2, DEVICE, candidate)).toEqual({
+      status: "insufficient", reason: "history_missing_or_expired",
+    });
+  });
+
+  it("rejects historical evidence on another device or another repository", async () => {
+    const wrongDevice = new CloudAuditStore(new MemoryStorage());
+    await wrongDevice.append(U1, OTHER_DEVICE, originBatch("device"));
+    expect(await wrongDevice.verifyLegacyReceiptOrigin(U1, DEVICE, candidate)).toEqual({
+      status: "insufficient", reason: "device_mismatch",
+    });
+    const wrongRepository = new CloudAuditStore(new MemoryStorage());
+    await wrongRepository.append(U1, DEVICE, originBatch("repo", {
+      targetResource: "github:fixture-owner/another-repo:pulls:feature->main",
+    }));
+    expect(await wrongRepository.verifyLegacyReceiptOrigin(U1, DEVICE, candidate)).toEqual({
+      status: "insufficient", reason: "repository_mismatch",
+    });
+  });
+
+  it("refuses ambiguous scope and does not promote a separate GitHub read to receipt proof", async () => {
+    const store = new CloudAuditStore(new MemoryStorage());
+    await store.append(U1, DEVICE, originBatch("read", {
+      operation: "githubRead", sourceControlCapability: "github.repository.read",
+      targetResource: "github:" + repository + ":refs", idempotencyOutcome: "completed_replay",
+    }));
+    expect(await store.verifyLegacyReceiptOrigin(U1, DEVICE, candidate)).toEqual({
+      status: "insufficient", reason: "repository_binding_unproven",
+    });
+    await store.append(U1, DEVICE, originBatch("match"));
+    expect(await store.verifyLegacyReceiptOrigin(U1, DEVICE, { ...candidate, repositoryTarget: "unproven" })).toEqual({
+      status: "insufficient", reason: "repository_binding_unproven",
+    });
+    await store.append(U1, OTHER_DEVICE, originBatch("conflict"));
+    expect(await store.verifyLegacyReceiptOrigin(U1, DEVICE, candidate)).toEqual({
+      status: "ambiguous", reason: "conflicting_evidence",
+    });
+  });
+
+  it("distinguishes missing/expired history and incomplete audit from a positive observation", async () => {
+    const store = new CloudAuditStore(new MemoryStorage());
+    expect(await store.verifyLegacyReceiptOrigin(U1, DEVICE, candidate)).toEqual({
+      status: "insufficient", reason: "history_missing_or_expired",
+    });
+    await store.append(U1, DEVICE, originBatch("expired", {
+      timestamp: new Date(Date.now() - 31 * 86_400_000).toISOString(),
+    }));
+    expect(await store.verifyLegacyReceiptOrigin(U1, DEVICE, candidate)).toEqual({
+      status: "insufficient", reason: "history_missing_or_expired",
+    });
+    await store.append(U1, DEVICE, { ...originBatch("dropped"), dropped: 1 });
+    expect(await store.verifyLegacyReceiptOrigin(U1, DEVICE, candidate)).toEqual({
+      status: "insufficient", reason: "audit_incomplete",
+    });
+  });
+
+  it("validates the private projection and the current remote without leaking extra data", () => {
+    expect(parseReceiptOriginProbe(candidate)).toEqual(candidate);
+    expect(parseReceiptOriginProbe({ ...candidate, idempotencyKey: "fixture-private" })).toBeNull();
+    expect(parseReceiptOriginProbe({ state: "unavailable", workspaceDigest: candidate.workspaceDigest })).toBeNull();
+    expect(receiptOriginRepositoryMatches(["https://github.com/" + repository + ".git"], repository)).toBe(true);
+    expect(receiptOriginRepositoryMatches(["https://github.com/fixture-owner/another-repo.git"], repository)).toBe(false);
+    expect(receiptOriginRepositoryMatches(["git@github.com:" + repository, "https://github.com/other/repo"], repository)).toBe(false);
+  });
 });
 
 describe("CloudAuditStore", () => {
