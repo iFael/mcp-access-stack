@@ -80,7 +80,7 @@ describe("personal browser extension assets", () => {
       action: { default_popup?: string; default_title: string };
       options_page: string; version: string; permissions: string[];
     };
-    expect(manifest.version).toBe("1.17.24");
+    expect(manifest.version).toBe("1.17.25");
     expect(manifest.action).not.toHaveProperty("default_popup");
     expect(manifest.action.default_title).toContain("compartilhar");
     expect(manifest.permissions).toContain("contextMenus");
@@ -150,17 +150,21 @@ describe("personal browser extension assets", () => {
     const start = serviceWorker.indexOf("chrome.action?.onClicked?.addListener");
     const end = serviceWorker.indexOf("// Remove plan approvals and navigation restrictions", start);
     const events: string[] = [];
-    let toolbar: ((tab: { id: number }) => void) | undefined;
+    let toolbar: ((tab: { id: number; url?: string }) => void) | undefined;
     let contextMenu: ((info: { menuItemId: string }, tab: { id: number }) => void) | undefined;
     let installed: (() => void) | undefined;
     let created: Record<string, unknown> | undefined;
     const ctx = vm.createContext({
-      personalBrowserToolbarClick: async () => { events.push("stop"); },
+      localHtmlUrl: (url: string) => url.endsWith(".html") ? url : undefined,
+      personalBrowserToolbarClick: async (_tab: unknown, localPermission?: Promise<boolean>) => {
+        events.push(localPermission ? "local:" + String(await localPermission) : "stop");
+      },
       personalBrowserRevokeMenuClick: async () => { events.push("revoke"); },
       connect: () => { events.push("connect"); },
       PERSONAL_REVOKE_MENU_ID: "mcp-revoke-site",
       chrome: {
         action: { onClicked: { addListener: (f: typeof toolbar) => { toolbar = f; } } },
+        permissions: { request: async () => { events.push("permission"); return true; } },
         contextMenus: {
           onClicked: { addListener: (f: typeof contextMenu) => { contextMenu = f; } },
           removeAll: (callback: () => void) => callback(),
@@ -184,6 +188,13 @@ describe("personal browser extension assets", () => {
     contextMenu!({ menuItemId: "mcp-revoke-site" }, { id: 7 });
     await new Promise((resolve) => setImmediate(resolve));
     expect(events).toEqual(["connect", "stop", "revoke"]);
+    toolbar!({ id: 8, url: "file:///C:/preview.html" });
+    expect(events.at(-1)).toBe("permission"); // before any awaited work
+    await new Promise(resolve => setImmediate(resolve));
+    expect(events.at(-1)).toBe("local:true");
+    toolbar!({ id: 9, url: "file:///C:/passwords.txt" });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(events.filter(event => event === "permission")).toHaveLength(1);
   });
 
   it("reads an owned top-level document to bounded completeness and fails closed on navigation", async () => {
@@ -5257,7 +5268,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     expect(session.size).toBe(0);
   });
 
-  it.each(["success", "capture failure", "start rejection", "stop failure", "cancel"])(
+  it.each(["success", "capture failure", "start rejection", "stop failure", "cancel", "local success", "local navigation"])(
     "scopes hidden screenshot compositor lifecycle: %s", async scenario => {
       const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
       const calls: string[] = [];
@@ -5265,17 +5276,22 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
       const listeners = new Set<(source: {tabId: number; sessionId?: string}, method: string, params: {sessionId: number}) => void>();
       const held = new Map([["7", { arm: () => undefined }]]);
       const controller = new AbortController();
+      const navigationListeners = new Set<(event: { tabId: number; frameId: number }) => void>();
+      const localGrant = { url: "file:///C:/preview.html", documentId: "doc-1" };
       const context = vm.createContext({
         MAX_FULL_PAGE_PIXELS: 40_000_000, MAX_SCREENSHOT_BASE64_CHARS: 3_000_000,
         setTimeout, clearTimeout, chromeTabIdFrom: () => 7,
-        requireOwnedMetadata: async () => ({}),
+        requireOwnedMetadata: async () => scenario.startsWith("local") ? { localHtmlGrant: localGrant } : ({}),
         throwIfAborted: (signal?: AbortSignal) => { if (signal?.aborted) throw Object.assign(new Error("cancelled"), { code: "OPERATION_CANCELLED" }); },
         cancellationError: () => Object.assign(new Error("cancelled"), { code: "OPERATION_CANCELLED" }),
         coded: (code: string, message: string) => Object.assign(new Error(message), { code }),
         crypto: { randomUUID: () => "example" }, base64ByteLength: () => 3,
         __mcpV3PersonalTaskDebuggers: held, __mcpV3PersonalPendingInput: new Map(),
         releasePersonalTaskDebugger: async () => { calls.push("retire"); held.clear(); return true; },
-        chrome: { debugger: {
+        chrome: { webNavigation: { onCommitted: {
+          addListener: (fn: typeof navigationListeners extends Set<infer T> ? T : never) => navigationListeners.add(fn),
+          removeListener: (fn: typeof navigationListeners extends Set<infer T> ? T : never) => navigationListeners.delete(fn),
+        } }, debugger: {
           onEvent: { addListener: (fn: typeof listeners extends Set<infer T> ? T : never) => listeners.add(fn),
             removeListener: (fn: typeof listeners extends Set<infer T> ? T : never) => listeners.delete(fn) },
           sendCommand: async (_target: unknown, method: string, params?: {sessionId: number; expression?: string}) => {
@@ -5294,6 +5310,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
             if (method === "Page.captureScreenshot") {
               if (scenario === "capture failure") throw new Error("capture failed");
               if (scenario === "cancel") controller.abort();
+              if (scenario === "local navigation") for (const listener of navigationListeners) listener({ tabId: 7, frameId: 0 });
               return { data: "AQID" };
             }
             if (method === "Page.stopScreencast" && scenario === "stop failure") throw new Error("stop failed");
@@ -5304,12 +5321,14 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
       vm.runInContext(extractFunction(serviceWorker, "screenshot"), context);
       const screenshot = vm.runInContext("screenshot", context) as (input: unknown, signal: AbortSignal) => Promise<unknown>;
       const result = screenshot({ tabId: "personal:7" }, controller.signal);
-      if (scenario === "success") await expect(result).resolves.toMatchObject({ sizeBytes: 3 });
+      if (scenario === "success" || scenario === "local success") await expect(result).resolves.toMatchObject({ sizeBytes: 3 });
+      else if (scenario === "local navigation") await expect(result).rejects.toMatchObject({ code: "ACTION_BLOCKED_BY_POLICY" });
       else if (scenario === "stop failure") await expect(result).rejects.toMatchObject({ code: "EXECUTION_STATE_INVALID" });
       else if (scenario === "cancel") await expect(result).rejects.toMatchObject({ code: "OPERATION_CANCELLED" });
       else await expect(result).rejects.toBeDefined();
       expect(acknowledgements).toEqual(scenario === "start rejection" ? [] : [3]);
       expect(listeners.size).toBe(0);
+      expect(navigationListeners.size).toBe(0);
       expect(calls.filter(call => call === "Page.stopScreencast")).toHaveLength(scenario === "start rejection" ? 0 : 1);
       // Cancellation after dispatch follows the existing interrupted-command
       // recovery path, retiring the task debugger even after a confirmed stop.
@@ -5596,7 +5615,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     );
     const parsedManifest = JSON.parse(manifest) as { version: string; permissions: string[];
       content_security_policy: { extension_pages: string } };
-    expect(parsedManifest.version).toBe("1.17.24");
+    expect(parsedManifest.version).toBe("1.17.25");
     // Notification icons are data: URLs that Chrome fetches under this policy.
     expect(parsedManifest.content_security_policy.extension_pages)
       .toBe("script-src 'self'; object-src 'self'; connect-src 'self' data: ws://127.0.0.1:3361");
@@ -5681,6 +5700,10 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     const badges: Array<[number, string]> = [];
     const removed: number[] = [];
     const sharedGroups: Array<[number, string]> = [];
+    let filePermission = false;
+    let documentId = "local-document-1";
+    let inventoryFails = false;
+    const visualGroups = new Map<number, string>();
     const openTabs = new Map<number, Record<string, unknown>>([
       [3, { id: 3, url: "https://mcp.example/", title: "MCP", active: false }],
       [5, { id: 5, url: "https://mail.example/inbox?token=abc#msg", title: "Inbox (3)", active: true }],
@@ -5709,13 +5732,29 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
       clearPersonalTabApprovals: async () => undefined,
       coded: (code: string, message: string) => Object.assign(new Error(message), { code }),
       chrome: {
+        extension: { isAllowedFileSchemeAccess: async () => filePermission },
+        permissions: { contains: async () => filePermission },
+        webNavigation: { getFrame: async ({ tabId }: { tabId: number }) => ({
+          url: openTabs.get(tabId)?.url, documentId, documentLifecycle: "active",
+        }) },
+        tabGroups: {
+          get: async (id: number) => ({ id, title: visualGroups.get(id) }),
+          query: async () => [...visualGroups].map(([id, title]) => ({ id, title })),
+        },
+        scripting: { executeScript: async ({ target }: { target: { tabId: number; documentIds: string[] } }) => {
+          expect(target.documentIds).toEqual([documentId]);
+          return [{ documentId, result: { url: openTabs.get(target.tabId)?.url, title: "Local POC", text: "Rendered HTML" } }];
+        } },
         tabs: {
           get: async (id: number) => {
             const tab = openTabs.get(id);
             if (!tab) throw new Error("No tab");
             return tab;
           },
-          query: async () => [...openTabs.values()],
+          query: async () => {
+            if (inventoryFails) throw Error("Chrome inventory unavailable");
+            return [...openTabs.values()];
+          },
           remove: async (id: number) => { removed.push(id); openTabs.delete(id); },
           ungroup: async () => undefined,
         },
@@ -5740,14 +5779,14 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
       "personalTabContextEnabled", "listPersonalOpenTabs", "personalTabSharingDispatch",
       "personalApprovalStatus", "readPersonalApprovalRequest", "readPersonalSiteGrants", "readPersonalAutoSites",
       "readPersonalPermanentScriptOrigins", "clearPersonalApprovalRequest",
-      "releasePersonalSharedTab", "setPersonalSharedBadge", "tabs", "finishTask",
+      "releasePersonalSharedTab", "setPersonalSharedBadge", "tabs", "finishTask", "requireOwnedMetadata",
       "readPersonalHandoff", "resumePersonalHandoff", "clearPersonalHandoff", "settlePersonalHandoffSignals",
       "notifyPersonalTaskFinished"]) {
       vm.runInContext(extractFunction(serviceWorker, fn), context);
     }
     loadGroupSupport(context, serviceWorker);
     const dispatch = vm.runInContext("personalTabSharingDispatch", context) as
-      (message: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      (message: Record<string, unknown>, expectedLocalHtmlUrl?: string) => Promise<Record<string, unknown>>;
     const listTabs = vm.runInContext("tabs", context) as
       (input: Record<string, unknown>) => Promise<{ tabs: Array<Record<string, unknown>>; openTabs?: unknown[] }>;
     const finish = vm.runInContext("finishTask", context) as
@@ -5809,6 +5848,63 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     await expect(dispatch({ type: "mcp-tab-unshare", tabId: 10 })).resolves.toMatchObject({ shared: false });
     expect(openTabs.has(10)).toBe(true);
     expect(owned).toEqual({});
+
+    // Local HTML must come from the native toolbar's exact document grant.
+    const localUrl = "file:///C:/Users/test/Downloads/preview.html";
+    const parseLocal = vm.runInContext("localHtmlUrl", context) as (url: string) => string | undefined;
+    expect(parseLocal(localUrl)).toBe(localUrl);
+    for (const blocked of ["file:///C:/", "file:///C:/passwords.txt", "file://server/share/preview.html",
+      "file:////server/share/preview.html", "file:///C:/preview.html?other=1", "file:///C:/preview.html#other",
+      "file:///C:/dir%2Fpreview.html"]) expect(parseLocal(blocked)).toBeUndefined();
+    openTabs.set(11, { id: 11, url: localUrl, title: "Local POC", active: true });
+    await expect(dispatch({ type: "mcp-tab-share", tabId: 11 })).rejects.toMatchObject({ code: "NAVIGATION_BLOCKED" });
+    await expect(dispatch({ type: "mcp-tab-share", tabId: 11 }, localUrl)).rejects.toMatchObject({ code: "LOCAL_FILE_ACCESS_REQUIRED" });
+    expect(owned["11"]).toBeUndefined();
+    filePermission = true;
+    await expect(dispatch({ type: "mcp-tab-share", tabId: 11 }, "file:///C:/other.html")).rejects.toMatchObject({ code: "NAVIGATION_BLOCKED" });
+    await expect(dispatch({ type: "mcp-tab-share", tabId: 11 }, localUrl)).resolves.toMatchObject({ shared: true });
+    expect(owned["11"]).toMatchObject({ ownership: "user", protected: true, localHtmlGrant: { url: localUrl, documentId } });
+    inventoryFails = true;
+    await expect(listTabs({})).rejects.toMatchObject({ code: "BROWSER_DISCONNECTED" });
+    expect(owned["11"]).toBeDefined();
+    inventoryFails = false;
+    const localTab = (await listTabs({})).tabs.find(tab => tab.tabId === "personal:11");
+    expect(localTab).toMatchObject({ url: localUrl, localHtmlReadOnly: true });
+    expect(localTab).not.toHaveProperty("localHtmlGrant");
+    expect(localTab).not.toHaveProperty("mcpGroupKey");
+    const requireOwned = vm.runInContext("requireOwnedMetadata", context) as
+      (id: number, cleanup?: boolean, observe?: boolean) => Promise<Record<string, unknown>>;
+    await expect(requireOwned(11)).rejects.toMatchObject({ code: "ACTION_BLOCKED_BY_POLICY" });
+    const observe = vm.runInContext("readSharedLocalHtml", context) as (id: number, grant: unknown) => Promise<unknown>;
+    await expect(observe(11, owned["11"].localHtmlGrant)).resolves.toMatchObject({ text: "Rendered HTML" });
+    filePermission = false;
+    await expect(requireOwned(11, false, true)).rejects.toMatchObject({ code: "LOCAL_FILE_ACCESS_REQUIRED" });
+    filePermission = true;
+    documentId = "local-document-2";
+    await expect(requireOwned(11, false, true)).rejects.toMatchObject({ code: "ACTION_BLOCKED_BY_POLICY" });
+    expect((await listTabs({})).tabs).toEqual([]);
+    await expect(dispatch({ type: "mcp-tab-unshare", tabId: 11 })).resolves.toMatchObject({ shared: false });
+    expect(openTabs.has(11)).toBe(true);
+
+    // Explicit sharing of ONE selected tab recovers an orphan visual group,
+    // without adopting its other tabs or creating another group.
+    visualGroups.set(77, "MCP · old conversation");
+    openTabs.set(12, { id: 12, url: "https://example.com/selected", groupId: 77 });
+    openTabs.set(13, { id: 13, url: "https://example.com/private", groupId: 77 });
+    const beforeGroups = sharedGroups.length;
+    await expect(dispatch({ type: "mcp-tab-share", tabId: 12 })).resolves.toMatchObject({ shared: true });
+    expect(sharedGroups).toHaveLength(beforeGroups);
+    expect(owned["12"]).toMatchObject({ ownership: "user", mcpGroupId: 77 });
+    expect(owned["13"]).toBeUndefined();
+    expect(await listTabs({})).toMatchObject({ sharing: { groups: [{ groupId: 77, tabCount: 1 }], unregisteredGroupCount: 0 } });
+    await dispatch({ type: "mcp-tab-unshare", tabId: 12 });
+
+    // An MCP-owned tab dragged out while its group event was lost is never closed.
+    openTabs.set(14, { id: 14, url: "https://example.com/detached", groupId: -1 });
+    owned["14"] = { tabId: "personal:14", taskId: "old-task", ownership: "mcp", mcpGroupId: 77 };
+    expect(await listTabs({})).toMatchObject({ tabs: [], sharing: { detachedTabCount: 1, unregisteredGroupCount: 1 } });
+    await expect(finish({ taskId: "old-task" })).resolves.toMatchObject({ closedTabs: 0, releasedTabs: 1 });
+    expect(openTabs.has(14)).toBe(true);
   });
 
   it("hands a tab to the user, refuses MCP work there until they hand it back, and notifies them", async () => {
@@ -6828,6 +6924,42 @@ ${extractFunction(serviceWorker, "mcpTaskGroupStyle")}`, context);
     expect(harness.ungrouped).not.toContain(9);
   });
 
+  it("recovers registered task and popup group identities without adopting visually matching orphan groups", async () => {
+    const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
+    const harness = groupHarness(serviceWorker);
+    harness.chromeTabs.set(1, { id: 1, url: "https://example.com/", groupId: 5 });
+    harness.chromeTabs.set(2, { id: 2, url: "https://example.com/shared", groupId: 6 });
+    harness.chromeTabs.set(3, { id: 3, url: "https://example.com/unshared", groupId: 7 });
+    harness.groups.set(5, { title: "MCP · task" });
+    harness.groups.set(6, { title: "MCP · shared" });
+    harness.groups.set(7, { title: "MCP · orphan" });
+    harness.setOwned({
+      "1": { tabId: "personal:1", ownership: "mcp", taskId: "old-chat-task", mcpGroupId: 5 },
+      "2": { tabId: "personal:2", ownership: "user", mcpGroupKey: "shared-previous", mcpGroupId: 6 },
+    });
+    // Both concurrent writes survive the same storage read-modify-write window.
+    await Promise.all([harness.remember(5, "old-chat-task"), harness.remember(6, "shared-previous")]);
+    expect(harness.session.get("mcpV3GroupTasks")).toEqual({ "5": "old-chat-task", "6": "shared-previous" });
+    harness.session.delete("mcpV3GroupTasks");
+    expect(await harness.recoverGroup(5)).toBe("old-chat-task");
+    expect(await harness.recoverGroup(6)).toBe("shared-previous");
+    expect(await harness.recoverGroup(7)).toBeUndefined();
+    expect(harness.owned()["3"]).toBeUndefined();
+    await harness.remember(7, "shared-recovered-previous");
+    // A late group event must not silently adopt an orphan's existing sibling.
+    await harness.follow(3, 7);
+    expect(harness.owned()["3"]).toBeUndefined();
+    expect(await harness.diagnostics(new Map([[5, { groupId: 5, tabCount: 1, taskId: "old-chat-task" }],
+      [6, { groupId: 6, tabCount: 1 }]]), 0)).toMatchObject({ unregisteredGroupCount: 1, detachedTabCount: 0 });
+
+    harness.chromeTabs.set(4, { id: 4, url: "file:///C:/private/preview.html", groupId: 5 });
+    await harness.follow(4, 5);
+    expect(harness.owned()["4"]).toBeUndefined();
+    expect(harness.ungrouped).toContain(4);
+    expect(await harness.diagnostics(new Map(), 0)).toMatchObject({ lastRefusal: { code: "LOCAL_FILE_ACCESS_REQUIRED" } });
+    expect(JSON.stringify(await harness.diagnostics(new Map(), 0))).not.toContain("private/preview");
+  });
+
   it("shares tabs dragged into a popup share's group without a task and gives them back when dragged out", async () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
     const harness = groupHarness(serviceWorker);
@@ -7176,12 +7308,14 @@ const TASK_MESSAGE_FUNCTIONS = ["withPersonalTaskMessages", "readPersonalTaskMes
   "readPersonalTaskQuestions", "pushPersonalTaskMessages", "markPersonalTaskMessagesDelivered",
   "recordPersonalTaskQuestion", "clearPersonalTaskQuestion", "personalTaskMessageTarget", "sendPersonalTaskMessage",
   "recordPersonalExternalTaskMessage", "personalTaskInboxStatus", ...WAKE_FUNCTIONS];
-const GROUP_SUPPORT_CONSTANTS = ["PERSONAL_GROUP_TASKS_KEY", "PERSONAL_PENDING_SHARES_KEY",
+const GROUP_SUPPORT_CONSTANTS = ["PERSONAL_GROUP_TASKS_KEY", "PERSONAL_PENDING_SHARES_KEY", "PERSONAL_SHARE_REFUSAL_KEY",
   "PERSONAL_CONFIRM_DRAG_KEY", "MAX_PERSONAL_TASK_TABS", "PERSONAL_PAUSE_LIMIT_MS", "PERSONAL_PAUSED_SUFFIX",
-  "PERSONAL_POPUP_SHARE_PREFIX", "pendingMcpTabs", ...TASK_MESSAGE_CONSTANTS];
+  "PERSONAL_POPUP_SHARE_PREFIX", "pendingMcpTabs", "personalSessionMapQueues", ...TASK_MESSAGE_CONSTANTS];
 const GROUP_SUPPORT_FUNCTIONS = ["readSessionMap", "changeSessionMap", "rememberMcpGroup", "mcpGroupTask",
   "forgetMcpTaskGroups", "countPersonalTaskTabs", "enforcePersonalTaskTabLimit", "followPersonalTabGroup", "isPopupShareGroup",
   "attachSharedTabToTask", "releasePersonalGroupTab", "joinPersonalTaskGroup", "sharePersonalTabWithTask", "personalShareTarget",
+  "localHtmlUrl", "readLocalHtmlGrant", "assertLocalHtmlGrant", "readSharedLocalHtml",
+  "isMcpVisualGroup", "personalSharingDiagnostics", "recordPersonalShareRefusal",
   "readPendingPersonalShare", "answerPersonalShare", "refusePersonalGroupShare", "notifyPersonalShare", "personalDragShareNeedsConfirmation",
   "mcpGroupTitle",
   "pausePersonalTask", "resumePersonalTask", "stylePersonalTaskGroups",
@@ -7252,6 +7386,7 @@ function groupHarness(serviceWorker: string) {
       },
       tabGroups: {
         get: async (id: number) => ({ ...groups.get(id) }),
+        query: async () => [...groups].map(([id, group]) => ({ id, ...group })),
         update: async (id: number, change: Record<string, unknown>) => {
           groups.set(id, { ...groups.get(id), ...change });
         },
@@ -7297,8 +7432,10 @@ ${extractConst(serviceWorker, "MAX_MCP_GROUP_LABEL_CHARS")}`, context);
   const run = <T>(name: string) => vm.runInContext(name, context) as T;
   const owned = () => (local.get("mcpV3OwnedTabs") ?? {}) as Record<string, Record<string, unknown>>;
   return {
-    chromeTabs, groups, local, notifications, badges, ungrouped, removed, created, grouped, clearedPlans, finished,
+    chromeTabs, groups, local, session, notifications, badges, ungrouped, removed, created, grouped, clearedPlans, finished,
     owned,
+    recoverGroup: run<(groupId: number) => Promise<string | undefined>>("mcpGroupTask"),
+    diagnostics: run<(groups: Map<number, unknown>, detached: number, taskId?: string) => Promise<unknown>>("personalSharingDiagnostics"),
     setOwned: (value: Record<string, Record<string, unknown>>) => { local.set("mcpV3OwnedTabs", structuredClone(value)); },
     pending: run<Set<number>>("pendingMcpTabs"),
     remember: run<(groupId: number, taskId: string) => Promise<void>>("rememberMcpGroup"),

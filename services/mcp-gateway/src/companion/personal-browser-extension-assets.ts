@@ -101,6 +101,8 @@ export function buildPersonalBrowserExtensionAssets(
     permissions: ["tabs", "scripting", "storage", "debugger", "downloads", "tabGroups", "webNavigation", "notifications",
       "declarativeNetRequest", "alarms", "contextMenus"],
     host_permissions: ["http://*/*", "https://*/*"],
+    // File access is optional and requested only by an explicit toolbar gesture.
+    optional_host_permissions: ["file:///*"],
     background: { service_worker: "service-worker.js" },
     action: { default_title: "MCP V3 — compartilhar aba e permitir consultas e JavaScript neste site (pode ler e alterar dados); clicar novamente revoga" },
     options_page: "secret-provision.html",
@@ -696,22 +698,48 @@ async function perform(operation, input, signal, timing, reportPhase) {
 async function tabs(input) {
   return withOwnershipLock(async () => {
     const owned = await readOwnedTabs();
+    // A failed Chrome query is not an empty inventory. Prune only against a
+    // successful enumeration, not a transient tabs.get failure.
+    const live = await chrome.tabs.query({}).catch(() => undefined);
+    if (!Array.isArray(live)) throw coded("BROWSER_DISCONNECTED", "Chrome tab inventory is unavailable.");
+    const liveTabs = new Map(live.map(tab => [tab.id, tab]));
     const result = [];
+    const observedGroups = new Map();
+    const conflictingGroups = new Set();
+    let detachedTabCount = 0;
     let changed = false;
     for (const [key, metadata] of Object.entries(owned)) {
       if (input.taskId && metadata.taskId !== input.taskId) continue;
       const chromeTabId = Number(key);
-      const tab = await chrome.tabs.get(chromeTabId).catch(() => undefined);
+      const tab = liveTabs.get(chromeTabId);
       if (!tab) {
         delete owned[key];
         changed = true;
         continue;
       }
+      if (Number.isInteger(metadata.mcpGroupId) && Number.isInteger(tab.groupId) &&
+          metadata.mcpGroupId !== tab.groupId) {
+        detachedTabCount++;
+        continue;
+      }
+      if (metadata.localHtmlGrant) {
+        try { await assertLocalHtmlGrant(chromeTabId, metadata.localHtmlGrant, tab); }
+        catch { detachedTabCount++; continue; }
+      }
+      if (Number.isInteger(tab.groupId) && tab.groupId >= 0 && tab.groupId === metadata.mcpGroupId) {
+        const entry = observedGroups.get(tab.groupId) ?? { groupId: tab.groupId, tabCount: 0,
+          ...(metadata.taskId ? { taskId: metadata.taskId } : {}) };
+        if (entry.taskId !== metadata.taskId) conflictingGroups.add(tab.groupId);
+        entry.tabCount++;
+        observedGroups.set(tab.groupId, entry);
+      }
       result.push(toBrowserTab(metadata, tab));
     }
     if (changed) await writeOwnedTabs(owned);
     const openTabs = await listPersonalOpenTabs(owned);
-    return { tabs: result, ...(openTabs ? { openTabs } : {}) };
+    for (const id of conflictingGroups) observedGroups.delete(id);
+    const sharing = await personalSharingDiagnostics(observedGroups, detachedTabCount, input.taskId);
+    return { tabs: result, ...(openTabs ? { openTabs } : {}), ...(sharing ? { sharing } : {}) };
   });
 }
 
@@ -746,7 +774,7 @@ async function personalTabContextEnabled() {
 
 // An explicitly shared tab remains user-owned. MCP never closes it;
 // finishing tasks or revoking sharing only releases it.
-async function personalTabSharingDispatch(message) {
+async function personalTabSharingDispatch(message, expectedLocalHtmlUrl) {
   if (["mcp-tab-context", "mcp-tab-notify", "mcp-tab-confirm-drag"].includes(message.type)) {
     if (typeof message.enabled !== "boolean") throw Error("invalid");
     if (message.type === "mcp-tab-context") {
@@ -770,28 +798,59 @@ async function personalTabSharingDispatch(message) {
     // A tab shared through the trusted extension channel gets an MCP group: tabs dragged
     // into that group are shared too. The group is not a task, so its tabs keep
     // their approvals while they stay shared, as before.
-    const groupKey = PERSONAL_POPUP_SHARE_PREFIX + crypto.randomUUID();
+    let groupKey = PERSONAL_POPUP_SHARE_PREFIX + crypto.randomUUID();
+    let placement;
     const url = await withOwnershipLock(async () => {
       const owned = await readOwnedTabs();
       if (owned[String(tab.id)]) throw Error("already-owned");
       const current = await chrome.tabs.get(tab.id);
       // A fresh Chrome New Tab may be grouped, but never inspected until it
       // navigates to a permitted http(s) page.
-      const sharedUrl = personalShareTarget(current.url);
+      if (expectedLocalHtmlUrl && current.url !== expectedLocalHtmlUrl) {
+        throw coded("NAVIGATION_BLOCKED", "The chosen local HTML tab changed before sharing.");
+      }
+      const localHtmlGrant = expectedLocalHtmlUrl ? await readLocalHtmlGrant(current) : undefined;
+      const sharedUrl = localHtmlGrant ? undefined : personalShareTarget(current.url);
+      // The explicit gesture may re-establish the selected tab in its current
+      // MCP-looking group. Never adopt the other existing tabs by title.
+      if (Number.isInteger(current.groupId) && current.groupId >= 0) {
+        const knownTask = await mcpGroupTask(current.groupId);
+        const group = await chrome.tabGroups?.get?.(current.groupId).catch(() => undefined);
+        if (!knownTask && isMcpVisualGroup(group) &&
+            Object.values(owned).some(entry => entry.mcpGroupId === current.groupId)) {
+          throw coded("STATE_NOT_REACHED", "MCP group ownership is inconsistent; share only after reconciliation.");
+        }
+        if (knownTask || isMcpVisualGroup(group)) {
+          // An orphan's pre-existing tabs have no sharing provenance. Keep
+          // that recovered group explicit-share-only, including late events.
+          groupKey = knownTask ?? ("shared-recovered-" + crypto.randomUUID());
+          if (knownTask && !isPopupShareGroup(knownTask)) enforcePersonalTaskTabLimit(owned, knownTask);
+          placement = { groupId: current.groupId, windowId: current.windowId };
+        }
+      }
       const now = new Date().toISOString();
       owned[String(tab.id)] = {
         tabId: PERSONAL_PREFIX + tab.id, lifecycle: "external", ownership: "user",
         purpose: "Aba compartilhada pelo usuário", reusable: false, protected: true, sticky: false,
         createdAt: now, lastUsedAt: now, ...(sharedUrl ? { requestedUrl: sharedUrl } : {}),
+        ...(localHtmlGrant ? { localHtmlGrant } : {}),
       };
       await writeOwnedTabs(owned);
-      return sharedUrl;
+      return localHtmlGrant ? "HTML local" : sharedUrl;
     });
     await setPersonalSharedBadge(tab.id, true);
     pendingMcpTabs.add(tab.id);
     try {
-      const groupId = await assignMcpTaskGroup(tab.id, groupKey, undefined, url);
-      if (Number.isInteger(groupId)) await attachSharedTabToTask(tab.id, groupKey, groupId);
+      const groupId = placement?.groupId ?? await assignMcpTaskGroup(tab.id, groupKey, undefined, url);
+      if (Number.isInteger(groupId)) {
+        await rememberMcpGroup(groupId, groupKey);
+        await attachSharedTabToTask(tab.id, groupKey, groupId);
+      } else {
+        throw coded("STATE_NOT_REACHED", "Chrome did not confirm the shared tab group.");
+      }
+    } catch (error) {
+      await releasePersonalSharedTab(tab.id).catch(() => undefined);
+      throw error;
     } finally {
       pendingMcpTabs.delete(tab.id);
     }
@@ -1827,13 +1886,16 @@ async function open(input, signal) {
       const owned = await readOwnedTabs();
       for (const [key, metadata] of Object.entries(owned)) {
         const sameTask = metadata.taskId === taskId;
-        if (!sameTask || metadata.purpose !== (input.purpose ?? targetUrl)) continue;
+        if (!sameTask || metadata.ownership !== "mcp" || metadata.localHtmlGrant ||
+            metadata.purpose !== (input.purpose ?? targetUrl)) continue;
         const chromeTabId = Number(key);
         const existing = await chrome.tabs.get(chromeTabId).catch(() => undefined);
         if (!existing) {
           delete owned[key];
           continue;
         }
+        if (Number.isInteger(metadata.mcpGroupId) && Number.isInteger(existing.groupId) &&
+            existing.groupId !== metadata.mcpGroupId) continue;
         await chrome.tabs.update(chromeTabId, { active: true });
         metadata.lastUsedAt = new Date().toISOString();
         owned[key] = metadata;
@@ -1972,8 +2034,14 @@ function describePersonalFrameCompact() {
 
 async function snapshot(input, signal, reportPhase) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
-  await requireOwnedMetadata(chromeTabId);
+  const metadata = await requireOwnedMetadata(chromeTabId, false, true);
   throwIfAborted(signal, "snapshot", false);
+  if (metadata?.localHtmlGrant) {
+    const page = await readSharedLocalHtml(chromeTabId, metadata.localHtmlGrant);
+    throwIfAborted(signal, "snapshot", false);
+    return { tabId: input.tabId, url: page.url, title: page.title.slice(0, 500),
+      content: "Local HTML — read-only observation. " + page.text, refs: [] };
+  }
   // Automatic action observations use compact snapshots. Let panels, dialogs
   // and asynchronous controls settle before capturing their new state.
   if (input.compact === true) {
@@ -3549,8 +3617,17 @@ async function wait(input, signal) {
 
 async function extract(input, signal) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
-  await requireOwnedMetadata(chromeTabId);
+  const metadata = await requireOwnedMetadata(chromeTabId, false, true);
   throwIfAborted(signal, "extract", false);
+  if (metadata?.localHtmlGrant) {
+    if (input.ref || input.selector || (input.format && input.format !== "text") ||
+        input.completion === "document-and-safe-pagination") {
+      throw coded("ACTION_BLOCKED_BY_POLICY", "Local HTML supports only main-document text observation.");
+    }
+    const page = await readSharedLocalHtml(chromeTabId, metadata.localHtmlGrant);
+    throwIfAborted(signal, "extract", false);
+    return { tabId: input.tabId, format: "text", value: page.text };
+  }
   if (input.completion === "document-and-safe-pagination") {
     return extractWithSafePagination(input, chromeTabId, signal);
   }
@@ -6521,8 +6598,14 @@ function personalBytesBase64(bytes) {
 
 async function screenshot(input, signal, reportPhase) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
-  await requireOwnedMetadata(chromeTabId);
+  const metadata = await requireOwnedMetadata(chromeTabId, false, true);
   throwIfAborted(signal, "screenshot", false);
+  const localGrant = metadata?.localHtmlGrant;
+  let localNavigated = false;
+  const observeLocalNavigation = (event) => {
+    if (event.tabId === chromeTabId && event.frameId === 0) localNavigated = true;
+  };
+  if (localGrant) chrome.webNavigation.onCommitted.addListener(observeLocalNavigation);
   const target = { tabId: chromeTabId };
   const key = String(chromeTabId);
   let attached = false;
@@ -6712,6 +6795,13 @@ async function screenshot(input, signal, reportPhase) {
       throw coded("LIMIT_EXCEEDED", "The personal browser screenshot exceeds the bounded MCP payload budget.");
     }
     throwIfAborted(signal, "screenshot", false);
+    if (localGrant) {
+      const current = await requireOwnedMetadata(chromeTabId, false, true);
+      if (localNavigated || current.localHtmlGrant?.documentId !== localGrant.documentId ||
+          current.localHtmlGrant?.url !== localGrant.url) {
+        throw coded("ACTION_BLOCKED_BY_POLICY", "The shared local HTML document changed during capture.");
+      }
+    }
     captureCompleted = true;
     return {
       tabId: input.tabId,
@@ -6728,6 +6818,7 @@ async function screenshot(input, signal, reportPhase) {
       "Personal browser screenshot requires Chrome debugger access for the MCP-owned tab.",
     );
   } finally {
+    if (localGrant) chrome.webNavigation.onCommitted.removeListener(observeLocalNavigation);
     reportPhase?.("debugger-detach");
     try {
       if (screencastStarted) {
@@ -6793,6 +6884,11 @@ async function closeTab(input) {
   if (metadata.protected || metadata.sticky) {
     throw coded("TAB_PROTECTED", "The personal browser tab is protected and cannot be closed directly.");
   }
+  const current = await chrome.tabs.get(chromeTabId);
+  if (Number.isInteger(metadata.mcpGroupId) && Number.isInteger(current.groupId) &&
+      metadata.mcpGroupId !== current.groupId) {
+    throw coded("TAB_NOT_OWNED", "The tab left its registered MCP group.");
+  }
   await finalizePersonalDialog(chromeTabId, true);
   await resetPersonalViewport(chromeTabId, undefined, false).catch(() => undefined);
   await chrome.tabs.remove(chromeTabId).catch(() => undefined);
@@ -6803,13 +6899,15 @@ async function closeTab(input) {
 async function finishTask(input) {
   const targets = await withOwnershipLock(async () => {
     const owned = await readOwnedTabs();
-    return Object.entries(owned)
+    return Promise.all(Object.entries(owned)
       .filter(([, metadata]) => !input.taskId || metadata.taskId === input.taskId)
-      .map(([key, metadata]) => ({
-        chromeTabId: Number(key),
-        tabId: metadata.tabId,
-        mcpGroupId: metadata.mcpGroupId,
-        shared: metadata.ownership === "user",
+      .map(async ([key, metadata]) => {
+        const current = await chrome.tabs.get(Number(key)).catch(() => undefined);
+        // A missed group-change event must never close a tab the user took back.
+        const detached = Number.isInteger(metadata.mcpGroupId) &&
+          (!current || (Number.isInteger(current.groupId) && current.groupId !== metadata.mcpGroupId));
+        return { chromeTabId: Number(key), tabId: metadata.tabId,
+          mcpGroupId: metadata.mcpGroupId, shared: metadata.ownership === "user" || detached };
       }));
   });
 
@@ -6973,6 +7071,7 @@ const PERSONAL_PAUSED_SUFFIX = " (em espera)";
 const PERSONAL_POPUP_SHARE_PREFIX = "shared-";
 // Tabs the extension itself is opening or regrouping: their group change is not the user's.
 const pendingMcpTabs = new Set();
+const personalSessionMapQueues = new Map();
 
 async function readSessionMap(key) {
   const value = await chrome.storage.session.get(key).catch(() => ({}));
@@ -6980,10 +7079,19 @@ async function readSessionMap(key) {
   return map && typeof map === "object" ? map : {};
 }
 
-async function changeSessionMap(key, change) {
-  const map = await readSessionMap(key);
-  change(map);
-  await chrome.storage.session.set({ [key]: map });
+function changeSessionMap(key, change) {
+  const next = (personalSessionMapQueues.get(key) ?? Promise.resolve()).then(async () => {
+    // A failed read must not overwrite the session map with an empty object.
+    const value = await chrome.storage.session.get(key);
+    const map = value?.[key] && typeof value[key] === "object" ? value[key] : {};
+    change(map);
+    await chrome.storage.session.set({ [key]: map });
+  });
+  const tail = next.then(() => undefined, () => undefined);
+  personalSessionMapQueues.set(key, tail);
+  return next.finally(() => {
+    if (personalSessionMapQueues.get(key) === tail) personalSessionMapQueues.delete(key);
+  });
 }
 
 async function rememberMcpGroup(groupId, taskId) {
@@ -6994,15 +7102,50 @@ async function rememberMcpGroup(groupId, taskId) {
 async function mcpGroupTask(groupId) {
   if (!Number.isInteger(groupId) || groupId < 0) return undefined;
   const known = (await readSessionMap(PERSONAL_GROUP_TASKS_KEY))[String(groupId)];
-  if (typeof known === "string") return known;
-  // After a worker restart the owned tabs still name their group, but only a
-  // tab that is still in it counts: Chrome reuses group ids after a restart.
+  // Recover only a consistent association backed by live registered tabs.
+  // A visual group name on its own is never authorization.
+  const candidates = new Set();
   for (const [key, metadata] of Object.entries(await readOwnedTabs())) {
-    if (metadata?.mcpGroupId !== groupId || typeof metadata.taskId !== "string") continue;
+    if (metadata?.mcpGroupId !== groupId) continue;
     const tab = await chrome.tabs.get(Number(key)).catch(() => undefined);
-    if (tab?.groupId === groupId) return metadata.taskId;
+    if (tab?.groupId !== groupId) continue;
+    if (metadata.localHtmlGrant) {
+      try { await assertLocalHtmlGrant(Number(key), metadata.localHtmlGrant, tab); } catch { continue; }
+    }
+    const owner = metadata.taskId ?? metadata.mcpGroupKey;
+    if (typeof owner === "string") candidates.add(owner);
   }
-  return undefined;
+  if (candidates.size > 1 || (candidates.size === 1 && typeof known === "string" &&
+      !candidates.has(known))) return undefined;
+  if (typeof known === "string") return known;
+  if (candidates.size !== 1) return undefined;
+  const recovered = [...candidates][0];
+  await rememberMcpGroup(groupId, recovered);
+  return recovered;
+}
+
+function isMcpVisualGroup(group) {
+  const title = group?.title;
+  return title === "MCP" || (typeof title === "string" && title.startsWith("MCP · "));
+}
+
+async function personalSharingDiagnostics(observedGroups, detachedTabCount, taskId) {
+  const groups = [...observedGroups.values()].slice(0, 100);
+  let unregisteredGroupCount = 0;
+  if (!taskId && chrome.tabGroups?.query) {
+    const liveGroups = await chrome.tabGroups.query({}).catch(() => undefined);
+    if (!Array.isArray(liveGroups)) {
+      throw coded("BROWSER_DISCONNECTED", "Chrome could not enumerate MCP groups.");
+    }
+    unregisteredGroupCount = liveGroups.filter(group => isMcpVisualGroup(group) &&
+      !observedGroups.has(group.id)).length;
+  }
+  const refusal = !taskId ? (await chrome.storage.session.get(PERSONAL_SHARE_REFUSAL_KEY)
+    .catch(() => ({})))?.[PERSONAL_SHARE_REFUSAL_KEY] : undefined;
+  const lastRefusal = refusal && ["LOCAL_FILE_ACCESS_REQUIRED", "NAVIGATION_BLOCKED", "GROUP_LIMIT", "SHARE_FAILED"].includes(refusal.code) &&
+    typeof refusal.at === "string" ? { code: refusal.code, at: refusal.at } : undefined;
+  if (!groups.length && !unregisteredGroupCount && !detachedTabCount && !lastRefusal) return undefined;
+  return { groups, unregisteredGroupCount, detachedTabCount, ...(lastRefusal ? { lastRefusal } : {}) };
 }
 
 async function forgetMcpTaskGroups(taskId) {
@@ -7049,7 +7192,7 @@ function followPersonalTabGroup(chromeTabId, groupId) {
     await changeSessionMap(PERSONAL_PENDING_SHARES_KEY, (shares) => { delete shares[String(chromeTabId)]; })
       .catch(() => undefined);
     if (groupTask) await joinPersonalTaskGroup(chromeTabId, groupTask, groupId);
-  }).catch(() => undefined);
+  }).catch(() => recordPersonalShareRefusal(chromeTabId, "SHARE_FAILED"));
 }
 
 function isPopupShareGroup(taskId) {
@@ -7062,7 +7205,7 @@ async function attachSharedTabToTask(chromeTabId, taskId, groupId) {
     const metadata = owned[String(chromeTabId)];
     if (!metadata) return;
     owned[String(chromeTabId)] = { ...metadata,
-      ...(isPopupShareGroup(taskId) ? {} : { taskId }), mcpGroupId: groupId };
+      ...(isPopupShareGroup(taskId) ? {} : { taskId }), mcpGroupId: groupId, mcpGroupKey: taskId };
     await writeOwnedTabs(owned);
   });
 }
@@ -7083,6 +7226,14 @@ async function releasePersonalGroupTab(chromeTabId, metadata) {
 async function joinPersonalTaskGroup(chromeTabId, taskId, groupId) {
   const tab = await chrome.tabs.get(chromeTabId).catch(() => undefined);
   if (!tab) return;
+  // A recovered orphan group is not evidence that existing sibling tabs
+  // were shared. Each such tab requires an explicit native share gesture.
+  if (taskId.startsWith("shared-recovered-")) return;
+  // Group events (including page-created tabs) never grant file access.
+  if (/^file:/i.test(tab.url || "")) {
+    await refusePersonalGroupShare(chromeTabId, "Use o botão do MCP na aba HTML para conceder acesso explícito.", "LOCAL_FILE_ACCESS_REQUIRED");
+    return;
+  }
   const now = new Date().toISOString();
   const httpUrl = typeof tab.url === "string" && /^https?:/u.test(tab.url) ? tab.url : undefined;
   const child = await withOwnershipLock(async () => {
@@ -7101,7 +7252,7 @@ async function joinPersonalTaskGroup(chromeTabId, taskId, groupId) {
   });
   if (child === true) return;
   if (child === undefined) {
-    await refusePersonalGroupShare(chromeTabId, "A tarefa já tem " + MAX_PERSONAL_TASK_TABS + " abas.");
+    await refusePersonalGroupShare(chromeTabId, "A tarefa já tem " + MAX_PERSONAL_TASK_TABS + " abas.", "GROUP_LIMIT");
     return;
   }
   try {
@@ -7144,7 +7295,7 @@ async function sharePersonalTabWithTask(chromeTabId, taskId, groupId) {
       tabId: PERSONAL_PREFIX + chromeTabId, ...(isPopupShareGroup(taskId) ? {} : { taskId }),
       lifecycle: "external", ownership: "user",
       purpose: "Aba compartilhada pelo usuário", reusable: false, protected: true, sticky: false,
-      mcpGroupId: groupId, createdAt: now, lastUsedAt: now, ...(url ? { requestedUrl: url } : {}),
+      mcpGroupId: groupId, mcpGroupKey: taskId, createdAt: now, lastUsedAt: now, ...(url ? { requestedUrl: url } : {}),
     };
     await writeOwnedTabs(owned);
     return true;
@@ -7168,9 +7319,24 @@ async function answerPersonalShare(chromeTabId, share) {
   await chrome.tabs.ungroup(chromeTabId).catch(() => undefined);
 }
 
-async function refusePersonalGroupShare(chromeTabId, reason) {
+async function refusePersonalGroupShare(chromeTabId, reason, code = "NAVIGATION_BLOCKED") {
   await chrome.tabs.ungroup(chromeTabId).catch(() => undefined);
-  await notifyPersonalShare(chromeTabId, "Esta aba não pode ficar no grupo do MCP", reason);
+  await recordPersonalShareRefusal(chromeTabId, code, reason);
+}
+
+const PERSONAL_SHARE_REFUSAL_KEY = "mcpV3LastShareRefusal";
+async function recordPersonalShareRefusal(chromeTabId, code, reason) {
+  const messages = {
+    LOCAL_FILE_ACCESS_REQUIRED: "Use o botão do MCP na aba HTML e autorize o acesso a arquivos nas configurações do Chrome.",
+    NAVIGATION_BLOCKED: "Endereço não permitido. Para HTML local, compartilhe explicitamente pelo botão do MCP.",
+    GROUP_LIMIT: "A tarefa atingiu seu limite de abas.",
+    SHARE_FAILED: "O Chrome não confirmou o compartilhamento. Confira o grupo e tente novamente.",
+  };
+  const safeCode = Object.hasOwn(messages, code) ? code : "SHARE_FAILED";
+  await chrome.storage.session.set({ [PERSONAL_SHARE_REFUSAL_KEY]: { code: safeCode, at: new Date().toISOString() } })
+    .catch(() => undefined);
+  if (Number.isSafeInteger(chromeTabId)) await notifyPersonalShare(chromeTabId,
+    "Compartilhamento MCP recusado", reason || messages[safeCode]);
 }
 
 // A heads-up only. The group gesture already authorizes sharing by default.
@@ -7252,6 +7418,9 @@ async function refusePausedPersonalTab(operation, input) {
     return;
   }
   const metadata = (await readOwnedTabs())[String(chromeTabId)];
+  if (metadata?.localHtmlGrant && !["snapshot", "extract", "screenshot"].includes(operation)) {
+    throw coded("ACTION_BLOCKED_BY_POLICY", "A shared local HTML document permits observation only.");
+  }
   if (metadata?.paused !== true) return;
   throw coded("ACTION_BLOCKED_BY_POLICY", "Task " + metadata.taskId +
     " is paused. Call browser_open with its taskId to resume its tabs.");
@@ -7266,7 +7435,7 @@ async function sweepPausedPersonalTasks() {
   for (const taskId of expired) if (typeof taskId === "string") await finishTask({ taskId }).catch(() => undefined);
 }
 
-async function requireOwnedMetadata(chromeTabId, forCleanup = false) {
+async function requireOwnedMetadata(chromeTabId, forCleanup = false, allowLocalObservation = false) {
   return withOwnershipLock(async () => {
     const owned = await readOwnedTabs();
     const metadata = owned[String(chromeTabId)];
@@ -7279,7 +7448,18 @@ async function requireOwnedMetadata(chromeTabId, forCleanup = false) {
     }
     // Page-initiated navigation and redirects must not turn an authorized
     // public tab into an implicit private-site grant.
-    if (!forCleanup) assertPersonalNavigationTarget(tab.url);
+    if (!forCleanup) {
+      if (Number.isInteger(metadata.mcpGroupId) && Number.isInteger(tab.groupId) &&
+          metadata.mcpGroupId !== tab.groupId) {
+        throw coded("TAB_NOT_OWNED", "The tab left its registered MCP group; share it explicitly again.");
+      }
+      if (metadata.localHtmlGrant) {
+        if (!allowLocalObservation) {
+          throw coded("ACTION_BLOCKED_BY_POLICY", "A shared local HTML document permits observation only.");
+        }
+        await assertLocalHtmlGrant(chromeTabId, metadata.localHtmlGrant, tab);
+      } else assertPersonalNavigationTarget(tab.url);
+    }
     return { ...metadata };
   });
 }
@@ -7321,12 +7501,14 @@ async function writeOwnedTabs(owned) {
 }
 
 function toBrowserTab(metadata, tab) {
-  const { mcpGroupId: _mcpGroupId, lockedUrl: _lockedUrl, generatedTaskId: _generatedTaskId,
+  const { mcpGroupId: _mcpGroupId, mcpGroupKey: _mcpGroupKey, localHtmlGrant,
+    lockedUrl: _lockedUrl, generatedTaskId: _generatedTaskId,
     pausedAt: _pausedAt, ...publicMetadata } = metadata;
   return {
     ...publicMetadata,
+    ...(localHtmlGrant ? { localHtmlReadOnly: true } : {}),
     ...(typeof tab.url === "string" &&
-      (tab.url.startsWith("http://") || tab.url.startsWith("https://"))
+      (tab.url.startsWith("http://") || tab.url.startsWith("https://") || localHtmlGrant?.url === tab.url)
       ? { url: tab.url }
       : {}),
     ...(typeof tab.title === "string" ? { title: tab.title.slice(0, 500) } : {}),
@@ -7875,6 +8057,59 @@ function extractPage(ref, selector, format, expectedUrl) {
   return { found: true, value: target.innerText || target.textContent || "" };
 }
 
+// A user gesture may authorize one local HTML document, never a directory,
+// UNC share, non-HTML file or another document in the same tab.
+function localHtmlUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "file:" || url.host || url.pathname.startsWith("//") || url.search || url.hash ||
+        /%(?:2f|5c|00)/i.test(url.pathname) ||
+        !/\\.html?$/i.test(decodeURIComponent(url.pathname))) return undefined;
+    return url.href;
+  } catch { return undefined; }
+}
+
+async function readLocalHtmlGrant(tab) {
+  const url = localHtmlUrl(tab?.url);
+  if (!url) throw coded("NAVIGATION_BLOCKED", "Only an explicitly shared local HTML document is eligible.");
+  if (!(await chrome.extension?.isAllowedFileSchemeAccess?.()) ||
+      !(await chrome.permissions?.contains?.({ origins: ["file:///*"] }))) {
+    throw coded("LOCAL_FILE_ACCESS_REQUIRED", "Enable Chrome's Allow access to file URLs for MCP V3, then share this HTML tab.");
+  }
+  const frame = await chrome.webNavigation?.getFrame?.({ tabId: tab.id, frameId: 0 }).catch(() => undefined);
+  if (!frame || frame.url !== url || typeof frame.documentId !== "string" || !frame.documentId ||
+      (frame.documentLifecycle && frame.documentLifecycle !== "active") ||
+      (tab.pendingUrl && tab.pendingUrl !== url)) {
+    throw coded("FRAME_NOT_READY", "The local HTML document is not stable; share it after loading.");
+  }
+  return { url, documentId: frame.documentId };
+}
+
+async function assertLocalHtmlGrant(chromeTabId, grant, tab) {
+  const live = tab ?? await chrome.tabs.get(chromeTabId);
+  const current = await readLocalHtmlGrant(live);
+  if (current.url !== grant.url || current.documentId !== grant.documentId) {
+    throw coded("ACTION_BLOCKED_BY_POLICY", "The shared local HTML document changed; share it again.");
+  }
+}
+
+async function readSharedLocalHtml(chromeTabId, grant) {
+  const injections = await chrome.scripting.executeScript({
+    target: { tabId: chromeTabId, documentIds: [grant.documentId] },
+    func: () => ({ url: location.href, title: document.title,
+      text: (document.body?.innerText ?? "").slice(0, 200000) }),
+  }).catch(() => undefined);
+  const injection = injections?.[0];
+  if (!injection) throw coded("FRAME_NOT_READY", "Chrome did not allow reading the shared HTML document.");
+  const current = await requireOwnedMetadata(chromeTabId, false, true);
+  if (current.localHtmlGrant?.documentId !== grant.documentId ||
+      current.localHtmlGrant?.url !== grant.url ||
+      injection?.documentId !== grant.documentId || injection?.result?.url !== grant.url) {
+    throw coded("ACTION_BLOCKED_BY_POLICY", "The shared local HTML document changed during observation.");
+  }
+  return injection.result;
+}
+
 function personalShareTarget(rawUrl) {
   // Grouping is not permission to read Chrome-internal content. Page commands
   // still call assertPersonalNavigationTarget and fail closed until navigation.
@@ -8030,6 +8265,9 @@ if (chrome.runtime.onMessage?.addListener && chrome.storage?.session) chrome.run
 chrome.tabs.onUpdated?.addListener?.((tabId, changeInfo) => {
   if (typeof changeInfo?.groupId === "number") void followPersonalTabGroup(tabId, changeInfo.groupId);
 });
+chrome.tabGroups?.onRemoved?.addListener?.(group => {
+  void changeSessionMap(PERSONAL_GROUP_TASKS_KEY, groups => { delete groups[String(group.id)]; }).catch(() => undefined);
+});
 // A tab a page opens from a grouped tab is born in that group.
 chrome.tabs.onCreated?.addListener?.((tab) => {
   if (Number.isInteger(tab?.id) && Number.isInteger(tab.groupId) && tab.groupId >= 0) {
@@ -8102,7 +8340,7 @@ setInterval(() => {
   else connect();
 }, 20000);
 // The toolbar toggles sharing of the selected tab only, without closing it.
-async function personalBrowserToolbarClick(tab) {
+async function personalBrowserToolbarClick(tab, localPermission) {
   if (!Number.isSafeInteger(tab?.id)) return false;
   return enqueueMutation("toolbar:" + tab.id, async () => {
     const metadata = (await readOwnedTabs())[String(tab.id)];
@@ -8121,7 +8359,16 @@ async function personalBrowserToolbarClick(tab) {
     }
     let sharedOrigin;
     try { sharedOrigin = new URL(assertPersonalNavigationTarget(tab.url)).origin; } catch {}
-    await personalTabSharingDispatch({ type: "mcp-tab-share", tabId: tab.id });
+    let expectedLocalHtmlUrl;
+    if (/^file:/i.test(tab.url || "")) {
+      expectedLocalHtmlUrl = localHtmlUrl(tab.url);
+      if (!expectedLocalHtmlUrl) throw coded("NAVIGATION_BLOCKED", "Only local HTML files may be shared.");
+      const granted = await localPermission;
+      if (!granted) {
+        throw coded("LOCAL_FILE_ACCESS_REQUIRED", "Chrome file access permission was not granted.");
+      }
+    }
+    await personalTabSharingDispatch({ type: "mcp-tab-share", tabId: tab.id }, expectedLocalHtmlUrl);
     const shared = (await readOwnedTabs())[String(tab.id)];
     if (shared?.ownership !== "user" || !Number.isInteger(shared.mcpGroupId)) {
       await releasePersonalSharedTab(tab.id).catch(() => undefined);
@@ -8142,7 +8389,14 @@ async function personalBrowserRevokeMenuClick(info, tab) {
   return true;
 }
 chrome.action?.onClicked?.addListener((tab) => {
-  void personalBrowserToolbarClick(tab).catch(() => undefined);
+  // Invoke Chrome's optional permission request directly in the user gesture,
+  // before any queued asynchronous work can lose transient activation.
+  const localPermission = /^file:/i.test(tab?.url || "") && localHtmlUrl(tab.url)
+    ? Promise.resolve(chrome.permissions?.request?.({ origins: ["file:///*"] })).then(Boolean, () => false)
+    : undefined;
+  void personalBrowserToolbarClick(tab, localPermission).catch(error =>
+    recordPersonalShareRefusal(tab?.id, error?.code === "LOCAL_FILE_ACCESS_REQUIRED" ? "LOCAL_FILE_ACCESS_REQUIRED" :
+      error?.code === "NAVIGATION_BLOCKED" ? "NAVIGATION_BLOCKED" : "SHARE_FAILED"));
 });
 chrome.contextMenus?.onClicked?.addListener((info, tab) => {
   void personalBrowserRevokeMenuClick(info, tab).catch(() => undefined);

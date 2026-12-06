@@ -461,7 +461,7 @@ function definitions(
       () => e.connect(assumeParsed(v)),
       (activeContext) => e.connect(assumeParsed(v), activeContext),
     )),
-    d("browser_tabs", "Lists registered task tabs without launching Chrome while idle; unknown tabs remain user-owned. Use browser_open to begin browser work. In personal Chrome, tabs the user deliberately shares with an MCP tab group appear with ownership=user (MCP never closes them), and openTabs is available only when the user explicitly enables that tab context; ask the user to share a tab before working in it.", c.browserTabsInputSchema, c.browserTabsResultSchema, true, (v, context) => callWithOptionalContext(
+    d("browser_tabs", "Lists registered task tabs without launching Chrome. Omit taskId to discover existing eligible groups across conversations; reuse the original taskId only for the same authorized objective. Unknown tabs remain user-owned. Personal Chrome sharing diagnostics distinguish unregistered groups, detached tabs and refused sharing without exposing unshared contents. Explicitly shared HTML files are read-only observations of one document, not arbitrary file access. MCP never closes user-shared tabs. openTabs requires explicit user opt-in; otherwise open your own tab when needed.", c.browserTabsInputSchema, c.browserTabsResultSchema, true, (v, context) => callWithOptionalContext(
       context,
       () => e.tabs(assumeParsed(v)),
       (activeContext) => e.tabs(assumeParsed(v), activeContext),
@@ -938,7 +938,10 @@ function summarize(name: BrowserToolName, result: Record<string, unknown>): stri
   }
   if (name === "browser_user_card") return `Newest card shown at ${String(result.shownAt ?? "never")}.`;
   if (name === "browser_user_reply") return result.accepted === true ? "Message queued for the conversation." : "Not sent.";
-  if (name === "browser_tabs") return `${Array.isArray(result.tabs) ? result.tabs.length : 0} MCP browser tab(s).`;
+  if (name === "browser_tabs") {
+    const sharing = (result as unknown as c.BrowserTabsResult).sharing;
+    return `${Array.isArray(result.tabs) ? result.tabs.length : 0} MCP browser tab(s).${sharing ? ` Registered groups: ${sharing.groups.length}; unregistered MCP groups: ${sharing.unregisteredGroupCount}; detached or revoked tabs: ${sharing.detachedTabCount}.${sharing.lastRefusal ? ` Last share refusal: ${sharing.lastRefusal.code} (${sharing.lastRefusal.at}).` : ""}` : ""}`;
+  }
   if (name === "browser_console" || name === "browser_network") {
     return `tabId=${String(result.tabId)}; characters=${typeof result.text === "string" ? result.text.length : 0}; truncated=${String(result.truncated)}`;
   }

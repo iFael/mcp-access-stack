@@ -104,6 +104,7 @@ export const browserTabSchema = z
     lockedUrl: z.url().optional(),
     viewerUrl: z.url().optional(),
     paused: z.boolean().optional(),
+    localHtmlReadOnly: z.literal(true).optional(),
   })
   .strict();
 export type BrowserTab = z.infer<typeof browserTabSchema>;
@@ -212,6 +213,21 @@ export const browserTabsResultSchema = z
     tabs: z.array(browserTabSchema).max(100),
     // The user's other tabs, read-only, present only while the user allows it.
     openTabs: z.array(browserOpenTabContextSchema).max(100).optional(),
+    // Only registered group identity/counts and sanitized refusals. No
+    // titles, URLs or tab identifiers from unshared/orphan groups.
+    sharing: z.object({
+      groups: z.array(z.object({
+        groupId: z.number().int().nonnegative(),
+        taskId: taskIdSchema.optional(),
+        tabCount: z.number().int().positive(),
+      }).strict()).max(100),
+      unregisteredGroupCount: z.number().int().nonnegative(),
+      detachedTabCount: z.number().int().nonnegative(),
+      lastRefusal: z.object({
+        code: z.enum(["LOCAL_FILE_ACCESS_REQUIRED", "NAVIGATION_BLOCKED", "GROUP_LIMIT", "SHARE_FAILED"]),
+        at: z.string().min(1).max(64),
+      }).strict().optional(),
+    }).strict().optional(),
   })
   .strict();
 export type BrowserTabsResult = z.infer<typeof browserTabsResultSchema>;
