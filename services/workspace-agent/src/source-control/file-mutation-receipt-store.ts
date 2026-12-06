@@ -24,6 +24,8 @@ import {
   parseMutationReceipt,
   reserveMutationReceipt,
   type GitReceiptInventoryDiagnostic,
+  type GitReceiptInventoryIdentityMismatch,
+  type GitReceiptInventoryResult,
   type MutationReceipt,
   type MutationReceiptIdentity,
   type MutationReceiptReservation,
@@ -247,7 +249,7 @@ const nodeFileOperations: MutationReceiptFileOperations = {
 
 export type MutationReceiptInventory =
   | { state: "absent"; count: 0 }
-  | { state: "blocked"; reason: "busy_or_inconsistent" | "inaccessible"; diagnostic?: GitReceiptInventoryDiagnostic }
+  | Extract<GitReceiptInventoryResult, { state: "blocked" }>
   | { state: "ready"; layout: "legacy" | "external"; count: number; digest: string;
       counts: Record<MutationReceipt["state"], number> };
 
@@ -257,7 +259,10 @@ const INVENTORY_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 const RECEIPT_FILE = /^[a-f0-9]{64}\.json$/u;
 
 class ReceiptInventoryBlocked extends Error {
-  constructor(readonly diagnostic: GitReceiptInventoryDiagnostic) {
+  constructor(
+    readonly diagnostic: GitReceiptInventoryDiagnostic,
+    readonly identityMismatch?: GitReceiptInventoryIdentityMismatch,
+  ) {
     super(diagnostic);
   }
 }
@@ -438,9 +443,12 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
           let receipt: MutationReceipt;
           try { receipt = parseMutationReceipt(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(content)) as unknown); }
           catch { throw new ReceiptInventoryBlocked("invalid_receipt"); }
-          if (receipt.identity.workspaceId !== this.options.workspaceId ||
-              name !== receiptDigest(receipt.identity.idempotencyKey) + ".json") {
-            throw new ReceiptInventoryBlocked("identity_mismatch");
+          const workspaceIdMismatch = receipt.identity.workspaceId !== this.options.workspaceId;
+          const filenameDigestMismatch = name !== receiptDigest(receipt.identity.idempotencyKey) + ".json";
+          if (workspaceIdMismatch || filenameDigestMismatch) {
+            throw new ReceiptInventoryBlocked("identity_mismatch", {
+              layout: mode, workspaceIdMismatch, filenameDigestMismatch,
+            });
           }
           counts[receipt.state]++;
           hashes.push(name + ":" + createHash("sha256").update(content).digest("hex"));
@@ -458,7 +466,12 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
       return { state: "ready", layout: mode, ...second };
     } catch (error) {
       if (error instanceof ReceiptInventoryBlocked) {
-        return { state: "blocked", reason: "busy_or_inconsistent", diagnostic: error.diagnostic };
+        return {
+          state: "blocked",
+          reason: "busy_or_inconsistent",
+          diagnostic: error.diagnostic,
+          ...(error.identityMismatch ? { identityMismatch: error.identityMismatch } : {}),
+        };
       }
       const errno = (error as NodeJS.ErrnoException)?.code;
       return { state: "blocked", reason: errno === "EACCES" || errno === "EPERM" || errno === "EIO" ?

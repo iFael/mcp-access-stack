@@ -1265,8 +1265,9 @@ export class LocalAgent {
         const store = this.mutationReceiptStoreFor(workspace);
         if (!(store instanceof FileMutationReceiptStore)) return { state: "unsupported" };
         const result = await store.inventory();
-        if (result.state === "blocked" && !parsed.includeDiagnostic) {
-          return { state: result.state, reason: result.reason };
+        if (result.state === "blocked" && !parsed.includeIdentityDetail) {
+          const { state, reason, diagnostic } = result;
+          return parsed.includeDiagnostic && diagnostic ? { state, reason, diagnostic } : { state, reason };
         }
         if (result.state !== "ready") return result;
         // Do not expose the local fingerprint, paths, or receipt identities.

@@ -399,6 +399,10 @@ describe("read-only mutation receipt inventory", () => {
     await store.reserve(identity());
     const dir = await receiptDirectory();
     expect(await storeFor().inventory()).toMatchObject({state:"ready",layout:"legacy",count:1});
+    expect(await storeFor("different").inventory()).toEqual({
+      state: "blocked", reason: "busy_or_inconsistent", diagnostic: "identity_mismatch",
+      identityMismatch: { layout: "legacy", workspaceIdMismatch: true, filenameDigestMismatch: false },
+    });
     expect(await readdir(dir)).toEqual([]);
     await rename(legacyDirectory(), legacyDirectory() + ".migrating");
     expect(await storeFor().inventory()).toEqual({
@@ -427,9 +431,19 @@ describe("read-only mutation receipt inventory", () => {
     expect(await readFile(file, "utf8")).toBe("{");
     await writeFile(file, original);
     expect(await store.inventory()).toMatchObject({state:"ready",count:1});
-    await writeFile(file, original.replace('"workspaceId":"repo"', '"workspaceId":"wrong"'));
+    const filename = receiptName();
+    const otherFile = path.join(dir, (filename[0] === "0" ? "1" : "0") + filename.slice(1));
+    await rename(file, otherFile);
     expect(await store.inventory()).toEqual({
       state: "blocked", reason: "busy_or_inconsistent", diagnostic: "identity_mismatch",
+      identityMismatch: { layout: "external", workspaceIdMismatch: false, filenameDigestMismatch: true },
     });
+    const inconsistent = original.replace('"workspaceId":"repo"', '"workspaceId":"wrong"');
+    await writeFile(otherFile, inconsistent);
+    expect(await store.inventory()).toEqual({
+      state: "blocked", reason: "busy_or_inconsistent", diagnostic: "identity_mismatch",
+      identityMismatch: { layout: "external", workspaceIdMismatch: true, filenameDigestMismatch: true },
+    });
+    expect(await readFile(otherFile, "utf8")).toBe(inconsistent);
   });
 });

@@ -7,6 +7,38 @@ import { FileMutationReceiptStore } from "../../src/source-control/file-mutation
 import { createFixture } from "../support/helpers.js";
 
 describe("typed workspace receipt inventory", () => {
+  it("exposes identity details only when explicitly requested", async () => {
+    const fixture = await createFixture({ profile: "full-repo-write" });
+    try {
+      const stateRoot = path.join(fixture.workspacePath, "..", "identity-state");
+      const agent = await LocalAgent.create(fixture.policyPath, { mutationReceiptStateRoot: stateRoot });
+      const executor = new InProcessWorkspaceExecutor(agent);
+      const oldWorkspace = new FileMutationReceiptStore(fixture.workspacePath, {
+        workspaceId: "fixture-legacy", stateRoot, activateExternal: false,
+      });
+      await oldWorkspace.reserve({
+        workspaceId: "fixture-legacy",
+        operation: "git_commit",
+        targetResource: "fixture-private-resource",
+        canonicalArgumentsDigest: "a".repeat(64),
+        idempotencyKey: "fixture-private-key",
+      });
+      const input = { workspaceId: "test" };
+      const blocked = { state: "blocked", reason: "busy_or_inconsistent" };
+      expect(await executor.gitReceiptInventory(input)).toEqual(blocked);
+      expect(await executor.gitReceiptInventory({ ...input, includeDiagnostic: true })).toEqual({
+        ...blocked, diagnostic: "identity_mismatch",
+      });
+      const withDetail = { ...input, includeIdentityDetail: true };
+      expect(await executor.gitReceiptInventory(withDetail)).toEqual({
+        ...blocked, diagnostic: "identity_mismatch",
+        identityMismatch: { layout: "legacy", workspaceIdMismatch: true, filenameDigestMismatch: false },
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it("isolates the selected workspace and projects only aggregate counts", async () => {
     const fixture = await createFixture({ profile: "full-repo-write" });
     try {

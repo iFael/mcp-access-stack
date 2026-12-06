@@ -634,6 +634,7 @@ const receiptInventoryCount = z.number().int().min(0).max(10_000);
 export const gitReceiptInventoryInputSchema = z.strictObject({
   workspaceId: workspaceIdSchema,
   includeDiagnostic: z.boolean().optional(),
+  includeIdentityDetail: z.boolean().optional(),
 });
 export type GitReceiptInventoryInput = z.infer<typeof gitReceiptInventoryInputSchema>;
 const receiptInventoryReason = z.enum(["busy_or_inconsistent", "inaccessible"]);
@@ -649,6 +650,13 @@ const receiptInventoryDiagnostic = z.enum([
 ]);
 export type GitReceiptInventoryDiagnostic = z.infer<typeof receiptInventoryDiagnostic>;
 const receiptInventoryLayout = z.enum(["legacy", "external"]);
+const receiptInventoryIdentityMismatch = z.strictObject({
+  layout: receiptInventoryLayout,
+  workspaceIdMismatch: z.boolean(),
+  filenameDigestMismatch: z.boolean(),
+}).refine((value) => value.workspaceIdMismatch || value.filenameDigestMismatch,
+  "At least one receipt identity check must disagree.");
+export type GitReceiptInventoryIdentityMismatch = z.infer<typeof receiptInventoryIdentityMismatch>;
 const receiptInventoryCounts = z.strictObject({
   reserved: receiptInventoryCount,
   executing: receiptInventoryCount,
@@ -662,6 +670,7 @@ export const gitReceiptInventoryResultSchema = z.discriminatedUnion("state", [
     state: z.literal("blocked"),
     reason: receiptInventoryReason,
     diagnostic: receiptInventoryDiagnostic.optional(),
+    identityMismatch: receiptInventoryIdentityMismatch.optional(),
   }),
   z.strictObject({
     state: z.literal("ready"),
@@ -671,7 +680,10 @@ export const gitReceiptInventoryResultSchema = z.discriminatedUnion("state", [
   }),
 ]).refine((value) => value.state !== "ready" ||
   Object.values(value.counts).reduce((sum, count) => sum + count, 0) === value.count,
-  "Receipt totals must match the inventory count.");
+  "Receipt totals must match the inventory count.")
+  .refine((value) => value.state !== "blocked" || value.identityMismatch === undefined ||
+    (value.diagnostic === "identity_mismatch" && value.reason === "busy_or_inconsistent"),
+    "Receipt identity details require an identity mismatch.");
 export type GitReceiptInventoryResult = z.infer<typeof gitReceiptInventoryResultSchema>;
 
 // The MCP SDK publishes output schemas with an object root. Keep the strict
@@ -680,6 +692,7 @@ export const gitReceiptInventoryMcpOutputSchema = z.strictObject({
   state: z.enum(["absent", "unsupported", "blocked", "ready"]),
   reason: receiptInventoryReason.optional(),
   diagnostic: receiptInventoryDiagnostic.optional(),
+  identityMismatch: receiptInventoryIdentityMismatch.optional(),
   layout: receiptInventoryLayout.optional(),
   count: receiptInventoryCount.optional(),
   counts: receiptInventoryCounts.optional(),
