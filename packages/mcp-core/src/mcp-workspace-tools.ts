@@ -2795,7 +2795,7 @@ export function registerWorkspaceTools(
   if (shouldInclude("git_receipt_inventory", include)) {
     server.registerTool("git_receipt_inventory", {
       title: "Count Git mutation receipts",
-      description: "Read-only aggregate receipt counts for one authorized concrete workspace. Set includeDiagnostic for a fixed reason when available. No paths, receipt contents or keys. Absent, blocked, and unsupported are not interchangeable. This observation does not reserve, migrate or fence the store.",
+      description: "Read-only aggregate receipt counts for one authorized concrete workspace. Set includeDiagnostic for a fixed reason, or includeIdentityDetail for the checks that failed on the first identity mismatch. No paths, receipt contents or keys. Absent, blocked, and unsupported are not interchangeable. This observation does not reserve, migrate or fence the store.",
       inputSchema: gitReceiptInventoryInputSchema,
       outputSchema: gitReceiptInventoryMcpOutputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

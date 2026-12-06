@@ -581,6 +581,17 @@ describe("registerWorkspaceTools", () => {
     const invalidDiagnostic = await tool.handler({ workspaceId: "ws", includeDiagnostic: true }, extra);
     expect(invalidDiagnostic.isError).toBe(true);
     expect(JSON.stringify(invalidDiagnostic)).not.toContain("fixture-sensitive");
+    const identityMismatch = { layout: "external", workspaceIdMismatch: true, filenameDigestMismatch: false };
+    const identityDiagnostic = { ...diagnostic, diagnostic: "identity_mismatch", identityMismatch };
+    const detailInput = { workspaceId: "ws", includeIdentityDetail: true };
+    Object.assign(executor, { gitReceiptInventory: async () => identityDiagnostic });
+    expect((await tool.handler(detailInput, extra)).structuredContent).toEqual(identityDiagnostic);
+    Object.assign(executor, {
+      gitReceiptInventory: async () => ({
+        ...identityDiagnostic, identityMismatch: { ...identityMismatch, workspaceIdMismatch: false },
+      }),
+    });
+    expect((await tool.handler(detailInput, extra)).isError).toBe(true);
     Object.assign(executor, {
       gitReceiptInventory: async () => ({ state: "absent", count: 0, key: "fixture-sensitive" }),
     });
