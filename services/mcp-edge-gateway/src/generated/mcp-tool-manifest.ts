@@ -736,6 +736,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                           "TAB_NOT_OWNED",
                           "TAB_PROTECTED",
                           "NAVIGATION_BLOCKED",
+                          "LOCAL_FILE_ACCESS_REQUIRED",
                           "AUTHENTICATION_REQUIRED",
                           "CAPTCHA_DETECTED",
                           "ACTION_REQUIRES_CONFIRMATION",
@@ -1278,6 +1279,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                       "TAB_NOT_OWNED",
                       "TAB_PROTECTED",
                       "NAVIGATION_BLOCKED",
+                      "LOCAL_FILE_ACCESS_REQUIRED",
                       "AUTHENTICATION_REQUIRED",
                       "CAPTCHA_DETECTED",
                       "ACTION_REQUIRES_CONFIRMATION",
@@ -1686,6 +1688,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                       "TAB_NOT_OWNED",
                       "TAB_PROTECTED",
                       "NAVIGATION_BLOCKED",
+                      "LOCAL_FILE_ACCESS_REQUIRED",
                       "AUTHENTICATION_REQUIRED",
                       "CAPTCHA_DETECTED",
                       "ACTION_REQUIRES_CONFIRMATION",
@@ -6854,6 +6857,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                       "TAB_NOT_OWNED",
                       "TAB_PROTECTED",
                       "NAVIGATION_BLOCKED",
+                      "LOCAL_FILE_ACCESS_REQUIRED",
                       "AUTHENTICATION_REQUIRED",
                       "CAPTCHA_DETECTED",
                       "ACTION_REQUIRES_CONFIRMATION",
@@ -9328,6 +9332,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                       "TAB_NOT_OWNED",
                       "TAB_PROTECTED",
                       "NAVIGATION_BLOCKED",
+                      "LOCAL_FILE_ACCESS_REQUIRED",
                       "AUTHENTICATION_REQUIRED",
                       "CAPTCHA_DETECTED",
                       "ACTION_REQUIRES_CONFIRMATION",
@@ -11820,6 +11825,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                           "TAB_NOT_OWNED",
                           "TAB_PROTECTED",
                           "NAVIGATION_BLOCKED",
+                          "LOCAL_FILE_ACCESS_REQUIRED",
                           "AUTHENTICATION_REQUIRED",
                           "CAPTCHA_DETECTED",
                           "ACTION_REQUIRES_CONFIRMATION",
@@ -19426,7 +19432,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Lists registered task tabs without launching Chrome while idle; unknown tabs remain user-owned. Use browser_open to begin browser work. In personal Chrome, tabs the user deliberately shares with an MCP tab group appear with ownership=user (MCP never closes them), and openTabs is available only when the user explicitly enables that tab context; ask the user to share a tab before working in it. Next: browser_select_tab or browser_open with a tabId.",
+    "description": "Lists registered task tabs without launching Chrome. Omit taskId to discover existing eligible groups across conversations; reuse the original taskId only for the same authorized objective. Unknown tabs remain user-owned. Personal Chrome sharing diagnostics distinguish unregistered groups, detached tabs and refused sharing without exposing unshared contents. Explicitly shared HTML files are read-only observations of one document, not arbitrary file access. MCP never closes user-shared tabs. openTabs requires explicit user opt-in; otherwise open your own tab when needed. Next: browser_select_tab or browser_open with a tabId.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -19481,6 +19487,80 @@ export const EDGE_MCP_TOOL_MANIFEST = [
           "maxItems": 100,
           "type": "array"
         },
+        "sharing": {
+          "additionalProperties": false,
+          "properties": {
+            "detachedTabCount": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "groups": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "groupId": {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "tabCount": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "taskId": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "groupId",
+                  "tabCount"
+                ],
+                "type": "object"
+              },
+              "maxItems": 100,
+              "type": "array"
+            },
+            "lastRefusal": {
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "code": {
+                  "enum": [
+                    "LOCAL_FILE_ACCESS_REQUIRED",
+                    "NAVIGATION_BLOCKED",
+                    "GROUP_LIMIT",
+                    "SHARE_FAILED"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "at"
+              ],
+              "type": "object"
+            },
+            "unregisteredGroupCount": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "groups",
+            "unregisteredGroupCount",
+            "detachedTabCount"
+          ],
+          "type": "object"
+        },
         "tabs": {
           "items": {
             "additionalProperties": false,
@@ -19500,6 +19580,10 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                   "external"
                 ],
                 "type": "string"
+              },
+              "localHtmlReadOnly": {
+                "const": true,
+                "type": "boolean"
               },
               "lockedUrl": {
                 "format": "uri",
@@ -19749,6 +19833,10 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                 "external"
               ],
               "type": "string"
+            },
+            "localHtmlReadOnly": {
+              "const": true,
+              "type": "boolean"
             },
             "lockedUrl": {
               "format": "uri",
@@ -20339,6 +20427,10 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                 "external"
               ],
               "type": "string"
+            },
+            "localHtmlReadOnly": {
+              "const": true,
+              "type": "boolean"
             },
             "lockedUrl": {
               "format": "uri",
@@ -20945,6 +21037,10 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                 "external"
               ],
               "type": "string"
+            },
+            "localHtmlReadOnly": {
+              "const": true,
+              "type": "boolean"
             },
             "lockedUrl": {
               "format": "uri",
@@ -29784,6 +29880,10 @@ export const EDGE_MCP_TOOL_MANIFEST = [
               ],
               "type": "string"
             },
+            "localHtmlReadOnly": {
+              "const": true,
+              "type": "boolean"
+            },
             "lockedUrl": {
               "format": "uri",
               "type": "string"
@@ -30056,6 +30156,10 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                 "external"
               ],
               "type": "string"
+            },
+            "localHtmlReadOnly": {
+              "const": true,
+              "type": "boolean"
             },
             "lockedUrl": {
               "format": "uri",
@@ -33732,15 +33836,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "b525e56b6e23b786b17c52c05755454b2f730adf9d24c3ece2e0ab42c7d42f7b",
-  "serverVersion": "0.4.0-catalog.cb525e56b6e23.s4bc9bae3bd04",
+  "contractRevision": "320652aded34990da8e4b0d99dd17d0e0e8c0c7af741af113dd9c76bead48445",
+  "serverVersion": "0.4.0-catalog.c320652aded34.s4bc9bae3bd04",
   "toolCount": 147,
   "toolSetRevision": "4bc9bae3bd049a696bf215430c2cbb5b672a469d5004be9116d266a0de56b032"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.cb525e56b6e23.s4bc9bae3bd04"
+  "version": "0.4.0-catalog.c320652aded34.s4bc9bae3bd04"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";
