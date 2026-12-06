@@ -7,6 +7,7 @@ import type { WorkspaceExecutor } from "../src/workspace-executor.js";
 import {
   browserFinishTaskInputSchema,
   browserTabActionInputSchema,
+  browserTabsResultSchema,
   browserDialogInputSchema,
   browserViewportInputSchema,
   browserWaitInputSchema,
@@ -608,6 +609,24 @@ describe("registerBrowserTools", () => {
     expect(Object.keys(registeredTools(server)).sort()).toEqual(
       [...BROWSER_TOOL_NAMES].sort(),
     );
+  });
+
+  it("preserves sanitized sharing diagnostics even when there are zero registered tabs", async () => {
+    const result = { tabs: [], sharing: { groups: [], unregisteredGroupCount: 1, detachedTabCount: 0,
+      lastRefusal: { code: "LOCAL_FILE_ACCESS_REQUIRED" as const, at: collectedAt } } };
+    expect(browserTabsResultSchema.parse(result)).toEqual(result);
+    expect(browserTabsResultSchema.safeParse({ ...result, sharing: {
+      ...result.sharing, lastRefusal: { ...result.sharing.lastRefusal, privatePath: "file:///private.html" },
+    } }).success).toBe(false);
+    const executor = mockExecutor();
+    executor.tabs = jest.fn(async () => result);
+    const server = new McpServer({ name: "test", version: "0.0.0" }, { capabilities: { tools: {} } });
+    registerBrowserTools(server, executor);
+    const response = await callTool(server, "browser_tabs", {});
+    expect(response.structuredContent).toEqual(result);
+    expect(response.content).toEqual(expect.arrayContaining([expect.objectContaining({
+      text: expect.stringContaining("Last share refusal: LOCAL_FILE_ACCESS_REQUIRED"),
+    })]));
   });
 
   it("keeps device/runtime routing selectors outside the Browser executor contract", async () => {

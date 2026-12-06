@@ -104,7 +104,9 @@ export class BrowserModeRouter implements BrowserExecutor {
       if (tab.taskId) this.taskModes.set(tab.taskId, "personal");
       this.personalTabIds.add(tab.tabId);
     }
-    return { tabs: [...managed.tabs, ...personal.tabs] };
+    return { tabs: [...managed.tabs, ...personal.tabs],
+      ...(personal.openTabs ? { openTabs: personal.openTabs } : {}),
+      ...(personal.sharing ? { sharing: personal.sharing } : {}) };
   }
 
   selectTab(...args: Parameters<BrowserExecutor["selectTab"]>): ReturnType<BrowserExecutor["selectTab"]> {
