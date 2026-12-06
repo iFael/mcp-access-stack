@@ -80,7 +80,7 @@ describe("personal browser extension assets", () => {
       action: { default_popup?: string; default_title: string };
       options_page: string; version: string; permissions: string[];
     };
-    expect(manifest.version).toBe("1.17.25");
+    expect(manifest.version).toBe("1.17.26");
     expect(manifest.action).not.toHaveProperty("default_popup");
     expect(manifest.action.default_title).toContain("compartilhar");
     expect(manifest.permissions).toContain("contextMenus");
@@ -5629,7 +5629,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     );
     const parsedManifest = JSON.parse(manifest) as { version: string; permissions: string[];
       content_security_policy: { extension_pages: string } };
-    expect(parsedManifest.version).toBe("1.17.25");
+    expect(parsedManifest.version).toBe("1.17.26");
     // Notification icons are data: URLs that Chrome fetches under this policy.
     expect(parsedManifest.content_security_policy.extension_pages)
       .toBe("script-src 'self'; object-src 'self'; connect-src 'self' data: ws://127.0.0.1:3361");
@@ -5726,11 +5726,13 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
       [10, { id: 10, url: "chrome://newtab/", title: "Nova guia", active: false }],
     ]);
     const context = vm.createContext({
-      URL, String, Number, Object, Array, Set, Date, Promise,
+      URL, String, Number, Object, Array, Set, Map, Date, Promise,
+      PERSONAL_NOTIFICATION_ICON: "data:,",
       chromeTabIdFrom: (id: string) => Number(id.split(":")[1]),
       throwIfAborted: () => undefined,
       waitForTabComplete: async () => undefined,
       __mcpV3LocalHtmlScopes: new Map(),
+      enqueueMutation: async (_key: string, fn: () => Promise<unknown>) => fn(),
       crypto: { randomUUID: () => "uuid-1" },
       withOwnershipLock: async (fn: () => Promise<unknown>) => fn(),
       readOwnedTabs: async () => owned,
@@ -5777,9 +5779,9 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
             if (!tab) throw new Error("No tab");
             return tab;
           },
-          query: async () => {
+          query: async (filter: { groupId?: number } = {}) => {
             if (inventoryFails) throw Error("Chrome inventory unavailable");
-            return [...openTabs.values()];
+            return [...openTabs.values()].filter(tab => filter.groupId === undefined || tab.groupId === filter.groupId);
           },
           reload: async (id: number) => {
             expect(id).toBe(11);
@@ -5936,11 +5938,27 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     await expect(requireOwned(11)).rejects.toMatchObject({ code: "LOCAL_FILE_ACCESS_REQUIRED" });
     release();
     filePermission = true;
+    // A normal user reload keeps the exact file shared; the next operation pins the new document.
     documentId = "local-document-2";
+    await expect(requireOwned(11)).resolves.toMatchObject({ localHtmlGrant: { url: localUrl, documentId } });
+    expect((await listTabs({})).tabs).toEqual([expect.objectContaining({ tabId: "personal:11", localHtmlShared: true })]);
+    const releaseReloaded = scoped(await guard("click", { tabId: "personal:11" }));
+    documentId = "local-document-3";
+    await expect(send({ tabId: 11 }, "Input.dispatchMouseEvent", { type: "mouseReleased" })).rejects.toMatchObject({ code: "ACTION_BLOCKED_BY_POLICY" });
+    releaseReloaded();
+    const follow = vm.runInContext("followPersonalTabGroup", context) as (id: number, groupId: number) => Promise<void>;
+    openTabs.set(17, { id: 17, url: "https://example.com/new", groupId: 40 });
+    await follow(17, 40);
+    expect(owned["17"]).toMatchObject({ ownership: "user", mcpGroupId: 40 });
+    expect((await listTabs({})).tabs.map(tab => tab.tabId)).toEqual(["personal:11", "personal:17"]);
+    expect(await listTabs({})).toMatchObject({ sharing: { groups: [{ groupId: 40, taskId: "shared-uuid-1", tabCount: 2 }] } });
+    openTabs.get(11)!.url = "file:///C:/other.html";
     await expect(requireOwned(11)).rejects.toMatchObject({ code: "ACTION_BLOCKED_BY_POLICY" });
-    expect((await listTabs({})).tabs).toEqual([]);
+    openTabs.get(11)!.url = localUrl;
     await expect(dispatch({ type: "mcp-tab-unshare", tabId: 11 })).resolves.toMatchObject({ shared: false });
     expect(openTabs.has(11)).toBe(true);
+    expect((await listTabs({})).tabs.map(tab => tab.tabId)).toEqual(["personal:17"]);
+    await dispatch({ type: "mcp-tab-unshare", tabId: 17 });
 
     // Explicit sharing of ONE selected tab recovers an orphan visual group,
     // without adopting its other tabs or creating another group.
@@ -5953,7 +5971,25 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     expect(owned["12"]).toMatchObject({ ownership: "user", mcpGroupId: 77 });
     expect(owned["13"]).toBeUndefined();
     expect(await listTabs({})).toMatchObject({ sharing: { groups: [{ groupId: 77, tabCount: 1 }], unregisteredGroupCount: 0 } });
+    await follow(13, 77); // stale event for a pre-existing unshared sibling
+    expect(owned["13"]).toBeUndefined();
+    // Upgrade/reconnect from an older recovered group with no exclusion snapshot.
+    session.delete("mcpV3RecoveredGroupTabs");
+    await listTabs({});
+    await follow(13, 77);
+    expect(owned["13"]).toBeUndefined();
+    openTabs.set(18, { id: 18, url: "https://example.com/added", groupId: 77 });
+    await follow(18, 77);
+    expect(owned["18"]).toMatchObject({ ownership: "user", mcpGroupId: 77 });
+    openTabs.get(13)!.groupId = -1;
+    await follow(13, -1);
+    openTabs.get(13)!.groupId = 77;
+    await follow(13, 77);
+    expect(owned["13"]).toMatchObject({ ownership: "user", mcpGroupId: 77 });
+    await dispatch({ type: "mcp-tab-unshare", tabId: 13 });
     await dispatch({ type: "mcp-tab-unshare", tabId: 12 });
+    expect(owned["18"]).toBeDefined();
+    await dispatch({ type: "mcp-tab-unshare", tabId: 18 });
 
     // An MCP-owned tab dragged out while its group event was lost is never closed.
     openTabs.set(14, { id: 14, url: "https://example.com/detached", groupId: -1 });
@@ -6782,7 +6818,7 @@ ${extractFunction(serviceWorker, "registerOpenedPersonalTab")}`, context);
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
     let owned: Record<string, Record<string, unknown>> = {
       "9": { taskId: "task-a", ownership: "mcp", mcpGroupId: 99 },
-      "10": { taskId: "task-a", ownership: "mcp", mcpGroupId: 17 },
+      "10": { mcpGroupKey: "task-a", ownership: "user", mcpGroupId: 17 },
       "11": { taskId: "task-b", ownership: "mcp", mcpGroupId: 18 },
     };
     const tabs = new Map([
@@ -7368,13 +7404,13 @@ const TASK_MESSAGE_FUNCTIONS = ["withPersonalTaskMessages", "readPersonalTaskMes
   "readPersonalTaskQuestions", "pushPersonalTaskMessages", "markPersonalTaskMessagesDelivered",
   "recordPersonalTaskQuestion", "clearPersonalTaskQuestion", "personalTaskMessageTarget", "sendPersonalTaskMessage",
   "recordPersonalExternalTaskMessage", "personalTaskInboxStatus", ...WAKE_FUNCTIONS];
-const GROUP_SUPPORT_CONSTANTS = ["PERSONAL_GROUP_TASKS_KEY", "PERSONAL_PENDING_SHARES_KEY", "PERSONAL_SHARE_REFUSAL_KEY",
+const GROUP_SUPPORT_CONSTANTS = ["PERSONAL_GROUP_TASKS_KEY", "PERSONAL_PENDING_SHARES_KEY", "PERSONAL_RECOVERED_GROUP_TABS_KEY", "PERSONAL_SHARE_REFUSAL_KEY",
   "PERSONAL_CONFIRM_DRAG_KEY", "MAX_PERSONAL_TASK_TABS", "PERSONAL_PAUSE_LIMIT_MS", "PERSONAL_PAUSED_SUFFIX",
   "PERSONAL_POPUP_SHARE_PREFIX", "pendingMcpTabs", "personalSessionMapQueues", ...TASK_MESSAGE_CONSTANTS];
 const GROUP_SUPPORT_FUNCTIONS = ["readSessionMap", "changeSessionMap", "rememberMcpGroup", "mcpGroupTask",
   "forgetMcpTaskGroups", "countPersonalTaskTabs", "enforcePersonalTaskTabLimit", "followPersonalTabGroup", "isPopupShareGroup",
   "attachSharedTabToTask", "releasePersonalGroupTab", "joinPersonalTaskGroup", "sharePersonalTabWithTask", "personalShareTarget",
-  "localHtmlUrl", "readLocalHtmlGrant", "assertLocalHtmlGrant", "guardLocalHtmlOperation", "executeOwnedPersonalScript", "reloadSharedLocalHtml",
+  "localHtmlUrl", "readLocalHtmlGrant", "assertLocalHtmlGrant", "refreshLocalHtmlGrant", "guardLocalHtmlOperation", "executeOwnedPersonalScript", "reloadSharedLocalHtml",
   "acquireLocalHtmlScope", "sendScopedPersonalCommand",
   "isMcpVisualGroup", "personalSharingDiagnostics", "recordPersonalShareRefusal",
   "readPendingPersonalShare", "answerPersonalShare", "refusePersonalGroupShare", "notifyPersonalShare", "personalDragShareNeedsConfirmation",

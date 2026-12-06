@@ -1919,7 +1919,42 @@ async function main(): Promise<void> {
       () => { throw new Error("MCP closed a tab the user shared."); },
       (error: { code?: string }) => { if (error.code !== "TAB_PROTECTED") throw error; },
     );
+    // An explicitly shared group is also a normal placement target. Exercise
+    // native Chrome group events in this disposable profile.
+    const sharedPlacement = await placement(shared.tabId);
+    const sharedGroup = listing.sharing?.groups.find(group => group.groupId === sharedPlacement.groupId);
+    if (!sharedGroup?.taskId) throw new Error("Shared group did not expose a reusable identity.");
+    const openedInSharedGroup = (await bridge.open({
+      url: `http://share-site.test:${sitePort}/?group-fixture=1`, taskId: sharedGroup.taskId,
+    })).tab.tabId;
+    const openedPlacement = await placement(openedInSharedGroup);
+    if (openedPlacement.groupId !== sharedPlacement.groupId || openedPlacement.windowId !== sharedPlacement.windowId) {
+      throw new Error("Opening a page in a shared group created a different group or window.");
+    }
+    await bridge.finishTask({ taskId: sharedGroup.taskId });
+    const addedId = await worker.evaluate(`(async () => {
+      const [tab] = await chrome.tabs.query({ url: "http://plain-site.test/*" }).then(tabs =>
+        tabs.filter(t => t.url.includes("segredo=1")));
+      if (!tab) throw new Error("User fixture tab missing");
+      await chrome.tabs.group({ tabIds: tab.id, groupId: ${sharedPlacement.groupId} });
+      return tab.id;
+    })()`) as number;
+    const addedTabId = "personal:" + addedId;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if ((await bridge.tabs({})).tabs.some(tab => tab.tabId === addedTabId && tab.ownership === "user")) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (!(await bridge.tabs({})).tabs.some(tab => tab.tabId === addedTabId && tab.ownership === "user")) {
+      throw new Error("Native Chrome group arrival did not share the new user tab.");
+    }
     await popupCall("mcp-tab-unshare");
+    if (!(await bridge.tabs({})).tabs.some(tab => tab.tabId === addedTabId) ||
+        (await placement(addedTabId)).groupId !== sharedPlacement.groupId) {
+      throw new Error("Removing the first shared tab revoked its sibling or group.");
+    }
+    await worker.evaluate(`personalTabSharingDispatch({ type: "mcp-tab-unshare", tabId: ${addedId} })`);
+    if (otherTab.isClosed()) throw new Error("Removing a shared sibling closed the user tab.");
+    report("shared group continuation", { groupId: sharedPlacement.groupId, sameGroup: true, siblingPreserved: true });
     await popupCall("mcp-tab-context", { enabled: false });
     const afterUnshare = await bridge.tabs({});
     if (afterUnshare.tabs.some((tab) => tab.tabId === shared.tabId) || afterUnshare.openTabs || userTab.isClosed()) {
