@@ -1,5 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL } from "@mcp-access-stack/edge-protocol";
+import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL } from "@mcp-access-stack/edge-protocol/receipt-origin";
 import {
   AppError,
   gitReceiptOriginProbeInputSchema,

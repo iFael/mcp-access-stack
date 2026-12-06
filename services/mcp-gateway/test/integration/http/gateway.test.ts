@@ -1,6 +1,6 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { MCP_FULL_TOOL_CATALOG_NAMES } from "@vs-code-gpt/shared";
-import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, COMPANION_RECEIPT_ORIGIN_SCOPE } from "@mcp-access-stack/edge-protocol";
+import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, COMPANION_RECEIPT_ORIGIN_SCOPE } from "@mcp-access-stack/edge-protocol/receipt-origin";
 import { createGatewayApplication } from "../../../src/app.js";
 import type { GatewayConfig } from "../../../src/config.js";
 import {
