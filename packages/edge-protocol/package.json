@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./receipt-origin": {
+      "types": "./dist/receipt-origin.d.ts",
+      "import": "./dist/receipt-origin.js"
     }
   },
   "scripts": {

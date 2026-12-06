@@ -11,8 +11,6 @@ import { isWakeDeliveryId, parseWakeEvent, WAKE_ACK_FEATURE, type WakeEvent } fr
 
 export const COMPANION_PROTOCOL_VERSION = 1 as const;
 export const COMPANION_INTERNAL_TOOL_PREFIX = "__mcp_v3_internal_" as const;
-export const COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL = `${COMPANION_INTERNAL_TOOL_PREFIX}receipt_origin` as const;
-export const COMPANION_RECEIPT_ORIGIN_SCOPE = "receipt:origin:read" as const;
 export const COMPANION_INTERNAL_BIND_REPOSITORIES_TOOL = `${COMPANION_INTERNAL_TOOL_PREFIX}bind_repositories` as const;
 export const COMPANION_INTERNAL_MATERIALIZE_REPOSITORY_TOOL = `${COMPANION_INTERNAL_TOOL_PREFIX}materialize_repository` as const;
 export const COMPANION_INTERNAL_RELOCATE_REPOSITORY_TOOL = `${COMPANION_INTERNAL_TOOL_PREFIX}relocate_repository_materialization` as const;
