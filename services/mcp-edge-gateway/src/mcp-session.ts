@@ -1697,10 +1697,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       "get_release_state", "get_background_task", "wait_background_task", "github_get_commit_checks",
       "github_wait_commit_checks_watch", "mcp_update", "release_orchestrator", "github_workflow_operation"]);
     if(principal.userId && session && invocation && typeof workspaceId==="string" &&
-      !contextExempt.has(invocation.name) &&
-      this.workspaceMemoryReads.needsRead(principal.userId,session,workspaceId)){
-      return mcpToolError(body,"MEMORY_CONTEXT_REQUIRED",
-        "Call get_workspace_context for this workspace now; read current governance and relevant context, then retry this unchanged operation. This is a technical read, not a request for user approval. The original operation was not dispatched.");
+      !contextExempt.has(invocation.name)){
+      const reason=this.workspaceMemoryReads.requiredReason(principal.userId,session,workspaceId);
+      if(reason)return mcpToolError(body,"MEMORY_CONTEXT_REQUIRED",
+        "Context receipt reason: "+reason+". Call get_workspace_context for this workspace now; read current governance and relevant context, then retry this unchanged operation. This is a technical read, not a request for user approval. The original operation was not dispatched.");
     }
     const companionResponse = await this.tryRelayCompanionMcpRequest(
       request,
@@ -1783,8 +1783,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if(!await readMcpStructuredContent(response.clone()))return response;
     const session=progressSession(body);
     const workspaceId=invocation.arguments.workspaceId;
-    const generation=session?this.workspaceMemoryReads.beginRead(principal.userId,session,workspaceId):undefined;
-    const markRead=()=>{if(session&&generation!==undefined)this.workspaceMemoryReads.markRead(principal.userId!,session,workspaceId,generation);};
+    const sequence=session?this.workspaceMemoryReads.beginRead(principal.userId,session,workspaceId):undefined;
+    const markRead=()=>{if(session&&sequence!==undefined)this.workspaceMemoryReads.markRead(principal.userId!,session,workspaceId,sequence);};
     let repositoryId:string|null=null;
     try{
       const repositories=await this.accountStore.listRepositories(principal.userId);

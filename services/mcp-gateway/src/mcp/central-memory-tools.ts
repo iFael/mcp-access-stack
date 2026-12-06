@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { withToolOperationContext, type ToolOperationContextFactory } from "@vs-code-gpt/shared";
 import { z } from "zod";
-import { LEGACY_CODEX_FILES, type CentralMemoryStore } from "../memory/central-memory.js";
+import { LEGACY_CODEX_FILES, MEMORY_CONTENT_MAX_BYTES, type CentralMemoryStore } from "../memory/central-memory.js";
 
 const repositoryId = z.string().regex(/^repo_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
 const recordId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u);
@@ -68,7 +68,7 @@ const updateInput = z.object({
   kind:z.enum(["decision","context","task","issue","note"]).optional(),
   confidence:z.enum(["user_reported","inferred"]).optional(),
   title:z.string().min(1).max(200).optional(),
-  content:z.string().min(1).max(24_000).optional(),
+  content:z.string().min(1).max(MEMORY_CONTENT_MAX_BYTES).describe("Full record content: at most 24000 UTF-8 bytes (multibyte characters count toward the byte limit).").optional(),
   evidenceRefs:z.array(z.string().max(250)).max(8).optional(),
   documents:z.array(z.object({
     surface:z.enum(["oracle","windows"]),
@@ -254,6 +254,10 @@ function memoryError(error:unknown){
   const diagnostic=error instanceof Error?error.message:"";
   const code=/^MEMORY_[A-Z_]+$/u.test(diagnostic)?diagnostic:"MEMORY_INVALID_ARGUMENT";
   const content=[{type:"text" as const,text:code}];
+  if(code==="MEMORY_CONTENT_INVALID" && error instanceof Error &&
+    typeof error.cause==="number" && Number.isSafeInteger(error.cause) && error.cause>MEMORY_CONTENT_MAX_BYTES){
+    content.push({type:"text",text:"Record content is "+error.cause+" UTF-8 bytes; maximum is "+MEMORY_CONTENT_MAX_BYTES+". No mutation was applied."});
+  }
   if(code==="MEMORY_DUPLICATE_RECORD" && error instanceof Error){
     const canonical=recordId.safeParse(error.cause);
     if(canonical.success) content.push({type:"text",text:"Existing record ID is "+canonical.data+"."});

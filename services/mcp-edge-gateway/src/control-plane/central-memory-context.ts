@@ -90,33 +90,45 @@ export function memoryContextMessage(repositoryId:string,records:unknown,governa
 // This receipt is a contextual lifecycle checkpoint, not a capability grant.
 // It is scoped to authenticated user, host session and selected workspace.
 // A cold Edge process simply requires a fresh read; no stale policy is restored.
+type MemoryReadRequirement = "receipt_missing" | "read_not_completed" | "idle_expired" | "maximum_age" | "clock_regression";
+type MemoryReadEntry = {sequence:number} | {readAt:number;lastAt:number};
+
 export class WorkspaceMemoryReads {
-  private readonly entries=new Map<string,{readAt:number;lastAt:number}>();
-  private generation=0;
+  private readonly entries=new Map<string,MemoryReadEntry>();
+  private sequence=0;
   constructor(private readonly now:()=>number=Date.now) {}
   private key(userId:string,session:string,workspaceId:string):string {
     return JSON.stringify([userId,session,workspaceId]);
   }
-  needsRead(userId:string,session:string,workspaceId:string):boolean {
+  requiredReason(userId:string,session:string,workspaceId:string):MemoryReadRequirement|null {
     const key=this.key(userId,session,workspaceId),entry=this.entries.get(key),now=this.now();
-    if(!entry||now-entry.lastAt>=30*60_000||now-entry.readAt>=2*60*60_000||now<entry.lastAt){
-      this.entries.delete(key);return true;
-    }
-    entry.lastAt=now;return false;
+    if(!entry)return "receipt_missing";
+    if("sequence" in entry)return "read_not_completed";
+    const reason=now<entry.lastAt?"clock_regression"
+      :now-entry.readAt>=2*60*60_000?"maximum_age"
+      :now-entry.lastAt>=30*60_000?"idle_expired":null;
+    if(reason){this.entries.delete(key);return reason;}
+    entry.lastAt=now;return null;
+  }
+  needsRead(userId:string,session:string,workspaceId:string):boolean {
+    return this.requiredReason(userId,session,workspaceId)!==null;
   }
   beginRead(userId:string,session:string,workspaceId:string):number {
-    this.entries.delete(this.key(userId,session,workspaceId));
-    return this.generation;
+    const key=this.key(userId,session,workspaceId);
+    const sequence=++this.sequence;
+    this.entries.delete(key);
+    this.entries.set(key,{sequence});
+    if(this.entries.size>256)this.entries.delete(this.entries.keys().next().value!);
+    return sequence;
   }
-  markRead(userId:string,session:string,workspaceId:string,generation:number):void {
-    if(generation!==this.generation)return;
-    const key=this.key(userId,session,workspaceId),now=this.now();
+  markRead(userId:string,session:string,workspaceId:string,sequence:number):void {
+    const key=this.key(userId,session,workspaceId),entry=this.entries.get(key);
+    if(!entry||!("sequence" in entry)||entry.sequence!==sequence)return;
+    const now=this.now();
     this.entries.delete(key);
     this.entries.set(key,{readAt:now,lastAt:now});
-    if(this.entries.size>256)this.entries.delete(this.entries.keys().next().value!);
   }
   invalidateUser(userId:string):void {
-    this.generation++;
     for(const key of this.entries.keys())if((JSON.parse(key) as string[])[0]===userId)this.entries.delete(key);
   }
 }
