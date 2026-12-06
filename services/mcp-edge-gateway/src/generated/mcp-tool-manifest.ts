@@ -2368,7 +2368,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Single Fluxo card for every MCP V3 job. Call action=open once per conversation (title and steps optional), or action=show with planId to recover it. Use browser_progress_update to update the existing card without remounting. Native tools contribute observed progress, including correlated runtime outcomes. For an authorized MCP release only, set operation=update_mcp, workspaceId=mcp-access-stack and action=start with exact expectedMainSha; read, confirm and resume use the same updateId and the native release ledger. Never start a second release to recover an uncertain outcome. The Edge handles plan actions; release permissions and confirmations remain unchanged. Next: Reuse the same planId; for releases reconcile the same updateId via mcp_fluxo action=read with the same operation.",
+    "description": "Single Fluxo card for every MCP V3 job. Call action=open once per conversation (title and steps optional), or action=show with planId to recover it. Use browser_progress_update to update the existing card without remounting. Native tools contribute observed progress, including correlated runtime outcomes. For an authorized MCP release only, set operation=update_mcp, workspaceId=mcp-access-stack and action=start with exact expectedMainSha; read, confirm and resume use the same updateId and the native release ledger. Never start a second release to recover an uncertain outcome. The Edge handles plan actions; release permissions and confirmations remain unchanged. After a catalog-changing release, refresh the ChatGPT MCP connection and verify actual tool discovery; an unchanged catalog does not require a refresh for that release. Next: Reuse the same planId; for releases reconcile the same updateId via mcp_fluxo action=read with the same operation.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -33705,15 +33705,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "438e45fc009713e730b2481359cde95e0def17e5b2bb7b94392a36b7273ddb12",
-  "serverVersion": "0.4.0-catalog.c438e45fc0097.s4bc9bae3bd04",
+  "contractRevision": "66b49f64c2a0390d9689aad98d9623e4c10b82cb37689fe6be11f9e9005fb74c",
+  "serverVersion": "0.4.0-catalog.c66b49f64c2a0.s4bc9bae3bd04",
   "toolCount": 147,
   "toolSetRevision": "4bc9bae3bd049a696bf215430c2cbb5b672a469d5004be9116d266a0de56b032"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.c438e45fc0097.s4bc9bae3bd04"
+  "version": "0.4.0-catalog.c66b49f64c2a0.s4bc9bae3bd04"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

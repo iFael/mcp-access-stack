@@ -194,7 +194,8 @@ describe("the autonomous MCP update on the execution node", () => {
     expect(stage.at(-1)!.link).toBe(`https://github.com/iFael/mcp-access-stack/actions/runs/${done.data.stage!.runId}`);
     const last = env.progress.at(-1)!.steps;
     expect(last[4]!.link).toBe(`https://github.com/iFael/mcp-access-stack/actions/runs/${done.data.release!.runId}`);
-    expect(last.every((step) => step.detail === undefined)).toBe(true);
+    expect(last[2]!.detail).toContain("Atualize as ferramentas no ChatGPT");
+    expect(last.filter((_, index) => index !== 2).every((step) => step.detail === undefined)).toBe(true);
     expect(env.progress.some((entry) => entry.steps[9]!.detail === "Instalando no Windows; costuma levar uns 16 min" ||
       entry.steps[9]!.detail === "Esperando o companion do Windows responder")).toBe(true);
   });
@@ -208,6 +209,7 @@ describe("the autonomous MCP update on the execution node", () => {
     expect(done.status).toBe("succeeded");
     expect(env.calls[0]).toBe("dispatch release-tag-bootstrap.yml");
     expect(env.progress.at(-1)!.steps.slice(1, 3).map((step) => step.state)).toEqual(["skipped", "skipped"]);
+    expect(env.progress.at(-1)!.steps[2]!.detail).toBeUndefined();
   });
 
   it("skips an occupied connector tag without rewriting the existing GitHub ref", async () => {

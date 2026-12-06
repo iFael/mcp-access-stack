@@ -83,6 +83,7 @@ export function createMcpControlPlane(options: EdgeMcpControlPlaneOptions): Edge
   // Cards are offered only when the active catalog's tools point at them.
   const uiResources = uiResourcesForManifest(options.manifest);
   const nextSteps = nextStepsOf(options.manifest);
+  const toolNames = new Set(options.manifest.map(tool => tool.name));
   return {
     async handle(request: Request): Promise<Response> {
       let principal: AuthenticatedEdgePrincipal;
@@ -100,7 +101,9 @@ export function createMcpControlPlane(options: EdgeMcpControlPlaneOptions): Edge
         const response = jsonRpcResult(parsed.id, {
           protocolVersion: requestedProtocolVersion,
           capabilities: {
-            tools: { listChanged: true },
+            // This public control plane serves stateless JSON responses; it
+            // does not deliver list-changed notifications across requests.
+            tools: { listChanged: false },
             ...(uiResources.length > 0 ? { resources: {} } : {}),
             experimental: {
               [MCP_TOOL_CATALOG_META_KEY]: options.catalogMetadata,
@@ -149,6 +152,17 @@ export function createMcpControlPlane(options: EdgeMcpControlPlaneOptions): Edge
         return jsonRpcResult(parsed.id, {
           contents: [{ uri: resource.uri, mimeType: resource.mimeType, text: resource.text, _meta: resource._meta }],
         });
+      }
+
+      if (parsed.method === "tools/call" && isRecord(parsed.params) &&
+          typeof parsed.params.name === "string" && !toolNames.has(parsed.params.name)) {
+        const response = jsonRpcError(parsed.id, -32602,
+          "Tool not present in the active catalog. If using a cached ChatGPT catalog, refresh the MCP connection and rediscover tools. No operation was dispatched.", {
+            code: "TOOL_NOT_IN_ACTIVE_CATALOG",
+            contractRevision: options.catalogMetadata.contractRevision,
+          });
+        attachCatalogDiagnostic(response, options);
+        return response;
       }
 
       const finish = async (response: Response): Promise<Response> => {
@@ -221,7 +235,7 @@ export function createAgentUnavailableMcpResponse(body: unknown): Response {
 }
 
 function attachCatalogDiagnostic(response: Response, options: EdgeMcpControlPlaneOptions): void {
-  const diagnostic: EdgeMcpResponseDiagnostic = {};
+  const diagnostic: EdgeMcpResponseDiagnostic = { ...responseDiagnostics.get(response) };
   const contractRevision = options.catalogMetadata.contractRevision;
   const toolSetRevision = options.catalogMetadata.toolSetRevision;
   const toolCount = options.catalogMetadata.toolCount;
