@@ -17,6 +17,11 @@ describe("personal Chrome SPA navigation", () => {
       chrome: { scripting: { executeScript: async () =>
         [{ result: { x: 30, y: 40, width: 740, height: 600 } }] } },
     });
+    const scriptStart = serviceWorker.indexOf("async function executeOwnedPersonalScript(");
+    const scriptEnd = serviceWorker.indexOf("\n}\n", scriptStart);
+    expect(scriptStart).toBeGreaterThanOrEqual(0);
+    expect(scriptEnd).toBeGreaterThan(scriptStart);
+    vm.runInContext(serviceWorker.slice(scriptStart, scriptEnd + 2), context);
     const probe = vm.runInContext(`(${serviceWorker.slice(start, end + 2)})`, context) as
       (chromeTabId: number, target: unknown, input: unknown, point: unknown,
         pixel: boolean, attached: boolean) => Promise<unknown>;
