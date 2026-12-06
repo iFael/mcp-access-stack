@@ -347,6 +347,10 @@ async function main(): Promise<void> {
       if (process.env.PERSONAL_SMOKE_PERFORMANCE_ONLY === "1" && entry.event === "browser_latency" && entry.layer === "bridge") latencyEvents.push(entry);
     },
   });
+  let context: BrowserContext | undefined;
+  let nativeProcess: ChildProcess | undefined;
+  let nativeBrowser: Browser | undefined;
+  try {
   // Test-only instrumentation in a throwaway profile: expose the exact
   // registered Chrome notification-click listener so headless CI can emulate
   // the user's choice. Never inject this into the production extension.
@@ -371,9 +375,9 @@ async function main(): Promise<void> {
         "await waitPersonalInputAcknowledgement(" + drop + ", signal, \"" + operation + "\"");
     }
     for (const operation of ["fill", "type"]) {
-      const needle = 'chrome.debugger.sendCommand(target, method, params), signal, "' + operation + '"';
+      const needle = 'sendScopedPersonalCommand(target, method, params), signal, "' + operation + '"';
       if (smokeScript.split(needle).length !== 2) throw new Error("Text lost-ack hook missing: " + operation);
-      const drop = 'chrome.debugger.sendCommand(target, method, params).then(value => ' +
+      const drop = 'sendScopedPersonalCommand(target, method, params).then(value => ' +
         'method === "Input.insertText" && globalThis.__mcpSmokeDropAck === "' + operation + '" ' +
         '? (globalThis.__mcpSmokeDropAck = undefined, new Promise(() => undefined)) : value)';
       smokeScript = smokeScript.replace(needle, drop + ', signal, "' + operation + '"');
@@ -395,15 +399,15 @@ async function main(): Promise<void> {
       'const detaching = chrome.debugger.detach(target).then(async () => { ' +
       'if (globalThis.__mcpSmokeDelayDetach) { globalThis.__mcpSmokeDelayDetach = false; ' +
       'await new Promise(resolve => setTimeout(resolve, 9000)); globalThis.__mcpSmokeLateDetachTab = target.tabId; }');
-    const dragNeedle = 'chrome.debugger.sendCommand(target, method, params), signal, "drag"';
+    const dragNeedle = 'sendScopedPersonalCommand(target, method, params), signal, "drag"';
     if (smokeScript.split(dragNeedle).length !== 2) throw new Error("Drag lost-ack hook missing.");
     smokeScript = smokeScript.replace(dragNeedle,
-      'chrome.debugger.sendCommand(target, method, params).then(value => ' +
+      'sendScopedPersonalCommand(target, method, params).then(value => ' +
       '(method === "Input.dispatchDragEvent" && params.type === "drop" && globalThis.__mcpSmokeDropAck === "drop" || ' +
       'method === "Input.dispatchMouseEvent" && params.type === "mouseReleased" && globalThis.__mcpSmokeDropAck === "release") ' +
       '? (globalThis.__mcpSmokeDropAck = undefined, new Promise(() => undefined)) : value), signal, "drag"');
     for (const [debuggee, operation] of [["target", "operation"], ["debuggee", '"frameSequence"']] as const) {
-      const call = 'chrome.debugger.sendCommand(' + debuggee + ', method, params)';
+      const call = 'sendScopedPersonalCommand(' + debuggee + ', method, params)';
       const needle = call + ', signal, ' + operation + ',';
       if (smokeScript.split(needle).length !== 2) throw new Error("Frame lost-ack hook missing: " + operation);
       const lost = call + '.then(value => (' +
@@ -412,20 +416,20 @@ async function main(): Promise<void> {
         '? (globalThis.__mcpSmokeDropAck = undefined, new Promise(() => undefined)) : value)';
       smokeScript = smokeScript.replace(needle, lost + ', signal, ' + operation + ',');
     }
-    const captureNeedle = 'const pending = chrome.debugger.sendCommand(target, method, params);';
+    const captureNeedle = 'const pending = sendScopedPersonalCommand(target, method, params);';
     if (smokeScript.split(captureNeedle).length !== 2) throw new Error("Screenshot lost-ack hook missing.");
     smokeScript = smokeScript.replace(captureNeedle,
-      'const pending = chrome.debugger.sendCommand(target, method, params).then(value => ' +
+      'const pending = sendScopedPersonalCommand(target, method, params).then(value => ' +
       'method === "Page.captureScreenshot" && globalThis.__mcpSmokeDropAck === "screenshot" ' +
       '? (globalThis.__mcpSmokeDropAck = undefined, new Promise(() => undefined)) : value);');
   }
   if (process.env.PERSONAL_SMOKE_CDP_RECOVERY_ONLY !== "1" && process.env.PERSONAL_SMOKE_FRAME_RECOVERY_ONLY !== "1") {
     // Record the native layout returned to the isolated screenshot command.
     // The debugging infobar can resize a real Windows viewport between captures.
-    const layoutNeedle = 'const pending = chrome.debugger.sendCommand(target, method, params);';
+    const layoutNeedle = 'const pending = sendScopedPersonalCommand(target, method, params);';
     if (smokeScript.split(layoutNeedle).length !== 2) throw new Error("Screenshot layout smoke hook missing.");
     smokeScript = smokeScript.replace(layoutNeedle,
-      'const pending = chrome.debugger.sendCommand(target, method, params).then(value => { ' +
+      'const pending = sendScopedPersonalCommand(target, method, params).then(value => { ' +
       'if (method === "Page.getLayoutMetrics") globalThis.__mcpSmokeCaptureLayout = { tabId: target.tabId, view: value.cssVisualViewport, content: value.cssContentSize }; return value; });');
   }
 
@@ -474,10 +478,6 @@ async function main(): Promise<void> {
     `;
   }
   await writeFile(extensionScript, smokeScript);
-  let context: BrowserContext | undefined;
-  let nativeProcess: ChildProcess | undefined;
-  let nativeBrowser: Browser | undefined;
-  try {
     const profile = path.join(root, "profile");
     const args = [
       `--disable-extensions-except=${bridge.extensionDirectory}`,
