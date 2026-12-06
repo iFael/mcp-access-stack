@@ -1,5 +1,6 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { MCP_FULL_TOOL_CATALOG_NAMES } from "@vs-code-gpt/shared";
+import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, COMPANION_RECEIPT_ORIGIN_SCOPE } from "@mcp-access-stack/edge-protocol";
 import { createGatewayApplication } from "../../../src/app.js";
 import type { GatewayConfig } from "../../../src/config.js";
 import {
@@ -114,6 +115,38 @@ describe("embedded gateway HTTP surface", () => {
       });
     } finally {
       await fixture.close();
+    }
+  });
+
+  it("allows the receipt projection only under the dedicated internal principal", async () => {
+    const deps = makeEdgeGatewayDependencies();
+    const probe = jest.fn(async () => ({ state: "no_eligible_receipt" as const }));
+    const gateway = createGatewayApplication(makeGatewayConfig(), {
+      ...deps,
+      workspaceExecutor: Object.assign(deps.workspaceExecutor!, { gitReceiptOriginProbe: probe }),
+      companionRepositoryBinder: {} as NonNullable<typeof deps.companionRepositoryBinder>,
+    });
+    const http = await listen(gateway.app);
+    try {
+      const request = {
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, arguments: { workspaceId: "fixture" } },
+      };
+      const ordinary = await postMcp(http.url, request, edgeHeaders());
+      const body = await ordinary.json() as { result?: { isError?: boolean }; error?: unknown };
+      expect(Boolean(body.result?.isError || body.error)).toBe(true);
+      expect(probe).not.toHaveBeenCalled();
+      const userId = "usr_11111111-1111-4111-8111-111111111111";
+      const principal = { subject: "receipt-origin:" + userId,
+        scopes: [COMPANION_RECEIPT_ORIGIN_SCOPE], ownerScope: "owner", userId };
+      const wrong = await postMcp(http.url, toolsListRequest(), edgeHeaders(principal));
+      expect(wrong.status).toBe(403);
+      const internal = await postMcp(http.url, request, edgeHeaders(principal));
+      expect(await internal.json()).toMatchObject({ result: { structuredContent: { state: "no_eligible_receipt" } } });
+      expect(probe).toHaveBeenCalledTimes(1);
+    } finally {
+      await gateway.close();
+      await http.close();
     }
   });
 

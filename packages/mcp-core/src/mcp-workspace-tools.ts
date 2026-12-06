@@ -32,6 +32,8 @@ import {
   gitReceiptInventoryInputSchema,
   gitReceiptInventoryResultSchema,
   gitReceiptInventoryMcpOutputSchema,
+  gitReceiptOriginInputSchema,
+  gitReceiptOriginResultSchema,
   inspectGitInputSchema,
   inspectGitResultSchema,
   listFilesInputSchema,
@@ -308,6 +310,7 @@ const BASE_WORKSPACE_TOOL_NAMES = [
   "search_files_batch",
   "inspect_workspace_git",
   "git_receipt_inventory",
+  "git_receipt_origin",
   "get_workspace_context",
   "start_background_task",
   "get_background_task",
@@ -2818,6 +2821,26 @@ export function registerWorkspaceTools(
       } catch (error) {
         return toolError(error);
       }
+    });
+  }
+
+  if (shouldInclude("git_receipt_origin", include)) {
+    server.registerTool("git_receipt_origin", {
+      title: "Verify historical Git receipt scope",
+      description: "Read-only owner-scoped evidence for the first eligible legacy receipt identity mismatch on an authorized Windows companion workspace and repository. Returns only a fixed status and reason; a positive historical scope observation is not permission to migrate, replay or change the writer. Missing or expired audit history is not proof of origin.",
+      inputSchema: gitReceiptOriginInputSchema,
+      outputSchema: gitReceiptOriginResultSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: meta,
+    }, async (_input, extra) => {
+      const authError = validateAuthentication(options, extra.authInfo);
+      if (authError) return authError;
+      // The authenticated Edge intercepts this tool. Direct host calls cannot
+      // access or substitute the account-scoped CloudAuditStore.
+      const structuredContent = gitReceiptOriginResultSchema.parse({
+        status: "unavailable", reason: "unsupported_or_unavailable",
+      });
+      return { content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent };
     });
   }
 

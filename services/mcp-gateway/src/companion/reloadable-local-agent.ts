@@ -38,6 +38,15 @@ export class ReloadableLocalAgent {
         if (property === "listWorkspaces" && this.current === null) {
           return async () => [];
         }
+        if (property === "gitReceiptOriginProbe") {
+          return async (...args: Parameters<NonNullable<WorkspaceExecutor["gitReceiptOriginProbe"]>>) => {
+            const active = this.current, generation = this.generation;
+            if (!active) return { state: "unavailable" as const };
+            const result = await active.gitReceiptOriginProbe(...args);
+            return this.current === active && this.generation === generation
+              ? result : { state: "unavailable" as const };
+          };
+        }
         if (property === "resolveWorkspaceConcurrencyKey" && this.current === null) {
           return (workspaceId: string) => `unavailable:${workspaceId}`;
         }

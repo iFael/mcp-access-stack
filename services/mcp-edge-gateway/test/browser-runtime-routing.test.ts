@@ -124,6 +124,82 @@ const RUNTIME_ID = "rt_33333333-3333-4333-8333-333333333333";
 const OLD_EPOCH = "44444444-4444-4444-8444-444444444444";
 const NEW_EPOCH = "55555555-5555-4555-8555-555555555555";
 
+describe("McpSession legacy receipt origin routing", () => {
+  it("binds the private probe to the owner device and returns only the sanitized observation", async () => {
+    const { createHash } = await import("node:crypto");
+    const { EdgeAccountStore } = await import("../src/control-plane/account-store.js");
+    const { CloudAuditStore } = await import("../src/control-plane/cloud-audit-store.js");
+    const { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, COMPANION_RECEIPT_ORIGIN_SCOPE } = await import("@mcp-access-stack/edge-protocol");
+    const storage = new MemoryStorage();
+    const accounts = new EdgeAccountStore(storage);
+    const owner = await accounts.createSingleUserIdentity("Origin owner");
+    const device = await accounts.registerDevice(owner.id, { displayName: "PC", platform: "windows" });
+    const repository = await accounts.createRepository(owner.id, "fixture", ["https://github.com/fixture/fixture.git"]);
+    const workspaceId = "fixture-current";
+    await accounts.upsertMaterialization(owner.id, device.id, {
+      repositoryId: repository.id, workspaceId, path: "C:/fixture", platform: "windows",
+    });
+    const target = "github:fixture/fixture:pulls:feature->main";
+    const digest = (parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+    const probe = {
+      state: "candidate",
+      workspaceDigest: digest(["receipt-origin-workspace-v1", "fixture-old"]),
+      operationTargetDigest: digest(["receipt-origin-operation-target-v1", "githubCreatePullRequest", target]),
+      canonicalRepository: "fixture/fixture", repositoryTarget: "matching",
+    };
+    await new CloudAuditStore(storage).append(owner.id, device.id, {
+      type: "companion-audit-batch", protocolVersion: 1, batchId: "fixture-origin", dropped: 0,
+      entries: [{ timestamp: new Date().toISOString(), operation: "githubCreatePullRequest",
+        workspaceId: "fixture-old", durationMs: 1, status: "allowed",
+        sourceControlCapability: "github.pull_request.create", targetResource: target, idempotencyOutcome: "executed" }],
+    });
+    const socket = {};
+    const session = await createSession(storage);
+    const relay = jest.fn(async (..._args: unknown[]) => Response.json({ result: { structuredContent: probe } }));
+    Object.assign(session, {
+      ensurePrimaryWorkspaceIds: async () => new Set<string>(),
+      getCompanionRouteCandidates: (userId: string) => userId === owner.id ? [{
+        target: { webSocket: socket, attachment: { platform: "windows" } },
+        deviceId: device.id, workspaceIds: [workspaceId],
+      }] : [],
+      relayAuthenticatedRequestTo: relay,
+    });
+    const router = session as unknown as {
+      tryRelayCompanionMcpRequest(request: Request, body: unknown, principal: unknown): Promise<Response>;
+    };
+    const principal = { subject: "user:fixture", scopes: ["workspaces:read"], ownerScope: "owner", userId: owner.id };
+    const call = (args: Record<string, unknown>, identity: unknown = principal) =>
+      router.tryRelayCompanionMcpRequest(new Request("https://edge.example/mcp", { method: "POST" }),
+        toolCall("git_receipt_origin", args), identity);
+    const args = { workspaceId, repositoryId: repository.id };
+    const response = await call(args);
+    expect(await response.json()).toEqual({
+      jsonrpc: "2.0", id: 1, result: {
+        content: [{ type: "text", text: JSON.stringify({ status: "verified", reason: "historical_scope_match" }) }],
+        structuredContent: { status: "verified", reason: "historical_scope_match" },
+      },
+    });
+    expect(relay).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(relay.mock.calls[0]![1] as string).params).toEqual({
+      name: COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, arguments: { workspaceId },
+    });
+    expect(relay.mock.calls[0]![2]).toEqual({
+      subject: "receipt-origin:" + owner.id, scopes: [COMPANION_RECEIPT_ORIGIN_SCOPE],
+      ownerScope: "owner", userId: owner.id,
+    });
+    expect(relay.mock.calls[0]![3]).toBe(socket);
+    expect(await errorText(await call(args, { ...principal, userId: USER_ID }))).toContain("PERMISSION_DENIED");
+    expect(await errorText(await call({ ...args, workspaceDigest: probe.workspaceDigest }))).toContain("INVALID_ARGUMENT");
+    expect(relay).toHaveBeenCalledTimes(1);
+    relay.mockImplementationOnce(async () => {
+      await accounts.revokeDevice(owner.id, device.id);
+      return Response.json({ result: { structuredContent: probe } });
+    });
+    const revoked = await call(args);
+    expect(await revoked.json()).toMatchObject({ result: { structuredContent: { status: "insufficient", reason: "scope_unresolved" } } });
+  });
+});
+
 describe("McpSession companion registration isolation", () => {
 
   it("acknowledges cloud audit only after authenticated storage and never writes to another owner", async () => {

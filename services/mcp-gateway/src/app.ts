@@ -20,7 +20,7 @@ import type { Logger } from "pino";
 import type { GatewayConfig } from "./config.js";
 import type { CredentialHandoff } from "@vs-code-gpt/local-agent";
 import { credentialHandoffHandler, requireCredentialInputPrincipal } from "./http/credential-handoff.js";
-import { CREDENTIAL_SERVICE_MAX_WIRE } from "@mcp-access-stack/edge-protocol";
+import { CREDENTIAL_SERVICE_MAX_WIRE, COMPANION_RECEIPT_ORIGIN_SCOPE, COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL } from "@mcp-access-stack/edge-protocol";
 import type { CentralMemoryStore } from "./memory/central-memory.js";
 import { BrowserWorkerClient } from "./browser/client.js";
 import { createLogger } from "./logger.js";
@@ -278,6 +278,21 @@ export function createGatewayApplication(
 
     const requestAbort = bindMcpHttpRequestAbort(request, response);
     const authenticatedUserId = request.auth?.extra?.userId;
+    // The private projection is not callable with the ordinary owner token.
+    // Only the Edge's dedicated trusted relay principal may register it.
+    const internalReceiptOrigin = typeof authenticatedUserId === "string" &&
+      request.auth?.token === "edge-trusted" &&
+      request.auth.extra?.ownerScope === "owner" &&
+      request.auth.extra.subject === "receipt-origin:" + authenticatedUserId &&
+      request.auth.scopes.length === 1 &&
+      request.auth.scopes[0] === COMPANION_RECEIPT_ORIGIN_SCOPE;
+    if (internalReceiptOrigin && (request.body?.method !== "tools/call" ||
+        request.body?.params?.name !== COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL)) {
+      releasePendingRegistrations();
+      requestAbort.release();
+      response.status(403).json({ error: "receipt_origin_scope_forbidden" });
+      return;
+    }
     const operationContextFactory = createGatewayOperationContextFactory({
       registry: operationRegistry,
       principalKey,
@@ -317,6 +332,8 @@ export function createGatewayApplication(
       sourceControlExecutor,
       ...(dependencies.memoryStore === undefined ? {} : { memoryStore:dependencies.memoryStore }),
       ...(typeof authenticatedUserId === "string" ? { memoryUserId:authenticatedUserId } : {}),
+      ...(internalReceiptOrigin && typeof authenticatedUserId === "string"
+        ? { internalReceiptOriginUserId: authenticatedUserId } : {}),
       ...(dependencies.policyAdmin === undefined ? {} : { policyAdmin: dependencies.policyAdmin }),
       ...(dependencies.worktreePolicyAdmin === undefined ? {} : { worktreePolicyAdmin: dependencies.worktreePolicyAdmin }),
       ...(dependencies.dependencyInstallPolicyAdmin === undefined ? {} : { dependencyInstallPolicyAdmin: dependencies.dependencyInstallPolicyAdmin }),
