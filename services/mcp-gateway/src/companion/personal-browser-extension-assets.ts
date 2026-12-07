@@ -104,7 +104,7 @@ export function buildPersonalBrowserExtensionAssets(
     // File access is optional and requested only by an explicit toolbar gesture.
     optional_host_permissions: ["file:///*"],
     background: { service_worker: "service-worker.js" },
-    action: { default_title: "MCP V3 — compartilhar aba e permitir consultas e JavaScript neste site (pode ler e alterar dados); clicar novamente revoga" },
+    action: { default_title: "MCP V3 — compartilhar aba e permitir consultas e JavaScript neste site; clicar novamente revoga" },
     options_page: "secret-provision.html",
     commands: { "fill-mcp-preparation-secret": { suggested_key: { default: "Ctrl+Shift+8" }, description: "Fill the focused MCP prepare-secret field without showing its value" } },
     // Chrome fetches a notification's data: icon under this policy; without
@@ -1179,6 +1179,36 @@ async function setPersonalSharedBadge(chromeTabId, shared) {
     .catch(() => undefined);
   await Promise.resolve(chrome.action?.setBadgeText?.({ tabId: chromeTabId, text: shared ? "MCP" : "" }))
     .catch(() => undefined);
+}
+
+// Chrome resets tab-specific action state on navigation. Restore presentation
+// from the current grant, not from the group title or a stale event. This does
+// not grant access or rebind document identity; dispatch retains its fences.
+async function refreshPersonalToolbarBadge(chromeTabId) {
+  await withOwnershipLock(async () => {
+    const metadata = (await readOwnedTabs())[String(chromeTabId)];
+    if (!metadata) return; // preserve global notices and unrelated/pending tabs
+    const tab = await chrome.tabs.get(chromeTabId).catch(() => undefined);
+    let valid = Boolean(tab && Number.isInteger(metadata.mcpGroupId) &&
+      tab.groupId === metadata.mcpGroupId);
+    if (valid) {
+      try {
+        if (metadata.localHtmlGrant) {
+          const current = await readLocalHtmlGrant(tab);
+          valid = metadata.ownership === "user" && current.url === metadata.localHtmlGrant.url;
+        } else personalShareTarget(tab.url);
+      } catch { valid = false; }
+    }
+    const handoff = valid ? await readPersonalHandoff(chromeTabId) : undefined;
+    if (handoff && !handoff.done) {
+      await Promise.resolve(chrome.action?.setBadgeBackgroundColor?.({ tabId: chromeTabId, color: "#d97706" }))
+        .catch(() => undefined);
+      await Promise.resolve(chrome.action?.setBadgeText?.({ tabId: chromeTabId, text: "VOCÊ" }))
+        .catch(() => undefined);
+    } else {
+      await setPersonalSharedBadge(chromeTabId, valid && metadata.ownership === "user");
+    }
+  });
 }
 
 const PERSONAL_HANDOFF_PREFIX = "mcpV3PersonalHandoff:";
@@ -8453,6 +8483,10 @@ if (chrome.runtime.onMessage?.addListener && chrome.storage?.session) chrome.run
 
 chrome.tabs.onUpdated?.addListener?.((tabId, changeInfo) => {
   if (typeof changeInfo?.groupId === "number") void followPersonalTabGroup(tabId, changeInfo.groupId);
+  if (changeInfo?.status === "complete") void refreshPersonalToolbarBadge(tabId).catch(() => undefined);
+});
+chrome.tabs.onActivated?.addListener?.(({ tabId }) => {
+  void refreshPersonalToolbarBadge(tabId).catch(() => undefined);
 });
 chrome.tabGroups?.onRemoved?.addListener?.(group => {
   void changeSessionMap(PERSONAL_GROUP_TASKS_KEY, groups => { delete groups[String(group.id)]; }).catch(() => undefined);
