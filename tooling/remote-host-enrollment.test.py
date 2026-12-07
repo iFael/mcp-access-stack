@@ -40,6 +40,52 @@ def request(phase="prepare", operation_id=ID, target="primary", peer=key(b"y")):
     return value
 
 class Tests(unittest.TestCase):
+
+    def receipt_rehearsal_request(self, phase="issue_receipt_rehearsal_approval"):
+        return {"phase": phase, "target": "primary", "operationId": ID,
+                "ownerId": "usr_" + ID, "repositoryId": "repo_" + ID,
+                "materializationId": "mat_" + ID}
+
+    def test_receipt_rehearsal_rejects_paths_auxiliary_targets_and_invalid_scope(self):
+        req = self.receipt_rehearsal_request()
+        self.assertEqual(enrollment.validate(req), req)
+        for bad in ({**req, "stateRoot": "/tmp"}, {**req, "target": "auxiliary"},
+                    {**req, "repositoryId": "repo_other"}, {**req, "operationId": "../escape"}):
+            with self.assertRaises(ValueError):
+                enrollment.validate(bad)
+
+    def test_receipt_rehearsal_approval_is_readable_only_by_the_runtime_group_and_never_renewed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            approvals = root / "approvals"
+            subject = enrollment.Enrollment(root)
+            subject.save({"operationId": enrollment.INVENTORY_ID, "target": "primary", "status": "active",
+                          "publicKey": key(b"x"), "peerKeySha256": hashlib.sha256(key(b"y").encode()).hexdigest()})
+            req = self.receipt_rehearsal_request()
+            inspect = self.receipt_rehearsal_request("inspect_receipt_rehearsal_approval")
+            with patch.object(enrollment, "REHEARSAL_APPROVALS", approvals), \
+                 patch.object(enrollment, "trusted_directory", side_effect=lambda path, create=False: path.mkdir(exist_ok=True) if create else None), \
+                 patch.object(enrollment, "trusted_bytes", side_effect=lambda path, limit=0: path.read_bytes()), \
+                 patch.object(enrollment.pwd, "getpwnam", return_value=SimpleNamespace(pw_gid=os.getgid())), \
+                 patch.object(enrollment.os, "fchown"), patch.object(enrollment.time, "time", return_value=1000) as now:
+                self.assertEqual(subject.receipt_rehearsal_approval(inspect)["status"], "not_found")
+                self.assertFalse(approvals.exists())
+                self.assertEqual(subject.receipt_rehearsal_approval(req)["status"], "authorized")
+                approval = approvals / (ID + ".json")
+                before = approval.read_bytes()
+                self.assertEqual(stat.S_IMODE(approval.stat().st_mode), 0o640)
+                expected = {"operationId": ID, "workspaceId": "mcp-access-stack", "hostId": "mcp-access-stack",
+                            "workspaceRoot": "/srv/mcp-access-stack", "stateRoot": "/var/lib/mcp-access-stack",
+                            "ownerId": "usr_" + ID, "repositoryId": "repo_" + ID, "materializationId": "mat_" + ID,
+                            "issuedAtMs": 1000000, "expiresAtMs": 2800000}
+                self.assertEqual(json.loads(before), expected)
+                self.assertEqual(subject.receipt_rehearsal_approval(inspect)["status"], "authorized")
+                self.assertEqual(subject.receipt_rehearsal_approval({**req, "materializationId": "mat_" + OTHER})["status"],
+                                 "operation_conflict")
+                now.return_value = 2800
+                self.assertEqual(subject.receipt_rehearsal_approval(req)["status"], "blocked")
+                self.assertEqual(approval.read_bytes(), before)
+
     def test_exact_release_payloads_and_target(self):
         self.assertEqual(enrollment.validate(request()), request())
         for bad in ({**request(), "command": "id"}, {**request(), "path": "/tmp"},
