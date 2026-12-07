@@ -85,13 +85,13 @@ export function describeMigrationBatch(records) {
   return {count:items.length,digest:hash(JSON.stringify(items)),items};
 }
 
-function openStagingTable(db, appId) {
-  db.exec("BEGIN IMMEDIATE");
+function openStagingTable(db, appId, readOnly = false) {
+  db.exec(readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
   try {
     const id=db.prepare("PRAGMA application_id").get().application_id;
     const version=db.prepare("PRAGMA user_version").get().user_version;
     const objects=db.prepare("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
-    if (id===0 && version===0 && objects.length===0) {
+    if (!readOnly && id===0 && version===0 && objects.length===0) {
       db.exec(`CREATE TABLE migration_shadow (key TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL) STRICT;
         PRAGMA application_id = ${appId}; PRAGMA user_version = 1;`);
     } else if (id!==appId || version!==1 || objects.length!==1 || objects[0].type!=="table" || objects[0].name!=="migration_shadow") {
@@ -170,14 +170,14 @@ export function openMigrationStaging(db) {
  * The caller supplies a trusted binding and inventory manifest. This database
  * stores receipt bytes privately and does not acquire any writer authority.
  */
-export function openGitReceiptStaging(db, binding) {
+export function openGitReceiptStaging(db, binding, { readOnly = false } = {}) {
   const scope = [binding?.source, binding?.ownerId, binding?.repositoryId, binding?.materializationId,
     binding?.hostId, binding?.workspaceId];
   if (!["oracle", "windows"].includes(scope[0]) ||
       !scope.every(id => typeof id === "string" && TOKEN.test(id))) {
     invalid("GIT_RECEIPT_INVALID_BINDING");
   }
-  const table = openStagingTable(db, 0x4d435047); // MCPG, separate from update journals.
+  const table = openStagingTable(db, 0x4d435047, readOnly); // MCPG, separate from update journals.
   const workspaceId = scope[5];
   const maxFiles = 10_000;
   const maxFileBytes = 512 * 1024;
@@ -255,6 +255,7 @@ export function openGitReceiptStaging(db, binding) {
   }
 
   function importSnapshot(snapshot, manifest) {
+    if (readOnly) invalid("MIGRATION_STAGING_READ_ONLY");
     if (!snapshot || !Array.isArray(snapshot.files) || snapshot.files.length > maxFiles) {
       invalid("GIT_RECEIPT_INVALID_SNAPSHOT");
     }

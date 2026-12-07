@@ -79,12 +79,12 @@ function sameFile(a:FileStat,b:FileStat):boolean{
     a.mode===b.mode && a.mtimeMs===b.mtimeMs && a.ctimeMs===b.ctimeMs;
 }
 
-/** Host-owned root approval directory, separate from the writer's ledger and
- * volume. A missing/removed file is revoked immediately on the next read. */
-export function createOracleApprovalFileReader(
+/** Read an operation-named JSON file from a host-owned root approval directory.
+ * Consumers use separate directories and independently validate purpose and scope. */
+export function createOracleProtectedApprovalReader(
   directory:string,
   io:OracleApprovalFileIO=filesystem,
-):OracleHostApprovalReader{
+):(operationId:string)=>Promise<unknown>{
   if(!isAbsolute(directory) || resolve(directory)!==directory || dirname(directory)===directory)
     throw new Error("ORACLE_CONTROL_APPROVAL_DIRECTORY_INVALID");
   const directories:string[]=[];
@@ -107,10 +107,19 @@ export function createOracleApprovalFileReader(
         if(bytesRead!==before.size || !sameFile(before,await file.stat()) ||
           !sameFile(before,await io.lstat(path)))return undefined;
         const json=new TextDecoder("utf-8",{fatal:true}).decode(buffer.subarray(0,bytesRead));
-        return parseApproval(JSON.parse(json) as unknown,operationId);
+        return JSON.parse(json) as unknown;
       }finally{await file.close();}
     }catch{
       return undefined;
     }
   };
+}
+
+/** A missing/removed approval file is revoked immediately on the next read. */
+export function createOracleApprovalFileReader(
+  directory:string,
+  io:OracleApprovalFileIO=filesystem,
+):OracleHostApprovalReader{
+  const read=createOracleProtectedApprovalReader(directory,io);
+  return async operationId=>parseApproval(await read(operationId),operationId);
 }
