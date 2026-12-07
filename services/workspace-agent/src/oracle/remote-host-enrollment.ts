@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, open, readFile, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { remoteHostEnrollmentInputSchema, remoteHostEnrollmentResultSchema, type RemoteHostEnrollmentInput, type RemoteHostEnrollmentResult } from "@vs-code-gpt/shared";
+import { receiptRehearsalApprovalScopeSchema, remoteHostEnrollmentInputSchema, remoteHostEnrollmentResultSchema, type RemoteHostEnrollmentInput, type RemoteHostEnrollmentResult } from "@vs-code-gpt/shared";
 
 const HOSTS = { primary: "168.75.104.15", auxiliary: "163.176.102.65" } as const;
 type Target = keyof typeof HOSTS;
@@ -32,7 +32,7 @@ const CREDENTIAL_PINS = {
     "services/mcp-gateway/dist/credentials/qualification-runtime.js": "0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3",
 } as const;
 const PINS = {
-  [CAPSULE]: "8fabe1eff0f31d8b9c80c522aa72983cc762e944669a85d3aaa95ab8868c64e7",
+  [CAPSULE]: "9b4fb12874527b296ce3b3bdbabfd5bf1a23ef4824c22c6cdf5209f203b1383a",
   "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "a75f23973ef5755a616f80f289f25d0ce463bb8c4e0e645e95abd27ac999559f",
   "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
   "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
@@ -91,15 +91,22 @@ type ConsentStatus = "authorized" | "blocked" | "busy" | "operation_conflict" | 
 const operationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const pendingConsent = new Set<string>();
 
+type RehearsalBinding = ReturnType<typeof receiptRehearsalApprovalScopeSchema.parse> & { operationId: string };
+type RehearsalPhase = "inspect_receipt_rehearsal_approval" | "issue_receipt_rehearsal_approval";
+type RehearsalStatus = Exclude<SwapGrantStatus, "granted"> | "authorized";
+type EnrollmentScope = "inventory" | "swap" | "credentials" | "node-repair" | `receipt-rehearsal-${string}`;
+
 // A durable binding is not a lock on the dialog. Publish complete markers
 // atomically; an interrupted write must never create a false approval.
-export function enrollmentMarkers(state: string, scope: "inventory" | "swap" | "credentials" | "node-repair" = "inventory") {
+export function enrollmentMarkers(state: string, scope: EnrollmentScope = "inventory") {
   const marker = (name: string) => join(state, "remote-host-enrollment-" + (scope === "inventory" ? "" : scope + "-") + name + ".json");
-  async function read(name: string): Promise<string | undefined> {
+  async function read(name: string, maxAgeMs?: number): Promise<string | undefined> {
     const path = marker(name);
     try {
       const info = await lstat(path);
       if (!info.isFile() || info.isSymbolicLink() || info.size > 128) throw new Error("invalid_marker");
+      const age = Date.now() - info.mtimeMs;
+      if (maxAgeMs !== undefined && (age < 0 || age >= maxAgeMs)) return undefined;
       const raw = await readFile(path, "utf8");
       const value = JSON.parse(raw);
       if (!value || typeof value.operationId !== "string" || !operationIdPattern.test(value.operationId) ||
@@ -122,8 +129,8 @@ export function enrollmentMarkers(state: string, scope: "inventory" | "swap" | "
       catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
     } finally { await unlink(stage); }
   }
-  async function approval(): Promise<string | undefined> {
-    const approved = await read("approval");
+  async function approval(maxAgeMs?: number): Promise<string | undefined> {
+    const approved = await read("approval", maxAgeMs);
     if (approved && await read("consent-request") !== approved) throw new Error("unbound_approval");
     return approved;
   }
@@ -131,7 +138,7 @@ export function enrollmentMarkers(state: string, scope: "inventory" | "swap" | "
 }
 
 export async function requestEnrollmentConsent(
-  state: string, operationId: string, prompt: () => Promise<number | null>, signal?: AbortSignal, scope: "inventory" | "swap" | "credentials" | "node-repair" = "inventory",
+  state: string, operationId: string, prompt: () => Promise<number | null>, signal?: AbortSignal, scope: EnrollmentScope = "inventory",
 ): Promise<ConsentStatus> {
   if (pendingConsent.has(state)) return "busy";
   pendingConsent.add(state);
@@ -156,6 +163,9 @@ export async function requestEnrollmentConsent(
 }
 
 interface EnrollmentContext {
+  inspectReceiptRehearsal?(binding: RehearsalBinding, signal?: AbortSignal): Promise<RehearsalStatus>;
+  receiptRehearsalDispatched?(binding: RehearsalBinding): Promise<boolean>;
+  authorizeReceiptRehearsal?(binding: RehearsalBinding, signal?: AbortSignal): Promise<RehearsalStatus | ConsentStatus>;
   approval(): Promise<string | undefined>;
   reserve(name: string, operationId: string): Promise<boolean>;
   approve(operationId: string, signal?: AbortSignal): Promise<ConsentStatus>;
@@ -222,7 +232,33 @@ async function prepareContext(): Promise<EnrollmentContext> {
     if (result.code !== 0) throw new Error("remote_outcome_unknown");
     return result.stdout;
   }
+  const rehearsalScope = (binding: RehearsalBinding): EnrollmentScope =>
+    "receipt-rehearsal-" + digest(JSON.stringify(binding)) as EnrollmentScope;
+  const rehearsalMarkers = (binding: RehearsalBinding) => enrollmentMarkers(state, rehearsalScope(binding));
+  async function rehearsalRequest(phase: RehearsalPhase, binding: RehearsalBinding, signal?: AbortSignal): Promise<RehearsalStatus> {
+    const payload = JSON.stringify({ ...binding, target: "primary", phase });
+    const receipt = JSON.parse(await exchange("primary", payload, signal));
+    if (!receipt || Object.keys(receipt).length !== 3 || receipt.operationId !== binding.operationId ||
+        receipt.target !== "primary" ||
+        !["not_found", "authorized", "blocked", "busy", "operation_conflict", "outcome_unknown"].includes(receipt.status))
+      throw new Error("receipt_rehearsal_approval_binding");
+    return receipt.status;
+  }
+
   return {
+    inspectReceiptRehearsal: (binding, signal) => rehearsalRequest("inspect_receipt_rehearsal_approval", binding, signal),
+    receiptRehearsalDispatched: async binding => (await rehearsalMarkers(binding).read("dispatch")) === binding.operationId,
+    async authorizeReceiptRehearsal(binding, signal) {
+      const consent = await requestEnrollmentConsent(state, binding.operationId, async () => {
+        const result = await run(broker, ["--mode", "approve-host-receipt-rehearsal", "--operation-id", binding.operationId], "", signal, 120000);
+        return result.code;
+      }, signal, rehearsalScope(binding));
+      if (consent !== "authorized") return consent;
+      const markers = rehearsalMarkers(binding);
+      if (signal?.aborted || await markers.approval(120000) !== binding.operationId) return "blocked";
+      if (!await markers.reserve("dispatch", binding.operationId)) return "outcome_unknown";
+      return rehearsalRequest("issue_receipt_rehearsal_approval", binding, signal);
+    },
     credentialApproval: credentialMarkers.approval,
     credentialDispatched: () => credentialMarkers.read("dispatch"),
     approveCredentials: (operationId, signal) => requestEnrollmentConsent(state, operationId, async () => {
@@ -334,7 +370,8 @@ export class RemoteHostEnrollmentService {
 
   async execute(raw: RemoteHostEnrollmentInput, signal?: AbortSignal): Promise<RemoteHostEnrollmentResult> {
     const input = remoteHostEnrollmentInputSchema.parse(raw);
-    const { action, ...binding } = input;
+    const { action, workspaceId, operationId } = input;
+    const binding = { workspaceId, operationId };
     const result = (status: RemoteHostEnrollmentResult["status"], states?: Partial<Record<Target, HostStatus>>): RemoteHostEnrollmentResult =>
       ({ ...binding, status, ...states });
     if ((this.deps.platform ?? process.platform) !== "win32" || signal?.aborted) return result("unavailable");
@@ -344,6 +381,16 @@ export class RemoteHostEnrollmentService {
       if (["provision_credentials", "status_credential_key", "activate_credentials"].includes(action)) return result("blocked");
       const ctx = await (this.deps.context ?? prepareContext)();
       const approved = await ctx.approval();
+      if (action === "inspect_receipt_rehearsal_approval" || action === "authorize_receipt_rehearsal") {
+        if (approved !== INVENTORY_ID || !ctx.inspectReceiptRehearsal ||
+            !ctx.receiptRehearsalDispatched || !ctx.authorizeReceiptRehearsal) return result("blocked");
+        const scope = { operationId, ...receiptRehearsalApprovalScopeSchema.parse(input) };
+        const observed = await ctx.inspectReceiptRehearsal(scope, signal);
+        if (observed !== "not_found") return result(observed);
+        if (await ctx.receiptRehearsalDispatched(scope)) return result("outcome_unknown");
+        if (action === "inspect_receipt_rehearsal_approval") return result(observed);
+        return result(await ctx.authorizeReceiptRehearsal(scope, signal));
+      }
       if (action.endsWith("_credentials")) {
         if (approved !== INVENTORY_ID || !ctx.credentialApproval || !ctx.credentialDispatched ||
             !ctx.approveCredentials || !ctx.credentialRequest) return result("blocked");

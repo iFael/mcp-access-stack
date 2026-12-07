@@ -4744,7 +4744,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Owner-only independent Windows companion enrollment with fixed pinned artifacts and owner SSH identity. Inventory preserves its operation ID; auxiliary swap grant uses original ID f66b469e-efcc-4c7b-831a-7c1975c711f3 after OCI reconciliation. Credential actions inspect_credentials, authorize_credentials, bootstrap_credentials, status_credentials, diagnose_credentials, provision_credentials, status_credential_key and activate_credentials bind one primary-host synthetic qualification operation. diagnose_credentials is owner-consented read-only host preflight, returning fixed diagnostic codes without reading key contents; a pass does not establish systemd sandbox readiness or resolve a historical failure. The fixed Node ownership repair uses separate local consent via authorize_node_repair_credentials, one repair_node_credentials dispatch, and read-only status_node_repair_credentials with the same original credential operation ID. It verifies the official pinned distribution and exact existing tree, atomically exchanges it, and retains the old tree. Do not repeat an uncertain repair. Root generates the HMAC, Edge receives only an encrypted enrollment receipt through the authenticated companion, and activation requires a signed service probe. Install/start via oracle_credential_service_provision after key provisioning. Never supply secrets, keys, arbitrary commands, paths or targets; never redispatch uncertain mutations. Next: Inventory: authorize, prepare, activate auxiliary then primary. Swap: reconcile OCI before grant. Credentials: authorize, bootstrap, provision, install/start via oracle_credential_service_provision, activate.",
+    "description": "Owner-only independent Windows companion enrollment with fixed pinned artifacts and owner SSH identity. Inventory preserves its operation ID; auxiliary swap grant uses original ID f66b469e-efcc-4c7b-831a-7c1975c711f3 after OCI reconciliation. Credential actions inspect_credentials, authorize_credentials, bootstrap_credentials, status_credentials, diagnose_credentials, provision_credentials, status_credential_key and activate_credentials bind one primary-host synthetic qualification operation. diagnose_credentials is owner-consented read-only host preflight, returning fixed diagnostic codes without reading key contents; a pass does not establish systemd sandbox readiness or resolve a historical failure. The fixed Node ownership repair uses separate local consent via authorize_node_repair_credentials, one repair_node_credentials dispatch, and read-only status_node_repair_credentials with the same original credential operation ID. It verifies the official pinned distribution and exact existing tree, atomically exchanges it, and retains the old tree. Do not repeat an uncertain repair. Root generates the HMAC, Edge receives only an encrypted enrollment receipt through the authenticated companion, and activation requires a signed service probe. Install/start via oracle_credential_service_provision after key provisioning. For a private Oracle Git receipt rehearsal, inspect_receipt_rehearsal_approval checks the protected approval for the exact owner, repository and registered Oracle materialization. authorize_receipt_rehearsal requests separate Windows consent and publishes a 30-minute approval for that operation. Inspect the same ID after uncertainty. The approval neither invokes the rehearsal nor changes production write authority. Never supply secrets, keys, arbitrary commands, paths or targets; never redispatch uncertain mutations. Next: Inventory: authorize, prepare, activate auxiliary then primary. Swap: reconcile OCI before grant. Credentials: authorize, bootstrap, provision, install/start via oracle_credential_service_provision, activate.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -4775,12 +4775,26 @@ export const EDGE_MCP_TOOL_MANIFEST = [
             "status_node_repair_credentials",
             "provision_credentials",
             "status_credential_key",
-            "activate_credentials"
+            "activate_credentials",
+            "inspect_receipt_rehearsal_approval",
+            "authorize_receipt_rehearsal"
           ],
+          "type": "string"
+        },
+        "materializationId": {
+          "pattern": "^mat_[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
           "type": "string"
         },
         "operationId": {
           "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "ownerId": {
+          "pattern": "^usr_[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+          "type": "string"
+        },
+        "repositoryId": {
+          "pattern": "^repo_[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
           "type": "string"
         },
         "workspaceId": {
@@ -33960,15 +33974,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "7a5d3adf6d26120c3d14313b92b228d124fecb123b8c95f86b642fcc967cb7ec",
-  "serverVersion": "0.4.0-catalog.c7a5d3adf6d26.sb67b0eb98179",
+  "contractRevision": "09b96d1f6d66cfaafbf0ad65ff3a7ea66d87947d863b920e5936f6ef1ebef981",
+  "serverVersion": "0.4.0-catalog.c09b96d1f6d66.sb67b0eb98179",
   "toolCount": 148,
   "toolSetRevision": "b67b0eb98179c5ae81abba0e76c362ec9a8f35c82f304a4609f9eb774a867bcd"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.c7a5d3adf6d26.sb67b0eb98179"
+  "version": "0.4.0-catalog.c09b96d1f6d66.sb67b0eb98179"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack (MCP GPT - OFICIAL V3). At the start or resumption of MCP work, discover the MCP V3 tools through the host tool discovery mechanism if they are not already available; rediscover once if the namespace is missing. Before reporting MCP or workspace access unavailable, call list_workspaces or get_workspace_context for the known workspace. A missing preloaded tool is not evidence of an unavailable execution plane. Distinguish missing tool discovery, stale catalog, AGENT_UNAVAILABLE, and workspace authorization; report the actual error or that discovery found no callable MCP tool. Do not use unrelated tools as a fallback. Never require the user to ask for this initial verification again. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

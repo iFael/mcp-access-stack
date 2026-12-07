@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 HOSTS = {
@@ -45,6 +46,10 @@ MAX_INPUT = 131072
 SWAP_ID = "f66b469e-efcc-4c7b-831a-7c1975c711f3"
 INVENTORY_ID = "70cf105c-8bfd-45af-9384-099203f03099"
 CONFIG = Path("/etc/mcp-access-stack/remote-host-admin")
+REHEARSAL_APPROVALS = CONFIG.parent / "git-receipt-rehearsal"
+REHEARSAL_PHASES = ("inspect_receipt_rehearsal_approval", "issue_receipt_rehearsal_approval")
+REHEARSAL_ID_PREFIXES = {"ownerId": "usr_", "repositoryId": "repo_", "materializationId": "mat_"}
+REHEARSAL_LIFETIME_MS = 30 * 60 * 1000
 SUDOERS = Path("/etc/sudoers.d/mcp-v3-remote-host-admin")
 ADMIN_PROGRAM = Path("/usr/local/libexec/mcp-v3-remote-host-admin.py")
 CREDENTIAL_ROOT = Path("/opt/mcp-access-stack/credential-qualification/current")
@@ -98,6 +103,17 @@ def validate(request):
     if not isinstance(request, dict):
         raise ValueError("invalid_request")
     phase = request.get("phase")
+    if phase in REHEARSAL_PHASES:
+        fields = {"phase", "target", "operationId", *REHEARSAL_ID_PREFIXES}
+        if (set(request) != fields or request["target"] != "primary"
+                or not isinstance(request["operationId"], str) or not UUID.fullmatch(request["operationId"])
+                or any(not isinstance(request[field], str)
+                       or not request[field].startswith(prefix)
+                       or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                                           request[field][len(prefix):])
+                       for field, prefix in REHEARSAL_ID_PREFIXES.items())):
+            raise ValueError("invalid_receipt_rehearsal_approval")
+        return request
     if phase in ("inspect_swap", "grant_swap"):
         if request != {"phase": phase, "target": "auxiliary", "operationId": SWAP_ID}:
             raise ValueError("invalid_swap_grant")
@@ -183,15 +199,18 @@ def trusted_bytes(path, limit=MAX_INPUT):
         raise ValueError("untrusted_file")
     return path.read_bytes()
 
-def publish(path, data, mode=0o600):
+def publish(path, data, mode=0o600, gid=None):
     trusted_directory(path.parent, create=True)
     if path.exists() or path.is_symlink():
-        if trusted_bytes(path) != data or stat.S_IMODE(path.lstat().st_mode) != mode:
+        if (trusted_bytes(path) != data or stat.S_IMODE(path.lstat().st_mode) != mode
+                or (gid is not None and path.lstat().st_gid != gid)):
             raise ValueError("existing_file_drift")
         return
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".enrollment-", delete=False) as stage:
         temp = Path(stage.name)
         try:
+            if gid is not None:
+                os.fchown(stage.fileno(), 0, gid)
             os.fchmod(stage.fileno(), mode)
             stage.write(data)
             stage.flush()
@@ -204,7 +223,8 @@ def publish(path, data, mode=0o600):
         os.fsync(directory)
     finally:
         os.close(directory)
-    if trusted_bytes(path) != data or stat.S_IMODE(path.lstat().st_mode) != mode:
+    if (trusted_bytes(path) != data or stat.S_IMODE(path.lstat().st_mode) != mode
+            or (gid is not None and path.lstat().st_gid != gid)):
         raise ValueError("publication_mismatch")
 
 def stage(request):
@@ -559,7 +579,7 @@ class Enrollment:
         trusted_directory(self.state)
         if stat.S_IMODE(self.state.lstat().st_mode) != 0o700:
             raise ValueError("untrusted_state")
-        if phase in ("inspect", "inspect_swap", "grant_swap", "inspect_credentials", "bootstrap_credentials", "diagnose_credentials", "repair_node_credentials", "status_node_repair_credentials", "inspect_credential_key", "provision_credential_key") and not (self.state / "lock").exists():
+        if phase in (*REHEARSAL_PHASES, "inspect", "inspect_swap", "grant_swap", "inspect_credentials", "bootstrap_credentials", "diagnose_credentials", "repair_node_credentials", "status_node_repair_credentials", "inspect_credential_key", "provision_credential_key") and not (self.state / "lock").exists():
             return self.receipt(request, "not_found")
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
         if phase in ("prepare", "activate"):
@@ -573,6 +593,8 @@ class Enrollment:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return self.receipt(request, "busy")
+            if phase in REHEARSAL_PHASES:
+                return self.receipt_rehearsal_approval(request)
             if phase in ("inspect_swap", "grant_swap"):
                 return self.swap_grant(request)
             if phase == "diagnose_credentials":
@@ -584,6 +606,45 @@ class Enrollment:
             if phase in ("inspect_credential_key", "provision_credential_key"):
                 return self.credential_key(request)
             return self.locked(request)
+
+    def receipt_rehearsal_approval(self, request):
+        if not self.path.exists():
+            return self.receipt(request, "blocked")
+        enrollment = json.loads(trusted_bytes(self.path, 2048), object_pairs_hook=unique_object)
+        if (set(enrollment) != {"operationId", "target", "status", "publicKey", "peerKeySha256"}
+                or enrollment["operationId"] != INVENTORY_ID or enrollment["target"] != "primary"
+                or enrollment["status"] != "active"
+                or not re.fullmatch(r"[0-9a-f]{64}", enrollment["peerKeySha256"])):
+            return self.receipt(request, "blocked")
+        public_key(enrollment["publicKey"])
+
+        path = REHEARSAL_APPROVALS / (request["operationId"] + ".json")
+        binding = {"operationId": request["operationId"], "workspaceId": "mcp-access-stack",
+                   "hostId": "mcp-access-stack", "workspaceRoot": "/srv/mcp-access-stack",
+                   "stateRoot": "/var/lib/mcp-access-stack",
+                   **{field: request[field] for field in REHEARSAL_ID_PREFIXES}}
+        timestamp = int(time.time() * 1000)
+        gid = pwd.getpwnam("mcp-access-stack").pw_gid
+        if path.exists() or path.is_symlink():
+            trusted_directory(path.parent)
+            raw = trusted_bytes(path, 4096)
+            info = path.lstat()
+            if stat.S_IMODE(info.st_mode) != 0o640 or info.st_gid != gid:
+                return self.receipt(request, "blocked")
+            plan = json.loads(raw, object_pairs_hook=unique_object)
+            if not isinstance(plan, dict) or set(plan) != {*binding, "issuedAtMs", "expiresAtMs"}:
+                return self.receipt(request, "blocked")
+            if any(plan[field] != value for field, value in binding.items()):
+                return self.receipt(request, "operation_conflict")
+            issued, expires = plan["issuedAtMs"], plan["expiresAtMs"]
+            valid = (type(issued) is int and type(expires) is int
+                     and issued <= timestamp < expires <= issued + REHEARSAL_LIFETIME_MS)
+            return self.receipt(request, "authorized" if valid else "blocked")
+        if request["phase"] == "inspect_receipt_rehearsal_approval":
+            return self.receipt(request, "not_found")
+        plan = {**binding, "issuedAtMs": timestamp, "expiresAtMs": timestamp + REHEARSAL_LIFETIME_MS}
+        publish(path, json.dumps(plan, separators=(",", ":")).encode(), mode=0o640, gid=gid)
+        return self.receipt(request, "authorized")
 
     def credential_diagnose(self, request):
         observed = self.credential_bootstrap({**request, "phase": "inspect_credentials"})
