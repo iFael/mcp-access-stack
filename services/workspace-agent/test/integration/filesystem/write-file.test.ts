@@ -152,6 +152,24 @@ describe("write file", () => {
       expectedSha256: null })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
   });
 
+  test("copies through an enrolled root alias but rejects a redirected child", async () => {
+    fixture = await createFixture({ profile: "full-repo-write", allowedRoots: ["."] });
+    const root = fixture.workspacePath;
+    const alias = path.join(fixture.basePath, "enrolled-alias");
+    await symlink(root, alias, process.platform === "win32" ? "junction" : "dir");
+    await writePolicy(fixture.policyPath, [{
+      ...makeWorkspacePolicy(alias, { profile: "full-repo-write", allowedRoots: ["."] }), allowWrites: ["."],
+    }]);
+    await writeWorkspaceFile(root, "real/source.txt", "source");
+    await symlink(path.join(root, "real"), path.join(root, "redirect"), process.platform === "win32" ? "junction" : "dir");
+    const agent = await LocalAgent.create(fixture.policyPath);
+    const expectedSourceSha256 = createHash("sha256").update("source").digest("hex");
+    const request = { workspaceId: "test", path: "copy.txt", sourcePath: "real/source.txt", expectedSourceSha256, expectedSha256: null };
+    await expect(agent.writeFile({ ...request, sourcePath: "redirect/source.txt" })).rejects.toMatchObject({ code: "INVALID_PATH" });
+    await expect(agent.writeFile(request)).resolves.toMatchObject({ created: true, sha256After: expectedSourceSha256 });
+    await expect(readFile(path.join(root, "copy.txt"), "utf8")).resolves.toBe("source");
+  });
+
   test("does not start a cancelled write waiting behind another mutation", async () => {
     fixture = await createFixture({ profile: "full-repo-write", allowedRoots: ["."] });
     const root = fixture.workspacePath;

@@ -24,7 +24,7 @@ import {
 import type { ResolvedWorkspace } from "../internal-types.js";
 import { collectAuthorizedFiles, listAuthorizedWorkspaceRoots } from "./discovery.js";
 import { searchAuthorizedFiles } from "./search.js";
-import { PathSecurity } from "../path-security.js";
+import { PathSecurity, toNativeAbsolute } from "../path-security.js";
 import { deleteWindowsFile } from "./windows-delete.js";
 import {
   atomicWriteBuffer,
@@ -170,13 +170,16 @@ export class FileService {
       let output: Buffer;
       if (input.sourcePath !== undefined) {
         const source = await security.authorizeExistingFileRead(input.sourcePath, "read_file");
-        // Never copy a link or the destination itself, including case aliases.
+        // Compare beneath the enrolled canonical root: the configured root can
+        // legitimately contain a Windows short name or a registered root alias.
+        // A redirected child or the destination itself is still rejected.
         const comparison = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
-        if (comparison(source.canonicalPath) === comparison(authorized.absolutePath) ||
-            comparison(source.absolutePath) !== comparison(source.canonicalPath)) {
+        if (comparison(source.canonicalPath) === comparison(toNativeAbsolute(workspace.canonicalRootPath, authorized.logicalPath)) ||
+            comparison(toNativeAbsolute(workspace.canonicalRootPath, source.logicalPath)) !== comparison(source.canonicalPath) ||
+            (await lstat(source.absolutePath)).isSymbolicLink()) {
           throw new AppError("INVALID_PATH", "Copy source must be a distinct regular file without path redirection.");
         }
-        output = await readStableBuffer(source.absolutePath, workspace.limits.maxFileBytes, true);
+        output = await readStableBuffer(source.canonicalPath, workspace.limits.maxFileBytes, true);
         if (hashBuffer(output) !== input.expectedSourceSha256?.toLowerCase()) {
           throw new AppError("INVALID_ARGUMENT", "Copy source SHA-256 changed.");
         }
