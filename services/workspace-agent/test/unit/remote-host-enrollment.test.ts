@@ -84,6 +84,51 @@ describe("recoverable local host consent", () => {
   });
 });
 
+describe("independent receipt rehearsal approval", () => {
+  const request = {
+    workspaceId: "mcp-access-stack-local-e3b4a051",
+    operationId,
+    ownerId: "usr_" + operationId,
+    repositoryId: "repo_" + operationId,
+    materializationId: "mat_" + operationId,
+  } as const;
+
+  it("requires a complete scope for the new operation and rejects that scope on legacy actions", () => {
+    const inspect = { ...request, action: "inspect_receipt_rehearsal_approval" };
+    expect(remoteHostEnrollmentInputSchema.safeParse(inspect).success).toBe(true);
+    expect(remoteHostEnrollmentInputSchema.safeParse({ ...inspect, ownerId: undefined }).success).toBe(false);
+    expect(remoteHostEnrollmentInputSchema.safeParse({ ...inspect, stateRoot: "/tmp" }).success).toBe(false);
+    expect(remoteHostEnrollmentInputSchema.safeParse({ ...inspect, action: "grant_swap" }).success).toBe(false);
+  });
+
+  it("prompts only for explicit authorization and reconciles a lost response through status", async () => {
+    let dispatched = false;
+    let observed = false;
+    const authorizeReceiptRehearsal = jest.fn(async () => {
+      dispatched = true;
+      throw new Error("response lost");
+    });
+    const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
+      approval: async () => "70cf105c-8bfd-45af-9384-099203f03099", approve: async () => "blocked" as const,
+      reserve: async () => true, request: async () => ({ status: "not_found" as const }),
+      inspectReceiptRehearsal: async () => observed ? "authorized" as const : "not_found" as const,
+      receiptRehearsalDispatched: async () => dispatched,
+      authorizeReceiptRehearsal,
+    }) });
+    const inspect = remoteHostEnrollmentInputSchema.parse({ ...request, action: "inspect_receipt_rehearsal_approval" });
+    const authorize = remoteHostEnrollmentInputSchema.parse({ ...request, action: "authorize_receipt_rehearsal" });
+    expect((await service.execute(inspect)).status).toBe("not_found");
+    expect(authorizeReceiptRehearsal).not.toHaveBeenCalled();
+    expect((await service.execute(authorize)).status).toBe("outcome_unknown");
+    expect((await service.execute(authorize)).status).toBe("outcome_unknown");
+    observed = true;
+    expect(await service.execute(inspect)).toEqual({
+      workspaceId: request.workspaceId, operationId, status: "authorized",
+    });
+    expect(authorizeReceiptRehearsal).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("independent swap grant", () => {
   const inventoryId = "70cf105c-8bfd-45af-9384-099203f03099";
   const swapId = "f66b469e-efcc-4c7b-831a-7c1975c711f3";

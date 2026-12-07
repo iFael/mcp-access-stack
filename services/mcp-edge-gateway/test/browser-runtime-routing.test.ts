@@ -124,6 +124,48 @@ const RUNTIME_ID = "rt_33333333-3333-4333-8333-333333333333";
 const OLD_EPOCH = "44444444-4444-4444-8444-444444444444";
 const NEW_EPOCH = "55555555-5555-4555-8555-555555555555";
 
+describe("McpSession Oracle receipt rehearsal approval", () => {
+  it("relays only for the authenticated canonical Oracle materialization", async () => {
+    const workspaceId = "mcp-access-stack-local-e3b4a051";
+    const repositoryId = "repo_" + OLD_EPOCH;
+    const materializationId = "mat_" + NEW_EPOCH;
+    const owner = { subject: "user:fixture", scopes: ["workspaces:read"], ownerScope: "owner", userId: USER_ID };
+    const args = { workspaceId, action: "authorize_receipt_rehearsal", operationId: NEW_EPOCH,
+      ownerId: USER_ID, repositoryId, materializationId };
+    const repository = { ownerUserId: USER_ID, remoteUrls: ["https://github.com/iFael/mcp-access-stack.git"] };
+    const material = { id: materializationId, repositoryId, userId: USER_ID, workspaceId: "mcp-access-stack",
+      platform: "linux", path: "/srv/mcp-access-stack" };
+    const accountStore = {
+      getRepositoryForUser: jest.fn(async () => ({ role: "owner", repository })),
+      listMaterializations: jest.fn(async () => [material]),
+    };
+    const relay = jest.fn(async (..._args: unknown[]) => Response.json({ result: { structuredContent: { status: "authorized" } } }));
+    const session = await createSession(new MemoryStorage());
+    Object.assign(session, {
+      accountStore,
+      ensurePrimaryWorkspaceIds: async () => new Set<string>(),
+      getCompanionRouteCandidates: () => [{
+        target: { webSocket: {}, attachment: { platform: "windows" } },
+        deviceId: DEVICE_ID, workspaceIds: [workspaceId],
+      }],
+      relayAuthenticatedRequestTo: relay,
+    });
+    const router = session as unknown as {
+      tryRelayCompanionMcpRequest(request: Request, body: unknown, principal: unknown): Promise<Response | null>;
+    };
+    const call = (input: Record<string, unknown>) => router.tryRelayCompanionMcpRequest(
+      new Request("https://edge.example/mcp", { method: "POST" }), toolCall("remote_host_enrollment", input), owner,
+    );
+    expect(await errorText(await call({ ...args, ownerId: "usr_" + NEW_EPOCH }))).toContain("PERMISSION_DENIED");
+    expect(await errorText(await call({ ...args, materializationId: "mat_" + OLD_EPOCH }))).toContain("PERMISSION_DENIED");
+    accountStore.listMaterializations.mockResolvedValueOnce([material, { ...material, id: "mat_" + OLD_EPOCH }]);
+    expect(await errorText(await call(args))).toContain("PERMISSION_DENIED");
+    expect(relay).not.toHaveBeenCalled();
+    expect((await call(args))?.status).toBe(200);
+    expect(relay).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("McpSession legacy receipt origin routing", () => {
   it("binds the private probe to the owner device and returns only the sanitized observation", async () => {
     const { createHash } = await import("node:crypto");
