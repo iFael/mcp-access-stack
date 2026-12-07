@@ -80,7 +80,7 @@ describe("personal browser extension assets", () => {
       action: { default_popup?: string; default_title: string };
       options_page: string; version: string; permissions: string[];
     };
-    expect(manifest.version).toBe("1.17.26");
+    expect(manifest.version).toBe("1.17.27");
     expect(manifest.action).not.toHaveProperty("default_popup");
     expect(manifest.action.default_title).toContain("compartilhar");
     expect(manifest.permissions).toContain("contextMenus");
@@ -92,6 +92,69 @@ describe("personal browser extension assets", () => {
     expect(assets.secureChannelHtml).toContain('id="generate"');
     expect(assets.secureChannelHtml).toContain("secret-provision.js");
     expect(assets.secureChannelScript).toContain("mcp-secret-fill");
+  });
+
+  it("restores the toolbar badge after navigation only for currently authorized shared tabs", async () => {
+    const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
+    const badges: Array<[number, string]> = [];
+    const localUrl = "file:///C:/preview.html";
+    let owned: Record<string, unknown> = { "7": { ownership: "user", mcpGroupId: 40,
+      localHtmlGrant: { url: localUrl, documentId: "doc-1" } } };
+    let tab = { id: 7, url: localUrl, groupId: 40, status: "complete" };
+    let handoff: { done?: boolean } | undefined;
+    let permission = true;
+    const context = vm.createContext({
+      URL, Number, String, Object, Promise,
+      withOwnershipLock: async (fn: () => Promise<unknown>) => fn(),
+      readOwnedTabs: async () => owned,
+      readPersonalHandoff: async () => handoff,
+      readPendingPersonalShare: async () => undefined,
+      personalShareTarget: (url: string) => {
+        if (!url.startsWith("https://")) throw Error("blocked");
+        return url;
+      },
+      readLocalHtmlGrant: async () => {
+        if (!permission) throw Error("denied");
+        return { url: tab.url, documentId: "doc-2" };
+      },
+      chrome: {
+        tabs: { get: async () => tab },
+        action: {
+          setBadgeBackgroundColor: async () => undefined,
+          setBadgeText: async ({ tabId, text }: { tabId: number; text: string }) => { badges.push([tabId, text]); },
+        },
+      },
+    });
+    for (const fn of ["setPersonalSharedBadge", "refreshPersonalToolbarBadge"]) {
+      vm.runInContext(extractFunction(serviceWorker, fn), context);
+    }
+    const refresh = vm.runInContext("refreshPersonalToolbarBadge", context) as (id: number) => Promise<void>;
+    await refresh(7);
+    expect(badges.at(-1)).toEqual([7, "MCP"]);
+    permission = false;
+    await refresh(7);
+    expect(badges.at(-1)).toEqual([7, ""]);
+    permission = true;
+    tab.url = "file:///C:/other.html";
+    await refresh(7);
+    expect(badges.at(-1)).toEqual([7, ""]);
+    tab.url = localUrl;
+    tab.groupId = 41;
+    await refresh(7);
+    expect(badges.at(-1)).toEqual([7, ""]);
+    tab.groupId = 40;
+    handoff = {};
+    await refresh(7);
+    expect(badges.at(-1)).toEqual([7, "VOCÊ"]);
+    handoff = { done: true };
+    await refresh(7);
+    expect(badges.at(-1)).toEqual([7, "MCP"]);
+    owned = {};
+    const before = badges.length;
+    await refresh(7);
+    expect(badges).toHaveLength(before);
+    expect(serviceWorker).toContain('changeInfo?.status === "complete"');
+    expect(serviceWorker).toContain("refreshPersonalToolbarBadge(tabId)");
   });
 
   it("toggles sharing only the clicked tab and never closes it", async () => {
@@ -5629,7 +5692,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     );
     const parsedManifest = JSON.parse(manifest) as { version: string; permissions: string[];
       content_security_policy: { extension_pages: string } };
-    expect(parsedManifest.version).toBe("1.17.26");
+    expect(parsedManifest.version).toBe("1.17.27");
     // Notification icons are data: URLs that Chrome fetches under this policy.
     expect(parsedManifest.content_security_policy.extension_pages)
       .toBe("script-src 'self'; object-src 'self'; connect-src 'self' data: ws://127.0.0.1:3361");

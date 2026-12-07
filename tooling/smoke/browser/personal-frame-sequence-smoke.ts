@@ -1911,6 +1911,14 @@ async function main(): Promise<void> {
         JSON.stringify(listing.openTabs).includes("segredo")) {
       throw new Error("The shared tab or the opt-in tab list is wrong.");
     }
+    const sharedChromeTabId = Number(shared.tabId.split(":")[1]);
+    const badgeText = () => worker.evaluate(`chrome.action.getBadgeText({ tabId: ${sharedChromeTabId} })`) as Promise<string>;
+    if (await badgeText() !== "MCP") throw new Error("Initial shared badge missing.");
+    await userTab.reload({ waitUntil: "load" });
+    for (let attempt = 0; attempt < 30 && await badgeText() !== "MCP"; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (await badgeText() !== "MCP") throw new Error("Shared badge lost after native Chrome reload.");
     const markRef = (await bridge.snapshot({ tabId: shared.tabId })).refs.find((item) => item.name === "Marcar")?.ref;
     await bridge.click({ tabId: shared.tabId, ref: markRef! });
     const marked = await bridge.extract({ tabId: shared.tabId, selector: "#estado" });
@@ -1948,6 +1956,7 @@ async function main(): Promise<void> {
       throw new Error("Native Chrome group arrival did not share the new user tab.");
     }
     await popupCall("mcp-tab-unshare");
+    if (await badgeText() !== "") throw new Error("Revoked tab retained its shared badge.");
     if (!(await bridge.tabs({})).tabs.some(tab => tab.tabId === addedTabId) ||
         (await placement(addedTabId)).groupId !== sharedPlacement.groupId) {
       throw new Error("Removing the first shared tab revoked its sibling or group.");
