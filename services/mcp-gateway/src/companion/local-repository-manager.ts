@@ -92,6 +92,7 @@ export interface LocalRepositoryManagerOptions {
   githubAccountOwners?: readonly string[];
   exposeComputerWorkspace?: boolean;
   computerRoots?: readonly string[]; // Test fixture override; production discovers mounted drives.
+  primaryRepositoryRoot?: () => string | undefined;
   onChanged?: () => Promise<void>;
 }
 
@@ -895,6 +896,28 @@ export class LocalRepositoryManager implements RepositoryExecutor {
       );
     }
     return canonical;
+  }
+
+  async observePrimaryRepository(repositoryId: string, signal?: AbortSignal): Promise<{ repositoryId: string; workspaceId: string; path: string }> {
+    const root = this.options.primaryRepositoryRoot?.();
+    if (this.platform !== "linux" || !root || !path.isAbsolute(root)) {
+      throw new AppError("CAPABILITY_UNSUPPORTED", "Primary checkout observation is unavailable.");
+    }
+    const canonical = await realpath(root);
+    const top = await this.runGit(canonical, ["rev-parse", "--show-toplevel"], signal, true);
+    if (top.exitCode !== 0 || await realpath(top.stdout.trim()) !== canonical) {
+      throw new AppError("NOT_GIT_REPOSITORY", "The configured root is not the primary Git checkout.");
+    }
+    const targets = await Promise.all([
+      this.runGit(canonical, ["remote", "get-url", "--all", "origin"], signal, true),
+      this.runGit(canonical, ["remote", "get-url", "--push", "--all", "origin"], signal, true),
+    ]);
+    if (targets.some(target => target.exitCode !== 0 ||
+        !target.stdout.trim().split(/\r?\n/u).every(isCanonicalStackRemote)) ||
+        this.options.primaryRepositoryRoot?.() !== root || await realpath(root) !== canonical) {
+      throw new AppError("GIT_REMOTE_CHANGED", "The primary checkout origin or policy binding could not be verified.");
+    }
+    return { repositoryId, workspaceId: "mcp-access-stack", path: canonical };
   }
 
   private async inspectRepository(repositoryPath: string, signal?: AbortSignal) {

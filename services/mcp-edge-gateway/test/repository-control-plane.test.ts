@@ -13,6 +13,37 @@ class MemoryStorage implements AccountStorage {
 }
 
 describe("Repository identity and ACL control plane", () => {
+  it("adopts the authenticated owner’s canonical primary checkout exactly once", async () => {
+    const store = new EdgeAccountStore(new MemoryStorage());
+    const user = await store.createSingleUserIdentity("Fixture");
+    const repository = await store.createRepository(user.id, "mcp-access-stack", [
+      "https://github.com/iFael/mcp-access-stack.git",
+    ]);
+    const runtime = "rt_508a65ec-10e1-4fe3-b038-0990e88b031c";
+    const checkout = "/srv/mcp-access-stack";
+    const first = await store.adoptPrimaryMaterialization(user.id, runtime, repository.id, checkout);
+    expect(first).toMatchObject({ userId: user.id, repositoryId: repository.id, runtimeId: runtime,
+      workspaceId: "mcp-access-stack", path: checkout, platform: "linux" });
+    expect(await store.adoptPrimaryMaterialization(user.id, runtime, repository.id, checkout)).toEqual(first);
+    await expect(store.adoptPrimaryMaterialization(user.id, runtime, repository.id, "/srv/duplicate")).rejects.toThrow();
+    await expect(store.adoptPrimaryMaterialization(
+      "usr_03213eaa-17e2-4d5c-83ee-fc441f784514", runtime, repository.id, checkout,
+    )).rejects.toThrow();
+    expect(await store.listMaterializations(user.id, repository.id)).toEqual([first]);
+  });
+
+  it("rejects an ambiguous registered GitHub origin for primary adoption", async () => {
+    const store = new EdgeAccountStore(new MemoryStorage());
+    const user = await store.createSingleUserIdentity("Fixture");
+    const repository = await store.createRepository(user.id, "mcp-access-stack", [
+      "https://github.com/iFael/mcp-access-stack.git", "https://github.com/other/mcp-access-stack",
+    ]);
+    await expect(store.adoptPrimaryMaterialization(
+      user.id, "rt_508a65ec-10e1-4fe3-b038-0990e88b031c", repository.id, "/srv/mcp-access-stack",
+    )).rejects.toThrow();
+    expect(await store.listMaterializations(user.id, repository.id)).toEqual([]);
+  });
+
   it("stores exactly one identity without a personal password", async () => {
     const storage = new MemoryStorage();
     const accounts = new EdgeAccountStore(storage);

@@ -39,6 +39,7 @@ const materializeRepositoryInputSchema = z.object({
   targetName: z.string().trim().min(1).max(200).optional(),
   workspaceId: z.string().min(1).max(200).optional(),
   dryRun: z.boolean().default(false),
+  adoptExisting: z.literal(true).optional(),
 }).strict();
 
 const materializeRepositoryResultSchema = z.object({
@@ -68,6 +69,7 @@ const relocateRepositoryResultSchema = z.object({
 export type CompanionRepositoryBinding = z.infer<typeof repositoryBindingSchema>;
 
 export interface CompanionRepositoryBinder {
+  observePrimaryRepository?(repositoryId: string, signal?: AbortSignal): Promise<z.infer<typeof boundRepositorySchema>>;
   relocateRepositoryBinding?(
     input: {
       repositoryId: string;
@@ -205,17 +207,23 @@ export function registerCompanionInternalRepositoryTools(
       },
     },
     async (input, extra) => {
-      const materialization = await binder.materializeRepositoryFromCloud(
-        {
-          repositoryId: input.repositoryId,
-          name: input.name,
-          remoteUrls: input.remoteUrls,
-          ...(input.targetName === undefined ? {} : { targetName: input.targetName }),
-          ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
-        },
-        extra.signal,
-        input.dryRun,
-      );
+      if (input.adoptExisting && (!binder.observePrimaryRepository || !input.dryRun ||
+          input.workspaceId !== "mcp-access-stack" || input.targetName !== undefined)) {
+        throw new Error("Primary checkout observation must be requested by the authorized remote runtime.");
+      }
+      const materialization = input.adoptExisting
+        ? await binder.observePrimaryRepository!(input.repositoryId, extra.signal)
+        : await binder.materializeRepositoryFromCloud(
+          {
+            repositoryId: input.repositoryId,
+            name: input.name,
+            remoteUrls: input.remoteUrls,
+            ...(input.targetName === undefined ? {} : { targetName: input.targetName }),
+            ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
+          },
+          extra.signal,
+          input.dryRun,
+        );
       const structuredContent = materializeRepositoryResultSchema.parse({
         materialization: toBoundRepository(materialization),
       });

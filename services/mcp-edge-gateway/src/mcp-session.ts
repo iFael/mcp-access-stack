@@ -2102,6 +2102,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
 
     if (invocation.name === "materialize_repository") {
+      if (invocation.arguments.adoptExisting !== undefined) {
+        return this.adoptPrimaryCheckout(request, body, { ...principal, userId: principal.userId }, invocation.arguments);
+      }
       const targetRuntime = typeof invocation.arguments.targetRuntime === "string"
         ? invocation.arguments.targetRuntime
         : undefined;
@@ -2919,6 +2922,63 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
   }
 
+
+  private async adoptPrimaryCheckout(
+    request: Request,
+    body: unknown,
+    principal: AuthenticatedEdgePrincipal & { userId: string },
+    args: Record<string, unknown>,
+  ): Promise<Response> {
+    if (args.adoptExisting !== true || args.targetRuntime !== "remote" || typeof args.repositoryId !== "string" ||
+        Object.keys(args).some(key => !["repositoryId", "targetRuntime", "adoptExisting"].includes(key))) {
+      return mcpToolError(body, "INVALID_ARGUMENT", "Specify only the repository, remote runtime and adoption mode.");
+    }
+    const { userId } = principal;
+    const { repositoryId } = args;
+    const repository = await this.accountStore.primaryAdoptionRepository(userId, repositoryId);
+    if (!repository?.remoteUrls?.length) {
+      return mcpToolError(body, "PERMISSION_DENIED", "Canonical Oracle adoption requires the repository owner.");
+    }
+    const connector = this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
+    if (!connector) return mcpToolError(body, "AGENT_UNAVAILABLE", "The primary workspace is offline.");
+    try {
+      const observation = await readInternalMaterializationResponse(await this.relayAuthenticatedRequestTo(
+        request,
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: "edge-primary-adoption-" + crypto.randomUUID(),
+          method: "tools/call",
+          params: {
+            name: COMPANION_INTERNAL_MATERIALIZE_REPOSITORY_TOOL,
+            arguments: { repositoryId, name: repository.name, remoteUrls: repository.remoteUrls,
+              workspaceId: "mcp-access-stack", dryRun: true, adoptExisting: true },
+          },
+        }),
+        principal,
+        connector,
+        EDGE_PROTOCOL_VERSION,
+      ));
+      if (!observation || observation.repositoryId !== repositoryId ||
+          observation.workspaceId !== "mcp-access-stack" || this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION) !== connector) {
+        return mcpToolError(body, "WORKSPACE_ROUTE_UNRESOLVED", "The configured Oracle checkout was not verified.");
+      }
+
+      const runtimeId = await this.getOrCreatePrimaryRuntimeId();
+      const entry = await this.ctx.storage.transaction(async (transaction) => {
+        if (await transaction.get(PRIMARY_RUNTIME_ID_STORAGE_KEY) !== runtimeId ||
+            this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION) !== connector) {
+          throw new Error("The selected primary runtime changed.");
+        }
+        return new EdgeAccountStore(transaction).adoptPrimaryMaterialization(userId, runtimeId, repositoryId, observation.path);
+      });
+      const details = await this.repositoryControlPlane.readRepositoryDetails(userId, repositoryId);
+      const materialization = details?.materializations.find(item => item.id === entry.id);
+      if (!details || !materialization) throw new Error("The registered primary checkout could not be read.");
+      return mcpToolSuccess(body, { repository: details, materialization });
+    } catch {
+      return mcpToolError(body, "REPOSITORY_MATERIALIZATION_FAILED", "The Oracle checkout binding could not be verified.");
+    }
+  }
 
   private async materializeRepositoryOnPrimary(
     request: Request,

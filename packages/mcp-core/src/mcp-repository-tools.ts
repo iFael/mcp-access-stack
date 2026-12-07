@@ -127,12 +127,15 @@ export function registerRepositoryTools(
 
   server.registerTool("materialize_repository", {
     title: "Materialize repository",
-    description: "Creates a working materialization of an authorized repository on the selected MCP V3 runtime. targetRuntime=remote uses the remote runtime; companion preserves device-based behavior. Existing dirty worktrees are never overwritten.",
+    description: "Creates a working materialization of an authorized repository on the selected MCP V3 runtime. targetRuntime=remote uses the remote runtime. Set adoptExisting=true with targetRuntime=remote to register the owner’s configured canonical Oracle checkout in place. Existing dirty worktrees are never overwritten.",
     inputSchema: materializeRepositoryInputSchema,
     outputSchema: materializeRepositoryResultSchema,
     annotations: annotations,
     ...(meta ? { _meta: meta } : {}),
-  }, async (input, extra) => invoke(options, extra, QUICK_OPERATION_TIMEOUT_MS, (context) => executor.materializeRepository(input, context), materializeRepositoryResultSchema));
+  }, async (input, extra) => invoke(options, extra, QUICK_OPERATION_TIMEOUT_MS, (context) => {
+    if (input.adoptExisting) throw new AppError("CAPABILITY_UNSUPPORTED", "Primary adoption requires Edge coordination.");
+    return executor.materializeRepository(input, context);
+  }, materializeRepositoryResultSchema));
 
   // Coordinated by the Edge, which validates ownership, cross-runtime uniqueness
   // and cloud CAS before invoking the private companion relocation operation.
