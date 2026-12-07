@@ -430,7 +430,8 @@ async function main(): Promise<void> {
     if (smokeScript.split(layoutNeedle).length !== 2) throw new Error("Screenshot layout smoke hook missing.");
     smokeScript = smokeScript.replace(layoutNeedle,
       'const pending = sendScopedPersonalCommand(target, method, params).then(value => { ' +
-      'if (method === "Page.getLayoutMetrics") globalThis.__mcpSmokeCaptureLayout = { tabId: target.tabId, view: value.cssVisualViewport, content: value.cssContentSize }; return value; });');
+      'if (method === "Page.getLayoutMetrics") globalThis.__mcpSmokeCaptureLayout = { tabId: target.tabId, view: value.cssVisualViewport, content: value.cssContentSize }; ' +
+      'if (method === "Page.captureScreenshot") globalThis.__mcpSmokeCaptureRequest = { tabId: target.tabId, clip: !!params?.clip, beyond: params?.captureBeyondViewport === true }; return value; });');
   }
 
   if (process.env.PERSONAL_SMOKE_COMPOSITOR_ONLY === "1") {
@@ -861,6 +862,11 @@ async function main(): Promise<void> {
         })()`) as number[];
         const layout = await worker.evaluate("globalThis.__mcpSmokeCaptureLayout") as { tabId: number; view?: { clientWidth: number; clientHeight: number }; content?: { width: number; height: number } } | undefined;
         if (layout && layout.tabId !== Number(tabId.split(":")[1])) throw new Error("Screenshot layout came from another tab.");
+        const request = await worker.evaluate("globalThis.__mcpSmokeCaptureRequest") as { tabId: number; clip: boolean; beyond: boolean };
+        const fullPage = "fullPage" in options && options.fullPage === true;
+        if (request.tabId !== Number(tabId.split(":")[1]) || request.clip !== fullPage || request.beyond !== fullPage) {
+          throw new Error("Viewport capture modified the native compositor surface: " + JSON.stringify(request));
+        }
         return { size: jpegSize(Buffer.from(data, "base64")), pixels, elapsedMs, viewport, layout };
       };
       await bridge.selectTab({ tabId: target });
@@ -1708,8 +1714,37 @@ async function main(): Promise<void> {
     report("pointer drag", pointer.value);
     if (pointer.value !== "solto na coluna") throw new Error("Pointer-based drag did not end on the target.");
 
-    // Zoom re-renders a clipped region at a higher resolution to read small text.
+    // Magnify native viewport pixels without resizing the live renderer.
+    await bridge.selectTab({ tabId: board.tab.tabId });
+    await bridge.screenshot({ tabId: board.tab.tabId }); // settle the first debugger attachment
+    const boardPage = await waitForFixturePage(context, `http://dnd-site.test:${sitePort}/`);
+    const captureWorker = context.serviceWorkers().find(candidate => new URL(candidate.url()).pathname === "/service-worker.js");
+    if (!captureWorker) throw new Error("Smoke extension worker unavailable.");
+    await boardPage.evaluate(`(() => {
+      globalThis.__mcpCaptureSizes = [];
+      const sample = () => {
+        const size = innerWidth + "x" + innerHeight;
+        if (globalThis.__mcpCaptureSizes.at(-1) !== size) globalThis.__mcpCaptureSizes.push(size);
+      };
+      sample();
+      addEventListener("resize", sample);
+      visualViewport?.addEventListener("resize", sample);
+    })()`);
+    const assertStableCaptureRequest = async () => {
+      const request = await captureWorker.evaluate("globalThis.__mcpSmokeCaptureRequest") as { tabId: number; clip: boolean; beyond: boolean };
+      if (request.tabId !== Number(board.tab.tabId.split(":")[1]) || request.clip || request.beyond) {
+        throw new Error("Routine viewport capture modified the native compositor surface.");
+      }
+    };
     const zoomed = await bridge.screenshot({ tabId: board.tab.tabId, region: { x: 0, y: 0, width: 100, height: 40 }, zoom: 4 });
+    await assertStableCaptureRequest();
+    for (const options of [{}, { region: { x: 0, y: 0, width: 100, height: 40 }, scale: "device" as const }]) {
+      await bridge.screenshot({ tabId: board.tab.tabId, ...options });
+      await assertStableCaptureRequest();
+    }
+    const captureSizes = await boardPage.evaluate("globalThis.__mcpCaptureSizes") as string[];
+    if (captureSizes.length !== 1) throw new Error("Routine capture changed the page dimensions: " + captureSizes.join(", "));
+    report("stable viewport capture", { sizes: captureSizes, nativeClip: false });
     const screenshotBytes = (zoomed as typeof zoomed & { contentBase64?: string }).contentBase64;
     if (!screenshotBytes) throw new Error("Screenshot returned no in-memory image.");
     const zoomedSize = jpegSize(Buffer.from(screenshotBytes, "base64"));

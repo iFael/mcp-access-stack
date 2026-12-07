@@ -6558,31 +6558,35 @@ async function capturePersonalRecordingFrame(state) {
   const view = metrics?.cssVisualViewport ?? metrics?.visualViewport;
   const width = Number(view?.clientWidth);
   const height = Number(view?.clientHeight);
-  if (!(width > 0) || !(height > 0)) return;
-  const scale = state.width
-    ? Math.min(2, state.width / width, state.height / height)
-    : Math.min(1, 1280 / width, 720 / height);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0 ||
+      width * height > MAX_FULL_PAGE_PIXELS) return;
+  // CDP clip temporarily changes the compositor surface even without
+  // captureBeyondViewport. Record the native viewport and fit the bitmap below.
   const shot = await Promise.race([
     sendScopedPersonalCommand(target, "Page.captureScreenshot", {
       format: "jpeg", quality: 80, optimizeForSpeed: true,
-      clip: { x: Number(view.pageX) || 0, y: Number(view.pageY) || 0, width, height, scale },
+      fromSurface: true, captureBeyondViewport: false,
     }),
     delay(3000).then(() => undefined),
   ]);
   // An unchanged page captures to the same bytes; the video holds its last frame.
   if (typeof shot?.data !== "string" || shot.data === state.last) return;
   state.last = shot.data;
-  await sendPersonalRecordingFrame(state, shot.data);
+  // Preserve the existing default CSS-resolution fit, including native DPR.
+  await sendPersonalRecordingFrame(state, shot.data, Math.min(1, 1280 / width, 720 / height));
 }
 
-async function sendPersonalRecordingFrame(state, jpegBase64) {
+async function sendPersonalRecordingFrame(state, jpegBase64, fit) {
   const bitmap = await createImageBitmap(new Blob([personalBase64Bytes(jpegBase64)], { type: "image/jpeg" }));
   try {
+    if (bitmap.width * bitmap.height > MAX_FULL_PAGE_PIXELS) return;
     if (!state.canvas) {
       // Every frame keeps the first frame's even size; later frames are letterboxed.
       if (!state.width) {
-        state.width = Math.max(2, bitmap.width + (bitmap.width % 2));
-        state.height = Math.max(2, bitmap.height + (bitmap.height % 2));
+        const width = Math.round(bitmap.width * fit);
+        const height = Math.round(bitmap.height * fit);
+        state.width = Math.max(2, width + (width % 2));
+        state.height = Math.max(2, height + (height % 2));
       }
       state.canvas = new OffscreenCanvas(state.width, state.height);
     }
@@ -6671,6 +6675,33 @@ function personalBytesBase64(bytes) {
   return btoa(binary);
 }
 
+// Keep cropping and magnification off the live renderer. Coordinates are
+// relative to the captured visual viewport, not the document scroll offset.
+async function rasterPersonalScreenshot(data, sourceScale, crop, quality) {
+  const bitmap = await createImageBitmap(new Blob([personalBase64Bytes(data)], { type: "image/jpeg" }));
+  try {
+    if (bitmap.width * bitmap.height > MAX_FULL_PAGE_PIXELS ||
+        crop.outputWidth * crop.outputHeight > MAX_FULL_PAGE_PIXELS) {
+      throw coded("LIMIT_EXCEEDED", "Screenshot bitmap exceeds the image pixel budget.");
+    }
+    const canvas = new OffscreenCanvas(crop.outputWidth, crop.outputHeight);
+    const context = canvas.getContext("2d", { alpha: false });
+    if (!context) throw coded("BROWSER_CAPABILITY_UNSUPPORTED", "Chrome screenshot bitmap processing is unavailable.");
+    // The native surface can include scrollbars excluded from the CSS
+    // visual viewport. Map by actual CSS-to-device scale, not bitmap ratios.
+    if ((crop.x + crop.width) * sourceScale > bitmap.width + 1 ||
+        (crop.y + crop.height) * sourceScale > bitmap.height + 1) {
+      throw coded("STATE_NOT_REACHED", "Chrome screenshot geometry changed during capture. Observe the viewport before retrying.");
+    }
+    context.drawImage(bitmap, crop.x * sourceScale, crop.y * sourceScale,
+      crop.width * sourceScale, crop.height * sourceScale, 0, 0, crop.outputWidth, crop.outputHeight);
+    const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: quality / 100 });
+    return personalBytesBase64(new Uint8Array(await blob.arrayBuffer()));
+  } finally {
+    bitmap.close();
+  }
+}
+
 async function screenshot(input, signal, reportPhase) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
   const metadata = await requireOwnedMetadata(chromeTabId);
@@ -6740,8 +6771,8 @@ async function screenshot(input, signal, reportPhase) {
     if (typeof dpr !== "number" || !Number.isFinite(dpr) || dpr < 0.5 || dpr > 4) {
       throw coded("BROWSER_CAPABILITY_UNSUPPORTED", "Chrome returned an invalid device scale.");
     }
-    // CDP already applies devicePixelRatio to clip.scale. Normalize CSS output
-    // and never multiply DPR twice for device output or the pixel budget.
+    // Preserve the CSS/device output contract without changing the surface
+    // for any capture that fits the current viewport.
     const outputScale = input.scale === "device" ? dpr : 1;
     reportPhase?.("cdp-layout");
     const metrics = await command("Page.getLayoutMetrics");
@@ -6751,6 +6782,7 @@ async function screenshot(input, signal, reportPhase) {
       throw coded("STATE_NOT_REACHED", "Chrome screenshot viewport is not ready. For an MCP-owned tab, use browser_viewport preset=window to recover its surface.");
     }
     let clip;
+    let raster;
     if (input.region) {
       if (input.fullPage === true) {
         throw coded("INVALID_ARGUMENT", "Region screenshot cannot also be full page.");
@@ -6768,16 +6800,13 @@ async function screenshot(input, signal, reportPhase) {
       if (!Number.isFinite(zoom) || zoom < 1 || zoom > 8) {
         throw coded("INVALID_ARGUMENT", "Screenshot zoom must be between 1 and 8.");
       }
-      // Zoom renders the clip at a higher resolution, not an upscaled bitmap.
-      const scale = outputScale * zoom / dpr;
-      if (width * height * (outputScale * zoom) ** 2 > MAX_FULL_PAGE_PIXELS) {
+      const scale = outputScale * zoom;
+      if (width * height * scale ** 2 > MAX_FULL_PAGE_PIXELS) {
         throw coded("LIMIT_EXCEEDED", "Screenshot scaling exceeds the image pixel budget.");
       }
-      clip = {
-        x: (Number(view.pageX) || 0) + x,
-        y: (Number(view.pageY) || 0) + y,
-        width, height, scale,
-      };
+      raster = { x, y, width, height,
+        outputWidth: Math.max(1, Math.round(width * scale)),
+        outputHeight: Math.max(1, Math.round(height * scale)) };
     }
     if (input.fullPage === true) {
       throwIfAborted(signal, "screenshot", false);
@@ -6790,17 +6819,27 @@ async function screenshot(input, signal, reportPhase) {
       if (width * height * outputScale ** 2 > MAX_FULL_PAGE_PIXELS) {
         throw coded("LIMIT_EXCEEDED", "The personal browser page is too large for a bounded full-page screenshot.");
       }
-      clip = { x: 0, y: 0, width, height, scale: outputScale / dpr };
-    } else if (!clip && input.scale !== "device" && dpr !== 1) {
-      const width = Math.floor(Number(view?.clientWidth));
-      const height = Math.floor(Number(view?.clientHeight));
-      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-        throw coded("BROWSER_CAPABILITY_UNSUPPORTED", "Chrome did not expose CSS viewport dimensions.");
+      if ((Number(view.pageX) || 0) === 0 && (Number(view.pageY) || 0) === 0 &&
+          width <= view.clientWidth && height <= view.clientHeight) {
+        raster = { x: 0, y: 0, width, height,
+          outputWidth: Math.max(1, Math.round(width * outputScale)),
+          outputHeight: Math.max(1, Math.round(height * outputScale)) };
+      } else {
+        // Only an explicit full-page capture of offscreen content requires
+        // native CDP emulation and can temporarily resize Chrome's surface.
+        clip = { x: 0, y: 0, width, height, scale: outputScale / dpr };
       }
-      if (width * height > MAX_FULL_PAGE_PIXELS) {
-        throw coded("LIMIT_EXCEEDED", "The personal browser viewport is too large for a bounded screenshot.");
-      }
-      clip = { x: Number(view.pageX) || 0, y: Number(view.pageY) || 0, width, height, scale: 1 / dpr };
+    } else if (!raster && input.scale !== "device" && dpr !== 1) {
+      raster = { x: 0, y: 0, width: view.clientWidth, height: view.clientHeight,
+        outputWidth: Math.floor(view.clientWidth), outputHeight: Math.floor(view.clientHeight) };
+    }
+    const sourceScale = dpr * (view.scale ?? 1);
+    if (raster && (!Number.isFinite(sourceScale) || sourceScale <= 0)) {
+      throw coded("STATE_NOT_REACHED", "Chrome screenshot viewport scale is not ready.");
+    }
+    if (raster && (Math.ceil(view.clientWidth * sourceScale) * Math.ceil(view.clientHeight * sourceScale) > MAX_FULL_PAGE_PIXELS ||
+        raster.outputWidth * raster.outputHeight > MAX_FULL_PAGE_PIXELS)) {
+      throw coded("LIMIT_EXCEEDED", "The personal browser viewport is too large for a bounded screenshot.");
     }
 
     // A genuinely hidden renderer may stop producing compositor surfaces.
@@ -6859,10 +6898,12 @@ async function screenshot(input, signal, reportPhase) {
         format: "jpeg",
         quality,
         fromSurface: true,
-        captureBeyondViewport: input.fullPage === true,
+        captureBeyondViewport: Boolean(clip),
         ...(clip ? { clip } : {}),
       });
       data = typeof captured?.data === "string" ? captured.data : "";
+      throwIfAborted(signal, "screenshot", false);
+      if (data && raster) data = await rasterPersonalScreenshot(data, sourceScale, raster, quality);
       if (data && data.length <= MAX_SCREENSHOT_BASE64_CHARS) break;
     }
     if (!data) throw coded("BROWSER_DISCONNECTED", "Chrome returned no screenshot data.");
