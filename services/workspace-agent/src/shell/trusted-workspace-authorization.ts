@@ -29,6 +29,7 @@ interface TrustedWorkspaceAuthorizationInput {
   logicalCwd: string;
   absoluteCwd: string;
   fallbackReasons: string[];
+  scopeRestricted?: boolean;
 }
 
 interface MutablePath {
@@ -333,6 +334,12 @@ export async function authorizeTrustedWorkspaceCommand(
   const rawExecutable = analysis.execution.executable;
   const executable = normalizeExecutable(rawExecutable);
   const argv = analysis.execution.argv;
+  if (input.scopeRestricted &&
+      (!["powershell", "pwsh"].includes(input.shell) ||
+       !["new-item", "set-content", "copy-item"].includes(rawExecutable.toLowerCase()) ||
+       argv.some(value => value.toLowerCase() === "-force"))) {
+    return confirmation(input);
+  }
 
   try {
     if (executable === "git") {
@@ -473,6 +480,7 @@ async function authorizeMoveLike(
   const security = new PathSecurity(input.workspace);
   const source = await authorizeExistingMutablePath(input, security, sourceOperand);
   if (!source) return confirmation(input);
+  if (input.scopeRestricted && (!copy || source.kind !== "file")) return confirmation(input);
   if (source.kind === "directory") {
     if (security.isSubtreeBlocked(source.logicalPath)) {
       throw new AppError("BLOCKED_PATH", "Directory subtree is blocked by workspace policy.");
@@ -483,7 +491,7 @@ async function authorizeMoveLike(
   }
 
   const destination = await authorizeMutableTarget(input, security, destinationOperand);
-  if (!destination) return confirmation(input);
+  if (!destination || (input.scopeRestricted && destination.kind !== undefined)) return confirmation(input);
   if (destination.kind === "directory") {
     return confirmation(input);
   }
@@ -534,7 +542,7 @@ async function authorizePowerShellSetContent(
 
   const security = new PathSecurity(input.workspace);
   const destination = await authorizeMutableTarget(input, security, target);
-  if (!destination || destination.kind === "directory") return confirmation(input);
+  if (!destination || destination.kind === "directory" || (input.scopeRestricted && destination.kind !== undefined)) return confirmation(input);
   return trustedExecute();
 }
 
@@ -573,7 +581,7 @@ async function authorizePowerShellNewItem(
 
   const security = new PathSecurity(input.workspace);
   const destination = await authorizeMutableTarget(input, security, target);
-  if (!destination) return confirmation(input);
+  if (!destination || (input.scopeRestricted && destination.kind !== undefined)) return confirmation(input);
   if (itemType === "directory" && security.isSubtreeBlocked(destination.logicalPath)) {
     throw new AppError("BLOCKED_PATH", "Directory subtree is blocked by workspace policy.");
   }
@@ -914,6 +922,10 @@ async function authorizeExistingMutablePath(
     throw new AppError("BLOCKED_PATH", "Mutation targets cannot be symbolic links.");
   }
   const authorized = await security.authorizeExisting(logicalPath);
+  security.authorizeWriteLogical(authorized.canonicalRelativePath);
+  if (input.scopeRestricted && logicalPath !== authorized.canonicalRelativePath) {
+    throw new AppError("BLOCKED_PATH", "Scoped mutation target was redirected.");
+  }
   return {
     logicalPath,
     kind: authorized.kind,
@@ -934,6 +946,10 @@ async function authorizeMutableTarget(
 
   try {
     const existing = await security.authorizeExisting(logicalPath);
+    security.authorizeWriteLogical(existing.canonicalRelativePath);
+    if (input.scopeRestricted && logicalPath !== existing.canonicalRelativePath) {
+      throw new AppError("BLOCKED_PATH", "Scoped mutation target was redirected.");
+    }
     if (await security.isSymbolicLink(logicalPath)) {
       throw new AppError("BLOCKED_PATH", "Mutation targets cannot be symbolic links.");
     }
@@ -947,7 +963,11 @@ async function authorizeMutableTarget(
   }
 
   const parent = path.posix.dirname(logicalPath);
-  await security.authorizeExisting(parent, "directory", true);
+  const directory = await security.authorizeExisting(parent, "directory", true);
+  security.authorizeWriteLogical(path.posix.join(directory.canonicalRelativePath, path.posix.basename(logicalPath)));
+  if (input.scopeRestricted && parent !== directory.canonicalRelativePath) {
+    throw new AppError("BLOCKED_PATH", "Scoped mutation parent was redirected.");
+  }
   return { logicalPath };
 }
 
@@ -1032,6 +1052,11 @@ function resolveMutableLogicalPath(
   }
 
   const portable = operand.replaceAll("\\", "/");
+  // A PowerShell provider path (Env:, Function:, Registry:, ...) is not a
+  // filesystem path, even on hosts whose native filenames may contain colons.
+  if (input.scopeRestricted && portable.includes(":")) {
+    throw new AppError("INVALID_PATH", "Scoped PowerShell mutations require filesystem-relative operands.");
+  }
   if (/[?*\[\]]/u.test(portable)) {
     throw new AppError(
       "INVALID_PATH",
@@ -1090,6 +1115,10 @@ function resolveMutableLogicalPath(
     }
   }
 
+  if (input.scopeRestricted && !input.workspace.allowWrites.some(root =>
+    logicalPath === root || logicalPath.startsWith(root + "/"))) {
+    throw new AppError("WRITE_NOT_ALLOWED", "Scoped mutation must remain within the exact trusted directory.");
+  }
   return logicalPath;
 }
 

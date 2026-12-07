@@ -62,6 +62,8 @@ export const workspacePolicySchema = z
     limits: workspaceLimitsSchema,
     allowWrites: z.array(z.string().trim().min(1)).default([]),
     allowShell: z.array(z.string().trim().min(1)).default([]),
+    // Host-owner opt-in for literal file operations below exact aggregate roots.
+    trustedShellRoots: z.array(z.string().trim().min(1).max(4096)).max(32).optional(),
     // Exact opt-in subdirectories for typed isolated npm installation.
     dependencyInstallRoots: z.array(z.string().trim().min(1).max(512)).max(32).optional(),
     allowedShells: z.array(shellNameSchema).default(["powershell"]),
@@ -69,6 +71,10 @@ export const workspacePolicySchema = z
   })
   .strict()
   .superRefine((workspace, context) => {
+    if (workspace.trustedShellRoots?.length && (workspace.workspaceKind !== "aggregate" ||
+        workspace.permissionProfile !== "full-repo-write" || workspace.confirmationMode !== "standard")) {
+      context.addIssue({ code: "custom", message: "trustedShellRoots requires a standard full-write aggregate workspace.", path: ["trustedShellRoots"] });
+    }
     if (
       workspace.confirmationMode === "trusted-workspace" &&
       workspace.permissionProfile !== "full-repo-write"

@@ -801,7 +801,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Creates or overwrites a text file inside the workspace. path is relative to the workspace root. Writes are allowed only when the workspace policy enables allowWrites (for example under Desktop/Project). Next: run_workspace_validations, then git_commit_paths when the change is done.",
+    "description": "Creates or updates a file inside the workspace. Use content for text, or sourcePath with expectedSourceSha256 for native byte copying. For safe creation set expectedSha256 to null; for replacement supply the current destination hash and optionally a new backupPath. Restore by copying the backup with both current hashes. All paths are workspace-relative and independently authorized. Prefer this tool over shell copy and overwrite commands. Next: run_workspace_validations, then git_commit_paths when the change is done.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -809,10 +809,33 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "$schema": "http://json-schema.org/draft-07/schema#",
       "additionalProperties": false,
       "properties": {
+        "backupPath": {
+          "minLength": 1,
+          "type": "string"
+        },
         "content": {
           "type": "string"
         },
+        "expectedSha256": {
+          "anyOf": [
+            {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expectedSourceSha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
         "path": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "sourcePath": {
           "minLength": 1,
           "type": "string"
         },
@@ -823,8 +846,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       },
       "required": [
         "workspaceId",
-        "path",
-        "content"
+        "path"
       ],
       "type": "object"
     },
@@ -833,11 +855,30 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "$schema": "http://json-schema.org/draft-07/schema#",
       "additionalProperties": false,
       "properties": {
+        "backupPath": {
+          "minLength": 1,
+          "type": "string"
+        },
         "created": {
           "type": "boolean"
         },
         "path": {
           "type": "string"
+        },
+        "sha256After": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "sha256Before": {
+          "anyOf": [
+            {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "sizeBytes": {
           "maximum": 9007199254740991,
@@ -33919,15 +33960,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "652bb0a5a7191048e2b08798f5c231745a0177b7fd4aa68dbabf14370fabf857",
-  "serverVersion": "0.4.0-catalog.c652bb0a5a719.sb67b0eb98179",
+  "contractRevision": "7a5d3adf6d26120c3d14313b92b228d124fecb123b8c95f86b642fcc967cb7ec",
+  "serverVersion": "0.4.0-catalog.c7a5d3adf6d26.sb67b0eb98179",
   "toolCount": 148,
   "toolSetRevision": "b67b0eb98179c5ae81abba0e76c362ec9a8f35c82f304a4609f9eb774a867bcd"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.c652bb0a5a719.sb67b0eb98179"
+  "version": "0.4.0-catalog.c7a5d3adf6d26.sb67b0eb98179"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack (MCP GPT - OFICIAL V3). At the start or resumption of MCP work, discover the MCP V3 tools through the host tool discovery mechanism if they are not already available; rediscover once if the namespace is missing. Before reporting MCP or workspace access unavailable, call list_workspaces or get_workspace_context for the known workspace. A missing preloaded tool is not evidence of an unavailable execution plane. Distinguish missing tool discovery, stale catalog, AGENT_UNAVAILABLE, and workspace authorization; report the actual error or that discovery found no callable MCP tool. Do not use unrelated tools as a fallback. Never require the user to ask for this initial verification again. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

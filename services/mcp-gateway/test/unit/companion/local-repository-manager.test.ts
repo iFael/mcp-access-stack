@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import { assertSourceControlCapability, policyFileSchema } from "@vs-code-gpt/shared";
 import { LocalAgent } from "@vs-code-gpt/local-agent";
-import { LocalRepositoryManager, parseGitHubAccountOwners, withGlobalGitHubRepositoryCreatePolicy } from "../../../src/companion/local-repository-manager.js";
+import { LocalRepositoryManager, parseGitHubAccountOwners, parseTrustedShellDirectories, withGlobalGitHubRepositoryCreatePolicy } from "../../../src/companion/local-repository-manager.js";
 
 const execFileAsync = promisify(execFile);
 const temporaryRoots: string[] = [];
@@ -74,6 +74,28 @@ describe("LocalRepositoryManager binding lifecycle", () => {
     expect((await manager.listWorkspaceSummaries())[0]?.workspaceKind).toBe("aggregate");
     expect(manager.listMaterializationAnnouncements()).toEqual([]);
     expect(policyFileSchema.parse(policy)).toEqual(policy);
+  });
+
+  it("publishes only explicit host-approved shell scopes, not the whole computer", async () => {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "mcp-v3-trusted-directory-")));
+    temporaryRoots.push(root);
+    const privateDirectory = path.join(root, "private");
+    await mkdir(privateDirectory);
+    const options = { stateDirectory: path.join(root, "state"), managedRoot: path.join(root, "managed"),
+      homeDirectory: root, exposeComputerWorkspace: true, computerRoots: [root] };
+    expect(parseTrustedShellDirectories(undefined)).toEqual([]);
+    expect(parseTrustedShellDirectories(JSON.stringify([privateDirectory]))).toEqual([privateDirectory]);
+    expect(() => parseTrustedShellDirectories('["relative"]')).toThrow();
+    const normal = await LocalRepositoryManager.create(options);
+    expect((await normal.buildPolicy())?.workspaces[0]?.trustedShellRoots).toBeUndefined();
+    const scoped = await LocalRepositoryManager.create({ ...options, trustedShellDirectories: [privateDirectory] });
+    const policy = (await scoped.buildPolicy())!;
+    expect(policy.workspaces[0]).toMatchObject({ confirmationMode: "standard", trustedShellRoots: ["private"] });
+    await expect(LocalAgent.createFromPolicy(policy)).resolves.toBeDefined();
+    const broad = await LocalRepositoryManager.create({ ...options, trustedShellDirectories: [root] });
+    await expect(broad.buildPolicy()).rejects.toMatchObject({ code: "POLICY_INVALID" });
+    const runtime = await LocalRepositoryManager.create({ ...options, trustedShellDirectories: [options.stateDirectory] });
+    await expect(runtime.buildPolicy()).rejects.toMatchObject({ code: "POLICY_INVALID" });
   });
 
   it("grants filesystem and Git access to the computer without repository bindings, while protecting secrets", async () => {

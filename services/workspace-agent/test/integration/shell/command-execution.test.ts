@@ -487,6 +487,35 @@ describe("run command", () => {
     });
   });
 
+  test("rejects invalid PowerShell before creating a command confirmation or executing it", async () => {
+    fixture = await createWritableShellFixture();
+    const agent = await LocalAgent.create(fixture.policyPath);
+    for (const variable of ["$home", "$HOME", "${HoMe}"]) {
+      await expect(agent.runCommand({
+        workspaceId: "test", shell: runtimePowerShell,
+        command: variable + " = 'sample'; Set-Content -LiteralPath 'preflight-sentinel.txt' -Value 'bad'",
+        timeoutMs: 30_000,
+      })).rejects.toMatchObject({ code: "INVALID_ARGUMENT", message: expect.stringContaining("read-only") });
+    }
+    await expect(agent.runCommand({
+      workspaceId: "test", shell: runtimePowerShell,
+      command: "Set-Content -LiteralPath 'preflight-sentinel.txt' -Value 'bad'; if (",
+      timeoutMs: 30_000,
+    })).rejects.toMatchObject({ code: "INVALID_ARGUMENT", message: expect.stringContaining("syntax error") });
+    await expect(access(`${fixture.workspacePath}/preflight-sentinel.txt`)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(agent.runCommand({
+      workspaceId: "test", shell: runtimePowerShell,
+      command: "$homeFile = 'ok'; Write-Output $homeFile; Write-Output '$home = literal'",
+      timeoutMs: 30_000,
+    })).resolves.toMatchObject({ status: "executed", exitCode: 0, stdout: expect.stringContaining("ok") });
+    await expect(agent.runCommand({
+      workspaceId: "test", shell: runtimePowerShell,
+      command: "Set-Content -LiteralPath 'preflight-sentinel.txt' -Value 'good'",
+      timeoutMs: 30_000,
+    })).resolves.toMatchObject({ status: "confirmation_required" });
+    await expect(access(`${fixture.workspacePath}/preflight-sentinel.txt`)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 45_000);
+
   test("executes bounded local mutations without confirmation in trusted workspace", async () => {
     fixture = await createWritableShellFixture("trusted-workspace");
     const agent = await LocalAgent.create(fixture.policyPath);

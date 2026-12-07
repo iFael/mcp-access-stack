@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { chmod, link, lstat, open, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import {
+  abortSignalError,
   AppError,
   type LineEnding,
   type TextEncoding,
@@ -41,24 +43,157 @@ export async function readSearchTextFile(
   return decodeBufferToText(buffer).text;
 }
 
+// Serialize MCP file mutations, including overlapping aggregate/repository
+// workspaces in the same agent process. External processes do not share this lease.
+let mutationTail: Promise<void> = Promise.resolve();
+export async function withFileMutation<T>(action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const previous = mutationTail;
+  let release!: () => void;
+  mutationTail = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
+  try {
+    if (signal?.aborted) throw abortSignalError(signal, "File mutation was cancelled before admission.");
+    return await action();
+  } finally { release(); }
+}
+
+export async function readStableBuffer(absolutePath: string, maxBytes?: number, requireSingleLink = false): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  await consumeStableFile(absolutePath, maxBytes, requireSingleLink, chunk => chunks.push(Buffer.from(chunk)));
+  return Buffer.concat(chunks);
+}
+
+export async function hashStableFile(absolutePath: string, maxBytes?: number, requireSingleLink = false): Promise<string> {
+  const hash = createHash("sha256");
+  await consumeStableFile(absolutePath, maxBytes, requireSingleLink, chunk => { hash.update(chunk); });
+  return hash.digest("hex");
+}
+
+async function consumeStableFile(
+  absolutePath: string,
+  maxBytes: number | undefined,
+  requireSingleLink: boolean,
+  consume: (chunk: Buffer) => void,
+): Promise<void> {
+  const initial = await lstat(absolutePath);
+  if (!initial.isFile() || initial.isSymbolicLink() || (requireSingleLink && initial.nlink !== 1)) {
+    throw new AppError("NOT_A_FILE", "Expected a regular, non-linked file.");
+  }
+  if (maxBytes !== undefined && initial.size > maxBytes) {
+    throw new AppError("FILE_TOO_LARGE", "File exceeds the configured workspace file-size limit.");
+  }
+  const handle = await open(absolutePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const same = (other: typeof initial) => other.isFile() &&
+      other.dev === initial.dev && other.ino === initial.ino &&
+      other.size === initial.size && other.mtimeMs === initial.mtimeMs &&
+      other.ctimeMs === initial.ctimeMs && (!requireSingleLink || other.nlink === 1);
+    if (!same(await handle.stat())) {
+      throw new AppError("INVALID_ARGUMENT", "File identity changed before read.");
+    }
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let offset = 0;
+    while (offset < initial.size) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, initial.size - offset), offset);
+      if (bytesRead === 0) throw new AppError("INVALID_ARGUMENT", "File changed during read.");
+      consume(buffer.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+    if ((await handle.read(Buffer.alloc(1), 0, 1, offset)).bytesRead !== 0 ||
+        !same(await handle.stat()) || !same(await lstat(absolutePath))) {
+      throw new AppError("INVALID_ARGUMENT", "File changed during read.");
+    }
+  } finally { await handle.close(); }
+}
+
 export async function atomicWriteBuffer(
   absolutePath: string,
   content: Buffer,
+  expectedSha256: string | null,
+  reauthorize: () => Promise<void>,
+  newMode = 0o666 & ~process.umask(),
 ): Promise<void> {
   const parentDirectory = path.dirname(absolutePath);
-  const tempPath = path.join(
-    parentDirectory,
-    `.vs-code-gpt-${randomBytes(8).toString("hex")}.tmp`,
-  );
-
+  const parentCanonical = await realpath(parentDirectory);
+  const parent = process.platform === "linux"
+    ? await open(parentCanonical, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+    : undefined;
+  const pinnedParent = parent ? `/proc/self/fd/${parent.fd}` : parentDirectory;
+  const destination = path.join(pinnedParent, path.basename(absolutePath));
+  const tempPath = path.join(pinnedParent, `.vs-code-gpt-${randomBytes(16).toString("hex")}.tmp`);
+  let tempIdentity: Stats | undefined;
+  let committed = false;
+  const desiredHash = hashBuffer(content);
+  const ownsTemporary = async () => {
+    if (!tempIdentity || await realpath(pinnedParent) !== parentCanonical) return false;
+    const current = await lstat(tempPath);
+    return current.isFile() && !current.isSymbolicLink() &&
+      current.dev === tempIdentity.dev && current.ino === tempIdentity.ino;
+  };
+  const checkParent = async () => {
+    await reauthorize();
+    if (await realpath(parentDirectory) !== parentCanonical ||
+        await realpath(pinnedParent) !== parentCanonical) {
+      throw new AppError("INVALID_PATH", "Write parent changed after authorization.");
+    }
+  };
   try {
-    const existingMode = (await stat(absolutePath)).mode & 0o777;
-    await writeFile(tempPath, content);
-    await chmod(tempPath, existingMode);
-    await rename(tempPath, absolutePath);
+    await checkParent();
+    let mode = newMode;
+    if (expectedSha256 !== null) {
+      if (await hashStableFile(destination) !== expectedSha256) {
+        throw new AppError("INVALID_ARGUMENT", "File changed before replacement; refresh SHA-256.");
+      }
+      mode = (await lstat(destination)).mode & 0o777;
+    }
+    const temp = await open(tempPath, "wx", 0o600);
+    try {
+      tempIdentity = await temp.stat();
+      await temp.writeFile(content);
+      await temp.sync();
+    } finally { await temp.close(); }
+    await checkParent();
+    if (!await ownsTemporary()) throw new AppError("INVALID_PATH", "Temporary write file was redirected.");
+    await chmod(tempPath, mode);
+    if (await hashStableFile(tempPath, content.byteLength, true) !== desiredHash) {
+      throw new AppError("INVALID_ARGUMENT", "Temporary write content changed before publication.");
+    }
+    await checkParent();
+    if (!await ownsTemporary()) throw new AppError("INVALID_PATH", "Temporary write file was redirected.");
+    if (expectedSha256 === null) {
+      // Publish without overwriting any concurrently created destination.
+      try { await link(tempPath, destination); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+          throw new AppError("INVALID_ARGUMENT", "Destination was created concurrently; no overwrite performed.");
+        }
+        throw error;
+      }
+    } else {
+      if (await hashStableFile(destination) !== expectedSha256) {
+        throw new AppError("INVALID_ARGUMENT", "File changed before replacement; refresh SHA-256.");
+      }
+      // Atomic visibility, with CAS for cooperating MCP writers. An unrelated
+      // external process is not locked by Node's portable rename API.
+      await rename(tempPath, destination);
+      tempIdentity = undefined;
+    }
+    committed = true;
+    if (await hashStableFile(destination, content.byteLength) !== desiredHash ||
+        await realpath(parentDirectory) !== parentCanonical) {
+      throw new AppError("EXECUTION_OUTCOME_UNKNOWN", "Write committed but destination verification failed; reconcile the exact path.");
+    }
   } catch (error) {
-    await unlink(tempPath).catch(() => undefined);
+    if (committed && !(error instanceof AppError && error.code === "EXECUTION_OUTCOME_UNKNOWN")) {
+      throw new AppError("EXECUTION_OUTCOME_UNKNOWN", "Write committed but destination verification failed; reconcile the exact path.", { cause: error });
+    }
     throw error;
+  } finally {
+    // Never clean a replacement pathname or a redirected parent.
+    if (tempIdentity && await ownsTemporary().catch(() => false)) {
+      await unlink(tempPath).catch(() => undefined);
+    }
+    await parent?.close();
   }
 }
 

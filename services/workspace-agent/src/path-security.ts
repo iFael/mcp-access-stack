@@ -165,7 +165,7 @@ export class PathSecurity {
         "Path is outside the workspace allowed roots.",
       );
     }
-    if (!this.isAllowedWritePath(logicalPath)) {
+    if (!this.workspace.allowWrites.some((root) => logicalContains(root, logicalPath))) {
       throw new AppError(
         "WRITE_NOT_ALLOWED",
         "Path is outside the workspace allowWrites policy.",
@@ -180,7 +180,10 @@ export class PathSecurity {
 
     let created = false;
     try {
-      const existing = await stat(absolutePath);
+      const existing = await lstat(absolutePath);
+      if (existing.isSymbolicLink()) {
+        throw new AppError("BLOCKED_PATH", "Write targets cannot be symbolic links.");
+      }
       if (!existing.isFile()) {
         throw new AppError("NOT_A_FILE", "Requested path is not a file.");
       }
@@ -188,37 +191,46 @@ export class PathSecurity {
       if (error instanceof AppError) {
         throw error;
       }
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       created = true;
       this.assertCreatableAncestors(logicalPath);
     }
 
-    const parentAbsolute = path.dirname(absolutePath);
-    let parentCanonical: string;
-    try {
-      parentCanonical = await realpath(parentAbsolute);
-    } catch (error) {
-      if (!created) {
-        throw new AppError("INVALID_PATH", "Unable to resolve parent directory.", {
-          cause: error,
-        });
-      }
-      return { logicalPath, absolutePath, created };
+    // Walk existing ancestors even when the immediate parent does not exist.
+    // Reject redirected directories instead of creating children through them.
+    const segments = logicalPath.split("/");
+    let current = this.workspace.rootPath;
+    if (comparisonValue(await realpath(current)) !== comparisonValue(this.workspace.canonicalRootPath)) {
+      throw new AppError("INVALID_PATH", "Workspace root changed after enrollment.");
     }
-
-    if (!isContained(this.workspace.canonicalRootPath, parentCanonical)) {
-      throw new AppError(
-        "PATH_OUTSIDE_WORKSPACE",
-        "Resolved parent path is outside the workspace.",
-      );
+    for (const segment of segments.slice(0, -1)) {
+      current = path.join(current, segment);
+      try {
+        const info = await lstat(current);
+        if (!info.isDirectory() || info.isSymbolicLink()) {
+          throw new AppError("BLOCKED_PATH", "Write ancestors must be real directories.");
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        break;
+      }
+      const relative = path.relative(this.workspace.rootPath, current).split(path.sep).join("/");
+      const canonical = await realpath(current);
+      if (!isContained(this.workspace.canonicalRootPath, canonical) ||
+          comparisonValue(canonical) !== comparisonValue(toNativeAbsolute(this.workspace.canonicalRootPath, relative))) {
+        throw new AppError("PATH_OUTSIDE_WORKSPACE", "Write ancestor was redirected.");
+      }
+      if (this.isBlocked(relative) || !this.isAllowedWritePath(relative)) {
+        throw new AppError("BLOCKED_PATH", "Write ancestor is outside the permitted scope.");
+      }
     }
 
     if (!created) {
-      const canonicalPath = await realpath(absolutePath);
-      if (!isContained(this.workspace.canonicalRootPath, canonicalPath)) {
-        throw new AppError(
-          "PATH_OUTSIDE_WORKSPACE",
-          "Resolved path is outside the workspace.",
-        );
+      const existing = await this.authorizeExisting(logicalPath, "file");
+      this.authorizeWriteLogical(existing.canonicalRelativePath);
+      if (comparisonValue(existing.canonicalPath) !==
+          comparisonValue(toNativeAbsolute(this.workspace.canonicalRootPath, logicalPath))) {
+        throw new AppError("BLOCKED_PATH", "Write target was redirected.");
       }
     }
 

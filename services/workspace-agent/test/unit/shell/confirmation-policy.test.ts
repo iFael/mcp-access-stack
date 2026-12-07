@@ -1,5 +1,5 @@
 import { describe, expect, test } from "@jest/globals";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ResolvedWorkspace } from "../../../src/internal-types.js";
 import { decideCommandAuthorization } from "../../../src/shell/confirmation-policy.js";
@@ -75,6 +75,55 @@ describe("confirmation policy", () => {
     }
   });
 
+
+  test("delegates only literal new-file writes in a host-approved aggregate scope", async () => {
+    const directory = await realpath(await mkdtemp(path.join(process.cwd(), ".trusted-scope-test-")));
+    const scope = path.relative(process.cwd(), directory).split(path.sep).join("/");
+    try {
+      await writeFile(path.join(directory, "existing.txt"), "unchanged");
+      await mkdir(path.join(directory, "sub"));
+      const scoped = { ...workspace("standard"), workspaceKind: "aggregate" as const, trustedShellRoots: [scope] };
+      const input = {
+        workspace: scoped, shell: "powershell" as const, logicalCwd: scope, absoluteCwd: directory,
+        directRisk: { destructive: true, reasons: ["file mutation"] }, currentRequiresConfirmation: true,
+        fallbackReasons: ["file mutation"],
+      };
+      for (const command of [
+        "New-Item -ItemType Directory -Path 'new-dir'",
+        "Set-Content -LiteralPath 'new.txt' -Value 'text'",
+        "Copy-Item -LiteralPath 'existing.txt' -Destination 'copy.txt'",
+      ]) {
+        await expect(decideCommandAuthorization({ ...input, command }))
+          .resolves.toEqual({ disposition: "execute", authorization: "trusted-workspace" });
+      }
+      for (const command of [
+        "Set-Content -LiteralPath 'existing.txt' -Value 'overwrite'",
+        "Remove-Item -LiteralPath 'existing.txt'",
+        "Move-Item -LiteralPath 'existing.txt' -Destination 'new.txt'",
+        "Copy-Item -LiteralPath 'existing.txt' -Destination 'copy.txt' -Force",
+        "Set-Content -LiteralPath 'new.txt' -Value 'text'; Write-Output 'other'",
+      ]) {
+        await expect(decideCommandAuthorization({ ...input, command })).resolves.toMatchObject({ disposition: "confirmation_required" });
+      }
+      await expect(decideCommandAuthorization({ ...input, command: "Set-Content -LiteralPath '../outside.txt' -Value 'bad'" }))
+        .resolves.toMatchObject({ disposition: "blocked", code: "WRITE_NOT_ALLOWED" });
+      await expect(decideCommandAuthorization({ ...input, command: "Set-Content -LiteralPath 'Env:PATH' -Value 'bad'" }))
+        .resolves.toMatchObject({ disposition: "blocked", code: "INVALID_PATH" });
+      await expect(decideCommandAuthorization({ ...input, command: "Set-Content -LiteralPath 'new.txt' -Value 'text'", elevated: true }))
+        .resolves.toMatchObject({ disposition: "confirmation_required" });
+      await expect(decideCommandAuthorization({ ...input, logicalCwd: ".", absoluteCwd: process.cwd(),
+        command: "Set-Content -LiteralPath 'new.txt' -Value 'text'" })).resolves.toMatchObject({ disposition: "confirmation_required" });
+      await expect(decideCommandAuthorization({ ...input, logicalCwd: scope.toUpperCase(), absoluteCwd: directory,
+        command: "Set-Content -LiteralPath 'new.txt' -Value 'text'" })).resolves.toMatchObject({ disposition: "confirmation_required" });
+      await expect(decideCommandAuthorization({ ...input,
+        command: `Set-Content -LiteralPath '../${scope.toUpperCase()}/new.txt' -Value 'text'` })).resolves.toMatchObject({ disposition: "blocked" });
+      await symlink(process.cwd(), path.join(directory, "redirect"), process.platform === "win32" ? "junction" : "dir");
+      await expect(decideCommandAuthorization({ ...input, command: "Set-Content -LiteralPath 'redirect/escape.txt' -Value 'bad'" }))
+        .resolves.toMatchObject({ disposition: "blocked" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 
   test("keeps standard behavior unchanged for commands not currently requiring confirmation", async () => {
     await expect(

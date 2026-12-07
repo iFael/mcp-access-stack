@@ -6,6 +6,7 @@ import {
   MAX_SYNCHRONOUS_OPERATION_TIMEOUT_MS,
   remainingOperationTimeMs,
   type OperationContext,
+  type OperationDeadline,
   type CommandConfirmationRequiredResult,
   type DirectRunCommandInput,
   type ParsedStartBackgroundTaskInput,
@@ -20,6 +21,7 @@ import {
   protectedGitPushReason,
 } from "./command-risk.js";
 import { decideCommandAuthorization } from "./confirmation-policy.js";
+import { validatePowerShellPreflight } from "./powershell-preflight.js";
 import { scheduledTaskPolicyReason } from "./scheduled-task-policy.js";
 import type { ResolvedWorkspace } from "../internal-types.js";
 import { normalizeRelativePath, PathSecurity } from "../path-security.js";
@@ -38,6 +40,7 @@ interface CommandAuthorizationScope {
   executionContext: "foreground" | "background";
   operation: string;
   interactive?: true;
+  deadline?: OperationDeadline;
 }
 
 export class ShellService {
@@ -60,10 +63,11 @@ export class ShellService {
       workspace,
       input,
       context.signal,
-      { executionContext: "foreground", operation: "run_command" },
+      { executionContext: "foreground", operation: "run_command", deadline },
     );
     if ("status" in prepared) return prepared;
     const timeoutMs = remainingOperationTimeMs(deadline);
+    if (timeoutMs <= 0) throw new AppError("AGENT_TIMEOUT", "Command deadline expired before execution.");
     if (input.elevated) {
       if (!this.elevationBroker) {
         throw new AppError(
@@ -161,12 +165,15 @@ export class ShellService {
       logicalCwd: cwd.logicalPath,
       absoluteCwd: cwd.absolutePath,
       directRisk: risk,
+      elevated,
       currentRequiresConfirmation: risk.destructive,
       fallbackReasons: risk.reasons,
     });
     if (authorization.disposition === "blocked") {
       throw new AppError(authorization.code, authorization.reason);
     }
+    await validatePowerShellPreflight(input.shell, input.command, cwd.absolutePath, cwd.logicalPath,
+      risk.destructive, scope.deadline ? remainingOperationTimeMs(scope.deadline) : input.timeoutMs, signal);
     const binding = {
       workspaceId: workspace.id,
       shell: input.shell,

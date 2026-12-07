@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, mkdir, open, readFile, realpath, rename, rmdir, unlink, writeFile, type FileHandle } from "node:fs/promises";
+import { link, lstat, mkdir, open, readFile, realpath, rename, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import {
   abortSignalError,
@@ -34,6 +34,9 @@ import {
   hashBuffer,
   normalizeReplacementLineEndings,
   readTextFile,
+  readStableBuffer,
+  hashStableFile,
+  withFileMutation,
 } from "./text-file.js";
 
 export class FileService {
@@ -146,34 +149,91 @@ export class FileService {
   async writeFile(
     workspace: ResolvedWorkspace,
     input: WriteFileInput,
+    signal?: AbortSignal,
   ): Promise<WriteFileResult> {
-    const security = new PathSecurity(workspace);
-    const authorized = await security.authorizeWriteTarget(input.path);
-    const contentBytes = Buffer.byteLength(input.content, "utf8");
+    return withFileMutation(async () => {
+      const security = new PathSecurity(workspace);
+      const authorized = await security.authorizeWriteTarget(input.path);
+      const guarded = input.expectedSha256 !== undefined;
+      if (guarded && (input.expectedSha256 === null) !== authorized.created) {
+        throw new AppError("INVALID_ARGUMENT", "Destination existence does not match the write precondition.");
+      }
+      const limit = guarded ? workspace.limits.maxFileBytes : undefined;
+      const before = authorized.created || input.backupPath === undefined ? undefined :
+        await readStableBuffer(authorized.absolutePath, limit, guarded);
+      const sha256Before = authorized.created ? null : before !== undefined ? hashBuffer(before) :
+        await hashStableFile(authorized.absolutePath, limit, guarded);
+      if (guarded && (input.expectedSha256?.toLowerCase() ?? null) !== sha256Before) {
+        throw new AppError("INVALID_ARGUMENT", "Destination SHA-256 changed; refresh before writing.");
+      }
 
-    const parentDirectory = path.dirname(authorized.absolutePath);
-    await mkdir(parentDirectory, { recursive: true });
+      let output: Buffer;
+      if (input.sourcePath !== undefined) {
+        const source = await security.authorizeExistingFileRead(input.sourcePath, "read_file");
+        // Never copy a link or the destination itself, including case aliases.
+        const comparison = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+        if (comparison(source.canonicalPath) === comparison(authorized.absolutePath) ||
+            comparison(source.absolutePath) !== comparison(source.canonicalPath)) {
+          throw new AppError("INVALID_PATH", "Copy source must be a distinct regular file without path redirection.");
+        }
+        output = await readStableBuffer(source.absolutePath, workspace.limits.maxFileBytes, true);
+        if (hashBuffer(output) !== input.expectedSourceSha256?.toLowerCase()) {
+          throw new AppError("INVALID_ARGUMENT", "Copy source SHA-256 changed.");
+        }
+        const current = await security.authorizeExistingFileRead(input.sourcePath, "read_file");
+        if (current.canonicalPath !== source.canonicalPath) {
+          throw new AppError("INVALID_PATH", "Copy source was redirected.");
+        }
+      } else {
+        output = Buffer.from(input.content!, "utf8");
+      }
 
-    const tempPath = path.join(
-      parentDirectory,
-      `.vs-code-gpt-${randomBytes(8).toString("hex")}.tmp`,
-    );
-    try {
-      await writeFile(tempPath, input.content, "utf8");
-      await rename(tempPath, authorized.absolutePath);
-    } catch (error) {
-      await unlink(tempPath).catch(() => undefined);
-      throw error;
-    }
+      const reauthorize = async (logicalPath: string, absolutePath: string) => {
+        if (signal?.aborted) throw abortSignalError(signal, "File mutation was cancelled.");
+        const current = await security.authorizeWriteTarget(logicalPath);
+        if (current.absolutePath !== absolutePath) {
+          throw new AppError("INVALID_PATH", "Write target changed after authorization.");
+        }
+      };
 
-    return {
-      path: authorized.logicalPath,
-      sizeBytes: contentBytes,
-      created: authorized.created,
-    };
+      if (!guarded) {
+        await mkdir(path.dirname(authorized.absolutePath), { recursive: true });
+      }
+      // Guarded writes use existing parents, preventing implicit creation outside
+      // the explicitly authorized destination and backup paths.
+      if (guarded && output.byteLength > workspace.limits.maxFileBytes) {
+        throw new AppError("FILE_TOO_LARGE", "Guarded write exceeds the configured workspace file-size limit.");
+      }
+      // Guarded operations require an existing destination parent before any
+      // backup side effect. Authorization of an exact file need not grant read access to its parent.
+      if (guarded) await realpath(path.dirname(authorized.absolutePath));
+      const backup = input.backupPath === undefined ? undefined :
+        await security.authorizeWriteTarget(input.backupPath);
+      if (backup !== undefined && (!backup.created || !before ||
+          backup.absolutePath === authorized.absolutePath)) {
+        throw new AppError("INVALID_ARGUMENT", "Backup requires a distinct, absent path and an existing destination.");
+      }
+      if (backup !== undefined && before !== undefined) {
+        await atomicWriteBuffer(backup.absolutePath, before, null,
+          () => reauthorize(backup.logicalPath, backup.absolutePath), 0o600);
+      }
+      await atomicWriteBuffer(authorized.absolutePath, output, sha256Before,
+        () => reauthorize(authorized.logicalPath, authorized.absolutePath));
+      return {
+        path: authorized.logicalPath,
+        sizeBytes: output.byteLength,
+        created: authorized.created,
+        ...(guarded ? { sha256Before, sha256After: hashBuffer(output),
+          ...(backup ? { backupPath: backup.logicalPath } : {}) } : {}),
+      };
+    }, signal);
   }
 
-  async deleteFile(workspace: ResolvedWorkspace, input: DeleteFileInput): Promise<DeleteFileResult> {
+  async deleteFile(workspace: ResolvedWorkspace, input: DeleteFileInput, signal?: AbortSignal): Promise<DeleteFileResult> {
+    return withFileMutation(() => this.deleteFileLocked(workspace, input), signal);
+  }
+
+  private async deleteFileLocked(workspace: ResolvedWorkspace, input: DeleteFileInput): Promise<DeleteFileResult> {
     const security = new PathSecurity(workspace);
     const logicalPath = security.authorizeWriteLogical(input.path);
     const authorized = await security.authorizeExisting(input.path, "file");
@@ -329,6 +389,15 @@ export class FileService {
   async patchFile(
     workspace: ResolvedWorkspace,
     input: PatchFileInput,
+    signal?: AbortSignal,
+  ): Promise<PatchFileResult> {
+    return withFileMutation(() => this.patchFileLocked(workspace, input, signal), signal);
+  }
+
+  private async patchFileLocked(
+    workspace: ResolvedWorkspace,
+    input: PatchFileInput,
+    signal?: AbortSignal,
   ): Promise<PatchFileResult> {
     const security = new PathSecurity(workspace);
     const authorized = await security.authorizeWriteTarget(input.path);
@@ -367,7 +436,10 @@ export class FileService {
 
     const dryRun = input.dryRun ?? false;
     if (!dryRun && changed) {
-      await atomicWriteBuffer(authorized.absolutePath, output);
+      await atomicWriteBuffer(authorized.absolutePath, output, contents.sha256, async () => {
+        if (signal?.aborted) throw abortSignalError(signal, "File mutation was cancelled.");
+        await security.authorizeWriteTarget(authorized.logicalPath);
+      });
     }
 
     return {
