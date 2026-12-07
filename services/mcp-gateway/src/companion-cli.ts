@@ -14,7 +14,7 @@ import { WakeOutbox } from "./edge/wake-outbox.js";
 import { COMPANION_UPDATE_CAPABILITY, UPDATE_WAKE_CAPABILITY, WAKE_EVENTS_CAPABILITY, type WakeEvent } from "@mcp-access-stack/edge-protocol";
 import { DesktopOAuthClient } from "./companion/desktop-oauth.js";
 import { acquireCompanionInstanceLock } from "./companion/companion-instance-lock.js";
-import { LocalRepositoryManager, parseGitHubAccountOwners } from "./companion/local-repository-manager.js";
+import { LocalRepositoryManager, parseGitHubAccountOwners, parseTrustedShellDirectories } from "./companion/local-repository-manager.js";
 import { PersonalBrowserBridge } from "./companion/personal-browser-bridge.js";
 import { ReloadableLocalAgent } from "./companion/reloadable-local-agent.js";
 import { ChatWake } from "./companion/chat-wake.js";
@@ -143,6 +143,7 @@ async function main(): Promise<void> {
     managedRoot: runtime.managedRoot,
     homeDirectory: os.homedir(),
     exposeComputerWorkspace: true,
+    trustedShellDirectories: parseTrustedShellDirectories(process.env.MCP_V3_TRUSTED_SHELL_DIRECTORIES),
     githubAccountOwners: parseGitHubAccountOwners(process.env.MCP_V3_GITHUB_ACCOUNT_OWNERS),
     onChanged: reloadLocalRuntime,
   });

@@ -92,8 +92,23 @@ export interface LocalRepositoryManagerOptions {
   githubAccountOwners?: readonly string[];
   exposeComputerWorkspace?: boolean;
   computerRoots?: readonly string[]; // Test fixture override; production discovers mounted drives.
+  trustedShellDirectories?: readonly string[]; // Host-owned explicit opt-in, never inferred from a repository binding.
   primaryRepositoryRoot?: () => string | undefined;
   onChanged?: () => Promise<void>;
+}
+
+export function parseTrustedShellDirectories(value: string | undefined): string[] {
+  if (!value?.trim()) return [];
+  let parsed: unknown;
+  try { parsed = JSON.parse(value); } catch {
+    throw new AppError("POLICY_INVALID", "Trusted shell directories must be a JSON array of absolute paths.");
+  }
+  if (!Array.isArray(parsed) || parsed.length > 32 || parsed.some(entry =>
+    typeof entry !== "string" || !path.isAbsolute(entry) || entry.length > 4096 ||
+    /[\0\r\n]/u.test(entry))) {
+    throw new AppError("POLICY_INVALID", "Trusted shell directories must be a bounded JSON array of absolute paths.");
+  }
+  return parsed as string[];
 }
 
 export function parseGitHubAccountOwners(value: string | undefined): string[] {
@@ -639,6 +654,24 @@ export class LocalRepositoryManager implements RepositoryExecutor {
         ? await listLocalComputerRoots(this.homeDirectory, this.platform)
         : [...this.options.computerRoots]
       : [];
+    const trustedShellDirectories: string[] = [];
+    for (const configured of this.options.trustedShellDirectories ?? []) {
+      if (!path.isAbsolute(configured)) throw new AppError("POLICY_INVALID", "Trusted shell directory must be absolute.");
+      const absolute = path.resolve(configured);
+      const canonical = await realpath(absolute);
+      if (!(await lstat(absolute)).isDirectory() ||
+          !isInside(absolute, canonical, this.platform) || !isInside(canonical, absolute, this.platform) ||
+          isInside(canonical, this.homeDirectory, this.platform) ||
+          isInside(canonical, this.stateDirectory, this.platform) ||
+          isInside(this.stateDirectory, canonical, this.platform) ||
+          !computerRoots.some(root => isInside(root, canonical, this.platform) && !isInside(canonical, root, this.platform))) {
+        throw new AppError("POLICY_INVALID", "Trusted shell directory must be a real, narrow directory within an exposed computer root, outside runtime state.");
+      }
+      if (trustedShellDirectories.some(existing => isInside(existing, canonical, this.platform) && isInside(canonical, existing, this.platform))) {
+        throw new AppError("POLICY_INVALID", "Duplicate trusted shell directory.");
+      }
+      trustedShellDirectories.push(canonical);
+    }
     const registeredIds = new Set(this.state.repositories.map((repository) => repository.workspaceId));
     const computerWorkspace = computerRoots.map((rootPath) => {
       const baseId = `computer-${createHash("sha256").update(
@@ -647,6 +680,9 @@ export class LocalRepositoryManager implements RepositoryExecutor {
       let id = baseId;
       while (registeredIds.has(id)) id += "-host";
       registeredIds.add(id);
+      const trustedShellRoots = trustedShellDirectories
+        .filter(directory => isInside(rootPath, directory, this.platform))
+        .map(directory => path.relative(rootPath, directory).split(path.sep).join("/"));
       return {
         id,
         name: computerRoots.length === 1 ? "Local computer" : `Local computer (${rootPath})`,
@@ -655,6 +691,7 @@ export class LocalRepositoryManager implements RepositoryExecutor {
         enabled: true,
         permissionProfile: "full-repo-write" as const,
         confirmationMode: "standard" as const,
+        ...(trustedShellRoots.length ? { trustedShellRoots } : {}),
         allowedRoots: ["."],
         blockedGlobs: [
           "**/MCP V3/Local/**",

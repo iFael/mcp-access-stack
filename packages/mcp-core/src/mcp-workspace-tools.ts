@@ -723,8 +723,10 @@ export function registerWorkspaceTools(
       {
         title: "Write file",
         description:
-          "Creates or overwrites a text file inside the workspace. path is relative to the workspace root. " +
-          "Writes are allowed only when the workspace policy enables allowWrites (for example under Desktop/Project).",
+          "Creates or updates a file inside the workspace. Use content for text, or sourcePath with expectedSourceSha256 for native byte copying. " +
+          "For safe creation set expectedSha256 to null; for replacement supply the current destination hash and optionally a new backupPath. " +
+          "Restore by copying the backup with both current hashes. All paths are workspace-relative and independently authorized. " +
+          "Prefer this tool over shell copy and overwrite commands.",
         inputSchema: writeFileInputSchema,
         outputSchema: writeFileResultSchema,
         annotations: {

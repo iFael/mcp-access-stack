@@ -612,8 +612,13 @@ export class LocalAgent {
       writeFileInputSchema,
       input,
       context,
-      (parsed) => ({ path: parsed.path }),
-      (workspace, parsed) => this.fileService.writeFile(workspace, parsed),
+      (parsed) => ({ path: parsed.path,
+        ...(typeof parsed.expectedSha256 === "string" ? { expectedSha: parsed.expectedSha256 } : {}),
+        ...(parsed.sourcePath === undefined && parsed.backupPath === undefined ? {} : {
+          query: JSON.stringify({ sourcePath: parsed.sourcePath, backupPath: parsed.backupPath }),
+        }),
+      }),
+      (workspace, parsed, activeContext) => this.fileService.writeFile(workspace, parsed, activeContext.signal),
     );
   }
 
@@ -628,7 +633,7 @@ export class LocalAgent {
       input,
       context,
       (parsed) => ({ path: parsed.path }),
-      (workspace, parsed) => this.fileService.patchFile(workspace, parsed),
+      (workspace, parsed, activeContext) => this.fileService.patchFile(workspace, parsed, activeContext.signal),
     );
   }
 
@@ -643,7 +648,7 @@ export class LocalAgent {
       input,
       context,
       (parsed) => ({ path: parsed.path }),
-      (workspace, parsed) => this.fileService.deleteFile(workspace, parsed),
+      (workspace, parsed, activeContext) => this.fileService.deleteFile(workspace, parsed, activeContext.signal),
     );
   }
 

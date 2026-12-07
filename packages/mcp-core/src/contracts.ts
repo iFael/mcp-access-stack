@@ -178,9 +178,24 @@ export const writeFileInputSchema = z
   .object({
     workspaceId: workspaceIdSchema,
     path: relativePathSchema,
-    content: z.string(),
+    content: z.string().optional(),
+    sourcePath: relativePathSchema.optional(),
+    expectedSourceSha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+    // null requires that the destination does not exist.
+    expectedSha256: z.string().regex(/^[a-f0-9]{64}$/i).nullable().optional(),
+    // Explicit, independently authorized, new file for the original bytes.
+    backupPath: relativePathSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, context) => {
+    const copy = value.sourcePath !== undefined;
+    if (copy === (value.content !== undefined) ||
+        copy !== (value.expectedSourceSha256 !== undefined) ||
+        (copy && value.expectedSha256 === undefined) ||
+        (value.backupPath !== undefined && typeof value.expectedSha256 !== "string")) {
+      context.addIssue({ code: "custom", message: "Provide content or sourcePath with source/destination SHA-256 preconditions. Backup requires an existing destination SHA-256." });
+    }
+  });
 
 export type WriteFileInput = z.infer<typeof writeFileInputSchema>;
 
@@ -189,6 +204,9 @@ export const writeFileResultSchema = z
     path: z.string(),
     sizeBytes: z.number().int().nonnegative(),
     created: z.boolean(),
+    sha256Before: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+    sha256After: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    backupPath: relativePathSchema.optional(),
   })
   .strict();
 

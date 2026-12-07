@@ -7,7 +7,7 @@ import {
   type PolicyFile,
   type WorkspaceSummary,
 } from "@vs-code-gpt/shared";
-import { normalizeRelativePath, resolveAllowedRoot } from "./path-security.js";
+import { normalizeRelativePath, resolveAllowedRoot, PathSecurity, toNativeAbsolute } from "./path-security.js";
 import type { ResolvedWorkspace } from "./internal-types.js";
 
 export class WorkspaceRegistry {
@@ -153,7 +153,7 @@ async function resolveWorkspaces(
       ...new Set([...mandatoryBlockedGlobs, ...workspace.blockedGlobs]),
     ];
 
-    resolved.set(workspace.id, {
+    const candidate: ResolvedWorkspace = {
       id: workspace.id,
       name: workspace.name,
       rootPath: workspace.rootPath,
@@ -172,7 +172,28 @@ async function resolveWorkspaces(
       }),
       allowedShells,
       ...(workspace.sourceControl === undefined ? {} : { sourceControl: workspace.sourceControl }),
-    });
+    };
+    if (workspace.trustedShellRoots?.length) {
+      const security = new PathSecurity(candidate);
+      const compare = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+      const contains = (root: string, value: string) => root === "." ||
+        compare(value) === compare(root) || compare(value).startsWith(compare(root) + "/");
+      const roots = new Set<string>();
+      for (const entry of workspace.trustedShellRoots) {
+        const logical = normalizeRelativePath(entry);
+        if (roots.has(compare(logical)) || !allowShell.some(root => contains(root, logical)) ||
+            !allowWrites.some(root => contains(root, logical)) || security.isSubtreeBlocked(logical)) {
+          throw new AppError("POLICY_INVALID", "Trusted shell root is duplicate, blocked or outside the write/shell policy.");
+        }
+        const directory = await security.authorizeExisting(logical, "directory");
+        if (directory.canonicalPath !== toNativeAbsolute(canonicalRootPath, logical)) {
+          throw new AppError("POLICY_INVALID", "Trusted shell root cannot be redirected.");
+        }
+        roots.add(compare(logical));
+        (candidate.trustedShellRoots ??= []).push(logical);
+      }
+    }
+    resolved.set(workspace.id, candidate);
   }
 
   return resolved;

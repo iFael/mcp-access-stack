@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, jest } from "@jest/globals";
-import { AppError } from "@vs-code-gpt/shared";
+import { AppError, writeFileInputSchema } from "@vs-code-gpt/shared";
 import { PROGRESS_CARD_URI } from "../src/mcp-browser-tools.js";
 import type {
   BackgroundTaskListResult,
@@ -554,6 +554,35 @@ function registeredTools(server: McpServer): Record<string, RegisteredTool> {
 }
 
 describe("registerWorkspaceTools", () => {
+  it("preserves legacy writes and validates native copy and backup preconditions", async () => {
+    const legacy = { workspaceId: "ws", path: "a.txt", content: "x" };
+    const copy = { workspaceId: "ws", path: "a.txt", sourcePath: "dist/a.txt",
+      expectedSourceSha256: "1".repeat(64), expectedSha256: "0".repeat(64), backupPath: "a.bak" };
+    expect(writeFileInputSchema.parse(legacy)).toEqual(legacy);
+    expect(writeFileInputSchema.parse(copy)).toEqual(copy);
+    for (const invalid of [
+      { workspaceId: "ws", path: "a.txt" },
+      { ...copy, content: "ambiguous" },
+      { ...copy, expectedSourceSha256: undefined },
+      { ...copy, expectedSha256: undefined },
+      { ...copy, expectedSha256: null },
+      { ...legacy, backupPath: "a.bak" },
+    ]) expect(writeFileInputSchema.safeParse(invalid).success).toBe(false);
+    const executor = new MockWorkspaceExecutor();
+    const write = jest.fn(async (_input: import("@vs-code-gpt/shared").WriteFileInput) => ({
+      path: copy.path, sizeBytes: 1, created: false, sha256Before: copy.expectedSha256,
+      sha256After: copy.expectedSourceSha256, backupPath: copy.backupPath,
+    }));
+    Object.assign(executor, { writeFile: write });
+    const server = new McpServer({ name: "test", version: "0.0.0" }, { capabilities: { tools: {} } });
+    registerWorkspaceTools(server, executor, { includeTools: ["write_file"], securitySchemes: [{ type: "noauth" }] });
+    const response = await registeredTools(server).write_file!.handler(copy, { signal: new AbortController().signal });
+    expect(response.isError).toBeFalsy();
+    expect(response.structuredContent).toMatchObject({ sha256Before: copy.expectedSha256, sha256After: copy.expectedSourceSha256, backupPath: copy.backupPath });
+    expect(write.mock.calls[0]?.[0]).toEqual(copy);
+    await server.close();
+  });
+
   it("returns aggregate receipt inventory only and never substitutes another capability", async () => {
     const executor = new MockWorkspaceExecutor();
     const inventory = jest.fn(async () => ({ state: "absent" as const, count: 0 as const }));

@@ -55,6 +55,7 @@ export async function runShellCommand(
   timeoutMs: number,
   signal?: AbortSignal,
   deadline: OperationDeadline = createOperationDeadline(timeoutMs, undefined),
+  stdinText?: string,
 ): Promise<RunCommandResult> {
   const spec = await resolveShellSpec(shell, command, cwd);
   const startedAt = Date.now();
@@ -63,7 +64,7 @@ export async function runShellCommand(
       cwd,
       shell: false,
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [stdinText === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
 
@@ -121,6 +122,12 @@ export async function runShellCommand(
         : "SHELL_FAILED";
       reject(new AppError(code, `Failed to start ${shell}.`, { cause: error }));
     });
+
+    if (stdinText !== undefined) {
+      // A fixed parser process receives the untrusted source as data, never argv.
+      child.stdin?.on("error", () => { /* close/exit reports failure */ });
+      child.stdin?.end(stdinText, "utf8");
+    }
 
     child.on("close", async (exitCode) => {
       if (settled) return;
