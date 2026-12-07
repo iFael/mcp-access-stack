@@ -86,6 +86,34 @@ async function readTextOrUndefined(filePath: string): Promise<string | undefined
 }
 
 describe("FileMutationReceiptStore", () => {
+  it("returns only a complete stable snapshot for the expected inventory digest", async () => {
+    const store = storeFor();
+    const expected = identity();
+    await store.reserve(expected);
+    const filename = path.join(await receiptDirectory(), receiptName());
+    const original = await readFile(filename);
+    const inventory = await store.inventory();
+    if (inventory.state !== "ready") throw new Error("Fixture inventory unavailable");
+
+    const snapshot = await store.snapshotForMigration(inventory.digest);
+    expect(snapshot).toMatchObject({
+      workspaceId: "repo", layout: "external", digest: inventory.digest,
+      files: [{ name: receiptName(), content: original }],
+    });
+    expect(await store.inventory()).toEqual(inventory);
+    expect(await readFile(filename)).toEqual(original);
+
+    await store.markExecuting(expected);
+    await expect(store.snapshotForMigration(inventory.digest)).rejects.toThrow("GIT_RECEIPT_SNAPSHOT_UNAVAILABLE");
+  });
+
+  it("rejects a legacy snapshot with an unverified workspace identity", async () => {
+    initializeGitRepository(workspaceRoot);
+    await storeFor("old-scope", undefined, false).reserve(identity({ workspaceId: "old-scope" }));
+    await expect(storeFor().snapshotForMigration("a".repeat(64))).rejects.toThrow("GIT_RECEIPT_SNAPSHOT_UNAVAILABLE");
+    expect(await readdir(legacyDirectory())).toEqual([receiptName()]);
+  });
+
   it("projects only the stable first legacy mismatch and never mutates its bytes or layout", async () => {
     initializeGitRepository(workspaceRoot);
     const previousWorkspace = "fixture-old-private";

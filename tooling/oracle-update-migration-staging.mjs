@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { parseMutationReceipt, reserveMutationReceipt } from "@vs-code-gpt/shared";
 
 const APP_ID = 0x4d435042; // MCPB; never initialize an existing runtime database.
 const ALLOWED = {
@@ -84,7 +85,7 @@ export function describeMigrationBatch(records) {
   return {count:items.length,digest:hash(JSON.stringify(items)),items};
 }
 
-export function openMigrationStaging(db) {
+function openStagingTable(db, appId) {
   db.exec("BEGIN IMMEDIATE");
   try {
     const id=db.prepare("PRAGMA application_id").get().application_id;
@@ -92,8 +93,8 @@ export function openMigrationStaging(db) {
     const objects=db.prepare("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
     if (id===0 && version===0 && objects.length===0) {
       db.exec(`CREATE TABLE migration_shadow (key TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL) STRICT;
-        PRAGMA application_id = ${APP_ID}; PRAGMA user_version = 1;`);
-    } else if (id!==APP_ID || version!==1 || objects.length!==1 || objects[0].type!=="table" || objects[0].name!=="migration_shadow") {
+        PRAGMA application_id = ${appId}; PRAGMA user_version = 1;`);
+    } else if (id!==appId || version!==1 || objects.length!==1 || objects[0].type!=="table" || objects[0].name!=="migration_shadow") {
       invalid("MIGRATION_NOT_DEDICATED_STAGING_DATABASE");
     }
     db.exec("COMMIT");
@@ -101,6 +102,36 @@ export function openMigrationStaging(db) {
   const lookup=db.prepare("SELECT payload,digest FROM migration_shadow WHERE key=?");
   const write=db.prepare("INSERT INTO migration_shadow (key,payload,digest) VALUES (?,?,?)");
   const listing=db.prepare("SELECT key,payload,digest FROM migration_shadow ORDER BY key");
+  return { lookup, write, listing };
+}
+
+function insertStagingItems(db, { lookup, write }, items, verify) {
+  db.exec("BEGIN IMMEDIATE");
+  let inserted = 0;
+  let repeated = 0;
+  try {
+    for (const item of items) {
+      const old = lookup.get(item.key);
+      if (old) {
+        if (old.digest !== item.digest || old.payload !== item.payload) invalid("MIGRATION_IDENTITY_CONFLICT");
+        repeated++;
+      } else {
+        write.run(item.key, item.payload, item.digest);
+        inserted++;
+      }
+    }
+    const state = verify({ inserted, repeated });
+    db.exec("COMMIT");
+    return { inserted, repeated, ...state };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function openMigrationStaging(db) {
+  const table = openStagingTable(db, APP_ID);
+  const { listing } = table;
   function reconcile(){
     const rows=listing.all();
     const paired=new Map();
@@ -129,20 +160,125 @@ export function openMigrationStaging(db) {
   function importBatch(records, expected) {
     const batch=describeMigrationBatch(records);
     if (!expected || typeof expected.digest!=="string" || !SHA.test(expected.digest) || batch.count!==expected.count || batch.digest!==expected.digest) invalid("MIGRATION_MANIFEST_MISMATCH");
-    db.exec("BEGIN IMMEDIATE");
-    let inserted=0,repeated=0;
-    try {
-      for(const item of batch.items){
-        const old=lookup.get(item.key);
-        if(old){
-          if(old.digest!==item.digest || old.payload!==item.payload) invalid("MIGRATION_IDENTITY_CONFLICT");
-          repeated++;
-        } else { write.run(item.key,item.payload,item.digest); inserted++; }
-      }
-      const state=reconcile();
-      db.exec("COMMIT");
-      return {inserted,repeated,...state};
-    }catch(e){db.exec("ROLLBACK");throw e;}
+    return insertStagingItems(db, table, batch.items, reconcile);
   }
   return {importBatch,reconcile};
+}
+
+/**
+ * Offline rehearsal for one independently verified source materialization.
+ * The caller supplies a trusted binding and inventory manifest. This database
+ * stores receipt bytes privately and does not acquire any writer authority.
+ */
+export function openGitReceiptStaging(db, binding) {
+  const scope = [binding?.source, binding?.ownerId, binding?.repositoryId, binding?.materializationId,
+    binding?.hostId, binding?.workspaceId];
+  if (!["oracle", "windows"].includes(scope[0]) ||
+      !scope.every(id => typeof id === "string" && TOKEN.test(id))) {
+    invalid("GIT_RECEIPT_INVALID_BINDING");
+  }
+  const table = openStagingTable(db, 0x4d435047); // MCPG, separate from update journals.
+  const workspaceId = scope[5];
+  const maxFiles = 10_000;
+  const maxFileBytes = 512 * 1024;
+  const maxTotalBytes = 32 * 1024 * 1024;
+
+  function headerFor(snapshot, manifest) {
+    if (!manifest || !Number.isSafeInteger(manifest.count) || manifest.count < 0 || manifest.count > maxFiles ||
+        typeof manifest.digest !== "string" || !SHA.test(manifest.digest) ||
+        snapshot.workspaceId !== workspaceId || !["legacy", "external"].includes(snapshot.layout) ||
+        typeof snapshot.namespace !== "string" || !SHA.test(snapshot.namespace) || snapshot.digest !== manifest.digest) {
+      invalid("GIT_RECEIPT_MANIFEST_MISMATCH");
+    }
+    return { scope, layout: snapshot.layout, namespace: snapshot.namespace, digest: manifest.digest, count: manifest.count };
+  }
+
+  function checkFiles(files, header, visit) {
+    const hashes = [];
+    const counts = { reserved: 0, executing: 0, completed: 0, reconciliation_required: 0 };
+    let previous = "";
+    let budget = maxTotalBytes;
+    for (const { name, content } of files) {
+      if (typeof name !== "string" || name <= previous || !/^[a-f0-9]{64}\.json$/u.test(name) ||
+          !Buffer.isBuffer(content) || content.length === 0 || content.length > Math.min(maxFileBytes, budget) ||
+          hashes.length >= header.count) invalid("GIT_RECEIPT_INVALID_SNAPSHOT");
+      let receipt;
+      try {
+        receipt = parseMutationReceipt(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(content)));
+      } catch {
+        invalid("GIT_RECEIPT_INVALID_SNAPSHOT");
+      }
+      if (receipt.identity.workspaceId !== workspaceId || name !== hash(receipt.identity.idempotencyKey) + ".json") {
+        invalid("GIT_RECEIPT_INVALID_SNAPSHOT");
+      }
+      budget -= content.length;
+      previous = name;
+      counts[receipt.state]++;
+      hashes.push(name + ":" + hash(content));
+      visit(receipt);
+    }
+    if (hashes.length !== header.count || hash(JSON.stringify([header.namespace, hashes])) !== header.digest) {
+      invalid("GIT_RECEIPT_MANIFEST_MISMATCH");
+    }
+    return { count: header.count, digest: header.digest, counts };
+  }
+
+  function checkedRecord(row) {
+    if (row.digest !== hash(row.payload)) invalid("MIGRATION_STAGING_CORRUPT");
+    return row;
+  }
+
+  function inspect(manifest, visit = () => {}) {
+    const rows = table.listing.iterate();
+    try {
+      const first = rows.next().value;
+      if (first?.key !== "") invalid("GIT_RECEIPT_MANIFEST_MISMATCH");
+      const { payload } = checkedRecord(first);
+      let metadata;
+      try { metadata = JSON.parse(payload); }
+      catch { invalid("MIGRATION_STAGING_CORRUPT"); }
+      const header = headerFor({ ...metadata, workspaceId }, manifest);
+      if (payload !== JSON.stringify(header)) invalid("GIT_RECEIPT_MANIFEST_MISMATCH");
+      function* files() {
+        for (const row of rows) {
+          if (row.payload.length > Math.ceil(maxFileBytes / 3) * 4) invalid("MIGRATION_STAGING_CORRUPT");
+          const { key, payload: encoded } = checkedRecord(row);
+          const content = Buffer.from(encoded, "base64");
+          if (content.toString("base64") !== encoded) invalid("MIGRATION_STAGING_CORRUPT");
+          yield { name: key, content };
+        }
+      }
+      return checkFiles(files(), header, visit);
+    } finally {
+      rows.return();
+    }
+  }
+
+  function importSnapshot(snapshot, manifest) {
+    if (!snapshot || !Array.isArray(snapshot.files) || snapshot.files.length > maxFiles) {
+      invalid("GIT_RECEIPT_INVALID_SNAPSHOT");
+    }
+    const header = headerFor(snapshot, manifest);
+    checkFiles(snapshot.files, header, () => {});
+    const items = [
+      { key: "", payload: JSON.stringify(header) },
+      ...snapshot.files.map(file => ({ key: file.name, payload: file.content.toString("base64") })),
+    ].map(item => ({ ...item, digest: hash(item.payload) }));
+    const { repeated, ...state } = insertStagingItems(db, table, items, ({ inserted, repeated }) => {
+      if (inserted !== 0 && repeated !== 0) invalid("MIGRATION_STAGING_CORRUPT");
+      return inspect(manifest);
+    });
+    return { ...state, inserted: repeated === 0 ? header.count : 0, repeated: repeated === 0 ? 0 : header.count };
+  }
+
+  function replay(identity, manifest) {
+    let existing;
+    inspect(manifest, receipt => {
+      if (identity?.idempotencyKey === receipt.identity.idempotencyKey) existing = receipt;
+    });
+    if (!existing) invalid("GIT_RECEIPT_NOT_FOUND");
+    return reserveMutationReceipt(existing, identity);
+  }
+
+  return { importSnapshot, verifySnapshot: manifest => inspect(manifest), replay };
 }

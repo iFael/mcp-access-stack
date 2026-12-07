@@ -254,6 +254,20 @@ export type MutationReceiptInventory =
   | { state: "ready"; layout: "legacy" | "external"; count: number; digest: string;
       counts: Record<MutationReceipt["state"], number> };
 
+interface ReceiptSnapshotFile {
+  name: string;
+  content: Buffer;
+}
+
+/** Private migration input. Keep the contents inside the trusted host. */
+export interface MutationReceiptSnapshot {
+  workspaceId: string;
+  layout: "legacy" | "external";
+  namespace: string;
+  digest: string;
+  files: readonly ReceiptSnapshotFile[];
+}
+
 const INVENTORY_MAX_FILES = 10_000;
 const INVENTORY_MAX_BYTES = 512 * 1024;
 const INVENTORY_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
@@ -382,16 +396,11 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
     return legacy;
   }
 
-  /**
-   * Inspect a host-scoped receipt namespace with no writes, locks, initialization
-   * or migration. The caller supplies scope through the existing trusted store
-   * options. Observable changes block the snapshot; cutover still needs a fence.
-   */
   /** Read only the first eligible mismatch, using the inventory's path and
    * snapshot checks. The public inventory never returns these projections. */
   async legacyOriginProbe(canonicalRepository: string): Promise<GitReceiptOriginProbeResult> {
     let identity: MutationReceiptIdentity | undefined;
-    const result = await this.inventory(candidate => { identity = candidate; });
+    const result = await this.scanInventory(candidate => { identity = candidate; });
     if (!identity || result.state !== "blocked" || result.diagnostic !== "identity_mismatch") {
       return { state: result.state === "blocked" && result.diagnostic !== "identity_mismatch"
         ? "unavailable" : "no_eligible_receipt" };
@@ -411,7 +420,25 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
     };
   }
 
-  async inventory(onLegacyMismatch?: (identity: MutationReceiptIdentity) => void): Promise<MutationReceiptInventory> {
+  /** Inspect the namespace without creating files, taking a lease or migrating. */
+  async inventory(): Promise<MutationReceiptInventory> {
+    return this.scanInventory();
+  }
+
+  /** Prepare a copy for an offline rehearsal. A live cutover still needs a writer fence. */
+  async snapshotForMigration(expectedDigest: string): Promise<MutationReceiptSnapshot> {
+    let snapshot: MutationReceiptSnapshot | undefined;
+    const inventory = await this.scanInventory(undefined, candidate => { snapshot = candidate; });
+    if (inventory.state !== "ready" || inventory.digest !== expectedDigest || !snapshot) {
+      throw new Error("GIT_RECEIPT_SNAPSHOT_UNAVAILABLE");
+    }
+    return snapshot;
+  }
+
+  private async scanInventory(
+    onLegacyMismatch?: (identity: MutationReceiptIdentity) => void,
+    onSnapshot?: (snapshot: MutationReceiptSnapshot) => void,
+  ): Promise<MutationReceiptInventory> {
     try {
       const workspaceRoot = await realpath(path.resolve(this.workspaceRoot));
       const stateRoot = path.resolve(this.options.stateRoot ?? getDataDirectory());
@@ -457,12 +484,14 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
         return { state: "absent", count: 0 };
       }
       const dir = mode === "external" ? external : legacy;
-      const scan = async (): Promise<{
+      const scan = async (captureFiles = false): Promise<{
         count: number; counts: Record<MutationReceipt["state"], number>; digest: string;
+        files: ReceiptSnapshotFile[];
         mismatch?: MutationReceiptIdentity;
       }> => {
         const names = await inventoryNames(dir, mode === "external");
         const hashes: string[] = [];
+        const files: ReceiptSnapshotFile[] = [];
         const counts = { reserved: 0, executing: 0, completed: 0, reconciliation_required: 0 };
         let budget = INVENTORY_MAX_TOTAL_BYTES;
         for (const name of names) {
@@ -483,7 +512,7 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
               }
               return { count: names.length, counts,
                 digest: receiptDigest(JSON.stringify([namespace, names, hashes])),
-                mismatch: receipt.identity };
+                mismatch: receipt.identity, files };
             }
             throw new ReceiptInventoryBlocked("identity_mismatch", {
               layout: mode, workspaceIdMismatch, filenameDigestMismatch,
@@ -491,16 +520,17 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
           }
           counts[receipt.state]++;
           hashes.push(name + ":" + createHash("sha256").update(content).digest("hex"));
+          if (captureFiles) files.push({ name, content });
         }
         if (JSON.stringify(names) !== JSON.stringify(await inventoryNames(dir, mode === "external"))) {
           throw new ReceiptInventoryBlocked("snapshot_changed");
         }
-        return { count: names.length, counts, digest: receiptDigest(JSON.stringify([namespace, hashes])) };
+        return { count: names.length, counts, digest: receiptDigest(JSON.stringify([namespace, hashes])), files };
       };
 
       const first = await scan();
       if (await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
-      const second = await scan();
+      const second = await scan(onSnapshot !== undefined);
       if (first.digest !== second.digest || await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
       if (second.mismatch) {
         if (!first.mismatch || !onLegacyMismatch) throw new ReceiptInventoryBlocked("snapshot_changed");
@@ -510,6 +540,9 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
         });
       }
       if (first.mismatch) throw new ReceiptInventoryBlocked("snapshot_changed");
+      onSnapshot?.({
+        workspaceId: this.options.workspaceId, layout: mode, namespace, digest: second.digest, files: second.files,
+      });
       return { state: "ready", layout: mode, count: second.count, counts: second.counts, digest: second.digest };
     } catch (error) {
       if (error instanceof ReceiptInventoryBlocked) {

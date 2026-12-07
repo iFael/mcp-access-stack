@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {DatabaseSync,backup} from "node:sqlite";
-import {mkdtempSync,rmSync} from "node:fs";
+import {mkdirSync,mkdtempSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {describeMigrationBatch,openMigrationStaging,projectUpdateJournal} from "./oracle-update-migration-staging.mjs";
+import {createHash} from "node:crypto";
+import {describeMigrationBatch,openGitReceiptStaging,openMigrationStaging,projectUpdateJournal} from "./oracle-update-migration-staging.mjs";
 
 const key=n=>"upd_00000000-0000-4000-8000-"+String(n).padStart(12,"0");
 const stamp="2026-01-01T00:00:00.000Z";
@@ -96,4 +97,107 @@ test("projects host journals under an external binding without exporting approva
  assert.throws(()=>projectUpdateJournal({source:"oracle",binding,record:{...or,ownerScope:"other"}}),/MIGRATION_OWNER_BINDING_MISMATCH/u);
  assert.throws(()=>projectUpdateJournal({source:"windows",binding,record:{...wi,phase:undefined}}),/MIGRATION_INVALID_JOURNAL/u);
  assert.equal(projectUpdateJournal({source:"windows",binding:{...binding,validatedHistoricalScope:false},record:{...wi,state:"succeeded"}}).approvalState,"unknown");
+});
+
+const receiptScope = {
+  source: "oracle", ownerId: "owner", repositoryId: "repo", materializationId: "oracle-fixture",
+  hostId: "host", workspaceId: "fixture-workspace",
+};
+const receiptHash = value => createHash("sha256").update(value).digest("hex");
+const receiptIdentity = key => ({
+  workspaceId: receiptScope.workspaceId, operation: "git_push_branch", targetResource: "origin/fixture",
+  canonicalArgumentsDigest: "1".repeat(64), idempotencyKey: key,
+});
+
+function receiptSnapshot(receipts) {
+  const namespace = "f".repeat(64);
+  const files = receipts.map(receipt => ({
+    name: receiptHash(receipt.identity.idempotencyKey) + ".json",
+    content: Buffer.from(JSON.stringify(receipt) + "\n"),
+  })).sort((a, b) => a.name.localeCompare(b.name));
+  const digest = receiptHash(JSON.stringify([namespace, files.map(file => file.name + ":" + receiptHash(file.content))]));
+  return { workspaceId: receiptScope.workspaceId, layout: "external", namespace, digest, files };
+}
+
+test("stages exact receipt bytes and proves offline replay after restoring SQLite", async t => {
+  const completed = { identity: receiptIdentity("done"), state: "completed", result: { remoteSha: "a".repeat(40) } };
+  const pending = { identity: receiptIdentity("pending"), state: "reconciliation_required" };
+  const snapshot = receiptSnapshot([completed, pending]);
+  const manifest = { count: 2, digest: snapshot.digest };
+  const db = memory(t);
+  const staging = openGitReceiptStaging(db, receiptScope);
+  assert.deepEqual(staging.importSnapshot(snapshot, manifest), {
+    inserted: 2, repeated: 0, ...manifest, counts: { reserved: 0, executing: 0, completed: 1, reconciliation_required: 1 },
+  });
+  const repeated = staging.importSnapshot(snapshot, manifest);
+  assert.equal(repeated.inserted, 0);
+  assert.equal(repeated.repeated, 2);
+  const directory = mkdtempSync(join(tmpdir(), "mcp-receipts-restore-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const filename = join(directory, "backup.sqlite");
+  await backup(db, filename);
+  const restored = new DatabaseSync(filename);
+  try {
+    const recovered = openGitReceiptStaging(restored, receiptScope);
+    assert.deepEqual(recovered.verifySnapshot(manifest), { ...manifest, counts: repeated.counts });
+    assert.deepEqual(recovered.replay(completed.identity, manifest), { disposition: "replay_completed", receipt: completed });
+    assert.deepEqual(recovered.replay(pending.identity, manifest), { disposition: "reconciliation_required", receipt: pending });
+    assert.throws(() => recovered.replay(receiptIdentity("absent"), manifest), /GIT_RECEIPT_NOT_FOUND/u);
+    assert.throws(() => recovered.replay({ ...completed.identity, targetResource: "another-target" }, manifest), /idempotency/iu);
+  } finally {
+    restored.close();
+  }
+});
+
+test("imports the file store snapshot without mutating it or repeating its Git effect", async t => {
+  const { register } = await import("tsx/esm/api");
+  const unregister = register();
+  let FileMutationReceiptStore;
+  try {
+    ({ FileMutationReceiptStore } = await import("../services/workspace-agent/src/source-control/file-mutation-receipt-store.ts"));
+  } finally {
+    unregister();
+  }
+  const directory = mkdtempSync(join(tmpdir(), "mcp-git-receipt-fixture-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const workspaceRoot = join(directory, "checkout");
+  mkdirSync(workspaceRoot);
+  const store = new FileMutationReceiptStore(workspaceRoot, {
+    workspaceId: receiptScope.workspaceId, stateRoot: join(directory, "state"),
+  });
+  const identity = receiptIdentity("from-file-store");
+  await store.reserve(identity);
+  await store.markExecuting(identity);
+  const original = await store.markCompleted(identity, { remoteSha: "a".repeat(40) });
+  const inventory = await store.inventory();
+  assert.equal(inventory.state, "ready");
+
+  const staging = openGitReceiptStaging(memory(t), receiptScope);
+  assert.equal(staging.importSnapshot(await store.snapshotForMigration(inventory.digest), inventory).inserted, 1);
+  assert.deepEqual(staging.replay(identity, inventory), { disposition: "replay_completed", receipt: original });
+  assert.deepEqual(await store.inventory(), inventory);
+});
+
+test("rejects changed manifests, wrong sources, unbound identities and database corruption", t => {
+  const receipt = { identity: receiptIdentity("done"), state: "reserved" };
+  const snapshot = receiptSnapshot([receipt]);
+  const manifest = { count: 1, digest: snapshot.digest };
+  const db = memory(t);
+  const staging = openGitReceiptStaging(db, receiptScope);
+  const wrongWorkspace = receiptSnapshot([{ ...receipt, identity: { ...receipt.identity, workspaceId: "old-scope" } }]);
+  assert.throws(() => staging.importSnapshot(wrongWorkspace, { count: 1, digest: wrongWorkspace.digest }), /GIT_RECEIPT_INVALID_SNAPSHOT/u);
+  assert.throws(() => staging.importSnapshot(snapshot, { ...manifest, count: 2 }), /GIT_RECEIPT_MANIFEST_MISMATCH/u);
+  assert.throws(() => staging.verifySnapshot(manifest), /GIT_RECEIPT_MANIFEST_MISMATCH/u);
+  staging.importSnapshot(snapshot, manifest);
+  const changed = receiptSnapshot([{ ...receipt, state: "executing" }]);
+  assert.throws(() => staging.importSnapshot(changed, { count: 1, digest: changed.digest }), /MIGRATION_IDENTITY_CONFLICT/u);
+  const wrongSource = openGitReceiptStaging(db, { ...receiptScope, hostId: "other-host" });
+  assert.throws(() => wrongSource.verifySnapshot(manifest), /GIT_RECEIPT_MANIFEST_MISMATCH/u);
+  assert.deepEqual(staging.verifySnapshot(manifest).counts, { reserved: 1, executing: 0, completed: 0, reconciliation_required: 0 });
+  db.prepare("UPDATE migration_shadow SET payload=? WHERE key<>''").run("corrupted");
+  assert.throws(() => staging.verifySnapshot(manifest), /MIGRATION_STAGING_CORRUPT/u);
+  db.exec("DELETE FROM migration_shadow WHERE key<>''");
+  assert.throws(() => staging.importSnapshot(snapshot, manifest), /MIGRATION_STAGING_CORRUPT/u);
+  assert.throws(() => staging.verifySnapshot(manifest), /GIT_RECEIPT_MANIFEST_MISMATCH/u);
+  assert.throws(() => openMigrationStaging(db), /MIGRATION_NOT_DEDICATED_STAGING_DATABASE/u);
 });
