@@ -136,9 +136,10 @@ test("stages exact receipt bytes and proves offline replay after restoring SQLit
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const filename = join(directory, "backup.sqlite");
   await backup(db, filename);
-  const restored = new DatabaseSync(filename);
+  const restored = new DatabaseSync(filename, { readOnly: true });
   try {
-    const recovered = openGitReceiptStaging(restored, receiptScope);
+    const recovered = openGitReceiptStaging(restored, receiptScope, { readOnly: true });
+    assert.throws(() => recovered.importSnapshot(snapshot, manifest), /MIGRATION_STAGING_READ_ONLY/u);
     assert.deepEqual(recovered.verifySnapshot(manifest), { ...manifest, counts: repeated.counts });
     assert.deepEqual(recovered.replay(completed.identity, manifest), { disposition: "replay_completed", receipt: completed });
     assert.deepEqual(recovered.replay(pending.identity, manifest), { disposition: "reconciliation_required", receipt: pending });
