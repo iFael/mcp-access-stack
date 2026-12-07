@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "@jest/globals";
@@ -63,6 +63,63 @@ describe("the Windows half of an MCP update on the companion", () => {
     expect(env.calls).toEqual(["prepare v1.1.0-companion.4242", "promote 1.1.0-companion.4242"]);
   });
 
+  it("never repeats preparation after losing its response", async () => {
+    const env = device();
+    let requests = 0;
+    env.port.prepare = async () => { requests++; throw new Error("lost response"); };
+    const runner = companion(env.port);
+    await runner.handle({ updateId: UPDATE, tag: TAG });
+    expect(await runner.settled(UPDATE)).toMatchObject({ state: "failed", data: { prepareRequested: true } });
+    await runner.handle({ updateId: UPDATE, tag: TAG, attempt: 1 });
+    expect(await runner.settled(UPDATE)).toMatchObject({ state: "failed", error: { code: "PREPARE_OUTCOME_UNKNOWN" } });
+    expect(requests).toBe(1);
+  });
+
+  it("reconciles the same task after a temporary read failure", async () => {
+    const env = device();
+    let unavailable = true;
+    env.port.task = async () => { if (unavailable) throw new Error("unavailable"); return "succeeded"; };
+    env.port.promote = async releaseId => {
+      Object.assign(env.state, { active: releaseId, candidate: null });
+      return { status: "handover_started" };
+    };
+    const runner = companion(env.port);
+    await runner.handle({ updateId: UPDATE, tag: TAG });
+    expect(await runner.settled(UPDATE)).toMatchObject({ state: "failed", data: { prepareTaskId: "task_1" } });
+    unavailable = false;
+    await runner.handle({ updateId: UPDATE, tag: TAG, attempt: 1 });
+    expect(await runner.settled(UPDATE)).toMatchObject({ state: "succeeded", data: { prepareTaskId: "task_1" } });
+    expect(env.calls).toEqual(["prepare " + TAG]);
+  });
+
+  it("retries a verified terminal preparation failure, retaining the old task", async () => {
+    const env = device();
+    let attempts = 0;
+    env.port.prepare = async tag => {
+      if (++attempts === 1) return { status: "started", taskId: "failed_task" };
+      env.state.candidate = tag.slice(1);
+      return { status: "started", taskId: "new_task" };
+    };
+    env.port.task = async task => task === "failed_task" ? "failed" : "succeeded";
+    env.port.promote = async releaseId => {
+      Object.assign(env.state, { active: releaseId, candidate: null });
+      return { status: "handover_started" };
+    };
+    const runner = companion(env.port);
+    await runner.handle({ updateId: UPDATE, tag: TAG });
+    expect(await runner.settled(UPDATE)).toMatchObject({ state: "failed", error: { code: "PREPARE_FAILED" } });
+    env.state.candidate = "unexpected";
+    await runner.handle({ updateId: UPDATE, tag: TAG, attempt: 1 });
+    expect(await runner.settled(UPDATE)).toMatchObject({ state: "failed", data: { prepareTaskId: "failed_task" } });
+    expect(attempts).toBe(1);
+    env.state.candidate = null;
+    await runner.handle({ updateId: UPDATE, tag: TAG, attempt: 2 });
+    expect(await runner.settled(UPDATE)).toMatchObject({ state: "succeeded", data: {
+      failedPrepareTaskIds: ["failed_task"], prepareTaskId: "new_task",
+    } });
+    expect(attempts).toBe(2);
+  });
+
   it("calls a return to the old release a rollback", async () => {
     const env = device();
     env.port.promote = async () => {
@@ -113,6 +170,34 @@ describe("the Windows half of an MCP update on the companion", () => {
     while ((await slow.read(UPDATE))?.data.prepareTaskId === undefined) await new Promise((resolve) => setTimeout(resolve, 1));
     await slow.handle({ updateId: OTHER, tag: "v1.1.0-companion.4243" });
     expect(statuses.at(-1)).toMatchObject({ updateId: OTHER, state: "failed", error: { code: "UPDATE_IN_PROGRESS" } });
+  });
+
+  it("never replaces a corrupt ledger or admits another update while it is unreadable", async () => {
+    const env = device();
+    const runner = companion(env.port);
+    const filename = path.join(directory, UPDATE + ".json");
+    await writeFile(filename, "{ broken");
+    await expect(runner.handle({ updateId: UPDATE, tag: TAG })).rejects.toMatchObject({ code: "UPDATE_LEDGER_UNAVAILABLE" });
+    await expect(runner.handle({ updateId: OTHER, tag: TAG })).rejects.toMatchObject({ code: "UPDATE_LEDGER_UNAVAILABLE" });
+    expect(statuses.at(-1)).toMatchObject({ updateId: OTHER, state: "failed", error: { code: "UPDATE_LEDGER_UNAVAILABLE" } });
+    await expect(runner.recover()).rejects.toMatchObject({ code: "UPDATE_LEDGER_UNAVAILABLE" });
+    expect(await readFile(filename, "utf8")).toBe("{ broken");
+    expect(env.calls).toEqual([]);
+  });
+
+  it("does not recover two concurrent active ledger records", async () => {
+    const env = device();
+    const runner = companion(env.port);
+    for (const updateId of [UPDATE, OTHER]) {
+      const at = new Date().toISOString();
+      await writeFile(path.join(directory, updateId + ".json"), JSON.stringify({
+        version: 1, updateId, tag: TAG, phase: "prepare", state: "running",
+        createdAt: at, updatedAt: at, data: {},
+      }));
+    }
+    await expect(runner.recover()).rejects.toMatchObject({ code: "UPDATE_LEDGER_UNAVAILABLE" });
+    await expect(runner.handle({ updateId: UPDATE, tag: TAG })).rejects.toMatchObject({ code: "UPDATE_LEDGER_UNAVAILABLE" });
+    expect(env.calls).toEqual([]);
   });
 
   it("ignores what is not a companion release, and says when it has no stack workspace", async () => {

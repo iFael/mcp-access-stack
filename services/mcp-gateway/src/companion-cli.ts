@@ -274,7 +274,14 @@ async function main(): Promise<void> {
         writeLog({ event: "mcp_v3_companion_update_failed", error: asAppError(error).toJSON() }));
     },
   });
-  await companionUpdates.recover();
+  try {
+    await companionUpdates.recover();
+  } catch (error) {
+    // An unreadable update ledger fences update admission, not the whole companion.
+    // Keep the read-only diagnostics and the owner's normal tools available.
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "UPDATE_LEDGER_UNAVAILABLE") throw error;
+    writeLog({ event: "mcp_v3_companion_update_recovery_blocked", code: "UPDATE_LEDGER_UNAVAILABLE" });
+  }
 
   const controller = new AbortController();
   const stop = (signal: NodeJS.Signals): void => {

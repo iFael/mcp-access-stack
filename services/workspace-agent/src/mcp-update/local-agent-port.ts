@@ -55,18 +55,41 @@ export function createLocalAgentMcpUpdatePort(agent: () => LocalAgent, callbacks
       const text = response.bodyEncoding === "base64" ? Buffer.from(response.body, "base64").toString("utf8") : response.body;
       const body = JSON.parse(text) as {
         activeContractRevision?: unknown;
+        expectedContractRevision?: unknown;
         candidateContractRevision?: unknown;
-        runtime?: { toolCount?: unknown; connectorInstanceId?: unknown };
+        status?: unknown;
+        controlPlaneReady?: unknown;
+        executionPlaneReady?: unknown;
+        connectorReady?: unknown;
+        contractCompatible?: unknown;
+        runtime?: { toolCount?: unknown; connectorInstanceId?: unknown; catalogContractRevision?: unknown };
       };
       if (response.status !== 200 || typeof body.activeContractRevision !== "string") {
         throw new AppError("INTERNAL_ERROR", `The Edge /health answered ${response.status}.`);
       }
       return {
         activeContractRevision: body.activeContractRevision,
+        ...(typeof body.expectedContractRevision === "string" ? { expectedContractRevision: body.expectedContractRevision } : {}),
+        ...(typeof body.runtime?.catalogContractRevision === "string" ? { runtimeContractRevision: body.runtime.catalogContractRevision } : {}),
+        ready: body.status === "ok" && body.controlPlaneReady === true && body.executionPlaneReady === true &&
+          body.connectorReady === true && body.contractCompatible === true,
         candidateContractRevision: typeof body.candidateContractRevision === "string" ? body.candidateContractRevision : null,
         toolCount: typeof body.runtime?.toolCount === "number" ? body.runtime.toolCount : null,
         connectorInstanceId: typeof body.runtime?.connectorInstanceId === "string" ? body.runtime.connectorInstanceId : null,
       };
+    },
+    canRecoverEdgeActivation: async (runId) => {
+      const jobs = await agent().githubRead({ workspaceId, ...REPOSITORY, kind: "run_jobs", runId, page: 1, perPage: 100 });
+      if (jobs.nextPage !== undefined) return false;
+      const preflight = jobs.items.filter(job => job.name === "preflight");
+      const publish = jobs.items.filter(job => job.name === "publish");
+      // The recovery workflow independently verifies the successful deployment
+      // step, exact version and deployment IDs, SHA, and Cloudflare CAS.
+      return preflight.length === 1 && preflight[0]?.status === "completed" &&
+        preflight[0]?.conclusion === "success" && publish.length === 1 &&
+        publish[0]?.status === "completed" && publish[0]?.conclusion === "failure" &&
+        Array.isArray(publish[0]?.failedSteps) && publish[0].failedSteps.length === 1 &&
+        publish[0].failedSteps[0] === "ONE authenticated candidate preparation after verified deployment";
     },
     ...createLocalAgentReleasePort(agent, workspaceId),
     dispatch: workflow("dispatch"),

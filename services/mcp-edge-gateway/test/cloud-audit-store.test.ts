@@ -125,6 +125,9 @@ describe("legacy Git receipt origin evidence", () => {
     expect(receiptOriginRepositoryMatches(["https://github.com/" + repository + ".git"], repository)).toBe(true);
     expect(receiptOriginRepositoryMatches(["https://github.com/fixture-owner/another-repo.git"], repository)).toBe(false);
     expect(receiptOriginRepositoryMatches(["git@github.com:" + repository, "https://github.com/other/repo"], repository)).toBe(false);
+    expect(receiptOriginRepositoryMatches(["git@github.com:" + repository, "https://git.example/other/repo"], repository)).toBe(false);
+    expect(receiptOriginRepositoryMatches(["git@github.com:" + repository, "not-a-remote"], repository)).toBe(false);
+    expect(receiptOriginRepositoryMatches(["git@github.com:" + repository, "https://github.com/" + repository + ".git"], repository)).toBe(true);
   });
 });
 
