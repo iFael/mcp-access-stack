@@ -86,7 +86,10 @@ export function receiptOriginRepositoryMatches(remoteUrls: readonly string[] | u
   const repositories = new Set<string>();
   for (const remote of remoteUrls) {
     const match = /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/iu.exec(remote);
-    if (match) repositories.add((match[1] + "/" + match[2]).toLowerCase());
+    // Every recorded remote must agree; an unparseable or non-GitHub remote
+    // cannot silently disappear from the identity check.
+    if (!match) return false;
+    repositories.add((match[1] + "/" + match[2]).toLowerCase());
   }
   return repositories.size === 1 && repositories.has(canonical.toLowerCase());
 }

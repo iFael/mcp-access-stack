@@ -58,6 +58,27 @@ describe("native update tag reference preflight", () => {
   });
 });
 
+describe("native Edge recovery preflight", () => {
+  const preflight = { name: "preflight", status: "completed", conclusion: "success" };
+  const publish = { name: "publish", status: "completed", conclusion: "failure",
+    failedSteps: ["ONE authenticated candidate preparation after verified deployment"] };
+
+  it("accepts only the exact preparation failure on a complete job inventory", async () => {
+    const requests: unknown[] = [];
+    const port = portWithRefs({ kind: "run_jobs", page: 1, items: [preflight, publish] }, requests);
+    await expect(port.canRecoverEdgeActivation!(42)).resolves.toBe(true);
+    expect(requests).toEqual([{ workspaceId: "mcp-access-stack", owner: "iFael", repository: "mcp-access-stack",
+      kind: "run_jobs", runId: 42, page: 1, perPage: 100 }]);
+    for (const items of [[publish], [preflight, publish, publish],
+      [preflight, { ...publish, failedSteps: ["deployment failed"] }],
+      [preflight, { ...publish, failedSteps: [...publish.failedSteps, "other failure"] }]]) {
+      await expect(portWithRefs({ kind: "run_jobs", page: 1, items }).canRecoverEdgeActivation!(42)).resolves.toBe(false);
+    }
+    await expect(portWithRefs({ kind: "run_jobs", page: 1, nextPage: 2, items: [preflight, publish] })
+      .canRecoverEdgeActivation!(42)).resolves.toBe(false);
+  });
+});
+
 describe("Oracle cutover broker terminal receipts", () => {
   it("follows the original handoff identity through unknown, passed and failed outcomes", async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "mcp-cutover-status-"));

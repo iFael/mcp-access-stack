@@ -65,17 +65,18 @@ function world(overrides: Partial<McpUpdatePort> = {}) {
     checks: async () => "passed",
     rolloutTarget: async () => ({ origin: "https://edge.example", previousRevision: OLD, targetRevision: NEW, targetToolCount: 120 }),
     health: async () => ({ activeContractRevision: edge.active, candidateContractRevision: edge.candidate,
-      toolCount: edge.toolCount, connectorInstanceId: edge.instance }),
+      toolCount: edge.toolCount, connectorInstanceId: edge.instance, expectedContractRevision: NEW,
+      runtimeContractRevision: edge.active, ready: true }),
     releaseState: async () => ({ ...state }),
     dispatch: async (call) => {
       calls.push(`dispatch ${call.workflow}`);
       dispatched.push(call);
-      runs.set(call.operationId, ++runId);
+      runs.set(call.workflow + ":" + call.operationId, ++runId);
       if (call.workflow === "edge-catalog-activate.yml") edge.candidate = NEW;
       return { status: "submitted" };
     },
     reconcile: async (call) => {
-      const id = runs.get(call.operationId);
+      const id = runs.get(call.workflow + ":" + call.operationId);
       return id === undefined ? { status: "outcome_unknown" }
         : { status: "observed", runId: id, state: "completed", conclusion: "success" };
     },
@@ -300,22 +301,82 @@ describe("the autonomous MCP update on the execution node", () => {
     expect(env.calls.filter((call) => call === "dispatch release-tag-bootstrap.yml")).toHaveLength(1);
   });
 
-  it("is resumed after a failed Edge activation from a new stage of the same MAIN", async () => {
+  it("adopts a verified recovery of the original Edge activation without a second stage or deployment", async () => {
     const env = world();
-    let fail = true;
+    let recovered = false;
     const reconcile = env.port.reconcile;
-    env.port.reconcile = async (call) => call.workflow === "edge-catalog-activate.yml" && fail
-      ? { status: "observed", runId: 8, state: "completed", conclusion: "failure" }
-      : reconcile(call);
+    env.port.reconcile = async (call) => {
+      if (call.workflow === "edge-catalog-activate.yml") {
+        if (!recovered) env.edge.candidate = null;
+        return { status: "observed", runId: 8, state: "completed", conclusion: "failure" };
+      }
+      if (String(call.workflow) === "edge-catalog-recover-prepare.yml") {
+        expect(call.operationId).toBe(env.dispatched.find(c => c.workflow === "edge-catalog-activate.yml")!.operationId);
+        expect(call.expectedMainSha).toBe(MAIN);
+        expect(call.ownerScope).toBe("owner:test");
+        return recovered ? { status: "observed", runId: 9, state: "completed", conclusion: "success" }
+          : { status: "outcome_unknown" };
+      }
+      return reconcile(call);
+    };
     const updates = runner(env.port);
-    const failed = await updates.settled((await updates.start({ mainSha: MAIN, planId: PLAN })).updateId);
-    expect(failed).toMatchObject({ status: "failed", step: "edge_activate", error: { code: "WORKFLOW_FAILED" } });
-    fail = false;
-    expect(await updates.resume(failed.updateId)).toMatchObject({ status: "running", step: "edge_stage" });
+    const failed = await updates.settled((await updates.start({ mainSha: MAIN, planId: PLAN, ownerScope: "owner:test" })).updateId);
+    expect(failed).toMatchObject({ status: "failed", step: "edge_activate" });
+    recovered = true;
+    env.edge.candidate = NEW;
+    await updates.resume(failed.updateId, "owner:test");
     const done = await updates.settled(failed.updateId);
     expect(done.status).toBe("succeeded");
-    expect(env.calls.filter((call) => call === "dispatch edge-cas-candidate-stage.yml")).toHaveLength(2);
-    expect(env.calls.filter((call) => call === "dispatch edge-catalog-activate.yml")).toHaveLength(2);
+    expect(done.data.stage).toEqual(failed.data.stage);
+    expect(done.data.activate?.operationId).toBe(failed.data.activate?.operationId);
+    expect(env.calls.filter((call) => call === "dispatch edge-cas-candidate-stage.yml")).toHaveLength(1);
+    expect(env.calls.filter((call) => call === "dispatch edge-catalog-activate.yml")).toHaveLength(1);
+    expect(env.calls.filter((call) => call === "dispatch edge-catalog-recover-prepare.yml")).toHaveLength(0);
+  });
+
+  it("runs only the no-deployment recovery after a proven preparation failure", async () => {
+    const env = world({ canRecoverEdgeActivation: async runId => runId === 8 });
+    const reconcile = env.port.reconcile;
+    const dispatch = env.port.dispatch;
+    env.port.reconcile = async call => call.workflow === "edge-catalog-activate.yml"
+      ? { status: "observed", runId: 8, state: "completed", conclusion: "failure" }
+      : reconcile(call);
+    env.port.dispatch = async call => {
+      const result = await dispatch(call);
+      if (call.workflow === "edge-catalog-activate.yml") env.edge.candidate = null;
+      if (call.workflow === "edge-catalog-recover-prepare.yml") env.edge.candidate = NEW;
+      return result;
+    };
+    const updates = runner(env.port);
+    const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(done.status).toBe("succeeded");
+    expect(done.data.edgeRecovery?.operationId).toBe(done.data.activate?.operationId);
+    expect(done.data.edgeRecovery?.runId).not.toBe(done.data.activate?.runId);
+    expect(env.dispatched.filter(call => call.workflow === "edge-cas-candidate-stage.yml")).toHaveLength(1);
+    expect(env.dispatched.filter(call => call.workflow === "edge-catalog-activate.yml")).toHaveLength(1);
+    expect(env.dispatched.filter(call => call.workflow === "edge-catalog-recover-prepare.yml")).toHaveLength(1);
+  });
+
+  it("does not restage or redeploy after an activation failure with no verified recovery", async () => {
+    const env = world();
+    const reconcile = env.port.reconcile;
+    env.port.reconcile = async (call) => call.workflow === "edge-catalog-activate.yml"
+      ? { status: "observed", runId: 8, state: "completed", conclusion: "failure" }
+      : String(call.workflow) === "edge-catalog-recover-prepare.yml"
+        ? { status: "outcome_unknown" } : reconcile(call);
+    const updates = runner(env.port);
+    const failed = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(failed).toMatchObject({ status: "failed", step: "edge_activate" });
+    // Matching health alone is not evidence that this activation was recovered.
+    env.edge.candidate = NEW;
+    await updates.resume(failed.updateId);
+    const after = await updates.settled(failed.updateId);
+    expect(after).toMatchObject({ status: "failed", step: "edge_activate" });
+    expect(after.data.stage).toEqual(failed.data.stage);
+    expect(after.data.activate?.operationId).toBe(failed.data.activate?.operationId);
+    expect(env.calls.filter((call) => call === "dispatch edge-cas-candidate-stage.yml")).toHaveLength(1);
+    expect(env.calls.filter((call) => call === "dispatch edge-catalog-activate.yml")).toHaveLength(1);
+    expect(env.calls).not.toContain("dispatch release-tag-bootstrap.yml");
   });
 
   it("retries a completed failed Oracle prepare on explicit resume, keeping the same update and successful workflows", async () => {
@@ -767,6 +828,20 @@ describe("the autonomous MCP update on the execution node", () => {
     expect(done.error!.message).toContain("toolCount 119");
   });
 
+  it.each(["ready", "expectedContractRevision", "runtimeContractRevision", "connectorInstanceId"] as const)(
+    "refuses success when final health has an invalid %s", async field => {
+      const env = world();
+      const health = env.port.health;
+      env.port.health = async origin => {
+        const value = await health(origin);
+        return env.edge.active === NEW ? { ...value, [field]: field === "ready" ? false : null } : value;
+      };
+      const updates = runner(env.port);
+      const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+      expect(done).toMatchObject({ status: "failed", step: "oracle_verify", error: { code: "HEALTH_MISMATCH" } });
+      expect(env.calls).not.toContain("dispatch companion-only-distribution.yml");
+    });
+
   it("admits only one concurrent start and reuses its exact SHA and owner without changing its plan", async () => {
     const env = world({ checks: async () => "pending" });
     const updates = runner(env.port, () => new Promise(() => undefined));
@@ -904,12 +979,13 @@ describe("the autonomous MCP update on the execution node", () => {
     let fail = true;
     const prepare = pending.windowsPort.prepare;
     pending.windowsPort.prepare = async (tag, confirmationId) => {
-      if (fail) throw new Error("Access to the path is denied.");
+      if (fail) return { status: "started", taskId: "failed_windows_prepare" };
       return prepare(tag, confirmationId);
     };
+    pending.windowsPort.task = async taskId => taskId === "failed_windows_prepare" ? "failed" : "succeeded";
     const updates = runner(pending.port);
     const failed = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
-    expect(failed).toMatchObject({ status: "failed", step: "windows_prepare", error: { message: "Windows: Access to the path is denied." } });
+    expect(failed).toMatchObject({ status: "failed", step: "windows_prepare", error: { code: "PREPARE_FAILED" } });
     fail = false;
     await updates.resume(failed.updateId);
     const done = await updates.settled(failed.updateId);

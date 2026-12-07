@@ -71,14 +71,24 @@ export class CompanionUpdateRunner {
 
   /** Continues an install the previous companion left running, usually across its own promote. */
   async recover(): Promise<void> {
-    for (const record of await this.list()) {
-      if (record.state === "running") this.drive(record.updateId);
-    }
+    const next = this.queue.then(async () => {
+      const open = (await this.list()).filter(record => record.state === "running" || record.state === "needs_confirmation");
+      if (open.length > 1) throw new StopUpdate("UPDATE_LEDGER_UNAVAILABLE", "Multiple active companion updates require reconciliation.");
+      if (open[0]?.state === "running") this.drive(open[0].updateId);
+    });
+    this.queue = next.catch(() => undefined);
+    return next;
   }
 
   /** Starts, resumes or only reports the install a request names; one request at a time. */
   handle(request: CompanionUpdateRequest): Promise<void> {
-    const next = this.queue.then(() => this.accept(request));
+    const next = this.queue.then(() => this.accept(request)).catch(error => {
+      if (error instanceof StopUpdate && error.code === "UPDATE_LEDGER_UNAVAILABLE") {
+        this.options.report({ updateId: request.updateId, phase: "prepare", state: "failed",
+          error: { code: error.code, message: error.message } });
+      }
+      throw error;
+    });
     this.queue = next.catch(() => undefined);
     return next;
   }
@@ -86,9 +96,19 @@ export class CompanionUpdateRunner {
   async read(updateId: string): Promise<CompanionUpdateRecord | null> {
     if (!UPDATE_ID.test(updateId)) return null;
     try {
-      return JSON.parse(await readFile(this.file(updateId), "utf8")) as CompanionUpdateRecord;
-    } catch {
-      return null;
+      const record = JSON.parse(await readFile(this.file(updateId), "utf8")) as CompanionUpdateRecord;
+      if (!record || record.version !== 1 || record.updateId !== updateId ||
+          typeof record.tag !== "string" || !COMPANION_TAG.test(record.tag) ||
+          !["prepare", "promote"].includes(record.phase) ||
+          !["running", "succeeded", "failed", "needs_confirmation"].includes(record.state) ||
+          !Number.isFinite(Date.parse(record.createdAt)) || !Number.isFinite(Date.parse(record.updatedAt)) ||
+          !record.data || typeof record.data !== "object" || Array.isArray(record.data)) {
+        throw new Error("Invalid companion update record");
+      }
+      return record;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw new StopUpdate("UPDATE_LEDGER_UNAVAILABLE", "A companion update record could not be read or validated; reconcile the ledger.");
     }
   }
 
@@ -101,8 +121,10 @@ export class CompanionUpdateRunner {
   private async accept(request: CompanionUpdateRequest): Promise<void> {
     if (!UPDATE_ID.test(request.updateId) || !COMPANION_TAG.test(request.tag)) return;
     let record = await this.read(request.updateId);
+    const active = (await this.list()).filter(other => other.state === "running" || other.state === "needs_confirmation");
+    if (active.length > 1) throw new StopUpdate("UPDATE_LEDGER_UNAVAILABLE", "Multiple active companion updates require reconciliation.");
     if (record === null) {
-      const open = (await this.list()).find((other) => other.state === "running" || other.state === "needs_confirmation");
+      const open = active[0];
       if (open) {
         this.options.report({ updateId: request.updateId, phase: "prepare", state: "failed",
           error: { code: "UPDATE_IN_PROGRESS", message: `This companion is installing ${open.tag} for ${open.updateId}.` } });
@@ -120,12 +142,35 @@ export class CompanionUpdateRunner {
       record = { ...waiting, state: "running", approvedConfirmationId: request.confirmationId };
       await this.save(record);
     } else if (record.state === "failed" && (request.attempt ?? 0) > (record.attempt ?? 0)) {
-      // The update was resumed once its cause was fixed. A failed prepare is asked again;
-      // a promote already asked for is only waited for, never asked twice.
-      const { error: _error, ...failed } = record;
-      const data = record.phase === "prepare"
-        ? (record.data.activeBefore === undefined ? {} : { activeBefore: record.data.activeBefore })
-        : record.data;
+      // A higher attempt does not authorize replay of an uncertain operation.
+      // Only a verified terminal failure with unchanged release state permits
+      // another prepare; all other attempts retain the original intent and task.
+      if (this.driving.has(record.updateId)) return;
+      const open = active.find(other => other.updateId !== record!.updateId);
+      if (open) {
+        this.options.report({ updateId: request.updateId, phase: record.phase, state: "failed",
+          error: { code: "UPDATE_IN_PROGRESS", message: "Another companion update is active." } });
+        return;
+      }
+      const { error, ...failed } = record;
+      const data = { ...record.data };
+      if (record.phase === "prepare" && error?.code === "PREPARE_FAILED") {
+        const previous = data.prepareTaskId;
+        const port = this.options.port();
+        if (!port || !data.prepareRequested || !previous || !data.activeBefore ||
+            data.failedPrepareTaskIds?.includes(previous)) {
+          this.options.report(statusOf(record));
+          return;
+        }
+        const [task, state] = await Promise.all([port.task(previous), port.releaseState()]);
+        if (task !== "failed" || state.active !== data.activeBefore || state.candidate !== null) {
+          this.options.report(statusOf(record));
+          return;
+        }
+        data.failedPrepareTaskIds = [...(data.failedPrepareTaskIds ?? []), previous];
+        delete data.prepareRequested;
+        delete data.prepareTaskId;
+      }
       record = { ...failed, state: "running", attempt: request.attempt!, data };
       await this.save(record);
     }
@@ -208,13 +253,15 @@ export class CompanionUpdateRunner {
     let names: string[];
     try {
       names = await readdir(this.options.stateDirectory);
-    } catch {
-      return [];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw new StopUpdate("UPDATE_LEDGER_UNAVAILABLE", "The companion update ledger could not be listed.");
     }
     const records: CompanionUpdateRecord[] = [];
     for (const name of names.filter((entry) => /^upd_[0-9a-f-]{36}\.json$/u.test(entry))) {
       const record = await this.read(name.slice(0, -".json".length));
-      if (record) records.push(record);
+      if (!record) throw new StopUpdate("UPDATE_LEDGER_UNAVAILABLE", "A companion record disappeared while listing the ledger.");
+      records.push(record);
     }
     return records;
   }

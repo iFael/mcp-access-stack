@@ -99,6 +99,9 @@ export interface McpUpdateRecord {
     catalog?: { origin: string; previousRevision: string; targetRevision: string; targetToolCount: number };
     stage?: McpUpdateWorkflowRun;
     activate?: McpUpdateWorkflowRun;
+    /** The failed activation is preserved; recovery never deploys a Worker. */
+    edgeActivationFailed?: boolean;
+    edgeRecovery?: McpUpdateWorkflowRun;
     tag?: string;
     bootstrap?: McpUpdateWorkflowRun;
     release?: McpUpdateWorkflowRun;
@@ -114,6 +117,7 @@ export interface McpUpdateRecord {
 export type McpUpdateWorkflow =
   | "edge-cas-candidate-stage.yml"
   | "edge-catalog-activate.yml"
+  | "edge-catalog-recover-prepare.yml"
   | "release-tag-bootstrap.yml"
   | "release.yml"
   | "companion-only-distribution.yml";
@@ -147,7 +151,12 @@ export interface McpUpdatePort extends ReleaseInstallPort {
     candidateContractRevision: string | null;
     toolCount: number | null;
     connectorInstanceId: string | null;
+    expectedContractRevision?: string;
+    runtimeContractRevision?: string;
+    ready?: boolean;
   }>;
+  /** Read-only preflight for the fixed no-deployment recovery workflow. */
+  canRecoverEdgeActivation?(runId: number): Promise<boolean>;
   dispatch(call: McpUpdateWorkflowCall): Promise<McpUpdateWorkflowObservation>;
   reconcile(call: McpUpdateWorkflowCall): Promise<McpUpdateWorkflowObservation>;
   /** The successful push run of the CI workflow on that main commit, or null. */
@@ -305,8 +314,8 @@ export class McpUpdateRunner {
 
   /**
    * Continues a failed update from the step that failed, once the agent fixed
-   * its cause. A workflow that ended in failure is dispatched again; a failed
-   * prepare retries only after confirming its task and unchanged release state.
+   * its cause. Preserve workflow identities and reconcile existing effects;
+   * a failed prepare retries only after confirming its task and unchanged release state.
    * All preceding successful steps stay intact.
    */
   resume(updateId: string, ownerScope?: string): Promise<McpUpdateRecord> {
@@ -333,9 +342,12 @@ export class McpUpdateRunner {
         "The public release failed. Publish a corrected MAIN with a new tag; the original release identity is preserved.");
     }
     const { error, ...rest } = record;
-    const run = STEP_RUN[record.step];
     const data = { ...rest.data };
-    if (run !== undefined && error?.code === "WORKFLOW_FAILED") delete data[run];
+    // Legacy failed activation records may not yet have the observed runId.
+    // Recover it read-only by the original operationId; never admit a new stage.
+    if (record.step === "edge_activate" && error?.code === "WORKFLOW_FAILED") {
+      data.edgeActivationFailed = true;
+    }
     if (record.step === "oracle_prepare" && error?.code === "PREPARE_FAILED") {
       const previousTaskId = data.prepareTaskId;
       if (!data.prepareRequested || !previousTaskId || !data.activeBefore || !data.tag ||
@@ -356,14 +368,7 @@ export class McpUpdateRunner {
       delete data.prepareRequested;
       delete data.prepareTaskId;
     }
-    // A failed activation may have deployed the staged Worker already, and a new activation pins
-    // the deployment the stage saw: it starts again from a new stage of the same MAIN. Preparing
-    // the candidate again is harmless, the Edge answers that it is already prepared.
-    let step = record.step;
-    if (step === "edge_activate" && error?.code === "WORKFLOW_FAILED") {
-      delete data.stage;
-      step = "edge_stage";
-    }
+    const step = record.step;
     // The companion tries a failed install again only for a higher attempt.
     if (record.step === "windows_prepare" || record.step === "windows_promote") data.windowsAttempt = (data.windowsAttempt ?? 0) + 1;
     this.companionStatus.delete(updateId);
@@ -493,10 +498,20 @@ export class McpUpdateRunner {
       }
       case "edge_activate": {
         if (record.skipped.includes("edge_activate")) return record;
-        const activate = await this.workflow(record, "activate", {
-          workflow: "edge-catalog-activate.yml",
-          stageRunId: record.data.stage!.runId!,
-        });
+        if (record.data.edgeActivationFailed) return this.recoverEdgeActivation(record);
+        let activate: McpUpdateWorkflowRun;
+        try {
+          activate = await this.workflow(record, "activate", {
+            workflow: "edge-catalog-activate.yml",
+            stageRunId: record.data.stage!.runId!,
+          });
+        } catch (error) {
+          if (!(error instanceof StopUpdate) || error.code !== "WORKFLOW_FAILED") throw error;
+          const latest = await this.require(record.updateId);
+          const failed = { ...latest, data: { ...latest.data, edgeActivationFailed: true } };
+          await this.save(failed);
+          return this.recoverEdgeActivation(failed);
+        }
         const catalog = record.data.catalog!;
         await this.until(record, "EDGE_CANDIDATE_MISSING", "the Edge candidate", async () =>
           (await port.health(catalog.origin)).candidateContractRevision === catalog.targetRevision);
@@ -527,6 +542,10 @@ export class McpUpdateRunner {
         const catalog = record.data.catalog!;
         const health = await port.health(catalog.origin);
         const problems = [
+          health.ready !== true ? "runtime not ready or incompatible" : null,
+          health.expectedContractRevision !== catalog.targetRevision ? "unexpected expectedContractRevision" : null,
+          health.runtimeContractRevision !== catalog.targetRevision ? "unexpected runtimeContractRevision" : null,
+          health.connectorInstanceId === null ? "missing connectorInstanceId" : null,
           health.activeContractRevision !== catalog.targetRevision ? `activeContractRevision ${health.activeContractRevision}` : null,
           health.candidateContractRevision !== null ? `candidateContractRevision ${health.candidateContractRevision}` : null,
           health.toolCount !== catalog.targetToolCount ? `toolCount ${health.toolCount ?? "(none)"}` : null,
@@ -556,7 +575,9 @@ export class McpUpdateRunner {
           });
           return { ...current, data: { ...current.data, companion } };
         } catch (error) {
-          if (error instanceof StopUpdate && error.code === "WORKFLOW_FAILED" && await port.companionReleased(tag)) return current;
+          if (error instanceof StopUpdate && error.code === "WORKFLOW_FAILED" && await port.companionReleased(tag)) {
+            return this.require(current.updateId);
+          }
           throw error;
         }
       }
@@ -567,6 +588,46 @@ export class McpUpdateRunner {
         await this.windows(record, confirmationId, (status) => status.state === "succeeded");
         return record;
     }
+  }
+
+  /** The fixed recovery workflow proves the original deployment and prepares
+   * its candidate without uploading or deploying another Worker. */
+  private async recoverEdgeActivation(record: McpUpdateRecord): Promise<McpUpdateRecord> {
+    const port = this.options.port;
+    const { activate, stage, catalog, activeBefore } = record.data;
+    const blocked = () => new StopUpdate("EDGE_ACTIVATION_RECONCILIATION_REQUIRED",
+      "The original Edge activation requires verified recovery; do not stage or deploy again.");
+    if (!activate || !stage?.runId || !catalog || !activeBefore || await port.mainHead() !== record.mainSha) throw blocked();
+    const state = await port.releaseState();
+    if (state.active !== activeBefore || state.candidate !== null) throw blocked();
+    const identity = { expectedMainSha: record.mainSha, operationId: activate.operationId,
+      ...(record.ownerScope === undefined ? {} : { ownerScope: record.ownerScope }) };
+    const original = await port.reconcile({ ...identity, workflow: "edge-catalog-activate.yml", stageRunId: stage.runId });
+    if (original.status !== "observed" || original.state !== "completed" || original.conclusion !== "failure" ||
+        (activate.runId !== undefined && activate.runId !== original.runId)) throw blocked();
+    const call = { ...identity, workflow: "edge-catalog-recover-prepare.yml" as const };
+    const observed = await port.reconcile(call);
+    const existing = record.data.edgeRecovery;
+    if (existing && existing.operationId !== activate.operationId) throw blocked();
+    if (observed.status === "observed" && existing?.runId !== undefined && existing.runId !== observed.runId) throw blocked();
+    // An unproven failure must not even consume the one-shot recovery admission.
+    // The workflow independently rechecks the deployment's pinned provenance.
+    if (observed.status !== "observed" && existing?.runId === undefined &&
+        (!port.canRecoverEdgeActivation || !await port.canRecoverEdgeActivation(original.runId))) throw blocked();
+    const recovery = { operationId: activate.operationId,
+      ...(observed.status === "observed" ? { runId: observed.runId } : existing?.runId === undefined ? {} : { runId: existing.runId }) };
+    const current: McpUpdateRecord = { ...record, data: { ...record.data,
+      activate: { operationId: activate.operationId, runId: original.runId }, edgeRecovery: recovery } };
+    await this.save(current);
+    const recovered = await this.workflow(current, "edgeRecovery", { workflow: call.workflow });
+    await this.until(current, "EDGE_CANDIDATE_MISSING", "the recovered Edge candidate", async () => {
+      const health = await port.health(catalog.origin);
+      return health.ready === true && health.activeContractRevision === catalog.previousRevision &&
+        health.expectedContractRevision === catalog.targetRevision && health.runtimeContractRevision === catalog.previousRevision &&
+        health.candidateContractRevision === catalog.targetRevision;
+    });
+    if (await port.mainHead() !== record.mainSha) throw blocked();
+    return { ...current, data: { ...current.data, edgeRecovery: recovered } };
   }
 
   private install(record: McpUpdateRecord, confirmationId: string | undefined): ReleaseInstallContext {
@@ -621,7 +682,7 @@ export class McpUpdateRunner {
   /** Saves the identity first; the typed receipt guard is the sole authority for submitting a POST. */
   private async workflow(
     record: McpUpdateRecord,
-    key: "stage" | "activate" | "bootstrap" | "release" | "companion",
+    key: "stage" | "activate" | "edgeRecovery" | "bootstrap" | "release" | "companion",
     call: Omit<McpUpdateWorkflowCall, "expectedMainSha" | "operationId">,
   ): Promise<McpUpdateWorkflowRun> {
     const port = this.options.port;
@@ -667,7 +728,13 @@ export class McpUpdateRunner {
         this.wait(record, "Esperando o GitHub mostrar o run", undefined, false);
         return false;
       }
-      runId = observed.runId;
+      if (runId !== undefined && runId !== observed.runId) {
+        throw new StopUpdate("WORKFLOW_IDENTITY_MISMATCH", "The observed workflow run changed for the same operation.");
+      }
+      if (runId === undefined) {
+        runId = observed.runId;
+        await this.save({ ...record, data: { ...record.data, [key]: { operationId, runId } } });
+      }
       if (observed.state !== "completed") {
         this.wait(record, observed.state === "queued" ? "Na fila do GitHub" : "Rodando no GitHub", observed.runId);
         return false;
@@ -710,7 +777,8 @@ export class McpUpdateRunner {
             : record.status === "failed" ? "failed" as const
               : "doing" as const;
       const run = STEP_RUN[step];
-      const runId = (run === undefined ? undefined : record.data[run]?.runId) ??
+      const runId = (step === "edge_activate" ? record.data.edgeRecovery?.runId : undefined) ??
+        (run === undefined ? undefined : record.data[run]?.runId) ??
         (waiting?.step === step ? waiting.runId : undefined);
       const detail = state === "failed" ? record.error?.message.slice(0, 160)
         : state === "doing" && waiting?.step === step ? waiting.detail
