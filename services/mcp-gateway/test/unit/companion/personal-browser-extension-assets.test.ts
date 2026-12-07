@@ -80,7 +80,7 @@ describe("personal browser extension assets", () => {
       action: { default_popup?: string; default_title: string };
       options_page: string; version: string; permissions: string[];
     };
-    expect(manifest.version).toBe("1.17.27");
+    expect(manifest.version).toBe("1.17.28");
     expect(manifest.action).not.toHaveProperty("default_popup");
     expect(manifest.action.default_title).toContain("compartilhar");
     expect(manifest.permissions).toContain("contextMenus");
@@ -4830,10 +4830,11 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     }
     const ctx = vm.createContext({
       Map, Promise, Math, Number, String, Uint8Array, Blob, atob, btoa,
+      MAX_FULL_PAGE_PIXELS: 40_000_000,
       OffscreenCanvas: FakeCanvas,
       createImageBitmap: async (blob: Blob) => {
         decoded.push(await blob.text());
-        return { width: 801, height: 451, close() {} };
+        return { width: 2000, height: 1125, close() {} };
       },
       setTimeout: (callback: () => void) => {
         nextTimer += 1;
@@ -4898,11 +4899,11 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     // The visible page, scaled to fit 1280x720, opens the recording on an even canvas.
     expect(methods.find(([method]) => method === "Page.captureScreenshot")?.[1]).toEqual({
       format: "jpeg", quality: 80, optimizeForSpeed: true,
-      clip: { x: 0, y: 40, width: 1600, height: 900, scale: 0.8 },
+      fromSurface: true, captureBeyondViewport: false,
     });
-    expect(frames()).toEqual(["image/webp 802x452 white"]);
+    expect(frames()).toEqual(["image/webp 1600x900 white"]);
     expect(sent[0]).toMatchObject({ type: "recording-frame", recordingId });
-    expect(draws[0]).toEqual([0, 0, 802, 452]);
+    expect(draws[0]).toEqual([0, 0, 1600, 900]);
 
     // Unchanged pages, background tabs and the user's turn add nothing.
     await tick();
@@ -4913,11 +4914,11 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     handoff = { reason: "login" };
     page = "password";
     await tick();
-    expect(frames()).toEqual(["image/webp 802x452 white"]);
+    expect(frames()).toEqual(["image/webp 1600x900 white"]);
     handoff = undefined;
     page = "green";
     await tick();
-    expect(frames()).toEqual(["image/webp 802x452 white", "image/webp 802x452 green"]);
+    expect(frames()).toEqual(["image/webp 1600x900 white", "image/webp 1600x900 green"]);
 
     // A borrowed debugger keeps the recording until its borrower ends.
     expect(await attachDebugger({ tabId: 7 })).toBe(false);
@@ -4925,7 +4926,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     await detachDebugger({ tabId: 7 }, false);
     page = "final";
     await expect(stop({ tabId: "personal:7", recordingId })).resolves.toEqual({ tabId: "personal:7", recordingId, active: false });
-    expect(frames().at(-1)).toBe("image/webp 802x452 final");
+    expect(frames().at(-1)).toBe("image/webp 1600x900 final");
     expect([attached, detached]).toEqual([1, 1]);
     expect(timers.size).toBe(0);
     await expect(stop({ tabId: "personal:7", recordingId })).resolves.toMatchObject({ active: false });
@@ -4933,7 +4934,8 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     // Chrome ending the session tells the bridge; losing the bridge ends every recording.
     await start({ tabId: "personal:7", recordingId, width: 640, height: 360 });
     expect(methods.filter(([method]) => method === "Page.captureScreenshot").at(-1)?.[1])
-      .toMatchObject({ clip: { scale: 0.4 } });
+      .not.toHaveProperty("clip");
+    expect(frames().at(-1)).toBe("image/webp 640x360 final");
     vm.runInContext("endPersonalRecording(personalRecordings.get('7'), true)", ctx);
     expect(sent.at(-1)).toEqual({ type: "recording-ended", recordingId });
     await start({ tabId: "personal:7", recordingId });
@@ -5569,7 +5571,23 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
     const commands: Array<{ name: string; params: Record<string, unknown> }> = [];
     let viewportWidth = 800;
+    let pageX = 32;
+    let pageY = 80;
+    let contentHeight = 1800;
+    let bitmapWidth = 1630; // the native surface includes a scrollbar
+    const draws: unknown[][] = [];
+    let bitmapsClosed = 0;
+    class FakeCanvas {
+      constructor(readonly width: number, readonly height: number) {}
+      getContext() {
+        return { drawImage: (_bitmap: unknown, ...coords: unknown[]) => { draws.push(coords); } };
+      }
+      async convertToBlob() { return new Blob([new Uint8Array([1, 2, 3])], { type: "image/jpeg" }); }
+    }
     const context = vm.createContext({
+      Blob, Uint8Array, atob, btoa, OffscreenCanvas: FakeCanvas,
+      createImageBitmap: async () => ({ width: bitmapWidth, height: 1200,
+        close: () => { bitmapsClosed += 1; } }),
       MAX_FULL_PAGE_PIXELS: 40_000_000,
       MAX_SCREENSHOT_BASE64_CHARS: 3_000_000,
       setTimeout, clearTimeout,
@@ -5584,8 +5602,8 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
         sendCommand: async (_target: unknown, name: string, params: Record<string, unknown>) => {
           commands.push({ name, params });
           if (name === "Page.getLayoutMetrics") return {
-            cssVisualViewport: { clientWidth: viewportWidth, clientHeight: 600, pageX: 32, pageY: 80 },
-            cssContentSize: { width: 800, height: 1800 },
+            cssVisualViewport: { clientWidth: viewportWidth, clientHeight: 600, pageX, pageY },
+            cssContentSize: { width: 800, height: contentHeight },
           };
           if (name === "Runtime.evaluate") return { result: { value: 2 } };
           if (name === "Page.captureScreenshot") return { data: "AQID" };
@@ -5593,26 +5611,25 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
         },
       } },
     });
-    vm.runInContext(extractFunction(serviceWorker, "screenshot"), context);
+    for (const fn of ["personalBase64Bytes", "personalBytesBase64", "rasterPersonalScreenshot", "screenshot"]) {
+      vm.runInContext(extractFunction(serviceWorker, fn), context);
+    }
     const screenshot = vm.runInContext("screenshot", context) as (args: unknown) => Promise<unknown>;
     await expect(screenshot({
       tabId: "personal:7",
       region: { x: 10, y: 20, width: 200, height: 100 },
       scale: "device",
     })).resolves.toMatchObject({ sizeBytes: 3, mimeType: "image/jpeg" });
-    expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).toMatchObject({
-      clip: { x: 42, y: 100, width: 200, height: 100, scale: 1 },
-    });
+    expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).not.toHaveProperty("clip");
+    expect(draws.at(-1)).toEqual([20, 40, 400, 200, 0, 0, 400, 200]);
     commands.length = 0;
     await screenshot({ tabId: "personal:7", region: { x: 10, y: 20, width: 200, height: 100 }, scale: "css" });
-    expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).toMatchObject({
-      clip: { x: 42, y: 100, width: 200, height: 100, scale: 0.5 },
-    });
+    expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).not.toHaveProperty("clip");
+    expect(draws.at(-1)).toEqual([20, 40, 400, 200, 0, 0, 200, 100]);
     commands.length = 0;
     await screenshot({ tabId: "personal:7", region: { x: 10, y: 20, width: 200, height: 100 }, zoom: 3 });
-    expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).toMatchObject({
-      clip: { x: 42, y: 100, width: 200, height: 100, scale: 1.5 },
-    });
+    expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).not.toHaveProperty("clip");
+    expect(draws.at(-1)).toEqual([20, 40, 400, 200, 0, 0, 600, 300]);
     commands.length = 0;
     await expect(screenshot({
       tabId: "personal:7",
@@ -5620,11 +5637,10 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     expect(commands.some((c) => c.name === "Page.captureScreenshot")).toBe(false);
 
-    // Zoom re-renders the clip at a higher resolution, bounded by the pixel budget.
+    // Zoom magnifies the captured bitmap, without changing the page's surface.
     await screenshot({ tabId: "personal:7", region: { x: 10, y: 20, width: 200, height: 100 }, scale: "device", zoom: 3 });
-    expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).toMatchObject({
-      clip: { x: 42, y: 100, width: 200, height: 100, scale: 3 },
-    });
+    expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).not.toHaveProperty("clip");
+    expect(draws.at(-1)).toEqual([20, 40, 400, 200, 0, 0, 1200, 600]);
     commands.length = 0;
     await expect(screenshot({ tabId: "personal:7", region: { x: 0, y: 0, width: 800, height: 600 },
       scale: "device", zoom: 8 }))
@@ -5632,12 +5648,13 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     await expect(screenshot({ tabId: "personal:7", zoom: 2 })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     expect(commands.some((c) => c.name === "Page.captureScreenshot")).toBe(false);
     await screenshot({ tabId: "personal:7" });
-    expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).toMatchObject({
-      clip: { x: 32, y: 80, width: 800, height: 600, scale: 0.5 },
-    });
+    expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).not.toHaveProperty("clip");
+    expect(draws.at(-1)).toEqual([0, 0, 1600, 1200, 0, 0, 800, 600]);
     commands.length = 0;
+    const drawCount = draws.length;
     await screenshot({ tabId: "personal:7", scale: "device" });
     expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).not.toHaveProperty("clip");
+    expect(draws).toHaveLength(drawCount);
     commands.length = 0;
     await screenshot({ tabId: "personal:7", fullPage: true });
     expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).toMatchObject({
@@ -5648,6 +5665,24 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     expect(commands.find((c) => c.name === "Page.captureScreenshot")?.params).toMatchObject({
       clip: { x: 0, y: 0, width: 800, height: 1800, scale: 1 },
     });
+    commands.length = 0;
+    pageX = 0; pageY = 0; contentHeight = 600;
+    await screenshot({ tabId: "personal:7", fullPage: true });
+    expect(commands.find(c => c.name === "Page.captureScreenshot")?.params)
+      .toEqual({ format: "jpeg", quality: 80, fromSurface: true, captureBeyondViewport: false });
+    expect(draws.at(-1)).toEqual([0, 0, 1600, 1200, 0, 0, 800, 600]);
+    expect(bitmapsClosed).toBe(draws.length);
+    bitmapWidth = 1500;
+    await expect(screenshot({ tabId: "personal:7" })).rejects.toMatchObject({ code: "STATE_NOT_REACHED" });
+    expect(bitmapsClosed).toBe(draws.length + 1);
+    bitmapWidth = 40_000;
+    await expect(screenshot({ tabId: "personal:7" })).rejects.toMatchObject({ code: "LIMIT_EXCEEDED" });
+    expect(bitmapsClosed).toBe(draws.length + 2);
+    viewportWidth = 40_000;
+    commands.length = 0;
+    await expect(screenshot({ tabId: "personal:7", region: { x: 0, y: 0, width: 100, height: 100 } }))
+      .rejects.toMatchObject({ code: "LIMIT_EXCEEDED" });
+    expect(commands.some(c => c.name === "Page.captureScreenshot")).toBe(false);
     viewportWidth = 0;
     for (const options of [{}, { scale: "device" }, { fullPage: true }, { region: { x: 10, y: 20, width: 120, height: 80 } }]) {
       commands.length = 0;
@@ -5692,7 +5727,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     );
     const parsedManifest = JSON.parse(manifest) as { version: string; permissions: string[];
       content_security_policy: { extension_pages: string } };
-    expect(parsedManifest.version).toBe("1.17.27");
+    expect(parsedManifest.version).toBe("1.17.28");
     // Notification icons are data: URLs that Chrome fetches under this policy.
     expect(parsedManifest.content_security_policy.extension_pages)
       .toBe("script-src 'self'; object-src 'self'; connect-src 'self' data: ws://127.0.0.1:3361");
