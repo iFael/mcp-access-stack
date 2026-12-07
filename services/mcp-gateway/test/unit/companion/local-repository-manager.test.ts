@@ -19,6 +19,29 @@ describe("LocalRepositoryManager binding lifecycle", () => {
     );
   });
 
+  it("observes the configured primary checkout without changing local bindings", async () => {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "mcp-primary-adoption-")));
+    temporaryRoots.push(root);
+    await execFileAsync("git", ["init", root]);
+    await execFileAsync("git", ["-C", root, "remote", "add", "origin", "https://github.com/iFael/mcp-access-stack.git"]);
+    const options = {
+      stateDirectory: path.join(root, "state"),
+      managedRoot: path.join(root, "managed"),
+      homeDirectory: root,
+      platform: "linux" as const,
+    };
+    const manager = await LocalRepositoryManager.create({ ...options, primaryRepositoryRoot: () => root });
+    const repositoryId = "repo_a1abbd90-c16f-4044-aaf7-82181d1a2825";
+    await expect(manager.observePrimaryRepository(repositoryId)).resolves.toEqual({
+      repositoryId, workspaceId: "mcp-access-stack", path: root,
+    });
+    expect(manager.listMaterializationAnnouncements()).toEqual([]);
+    await execFileAsync("git", ["-C", root, "remote", "set-url", "--push", "origin", "https://github.com/another-owner/mcp-access-stack.git"]);
+    await expect(manager.observePrimaryRepository(repositoryId)).rejects.toMatchObject({ code: "GIT_REMOTE_CHANGED" });
+    const unconfigured = await LocalRepositoryManager.create(options);
+    await expect(unconfigured.observePrimaryRepository(repositoryId)).rejects.toMatchObject({ code: "CAPABILITY_UNSUPPORTED" });
+  });
+
   it("exposes an authorized computer home even without Git bindings", async () => {
     const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "mcp-v3-computer-root-")));
     temporaryRoots.push(root);

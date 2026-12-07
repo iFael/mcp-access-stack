@@ -113,6 +113,8 @@ async function main(): Promise<void> {
   repositories = await LocalRepositoryManager.create({
     stateDirectory: runtime.repositoryStateDirectory,
     managedRoot: runtime.managedRepositoryRoot,
+    primaryRepositoryRoot: () => effectivePolicy.workspaces.find(item =>
+      item.enabled && item.id === "mcp-access-stack" && item.workspaceKind !== "aggregate")?.rootPath,
     githubAccountOwners,
     onChanged: reloadPrimaryRuntime,
   });

@@ -1,3 +1,5 @@
+import { receiptOriginRepositoryMatches } from "./cloud-audit-store.js";
+
 export interface AccountStorage {
   get<T>(key: string): Promise<T | undefined>;
   put<T>(key: string, value: T): Promise<void>;
@@ -568,6 +570,44 @@ export class EdgeAccountStore {
       await this.storage.put(repositoryMaterializationIdsKey(input.repositoryId), [...ids, materialization.id]);
     }
     return materialization;
+  }
+
+  async primaryAdoptionRepository(userId: string, repositoryId: string): Promise<StoredRepository | null> {
+    const access = await this.getRepositoryForUser(userId, repositoryId);
+    if (access?.role !== "owner" || access.repository.normalizedName !== "mcp-access-stack") return null;
+    const urls = access.repository.remoteUrls;
+    return urls?.length && urls.every(url => receiptOriginRepositoryMatches([url], "ifael/mcp-access-stack"))
+      ? access.repository
+      : null;
+  }
+
+  /** Caller holds the primary connector observation and a storage transaction. */
+  async adoptPrimaryMaterialization(
+    userId: string,
+    runtimeId: string,
+    repositoryId: string,
+    path: string,
+  ): Promise<StoredMaterialization> {
+    const workspaceId = "mcp-access-stack";
+    if (!await this.primaryAdoptionRepository(userId, repositoryId) ||
+        !path.startsWith("/") || path.length > 4096 || /[\u0000\r\n]/u.test(path) ||
+        path.slice(1).split("/").some(part => !part || part === "." || part === "..")) {
+      throw new Error("Canonical primary adoption is not authorized.");
+    }
+    const existing = (await this.listMaterializations(userId, repositoryId)).filter(item =>
+      item.runtimeId === runtimeId || item.workspaceId === workspaceId);
+    if (existing.length !== 0) {
+      const entry = existing[0]!;
+      if (existing.length === 1 && entry.userId === userId && entry.runtimeId === runtimeId &&
+          entry.workspaceId === workspaceId && entry.path === path && entry.platform === "linux") return entry;
+      throw new Error("The canonical primary checkout conflicts with an existing materialization.");
+    }
+    for (const { repository } of await this.listRepositories(userId)) {
+      if (repository.id !== repositoryId && (await this.listMaterializations(userId, repository.id)).some(
+        item => item.workspaceId === workspaceId && item.runtimeId === runtimeId,
+      )) throw new Error("The canonical workspace is already bound to another repository.");
+    }
+    return this.upsertRuntimeMaterialization(userId, runtimeId, { repositoryId, workspaceId, path, platform: "linux" });
   }
 
   async listMaterializations(userId: string, repositoryId: string): Promise<StoredMaterialization[]> {

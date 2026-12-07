@@ -142,10 +142,19 @@ export type ImportRepositoriesInput = z.infer<typeof importRepositoriesInputSche
 export const materializeRepositoryInputSchema = z.object({
   deviceId: deviceIdSchema.optional(),
   targetRuntime: repositoryRuntimeKindSchema.optional(),
+  adoptExisting: z.literal(true).optional(),
   repositoryId: repositoryIdSchema,
   targetName: z.string().trim().min(1).max(200).optional(),
   confirmationId: z.string().min(1).max(128).optional(),
 }).strict().superRefine((value, context) => {
+  if (value.adoptExisting && (value.targetRuntime !== "remote" || value.targetName !== undefined ||
+      value.deviceId !== undefined || value.confirmationId !== undefined)) {
+    context.addIssue({
+      code: "custom",
+      message: "Adoption requires targetRuntime=remote and the repository ID only.",
+      path: ["adoptExisting"],
+    });
+  }
   if (value.targetRuntime === "remote" && value.deviceId !== undefined) {
     context.addIssue({
       code: "custom",
