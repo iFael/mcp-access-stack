@@ -714,8 +714,8 @@ describe("PersonalBrowserBridge", () => {
     const script = { tabId, function: "() => document.title" };
     let ownership: "user" | "mcp" | undefined = "user";
     let calls = 0;
-    let url = "http://localhost:3000/";
-    let requestedUrl = url;
+    let url: string | undefined = "http://localhost:3000/";
+    let requestedUrl: string | undefined = url;
     const reply = (data: WebSocket.RawData) => {
       const message = JSON.parse(data.toString()) as WireMessage;
       if (message.type !== "request") return;
@@ -751,6 +751,13 @@ describe("PersonalBrowserBridge", () => {
         requestedUrl = url = origin + "/";
         await expect(bridge.evaluate(script)).rejects.toMatchObject({ code: "ACTION_REQUIRES_CONFIRMATION" });
       }
+      // Optional inventory URLs are not evidence of an authorized origin.
+      url = "http://localhost:3000/preview";
+      requestedUrl = undefined;
+      await expect(bridge.evaluate(script)).rejects.toMatchObject({ code: "ACTION_REQUIRES_CONFIRMATION" });
+      requestedUrl = "http://localhost:3000/";
+      url = undefined;
+      await expect(bridge.evaluate(script)).rejects.toMatchObject({ code: "ACTION_REQUIRES_CONFIRMATION" });
       ownership = undefined;
       await expect(bridge.evaluate(script)).rejects.toMatchObject({ code: "TAB_NOT_OWNED" });
       expect(calls).toBe(8);
