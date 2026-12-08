@@ -25,7 +25,8 @@ import { CATALOG } from "./activate-edge-catalog.mjs";
 const deployment = "10535ed8-c51b-418e-a387-3cf9ba8fde82";
 const version = "7b536d5f-8afb-4da0-927e-44cf6e23b6d6";
 const revision = CATALOG.targetRevision;
-const previousRevision = CATALOG.previousRevision;
+const nonTargetRevision = CATALOG.previousRevision !== revision
+  ? CATALOG.previousRevision : ["0", "1"].map(digit => digit.repeat(64)).find(value => value !== revision);
 const base = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const config = JSON.parse(await readFile(path.join(base, "services/mcp-edge-gateway/wrangler.jsonc"), "utf8"));
 const manifest = await readFile(path.join(base, "services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts"), "utf8");
@@ -106,10 +107,10 @@ test("post-upload GET fails closed on auth, malformed metadata and persistent ab
   assert.equal(calls,1);
 });
 
-test("Edge staging accepts only the rollout's target catalog and rejects the active one", () => {
+test("Edge staging accepts only the rollout's target catalog and rejects a different revision", () => {
   const pinned = `{\n  "contractRevision": "${revision}",\n  "toolCount": ${CATALOG.targetToolCount}\n}`;
   assert.equal(verifyLocalCandidate(config, pinned, revision), revision);
-  assert.throws(() => verifyLocalCandidate(config, pinned, previousRevision),
+  assert.throws(() => verifyLocalCandidate(config, pinned, nonTargetRevision),
     /EDGE_CAS_STAGE_BUILD_CONTRACT_MISMATCH/u);
   assert.throws(() => verifyLocalCandidate(config,
     pinned.replace(`"toolCount": ${CATALOG.targetToolCount}`, `"toolCount": ${CATALOG.targetToolCount + 1}`), revision),
@@ -123,7 +124,7 @@ test("Edge staging takes the checked-out catalog only while it is the rollout ta
     assert.throws(() => verifyLocalCandidate(config, manifest, revision),
       /EDGE_CAS_STAGE_BUILD_CONTRACT_MISMATCH/u);
   }
-  assert.throws(() => verifyLocalCandidate(config, manifest, previousRevision),
+  assert.throws(() => verifyLocalCandidate(config, manifest, nonTargetRevision),
     /EDGE_CAS_STAGE_BUILD_CONTRACT_MISMATCH/u);
 });
 test("cannot stage a mismatched revision, fake manifest, missing secret, DO or migration drift", () => {

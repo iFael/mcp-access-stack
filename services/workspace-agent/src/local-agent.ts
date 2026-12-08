@@ -751,8 +751,13 @@ export class LocalAgent {
     if (typeof rollout.origin !== "string" || !rollout.origin.startsWith("https://") ||
         typeof rollout.previousRevision !== "string" || !revision.test(rollout.previousRevision) ||
         typeof rollout.targetRevision !== "string" || !revision.test(rollout.targetRevision) ||
-        typeof rollout.targetToolCount !== "number" || !Number.isInteger(rollout.targetToolCount)) {
-      throw new AppError("INTERNAL_ERROR", "edge-catalog-rollout.json does not have the expected shape.");
+        typeof rollout.previousToolCount !== "number" || !Number.isSafeInteger(rollout.previousToolCount) || rollout.previousToolCount < 1 ||
+        typeof rollout.targetToolCount !== "number" || !Number.isSafeInteger(rollout.targetToolCount) || rollout.targetToolCount < 1 ||
+        (rollout.mode !== undefined && rollout.mode !== "catalog" && rollout.mode !== "code-only") ||
+        (rollout.mode === "code-only"
+          ? rollout.previousRevision !== rollout.targetRevision || rollout.previousToolCount !== rollout.targetToolCount
+          : rollout.previousRevision === rollout.targetRevision)) {
+      throw new AppError("INTERNAL_ERROR", "edge-catalog-rollout.json has an invalid contract transition or mode.");
     }
     return { origin: rollout.origin, previousRevision: rollout.previousRevision,
       targetRevision: rollout.targetRevision, targetToolCount: rollout.targetToolCount };

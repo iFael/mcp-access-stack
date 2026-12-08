@@ -11,6 +11,8 @@ import {
 
 const root = path.resolve(fileURLToPath(new URL("../../", import.meta.url)));
 const manifest = await readFile(path.join(root, "services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts"), "utf8");
+const OTHER_REVISION = ["0", "1", "2"].map(digit => digit.repeat(64))
+  .find(revision => revision !== CATALOG.previousRevision && revision !== CATALOG.targetRevision);
 const DEPLOY = "10535ed8-c51b-418e-a387-3cf9ba8fde82";
 const ACTIVE = "7b536d5f-8afb-4da0-927e-44cf6e23b6d6";
 const TARGET = "562c6fc3-78c7-4365-9c47-cc307f8c755e";
@@ -65,6 +67,19 @@ const prepared = () => ({
   candidateContractRevision: CATALOG.targetRevision, candidateConnectorReady: false,
 });
 
+test("rollout mode must match the pinned contract transition, even at equal tool counts", () => {
+  const base = { ...CATALOG, plannedPlainVarAddition: undefined,
+    previousRevision: "1".repeat(64), targetRevision: "2".repeat(64),
+    previousToolCount: 148, targetToolCount: 148 };
+  assert.equal(loadCatalogRollout({ ...base, mode: "catalog" }).mode, "catalog");
+  assert.throws(() => loadCatalogRollout({ ...base, mode: "code-only" }), /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/u);
+  const same = { ...base, previousRevision: base.targetRevision };
+  assert.equal(loadCatalogRollout({ ...same, mode: "code-only" }).mode, "code-only");
+  assert.throws(() => loadCatalogRollout({ ...same, mode: "catalog" }), /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/u);
+  assert.throws(() => loadCatalogRollout({ ...same, mode: "code-only", previousToolCount: 147 }),
+    /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/u);
+});
+
 test("release rollout is pinned to the generated MCP catalog", () => {
   assert.ok(manifest.includes(`"contractRevision": "${CATALOG.targetRevision}"`),
     "Rollout must target the generated contract revision before a connector release.");
@@ -77,7 +92,7 @@ test("release rollout is pinned to the generated MCP catalog", () => {
 test("rollout config is strict and the source must match its target catalog", () => {
   assert.equal(loadCatalogRollout({ ...CATALOG }).targetRevision, CATALOG.targetRevision);
   for (const delta of [
-    { targetRevision: CATALOG.previousRevision }, { targetRevision: "abc" },
+    { mode: CATALOG.mode === "code-only" ? "catalog" : "code-only" }, { targetRevision: "abc" },
     { targetToolCount: 0 }, { requiredTools: [] }, { requiredTools: ["browser_plan", "browser_plan"] },
     { worker: "other" }, { origin: "https://evil.example" },
   ]) assert.throws(() => loadCatalogRollout({ ...CATALOG, ...delta }), /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/);
@@ -122,10 +137,12 @@ test("CAS checks require exact staging version, prior deployment and required se
 test("planned binding transition is revision-pinned and only exact before/after evidence is accepted", () => {
   const addition = {
     name: "NEW_PUBLIC_FLAG", value: "true",
-    previousRevision: CATALOG.previousRevision, targetRevision: CATALOG.targetRevision,
+    previousRevision: CATALOG.previousRevision === CATALOG.targetRevision ? OTHER_REVISION : CATALOG.previousRevision,
+    targetRevision: CATALOG.targetRevision,
   };
-  const catalog = loadCatalogRollout({ ...CATALOG, mode: "catalog", plannedPlainVarAddition: addition });
-  for (const changed of [{ previousRevision: CATALOG.targetRevision }, { targetRevision: CATALOG.previousRevision },
+  const catalog = loadCatalogRollout({ ...CATALOG, previousRevision: addition.previousRevision,
+    mode: "catalog", plannedPlainVarAddition: addition });
+  for (const changed of [{ previousRevision: addition.targetRevision }, { targetRevision: addition.previousRevision },
     { name: "invalid-name" }, { name: ["NEW_PUBLIC_FLAG"] }, { value: true }, { extra: true }]) {
     assert.throws(() => loadCatalogRollout({ ...catalog, plannedPlainVarAddition: { ...addition, ...changed } }),
       /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/);
@@ -149,12 +166,16 @@ test("catalog contract stays on the previous revision until prepared and rejects
   assert.equal(verifyHealth(health("deployed"), "deployed"), true);
   assert.equal(verifyHealth(health("prepared"), "prepared"), true);
   for (const delta of [
-    {activeContractRevision: CATALOG.targetRevision},
+    {activeContractRevision: OTHER_REVISION},
     {candidateContractRevision: CATALOG.targetRevision},
     {executionPlaneReady: false}, {runtime: {toolCount: CATALOG.targetToolCount}},
   ]) assert.throws(() => verifyHealth({...health(), ...delta}, "before"),
     /EDGE_CATALOG_HEALTH_CAS_MISMATCH/);
-  assert.throws(() => verifyHealth(health(), "deployed"), /EDGE_CATALOG_HEALTH_CAS_MISMATCH/);
+  assert.throws(() => verifyHealth({ ...health(), expectedContractRevision: OTHER_REVISION }, "deployed"),
+    /EDGE_CATALOG_HEALTH_CAS_MISMATCH/);
+  if (CATALOG.previousRevision !== CATALOG.targetRevision) {
+    assert.throws(() => verifyHealth(health(), "deployed"), /EDGE_CATALOG_HEALTH_CAS_MISMATCH/);
+  }
   assert.throws(() => verifyHealth(health("deployed"), "prepared"), /EDGE_CATALOG_HEALTH_CAS_MISMATCH/);
 });
 
@@ -164,7 +185,7 @@ test("Cloudflare and Durable Object receipts must match exact CAS", () => {
   assert.throws(() => verifyDeploymentReceipt({...deployed(), result: {
     ...deployed().result, versions: [{version_id: ACTIVE, percentage: 100}] }}, input),
   /EDGE_CATALOG_DEPLOYMENT_RECEIPT_INVALID/);
-  assert.throws(() => verifyPrepareReceipt({...prepared(), activeContractRevision: CATALOG.targetRevision}),
+  assert.throws(() => verifyPrepareReceipt({...prepared(), activeContractRevision: OTHER_REVISION}),
     /EDGE_CATALOG_PREPARE_RECEIPT_INVALID/);
 });
 
@@ -247,7 +268,8 @@ test("an activation whose code is already live under the pinned deployment only 
     await assert.rejects(preflight(input, {compare: async () => ({...live, ...drift}), fetchImpl}),
       /DEPLOYMENT_CAS_MISMATCH/);
   }
-  await assert.rejects(preflight(input, {compare: async () => live, fetchImpl: async () => response(health())}),
+  await assert.rejects(preflight(input, {compare: async () => live,
+    fetchImpl: async () => response({ ...health(), expectedContractRevision: OTHER_REVISION })}),
     /HEALTH_CAS_MISMATCH/);
 });
 
@@ -318,7 +340,8 @@ test("candidate preparation names the Edge refusal and retries only an old-build
 
 test("code-only mode keeps the existing tool contract and never prepares the Durable Object", async () => {
   // Keep the code-only compatibility test independent of this release's catalog rollout mode.
-  assert.equal(loadCatalogRollout({ ...CATALOG, plannedPlainVarAddition: undefined, mode: "code-only" }).mode, "code-only");
+  assert.equal(loadCatalogRollout({ ...CATALOG, plannedPlainVarAddition: undefined, mode: "code-only",
+    previousRevision: CATALOG.targetRevision, previousToolCount: CATALOG.targetToolCount }).mode, "code-only");
   if (CATALOG.plannedPlainVarAddition !== undefined) {
     assert.throws(() => loadCatalogRollout({ ...CATALOG, mode: "code-only" }), /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/u);
   }
@@ -335,8 +358,8 @@ test("code-only mode keeps the existing tool contract and never prepares the Dur
   };
   assert.equal(verifyCodeOnlyHealth(live), true);
   for (const mutation of [
-    { activeContractRevision: CATALOG.previousRevision },
-    { expectedContractRevision: CATALOG.previousRevision },
+    { activeContractRevision: OTHER_REVISION },
+    { expectedContractRevision: OTHER_REVISION },
     { candidateContractRevision: CATALOG.targetRevision },
     { contractCompatible: false },
     { connectorReady: false },
