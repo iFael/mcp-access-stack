@@ -22,7 +22,13 @@ test("prepare-only recovery is YAML-valid, dispatch-only, main-pinned and protec
   assert.equal(workflow.jobs.preflight.environment, undefined);
   assert.match(workflow.jobs.preflight.if, /refs\/heads\/main/);
   assert.match(workflowSource, /GITHUB_RUN_ATTEMPT.*"1"/);
-  assert.match(workflowSource, /status success/);
+  assert.match(workflowSource, /--workflow ci\.yml/);
+  assert.match(workflowSource, /\.headSha == env\.EXPECTED_MAIN_SHA/);
+  assert.match(workflowSource, /\.headBranch == "main"/);
+  assert.match(workflowSource, /\.event == "push"/);
+  assert.match(workflowSource, /\.status == "completed"/);
+  assert.match(workflowSource, /\.conclusion == "success"/);
+  assert.doesNotMatch(workflowSource, /--status success/);
   assert.match(workflowSource, /GITHUB_SHA.*EXPECTED_MAIN_SHA/);
 });
 
