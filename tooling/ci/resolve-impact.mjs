@@ -140,6 +140,12 @@ function classifyPath(repositoryPath, impact) {
     impact.operationsTooling = true;
     return;
   }
+  // These scripts are exercised by test:oracle-release-orchestrator.
+  if (/^tooling\/(?:oracle-git-receipt-rehearsal|oracle-update-migration-(?:export|staging)|oracle-release-orchestrator-entrypoints)(?:\.test)?\.mjs$/u.test(projectPath)) {
+    impact.updateControl = true;
+    impact.operationsTooling = true;
+    return;
+  }
   // The personal Chrome smoke drives the gateway's companion bridge and extension.
   if (projectPath.startsWith("tooling/smoke/browser/personal-")) {
     impact.mcpGateway = true;
