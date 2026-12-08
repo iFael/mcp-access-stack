@@ -1060,8 +1060,22 @@ jobs:
           set -euo pipefail
           deb="$RUNNER_TEMP/mcp-v3-local.deb"
           release="0.0.0-ci.${GITHUB_RUN_ID}"
-          sudo apt-get update
-          sudo apt-get install -y "$deb"
+          node --test tooling/ci/prefer-ubuntu-archive.test.mjs
+          # Prefer the official HTTPS archive already configured by the runner.
+          # Keep other mirrors, suite restrictions and APT signature verification.
+          mirrors=/etc/apt/apt-mirrors.txt
+          if [[ -f "$mirrors" ]]; then
+            node tooling/ci/prefer-ubuntu-archive.mjs "$mirrors" > "$RUNNER_TEMP/mcp-apt-mirrors.txt"
+            if ! cmp -s "$mirrors" "$RUNNER_TEMP/mcp-apt-mirrors.txt"; then
+              sudo install -m 0644 "$RUNNER_TEMP/mcp-apt-mirrors.txt" "$mirrors"
+              echo "APT: preferred existing official HTTPS archive; fallback mirrors retained."
+            fi
+          fi
+          apt_options=(-o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10)
+          echo "APT: updating indexes (10s HTTP/HTTPS inactivity timeout, one retry)"
+          time sudo timeout --kill-after=15s 180s apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
+          echo "APT: downloading and installing the native package (bounded to 480s)"
+          time sudo timeout --kill-after=15s 480s apt-get "${apt_options[@]}" install -y "$deb"
           test -x /usr/bin/mcp-v3
           test -x /usr/bin/mcp-v3-local-install
           test -f "/usr/lib/mcp-v3/bootstrap/$release/mcp-v3-local-manifest.json"
