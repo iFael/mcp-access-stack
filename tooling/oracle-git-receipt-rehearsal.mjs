@@ -4,7 +4,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync, backup } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { parseMutationReceipt } from "@vs-code-gpt/shared";
+import { GITHUB_OPERATION_WORKFLOWS, parseMutationReceipt } from "@vs-code-gpt/shared";
 import { createOracleProtectedApprovalReader } from "../services/oracle-release-orchestrator/dist/oracle-host-approval-source.js";
 import { FileMutationReceiptStore } from "../services/workspace-agent/dist/source-control/file-mutation-receipt-store.js";
 import { HardenedGitProcessRunner } from "../services/workspace-agent/dist/source-control/git-process-runner.js";
@@ -14,6 +14,8 @@ import { openGitReceiptStaging } from "./oracle-update-migration-staging.mjs";
 const workspaceId = "mcp-access-stack";
 const canonicalRepository = "ifael/mcp-access-stack";
 const approvalDirectory = "/etc/mcp-access-stack/git-receipt-rehearsal";
+const pendingApprovalDirectory = "/etc/mcp-access-stack/git-receipt-reconciliation";
+const pendingPurpose = "pending-receipt-reconciliation";
 const id = "[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}";
 const operationPattern = new RegExp("^" + id + "$", "u");
 const identityPatterns = [
@@ -30,9 +32,10 @@ function isCanonicalAbsolute(value) {
   return typeof value === "string" && isAbsolute(value) && resolve(value) === value;
 }
 
-function validApproval(plan, operationId, host, now) {
-  return !!plan && typeof plan === "object" && Object.keys(plan).length === keys.length &&
-    keys.every(key => Object.hasOwn(plan, key)) && plan.operationId === operationId &&
+function validApproval(plan, operationId, host, now, purpose) {
+  const requiredKeys = purpose === undefined ? keys : [...keys, "purpose"];
+  return !!plan && typeof plan === "object" && Object.keys(plan).length === requiredKeys.length &&
+    requiredKeys.every(key => Object.hasOwn(plan, key)) && plan.purpose === purpose && plan.operationId === operationId &&
     plan.workspaceId === workspaceId && plan.hostId === workspaceId && host === workspaceId &&
     identityPatterns.every(([key, pattern]) => typeof plan[key] === "string" && pattern.test(plan[key])) &&
     isCanonicalAbsolute(plan.workspaceRoot) && isCanonicalAbsolute(plan.stateRoot) &&
@@ -94,16 +97,78 @@ async function verifyRestoredCopy(snapshot, inventory, scope, temporaryRoot) {
   }
 }
 
-/** Execute only a separately enrolled host approval. This routine has no
- * network effect, transport for receipt bytes, or writer authority. */
-export async function rehearseOracleGitReceipts(operationId, {
+function safeRef(value) {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/u.test(value) &&
+    !value.includes("..") && !value.endsWith(".") &&
+    value.split("/").every(part => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+function safeRoot(value) {
+  return value === "." || (typeof value === "string" && value.startsWith(".worktrees/") &&
+    safeRef(value.slice(".worktrees/".length)));
+}
+
+// Locators identify where to look, never whether an effect occurred. Reject
+// arbitrary targets, other repositories, absolute paths and traversal.
+function evidenceLocator({ operation, targetResource }) {
+  const remote = /^github:([^:]+):(.+)$/u.exec(targetResource);
+  if (remote) {
+    if (remote[1].toLowerCase() !== canonicalRepository) return undefined;
+    if (operation === "github_merge_pull_request" || operation === "github_close_pull_request") {
+      const match = /^pull\/([1-9][0-9]{0,15})$/u.exec(remote[2]);
+      if (match && Number.isSafeInteger(Number(match[1]))) return { kind: "github_pull", pullNumber: Number(match[1]) };
+    } else if (operation === "github_create_pull_request") {
+      const match = /^pulls:([^:]+)->([^:]+)$/u.exec(remote[2]);
+      if (match && safeRef(match[1]) && safeRef(match[2])) return { kind: "github_pull_create", head: match[1], base: match[2] };
+    } else if (operation === "github_workflow_operation") {
+      const match = /^workflow\/([^:]+):operation\/(.+)$/u.exec(remote[2]);
+      if (match && GITHUB_OPERATION_WORKFLOWS.includes(match[1]) && operationPattern.test(match[2])) {
+        return { kind: "github_workflow", workflow: match[1], operationId: match[2] };
+      }
+    }
+    return undefined;
+  }
+  if (!operation.startsWith("git_")) return undefined;
+  const local = /^git:mcp-access-stack:([^:]+)(?::(.*))?$/u.exec(targetResource);
+  if (!local || !safeRoot(local[1])) return undefined;
+  const root = local[1];
+  if (["git_create_worktree", "git_remove_worktree", "git_detach_worktree"].includes(operation)) {
+    if (safeRoot(local[2]) && local[2] !== ".") return { kind: "git_worktree", root, destination: local[2] };
+  } else if (["git_push_branch", "git_sync_branch"].includes(operation)) {
+    const match = /^origin:refs\/heads\/(.+)$/u.exec(local[2] ?? "");
+    if (match && safeRef(match[1])) return { kind: "git_branch", root, branch: match[1] };
+  } else if (local[2] === undefined) {
+    return { kind: "git_root", root };
+  }
+  return undefined;
+}
+
+function describePendingReceipts(snapshot, inventory, scope) {
+  const pending = [];
+  for (const [index, file] of snapshot.files.entries()) {
+    const receipt = parseMutationReceipt(JSON.parse(file.content.toString("utf8")));
+    if (receipt.state === "completed") continue;
+    const locator = evidenceLocator(receipt.identity);
+    pending.push({
+      slot: index + 1, operation: receipt.identity.operation, state: receipt.state,
+      evidenceStatus: "not_evaluated", ...(locator === undefined ? {} : { locator }),
+    });
+  }
+  if (pending.length !== inventory.count - inventory.counts.completed) {
+    throw new Error("GIT_RECEIPT_COUNTS_MISMATCH");
+  }
+  return { status: "inspected", scope, snapshotDigest: snapshot.digest, count: inventory.count, counts: inventory.counts, pending };
+}
+
+/** The callback sees receipt bytes only inside this protected host process. */
+async function withApprovedOracleSnapshot(operationId, {
   readApproval, hostName = hostname, now = Date.now, temporaryRoot = "/tmp", gitExecutable,
-}) {
+}, purpose, inspect) {
   if (typeof operationId !== "string" || !operationPattern.test(operationId)) return blocked("approval_unavailable");
   let plan;
   try {
     plan = await readApproval(operationId);
-    if (!validApproval(plan, operationId, hostName(), now())) return blocked("approval_unavailable");
+    if (!validApproval(plan, operationId, hostName(), now(), purpose)) return blocked("approval_unavailable");
     const git = gitExecutable === undefined
       ? await HardenedGitProcessRunner.create()
       : new HardenedGitProcessRunner({ gitExecutable });
@@ -118,10 +183,10 @@ export async function rehearseOracleGitReceipts(operationId, {
 
     const stillApproved = async () => {
       const latest = await readApproval(operationId);
-      return validApproval(latest, operationId, hostName(), now()) && isDeepStrictEqual(latest, plan);
+      return validApproval(latest, operationId, hostName(), now(), purpose) && isDeepStrictEqual(latest, plan);
     };
     if (!await stillApproved()) return blocked("approval_unavailable");
-    const result = await verifyRestoredCopy(snapshot, inventory, {
+    const result = await inspect(snapshot, inventory, {
       source: "oracle", ownerId: plan.ownerId, repositoryId: plan.repositoryId,
       materializationId: plan.materializationId, hostId: plan.hostId, workspaceId,
     }, temporaryRoot);
@@ -132,12 +197,25 @@ export async function rehearseOracleGitReceipts(operationId, {
   }
 }
 
+/** The old rehearsal approval cannot authorize the individual projection. */
+export function rehearseOracleGitReceipts(operationId, options) {
+  return withApprovedOracleSnapshot(operationId, options, undefined, verifyRestoredCopy);
+}
+
+/** Read-only locator report. Slots are meaningful only with this snapshot digest.
+ * No effect is executed or certified, and no receipt state is changed. */
+export function inspectOraclePendingGitReceipts(operationId, options) {
+  return withApprovedOracleSnapshot(operationId, options, pendingPurpose, describePendingReceipts);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const result = process.platform === "linux" && process.argv.length === 3
-    ? await rehearseOracleGitReceipts(process.argv[2], {
-      readApproval: createOracleProtectedApprovalReader(approvalDirectory), gitExecutable: "/usr/bin/git",
+  const pending = process.argv.length === 4 && process.argv[2] === "--pending";
+  const result = process.platform === "linux" && (pending || process.argv.length === 3)
+    ? await (pending ? inspectOraclePendingGitReceipts : rehearseOracleGitReceipts)(process.argv[pending ? 3 : 2], {
+      readApproval: createOracleProtectedApprovalReader(pending ? pendingApprovalDirectory : approvalDirectory),
+      gitExecutable: "/usr/bin/git",
     })
     : blocked("approval_unavailable");
   process.stdout.write(JSON.stringify(result) + "\n");
-  process.exitCode = result.status === "verified" ? 0 : 1;
+  process.exitCode = result.status === (pending ? "inspected" : "verified") ? 0 : 1;
 }
