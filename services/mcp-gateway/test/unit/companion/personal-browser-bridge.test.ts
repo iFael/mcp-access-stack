@@ -715,12 +715,13 @@ describe("PersonalBrowserBridge", () => {
     let ownership: "user" | "mcp" | undefined = "user";
     let calls = 0;
     let url = "http://localhost:3000/";
+    let requestedUrl = url;
     const reply = (data: WebSocket.RawData) => {
       const message = JSON.parse(data.toString()) as WireMessage;
       if (message.type !== "request") return;
       let result: unknown;
       if (message.operation === "tabs") result = { tabs: ownership ? [{
-        tabId, url, ownership, taskId: "t1", purpose: "Development",
+        tabId, url, requestedUrl, ownership, taskId: "t1", purpose: "Development",
         reusable: false, protected: true, sticky: false,
         createdAt: new Date().toISOString(), lastUsedAt: new Date().toISOString(),
       }] : [] };
@@ -737,10 +738,22 @@ describe("PersonalBrowserBridge", () => {
       url = "http://192.168.1.2:3000/";
       await expect(bridge.evaluate(script)).resolves.toEqual({ tabId, value: "Development" });
       ownership = "mcp";
+      // Redirects must not silently extend an explicit development grant.
       await expect(bridge.evaluate(script)).rejects.toMatchObject({ code: "ACTION_REQUIRES_CONFIRMATION" });
+      for (const origin of ["http://localhost:3000", "http://127.0.0.1:54064",
+        "http://[::1]:3000", "http://192.168.1.2:3000", "http://10.0.0.2:3000", "http://172.16.0.2:3000"]) {
+        requestedUrl = origin + "/";
+        url = origin + "/preview";
+        await expect(bridge.evaluate(script)).resolves.toEqual({ tabId, value: "Development" });
+      }
+      for (const origin of ["https://example.com", "https://localhost.example.com", "http://169.254.169.254",
+        "http://172.32.0.1", "https://127.0.0.1.example.com"]) {
+        requestedUrl = url = origin + "/";
+        await expect(bridge.evaluate(script)).rejects.toMatchObject({ code: "ACTION_REQUIRES_CONFIRMATION" });
+      }
       ownership = undefined;
       await expect(bridge.evaluate(script)).rejects.toMatchObject({ code: "TAB_NOT_OWNED" });
-      expect(calls).toBe(2);
+      expect(calls).toBe(8);
     } finally {
       extension.off("message", reply);
       await close();
