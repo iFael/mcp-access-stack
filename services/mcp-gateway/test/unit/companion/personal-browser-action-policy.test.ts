@@ -48,7 +48,20 @@ describe("personal browser authorization", () => {
     expect(() => policy.guardPage(tabId)).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
   });
 
-  it.each(["file:///C:/secret.txt", "file://server/share/page.html", "file:///C:/page.html?x=1",
+  it("authorizes scripts only with fresh scoped shared access, including non-HTML files", () => {
+    const policy = prepare();
+    const input = { tabId: sample.tabId, function: "() => document.title" };
+    expect(() => policy.guardEvaluate(input)).toThrow(expect.objectContaining({ code: "ACTION_REQUIRES_CONFIRMATION" }));
+    expect(policy.guardEvaluate(input, true)).toEqual({ url: sample.url });
+    expect(() => policy.guardClick({ tabId: sample.tabId, ref: "p-1" })).toThrow(expect.objectContaining({ code: "ACTION_REQUIRES_CONFIRMATION" }));
+    const url = "file:///C:/preview.txt";
+    policy.observeSnapshot({ ...sample, url });
+    expect(policy.guardEvaluate(input, true)).toEqual({ url });
+    expect(() => policy.guardEvaluate(input)).toThrow(expect.objectContaining({ code: "ACTION_REQUIRES_CONFIRMATION" }));
+    policy.discard([sample.tabId]);
+    expect(() => policy.guardEvaluate(input, true)).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
+  });
+  it.each(["file:///C:/", "file://server/share/page.html", "file:///C:/page.html?x=1",
     "file:///C:/page.html#fragment", "file:///C:/folder%2Fpage.html", "file:///C:/page%00.html",
     "chrome://settings/", "about:blank"])("rejects an unsupported observed URL %s", (url) => {
     const policy = new PersonalBrowserActionPolicy();

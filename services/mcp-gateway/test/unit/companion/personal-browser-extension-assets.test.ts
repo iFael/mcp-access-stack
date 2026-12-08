@@ -80,7 +80,7 @@ describe("personal browser extension assets", () => {
       action: { default_popup?: string; default_title: string };
       options_page: string; version: string; permissions: string[];
     };
-    expect(manifest.version).toBe("1.17.28");
+    expect(manifest.version).toBe("1.17.29");
     expect(manifest.action).not.toHaveProperty("default_popup");
     expect(manifest.action.default_title).toContain("compartilhar");
     expect(manifest.permissions).toContain("contextMenus");
@@ -205,6 +205,10 @@ describe("personal browser extension assets", () => {
       { type: "mcp-tab-unshare", tabId: 8 }, { type: "mcp-tab-unshare", tabId: 9 },
     ]);
     expect(events).not.toContainEqual(expect.objectContaining({ action: "close" }));
+    owned["8"] = { ownership: "user", mcpGroupId: 23 };
+    await expect(revoke({ menuItemId: "mcp-revoke-site" }, { id: 8, url: "https://example.com/a" })).resolves.toBe(true);
+    expect(owned["8"]).toBeUndefined();
+    expect(events.at(-1)).toEqual({ type: "mcp-tab-unshare", tabId: 8 });
     expect(serviceWorker).toContain('contexts: ["action"]');
   });
 
@@ -3414,7 +3418,7 @@ describe("personal browser extension assets", () => {
     })).resolves.toMatchObject({ tabId: "personal:7", value: { title: "Hello" } });
     expect(calls.map((entry) => entry.method)).toEqual(["Runtime.evaluate"]);
     expect(calls[0]?.params).toMatchObject({
-      expression: "(() => document.title)()", returnByValue: true, awaitPromise: true,
+      expression: expect.stringContaining('location.href !== "https://example.com/"'), returnByValue: true, awaitPromise: true,
     });
   });
 
@@ -5719,7 +5723,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     expect(updates).toEqual([7]);
   });
 
-  it("announces a versioned capability handshake and blocks private navigation targets", () => {
+  it("announces a versioned capability handshake and allows local web targets without removing protected-origin guards", () => {
     const { manifest, serviceWorker } = buildPersonalBrowserExtensionAssets(
       "x".repeat(43),
       3361,
@@ -5727,7 +5731,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     );
     const parsedManifest = JSON.parse(manifest) as { version: string; permissions: string[];
       content_security_policy: { extension_pages: string } };
-    expect(parsedManifest.version).toBe("1.17.28");
+    expect(parsedManifest.version).toBe("1.17.29");
     // Notification icons are data: URLs that Chrome fetches under this policy.
     expect(parsedManifest.content_security_policy.extension_pages)
       .toBe("script-src 'self'; object-src 'self'; connect-src 'self' data: ws://127.0.0.1:3361");
@@ -5737,6 +5741,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     expect(serviceWorker).toContain("capabilities: CAPABILITIES");
     expect(serviceWorker).toContain('"screenshot"');
     expect(serviceWorker).toContain('"tabGroups"');
+    expect(serviceWorker).toContain('"sharedScriptAccessV1"');
     expect(serviceWorker).toContain('chrome.tabs.group({ tabIds: chromeTabId');
     expect(serviceWorker).toContain('chrome.tabs.ungroup(groupedTabIds)');
     expect(serviceWorker).toContain('await requireOwnedMetadata(chromeTabId);');
@@ -5765,11 +5770,11 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     expect(assertTarget("https://example.com/path")).toBe(
       "https://example.com/path",
     );
+    for (const allowed of ["http://localhost:3000/", "http://127.0.0.1/",
+      "http://192.168.1.10/", "http://[::1]:3000/"]) expect(assertTarget(allowed)).toBe(allowed);
     for (const blocked of [
-      "http://localhost:3000/",
-      "http://127.0.0.1/",
-      "http://192.168.1.10/",
-      "https://private.example.test/app",
+      "https://private.example.test/app", "http://169.254.169.254/",
+      "https://user:fixture@example.com/", "chrome://settings/",
       "file:///tmp/test",
     ]) {
       try {
@@ -5929,8 +5934,13 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
       wake: { enabled: true, waiting: 0, recent: [] },
     });
     expect((await listTabs({})).openTabs).toBeUndefined();
-    await expect(dispatch({ type: "mcp-tab-share", tabId: 6 })).rejects.toMatchObject({ code: "NAVIGATION_BLOCKED" });
-    await expect(dispatch({ type: "mcp-tab-share", tabId: 8 })).rejects.toMatchObject({ code: "NAVIGATION_BLOCKED" });
+    for (const tabId of [6, 8]) {
+      await expect(dispatch({ type: "mcp-tab-share", tabId })).resolves.toMatchObject({ shared: true });
+      await dispatch({ type: "mcp-tab-unshare", tabId });
+      openTabs.get(tabId)!.groupId = -1;
+    }
+    sharedGroups.length = 0;
+    badges.length = 0;
     await expect(dispatch({ type: "mcp-tab-share", tabId: 3 })).rejects.toThrow("already-owned");
     await expect(dispatch({ type: "mcp-tab-status", tabId: 3 })).resolves.toMatchObject({ mcp: true, shareable: false });
     await expect(dispatch({ type: "mcp-tab-share", tabId: 5 })).resolves.toMatchObject({ shared: true, shareable: false });
@@ -5983,7 +5993,8 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     const localUrl = "file:///C:/Users/test/Downloads/preview.html";
     const parseLocal = vm.runInContext("localHtmlUrl", context) as (url: string) => string | undefined;
     expect(parseLocal(localUrl)).toBe(localUrl);
-    for (const blocked of ["file:///C:/", "file:///C:/passwords.txt", "file://server/share/preview.html",
+    expect(parseLocal("file:///C:/preview.txt")).toBe("file:///C:/preview.txt");
+    for (const blocked of ["file:///C:/", "file://server/share/preview.html",
       "file:////server/share/preview.html", "file:///C:/preview.html?other=1", "file:///C:/preview.html#other",
       "file:///C:/dir%2Fpreview.html"]) expect(parseLocal(blocked)).toBeUndefined();
     openTabs.set(11, { id: 11, url: localUrl, title: "Local POC", active: true });
@@ -6057,6 +6068,18 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     expect(openTabs.has(11)).toBe(true);
     expect((await listTabs({})).tabs.map(tab => tab.tabId)).toEqual(["personal:17"]);
     await dispatch({ type: "mcp-tab-unshare", tabId: 17 });
+
+    // A group move is explicit consent for a non-HTML local file.
+    await dispatch({ type: "mcp-tab-share", tabId: 5 });
+    const file = "file:///C:/preview.txt";
+    openTabs.set(18, { id: 18, url: file, groupId: 40 });
+    await follow(18, 40);
+    expect(owned["18"]).toMatchObject({ ownership: "user", localHtmlGrant: { url: file, documentId } });
+    expect(await requireOwned(18)).toMatchObject({ localHtmlGrant: { url: file } });
+    openTabs.get(18)!.groupId = -1;
+    await follow(18, -1);
+    expect(owned["18"]).toBeUndefined();
+    await dispatch({ type: "mcp-tab-unshare", tabId: 5 });
 
     // Explicit sharing of ONE selected tab recovers an orphan visual group,
     // without adopting its other tabs or creating another group.
@@ -6483,7 +6506,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     await expect(dispatch({ type: "mcp-tab-auto", tabId: 7, enabled: true })).rejects.toThrow("unsupported");
     expect(local.has("mcpV3AutoApproveSites")).toBe(false);
     expect((sent.at(-1) as typeof report).autoSites).toEqual([]);
-    await expect(dispatch({ type: "mcp-tab-status", tabId: 9 })).resolves.toMatchObject({ autoEligible: false, auto: false });
+    await expect(dispatch({ type: "mcp-tab-status", tabId: 9 })).resolves.toMatchObject({ autoEligible: true, auto: false });
 
     // Explicit toolbar sharing grants consultations and JavaScript, not other categories.
     await expect(grantSharedAccess(7, "https://shop.example")).resolves.toBe(false);
@@ -6912,6 +6935,70 @@ ${extractFunction(serviceWorker, "registerOpenedPersonalTab")}`, context);
     ]);
   });
 
+  it("opens explicit local files and ordinary Chrome pages while preserving native permission and group fences", async () => {
+    const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
+    const owned: Record<string, Record<string, unknown>> = {};
+    const live = new Map<number, { id: number; url: string; groupId: number; status: string }>();
+    let allowFile = false;
+    let next = 1;
+    const context = vm.createContext({
+      URL, Map, Set, Object, Date, Number, String, Array,
+      crypto: { randomUUID: () => "task-fixture" },
+      coded: (code: string, message: string) => Object.assign(new Error(message), { code }),
+      throwIfAborted: () => undefined,
+      waitForTabComplete: async () => undefined,
+      withOwnershipLock: async (fn: () => Promise<unknown>) => fn(),
+      readOwnedTabs: async () => owned, writeOwnedTabs: async () => undefined,
+      findPersonalTaskPlacement: async () => undefined,
+      enforcePersonalTaskTabLimit: () => undefined,
+      resumePersonalTask: async () => undefined,
+      assignMcpTaskGroup: async (id: number) => { live.get(id)!.groupId = 4; return 4; },
+      pendingMcpTabs: new Set(), axTargetsByTab: new Map(),
+      chromeTabIdFrom: (id: string) => Number(id.split(":")[1]),
+      preservePersonalConsole: async () => undefined, settlePersonalDom: async () => undefined,
+      chrome: {
+        extension: { isAllowedFileSchemeAccess: async () => allowFile },
+        permissions: { contains: async () => allowFile },
+        webNavigation: { getFrame: async ({ tabId }: { tabId: number }) =>
+          ({ url: live.get(tabId)?.url, documentId: "document-" + tabId, documentLifecycle: "active" }) },
+        tabs: {
+          create: async ({ url }: { url: string }) => {
+            const tab = { id: next++, url, groupId: -1, status: "complete" };
+            live.set(tab.id, tab); return tab;
+          },
+          get: async (id: number) => live.get(id),
+          update: async (id: number, input: { url: string }) => { Object.assign(live.get(id)!, input); return live.get(id); },
+          remove: async (id: number) => { live.delete(id); },
+        },
+      },
+    });
+    vm.runInContext('const PERSONAL_PREFIX = "personal:"; const BLOCKED_PRIVATE_ORIGINS = new Set();', context);
+    for (const name of ["localHtmlUrl", "readLocalHtmlGrant", "refreshLocalHtmlGrant", "personalChromePageUrl",
+      "assertPersonalNavigationTarget", "open", "registerOpenedPersonalTab", "toBrowserTab",
+      "requireOwnedMetadata", "updateMetadata", "navigate"]) {
+      vm.runInContext(extractFunction(serviceWorker, name), context);
+    }
+    const open = vm.runInContext("open", context) as (input: Record<string, unknown>) => Promise<{ tab: Record<string, unknown> }>;
+    const requireOwned = vm.runInContext("requireOwnedMetadata", context) as (id: number) => Promise<unknown>;
+    const navigate = vm.runInContext("navigate", context) as (input: Record<string, unknown>) => Promise<unknown>;
+    const file = "file:///C:/preview.txt";
+    await expect(open({ url: file })).rejects.toMatchObject({ code: "LOCAL_FILE_ACCESS_REQUIRED" });
+    expect(live.size).toBe(0);
+    allowFile = true;
+    await expect(open({ url: file })).resolves.toMatchObject({ tab: { ownership: "mcp", url: file, localHtmlShared: true } });
+    expect(owned["1"]).toMatchObject({ localHtmlGrant: { url: file, documentId: "document-1" }, mcpGroupId: 4 });
+    await expect(requireOwned(1)).resolves.toMatchObject({ localHtmlGrant: { url: file } });
+    live.get(1)!.groupId = -1;
+    await expect(requireOwned(1)).rejects.toMatchObject({ code: "TAB_NOT_OWNED" });
+    await expect(open({ url: "chrome://settings/" })).resolves.toMatchObject({ tab: { url: "chrome://settings/" } });
+    await expect(requireOwned(2)).rejects.toMatchObject({ code: "NAVIGATION_BLOCKED" });
+    await expect(navigate({ tabId: "personal:2", url: "chrome://extensions/" })).resolves.toMatchObject({ tab: { url: "chrome://extensions/" } });
+    await expect(requireOwned(2)).rejects.toMatchObject({ code: "NAVIGATION_BLOCKED" });
+    await expect(navigate({ tabId: "personal:2", url: "http://localhost:3000/" })).resolves.toMatchObject({ tab: { url: "http://localhost:3000/" } });
+    await expect(requireOwned(2)).resolves.toMatchObject({ ownership: "mcp" });
+    await expect(open({ url: "chrome://password-manager/" })).rejects.toMatchObject({ code: "NAVIGATION_BLOCKED" });
+  });
+
   it("opens another tab in the live task group's window instead of the focused window", async () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
     let owned: Record<string, Record<string, unknown>> = {
@@ -7078,11 +7165,11 @@ ${extractFunction(serviceWorker, "mcpTaskGroupStyle")}`, context);
     await follow(3, 5);
     expect(owned()["3"]).toMatchObject({ taskId: "t1", ownership: "mcp", mcpGroupId: 5 });
 
-    // A Chrome page cannot be shared: it is put back out of the group.
+    // Common Chrome pages may join for navigation, not privileged script access.
     chromeTabs.set(4, { id: 4, url: "chrome://settings", groupId: 5 });
     await follow(4, 5);
-    expect(owned()["4"]).toBeUndefined();
-    expect(harness.ungrouped).toContain(4);
+    expect(owned()["4"]).toMatchObject({ ownership: "user", mcpGroupId: 5 });
+    expect(harness.ungrouped).not.toContain(4);
 
     // Dragging tabs out gives them back, still open; an extension's own grouping is ignored.
     chromeTabs.get(2)!.groupId = -1;
@@ -7507,7 +7594,7 @@ const GROUP_SUPPORT_CONSTANTS = ["PERSONAL_GROUP_TASKS_KEY", "PERSONAL_PENDING_S
   "PERSONAL_POPUP_SHARE_PREFIX", "pendingMcpTabs", "personalSessionMapQueues", ...TASK_MESSAGE_CONSTANTS];
 const GROUP_SUPPORT_FUNCTIONS = ["readSessionMap", "changeSessionMap", "rememberMcpGroup", "mcpGroupTask",
   "forgetMcpTaskGroups", "countPersonalTaskTabs", "enforcePersonalTaskTabLimit", "followPersonalTabGroup", "isPopupShareGroup",
-  "attachSharedTabToTask", "releasePersonalGroupTab", "joinPersonalTaskGroup", "sharePersonalTabWithTask", "personalShareTarget",
+  "attachSharedTabToTask", "releasePersonalGroupTab", "joinPersonalTaskGroup", "sharePersonalTabWithTask", "personalShareTarget", "personalChromePageUrl",
   "localHtmlUrl", "readLocalHtmlGrant", "assertLocalHtmlGrant", "refreshLocalHtmlGrant", "guardLocalHtmlOperation", "executeOwnedPersonalScript", "reloadSharedLocalHtml",
   "acquireLocalHtmlScope", "sendScopedPersonalCommand",
   "isMcpVisualGroup", "personalSharingDiagnostics", "recordPersonalShareRefusal",

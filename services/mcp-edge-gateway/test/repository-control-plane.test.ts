@@ -294,6 +294,52 @@ describe("Repository identity and ACL control plane", () => {
     });
   });
 
+  it("rejects an explicit materialization id from another repository or execution surface", async () => {
+    const storage = new MemoryStorage();
+    const store = new EdgeAccountStore(storage);
+    const owner = await store.createSingleUserIdentity("Owner");
+    const device = await store.registerDevice(owner.id, { displayName: "PC", platform: "windows" });
+    const secondDevice = await store.registerDevice(owner.id, { displayName: "PC 2", platform: "windows" });
+    const one = await store.createRepository(owner.id, "one");
+    const two = await store.createRepository(owner.id, "two");
+    const local = await store.upsertMaterialization(owner.id, device.id, {
+      repositoryId: one.id, workspaceId: "one", path: "C:/Repos/one", platform: "windows",
+    });
+    const runtime = "rt_11111111-1111-4111-8111-111111111111";
+    const remote = await store.upsertRuntimeMaterialization(owner.id, runtime, {
+      repositoryId: one.id, workspaceId: "one-remote", path: "/srv/one", platform: "linux",
+    });
+    const before = structuredClone([...storage.data.entries()]);
+    await expect(store.upsertMaterialization(owner.id, device.id, {
+      id: local.id, repositoryId: two.id, workspaceId: "two", path: "C:/Repos/two", platform: "windows",
+    })).rejects.toThrow();
+    await expect(store.upsertMaterialization(owner.id, secondDevice.id, {
+      id: local.id, repositoryId: one.id, workspaceId: "one", path: local.path, platform: "windows",
+    })).rejects.toThrow();
+    await expect(store.upsertMaterialization(owner.id, device.id, {
+      id: remote.id, repositoryId: one.id, workspaceId: "one", path: local.path, platform: "windows",
+    })).rejects.toThrow();
+    await expect(store.upsertRuntimeMaterialization(owner.id, runtime, {
+      id: local.id, repositoryId: one.id, workspaceId: "one-remote", path: remote.path, platform: "linux",
+    })).rejects.toThrow();
+    await expect(store.upsertRuntimeMaterialization(owner.id, runtime, {
+      id: remote.id, repositoryId: two.id, workspaceId: "two-remote", path: "/srv/two", platform: "linux",
+    })).rejects.toThrow();
+    expect([...storage.data.entries()]).toEqual(before);
+  });
+
+  it("matches Windows device paths independent of case and separators", async () => {
+    const store = new EdgeAccountStore(new MemoryStorage());
+    const owner = await store.createSingleUserIdentity("Owner");
+    const device = await store.registerDevice(owner.id, { displayName: "PC", platform: "windows" });
+    const repo = await store.createRepository(owner.id, "nested");
+    const original = await store.upsertMaterialization(owner.id, device.id, {
+      repositoryId: repo.id, workspaceId: "nested", path: "C:/Repos/Project/Nested", platform: "windows",
+    });
+    expect((await store.findMaterializationByDevicePath(owner.id, device.id, "c:\\repos\\project\\nested\\"))
+      ?.materialization.id).toBe(original.id);
+  });
+
   it("migrates a materialization workspace id without leaving a duplicate and can restore it", async () => {
     const storage = new MemoryStorage();
     const accounts = new EdgeAccountStore(storage);

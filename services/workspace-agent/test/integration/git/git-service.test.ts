@@ -22,6 +22,27 @@ afterEach(async () => {
 }, 30_000);
 
 describe("Git service", () => {
+  test("recognizes an unborn branch without requiring a first commit", async () => {
+    fixture = await createFixture();
+    git(fixture.workspacePath, ["init", "-b", "dev"]);
+    await writeWorkspaceFile(fixture.workspacePath, "first.txt", "first content\n");
+    await writeWorkspaceFile(fixture.workspacePath, "untracked.txt", "untracked\n");
+    git(fixture.workspacePath, ["add", "first.txt"]);
+    const agent = await LocalAgent.create(fixture.policyPath);
+    expect((await agent.getWorkspaceContext({ workspaceId: "test" })).git).toMatchObject({
+      isGitRepository: true, currentBranch: "dev", isDirty: true,
+    });
+    const input = { workspaceId: "test", root: "." };
+    expect(await agent.inspectGit({ ...input, diffMode: "none" })).toMatchObject({
+      branch: "dev", repositoryDirty: true, status: expect.arrayContaining([
+        expect.objectContaining({ path: "first.txt", indexStatus: "A" }),
+        expect.objectContaining({ path: "untracked.txt", indexStatus: "?" }),
+      ]),
+    });
+    expect((await agent.inspectGit({ ...input, diffMode: "summary" })).staged).toContain("first.txt");
+    expect((await agent.inspectGit({ ...input, diffMode: "full" })).staged).toContain("first content");
+  });
+
   test("returns staged, unstaged, binary and untracked state without blocked files", async () => {
     fixture = await createFixture();
     initializeGitRepository(fixture.workspacePath);
@@ -179,6 +200,21 @@ describe("Git service", () => {
     expect(second.unstaged).toContain("changed second");
     expect(second.unstaged).not.toContain("first.txt");
   }, 30_000);
+
+  test("re-resolves a root after it becomes a separate repository", async () => {
+    fixture = await createFixture();
+    const nested = path.join(fixture.workspacePath, "nested");
+    await mkdir(nested);
+    git(fixture.workspacePath, ["init", "-b", "outer"]);
+    git(fixture.workspacePath, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "outer"]);
+    const agent = await LocalAgent.create(fixture.policyPath);
+    const input = { workspaceId: "test", root: "nested", diffMode: "none" as const };
+    expect((await agent.inspectGit(input)).branch).toBe("outer");
+    git(nested, ["init", "-b", "inner"]);
+    await writeWorkspaceFile(nested, "new.txt", "new\n");
+    expect(await agent.inspectGit(input)).toMatchObject({ branch: "inner",
+      status: [expect.objectContaining({ path: "new.txt", indexStatus: "?" })] });
+  });
 
   test("supports none, summary, full and detached HEAD", async () => {
     fixture = await createFixture();

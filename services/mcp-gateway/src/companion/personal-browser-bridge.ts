@@ -319,8 +319,19 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
   }
 
   async evaluate(...args: Parameters<BrowserExecutor["evaluate"]>): ReturnType<BrowserExecutor["evaluate"]> {
-    const guard = this.actions.guardEvaluate(args[0]);
-    const output = await this.call("evaluate", { ...args[0], guard }, args[1]);
+    const [input, context] = args;
+    // Only the updated extension advertises scoped automatic script access.
+    // Consult live inventory instead of retaining a grant after unsharing.
+    let sharedAccess = false;
+    if (this.peerInfo?.capabilities.includes("sharedScriptAccessV1")) {
+      const inventory = await this.call("tabs", {}, context);
+      const tab = inventory.tabs.find(entry => entry.tabId === input.tabId);
+      if (!tab) throw new AppError("TAB_NOT_OWNED", "The tab is no longer shared with MCP.");
+      this.actions.observeTab(tab);
+      sharedAccess = tab.ownership === "user" || tab.localHtmlShared === true;
+    }
+    const guard = this.actions.guardEvaluate(input, sharedAccess);
+    const output = await this.call("evaluate", { ...input, guard }, context);
     return { tabId: args[0].tabId, value: sanitizeBrowserEvaluation(output.value) };
   }
 
