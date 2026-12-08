@@ -85,6 +85,7 @@ export function assertSourceControlCapability(
 
 export type TypedGitBranchMutationOperation =
   | "git_create_branch"
+  | "git_delete_branch"
   | "git_stage_paths"
   | "git_unstage_paths"
   | "git_commit"
@@ -102,7 +103,8 @@ export function assertTypedGitBranchMutationAllowed(input: {
     (isProtectedMain(branch) || (input.protectedBranches ?? []).some((value) => normalizeTarget(value) === normalizeTarget(branch)));
   if (
     (input.operation === "git_commit" && isProtected(input.currentBranch)) ||
-    (input.operation === "git_push_branch" && isProtected(input.branch))
+    (input.operation === "git_push_branch" && isProtected(input.branch)) ||
+    (input.operation === "git_delete_branch" && (isProtected(input.branch) || /^(dev|develop|development|master|trunk|HEAD)$/iu.test(input.branch ?? "")))
   ) {
     throw new AppError(
       "GIT_PROTECTED_BRANCH",

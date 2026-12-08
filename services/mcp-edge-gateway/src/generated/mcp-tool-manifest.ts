@@ -12072,6 +12072,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
                   {
                     "enum": [
                       "git_create_branch",
+                      "git_delete_branch",
                       "git_create_worktree",
                       "git_remove_worktree",
                       "git_detach_worktree",
@@ -14228,6 +14229,154 @@ export const EDGE_MCP_TOOL_MANIFEST = [
   },
   {
     "_meta": {
+      "io.github.ifael/next-step": "Verify exact local or remote ref absence; reconcile the same operation on an uncertain outcome.",
+      "securitySchemes": [
+        {
+          "scopes": [
+            "workspaces:read"
+          ],
+          "type": "oauth2"
+        }
+      ]
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Deletes one explicitly authorized local or canonical origin branch at its exact expected SHA, only when integrated into an exact verified base (ancestry or exact tree deltas after rebase or squash). Protected/base/default remote/checked-out branches are refused. No generic force, wildcard or arbitrary remote. Remote deletion uses a ref-specific SHA lease. Absent refs are idempotent; uncertain outcomes require reconciliation. Next: Verify exact local or remote ref absence; reconcile the same operation on an uncertain outcome.",
+    "execution": {
+      "taskSupport": "forbidden"
+    },
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "baseBranch": {
+          "maxLength": 255,
+          "minLength": 1,
+          "type": "string"
+        },
+        "branch": {
+          "maxLength": 255,
+          "minLength": 1,
+          "type": "string"
+        },
+        "confirmationId": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "expectedBaseSha": {
+          "pattern": "^[a-fA-F0-9]{40}$",
+          "type": "string"
+        },
+        "expectedBranchSha": {
+          "pattern": "^[a-fA-F0-9]{40}$",
+          "type": "string"
+        },
+        "root": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "local",
+            "remote"
+          ],
+          "type": "string"
+        },
+        "workspaceId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "scope",
+        "branch",
+        "expectedBranchSha",
+        "baseBranch",
+        "expectedBaseSha"
+      ],
+      "type": "object"
+    },
+    "name": "git_delete_branch",
+    "outputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "alreadyAbsent": {
+          "type": "boolean"
+        },
+        "baseBranch": {
+          "maxLength": 255,
+          "minLength": 1,
+          "type": "string"
+        },
+        "branch": {
+          "maxLength": 255,
+          "minLength": 1,
+          "type": "string"
+        },
+        "confirmationId": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "expectedBaseSha": {
+          "pattern": "^[a-fA-F0-9]{40}$",
+          "type": "string"
+        },
+        "expectedBranchSha": {
+          "pattern": "^[a-fA-F0-9]{40}$",
+          "type": "string"
+        },
+        "expiresAt": {
+          "format": "date-time",
+          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z))$",
+          "type": "string"
+        },
+        "operation": {
+          "const": "git_delete_branch",
+          "type": "string"
+        },
+        "root": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "local",
+            "remote"
+          ],
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "confirmation_required",
+            "completed"
+          ],
+          "type": "string"
+        },
+        "targetResource": {
+          "maxLength": 512,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    "title": "Delete exact integrated Git branch"
+  },
+  {
+    "_meta": {
       "io.github.ifael/next-step": "patch_files for the change, then git_commit_paths.",
       "securitySchemes": [
         {
@@ -14309,7 +14458,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
   },
   {
     "_meta": {
-      "io.github.ifael/next-step": "inspect_workspace_git with root set to the returned destination; the original checkout is not synchronized.",
+      "io.github.ifael/next-step": "Disabled; use git_create_branch in the existing checkout.",
       "securitySchemes": [
         {
           "scopes": [
@@ -14325,7 +14474,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Creates a detached, clean worktree at an exact verified remote main SHA under .worktrees without changing the original checkout. Next: inspect_workspace_git with root set to the returned destination; the original checkout is not synchronized.",
+    "description": "Disabled by policy: creating new worktrees is not supported. Use a branch in the existing checkout. Next: Disabled; use git_create_branch in the existing checkout.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -15251,7 +15400,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
   },
   {
     "_meta": {
-      "io.github.ifael/next-step": "git_push_branch.",
+      "io.github.ifael/next-step": "Disabled; integrate by rebase or squash pull request, then git_sync_branch.",
       "securitySchemes": [
         {
           "scopes": [
@@ -15267,7 +15416,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Fast-forwards the current local branch to an exact expected source SHA; merge commits and conflict resolution are not supported. Next: git_push_branch.",
+    "description": "Disabled by policy: integrate pull requests with rebase or squash; use git_sync_branch for verified fast-forward synchronization. Next: Disabled; integrate by rebase or squash pull request, then git_sync_branch.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -15847,6 +15996,26 @@ export const EDGE_MCP_TOOL_MANIFEST = [
           "maxLength": 201,
           "minLength": 3,
           "type": "string"
+        },
+        "mergeMethods": {
+          "additionalProperties": false,
+          "properties": {
+            "merge": {
+              "type": "boolean"
+            },
+            "rebase": {
+              "type": "boolean"
+            },
+            "squash": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "squash",
+            "rebase",
+            "merge"
+          ],
+          "type": "object"
         },
         "name": {
           "maxLength": 100,
@@ -17649,6 +17818,26 @@ export const EDGE_MCP_TOOL_MANIFEST = [
           "minLength": 3,
           "type": "string"
         },
+        "mergeMethods": {
+          "additionalProperties": false,
+          "properties": {
+            "merge": {
+              "type": "boolean"
+            },
+            "rebase": {
+              "type": "boolean"
+            },
+            "squash": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "squash",
+            "rebase",
+            "merge"
+          ],
+          "type": "object"
+        },
         "name": {
           "maxLength": 100,
           "minLength": 1,
@@ -18475,7 +18664,6 @@ export const EDGE_MCP_TOOL_MANIFEST = [
         },
         "mergeMethod": {
           "enum": [
-            "merge",
             "squash",
             "rebase"
           ],
@@ -34052,15 +34240,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "6229de002ef4c953f1f64221ffcc568eaaa4b88900f78c42602a5f6eb7306de3",
-  "serverVersion": "0.4.0-catalog.c6229de002ef4.sb67b0eb98179",
-  "toolCount": 148,
-  "toolSetRevision": "b67b0eb98179c5ae81abba0e76c362ec9a8f35c82f304a4609f9eb774a867bcd"
+  "contractRevision": "cff64bb26fb5431ab9ac8da90621f1e3ad56e19a23542de7e5c07fda5ca7eb61",
+  "serverVersion": "0.4.0-catalog.ccff64bb26fb5.seff6645bb33d",
+  "toolCount": 149,
+  "toolSetRevision": "eff6645bb33d21a050d79ad3a442500344cb979983e437a8a066c34ba4784643"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.c6229de002ef4.sb67b0eb98179"
+  "version": "0.4.0-catalog.ccff64bb26fb5.seff6645bb33d"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack (MCP GPT - OFICIAL V3). At the start or resumption of MCP work, discover the MCP V3 tools through the host tool discovery mechanism if they are not already available; rediscover once if the namespace is missing. Before reporting MCP or workspace access unavailable, call list_workspaces or get_workspace_context for the known workspace. A missing preloaded tool is not evidence of an unavailable execution plane. Distinguish missing tool discovery, stale catalog, AGENT_UNAVAILABLE, and workspace authorization; report the actual error or that discovery found no callable MCP tool. Do not use unrelated tools as a fallback. Never require the user to ask for this initial verification again. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

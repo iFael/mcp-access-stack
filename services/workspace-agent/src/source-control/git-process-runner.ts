@@ -77,6 +77,11 @@ export interface GitProcessExecutor {
   headSha(cwd: string, signal?: AbortSignal): Promise<string>;
   branchSha(cwd: string, branch: string, signal?: AbortSignal): Promise<string | undefined>;
   createBranch(cwd: string, branch: string, expectedHeadSha: string, signal?: AbortSignal): Promise<void>;
+  assertBranchNotCheckedOut(cwd: string, branch: string, signal?: AbortSignal): Promise<void>;
+  assertRemoteDefaultBranchPreserved(cwd: string, branch: string, signal?: AbortSignal): Promise<void>;
+  branchIntegrated(cwd: string, branchSha: string, baseSha: string, signal?: AbortSignal): Promise<boolean>;
+  deleteLocalBranch(cwd: string, branch: string, expectedSha: string, signal?: AbortSignal): Promise<void>;
+  deleteRemoteBranch(cwd: string, branch: string, expectedSha: string, signal?: AbortSignal): Promise<void>;
   createDetachedWorktree(cwd: string, destination: string, headSha: string, signal?: AbortSignal): Promise<void>;
   listWorktrees(cwd: string, signal?: AbortSignal): Promise<GitWorktreeRecord[]>;
   worktreeIsCompletelyClean(cwd: string, signal?: AbortSignal): Promise<boolean>;
@@ -187,6 +192,88 @@ export class HardenedGitProcessRunner implements GitProcessExecutor {
 
   async createBranch(cwd: string, branch: string, expectedHeadSha: string, signal?: AbortSignal): Promise<void> {
     await this.invokeSuccess(cwd, this.mutationArgs(["switch", "-c", branch, expectedHeadSha]), signal);
+  }
+
+  async assertBranchNotCheckedOut(cwd: string, branch: string, signal?: AbortSignal): Promise<void> {
+    const ref = `refs/heads/${branch}`;
+    const output = await this.invokeSuccess(cwd, ["worktree", "list", "--porcelain", "-z"], signal);
+    const records = this.completeStashRecords(output);
+    if (!output.endsWith("\0\0") || !records.some(value => value.startsWith("worktree "))) {
+      throw new AppError("GIT_ERROR", "Git worktree inventory is incomplete.");
+    }
+    if (records.includes(`branch ${ref}`) || await this.currentBranch(cwd, signal) === branch) {
+      throw new AppError("GIT_BRANCH_CONFLICT", "The branch is checked out; deletion is not allowed.");
+    }
+    if ((await this.invoke(cwd, ["symbolic-ref", "-q", ref], signal, [0, 1])).code === 0) {
+      throw new AppError("GIT_BRANCH_CONFLICT", "Symbolic branch refs cannot be deleted.");
+    }
+    // Git also tracks branches involved in an in-progress rebase/bisect.
+    const occupied = await this.invokeSuccess(cwd, ["for-each-ref", "--format=%(worktreepath)", ref], signal);
+    if (occupied.trim()) {
+      throw new AppError("GIT_BRANCH_CONFLICT", "A worktree is using the branch; deletion is not allowed.");
+    }
+  }
+
+  async assertRemoteDefaultBranchPreserved(cwd: string, branch: string, signal?: AbortSignal): Promise<void> {
+    const output = await this.invokeSuccess(cwd, ["ls-remote", "--symref", "origin", "HEAD"], signal);
+    const match = /^ref: refs\/heads\/([^\t\r\n]+)\tHEAD$/mu.exec(output);
+    if (!match) throw new AppError("GIT_REMOTE_CHANGED", "The remote default branch could not be verified.");
+    if (match[1]!.toLowerCase() === branch.toLowerCase()) {
+      throw new AppError("GIT_PROTECTED_BRANCH", "The remote default branch cannot be deleted.");
+    }
+  }
+
+  async branchIntegrated(cwd: string, branchSha: string, baseSha: string, signal?: AbortSignal): Promise<boolean> {
+    if ((await this.invokeSuccess(cwd, ["rev-parse", "--is-shallow-repository"], signal)).trim() !== "false") return false;
+    const history = (args: string[]) => this.invokeSuccess(cwd, ["--no-replace-objects", ...args], signal);
+    if ((await this.invoke(cwd, ["--no-replace-objects", "merge-base", "--is-ancestor", branchSha, baseSha], signal, [0, 1])).code === 0) return true;
+    // Patch-id ignores whitespace and cannot alone authorize destructive
+    // cleanup (e.g. Python indentation). Compare exact raw tree deltas.
+    const range = `${baseSha}..${branchSha}`;
+    if ((await history(["rev-list", "--count", "--merges", range])).trim() !== "0") return false;
+    const count = Number((await history(["rev-list", "--count", range])).trim());
+    if (!Number.isSafeInteger(count) || count < 1 || count > 200) return false;
+    const fork = parseSha((await history(["merge-base", "--all", baseSha, branchSha])).trim());
+    const list = async (range: string, limit: number) => {
+      const output = (await history(["rev-list", "--reverse", "--max-count=" + (limit + 1), range])).trim();
+      const commits = output ? output.split(/\r?\n/u).map(parseSha) : [];
+      return commits.length <= limit ? commits : undefined;
+    };
+    const feature = await list(`${baseSha}..${branchSha}`, 200);
+    const base = await list(`${branchSha}..${baseSha}`, 2000);
+    if (!feature || !base || feature.length !== count) return false;
+    const delta = async (from: string, to: string) => {
+      const raw = await history(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", from, to]);
+      this.completeStashRecords(raw);
+      return raw;
+    };
+    const deltas: string[] = [];
+    for (const sha of feature) deltas.push(await delta(sha + "^", sha));
+    // Empty feature commits require true ancestry; do not infer equivalence.
+    if (deltas.some(value => !value)) return false;
+    const aggregate = await delta(fork, branchSha);
+    let next = 0;
+    for (const sha of base) {
+      const candidate = await delta(sha + "^", sha);
+      // One exact aggregate tree delta also proves a multi-commit squash.
+      if (aggregate && candidate === aggregate) return true;
+      if (candidate === deltas[next] && ++next === deltas.length) return true;
+    }
+    return false;
+  }
+
+  async deleteLocalBranch(cwd: string, branch: string, expectedSha: string, signal?: AbortSignal): Promise<void> {
+    await this.assertBranchNotCheckedOut(cwd, branch, signal);
+    await this.invoke(cwd, this.mutationArgs(["update-ref", "--no-deref", "-d", `refs/heads/${branch}`, expectedSha]), signal, [0], true);
+  }
+
+  async deleteRemoteBranch(cwd: string, branch: string, expectedSha: string, signal?: AbortSignal): Promise<void> {
+    const ref = `refs/heads/${branch}`;
+    const result = await this.invoke(cwd, this.mutationArgs([
+      "push", "--no-follow-tags", "--recurse-submodules=no", "--no-mirror", `--force-with-lease=${ref}:${expectedSha}`,
+      "origin", `:${ref}`,
+    ]), signal, undefined, true);
+    if (result.code !== 0) throw ambiguousMutationError(result.diagnostic);
   }
 
   async createDetachedWorktree(cwd: string, destination: string, headSha: string, signal?: AbortSignal): Promise<void> {

@@ -97,6 +97,9 @@ async function setupAgent(options: {
 
 function fakeGitExecutor(): GitRepositoryExecutor {
   return {
+    deleteBranch: jest.fn<GitRepositoryExecutor["deleteBranch"]>(async input => ({
+      status: "completed", root: input.root ?? ".", scope: input.scope, branch: input.branch, expectedBranchSha: input.expectedBranchSha, baseBranch: input.baseBranch, expectedBaseSha: input.expectedBaseSha, alreadyAbsent: false,
+    })),
     createBranch: jest.fn<GitRepositoryExecutor["createBranch"]>(async (input) => ({
       root: input.root ?? ".",
       branch: input.branch,
@@ -509,7 +512,7 @@ describe("LocalAgent typed source-control authorization", () => {
     expect(gitExecutor.mergeBranch).not.toHaveBeenCalled();
   });
 
-  it("blocks direct commit/push but permits audited idempotent local fast-forward on main", async () => {
+  it("blocks direct commit, push and local merge on main", async () => {
     const { agent, gitExecutor } = await setupAgent({
       capabilities: ["git.branch.write", "git.commit.write", "git.merge.write", "git.remote.push"],
       branch: "main",
@@ -529,14 +532,7 @@ describe("LocalAgent typed source-control authorization", () => {
       expectedTargetHeadSha: SHA_A,
       expectedSourceHeadSha: SHA_B,
     };
-    const merged = await (agent as any).gitMergeBranch(mergeInput, {
-      idempotencyKey: "main-ff-exact-sha",
-    });
-    expect(merged).toMatchObject({ headSha: SHA_B, previousHeadSha: SHA_A, fastForwarded: true });
-    const replayed = await (agent as any).gitMergeBranch(mergeInput, {
-      idempotencyKey: "main-ff-exact-sha",
-    });
-    expect(replayed).toEqual(merged);
+    await expect((agent as any).gitMergeBranch(mergeInput, { idempotencyKey: "main-ff-exact-sha" })).rejects.toMatchObject({ code: "SOURCE_CONTROL_CAPABILITY_DENIED" });
 
     await expect(
       (agent as any).gitPushBranch(
@@ -549,7 +545,7 @@ describe("LocalAgent typed source-control authorization", () => {
       ),
     ).rejects.toMatchObject({ code: "GIT_PROTECTED_BRANCH" });
     expect(gitExecutor.commit).not.toHaveBeenCalled();
-    expect(gitExecutor.mergeBranch).toHaveBeenCalledTimes(1);
+    expect(gitExecutor.mergeBranch).not.toHaveBeenCalled();
     expect(gitExecutor.pushBranch).not.toHaveBeenCalled();
 
     await expect(
@@ -590,6 +586,21 @@ describe("LocalAgent typed source-control authorization", () => {
 });
 
 describe("LocalAgent direct authorization and mutation receipts", () => {
+  it("requires the scope-specific capability and replays a completed deletion receipt", async () => {
+    const input = { workspaceId: "test", scope: "remote", branch: "feature/obsolete", expectedBranchSha: SHA_A, baseBranch: "main", expectedBaseSha: SHA_B };
+    const denied = await setupAgent({ capabilities: ["git.branch.write"], confirmationMode: "trusted-workspace" });
+    await expect(denied.agent.gitDeleteBranch(input as any, { invocationId: "delete-denied" })).rejects.toMatchObject({ code: "SOURCE_CONTROL_CAPABILITY_DENIED" });
+    expect(denied.gitExecutor.deleteBranch).not.toHaveBeenCalled();
+    const allowed = await setupAgent({ capabilities: ["git.remote.push"], confirmationMode: "trusted-workspace" });
+    const context = { invocationId: "delete-once" };
+    const result = await allowed.agent.gitDeleteBranch(input as any, context);
+    expect(result).toMatchObject({ status: "completed" });
+    await expect(allowed.agent.gitDeleteBranch(input as any, context)).resolves.toEqual(result);
+    expect(allowed.gitExecutor.deleteBranch).toHaveBeenCalledTimes(1);
+    await expect(allowed.agent.gitDeleteBranch({ ...input, branch: "main" } as any, { invocationId: "delete-main" })).rejects.toMatchObject({ code: "GIT_PROTECTED_BRANCH" });
+    expect(allowed.gitExecutor.deleteBranch).toHaveBeenCalledTimes(1);
+  });
+
   it("requires a dedicated worktree capability, independently of branch permission", async () => {
     const { agent, gitExecutor } = await setupAgent({ capabilities: ["git.branch.write"] });
     await expect((agent as any).gitCreateWorktree({
@@ -601,17 +612,14 @@ describe("LocalAgent direct authorization and mutation receipts", () => {
     expect(gitExecutor.createWorktree).not.toHaveBeenCalled();
   });
 
-  it("audits a worktree mutation and replays its idempotent receipt", async () => {
+  it("blocks new worktrees even with worktree mutation capability", async () => {
     const { agent, gitExecutor } = await setupAgent({ capabilities: ["git.worktree.write"] });
     const input = {
       workspaceId: "test", destination: ".worktrees/clean-main",
       expectedHeadSha: SHA_A, expectedRemoteSha: SHA_B,
     };
-    const first = await (agent as any).gitCreateWorktree(input, { idempotencyKey: "worktree-once" });
-    const again = await (agent as any).gitCreateWorktree(input, { idempotencyKey: "worktree-once" });
-    expect(again).toEqual(first);
-    expect(first).toMatchObject({ destination: ".worktrees/clean-main", headSha: SHA_B, created: true });
-    expect(gitExecutor.createWorktree).toHaveBeenCalledTimes(1);
+    await expect((agent as any).gitCreateWorktree(input, { idempotencyKey: "worktree-once" })).rejects.toMatchObject({ code: "SOURCE_CONTROL_CAPABILITY_DENIED" });
+    expect(gitExecutor.createWorktree).not.toHaveBeenCalled();
   });
 
   it("denies worktree removal without its capability and replays authorized removal", async () => {

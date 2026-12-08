@@ -17,6 +17,7 @@ import { CommandConfirmationRegistry } from "./confirmation.js";
 import type { ElevationBroker } from "./elevation-broker.js";
 import {
   classifyCommandRisk,
+  blockedGitIntegrationReason,
   classifyGitPushIntent,
   protectedGitPushReason,
 } from "./command-risk.js";
@@ -110,6 +111,8 @@ export class ShellService {
     }
     const cwd = await resolveShellCwd(workspace, input.cwd);
     enforceGitPushPolicy(input.shell, input.command);
+    const blockedIntegration = blockedGitIntegrationReason(input.shell, input.command);
+    if (blockedIntegration) throw new AppError("PERMISSION_DENIED", blockedIntegration);
     enforceScheduledTaskPolicy(input.shell, input.command, false);
     return runShellCommandToFiles(
       input.shell,
@@ -152,6 +155,8 @@ export class ShellService {
 
     const cwd = await resolveShellCwd(workspace, input.cwd);
     enforceGitPushPolicy(input.shell, input.command);
+    const blockedIntegration = blockedGitIntegrationReason(input.shell, input.command);
+    if (blockedIntegration) throw new AppError("PERMISSION_DENIED", blockedIntegration);
     const elevated = "elevated" in input && input.elevated === true;
     enforceScheduledTaskPolicy(input.shell, input.command, elevated);
     const risk = classifyCommandRisk(input.shell, input.command);

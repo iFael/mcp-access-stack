@@ -11,6 +11,7 @@ import type {
   GitHubMergePullRequestInput,
   GitCommitInput,
   GitCreateBranchInput,
+  GitDeleteBranchInput,
   GitCreateWorktreeInput,
   GitRemoveWorktreeInput,
   GitDetachWorktreeInput,
@@ -36,9 +37,13 @@ describe("source-control executor ports", () => {
     expect(sourceControlExecutorModule).toBeDefined();
   });
 
-  test("keeps GitRepositoryExecutor limited to exactly twelve typed methods", async () => {
+  test("keeps GitRepositoryExecutor limited to exactly thirteen typed methods", async () => {
     const calls: string[] = [];
     const executor: GitRepositoryExecutor = {
+      async deleteBranch(input: GitDeleteBranchInput) {
+        calls.push("deleteBranch");
+        return { status: "completed", root: input.root ?? ".", scope: input.scope, branch: input.branch, expectedBranchSha: input.expectedBranchSha, baseBranch: input.baseBranch, expectedBaseSha: input.expectedBaseSha, alreadyAbsent: false };
+      },
       async createBranch(input: GitCreateBranchInput) {
         calls.push("createBranch");
         return { root: input.root ?? ".", branch: input.branch, headSha: input.expectedHeadSha };
@@ -132,6 +137,7 @@ describe("source-control executor ports", () => {
       "commit",
       "createBranch",
       "createWorktree",
+      "deleteBranch",
       "detachWorktree",
       "mergeBranch",
       "publishTag",
@@ -143,6 +149,7 @@ describe("source-control executor ports", () => {
       "unstagePaths",
     ]);
 
+    await executor.deleteBranch({ workspaceId: "repo", scope: "remote", branch: "feature/obsolete", expectedBranchSha: shaA, baseBranch: "main", expectedBaseSha: shaB });
     await executor.createBranch({ workspaceId: "repo", branch: "feature/x", expectedHeadSha: shaA });
     await executor.createWorktree({ workspaceId: "repo", destination: ".worktrees/clean-main", expectedHeadSha: shaA, expectedRemoteSha: shaB });
     await executor.removeWorktree({ workspaceId: "repo", destination: ".worktrees/clean-main", expectedSourceHeadSha: shaA, expectedWorktreeHeadSha: shaB });
@@ -157,6 +164,7 @@ describe("source-control executor ports", () => {
     await executor.publishTag({ workspaceId: "repo", tag: "v1.1.0-beta.83", expectedCommitSha: shaB });
 
     expect(calls).toEqual([
+      "deleteBranch",
       "createBranch",
       "createWorktree",
       "removeWorktree",

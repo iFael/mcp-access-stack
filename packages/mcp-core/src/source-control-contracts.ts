@@ -144,7 +144,7 @@ const githubPullRefSchema = z
 const githubUrlSchema = z.string().url();
 const githubVisibilitySchema = z.enum(["private", "public", "internal"]);
 const githubPullRequestStateSchema = z.enum(["open", "closed"]);
-const githubMergeMethodSchema = z.enum(["merge", "squash", "rebase"]);
+const githubMergeMethodSchema = z.enum(["squash", "rebase"]);
 const githubCheckStatusSchema = z.enum(["queued", "in_progress", "completed", "unknown"]);
 const githubCheckConclusionSchema = z.enum([
   "success",
@@ -185,6 +185,7 @@ export type SourceControlCapability = z.infer<typeof sourceControlCapabilitySche
 
 export const sourceControlOperationNameSchema = z.enum([
   "git_create_branch",
+  "git_delete_branch",
   "git_create_worktree",
   "git_remove_worktree",
   "git_detach_worktree",
@@ -216,6 +217,7 @@ export const sourceControlOperationNameSchema = z.enum([
 export type SourceControlOperationName = z.infer<typeof sourceControlOperationNameSchema>;
 
 export const confirmableSourceControlOperationNameSchema = z.enum([
+  "git_delete_branch",
   "git_push_branch",
   "git_publish_tag",
   "github_create_repository",
@@ -260,6 +262,34 @@ export const gitCreateBranchResultSchema = z
   })
   .strict();
 export type GitCreateBranchResult = z.infer<typeof gitCreateBranchResultSchema>;
+
+export const gitDeleteBranchInputSchema = z.object({
+  workspaceId: workspaceIdSchema,
+  root: rootSchema.optional(),
+  scope: z.enum(["local", "remote"]),
+  branch: gitBranchSchema,
+  expectedBranchSha: gitShaSchema,
+  baseBranch: gitBranchSchema,
+  expectedBaseSha: gitShaSchema,
+  confirmationId: confirmationIdSchema.optional(),
+}).strict();
+export type GitDeleteBranchInput = z.input<typeof gitDeleteBranchInputSchema>;
+
+export const gitDeleteBranchCompletedResultSchema = z.object({
+  status: z.literal("completed"),
+  root: rootSchema,
+  scope: z.enum(["local", "remote"]),
+  branch: gitBranchSchema,
+  expectedBranchSha: gitShaSchema,
+  baseBranch: gitBranchSchema,
+  expectedBaseSha: gitShaSchema,
+  alreadyAbsent: z.boolean(),
+}).strict();
+export const gitDeleteBranchResultSchema = z.discriminatedUnion("status", [
+  sourceControlConfirmationRequiredSchema.extend({ operation: z.literal("git_delete_branch") }),
+  gitDeleteBranchCompletedResultSchema,
+]);
+export type GitDeleteBranchResult = z.infer<typeof gitDeleteBranchResultSchema>;
 
 // A new detached worktree shares Git history but never replaces a registered materialization.
 // Restrict the destination to one fresh child of .worktrees in the authorized repository.
@@ -628,6 +658,7 @@ export const githubRepositoryResultSchema = z
     defaultBranch: gitBranchSchema,
     visibility: githubVisibilitySchema,
     url: githubUrlSchema,
+    mergeMethods: z.object({ squash: z.boolean(), rebase: z.boolean(), merge: z.boolean() }).strict().optional(),
   })
   .strict();
 export type GitHubRepositoryResult = z.infer<typeof githubRepositoryResultSchema>;

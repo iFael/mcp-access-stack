@@ -225,6 +225,9 @@ export class SubprocessWorkspaceExecutor implements WorkspaceExecutor, GitReposi
     return this.fallback?.readBackgroundTaskOutput(...args) ??
       Promise.reject(this.notImplemented("readBackgroundTaskOutput"));
   }
+  deleteBranch(...args: Parameters<GitRepositoryExecutor["deleteBranch"]>) {
+    return this.fallback?.deleteBranch?.(...args) ?? Promise.reject(this.notImplemented("deleteBranch"));
+  }
   createBranch(...args: Parameters<GitRepositoryExecutor["createBranch"]>) {
     return this.fallback?.createBranch?.(...args) ?? Promise.reject(this.notImplemented("createBranch"));
   }

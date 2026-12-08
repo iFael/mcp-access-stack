@@ -32,6 +32,7 @@ const expectedLateTools = [
   "browser_frame_sequence",
   "browser_navigate_path",
   "git_create_branch",
+  "git_delete_branch",
   "git_stage_paths",
   "git_unstage_paths",
   "git_commit",

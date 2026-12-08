@@ -10,8 +10,8 @@ import {
 
 describe("MCP tool catalog identity", () => {
   it("keeps the public tool-name set complete and unique", () => {
-    expect(MCP_FULL_TOOL_CATALOG_NAMES).toHaveLength(148);
-    expect(new Set(MCP_FULL_TOOL_CATALOG_NAMES).size).toBe(148);
+    expect(MCP_FULL_TOOL_CATALOG_NAMES).toHaveLength(149);
+    expect(new Set(MCP_FULL_TOOL_CATALOG_NAMES).size).toBe(149);
     expect(MCP_FULL_TOOL_CATALOG_NAMES).not.toContain("browser_plan");
     expect(MCP_FULL_TOOL_CATALOG_NAMES).toEqual(
       expect.arrayContaining([
@@ -35,6 +35,7 @@ describe("MCP tool catalog identity", () => {
         "archive_release_candidate",
         "prune_releases",
         "git_publish_tag",
+        "git_delete_branch",
         "git_remove_worktree",
         "git_detach_worktree",
         "git_stash_paths",

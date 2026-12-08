@@ -142,6 +142,7 @@ describe("advanced browser tools list", () => {
         "write_background_task_stdin",
         "read_background_task_output",
         "git_create_branch",
+        "git_delete_branch",
         "git_push_branch",
         "git_publish_tag",
         "github_get_repository",

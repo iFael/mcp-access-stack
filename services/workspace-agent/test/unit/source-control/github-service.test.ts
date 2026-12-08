@@ -59,6 +59,17 @@ function client(overrides: Partial<GitHubApiClient> = {}): GitHubApiClient {
 }
 
 describe("GitHubService read mapping", () => {
+  it("reports merge settings only when GitHub returns all three booleans", async () => {
+    const input = { workspaceId: "repo", owner: "octo", repository: "repo" };
+    const full = new GitHubService(client({
+      getRepository: jest.fn(async () => repositoryRecord({ allow_squash_merge: true, allow_rebase_merge: true, allow_merge_commit: false })),
+    }));
+    await expect(full.getRepository(input)).resolves.toMatchObject({ mergeMethods: { squash: true, rebase: true, merge: false } });
+    const partial = new GitHubService(client({
+      getRepository: jest.fn(async () => repositoryRecord({ allow_squash_merge: true })),
+    }));
+    expect(await partial.getRepository(input)).not.toHaveProperty("mergeMethods");
+  });
   it("maps repository and pull-request reads into exact Task 1 result shapes", async () => {
     const api = client();
     const service = new GitHubService(api);
@@ -597,7 +608,17 @@ describe("GitHubService ready for review", () => {
 });
 
 describe("GitHubService pull request merge", () => {
-  it.each(["merge", "squash", "rebase"] as const)("re-reads PR head before %s and sends exact expected sha + merge_method", async (mergeMethod) => {
+  it("rejects merge commits before contacting GitHub", async () => {
+    const api = client();
+    const service = new GitHubService(api);
+    await expect(service.mergePullRequest({
+      workspaceId: "repo", owner: "octo", repository: "repo", pullNumber: 7,
+      expectedPullRequestHeadSha: headSha, mergeMethod: "merge" as never,
+    })).rejects.toThrow();
+    expect(api.getPullRequest).not.toHaveBeenCalled();
+    expect(api.mergePullRequest).not.toHaveBeenCalled();
+  });
+  it.each(["squash", "rebase"] as const)("re-reads PR head before %s and sends exact expected sha + merge_method", async (mergeMethod) => {
     const mergePullRequest = jest.fn<GitHubApiClient["mergePullRequest"]>(async () => ({ sha: mergeSha, merged: true, message: "merged" }));
     const api = client({ mergePullRequest });
     const service = new GitHubService(api);
@@ -621,7 +642,7 @@ describe("GitHubService pull request merge", () => {
     );
   });
 
-  it.each(["merge", "squash", "rebase"] as const)("fails before %s when the PR head changed", async (mergeMethod) => {
+  it.each(["squash", "rebase"] as const)("fails before %s when the PR head changed", async (mergeMethod) => {
     const mergePullRequest = jest.fn<GitHubApiClient["mergePullRequest"]>();
     const api = client({
       getPullRequest: jest.fn(async () =>
@@ -644,7 +665,7 @@ describe("GitHubService pull request merge", () => {
     expect(mergePullRequest).not.toHaveBeenCalled();
   });
 
-  it.each(["merge", "squash", "rebase"] as const)("reconciles ambiguous %s by re-reading merged PR state and merge SHA", async (mergeMethod) => {
+  it.each(["squash", "rebase"] as const)("reconciles ambiguous %s by re-reading merged PR state and merge SHA", async (mergeMethod) => {
     const getPullRequest = jest
       .fn<GitHubApiClient["getPullRequest"]>()
       .mockResolvedValueOnce(pullRequestRecord())

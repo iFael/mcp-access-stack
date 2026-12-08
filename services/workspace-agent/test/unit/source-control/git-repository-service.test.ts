@@ -529,6 +529,169 @@ describe("GitRepositoryService isolated worktrees", () => {
 
 });
 
+describe("GitRepositoryService native branch deletion", () => {
+  const input = (headSha: string, branch = "feature/obsolete") => ({
+    workspaceId: "test", branch, scope: "local" as const,
+    expectedBranchSha: headSha, baseBranch: "main", expectedBaseSha: headSha,
+  });
+
+  it("deletes only the exact integrated local branch and reports an already absent ref", async () => {
+    const { service, headSha } = await setupRepository();
+    const root = fixture!.workspacePath;
+    git(root, ["branch", "feature/obsolete", headSha]);
+    await expect(service.deleteBranch(input(headSha))).resolves.toMatchObject({ status: "completed", alreadyAbsent: false });
+    expect(git(root, ["branch", "--list", "feature/obsolete"]).trim()).toBe("");
+    await expect(service.deleteBranch(input(headSha))).resolves.toMatchObject({ status: "completed", alreadyAbsent: true });
+    expect(head()).toBe(headSha);
+  });
+
+  it("preserves protected, checked-out, stale and unintegrated refs", async () => {
+    const { service, headSha } = await setupRepository();
+    const root = fixture!.workspacePath;
+    await expect(service.deleteBranch(input(headSha, "main"))).rejects.toMatchObject({ code: "GIT_PROTECTED_BRANCH" });
+    git(root, ["checkout", "-b", "feature/obsolete"]);
+    await expect(service.deleteBranch(input(headSha))).rejects.toMatchObject({ code: "GIT_BRANCH_CONFLICT" });
+    await writeWorkspaceFile(root, "unique.txt", "unique");
+    git(root, ["add", "unique.txt"]);
+    git(root, ["commit", "-m", "unique"]);
+    const uniqueSha = head();
+    git(root, ["checkout", "main"]);
+    await expect(service.deleteBranch(input(headSha))).rejects.toMatchObject({ code: "GIT_HEAD_MISMATCH" });
+    await expect(service.deleteBranch({ ...input(headSha), expectedBranchSha: uniqueSha })).rejects.toMatchObject({ code: "GIT_BRANCH_CONFLICT" });
+    expect(git(root, ["rev-parse", "refs/heads/feature/obsolete"]).trim()).toBe(uniqueSha);
+  });
+
+  it("recognizes a feature integrated by rebase with identical patches", async () => {
+    const { service } = await setupRepository();
+    const root = fixture!.workspacePath;
+    git(root, ["checkout", "-b", "feature/obsolete"]);
+    await writeWorkspaceFile(root, "feature.txt", "feature");
+    git(root, ["add", "feature.txt"]);
+    git(root, ["commit", "-m", "feature"]);
+    const featureSha = head();
+    git(root, ["checkout", "main"]);
+    await writeWorkspaceFile(root, "other.txt", "other");
+    git(root, ["add", "other.txt"]);
+    git(root, ["commit", "-m", "other"]);
+    git(root, ["cherry-pick", featureSha]);
+    const baseSha = head();
+    await expect(service.deleteBranch({ ...input(baseSha), expectedBranchSha: featureSha })).resolves.toMatchObject({ status: "completed", alreadyAbsent: false });
+  });
+
+  it("recognizes an exact multi-commit squash and refuses whitespace-different changes", async () => {
+    const { service } = await setupRepository();
+    const root = fixture!.workspacePath;
+    git(root, ["checkout", "-b", "feature/obsolete"]);
+    await writeWorkspaceFile(root, "feature.txt", "one\n");
+    git(root, ["add", "feature.txt"]);
+    git(root, ["commit", "-m", "one"]);
+    await writeWorkspaceFile(root, "feature.txt", "one\ntwo\n");
+    git(root, ["add", "feature.txt"]);
+    git(root, ["commit", "-m", "two"]);
+    const featureSha = head();
+    git(root, ["checkout", "main"]);
+    await writeWorkspaceFile(root, "feature.txt", "one\n two\n");
+    git(root, ["add", "feature.txt"]);
+    git(root, ["commit", "-m", "different whitespace"]);
+    await expect(service.deleteBranch({ ...input(head()), expectedBranchSha: featureSha })).rejects.toMatchObject({ code: "GIT_BRANCH_CONFLICT" });
+    // Return the file to its fork state before an exact squash-equivalent commit.
+    git(root, ["revert", "--no-edit", "HEAD"]);
+    await writeWorkspaceFile(root, "feature.txt", "one\ntwo\n");
+    git(root, ["add", "feature.txt"]);
+    git(root, ["commit", "-m", "squash feature"]);
+    await expect(service.deleteBranch({ ...input(head()), expectedBranchSha: featureSha })).resolves.toMatchObject({ status: "completed", alreadyAbsent: false });
+  });
+
+  it("preserves branches checked out in another worktree", async () => {
+    const { service, headSha } = await setupRepository();
+    const root = fixture!.workspacePath;
+    git(root, ["branch", "feature/obsolete", headSha]);
+    git(root, ["worktree", "add", path.join(fixture!.basePath, "linked"), "feature/obsolete"]);
+    await expect(service.deleteBranch(input(headSha))).rejects.toMatchObject({ code: "GIT_BRANCH_CONFLICT" });
+    expect(git(root, ["rev-parse", "refs/heads/feature/obsolete"]).trim()).toBe(headSha);
+  });
+
+  it("refuses to infer integration from replacement objects", async () => {
+    const { service, headSha } = await setupRepository();
+    const root = fixture!.workspacePath;
+    git(root, ["checkout", "-b", "feature/obsolete"]);
+    await writeWorkspaceFile(root, "unique.txt", "unique");
+    git(root, ["add", "unique.txt"]);
+    git(root, ["commit", "-m", "unique"]);
+    const featureSha = head();
+    git(root, ["checkout", "main"]);
+    git(root, ["commit", "--allow-empty", "-m", "base"]);
+    const baseSha = head();
+    git(root, ["replace", baseSha, featureSha]);
+    await expect(service.deleteBranch({ ...input(baseSha), expectedBranchSha: featureSha })).rejects.toMatchObject({ code: "GIT_BRANCH_CONFLICT" });
+    expect(git(root, ["rev-parse", "refs/heads/feature/obsolete"]).trim()).toBe(featureSha);
+  });
+
+  it("reconciles a lost remote deletion response without a second mutation", async () => {
+    const { registry, headSha } = await setupRepository();
+    const root = fixture!.workspacePath;
+    const remote = path.join(fixture!.basePath, "remote.git");
+    git(fixture!.basePath, ["init", "--bare", remote]);
+    git(root, ["remote", "add", "origin", remote]);
+    git(root, ["branch", "feature/obsolete", headSha]);
+    git(root, ["push", "origin", "main", "feature/obsolete"]);
+    git(remote, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+    const runner = await HardenedGitProcessRunner.create();
+    const remove = runner.deleteRemoteBranch.bind(runner);
+    const deletion = jest.spyOn(runner, "deleteRemoteBranch").mockImplementation(async (...args) => {
+      await remove(...args);
+      throw new AppError("GIT_ERROR", "Response lost", { details: { outcome: "unknown" } });
+    });
+    const service = new GitRepositoryService(registry, runner);
+    await expect(service.deleteBranch({ ...input(headSha), scope: "remote" })).resolves.toMatchObject({ status: "completed", alreadyAbsent: false });
+    expect(deletion).toHaveBeenCalledTimes(1);
+    expect(git(root, ["ls-remote", "--heads", "origin", "refs/heads/feature/obsolete"]).trim()).toBe("");
+  });
+
+  it("does not delete a remote branch advanced concurrently after the preflight", async () => {
+    const { registry, headSha } = await setupRepository();
+    const root = fixture!.workspacePath;
+    const remote = path.join(fixture!.basePath, "remote.git");
+    git(fixture!.basePath, ["init", "--bare", remote]);
+    git(root, ["remote", "add", "origin", remote]);
+    git(root, ["branch", "feature/obsolete", headSha]);
+    git(root, ["push", "origin", "main", "feature/obsolete"]);
+    git(remote, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(root, ["commit", "--allow-empty", "-m", "concurrent"]);
+    const nextSha = head();
+    git(root, ["push", "origin", nextSha + ":refs/heads/fixture-next"]);
+    const runner = await HardenedGitProcessRunner.create();
+    const remove = runner.deleteRemoteBranch.bind(runner);
+    const deletion = jest.spyOn(runner, "deleteRemoteBranch").mockImplementation(async (...args) => {
+      git(remote, ["update-ref", "refs/heads/feature/obsolete", nextSha, headSha]);
+      return remove(...args);
+    });
+    const service = new GitRepositoryService(registry, runner);
+    await expect(service.deleteBranch({ ...input(headSha), scope: "remote" })).rejects.toMatchObject({ code: "SOURCE_CONTROL_RECONCILIATION_REQUIRED" });
+    expect(deletion).toHaveBeenCalledTimes(1);
+    expect(git(remote, ["rev-parse", "refs/heads/feature/obsolete"]).trim()).toBe(nextSha);
+  });
+
+  it("deletes an integrated remote ref with a SHA lease without deleting the local ref", async () => {
+    const { service, headSha } = await setupRepository();
+    const root = fixture!.workspacePath;
+    const remote = path.join(fixture!.basePath, "remote.git");
+    git(fixture!.basePath, ["init", "--bare", remote]);
+    git(root, ["remote", "add", "origin", remote]);
+    git(root, ["branch", "feature/obsolete", headSha]);
+    git(root, ["push", "origin", "main", "feature/obsolete"]);
+    git(remote, ["symbolic-ref", "HEAD", "refs/heads/feature/obsolete"]);
+    const request = { ...input(headSha), scope: "remote" as const };
+    await expect(service.deleteBranch(request)).rejects.toMatchObject({ code: "GIT_PROTECTED_BRANCH" });
+    git(remote, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+    await expect(service.deleteBranch({ ...request, expectedBranchSha: "f".repeat(40) })).rejects.toMatchObject({ code: "GIT_REMOTE_CHANGED" });
+    await expect(service.deleteBranch(request)).resolves.toMatchObject({ status: "completed", alreadyAbsent: false });
+    expect(git(root, ["ls-remote", "--heads", "origin", "refs/heads/feature/obsolete"]).trim()).toBe("");
+    expect(git(root, ["rev-parse", "refs/heads/feature/obsolete"]).trim()).toBe(headSha);
+    await expect(service.deleteBranch(request)).resolves.toMatchObject({ status: "completed", alreadyAbsent: true });
+  });
+});
+
 describe("GitRepositoryService create/stage/unstage", () => {
   it("rejects stale create-branch HEAD and existing branch, but allows feature branch from main", async () => {
     const { service, headSha } = await setupRepository();

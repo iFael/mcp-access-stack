@@ -9,6 +9,9 @@ import {
   gitPathSchema,
   gitCommitInputSchema,
   gitCreateBranchInputSchema,
+  gitDeleteBranchInputSchema,
+  type GitDeleteBranchInput,
+  type GitDeleteBranchResult,
   gitCreateWorktreeInputSchema,
   gitRemoveWorktreeInputSchema,
   gitDetachWorktreeInputSchema,
@@ -114,6 +117,84 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     if (JSON.stringify(current) !== JSON.stringify(urls)) {
       throw new AppError("GIT_REMOTE_CHANGED", "GitHub remote changed during branch protection verification.");
     }
+  }
+
+  async deleteBranch(input: GitDeleteBranchInput, context?: OperationContext): Promise<GitDeleteBranchResult> {
+    const parsed = gitDeleteBranchInputSchema.parse(input);
+    const repository = await this.resolveRepository(parsed.workspaceId, parsed.root ?? ".", context?.signal);
+    const cwd = repository.repositoryRoot;
+    const signal = context?.signal;
+    assertTypedGitBranchMutationAllowed({ operation: "git_delete_branch", branch: parsed.branch,
+      protectedBranches: repository.workspace.sourceControl?.protectedBranches });
+    if (parsed.branch.toLowerCase() === parsed.baseBranch.toLowerCase()) {
+      throw new AppError("GIT_PROTECTED_BRANCH", "Cannot delete the integration base branch.");
+    }
+    // Only the canonical origin can be mutated. Fetch and push must identify
+    // the same single destination; never accept a caller-supplied refspec.
+    const remote = parsed.scope === "remote";
+    const origin = remote ? await this.runner.assertSingleOrigin(cwd, signal) : undefined;
+    if (remote) await this.runner.assertRemoteDefaultBranchPreserved(cwd, parsed.branch, signal);
+    const assertOrigin = async () => {
+      if (remote && await this.runner.assertSingleOrigin(cwd, signal) !== origin) {
+        throw new AppError("GIT_REMOTE_CHANGED", "Branch deletion origin changed.");
+      }
+    };
+    const readRef = (branch: string) => remote
+      ? this.runner.remoteBranchSha(cwd, "origin", branch, signal)
+      : this.runner.branchSha(cwd, branch, signal);
+    const complete = (alreadyAbsent: boolean): GitDeleteBranchResult => ({
+      status: "completed", root: repository.logicalRoot, scope: parsed.scope,
+      branch: parsed.branch, expectedBranchSha: parsed.expectedBranchSha,
+      baseBranch: parsed.baseBranch, expectedBaseSha: parsed.expectedBaseSha, alreadyAbsent,
+    });
+    const assertBase = async () => {
+      await assertOrigin();
+      if (await readRef(parsed.baseBranch) !== parsed.expectedBaseSha) {
+        throw new AppError(remote ? "GIT_REMOTE_CHANGED" : "GIT_HEAD_MISMATCH", "Integration base changed before branch deletion.");
+      }
+    };
+    await this.runner.assertBranchNotCheckedOut(cwd, parsed.branch, signal);
+    await assertBase();
+    const actual = await readRef(parsed.branch);
+    if (actual === undefined) return complete(true);
+    if (actual !== parsed.expectedBranchSha) {
+      throw new AppError(remote ? "GIT_REMOTE_CHANGED" : "GIT_HEAD_MISMATCH", "Branch SHA changed before deletion.");
+    }
+    // Local branches also respect configured protection and known GitHub
+    // protection when a matching canonical origin is configured.
+    if (remote || (await this.runner.remoteUrls(cwd, "origin", signal)).fetch.length > 0) {
+      await this.assertRemoteBranchAllowed(repository, "origin", parsed.branch, signal);
+    }
+    if (remote) {
+      for (const [branch, sha] of [[parsed.baseBranch, parsed.expectedBaseSha], [parsed.branch, parsed.expectedBranchSha]] as const) {
+        if (await this.runner.fetchBranch(cwd, "origin", branch, signal) !== sha) {
+          throw new AppError("GIT_REMOTE_CHANGED", "Fetched branch differs from its authorized SHA.");
+        }
+      }
+    }
+    if (!(await this.runner.branchIntegrated(cwd, parsed.expectedBranchSha, parsed.expectedBaseSha, signal))) {
+      throw new AppError("GIT_BRANCH_CONFLICT", "Branch contains commits not integrated into the authorized base.");
+    }
+    await this.runner.assertBranchNotCheckedOut(cwd, parsed.branch, signal);
+    if (remote) await this.runner.assertRemoteDefaultBranchPreserved(cwd, parsed.branch, signal);
+    await assertBase();
+    if (await readRef(parsed.branch) !== parsed.expectedBranchSha) {
+      throw new AppError(remote ? "GIT_REMOTE_CHANGED" : "GIT_HEAD_MISMATCH", "Branch changed during deletion preflight.");
+    }
+    try {
+      if (remote) await this.runner.deleteRemoteBranch(cwd, parsed.branch, parsed.expectedBranchSha, signal);
+      else await this.runner.deleteLocalBranch(cwd, parsed.branch, parsed.expectedBranchSha, signal);
+    } catch (error) {
+      if (!isAmbiguousGitMutation(error)) throw error;
+      // Never repeat the deletion after a lost response.
+    }
+    try {
+      await assertBase();
+      if (await readRef(parsed.branch) === undefined) return complete(false);
+    } catch {
+      // No fresh proof of absence: retain the receipt for reconciliation.
+    }
+    throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Branch deletion outcome could not be verified. Reconcile the same operation; do not retry blindly.");
   }
 
   async createBranch(

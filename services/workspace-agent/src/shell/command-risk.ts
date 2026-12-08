@@ -216,6 +216,41 @@ export function classifyGitPushIntent(shell: ShellName, command: string): GitPus
   };
 }
 
+// Block direct shell integration as well as the public typed legacy tools.
+// Reuse command segmentation so quoted documentation and read-only Git
+// subcommands are not mistaken for mutation. Native sync/rebase executors
+// invoke Git independently of this user shell boundary.
+export function blockedGitIntegrationReason(shell: ShellName, command: string): string | undefined {
+  for (const segment of splitCommandSegments(shell, command)) {
+    const direct = analyzeSimpleShellCommand(shell, segment);
+    const candidates = direct?.valid && direct.execution?.kind === "argv"
+      ? [direct]
+      // Shell features in the arguments must not hide a literal Git verb.
+      // Analyze only the command prefix, not arbitrary script contents.
+      : Array.from(segment.matchAll(/(?:^|\s)(?:merge|pull|worktree\s+add)(?=\s|$)/giu))
+          .slice(0, 32)
+          .map(match => analyzeSimpleShellCommand(shell, segment.slice(0, match.index! + match[0].length)));
+    for (const analysis of candidates) {
+      if (!analysis?.valid || analysis.execution?.kind !== "argv") continue;
+      if (normalizeExternalExecutable(analysis.execution.executable) !== "git") continue;
+      const argv = analysis.execution.argv;
+      let index = 0;
+      while (argv[index]?.startsWith("-")) {
+        const option = argv[index++]!;
+        if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(option)) index++;
+      }
+      const verb = argv[index]?.toLowerCase();
+      if (verb === "merge" || verb === "pull") {
+        return "Direct Git integration is disabled; use rebase or squash pull requests and git_sync_branch.";
+      }
+      if (verb === "worktree" && argv[index + 1]?.toLowerCase() === "add") {
+        return "New Git worktrees are disabled; use git_create_branch in the existing checkout.";
+      }
+    }
+  }
+  return undefined;
+}
+
 export function protectedGitPushReason(intent: GitPushIntent): string | undefined {
   if (!intent.isPush) return undefined;
   if (intent.usesGitC) {

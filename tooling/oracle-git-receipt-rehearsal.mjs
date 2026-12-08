@@ -134,6 +134,9 @@ function evidenceLocator({ operation, targetResource }) {
   const root = local[1];
   if (["git_create_worktree", "git_remove_worktree", "git_detach_worktree"].includes(operation)) {
     if (safeRoot(local[2]) && local[2] !== ".") return { kind: "git_worktree", root, destination: local[2] };
+  } else if (operation === "git_delete_branch") {
+    const match = /^(origin|local):refs\/heads\/(.+)$/u.exec(local[2] ?? "");
+    if (match && safeRef(match[2])) return { kind: "git_branch", root, branch: match[2], scope: match[1] === "origin" ? "remote" : "local" };
   } else if (["git_push_branch", "git_sync_branch"].includes(operation)) {
     const match = /^origin:refs\/heads\/(.+)$/u.exec(local[2] ?? "");
     if (match && safeRef(match[1])) return { kind: "git_branch", root, branch: match[1] };
