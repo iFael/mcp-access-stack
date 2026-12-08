@@ -60,10 +60,16 @@ export interface MutationReceiptStore {
   get(idempotencyKey: string): Promise<MutationReceipt | undefined>;
 }
 
+export const mutationReceiptOperationSchema = z.union([
+  sourceControlOperationNameSchema,
+  z.literal("oracle_release_advance"),
+  z.literal("workspace_install_dependencies"),
+]);
+
 export const mutationReceiptIdentitySchema = z
   .object({
     workspaceId: z.string().trim().min(1),
-    operation: z.union([sourceControlOperationNameSchema, z.literal("oracle_release_advance"), z.literal("workspace_install_dependencies")]),
+    operation: mutationReceiptOperationSchema,
     targetResource: z.string().trim().min(1).max(512),
     canonicalArgumentsDigest: z.string().regex(/^[a-f0-9]{64}$/u),
     idempotencyKey: z.string().trim().min(1).max(512),

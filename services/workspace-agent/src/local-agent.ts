@@ -1273,7 +1273,7 @@ export class LocalAgent {
         if (workspace.workspaceKind === "aggregate") return { state: "unsupported" };
         const store = this.mutationReceiptStoreFor(workspace);
         if (!(store instanceof FileMutationReceiptStore)) return { state: "unsupported" };
-        const result = await store.inventory();
+        const result = await store.inventory({ includePendingOperations: parsed.includePendingOperations === true });
         if (result.state === "blocked" && !parsed.includeIdentityDetail) {
           const { state, reason, diagnostic } = result;
           return parsed.includeDiagnostic && diagnostic ? { state, reason, diagnostic } : { state, reason };
@@ -1282,6 +1282,7 @@ export class LocalAgent {
         // Do not expose the local fingerprint, paths, or receipt identities.
         return gitReceiptInventoryResultSchema.parse({
           state: result.state, layout: result.layout, count: result.count, counts: result.counts,
+          ...(result.pendingByOperation === undefined ? {} : { pendingByOperation: result.pendingByOperation }),
         });
       },
     );

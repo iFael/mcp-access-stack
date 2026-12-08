@@ -39,6 +39,55 @@ describe("typed workspace receipt inventory", () => {
     }
   });
 
+  it("groups pending receipts by operation only when requested", async () => {
+    const fixture = await createFixture({ profile: "full-repo-write" });
+    try {
+      const stateRoot = path.join(fixture.workspacePath, "..", "inventory-pending");
+      const agent = await LocalAgent.create(fixture.policyPath, { mutationReceiptStateRoot: stateRoot });
+      const executor = new InProcessWorkspaceExecutor(agent);
+      const store = new FileMutationReceiptStore(fixture.workspacePath, { workspaceId: "test", stateRoot });
+      const identity = (operation: "git_commit" | "git_push_branch", suffix: string) => ({
+        workspaceId: "test", operation, targetResource: "fixture-private-resource",
+        canonicalArgumentsDigest: "a".repeat(64), idempotencyKey: "fixture-private-key-" + suffix,
+      });
+      const completed = identity("git_commit", "done");
+      const pending = identity("git_push_branch", "pending");
+      const executing = identity("git_push_branch", "executing");
+      await store.reserve(identity("git_commit", "reserved"));
+      await store.reserve(completed);
+      await store.markExecuting(completed);
+      await store.markCompleted(completed, { privateResult: "fixture-private-result" });
+      await store.reserve(pending);
+      await store.markExecuting(pending);
+      await store.markReconciliationRequired(pending);
+      await store.reserve(executing);
+      await store.markExecuting(executing);
+      const input = { workspaceId: "test" };
+
+      const baseline = {
+        state: "ready", layout: "external", count: 4,
+        counts: { reserved: 1, executing: 1, completed: 1, reconciliation_required: 1 },
+      };
+      expect(await executor.gitReceiptInventory(input)).toEqual(baseline);
+      const detailed = { ...input, includePendingOperations: true };
+      expect(await executor.gitReceiptInventory(detailed)).toEqual({
+        ...baseline,
+        pendingByOperation: [
+          { operation: "git_commit", reserved: 1, executing: 0, reconciliation_required: 0 },
+          { operation: "git_push_branch", reserved: 0, executing: 1, reconciliation_required: 1 },
+        ],
+      });
+      await mkdir(path.join(fixture.workspacePath, ".runtime-private", "source-control-receipts.migrating"), {
+        recursive: true,
+      });
+      expect(await executor.gitReceiptInventory(detailed)).toEqual({
+        state: "blocked", reason: "busy_or_inconsistent",
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it("isolates the selected workspace and projects only aggregate counts", async () => {
     const fixture = await createFixture({ profile: "full-repo-write" });
     try {

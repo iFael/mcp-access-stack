@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { repositoryIdSchema } from "./repository-contracts.js";
+import { mutationReceiptOperationSchema } from "./mutation-receipts.js";
 import { oracleListInstancesInputSchema, oracleListInstancesResultSchema } from "./oracle-instance-contracts.js";
 import { oracleDiskAuditInputSchema, oracleDiskAuditResultSchema, oracleDiskAuditProvisionInputSchema, oracleDiskAuditProvisionResultSchema } from "./oracle-disk-contracts.js";
 import { oracleAptMaintenanceInputSchema, oracleAptMaintenanceResultSchema } from "./oracle-apt-contracts.js";
@@ -654,6 +655,7 @@ export const gitReceiptInventoryInputSchema = z.strictObject({
   workspaceId: workspaceIdSchema,
   includeDiagnostic: z.boolean().optional(),
   includeIdentityDetail: z.boolean().optional(),
+  includePendingOperations: z.boolean().optional(),
 });
 export type GitReceiptInventoryInput = z.infer<typeof gitReceiptInventoryInputSchema>;
 const receiptInventoryReason = z.enum(["busy_or_inconsistent", "inaccessible"]);
@@ -682,6 +684,19 @@ const receiptInventoryCounts = z.strictObject({
   completed: receiptInventoryCount,
   reconciliation_required: receiptInventoryCount,
 });
+const pendingReceiptStates = ["reserved", "executing", "reconciliation_required"] as const;
+const receiptPendingOperation = z.strictObject({
+  operation: mutationReceiptOperationSchema,
+  reserved: receiptInventoryCount,
+  executing: receiptInventoryCount,
+  reconciliation_required: receiptInventoryCount,
+});
+export type GitReceiptPendingOperation = z.infer<typeof receiptPendingOperation>;
+const receiptPendingOperations = z.array(receiptPendingOperation).refine((groups) =>
+  new Set(groups.map(({ operation }) => operation)).size === groups.length &&
+  groups.every(group => pendingReceiptStates.some(state => group[state] > 0)),
+  "Each operation must appear once and have at least one pending receipt.");
+
 export const gitReceiptInventoryResultSchema = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("absent"), count: z.literal(0) }),
   z.strictObject({ state: z.literal("unsupported") }),
@@ -696,10 +711,17 @@ export const gitReceiptInventoryResultSchema = z.discriminatedUnion("state", [
     layout: receiptInventoryLayout,
     count: receiptInventoryCount,
     counts: receiptInventoryCounts,
+    pendingByOperation: receiptPendingOperations.optional(),
   }),
 ]).refine((value) => value.state !== "ready" ||
   Object.values(value.counts).reduce((sum, count) => sum + count, 0) === value.count,
   "Receipt totals must match the inventory count.")
+  .refine((value) => {
+    if (value.state !== "ready" || value.pendingByOperation === undefined) return true;
+    const groups = value.pendingByOperation;
+    return pendingReceiptStates.every(state =>
+      groups.reduce((total, group) => total + group[state], 0) === value.counts[state]);
+  }, "Pending operation totals must match the inventory.")
   .refine((value) => value.state !== "blocked" || value.identityMismatch === undefined ||
     (value.diagnostic === "identity_mismatch" && value.reason === "busy_or_inconsistent"),
     "Receipt identity details require an identity mismatch.");
@@ -715,6 +737,7 @@ export const gitReceiptInventoryMcpOutputSchema = z.strictObject({
   layout: receiptInventoryLayout.optional(),
   count: receiptInventoryCount.optional(),
   counts: receiptInventoryCounts.optional(),
+  pendingByOperation: receiptPendingOperations.optional(),
 }).refine((value) => gitReceiptInventoryResultSchema.safeParse(value).success,
   "Receipt inventory must match its state.");
 
