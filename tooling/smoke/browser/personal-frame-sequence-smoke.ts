@@ -4,6 +4,7 @@
 // and drives legacy frame mutations plus plain ref actions through the bridge.
 // Run: npm run smoke:browser:personal-frames
 // PERSONAL_SMOKE_CHROMIUM overrides the Chromium executable when needed.
+// PERSONAL_SMOKE_BIND_RETRY_ONLY=1 verifies recovery from a real occupied loopback port.
 // PERSONAL_SMOKE_ROBUSTNESS_ONLY=1 runs the focused editor/scroll regression.
 // PERSONAL_SMOKE_CDP_RECOVERY_ONLY=1 injects lost acknowledgements in an isolated profile.
 // PERSONAL_SMOKE_FRAME_RECOVERY_ONLY=1 focuses on direct and nested frame input recovery.
@@ -22,7 +23,7 @@ import path from "node:path";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
-import { PersonalBrowserBridge } from "../../../services/mcp-gateway/src/companion/personal-browser-bridge.js";
+import { PersonalBrowserBridge, type PersonalBrowserBridgeOptions } from "../../../services/mcp-gateway/src/companion/personal-browser-bridge.js";
 import { createEditorFixture, verifyRealEditors } from "./editor-fixtures/fixture.js";
 
 interface LegacyFixtureRouter {
@@ -305,6 +306,19 @@ function confirmationIdOf(error: unknown): string {
   return JSON.parse(typed.message.slice(typed.message.indexOf("{"))).confirmationId as string;
 }
 
+async function startSmokeBridge(options: Omit<PersonalBrowserBridgeOptions, "port">, occupiedPort?: number): Promise<PersonalBrowserBridge> {
+  const portOffset = Math.floor(Math.random() * 1_000);
+  for (let attempt = 0; ; attempt++) {
+    const port = attempt === 0 && occupiedPort !== undefined
+      ? occupiedPort : 34_000 + (portOffset + attempt) % 1_000;
+    try {
+      return await PersonalBrowserBridge.start({ ...options, port });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE" || attempt === 2) throw error;
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const { createLegacyLegacySiteFixtureRouter } = await import(fixtureModulePath) as {
     createLegacyLegacySiteFixtureRouter(options: { largeMenu: boolean }): LegacyFixtureRouter;
@@ -337,20 +351,34 @@ async function main(): Promise<void> {
     }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(page(url, Number(url.port)));
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const sitePort = (server.address() as { port: number }).port;
   const root = await mkdtemp(path.join(os.tmpdir(), "personal-frame-smoke-"));
-  const latencyEvents: Array<Record<string, unknown>> = [];
-  const bridge = await PersonalBrowserBridge.start({
-    stateRoot: root, port: 34_000 + Math.floor(Math.random() * 1_000),
-    log: (entry) => {
-      if (process.env.PERSONAL_SMOKE_PERFORMANCE_ONLY === "1" && entry.event === "browser_latency" && entry.layer === "bridge") latencyEvents.push(entry);
-    },
-  });
+  let startedBridge: PersonalBrowserBridge | undefined;
   let context: BrowserContext | undefined;
   let nativeProcess: ChildProcess | undefined;
   let nativeBrowser: Browser | undefined;
   try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    const sitePort = (server.address() as { port: number }).port;
+    const bindRetryOnly = process.env.PERSONAL_SMOKE_BIND_RETRY_ONLY === "1";
+    const latencyEvents: Array<Record<string, unknown>> = [];
+    const bridge = await startSmokeBridge({
+      stateRoot: root,
+      log: (entry) => {
+        if (process.env.PERSONAL_SMOKE_PERFORMANCE_ONLY === "1" && entry.event === "browser_latency" && entry.layer === "bridge") latencyEvents.push(entry);
+      },
+    }, bindRetryOnly ? sitePort : undefined);
+    startedBridge = bridge;
+    if (bindRetryOnly) {
+      if (bridge.port === sitePort) throw new Error("Bridge did not recover from the occupied fixture port.");
+      console.log("PERSONAL FRAME BIND RETRY PASS");
+      return;
+    }
   // Test-only instrumentation in a throwaway profile: expose the exact
   // registered Chrome notification-click listener so headless CI can emulate
   // the user's choice. Never inject this into the production extension.
@@ -2086,7 +2114,7 @@ async function main(): Promise<void> {
       }
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     }
-    await bridge.close().catch(() => undefined);
+    await startedBridge?.close().catch(() => undefined);
     server.close();
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
   }

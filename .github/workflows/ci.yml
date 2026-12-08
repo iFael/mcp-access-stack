@@ -380,6 +380,11 @@ jobs:
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 
+      - name: Verify personal Chrome bridge recovers from an occupied port
+        env:
+          PERSONAL_SMOKE_BIND_RETRY_ONLY: "1"
+        run: npm run smoke:browser:personal-frames
+
       # The generated extension runs in a throwaway Chromium profile on loopback
       # *.test hosts, never in a personal profile.
       - name: Run personal Chrome extension smoke
