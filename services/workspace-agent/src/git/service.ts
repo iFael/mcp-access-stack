@@ -28,8 +28,6 @@ interface GitContext {
 }
 
 export class GitService {
-  private readonly contextCache = new Map<string, Promise<GitContext>>();
-
   async inspect(
     workspace: ResolvedWorkspace,
     input: InspectGitInput,
@@ -49,7 +47,7 @@ export class GitService {
         security,
         root,
       );
-      const context = await this.resolveGitContext(authorizedRoot.canonicalPath, deadline.signal);
+      const context = await this.loadGitContext(authorizedRoot.canonicalPath, deadline.signal);
       const filters = await Promise.all(
         paths.map((candidate) =>
           authorizeFilterPath(security, authorizedRoot.logicalPath, candidate),
@@ -101,7 +99,7 @@ export class GitService {
       const branch = (
         await runGitStrict(
           context.repositoryRoot,
-          ["rev-parse", "--abbrev-ref", "HEAD"],
+          ["branch", "--show-current"],
           8_192,
           deadline.signal,
         )
@@ -163,24 +161,6 @@ export class GitService {
     } finally {
       deadline.dispose();
     }
-  }
-
-  private resolveGitContext(
-    canonicalRoot: string,
-    signal?: AbortSignal,
-  ): Promise<GitContext> {
-    const cacheKey = normalizeForComparison(canonicalRoot);
-    const cached = this.contextCache.get(cacheKey);
-    if (cached) return cached;
-
-    const pending = this.loadGitContext(canonicalRoot, signal);
-    this.contextCache.set(cacheKey, pending);
-    void pending.catch(() => {
-      if (this.contextCache.get(cacheKey) === pending) {
-        this.contextCache.delete(cacheKey);
-      }
-    });
-    return pending;
   }
 
   private async loadGitContext(
@@ -294,10 +274,6 @@ async function isAllowedGitEntry(
 
 function normalizeLogicalPath(value: string): string {
   return value.replaceAll("\\", "/").replace(/^\.\//u, "");
-}
-
-function normalizeForComparison(value: string): string {
-  return process.platform === "win32" ? value.toLocaleLowerCase("en-US") : value;
 }
 
 function throwIfAborted(signal?: AbortSignal): void {

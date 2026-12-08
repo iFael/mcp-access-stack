@@ -396,7 +396,9 @@ export class EdgeAccountStore {
         if (!isMaterialization(materialization) ||
             materialization.userId !== userId ||
             materialization.deviceId !== deviceId ||
-            materialization.path !== materializationPath) continue;
+            materialization.repositoryId !== access.repository.id ||
+            materializationPathKey(materialization.path, materialization.platform) !==
+              materializationPathKey(materializationPath, materialization.platform)) continue;
         return { ...access, materialization };
       }
     }
@@ -508,10 +510,20 @@ export class EdgeAccountStore {
 
     const ids = (await this.storage.get<string[]>(repositoryMaterializationIdsKey(input.repositoryId))) ?? [];
     let existing: StoredMaterialization | undefined;
-    if (input.id) existing = await this.storage.get<StoredMaterialization>(materializationKey(input.id));
-    if (!existing) {
+    if (input.id) {
+      existing = await this.storage.get<StoredMaterialization>(materializationKey(input.id));
+      if (!existing || !ids.includes(input.id) || existing.id !== input.id) {
+        throw new Error("Materialization identity does not match the requested binding.");
+      }
+    } else {
       existing = await findMaterialization(this.storage, ids, deviceId, input.workspaceId);
     }
+    if (existing && (!isMaterialization(existing) || existing.userId !== userId ||
+        existing.repositoryId !== input.repositoryId || existing.deviceId !== deviceId ||
+        existing.runtimeId !== undefined)) {
+      throw new Error("Materialization identity does not match the requested binding.");
+    }
+    if (!existing && ids.length >= MAX_MATERIALIZATIONS_PER_REPOSITORY) throw new Error("Materialization limit reached.");
     const materialization: StoredMaterialization = {
       version: 1,
       id: existing?.id ?? prefixedId("mat"),
@@ -525,7 +537,6 @@ export class EdgeAccountStore {
     };
     await this.storage.put(materializationKey(materialization.id), materialization);
     if (!ids.includes(materialization.id)) {
-      if (ids.length >= MAX_MATERIALIZATIONS_PER_REPOSITORY) throw new Error("Materialization limit reached.");
       await this.storage.put(repositoryMaterializationIdsKey(input.repositoryId), [...ids, materialization.id]);
     }
     return materialization;
@@ -545,14 +556,19 @@ export class EdgeAccountStore {
     const ids = (await this.storage.get<string[]>(repositoryMaterializationIdsKey(input.repositoryId))) ?? [];
     let existing: StoredMaterialization | undefined;
     if (input.id) {
-      const candidate = await this.storage.get<StoredMaterialization>(materializationKey(input.id));
-      if (isMaterialization(candidate) && candidate.userId === userId && candidate.repositoryId === input.repositoryId) {
-        existing = candidate;
+      existing = await this.storage.get<StoredMaterialization>(materializationKey(input.id));
+      if (!existing || !ids.includes(input.id) || existing.id !== input.id) {
+        throw new Error("Materialization identity does not match the requested binding.");
       }
-    }
-    if (!existing) {
+    } else {
       existing = await findRuntimeMaterialization(this.storage, ids, runtimeId, input.workspaceId);
     }
+    if (existing && (!isMaterialization(existing) || existing.userId !== userId ||
+        existing.repositoryId !== input.repositoryId || existing.runtimeId !== runtimeId ||
+        existing.deviceId !== undefined)) {
+      throw new Error("Materialization identity does not match the requested binding.");
+    }
+    if (!existing && ids.length >= MAX_MATERIALIZATIONS_PER_REPOSITORY) throw new Error("Materialization limit reached.");
     const materialization: StoredMaterialization = {
       version: 1,
       id: existing?.id ?? prefixedId("mat"),
@@ -566,7 +582,6 @@ export class EdgeAccountStore {
     };
     await this.storage.put(materializationKey(materialization.id), materialization);
     if (!ids.includes(materialization.id)) {
-      if (ids.length >= MAX_MATERIALIZATIONS_PER_REPOSITORY) throw new Error("Materialization limit reached.");
       await this.storage.put(repositoryMaterializationIdsKey(input.repositoryId), [...ids, materialization.id]);
     }
     return materialization;
@@ -815,6 +830,12 @@ function assertTimestamp(value: string, label: string): void {
       Number.isNaN(Date.parse(value))) {
     throw new Error(`${label} is invalid.`);
   }
+}
+
+function materializationPathKey(value: string, platform: StoredMaterialization["platform"]): string {
+  return platform === "windows"
+    ? value.replaceAll("\\", "/").replace(/\/+$/u, "").toLocaleLowerCase("en-US")
+    : value;
 }
 
 function normalizeRemoteUrls(values: string[]): string[] {

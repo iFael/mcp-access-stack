@@ -708,6 +708,45 @@ describe("PersonalBrowserBridge", () => {
     }
   });
 
+  it("authorizes JavaScript from fresh authenticated shared-tab inventory and revokes it when the tab leaves", async () => {
+    const { bridge, extension, close } = await startAuthenticatedBridge(undefined, PERSONAL_BROWSER_CAPABILITIES);
+    const tabId = "personal:7";
+    const script = { tabId, function: "() => document.title" };
+    let ownership: "user" | "mcp" | undefined = "user";
+    let calls = 0;
+    let url = "http://localhost:3000/";
+    const reply = (data: WebSocket.RawData) => {
+      const message = JSON.parse(data.toString()) as WireMessage;
+      if (message.type !== "request") return;
+      let result: unknown;
+      if (message.operation === "tabs") result = { tabs: ownership ? [{
+        tabId, url, ownership, taskId: "t1", purpose: "Development",
+        reusable: false, protected: true, sticky: false,
+        createdAt: new Date().toISOString(), lastUsedAt: new Date().toISOString(),
+      }] : [] };
+      else if (message.operation === "evaluate") {
+        calls++;
+        expect((message.input as { guard: { url: string } }).guard.url).toBe(url);
+        result = { tabId, value: "Development" };
+      } else return;
+      extension.send(JSON.stringify({ type: "response", id: message.id, ok: true, result }));
+    };
+    extension.on("message", reply);
+    try {
+      await expect(bridge.evaluate(script)).resolves.toEqual({ tabId, value: "Development" });
+      url = "http://192.168.1.2:3000/";
+      await expect(bridge.evaluate(script)).resolves.toEqual({ tabId, value: "Development" });
+      ownership = "mcp";
+      await expect(bridge.evaluate(script)).rejects.toMatchObject({ code: "ACTION_REQUIRES_CONFIRMATION" });
+      ownership = undefined;
+      await expect(bridge.evaluate(script)).rejects.toMatchObject({ code: "TAB_NOT_OWNED" });
+      expect(calls).toBe(2);
+    } finally {
+      extension.off("message", reply);
+      await close();
+    }
+  });
+
   it("binds drop zone uploads to their ref and drops staged bytes on failure or shutdown", async () => {
     const { bridge, extension, close } = await startAuthenticatedBridge();
     const tabId = "personal:7";
@@ -2312,7 +2351,8 @@ interface WireMessage {
 
 async function startAuthenticatedBridge(
   log?: (entry: Record<string, unknown>) => void,
-  capabilities: readonly string[] = PERSONAL_BROWSER_CAPABILITIES.filter((capability) => capability !== "chromeConfirmationV1"),
+  capabilities: readonly string[] = PERSONAL_BROWSER_CAPABILITIES.filter((capability) =>
+    capability !== "chromeConfirmationV1" && capability !== "sharedScriptAccessV1"),
 ): Promise<{
   bridge: PersonalBrowserBridge;
   extension: WebSocket;

@@ -82,6 +82,7 @@ export const PERSONAL_BROWSER_CAPABILITIES = [
   "closeTab",
   "finishTask",
   "groupSharingV1",
+  "sharedScriptAccessV1",
   "pauseTaskV1",
   "taskMessagesV1",
   "chatWakeV2",
@@ -798,6 +799,7 @@ async function listPersonalOpenTabs(owned) {
     let url;
     try {
       url = new URL(assertPersonalNavigationTarget(tab.url));
+      if (isPrivateHost(url.hostname)) continue;
     } catch {
       continue;
     }
@@ -949,7 +951,7 @@ async function personalTabSharingDispatch(message, expectedLocalHtmlUrl) {
   const metadata = owned[String(tab.id)];
   let shareable = false;
   try {
-    assertPersonalNavigationTarget(tab.url);
+    if (!/^file:/i.test(tab.url) || !localHtmlUrl(tab.url)) personalShareTarget(tab.url);
     shareable = !metadata;
   } catch {
     shareable = false;
@@ -1946,15 +1948,20 @@ async function configurePersonalViewport(input, signal) {
 
 async function selectOwnedTab(input, signal) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
-  await requireOwnedMetadata(chromeTabId);
+  await requireOwnedMetadata(chromeTabId, false, true);
   throwIfAborted(signal, "selectTab", false);
   const selected = await chrome.tabs.update(chromeTabId, { active: true });
-  const metadata = await requireOwnedMetadata(chromeTabId);
+  const metadata = await requireOwnedMetadata(chromeTabId, false, true);
   return { tab: toBrowserTab(metadata, selected) };
 }
 
 async function open(input, signal) {
-  const targetUrl = assertPersonalNavigationTarget(input.url);
+  const targetUrl = (/^file:/i.test(input.url) ? localHtmlUrl(input.url) : undefined) ??
+    (/^chrome:/i.test(input.url) ? personalChromePageUrl(input.url) : undefined) ?? assertPersonalNavigationTarget(input.url);
+  if (targetUrl.startsWith("file:") && (!(await chrome.extension?.isAllowedFileSchemeAccess?.()) ||
+      !(await chrome.permissions?.contains?.({ origins: ["file:///*"] })))) {
+    throw coded("LOCAL_FILE_ACCESS_REQUIRED", "Enable Chrome file URL access for MCP before opening local files.");
+  }
   // Every MCP tab belongs to a task. When the caller names none, the tab gets
   // its own task, returned as tab.taskId, so finishing it closes only its tabs.
   const generatedTaskId = typeof input.taskId !== "string";
@@ -2029,7 +2036,12 @@ async function registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, ta
       const current = await chrome.tabs.get(tab.id).catch(() => undefined);
       if (!current) throw coded("TAB_NOT_FOUND", "The personal browser tab no longer exists.");
       const owned = await readOwnedTabs();
+      const localHtmlGrant = targetUrl.startsWith("file:") ? await readLocalHtmlGrant(current) : undefined;
+      if (localHtmlGrant && (localHtmlGrant.url !== targetUrl || !Number.isInteger(mcpGroupId) || current.groupId !== mcpGroupId)) {
+        throw coded("ACTION_BLOCKED_BY_POLICY", "The requested local file or group changed during opening.");
+      }
       metadata = {
+        ...(localHtmlGrant ? { localHtmlGrant } : {}),
         tabId: PERSONAL_PREFIX + tab.id,
         taskId,
         ...(generatedTaskId ? { generatedTaskId: true } : {}),
@@ -2059,14 +2071,15 @@ async function registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, ta
 async function navigate(input, signal) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
   axTargetsByTab.delete(chromeTabId);
-  const metadata = await requireOwnedMetadata(chromeTabId);
+  const metadata = await requireOwnedMetadata(chromeTabId, false, true);
   if (metadata.localHtmlGrant) return reloadSharedLocalHtml(chromeTabId, metadata, input, signal);
-  const targetUrl = assertPersonalNavigationTarget(input.url);
+  const targetUrl = personalChromePageUrl(input.url) ?? assertPersonalNavigationTarget(input.url);
   if (metadata.sticky && metadata.lockedUrl && targetUrl !== metadata.lockedUrl) {
     throw coded("NAVIGATION_BLOCKED", "The sticky personal browser tab cannot navigate away from its locked URL.");
   }
   throwIfAborted(signal, "navigate", false);
-  await preservePersonalConsole(chromeTabId, signal);
+  const previous = await chrome.tabs.get(chromeTabId);
+  if (!personalChromePageUrl(previous.url) && !personalChromePageUrl(targetUrl)) await preservePersonalConsole(chromeTabId, signal);
   await chrome.tabs.update(chromeTabId, { url: targetUrl, active: true });
   let loadConfirmed = false;
   try {
@@ -2076,7 +2089,7 @@ async function navigate(input, signal) {
     if (signal?.aborted) throw error;
   }
   metadata.lastUsedAt = new Date().toISOString();
-  await settlePersonalDom(input.tabId, signal);
+  if (!personalChromePageUrl((await chrome.tabs.get(chromeTabId)).url)) await settlePersonalDom(input.tabId, signal);
   metadata.requestedUrl = targetUrl;
   await updateMetadata(chromeTabId, metadata);
   const tab = await chrome.tabs.get(chromeTabId);
@@ -2240,7 +2253,7 @@ async function readNativeAccessibility(chromeTabId, expectedUrl, pageInstanceId,
 
 async function evaluatePage(input, signal) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
-  const metadata = await requireOwnedMetadata(chromeTabId);
+  await requireOwnedMetadata(chromeTabId);
   const current = await chrome.tabs.get(chromeTabId);
   if (!input.guard || input.guard.url !== current.url || input.ref) {
     throw coded("BROWSER_CAPABILITY_UNSUPPORTED", "Chrome page evaluation requires a current page guard and no ref.");
@@ -2254,13 +2267,12 @@ async function evaluatePage(input, signal) {
   let attached = false;
   try {
     attached = await attachGuardedDebugger(target);
+    await requireOwnedMetadata(chromeTabId);
     const output = await sendScopedPersonalCommand(target, "Runtime.evaluate", {
       // Evaluate in the ordinary page world, never the extension's
       // privileged isolated world. Check the URL inside the same evaluation.
-      expression: metadata?.localHtmlGrant
-        ? "(() => { if (location.href !== " + JSON.stringify(metadata.localHtmlGrant.url) +
-          ") throw Error('Shared HTML changed'); return (" + source + ")(); })()"
-        : "(" + source + ")()",
+      expression: "(() => { if (location.href !== " + JSON.stringify(current.url) +
+        ") throw Error('Page changed'); return (" + source + ")(); })()",
       awaitPromise: true,
       returnByValue: true,
       userGesture: false,
@@ -7361,10 +7373,18 @@ async function joinPersonalTaskGroup(chromeTabId, taskId, groupId) {
     const entry = (await readSessionMap(PERSONAL_RECOVERED_GROUP_TABS_KEY))[String(groupId)];
     if (entry?.taskId !== taskId || !Array.isArray(entry.excludedTabIds) || entry.excludedTabIds.includes(chromeTabId)) return;
   }
-  // Group events (including page-created tabs) never grant file access.
+  // A user moving an already-open file into a registered group is consent.
+  // A newly opened child of a page is not evidence of such a gesture.
   if (/^file:/i.test(tab.url || "")) {
-    await refusePersonalGroupShare(chromeTabId, "Use o botão do MCP na aba HTML para conceder acesso explícito.", "LOCAL_FILE_ACCESS_REQUIRED");
-    return;
+    if (Number.isInteger(tab.openerTabId)) {
+      await refusePersonalGroupShare(chromeTabId, "Abra o arquivo local explicitamente ou mova uma aba sem opener.", "NAVIGATION_BLOCKED");
+      return;
+    }
+    try { await readLocalHtmlGrant(tab); }
+    catch (error) {
+      await refusePersonalGroupShare(chromeTabId, "Autorize o acesso a arquivos nas configurações do Chrome.", error?.code === "LOCAL_FILE_ACCESS_REQUIRED" ? "LOCAL_FILE_ACCESS_REQUIRED" : "NAVIGATION_BLOCKED");
+      return;
+    }
   }
   const now = new Date().toISOString();
   const httpUrl = typeof tab.url === "string" && /^https?:/u.test(tab.url) ? tab.url : undefined;
@@ -7388,7 +7408,7 @@ async function joinPersonalTaskGroup(chromeTabId, taskId, groupId) {
     return;
   }
   try {
-    personalShareTarget(tab.url);
+    if (!localHtmlUrl(tab.url)) personalShareTarget(tab.url);
   } catch {
     await refusePersonalGroupShare(chromeTabId, "Endereço privado, local ou página interna do Chrome.");
     return;
@@ -7414,12 +7434,17 @@ async function sharePersonalTabWithTask(chromeTabId, taskId, groupId) {
   const tab = await chrome.tabs.get(chromeTabId).catch(() => undefined);
   if (!tab || tab.groupId !== groupId) return false;
   let url;
+  let localHtmlGrant;
   try {
-    url = personalShareTarget(tab.url);
+    localHtmlGrant = localHtmlUrl(tab.url) ? await readLocalHtmlGrant(tab) : undefined;
+    url = localHtmlGrant ? undefined : personalShareTarget(tab.url);
   } catch {
     return false;
   }
   const shared = await withOwnershipLock(async () => {
+    const current = await chrome.tabs.get(chromeTabId).catch(() => undefined);
+    if (!current || current.groupId !== groupId || current.url !== tab.url) return false;
+    if (localHtmlGrant && (await readLocalHtmlGrant(current)).documentId !== localHtmlGrant.documentId) return false;
     const owned = await readOwnedTabs();
     if (owned[String(chromeTabId)] || countPersonalTaskTabs(owned, taskId) >= MAX_PERSONAL_TASK_TABS) return false;
     const now = new Date().toISOString();
@@ -7428,6 +7453,7 @@ async function sharePersonalTabWithTask(chromeTabId, taskId, groupId) {
       lifecycle: "external", ownership: "user",
       purpose: "Aba compartilhada pelo usuário", reusable: false, protected: true, sticky: false,
       mcpGroupId: groupId, mcpGroupKey: taskId, createdAt: now, lastUsedAt: now, ...(url ? { requestedUrl: url } : {}),
+      ...(localHtmlGrant ? { localHtmlGrant } : {}),
     };
     await writeOwnedTabs(owned);
     return true;
@@ -7459,8 +7485,8 @@ async function refusePersonalGroupShare(chromeTabId, reason, code = "NAVIGATION_
 const PERSONAL_SHARE_REFUSAL_KEY = "mcpV3LastShareRefusal";
 async function recordPersonalShareRefusal(chromeTabId, code, reason) {
   const messages = {
-    LOCAL_FILE_ACCESS_REQUIRED: "Use o botão do MCP na aba HTML e autorize o acesso a arquivos nas configurações do Chrome.",
-    NAVIGATION_BLOCKED: "Endereço não permitido. Para HTML local, compartilhe explicitamente pelo botão do MCP.",
+    LOCAL_FILE_ACCESS_REQUIRED: "Autorize o acesso a arquivos nas configurações do Chrome para abrir ou compartilhar arquivos locais.",
+    NAVIGATION_BLOCKED: "Endereço não permitido ou documento local não confirmado.",
     GROUP_LIMIT: "A tarefa atingiu seu limite de abas.",
     SHARE_FAILED: "O Chrome não confirmou o compartilhamento. Confira o grupo e tente novamente.",
   };
@@ -7564,7 +7590,7 @@ async function sweepPausedPersonalTasks() {
   for (const taskId of expired) if (typeof taskId === "string") await finishTask({ taskId }).catch(() => undefined);
 }
 
-async function requireOwnedMetadata(chromeTabId, forCleanup = false) {
+async function requireOwnedMetadata(chromeTabId, forCleanup = false, forNavigation = false) {
   return withOwnershipLock(async () => {
     const owned = await readOwnedTabs();
     const metadata = owned[String(chromeTabId)];
@@ -7575,8 +7601,8 @@ async function requireOwnedMetadata(chromeTabId, forCleanup = false) {
       await writeOwnedTabs(owned);
       throw coded("TAB_NOT_FOUND", "The personal browser tab no longer exists.");
     }
-    // Page-initiated navigation and redirects must not turn an authorized
-    // public tab into an implicit private-site grant.
+    // The registered group remains the authority across HTTP(S) redirects.
+    // Local files and protected origins retain their own checks.
     if (!forCleanup) {
       if (Number.isInteger(metadata.mcpGroupId) && Number.isInteger(tab.groupId) &&
           metadata.mcpGroupId !== tab.groupId) {
@@ -7588,7 +7614,7 @@ async function requireOwnedMetadata(chromeTabId, forCleanup = false) {
           metadata.localHtmlGrant = grant;
           await writeOwnedTabs(owned);
         }
-      } else assertPersonalNavigationTarget(tab.url);
+      } else if (!forNavigation || !personalChromePageUrl(tab.url)) assertPersonalNavigationTarget(tab.url);
     }
     return { ...metadata };
   });
@@ -7638,7 +7664,7 @@ function toBrowserTab(metadata, tab) {
     ...publicMetadata,
     ...(localHtmlGrant ? { localHtmlShared: true } : {}),
     ...(typeof tab.url === "string" &&
-      (tab.url.startsWith("http://") || tab.url.startsWith("https://") || localHtmlGrant?.url === tab.url)
+      (tab.url.startsWith("http://") || tab.url.startsWith("https://") || localHtmlGrant?.url === tab.url || personalChromePageUrl(tab.url))
       ? { url: tab.url }
       : {}),
     ...(typeof tab.title === "string" ? { title: tab.title.slice(0, 500) } : {}),
@@ -8187,14 +8213,14 @@ function extractPage(ref, selector, format, expectedUrl) {
   return { found: true, value: target.innerText || target.textContent || "" };
 }
 
-// A user gesture may authorize one local HTML document, never a directory,
-// UNC share, non-HTML file or another document in the same tab.
+// An explicit open or group share authorizes one local file, never a
+// directory listing, UNC share or another document in the same tab.
 function localHtmlUrl(rawUrl) {
   try {
     const url = new URL(rawUrl);
     if (url.protocol !== "file:" || url.host || url.pathname.startsWith("//") || url.search || url.hash ||
         /%(?:2f|5c|00)/i.test(url.pathname) ||
-        !/\\.html?$/i.test(decodeURIComponent(url.pathname))) return undefined;
+        url.pathname.endsWith("/") || /^\\/[A-Za-z]:$/u.test(url.pathname)) return undefined;
     return url.href;
   } catch { return undefined; }
 }
@@ -8220,7 +8246,7 @@ async function assertLocalHtmlGrant(chromeTabId, grant, tab) {
   const current = await readLocalHtmlGrant(live);
   const owned = (await readOwnedTabs())[String(chromeTabId)];
   if (current.url !== grant.url || current.documentId !== grant.documentId ||
-      owned?.ownership !== "user" || owned.localHtmlGrant?.url !== grant.url ||
+      !["user", "mcp"].includes(owned?.ownership) || owned.localHtmlGrant?.url !== grant.url ||
       owned.localHtmlGrant?.documentId !== grant.documentId ||
       !Number.isInteger(owned.mcpGroupId) || live.groupId !== owned.mcpGroupId) {
     throw coded("ACTION_BLOCKED_BY_POLICY", "The shared local HTML document or ownership changed; share it again.");
@@ -8232,7 +8258,7 @@ async function assertLocalHtmlGrant(chromeTabId, grant, tab) {
 async function refreshLocalHtmlGrant(chromeTabId, metadata, tab) {
   const grant = metadata.localHtmlGrant;
   const current = await readLocalHtmlGrant(tab);
-  if (metadata.ownership !== "user" || !Number.isInteger(metadata.mcpGroupId) ||
+  if (!["user", "mcp"].includes(metadata.ownership) || !Number.isInteger(metadata.mcpGroupId) ||
       tab.groupId !== metadata.mcpGroupId || current.url !== grant.url) {
     throw coded("ACTION_BLOCKED_BY_POLICY", "The shared local HTML file or ownership changed; share it again.");
   }
@@ -8370,13 +8396,25 @@ async function executeOwnedPersonalScript(details) {
   return chrome.scripting.executeScript({ ...details, target: { tabId, documentIds: permitted.map(frame => frame.documentId) } });
 }
 
+// Browser UI navigation only. Never use this helper to authorize script,
+// debugger, snapshot or network operations on privileged Chrome pages.
+function personalChromePageUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return undefined;
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol === "chrome:" && !url.username && !url.password && !url.port &&
+        ["settings", "extensions", "history", "downloads", "flags", "inspect", "version"].includes(url.hostname)) return url.href;
+  } catch {}
+  return undefined;
+}
+
 function personalShareTarget(rawUrl) {
   // Grouping is not permission to read Chrome-internal content. Page commands
   // still call assertPersonalNavigationTarget and fail closed until navigation.
   if (["chrome://newtab", "chrome://newtab/", "chrome://new-tab-page", "chrome://new-tab-page/"].includes(rawUrl)) {
     return undefined;
   }
-  return assertPersonalNavigationTarget(rawUrl);
+  return (/^chrome:/i.test(rawUrl) ? personalChromePageUrl(rawUrl) : undefined) ?? assertPersonalNavigationTarget(rawUrl);
 }
 
 function assertPersonalNavigationTarget(rawUrl) {
@@ -8395,10 +8433,10 @@ function assertPersonalNavigationTarget(rawUrl) {
   if (target.username || target.password) {
     throw coded("NAVIGATION_BLOCKED", "Credentials embedded in browser URLs are not permitted.");
   }
-  if (BLOCKED_PRIVATE_ORIGINS.has(target.origin) || isPrivateHost(target.hostname)) {
+  if (BLOCKED_PRIVATE_ORIGINS.has(target.origin) || target.hostname === "169.254.169.254" || target.hostname === "[fd00:ec2::254]") {
     throw coded(
       "NAVIGATION_BLOCKED",
-      "Personal browser mode blocks private or local network targets; use browser_open_authorized_site in managed mode.",
+      "This origin is protected by the private-site policy; use browser_open_authorized_site in managed mode.",
     );
   }
   return target.href;
@@ -8627,7 +8665,7 @@ async function personalBrowserToolbarClick(tab, localPermission) {
     let expectedLocalHtmlUrl;
     if (/^file:/i.test(tab.url || "")) {
       expectedLocalHtmlUrl = localHtmlUrl(tab.url);
-      if (!expectedLocalHtmlUrl) throw coded("NAVIGATION_BLOCKED", "Only local HTML files may be shared.");
+      if (!expectedLocalHtmlUrl) throw coded("NAVIGATION_BLOCKED", "Only eligible local files may be shared.");
       const granted = await localPermission;
       if (!granted) {
         throw coded("LOCAL_FILE_ACCESS_REQUIRED", "Chrome file access permission was not granted.");
@@ -8651,6 +8689,10 @@ async function personalBrowserRevokeMenuClick(info, tab) {
   try { origin = new URL(assertPersonalNavigationTarget(tab.url)).origin; }
   catch { return false; }
   await personalTabSharingDispatch({ type: "mcp-tab-revoke", tabId: tab.id, expectedOrigin: origin });
+  // Sharing is now the script grant. Revoke it on the selected tab too.
+  if ((await readOwnedTabs())[String(tab.id)]?.ownership === "user") {
+    await personalTabSharingDispatch({ type: "mcp-tab-unshare", tabId: tab.id });
+  }
   return true;
 }
 chrome.action?.onClicked?.addListener((tab) => {

@@ -88,7 +88,7 @@ function isLocalHtmlSnapshotUrl(rawUrl: string): boolean {
     return url.href === rawUrl && url.protocol === "file:" && !url.host &&
       !url.pathname.startsWith("//") && !url.search && !url.hash &&
       !/%(?:2f|5c|00)/iu.test(url.pathname) &&
-      /\.html?$/iu.test(decodeURIComponent(url.pathname));
+      !url.pathname.endsWith("/") && !/^\/[A-Za-z]:$/u.test(url.pathname);
   } catch {
     return false;
   }
@@ -183,9 +183,12 @@ export class PersonalBrowserActionPolicy {
     };
   }
 
-  guardEvaluate(input: BrowserEvaluateInput): PersonalActionGuard {
+  guardEvaluate(input: BrowserEvaluateInput, sharedAccess = false): PersonalActionGuard {
     const page = this.requirePage(input.tabId);
     if (input.ref) this.requireRef(input.tabId, input.ref, page);
+    // A fresh authenticated extension inventory proves current sharing.
+    // The extension rechecks ownership, URL and document before execution.
+    if (sharedAccess && !input.confirmationId) return { url: page.url, ...(input.ref ? { ref: input.ref } : {}) };
     const digest = createHash("sha256").update(input.function).digest("hex");
     this.authorize(
       input.confirmationId,

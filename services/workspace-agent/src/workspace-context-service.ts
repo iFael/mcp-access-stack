@@ -179,13 +179,13 @@ async function readGitWorktreeHint(
       ...(signal === undefined ? {} : { signal }),
     };
     const [{ stdout: branchStdout }, { stdout: statusStdout }] = await Promise.all([
-      execFileAsync("git", ["-C", rootPath, "rev-parse", "--abbrev-ref", "HEAD"], options),
+      execFileAsync("git", ["-C", rootPath, "branch", "--show-current"], options),
       execFileAsync("git", ["-C", rootPath, "status", "--porcelain"], options),
     ]);
     throwIfAborted(signal);
     return {
       isGitRepository: true,
-      currentBranch: branchStdout.trim() || undefined,
+      currentBranch: branchStdout.trim() || "HEAD",
       isDirty: statusStdout.trim().length > 0,
     };
   } catch {
