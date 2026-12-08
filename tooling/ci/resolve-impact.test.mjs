@@ -167,6 +167,24 @@ test("Update Control changes run the independent API, contract and auth lanes on
   assert.equal(ledgerApi.rootBroad, false);
 });
 
+test("Oracle receipt migration and rehearsal tooling activate the canonical orchestrator tests", () => {
+  for (const path of [
+    "tooling/oracle-git-receipt-rehearsal.mjs",
+    "tooling/oracle-git-receipt-rehearsal.test.mjs",
+    "tooling/oracle-update-migration-export.mjs",
+    "tooling/oracle-update-migration-export.test.mjs",
+    "tooling/oracle-update-migration-staging.mjs",
+    "tooling/oracle-update-migration-staging.test.mjs",
+    "tooling/oracle-release-orchestrator-entrypoints.test.mjs",
+  ]) {
+    const result = classifyChangedPaths([path]);
+    assert.equal(result.updateControl, true, path);
+    assert.equal(result.operationsTooling, true, path);
+    assert.equal(result.rootBroad, false, path);
+  }
+  assert.equal(classifyChangedPaths(["tooling/release/download-gitleaks.test.mjs"]).updateControl, false);
+});
+
 test("Edge Gateway-only changes stay on the edge-specific lane", () => {
   const edge = classifyChangedPaths(["services/mcp-edge-gateway/src/worker.ts"]);
   assert.equal(edge.edgeGateway, true);
