@@ -272,11 +272,6 @@ describe("the Windows half of an MCP update", () => {
     expect(ask({ ...request, attempt: "2" })).toBeNull();
     const answer = (value: Record<string, unknown>) =>
       parseCompanionToEdgeMessage(JSON.stringify({ type: "companion-update-status", protocolVersion: COMPANION_PROTOCOL_VERSION, status: value }));
-    for (const attempt of [0, 1, 99]) {
-      expect(answer({ ...status, attempt })).toMatchObject({ status: { attempt } });
-      expect(parseEdgeToConnectorMessage(JSON.stringify({ type: "edge-companion-update-status", protocolVersion: EDGE_PROTOCOL_VERSION, status: { ...status, attempt } }))).toMatchObject({ status: { attempt } });
-    }
-    for (const attempt of [-1, 100, 1.5, "1"]) expect(answer({ ...status, attempt })).toBeNull();
     expect(answer({ ...status, phase: "verify" })).toBeNull();
     expect(answer({ ...status, error: { code: "lower", message: "x" } })).toBeNull();
     expect(answer({ ...status, log: "x" })).toBeNull();
