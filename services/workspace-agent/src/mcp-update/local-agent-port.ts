@@ -96,8 +96,11 @@ export function createLocalAgentMcpUpdatePort(agent: () => LocalAgent, callbacks
     reconcile: workflow("reconcile"),
     ciRun: async (headSha) => {
       const runs = await agent().githubRead({ workspaceId, ...REPOSITORY, kind: "workflow_runs", workflow: "ci.yml",
-        headSha, branch: "main", event: "push", status: "success", page: 1, perPage: 10 });
-      const ids = runs.items.map((run) => run.id).filter((id): id is number => typeof id === "number");
+        headSha, branch: "main", event: "push", page: 1, perPage: 100 });
+      const ids = runs.items.filter(run => run.headSha === headSha && run.headBranch === "main" &&
+        run.event === "push" && run.workflowPath === ".github/workflows/ci.yml" &&
+        run.status === "completed" && run.conclusion === "success")
+        .map(run => run.id).filter((id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0);
       return ids.length === 0 ? null : Math.max(...ids);
     },
     companionReleased: async (tag) => {

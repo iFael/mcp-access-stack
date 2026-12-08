@@ -91,6 +91,23 @@ describe("native update tag reference preflight", () => {
   });
 });
 
+describe("native update CI selection", () => {
+  it("finds the latest verified canonical push CI without a provider status filter", async () => {
+    const valid = { headSha: OLD_SHA, headBranch: "main", event: "push",
+      workflowPath: ".github/workflows/ci.yml", status: "completed", conclusion: "success" };
+    const requests: unknown[] = [];
+    const port = portWithRefs({ items: [{ ...valid, id: 40 }, { ...valid, id: 42 },
+      { ...valid, id: 99, conclusion: "failure" }, { ...valid, id: 100, status: "in_progress" },
+      { ...valid, id: 101, headSha: "a".repeat(40) }, { ...valid, id: 102, event: "pull_request" },
+      { ...valid, id: 103, headBranch: "dev" }, { ...valid, id: 104, workflowPath: ".github/workflows/other.yml" }] }, requests);
+    await expect(port.ciRun(OLD_SHA)).resolves.toBe(42);
+    expect(requests).toEqual([{ workspaceId: "mcp-access-stack", owner: "iFael", repository: "mcp-access-stack",
+      kind: "workflow_runs", workflow: "ci.yml", headSha: OLD_SHA, branch: "main", event: "push", page: 1, perPage: 100 }]);
+    await expect(portWithRefs({ items: [{ ...valid, id: 42, conclusion: "failure" }] }).ciRun(OLD_SHA)).resolves.toBeNull();
+    await expect(portWithRefs({ items: [] }).ciRun(OLD_SHA)).resolves.toBeNull();
+  });
+});
+
 describe("native Edge recovery preflight", () => {
   const preflight = { name: "preflight", status: "completed", conclusion: "success" };
   const publish = { name: "publish", status: "completed", conclusion: "failure",

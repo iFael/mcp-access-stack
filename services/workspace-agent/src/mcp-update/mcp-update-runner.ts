@@ -241,6 +241,9 @@ export class McpUpdateRunner {
 
   /** A companion's answer, relayed by the Edge. */
   observeCompanionUpdate(status: CompanionUpdateStatus): void {
+    const previous = this.companionStatus.get(status.updateId)?.status;
+    // A delayed response cannot supersede an already observed newer attempt.
+    if (previous?.attempt !== undefined && (status.attempt ?? 0) < previous.attempt) return;
     this.companionStatus.set(status.updateId, { status, observedAt: this.now().getTime() });
   }
 
@@ -654,13 +657,22 @@ export class McpUpdateRunner {
     await this.until(record, "WINDOWS_TIMEOUT", "the Windows companion", async () => {
       this.options.port.requestCompanionUpdate(request);
       const observation = this.companionStatus.get(record.updateId);
-      const status = observation?.status;
+      const observed = observation?.status;
+      const attempt = request.attempt ?? 0;
+      // Legacy companions omit attempt. Their verified success/progress remains
+      // usable for this same update, but an unbound failure or confirmation
+      // must not terminate a newer attempt.
+      const status = observed && (observed.attempt === attempt ||
+        (observed.attempt === undefined && (attempt === 0 || observed.state === "succeeded" || observed.state === "running")))
+        ? observed : undefined;
       const recent = observation !== undefined && this.now().getTime() - observation.observedAt < 90_000;
       this.wait(record, status === undefined ? "Esperando o companion do Windows responder"
         : status.phase === "promote" ? "Esperando a tarefa de 5 minutos aplicar a troca"
           : "Instalando no Windows; costuma levar uns 16 min", undefined, recent && status?.state === "running");
       if (status === undefined) {
         if (this.now().getTime() - askedSince >= this.companionAnswerMs) {
+          if (observed !== undefined) throw new StopUpdate("COMPANION_ATTEMPT_UNVERIFIED",
+            "Windows did not return a status bound to the current attempt; reconcile the existing installation.");
           throw new StopUpdate("COMPANION_NOT_ANSWERING",
             "No Windows companion that installs updates answered; install it by hand (get_operation_guide topic=companion).");
         }
