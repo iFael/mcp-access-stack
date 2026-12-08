@@ -48,6 +48,28 @@ import type { ChatWake, ChatWakeStatus } from "./chat-wake.js";
 import type { DesktopNotify } from "./desktop-notifier.js";
 import { PersonalBrowserTaskInbox } from "./personal-browser-task-inbox.js";
 
+// An explicit local development navigation grants only its exact web origin.
+// Do not classify arbitrary DNS names, link-local infrastructure or redirects
+// to another origin as local development authorization.
+function isExplicitLocalDevelopmentOrigin(url: string, requestedUrl?: string): boolean {
+  if (!requestedUrl) return false;
+  try {
+    const current = new URL(url);
+    const requested = new URL(requestedUrl);
+    if (!["http:", "https:"].includes(current.protocol) ||
+        current.origin !== requested.origin || current.username || current.password ||
+        requested.username || requested.password) return false;
+    const host = current.hostname;
+    if (host === "localhost" || host === "[::1]") return true;
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(host)) return false;
+    const [a, b] = host.split(".").map(Number);
+    return a === 127 || a === 10 || (a === 172 && b! >= 16 && b! <= 31) ||
+      (a === 192 && b === 168);
+  } catch {
+    return false;
+  }
+}
+
 const DEFAULT_PORT = 3361;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const STAGED_UPLOAD_RETENTION_MS = 30 * 60 * 1_000;
@@ -328,7 +350,8 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
       const tab = inventory.tabs.find(entry => entry.tabId === input.tabId);
       if (!tab) throw new AppError("TAB_NOT_OWNED", "The tab is no longer shared with MCP.");
       this.actions.observeTab(tab);
-      sharedAccess = tab.ownership === "user" || tab.localHtmlShared === true;
+      sharedAccess = tab.ownership === "user" || tab.localHtmlShared === true ||
+        (tab.ownership === "mcp" && isExplicitLocalDevelopmentOrigin(tab.url, tab.requestedUrl));
     }
     const guard = this.actions.guardEvaluate(input, sharedAccess);
     const output = await this.call("evaluate", { ...input, guard }, context);
