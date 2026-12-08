@@ -8,6 +8,7 @@ import {
   gitCommitPathsInputSchema,
   gitCommitPathsResultSchema,
   gitCreateBranchInputSchema,
+  gitDeleteBranchInputSchema,
   gitCreateWorktreeInputSchema,
   gitRemoveWorktreeInputSchema,
   gitDetachWorktreeInputSchema,
@@ -104,9 +105,10 @@ describe("source-control contracts", () => {
     ]));
   });
 
-  test("publishes typed operation names and seven confirmable operations", () => {
+  test("publishes typed operation names and eight confirmable operations", () => {
     expect(sourceControlOperationNameSchema.options).toEqual([
       "git_create_branch",
+      "git_delete_branch",
       "git_create_worktree",
       "git_remove_worktree",
       "git_detach_worktree",
@@ -136,6 +138,7 @@ describe("source-control contracts", () => {
       "github_issue_write",
     ]);
     expect(confirmableSourceControlOperationNameSchema.options).toEqual([
+      "git_delete_branch",
       "git_push_branch",
       "git_publish_tag",
       "github_create_repository",
@@ -697,14 +700,9 @@ describe("source-control contracts", () => {
       mergeMethod: "rebase",
     })).toMatchObject({ expectedPullRequestHeadSha: shaA, mergeMethod: "rebase" });
 
-    expect(() => githubMergePullRequestInputSchema.parse({
-      workspaceId: "repo",
-      owner: "acme",
-      repository: "app",
-      pullNumber: 7,
-      expectedPullRequestHeadSha: shaA,
-      mergeMethod: "fast-forward",
-    })).toThrow();
+    for (const mergeMethod of ["merge", "fast-forward"]) {
+      expect(() => githubMergePullRequestInputSchema.parse({ workspaceId: "repo", owner: "acme", repository: "app", pullNumber: 7, expectedPullRequestHeadSha: shaA, mergeMethod })).toThrow();
+    }
 
     expect(githubMergePullRequestResultSchema.parse({
       status: "completed",
@@ -729,6 +727,7 @@ describe("source-control contracts", () => {
 
   test("rejects unknown fields across every public input schema", () => {
     const fixtures: Array<[string, { parse(value: unknown): unknown }, Record<string, unknown>]> = [
+      ["git_delete_branch", gitDeleteBranchInputSchema, { workspaceId: "repo", scope: "remote", branch: "feature/x", expectedBranchSha: shaA, baseBranch: "main", expectedBaseSha: shaB }],
       ["git_create_branch", gitCreateBranchInputSchema, { workspaceId: "repo", branch: "feature/x", expectedHeadSha: shaA }],
       ["git_create_worktree", gitCreateWorktreeInputSchema, { workspaceId: "repo", destination: ".worktrees/clean-main", expectedHeadSha: shaA, expectedRemoteSha: shaB }],
       ["git_remove_worktree", gitRemoveWorktreeInputSchema, { workspaceId: "repo", destination: ".worktrees/clean-main", expectedSourceHeadSha: shaA, expectedWorktreeHeadSha: shaB }],
@@ -753,7 +752,7 @@ describe("source-control contracts", () => {
       ["github_create_pull_request", githubCreatePullRequestInputSchema, { workspaceId: "repo", owner: "acme", repository: "app", title: "Ship", head: "feature/x", base: "main" }],
       ["github_close_pull_request", githubClosePullRequestInputSchema, { workspaceId: "repo", owner: "acme", repository: "app", pullNumber: 7, expectedPullRequestHeadSha: shaA }],
       ["github_mark_pull_request_ready", githubMarkPullRequestReadyInputSchema, { workspaceId: "repo", owner: "acme", repository: "app", pullNumber: 7, expectedPullRequestHeadSha: shaA }],
-      ["github_merge_pull_request", githubMergePullRequestInputSchema, { workspaceId: "repo", owner: "acme", repository: "app", pullNumber: 7, expectedPullRequestHeadSha: shaA, mergeMethod: "merge" }],
+      ["github_merge_pull_request", githubMergePullRequestInputSchema, { workspaceId: "repo", owner: "acme", repository: "app", pullNumber: 7, expectedPullRequestHeadSha: shaA, mergeMethod: "squash" }],
     ];
 
     for (const [name, schema, fixture] of fixtures) {

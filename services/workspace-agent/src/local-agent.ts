@@ -119,6 +119,8 @@ import {
   gitCommitResultSchema,
   gitCreateBranchInputSchema,
   gitCreateBranchResultSchema,
+  gitDeleteBranchInputSchema,
+  gitDeleteBranchResultSchema,
   gitCreateWorktreeInputSchema,
   gitCreateWorktreeResultSchema,
   gitRemoveWorktreeInputSchema,
@@ -176,6 +178,8 @@ import {
   type GitCommitResult,
   type GitCreateBranchInput,
   type GitCreateBranchResult,
+  type GitDeleteBranchInput,
+  type GitDeleteBranchResult,
   type GitCreateWorktreeInput,
   type GitCreateWorktreeResult,
   type GitRemoveWorktreeInput,
@@ -1348,6 +1352,33 @@ export class LocalAgent {
     );
   }
 
+  async gitDeleteBranch(input: GitDeleteBranchInput, context: OperationContext = {}): Promise<GitDeleteBranchResult> {
+    return this.runSourceControlValidatedAudited(
+      "gitDeleteBranch", gitDeleteBranchInputSchema, input, context,
+      async (workspace, parsed, activeContext, metadata) => {
+        const capability = parsed.scope === "remote" ? "git.remote.push" : "git.branch.write";
+        const targetResource = `${localGitRepositoryTarget(workspace.id, parsed.root ?? ".")}:${parsed.scope === "remote" ? "origin" : "local"}:refs/heads/${parsed.branch}`;
+        metadata.sourceControlCapability = capability;
+        metadata.targetResource = targetResource;
+        metadata.expectedSha = parsed.expectedBranchSha;
+        return this.executeSourceControlMutation({
+          workspace, operation: "git_delete_branch", capability, targetResource,
+          input: parsed, context: activeContext, metadata,
+          confirmableOperation: "git_delete_branch",
+          requireConfirmation: !sourceControlAutonomyEnabled(workspace),
+          beforeReceipt: () => {
+            assertTypedGitBranchMutationAllowed({ operation: "git_delete_branch", branch: parsed.branch, protectedBranches: workspace.sourceControl?.protectedBranches });
+            if (parsed.branch.toLowerCase() === parsed.baseBranch.toLowerCase()) {
+              throw new AppError("GIT_PROTECTED_BRANCH", "Cannot delete the integration base branch.");
+            }
+          },
+          resultSchema: gitDeleteBranchResultSchema,
+          backend: async () => (await this.getGitRepositoryExecutor()).deleteBranch(parsed, activeContext),
+        });
+      },
+    );
+  }
+
   async gitCreateBranch(
     input: GitCreateBranchInput,
     context: OperationContext = {},
@@ -1402,6 +1433,7 @@ export class LocalAgent {
           input: parsed,
           context: activeContext,
           metadata,
+          beforeReceipt: () => { throw new AppError("SOURCE_CONTROL_CAPABILITY_DENIED", "New worktrees are disabled; use the existing checkout."); },
           resultSchema: gitCreateWorktreeResultSchema,
           backend: async () => (await this.getGitRepositoryExecutor()).createWorktree(parsed, activeContext),
           resultSha: (result) => result.headSha,
@@ -1632,10 +1664,7 @@ export class LocalAgent {
           input: parsed,
           context: activeContext,
           metadata,
-          beforeReceipt: async () => {
-            const branch = await this.currentGitBranch(workspace, root, activeContext.signal);
-            assertTypedGitBranchMutationAllowed({ operation: "git_merge_branch", currentBranch: branch });
-          },
+          beforeReceipt: () => { throw new AppError("SOURCE_CONTROL_CAPABILITY_DENIED", "Direct branch integration is disabled; use a rebase or squash pull request and git_sync_branch."); },
           resultSchema: gitMergeBranchResultSchema,
           backend: async () => (await this.getGitRepositoryExecutor()).mergeBranch(parsed, activeContext),
           resultSha: (result) => result.headSha,

@@ -22,6 +22,8 @@ import {
   gitCommitResultSchema,
   gitCreateBranchInputSchema,
   gitCreateBranchResultSchema,
+  gitDeleteBranchInputSchema,
+  gitDeleteBranchResultSchema,
   gitCreateWorktreeInputSchema,
   gitCreateWorktreeResultSchema,
   gitRemoveWorktreeInputSchema,
@@ -1066,6 +1068,7 @@ export type HttpGetResult = z.infer<typeof httpGetResultSchema>;
 
 export const sourceControlRelayOperations = [
   "gitCreateBranch",
+  "gitDeleteBranch",
   "gitCreateWorktree",
   "gitRemoveWorktree",
   "gitDetachWorktree",
@@ -1292,6 +1295,7 @@ export const relayRequestSchema = z.discriminatedUnion("operation", [
     input: readBackgroundTaskOutputInputSchema,
   }).strict(),
   z.object({ ...relayRequestBase, operation: z.literal("gitCreateBranch"), input: gitCreateBranchInputSchema }).strict(),
+  z.object({ ...relayRequestBase, operation: z.literal("gitDeleteBranch"), input: gitDeleteBranchInputSchema }).strict(),
   z.object({ ...relayRequestBase, operation: z.literal("gitCreateWorktree"), input: gitCreateWorktreeInputSchema }).strict(),
   z.object({ ...relayRequestBase, operation: z.literal("gitRemoveWorktree"), input: gitRemoveWorktreeInputSchema }).strict(),
   z.object({ ...relayRequestBase, operation: z.literal("gitDetachWorktree"), input: gitDetachWorktreeInputSchema }).strict(),
@@ -1424,6 +1428,7 @@ export const relayResultSchemas = {
   writeBackgroundTaskStdin: backgroundTaskStdinResultSchema,
   readBackgroundTaskOutput: backgroundTaskOutputResultSchema,
   gitCreateBranch: gitCreateBranchResultSchema,
+  gitDeleteBranch: gitDeleteBranchResultSchema,
   gitCreateWorktree: gitCreateWorktreeResultSchema,
   gitRemoveWorktree: gitRemoveWorktreeResultSchema,
   gitDetachWorktree: gitDetachWorktreeResultSchema,

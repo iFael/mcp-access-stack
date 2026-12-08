@@ -292,6 +292,9 @@ export class InProcessWorkspaceExecutor implements WorkspaceExecutor, GitReposit
   ): Promise<BackgroundTaskOutputResult> {
     return this.agent.readBackgroundTaskOutput(input, context);
   }
+  deleteBranch(...args: Parameters<GitRepositoryExecutor["deleteBranch"]>) {
+    return this.agent.gitDeleteBranch(...args);
+  }
   createBranch(...args: Parameters<GitRepositoryExecutor["createBranch"]>) {
     return this.agent.gitCreateBranch(...args);
   }

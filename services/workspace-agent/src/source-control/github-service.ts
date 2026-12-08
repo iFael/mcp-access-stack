@@ -542,6 +542,8 @@ function mapRepository(raw: unknown): GitHubRepositoryResult {
     defaultBranch: readStringField(record, "default_branch"),
     visibility: readStringField(record, "visibility"),
     url: readStringField(record, "html_url"),
+    ...(typeof record.allow_squash_merge === "boolean" && typeof record.allow_rebase_merge === "boolean" && typeof record.allow_merge_commit === "boolean"
+      ? { mergeMethods: { squash: record.allow_squash_merge, rebase: record.allow_rebase_merge, merge: record.allow_merge_commit } } : {}),
   };
   const parsed = githubRepositoryResultSchema.safeParse(candidate);
   if (!parsed.success) throw invalidGitHubResponse();

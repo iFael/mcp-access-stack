@@ -1,9 +1,39 @@
 import { describe, expect, test } from "@jest/globals";
 import {
   classifyCommandRisk,
+  blockedGitIntegrationReason,
   classifyGitPushIntent,
   protectedGitPushReason,
 } from "../../../src/shell/command-risk.js";
+
+describe("Git integration shell policy", () => {
+  test.each([
+    ["bash", "git merge feature/task"],
+    ["bash", "git -C repo merge --ff-only feature/task"],
+    ["bash", "git status && git worktree add .worktrees/task"],
+    ["bash", "git pull --rebase"],
+    ["bash", "git merge feature/*"],
+    ["bash", "git -C repo worktree add .worktrees/task > result.txt"],
+    ["powershell", "git merge $branch"],
+    ["powershell", "git.exe worktree add .worktrees/task"],
+    ["powershell", "git -c core.autocrlf=false merge feature/task"],
+    ["cmd", "git merge feature/task"],
+  ] as const)("blocks direct integration in %s: %s", (shell, command) => {
+    expect(blockedGitIntegrationReason(shell, command)).toBeDefined();
+  });
+
+  test.each([
+    ["bash", "git merge-base HEAD main"],
+    ["bash", "git worktree list --porcelain"],
+    ["bash", "git grep -e merge -e worktree"],
+    ["bash", "git grep -e merge > result.txt"],
+    ["bash", "echo 'git merge feature/task'"],
+    ["powershell", "Write-Output 'git worktree add .worktrees/task'"],
+    ["bash", "git fetch origin main"],
+  ] as const)("preserves non-integration commands in %s: %s", (shell, command) => {
+    expect(blockedGitIntegrationReason(shell, command)).toBeUndefined();
+  });
+});
 
 describe("Git push policy", () => {
   test("detects actual push commands", () => {

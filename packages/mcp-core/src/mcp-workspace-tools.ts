@@ -120,6 +120,8 @@ import {
   gitCommitPathsResultSchema,
   gitCreateBranchInputSchema,
   gitCreateBranchResultSchema,
+  gitDeleteBranchInputSchema,
+  gitDeleteBranchResultSchema,
   gitCreateWorktreeInputSchema,
   gitCreateWorktreeResultSchema,
   gitRemoveWorktreeInputSchema,
@@ -241,6 +243,7 @@ export type SourceControlToolName =
   | "git_commit_paths";
 
 export const SOURCE_CONTROL_TOOL_NAMES = [
+  "git_delete_branch",
   "git_create_branch",
   "git_create_worktree",
   "git_remove_worktree",
@@ -3039,7 +3042,7 @@ const mcpGitHubUrl = z.string().url();
 const mcpGitHubPullRef = z.string().min(1).max(255);
 const mcpGitHubVisibility = z.enum(["private", "public", "internal"]);
 const mcpGitHubPullRequestState = z.enum(["open", "closed"]);
-const mcpGitHubMergeMethod = z.enum(["merge", "squash", "rebase"]);
+const mcpGitHubMergeMethod = z.enum(["squash", "rebase"]);
 
 const mcpSourceControlConfirmationFields = {
   confirmationId: mcpSourceControlConfirmationId.optional(),
@@ -3053,6 +3056,7 @@ const mcpGitHubRepositoryResult = z.object({
   defaultBranch: mcpSourceControlBranch,
   visibility: mcpGitHubVisibility,
   url: mcpGitHubUrl,
+  mergeMethods: z.object({ squash: z.boolean(), rebase: z.boolean(), merge: z.boolean() }).strict().optional(),
 }).strict();
 const mcpGitHubPullRequestResult = z.object({
   number: z.number().int().positive(),
@@ -3134,6 +3138,25 @@ const mcpGitHubCommitChecksWatchRecord = z.object({
 }).strict();
 
 const sourceControlMcpSchemas = {
+  git_delete_branch: {
+    input: z.object({
+      workspaceId: mcpSourceControlWorkspaceId, root: mcpSourceControlRoot.optional(),
+      scope: z.enum(["local", "remote"]), branch: mcpSourceControlBranch,
+      expectedBranchSha: mcpSourceControlSha, baseBranch: mcpSourceControlBranch,
+      expectedBaseSha: mcpSourceControlSha, confirmationId: mcpSourceControlConfirmationId.optional(),
+    }).strict(),
+    output: z.object({
+      status: z.enum(["confirmation_required", "completed"]),
+      ...mcpSourceControlConfirmationFields,
+      operation: z.literal("git_delete_branch").optional(),
+      root: mcpSourceControlRoot.optional(),
+      scope: z.enum(["local", "remote"]).optional(), branch: mcpSourceControlBranch.optional(),
+      expectedBranchSha: mcpSourceControlSha.optional(), baseBranch: mcpSourceControlBranch.optional(),
+      expectedBaseSha: mcpSourceControlSha.optional(), alreadyAbsent: z.boolean().optional(),
+    }).strict().refine(value => gitDeleteBranchResultSchema.safeParse(value).success, {
+      message: "Invalid git_delete_branch MCP result.",
+    }),
+  },
   git_create_branch: {
     input: z.object({ workspaceId: mcpSourceControlWorkspaceId, root: mcpSourceControlRoot.optional(), branch: mcpSourceControlBranch, expectedHeadSha: mcpSourceControlSha }).strict(),
     output: z.object({ root: mcpSourceControlRoot, branch: mcpSourceControlBranch, headSha: mcpSourceControlSha }).strict(),
@@ -3452,6 +3475,7 @@ const sourceControlMcpSchemas = {
       defaultBranch: mcpSourceControlBranch.optional(),
       visibility: mcpGitHubVisibility.optional(),
       url: mcpGitHubUrl.optional(),
+      mergeMethods: mcpGitHubRepositoryResult.shape.mergeMethods,
     }).strict().refine((value) => githubCreateRepositoryResultSchema.safeParse(value).success, {
       message: "Invalid github_create_repository MCP result.",
     }),
@@ -3580,6 +3604,7 @@ const sourceControlAnnotations: Record<SourceControlToolName, {
   openWorldHint: boolean;
   idempotentHint: boolean;
 }> = {
+  git_delete_branch: { readOnlyHint: false, destructiveHint: true, openWorldHint: true, idempotentHint: true },
   git_create_branch: { readOnlyHint: false, destructiveHint: false, openWorldHint: false, idempotentHint: false },
   git_create_worktree: { readOnlyHint: false, destructiveHint: false, openWorldHint: true, idempotentHint: true },
   git_remove_worktree: { readOnlyHint: false, destructiveHint: true, openWorldHint: false, idempotentHint: true },
@@ -3619,6 +3644,31 @@ export function registerSourceControlTools(
   const meta = toolMeta(options);
   const include = options.includeTools;
 
+  if (shouldInclude("git_delete_branch", include)) {
+    server.registerTool(
+      "git_delete_branch",
+      {
+        title: "Delete exact integrated Git branch",
+        description: "Deletes one explicitly authorized local or canonical origin branch at its exact expected SHA, only when integrated into an exact verified base (ancestry or exact tree deltas after rebase or squash). Protected/base/default remote/checked-out branches are refused. No generic force, wildcard or arbitrary remote. Remote deletion uses a ref-specific SHA lease. Absent refs are idempotent; uncertain outcomes require reconciliation.",
+        inputSchema: sourceControlMcpSchemas.git_delete_branch.input,
+        outputSchema: sourceControlMcpSchemas.git_delete_branch.output,
+        annotations: sourceControlAnnotations.git_delete_branch,
+        _meta: meta,
+      },
+      async (input, extra) => {
+        const authError = validateAuthentication(options, extra.authInfo);
+        if (authError) return authError;
+        try {
+          const parsed = gitDeleteBranchInputSchema.parse(input);
+          const structuredContent = gitDeleteBranchResultSchema.parse(
+            await withToolOperationContext(options.operationContextFactory, extra, MAX_SYNCHRONOUS_OPERATION_TIMEOUT_MS, context => executor.deleteBranch(parsed, context)),
+          );
+          return sourceControlSuccess("Git branch deletion processed.", structuredContent);
+        } catch (error) { return toolError(error); }
+      },
+    );
+  }
+
   if (shouldInclude("git_create_branch", include)) {
     server.registerTool(
       "git_create_branch",
@@ -3649,7 +3699,7 @@ export function registerSourceControlTools(
       "git_create_worktree",
       {
         title: "Create isolated Git worktree",
-        description: "Creates a detached, clean worktree at an exact verified remote main SHA under .worktrees without changing the original checkout.",
+        description: "Disabled by policy: creating new worktrees is not supported. Use a branch in the existing checkout.",
         inputSchema: sourceControlMcpSchemas.git_create_worktree.input,
         outputSchema: sourceControlMcpSchemas.git_create_worktree.output,
         annotations: sourceControlAnnotations.git_create_worktree,
@@ -3942,7 +3992,7 @@ export function registerSourceControlTools(
       "git_merge_branch",
       {
         title: "Fast-forward Git branch",
-        description: "Fast-forwards the current local branch to an exact expected source SHA; merge commits and conflict resolution are not supported.",
+        description: "Disabled by policy: integrate pull requests with rebase or squash; use git_sync_branch for verified fast-forward synchronization.",
         inputSchema: sourceControlMcpSchemas.git_merge_branch.input,
         outputSchema: sourceControlMcpSchemas.git_merge_branch.output,
         annotations: sourceControlAnnotations.git_merge_branch,
@@ -4542,6 +4592,7 @@ export const relayOperationToToolName: Record<RelayOperation, WorkspaceToolName>
   writeBackgroundTaskStdin: "write_background_task_stdin",
   readBackgroundTaskOutput: "read_background_task_output",
   gitCreateBranch: "git_create_branch",
+  gitDeleteBranch: "git_delete_branch",
   gitCreateWorktree: "git_create_worktree",
   gitRemoveWorktree: "git_remove_worktree",
   gitDetachWorktree: "git_detach_worktree",

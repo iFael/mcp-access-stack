@@ -2020,6 +2020,10 @@ class MockSourceControlExecutor {
     this.calls.push({ method, input, context });
   }
 
+  async deleteBranch(input: any, context?: unknown) {
+    this.record("deleteBranch", input, context);
+    return { status: "completed" as const, root: input.root ?? ".", branch: input.branch, scope: input.scope, expectedBranchSha: input.expectedBranchSha, baseBranch: input.baseBranch, expectedBaseSha: input.expectedBaseSha, alreadyAbsent: false };
+  }
   async createBranch(input: any, context?: unknown) {
     this.record("createBranch", input, context);
     return { root: input.root ?? ".", branch: input.branch, headSha: input.expectedHeadSha };
@@ -2192,6 +2196,7 @@ class MockSourceControlExecutor {
 }
 
 const sourceControlCases = [
+  ["git_delete_branch", "deleteBranch", { workspaceId: "ws", scope: "remote", branch: "feature/obsolete", expectedBranchSha: sourceControlShaA, baseBranch: "main", expectedBaseSha: sourceControlShaB }],
   ["git_create_branch", "createBranch", { workspaceId: "ws", branch: "feature/task7", expectedHeadSha: sourceControlShaA }],
   ["git_create_worktree", "createWorktree", { workspaceId: "ws", destination: ".worktrees/clean-main", expectedHeadSha: sourceControlShaA, expectedRemoteSha: sourceControlShaB }],
   ["git_remove_worktree", "removeWorktree", { workspaceId: "ws", destination: ".worktrees/clean-main", expectedSourceHeadSha: sourceControlShaA, expectedWorktreeHeadSha: sourceControlShaB }],
@@ -2225,6 +2230,7 @@ const sourceControlCases = [
 ] as const;
 
 const expectedSourceControlAnnotations = {
+  git_delete_branch: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   git_create_branch: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
   git_create_worktree: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   git_remove_worktree: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
@@ -2257,8 +2263,9 @@ const expectedSourceControlAnnotations = {
 } as const;
 
 describe("registerSourceControlTools", () => {
-  it("publishes twenty-nine source-control tools in the workspace surface", () => {
+  it("publishes thirty source-control tools in the workspace surface", () => {
     expect(SOURCE_CONTROL_TOOL_NAMES).toEqual([
+      "git_delete_branch",
       "git_create_branch",
       "git_create_worktree",
       "git_remove_worktree",
@@ -2289,9 +2296,9 @@ describe("registerSourceControlTools", () => {
       "github_read",
       "github_issue_write",
     ]);
-    expect(SOURCE_CONTROL_TOOL_NAMES).toHaveLength(29);
-    expect(WORKSPACE_TOOL_NAMES).toHaveLength(82);
-    expect(new Set(WORKSPACE_TOOL_NAMES).size).toBe(82);
+    expect(SOURCE_CONTROL_TOOL_NAMES).toHaveLength(30);
+    expect(WORKSPACE_TOOL_NAMES).toHaveLength(83);
+    expect(new Set(WORKSPACE_TOOL_NAMES).size).toBe(83);
     expect(WORKSPACE_TOOL_NAMES).toContain("git_receipt_origin");
     expect(WORKSPACE_TOOL_NAMES).toContain("oracle_credential_service_provision");
     expect(WORKSPACE_TOOL_NAMES).toContain("oracle_admin");

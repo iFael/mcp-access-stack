@@ -5,6 +5,7 @@ import type { LocalAgent } from "../../../src/local-agent.js";
 
 const cases = [
   ["createBranch", "gitCreateBranch"],
+  ["deleteBranch", "gitDeleteBranch"],
   ["createWorktree", "gitCreateWorktree"],
   ["removeWorktree", "gitRemoveWorktree"],
   ["detachWorktree", "gitDetachWorktree"],

@@ -4,6 +4,8 @@ import type {
   GitCommitResult,
   GitCreateBranchInput,
   GitCreateBranchResult,
+  GitDeleteBranchInput,
+  GitDeleteBranchResult,
   GitCreateWorktreeInput,
   GitCreateWorktreeResult,
   GitRemoveWorktreeInput,
@@ -59,6 +61,7 @@ import type {
 } from "./source-control-contracts.js";
 
 export interface GitRepositoryExecutor {
+  deleteBranch(input: GitDeleteBranchInput, context?: OperationContext): Promise<GitDeleteBranchResult>;
   createBranch(
     input: GitCreateBranchInput,
     context?: OperationContext,

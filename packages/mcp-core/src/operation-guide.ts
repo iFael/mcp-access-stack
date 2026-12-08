@@ -216,7 +216,8 @@ const GUIDES: Record<OperationGuideTopic, GuideBody> = {
       "A failed check: diagnose it as topic refusals says (run_jobs, job_logs), fix it on the same branch, push, and watch the new head SHA.",
       "Ready for review: github_mark_pull_request_ready on an open draft PR with expectedPullRequestHeadSha, then github_start_commit_checks_watch on the same head.",
       "Reviews: github_read kind=pull_request_reviews and kind=pull_request_review_comments; fix what is asked on the same branch, or answer with github_issue_write action=comment saying why not.",
-      "Integrate only within the authorized objective, with the repository's required merge method and exact approved head: github_get_pull_request, then github_merge_pull_request with expectedPullRequestHeadSha = that SHA.",
+      "Integrate only within the authorized objective, using rebase or squash and the exact approved head: github_get_pull_request, then github_merge_pull_request with expectedPullRequestHeadSha = that SHA. Synchronize with git_sync_branch; direct merge and new worktrees are disabled.",
+      "Delete only explicitly authorized integrated branches with git_delete_branch, exact branch and base SHAs, and local or remote scope. Reconcile uncertain outcomes by reading the ref; never repeat blindly.",
       "Release tags go through github_workflow_operation (topic release), not git_publish_tag, unless the user asks for a plain tag.",
       "Read GitHub state with github_read: releases and assets, tags and branches (refs), workflow runs, run jobs, job log tails, issues, comments and pull-request reviews.",
       "Issues and comments on issues or pull requests: github_issue_write, confirmed like a pull request.",
@@ -228,6 +229,8 @@ const GUIDES: Record<OperationGuideTopic, GuideBody> = {
     ],
     tools: [
       "git_create_branch",
+      "git_delete_branch",
+      "git_sync_branch",
       "git_stage_paths",
       "git_commit",
       "git_push_branch",

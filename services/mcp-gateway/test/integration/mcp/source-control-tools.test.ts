@@ -31,6 +31,10 @@ class RecordingSourceControlExecutor {
     return { ...value, ...this.extraResultFields };
   }
 
+  async deleteBranch(input: any, context?: OperationContext) {
+    this.record("deleteBranch", input, context);
+    return this.result({ status: "completed" as const, root: input.root ?? ".", scope: input.scope, branch: input.branch, expectedBranchSha: input.expectedBranchSha, baseBranch: input.baseBranch, expectedBaseSha: input.expectedBaseSha, alreadyAbsent: false });
+  }
   async createBranch(input: any, context?: OperationContext) {
     this.record("createBranch", input, context);
     return this.result({ root: input.root ?? ".", branch: input.branch, headSha: input.expectedHeadSha });
@@ -283,6 +287,7 @@ class RecordingSourceControlExecutor {
 }
 
 const cases = [
+  { name: "git_delete_branch", method: "deleteBranch", input: { workspaceId: "repo", root: "project", scope: "remote", branch: "feature/obsolete", expectedBranchSha: shaA, baseBranch: "main", expectedBaseSha: shaB }, expectedInput: { workspaceId: "repo", root: "project", scope: "remote", branch: "feature/obsolete", expectedBranchSha: shaA, baseBranch: "main", expectedBaseSha: shaB }, expectedResult: { status: "completed", root: "project", scope: "remote", branch: "feature/obsolete", expectedBranchSha: shaA, baseBranch: "main", expectedBaseSha: shaB, alreadyAbsent: false } },
   {
     name: "git_create_branch",
     method: "createBranch",

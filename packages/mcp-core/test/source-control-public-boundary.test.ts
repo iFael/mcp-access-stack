@@ -7,6 +7,7 @@ import {
   gitCommitInputSchema,
   gitCommitPathsInputSchema,
   gitCreateBranchInputSchema,
+  gitDeleteBranchInputSchema,
   gitCreateWorktreeInputSchema,
   gitRemoveWorktreeInputSchema,
   gitDetachWorktreeInputSchema,
@@ -61,6 +62,7 @@ const expectedPublicSourceControlNames = [
   "git_commit",
   "git_commit_paths",
   "git_create_branch",
+  "git_delete_branch",
   "git_create_worktree",
   "git_remove_worktree",
   "git_detach_worktree",
@@ -220,6 +222,7 @@ const forbiddenEscapeHatchValues = {
 } as const;
 
 const inputCases = [
+  { name: "git_delete_branch", schema: gitDeleteBranchInputSchema, input: { workspaceId: "repo", scope: "remote", branch: "feature/x", expectedBranchSha: shaA, baseBranch: "main", expectedBaseSha: shaB } },
   {
     name: "git_create_branch",
     schema: gitCreateBranchInputSchema,
@@ -466,7 +469,7 @@ function collectObjectKeys(value: unknown, output = new Set<string>()): Set<stri
 }
 
 describe("typed source-control public boundary", () => {
-  it("exposes twenty-nine public tools and eighteen capabilities", () => {
+  it("exposes thirty public tools and eighteen capabilities", () => {
     expect([...SOURCE_CONTROL_TOOL_NAMES].sort()).toEqual(
       [...expectedPublicSourceControlNames].sort(),
     );
@@ -476,7 +479,7 @@ describe("typed source-control public boundary", () => {
     expect([...sourceControlCapabilities].sort()).toEqual(
       [...expectedSourceControlCapabilities].sort(),
     );
-    expect(SOURCE_CONTROL_TOOL_NAMES).toHaveLength(29);
+    expect(SOURCE_CONTROL_TOOL_NAMES).toHaveLength(30);
     expect(sourceControlCapabilities).toHaveLength(18);
 
     for (const forbiddenName of [

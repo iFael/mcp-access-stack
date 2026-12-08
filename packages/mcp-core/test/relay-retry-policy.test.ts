@@ -36,6 +36,7 @@ const mutatingOrAmbiguous: RelayOperation[] = [
   "startBackgroundTask",
   "cancelBackgroundTask",
   "gitCreateBranch",
+  "gitDeleteBranch",
   "gitStagePaths",
   "gitUnstagePaths",
   "gitCommit",
