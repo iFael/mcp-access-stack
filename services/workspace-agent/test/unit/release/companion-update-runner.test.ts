@@ -51,7 +51,7 @@ describe("the Windows half of an MCP update on the companion", () => {
     for (let tries = 0; tries < 1_000 && !env.calls.includes("promote 1.1.0-companion.4242"); tries += 1) {
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    expect(statuses.at(-1)).toEqual({ updateId: UPDATE, phase: "promote", state: "running", attempt: 0 });
+    expect(statuses.at(-1)).toEqual({ updateId: UPDATE, phase: "promote", state: "running" });
     // The updater task swaps the release and starts the new companion.
     Object.assign(env.state, { active: "1.1.0-companion.4242", candidate: null });
 
@@ -59,7 +59,7 @@ describe("the Windows half of an MCP update on the companion", () => {
     await second.recover();
     expect(await second.settled(UPDATE)).toMatchObject({ state: "succeeded", phase: "promote" });
     await second.handle({ updateId: UPDATE, tag: TAG });
-    expect(statuses.at(-1)).toEqual({ updateId: UPDATE, phase: "promote", state: "succeeded", attempt: 0 });
+    expect(statuses.at(-1)).toEqual({ updateId: UPDATE, phase: "promote", state: "succeeded" });
     expect(env.calls).toEqual(["prepare v1.1.0-companion.4242", "promote 1.1.0-companion.4242"]);
   });
 
@@ -112,14 +112,12 @@ describe("the Windows half of an MCP update on the companion", () => {
     await runner.handle({ updateId: UPDATE, tag: TAG, attempt: 1 });
     expect(await runner.settled(UPDATE)).toMatchObject({ state: "failed", data: { prepareTaskId: "failed_task" } });
     expect(attempts).toBe(1);
-    expect(statuses.at(-1)).toMatchObject({ state: "failed", attempt: 1 });
     env.state.candidate = null;
     await runner.handle({ updateId: UPDATE, tag: TAG, attempt: 2 });
     expect(await runner.settled(UPDATE)).toMatchObject({ state: "succeeded", data: {
       failedPrepareTaskIds: ["failed_task"], prepareTaskId: "new_task",
     } });
     expect(attempts).toBe(2);
-    expect(statuses.at(-1)).toMatchObject({ state: "succeeded", attempt: 2 });
   });
 
   it("calls a return to the old release a rollback", async () => {

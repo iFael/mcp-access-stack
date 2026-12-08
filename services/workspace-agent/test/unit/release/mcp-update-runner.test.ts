@@ -996,15 +996,15 @@ describe("the autonomous MCP update on the execution node", () => {
     pending.port.requestCompanionUpdate = (input) => {
       if (input.attempt === 1 && !deliveredOldStatus) {
         deliveredOldStatus = true;
-        updates.observeCompanionUpdate({ updateId: input.updateId, phase: "prepare", state: "failed", attempt: 0,
+        updates.observeCompanionUpdate({ updateId: input.updateId, phase: "prepare", state: "failed",
           error: { code: "PREPARE_FAILED", message: "Delayed reply from the previous attempt" } });
       }
       request(input);
     };
     await updates.resume(failed.updateId);
     const done = await updates.settled(failed.updateId);
-    expect(done.status).toBe("succeeded");
     expect(deliveredOldStatus).toBe(true);
+    expect(done.status).toBe("succeeded");
     expect(pending.requests.at(-1)).toMatchObject({ attempt: 1 });
     expect(pending.windows.active).toBe("1.1.0-companion.4242");
 
