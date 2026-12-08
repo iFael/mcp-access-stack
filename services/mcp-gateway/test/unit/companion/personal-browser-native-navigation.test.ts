@@ -2,6 +2,14 @@ import vm from "node:vm";
 import { describe, expect, it } from "@jest/globals";
 import { buildPersonalBrowserExtensionAssets } from "../../../src/companion/personal-browser-extension-assets.js";
 
+function loadNavigationTargetHelper(serviceWorker: string, context: vm.Context): void {
+  const start = serviceWorker.indexOf("function personalChromePageUrl(rawUrl) {");
+  const end = serviceWorker.indexOf("\n}\n", start);
+  expect(start).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(start);
+  vm.runInContext(serviceWorker.slice(start, end + 2), context);
+}
+
 describe("personal Chrome SPA navigation", () => {
   it("rechecks a click after debugger-induced viewport changes and blocks unsafe pixels", async () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
@@ -63,6 +71,7 @@ describe("personal Chrome SPA navigation", () => {
     let updates = 0;
     let metadataSaved = false;
     const context = vm.createContext({
+      URL,
       axTargetsByTab: new Map(),
       chromeTabIdFrom: () => 7,
       requireOwnedMetadata: async () => ({ sticky: false }),
@@ -79,6 +88,7 @@ describe("personal Chrome SPA navigation", () => {
         get: async () => ({ url: "https://example.test/app", status: "loading" }),
       } },
     });
+    loadNavigationTargetHelper(serviceWorker, context);
     const navigate = vm.runInContext("(" + serviceWorker.slice(start, end + 2) + ")", context) as
       (input: unknown) => Promise<unknown>;
     await expect(navigate({ tabId: "personal:7", url: "https://example.test/app" }))
@@ -96,6 +106,7 @@ describe("personal Chrome SPA navigation", () => {
     const order: string[] = [];
     const target = "https://example.test/app";
     const context = vm.createContext({
+      URL,
       axTargetsByTab: new Map(),
       chromeTabIdFrom: () => 7,
       requireOwnedMetadata: async () => ({ sticky: false }),
@@ -111,6 +122,7 @@ describe("personal Chrome SPA navigation", () => {
         get: async () => ({ url: target }),
       } },
     });
+    loadNavigationTargetHelper(serviceWorker, context);
     const navigate = vm.runInContext(`(${serviceWorker.slice(source, end + 2)})`, context) as
       (input: unknown) => Promise<unknown>;
     await expect(navigate({ tabId: "personal:7", url: target }))
