@@ -26,6 +26,7 @@ import {
   type GitReceiptInventoryDiagnostic,
   type GitReceiptInventoryIdentityMismatch,
   type GitReceiptInventoryResult,
+  type GitReceiptPendingOperation,
   type GitReceiptOriginProbeResult,
   type MutationReceipt,
   type MutationReceiptIdentity,
@@ -251,8 +252,7 @@ const nodeFileOperations: MutationReceiptFileOperations = {
 export type MutationReceiptInventory =
   | { state: "absent"; count: 0 }
   | Extract<GitReceiptInventoryResult, { state: "blocked" }>
-  | { state: "ready"; layout: "legacy" | "external"; count: number; digest: string;
-      counts: Record<MutationReceipt["state"], number> };
+  | (Extract<GitReceiptInventoryResult, { state: "ready" }> & { digest: string });
 
 interface ReceiptSnapshotFile {
   name: string;
@@ -421,8 +421,8 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
   }
 
   /** Inspect the namespace without creating files, taking a lease or migrating. */
-  async inventory(): Promise<MutationReceiptInventory> {
-    return this.scanInventory();
+  async inventory({ includePendingOperations = false }: { includePendingOperations?: boolean } = {}): Promise<MutationReceiptInventory> {
+    return this.scanInventory(undefined, undefined, includePendingOperations);
   }
 
   /** Prepare a copy for an offline rehearsal. A live cutover still needs a writer fence. */
@@ -438,6 +438,7 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
   private async scanInventory(
     onLegacyMismatch?: (identity: MutationReceiptIdentity) => void,
     onSnapshot?: (snapshot: MutationReceiptSnapshot) => void,
+    includePendingOperations = false,
   ): Promise<MutationReceiptInventory> {
     try {
       const workspaceRoot = await realpath(path.resolve(this.workspaceRoot));
@@ -484,14 +485,16 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
         return { state: "absent", count: 0 };
       }
       const dir = mode === "external" ? external : legacy;
-      const scan = async (captureFiles = false): Promise<{
+      const scan = async (captureFiles = false, collectPendingOperations = false): Promise<{
         count: number; counts: Record<MutationReceipt["state"], number>; digest: string;
         files: ReceiptSnapshotFile[];
+        pendingByOperation?: GitReceiptPendingOperation[];
         mismatch?: MutationReceiptIdentity;
       }> => {
         const names = await inventoryNames(dir, mode === "external");
         const hashes: string[] = [];
         const files: ReceiptSnapshotFile[] = [];
+        const pending = collectPendingOperations ? new Map<MutationReceiptIdentity["operation"], GitReceiptPendingOperation>() : undefined;
         const counts = { reserved: 0, executing: 0, completed: 0, reconciliation_required: 0 };
         let budget = INVENTORY_MAX_TOTAL_BYTES;
         for (const name of names) {
@@ -519,18 +522,30 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
             });
           }
           counts[receipt.state]++;
+          if (pending && receipt.state !== "completed") {
+            const operation = receipt.identity.operation;
+            const operationCounts = pending.get(operation) ?? {
+              operation, reserved: 0, executing: 0, reconciliation_required: 0,
+            };
+            operationCounts[receipt.state]++;
+            pending.set(operation, operationCounts);
+          }
           hashes.push(name + ":" + createHash("sha256").update(content).digest("hex"));
           if (captureFiles) files.push({ name, content });
         }
         if (JSON.stringify(names) !== JSON.stringify(await inventoryNames(dir, mode === "external"))) {
           throw new ReceiptInventoryBlocked("snapshot_changed");
         }
-        return { count: names.length, counts, digest: receiptDigest(JSON.stringify([namespace, hashes])), files };
+        const pendingByOperation = pending && [...pending.values()].sort((a, b) => a.operation.localeCompare(b.operation));
+        return {
+          count: names.length, counts, digest: receiptDigest(JSON.stringify([namespace, hashes])), files,
+          ...(pendingByOperation === undefined ? {} : { pendingByOperation }),
+        };
       };
 
       const first = await scan();
       if (await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
-      const second = await scan(onSnapshot !== undefined);
+      const second = await scan(onSnapshot !== undefined, includePendingOperations);
       if (first.digest !== second.digest || await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
       if (second.mismatch) {
         if (!first.mismatch || !onLegacyMismatch) throw new ReceiptInventoryBlocked("snapshot_changed");
@@ -543,7 +558,10 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
       onSnapshot?.({
         workspaceId: this.options.workspaceId, layout: mode, namespace, digest: second.digest, files: second.files,
       });
-      return { state: "ready", layout: mode, count: second.count, counts: second.counts, digest: second.digest };
+      return {
+        state: "ready", layout: mode, count: second.count, counts: second.counts, digest: second.digest,
+        ...(second.pendingByOperation === undefined ? {} : { pendingByOperation: second.pendingByOperation }),
+      };
     } catch (error) {
       if (error instanceof ReceiptInventoryBlocked) {
         return {
