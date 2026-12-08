@@ -257,6 +257,30 @@ test("uploaded version accepts exactly one required secret in Cloudflare object 
   }
 });
 
+test("active release workflows verify canonical CI locally instead of relying on a provider status filter", async () => {
+  for (const [file, sha] of [
+    ["edge-cas-candidate-stage.yml", "EXPECTED_MAIN_SHA"],
+    ["edge-catalog-activate.yml", "EXPECTED_MAIN_SHA"],
+    ["edge-catalog-recover-prepare.yml", "EXPECTED_MAIN_SHA"],
+    ["release.yml", "SOURCE_COMMIT"],
+  ]) {
+    const source = await readFile(path.join(base, ".github/workflows", file), "utf8");
+    const parsed = YAML.parseDocument(source, { uniqueKeys: true });
+    assert.deepEqual(parsed.errors, [], file);
+    const steps = Object.values(parsed.toJS().jobs).flatMap(job => job.steps ?? []);
+    const guard = steps.find(step => step.run?.includes("gh run list") &&
+      step.run.includes("--workflow ci.yml") && step.run.includes("env." + sha));
+    assert.ok(guard, file);
+    assert.doesNotMatch(guard.run, /--status\s+success/u, file);
+    for (const condition of [
+      ".headSha == env." + sha, '.headBranch == "main"', '.event == "push"',
+      '.status == "completed"', '.conclusion == "success"',
+    ]) assert.ok(guard.run.includes(condition), file + ": " + condition);
+    assert.ok(guard.run.includes("CI_NOT_VERIFIED"), file);
+    assert.match(guard.run, /exit 1/u, file);
+  }
+});
+
 test("workflow stages ONE immutable version, no deploy, no secrets values, no DO calls", async () => {
   const workflow = await readFile(path.join(base, ".github/workflows/edge-cas-candidate-stage.yml"), "utf8");
   const parsed = YAML.parseDocument(workflow, { uniqueKeys: true });

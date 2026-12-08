@@ -56,7 +56,11 @@ function world(overrides: Partial<McpUpdatePort> = {}) {
   });
   let closed = false;
   let lastRequest = Promise.resolve();
-  closeWorlds.push(async () => { closed = true; await lastRequest; });
+  closeWorlds.push(async () => {
+    closed = true;
+    await lastRequest;
+    for (const updateId of new Set(requests.map(request => request.updateId))) await companion.settled(updateId);
+  });
   let runId = 100;
   const runs = new Map<string, number>();
   const port: McpUpdatePort = {
@@ -987,9 +991,20 @@ describe("the autonomous MCP update on the execution node", () => {
     const failed = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
     expect(failed).toMatchObject({ status: "failed", step: "windows_prepare", error: { code: "PREPARE_FAILED" } });
     fail = false;
+    const request = pending.port.requestCompanionUpdate;
+    let deliveredOldStatus = false;
+    pending.port.requestCompanionUpdate = (input) => {
+      if (input.attempt === 1 && !deliveredOldStatus) {
+        deliveredOldStatus = true;
+        updates.observeCompanionUpdate({ updateId: input.updateId, phase: "prepare", state: "failed", attempt: 0,
+          error: { code: "PREPARE_FAILED", message: "Delayed reply from the previous attempt" } });
+      }
+      request(input);
+    };
     await updates.resume(failed.updateId);
     const done = await updates.settled(failed.updateId);
     expect(done.status).toBe("succeeded");
+    expect(deliveredOldStatus).toBe(true);
     expect(pending.requests.at(-1)).toMatchObject({ attempt: 1 });
     expect(pending.windows.active).toBe("1.1.0-companion.4242");
 

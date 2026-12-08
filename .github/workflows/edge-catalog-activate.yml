@@ -70,10 +70,10 @@ jobs:
             [[ "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]]
           fi
           [[ "$(gh api repos/iFael/mcp-access-stack/git/ref/heads/main --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
-          ci_count="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow CI --branch main \
-            --commit "$EXPECTED_MAIN_SHA" --event push --status success --limit 20 \
-            --json headSha,status,conclusion --jq '[.[] | select(.headSha == env.EXPECTED_MAIN_SHA and .status == "completed" and .conclusion == "success")] | length')"
-          [[ "$ci_count" =~ ^[1-9][0-9]*$ ]]
+          ci_count="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
+            --commit "$EXPECTED_MAIN_SHA" --event push --limit 100 \
+            --json headSha,headBranch,event,status,conclusion --jq '[.[] | select(.headSha == env.EXPECTED_MAIN_SHA and .headBranch == "main" and .event == "push" and .status == "completed" and .conclusion == "success")] | length')"
+          [[ "$ci_count" =~ ^[1-9][0-9]*$ ]] || { echo "::error::CANONICAL_MAIN_CI_NOT_VERIFIED"; exit 1; }
 
           # Never reuse this operationId across multiple dispatches, even after failure.
           existing="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow edge-catalog-activate.yml \
