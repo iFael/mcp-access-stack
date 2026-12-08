@@ -51,8 +51,8 @@ import { PersonalBrowserTaskInbox } from "./personal-browser-task-inbox.js";
 // An explicit local development navigation grants only its exact web origin.
 // Do not classify arbitrary DNS names, link-local infrastructure or redirects
 // to another origin as local development authorization.
-function isExplicitLocalDevelopmentOrigin(url: string, requestedUrl?: string): boolean {
-  if (!requestedUrl) return false;
+function isExplicitLocalDevelopmentOrigin(url?: string, requestedUrl?: string): boolean {
+  if (!url || !requestedUrl) return false;
   try {
     const current = new URL(url);
     const requested = new URL(requestedUrl);
