@@ -14,8 +14,10 @@ export function loadCatalogRollout(value) {
       value.worker !== "mcp-access-stack" ||
       value.origin !== "https://mcp-access-stack.rafaeldamasio77.workers.dev" ||
       !REVISION.test(value.previousRevision ?? "") || !REVISION.test(value.targetRevision ?? "") ||
-      value.previousRevision === value.targetRevision ||
       (value.mode !== undefined && !["catalog", "code-only"].includes(value.mode)) ||
+      (value.mode === "code-only"
+        ? value.previousRevision !== value.targetRevision || value.previousToolCount !== value.targetToolCount
+        : value.previousRevision === value.targetRevision) ||
       !Number.isSafeInteger(value.previousToolCount) || value.previousToolCount < 1 ||
       !Number.isSafeInteger(value.targetToolCount) || value.targetToolCount < 1 ||
       !Array.isArray(value.requiredTools) || value.requiredTools.length < 1 ||

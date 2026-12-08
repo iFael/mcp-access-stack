@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createLocalAgentMcpUpdatePort, createLocalAgentReleasePort } from "../../../src/mcp-update/local-agent-port.js";
-import type { LocalAgent } from "../../../src/local-agent.js";
+import { LocalAgent } from "../../../src/local-agent.js";
 
 const TAG = "v1.1.0-beta.149-connector.1";
 const OLD_SHA = "9".repeat(40);
@@ -16,6 +16,39 @@ function portWithRefs(result: unknown, observed?: unknown[]) {
   } } as unknown as LocalAgent;
   return createLocalAgentMcpUpdatePort(() => agent, { requestCompanionUpdate: () => undefined });
 }
+
+describe("native update rollout mode preflight", () => {
+  const origin = "https://mcp-access-stack.rafaeldamasio77.workers.dev";
+  const previousRevision = "1".repeat(64);
+  const targetRevision = "2".repeat(64);
+  const catalog = { origin, previousRevision, targetRevision, previousToolCount: 148, targetToolCount: 148 };
+  async function read(rollout: unknown) {
+    const agent = {
+      getGitHubWorkflowApiClient: async () => ({
+        readRepositoryResource: async (_owner: string, _repo: string, _path: string[], options: { ref: string }) => {
+          expect(options.ref).toBe(OLD_SHA);
+          return { encoding: "base64", content: Buffer.from(JSON.stringify(rollout)).toString("base64") };
+        },
+      }),
+    } as unknown as LocalAgent;
+    return LocalAgent.prototype.readEdgeCatalogRollout.call(agent, OLD_SHA);
+  }
+  it("accepts catalog changes and code-only preservation of the same contract", async () => {
+    await expect(read({ ...catalog, mode: "catalog" })).resolves.toMatchObject({ previousRevision, targetRevision });
+    await expect(read({ ...catalog, mode: "code-only", previousRevision: targetRevision }))
+      .resolves.toMatchObject({ previousRevision: targetRevision, targetRevision });
+  });
+  it("rejects contradictory modes, equal-count schema changes, and invalid tool counts", async () => {
+    for (const rollout of [
+      { ...catalog, mode: "code-only" },
+      { ...catalog, mode: "catalog", previousRevision: targetRevision },
+      { ...catalog, mode: "code-only", previousRevision: targetRevision, previousToolCount: 147 },
+      { ...catalog, mode: "bypass" },
+      { ...catalog, previousToolCount: 0 },
+      { ...catalog, targetToolCount: 0 },
+    ]) await expect(read(rollout)).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+  });
+});
 
 describe("native update tag reference preflight", () => {
   it("selects an exact immutable ref and ignores longer prefix matches", async () => {
