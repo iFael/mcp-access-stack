@@ -147,7 +147,15 @@ describe("independent pending receipt inspection", () => {
     expect(remoteHostEnrollmentResultSchema.safeParse(result).success).toBe(true);
     expect(remoteHostEnrollmentResultSchema.safeParse({ workspaceId: request.workspaceId, operationId,
       status: "blocked", receiptDiagnostic: "snapshot_unavailable" }).success).toBe(true);
+    const deletion = (scope?: string) => ({ ...result, report: { ...report, pending: [{
+      ...report.pending[0], operation: "git_delete_branch", locator: { ...report.pending[0].locator, scope },
+    }] } });
+    for (const scope of ["local", "remote"]) {
+      expect(remoteHostEnrollmentResultSchema.safeParse(deletion(scope)).success).toBe(true);
+    }
     for (const bad of [
+      deletion(), deletion("unknown"),
+      { ...result, report: { ...report, pending: [{ ...report.pending[0], locator: { ...report.pending[0].locator, scope: "local" } }] } },
       { ...result, receiptDiagnostic: "snapshot_unavailable" },
       { workspaceId: request.workspaceId, operationId, status: "blocked", receiptDiagnostic: "arbitrary private error" },
       { ...result, status: "authorized" },

@@ -37,7 +37,7 @@ const locator = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("github_workflow"), workflow: z.enum(GITHUB_OPERATION_WORKFLOWS), operationId: z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u) }),
   z.strictObject({ kind: z.literal("git_root"), root: safeRoot }),
   z.strictObject({ kind: z.literal("git_worktree"), root: safeRoot, destination: safeRoot.refine(value => value !== ".") }),
-  z.strictObject({ kind: z.literal("git_branch"), root: safeRoot, branch: safeRef }),
+  z.strictObject({ kind: z.literal("git_branch"), root: safeRoot, branch: safeRef, scope: z.enum(["local", "remote"]).optional() }),
 ]);
 const count = z.number().int().nonnegative();
 export const pendingReceiptReportSchema = z.strictObject({
@@ -59,7 +59,9 @@ export const pendingReceiptReportSchema = z.strictObject({
   const valid = Object.values(counts).reduce((a, b) => a + b, 0) === report.count &&
     pending.length === report.count - counts.completed &&
     new Set(pending.map(item => item.slot)).size === pending.length &&
-    pending.every(item => item.slot <= report.count) &&
+    pending.every(item => item.slot <= report.count &&
+      (item.locator?.kind !== "git_branch" ||
+        (item.operation === "git_delete_branch" ? item.locator.scope !== undefined : item.locator.scope === undefined))) &&
     (["reserved", "executing", "reconciliation_required"] as const).every(state =>
       pending.filter(item => item.state === state).length === counts[state]);
   if (!valid) ctx.addIssue({ code: "custom", message: "Receipt report counts or slots do not match." });
