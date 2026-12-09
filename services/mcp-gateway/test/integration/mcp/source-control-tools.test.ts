@@ -96,6 +96,12 @@ class RecordingSourceControlExecutor {
 
   async syncBranch(input: any, context?: OperationContext) {
     this.record("syncBranch", input, context);
+    if (input.mode === "local") return this.result({
+      root: input.root ?? ".", mode: "local" as const, branch: input.branch,
+      previousBranch: input.expectedCurrentBranch, previousHeadSha: input.expectedCurrentHeadSha,
+      previousTargetHeadSha: input.expectedLocalSha, headSha: input.expectedLocalSha,
+      switched: input.expectedCurrentBranch !== input.branch, fastForwarded: false as const, alreadyUpToDate: true as const,
+    });
     return this.result({
       root: input.root ?? ".",
       remote: input.remote,
@@ -587,6 +593,25 @@ async function withConnectedServer(
 }
 
 describe("MCP typed source-control boundary", () => {
+  it("routes local checkout via the same typed tool and rejects mixed or incomplete inputs", async () => {
+    const executor = new RecordingSourceControlExecutor();
+    await withConnectedServer(executor, async (client) => {
+      const input = { workspaceId: "repo", root: "project", branch: "feature/local", mode: "local",
+        expectedCurrentBranch: "main", expectedCurrentHeadSha: shaA, expectedLocalSha: shaB };
+      const result = await client.callTool({ name: "git_sync_branch", arguments: input });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toEqual({ root: "project", mode: "local", branch: "feature/local",
+        previousBranch: "main", previousHeadSha: shaA, previousTargetHeadSha: shaB, headSha: shaB,
+        switched: true, fastForwarded: false, alreadyUpToDate: true });
+      expect(executor.calls[0]?.input).toEqual(input);
+      for (const invalid of [{ ...input, remote: "origin" }, { ...input, expectedLocalSha: undefined }]) {
+        const rejected = await client.callTool({ name: "git_sync_branch", arguments: invalid });
+        expect(rejected.isError).toBe(true);
+      }
+      expect(executor.calls).toHaveLength(1);
+    });
+  });
+
   it.each(cases.filter((candidate) => confirmableNames.has(candidate.name)))(
     "accepts a valid completed result for confirmable tool $name",
     async (testCase) => {

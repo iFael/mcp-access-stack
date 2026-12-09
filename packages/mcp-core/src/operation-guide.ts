@@ -210,6 +210,7 @@ const GUIDES: Record<OperationGuideTopic, GuideBody> = {
       "Typed Git and GitHub tools cover the whole change flow, from branch to integration; respect the authorized repository's governance and protected branches.",
     steps: [
       "Branch: read repository instructions and Central Memory; reconcile the required base (for example dev or main) and exact remote SHA, then git_create_branch and edit files with write_file or patch_files.",
+      "Resume an existing local branch without publishing: git_sync_branch mode=local with exact expectedCurrentBranch, expectedCurrentHeadSha and expectedLocalSha; omit remote fields and require a clean checkout.",
       "Commit: inspect_workspace_git to check the diff, git_stage_paths and git_commit (or git_commit_paths), then git_push_branch.",
       "Pull request: github_create_pull_request with the repository's required base, title and body (including an empty body where required). Follow its commit conventions.",
       "Checks: github_start_commit_checks_watch on the pushed head SHA. Follow the same watchId with github_wait_commit_checks_watch in bounded waits until terminal. Windows notices and automatic chat resumption are best-effort, not proof of completion.",

@@ -475,6 +475,26 @@ describe("source-control contracts", () => {
     ).toThrow();
   });
 
+  test("requires exact and mutually exclusive local checkout preconditions", () => {
+    const input = { workspaceId: "repo", branch: "feature/local", mode: "local",
+      expectedCurrentBranch: "main", expectedCurrentHeadSha: shaA, expectedLocalSha: shaB };
+    expect(gitSyncBranchInputSchema.parse(input)).toEqual(input);
+    for (const invalid of [
+      { ...input, mode: undefined }, { ...input, expectedCurrentBranch: undefined },
+      { ...input, expectedCurrentHeadSha: undefined }, { ...input, expectedLocalSha: undefined },
+      { ...input, remote: "origin" }, { ...input, expectedRemoteSha: shaB },
+      { ...input, force: true }, { ...input, rebase: true }, { ...input, branch: "-bad" },
+    ]) expect(gitSyncBranchInputSchema.safeParse(invalid).success).toBe(false);
+    const result = { root: ".", mode: "local", branch: input.branch, previousBranch: "main",
+      previousHeadSha: shaA, previousTargetHeadSha: shaB, headSha: shaB,
+      switched: true, fastForwarded: false, alreadyUpToDate: true };
+    expect(gitSyncBranchResultSchema.parse(result)).toEqual(result);
+    for (const invalid of [
+      { ...result, headSha: shaA }, { ...result, fastForwarded: true },
+      { ...result, remote: "origin" }, { ...result, switched: false },
+    ]) expect(gitSyncBranchResultSchema.safeParse(invalid).success).toBe(false);
+  });
+
   test("keeps push confirmation typed and forbids force/config/env escape hatches", () => {
     expect(gitPushBranchInputSchema.parse({
       workspaceId: "repo",

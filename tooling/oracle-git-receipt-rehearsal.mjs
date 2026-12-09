@@ -138,6 +138,10 @@ function evidenceLocator({ operation, targetResource }) {
     const match = /^(origin|local):refs\/heads\/(.+)$/u.exec(local[2] ?? "");
     if (match && safeRef(match[2])) return { kind: "git_branch", root, branch: match[2], scope: match[1] === "origin" ? "remote" : "local" };
   } else if (["git_push_branch", "git_sync_branch"].includes(operation)) {
+    if (operation === "git_sync_branch") {
+      const checkout = /^local:checkout:refs\/heads\/(.+)$/u.exec(local[2] ?? "");
+      if (checkout && safeRef(checkout[1])) return { kind: "git_root", root };
+    }
     const match = /^origin:refs\/heads\/(.+)$/u.exec(local[2] ?? "");
     if (match && safeRef(match[1])) return { kind: "git_branch", root, branch: match[1] };
   } else if (local[2] === undefined) {

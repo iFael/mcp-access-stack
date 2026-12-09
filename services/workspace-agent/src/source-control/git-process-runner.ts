@@ -420,7 +420,7 @@ export class HardenedGitProcessRunner implements GitProcessExecutor {
   }
 
   async switchBranch(cwd: string, branch: string, signal?: AbortSignal): Promise<void> {
-    await this.invokeSuccess(cwd, this.mutationArgs(["switch", "--no-overwrite-ignore", branch]), signal);
+    await this.invokeSuccess(cwd, this.mutationArgs(["switch", "--no-guess", "--no-overwrite-ignore", branch]), signal);
   }
 
   async fetchBranch(

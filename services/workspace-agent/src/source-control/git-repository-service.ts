@@ -854,6 +854,8 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     context?: OperationContext,
   ): Promise<GitSyncBranchResult> {
     const parsed = gitSyncBranchInputSchema.parse(input);
+    const local = "mode" in parsed;
+    const expectedTargetSha = local ? parsed.expectedLocalSha : parsed.expectedRemoteSha;
     const repository = await this.resolveRepository(
       parsed.workspaceId,
       parsed.root ?? ".",
@@ -892,29 +894,25 @@ export class GitRepositoryService implements GitRepositoryExecutor {
       );
     }
 
-    const fetchedSha = await this.runner.fetchBranch(
-      repository.repositoryRoot,
-      parsed.remote,
-      parsed.branch,
-      context?.signal,
-    );
-    if (fetchedSha !== parsed.expectedRemoteSha) {
-      throw new AppError(
-        "GIT_REMOTE_CHANGED",
-        "Git remote branch changed before synchronization.",
+    if (local) {
+      if (previousBranch !== parsed.expectedCurrentBranch ||
+          previousHeadSha !== parsed.expectedCurrentHeadSha ||
+          previousTargetHeadSha !== expectedTargetSha) {
+        throw new AppError("GIT_HEAD_MISMATCH", "Git local checkout preconditions changed.");
+      }
+    } else {
+      const fetchedSha = await this.runner.fetchBranch(
+        repository.repositoryRoot, parsed.remote, parsed.branch, context?.signal,
       );
-    }
-    const remoteSha = await this.runner.remoteBranchSha(
-      repository.repositoryRoot,
-      parsed.remote,
-      parsed.branch,
-      context?.signal,
-    );
-    if (remoteSha !== parsed.expectedRemoteSha) {
-      throw new AppError(
-        "GIT_REMOTE_CHANGED",
-        "Git remote branch changed during synchronization preflight.",
+      if (fetchedSha !== expectedTargetSha) {
+        throw new AppError("GIT_REMOTE_CHANGED", "Git remote branch changed before synchronization.");
+      }
+      const remoteSha = await this.runner.remoteBranchSha(
+        repository.repositoryRoot, parsed.remote, parsed.branch, context?.signal,
       );
+      if (remoteSha !== expectedTargetSha) {
+        throw new AppError("GIT_REMOTE_CHANGED", "Git remote branch changed during synchronization preflight.");
+      }
     }
 
     const recheckedTargetHeadSha = await this.runner.branchSha(
@@ -935,11 +933,11 @@ export class GitRepositoryService implements GitRepositoryExecutor {
       );
     }
     if (
-      previousTargetHeadSha !== parsed.expectedRemoteSha &&
+      previousTargetHeadSha !== expectedTargetSha &&
       !(await this.runner.mergeBaseIsAncestor(
         repository.repositoryRoot,
         previousTargetHeadSha,
-        parsed.expectedRemoteSha,
+        expectedTargetSha,
         context?.signal,
       ))
     ) {
@@ -950,10 +948,13 @@ export class GitRepositoryService implements GitRepositoryExecutor {
     }
 
     const switched = previousBranch !== parsed.branch;
-    const fastForwarded = previousTargetHeadSha !== parsed.expectedRemoteSha;
+    const fastForwarded = previousTargetHeadSha !== expectedTargetSha;
     if (switched || fastForwarded) {
       await this.runner.assertSyncCheckoutSafe(repository.repositoryRoot, previousHeadSha,
-        previousTargetHeadSha, parsed.expectedRemoteSha, context?.signal);
+        previousTargetHeadSha, expectedTargetSha, context?.signal);
+    }
+    if (!(await this.runner.repositoryIsClean(repository.repositoryRoot, context?.signal))) {
+      throw new AppError("GIT_INDEX_CHANGED", "Git repository changed before checkout.");
     }
     if (await this.runner.currentBranch(repository.repositoryRoot, context?.signal) !== previousBranch ||
         await this.runner.headSha(repository.repositoryRoot, context?.signal) !== previousHeadSha ||
@@ -991,10 +992,10 @@ export class GitRepositoryService implements GitRepositoryExecutor {
         );
       }
 
-      if (fastForwarded) {
+      if (!local && fastForwarded) {
         await this.runner.mergeFastForward(
           repository.repositoryRoot,
-          parsed.expectedRemoteSha,
+          expectedTargetSha,
           context?.signal,
         );
       }
@@ -1009,7 +1010,7 @@ export class GitRepositoryService implements GitRepositoryExecutor {
       );
       if (
         currentBranch !== parsed.branch ||
-        headSha !== parsed.expectedRemoteSha ||
+        headSha !== expectedTargetSha ||
         !(await this.runner.repositoryIsClean(repository.repositoryRoot, context?.signal))
       ) {
         throw new AppError(
@@ -1018,19 +1019,18 @@ export class GitRepositoryService implements GitRepositoryExecutor {
         );
       }
 
-      return {
+      const result = {
         root: repository.logicalRoot,
-        remote: parsed.remote,
         branch: parsed.branch,
         previousBranch,
         previousHeadSha,
         previousTargetHeadSha,
-        remoteSha,
         headSha,
         switched,
-        fastForwarded,
-        alreadyUpToDate: !fastForwarded,
       };
+      return local
+        ? { ...result, mode: "local", fastForwarded: false, alreadyUpToDate: true }
+        : { ...result, remote: parsed.remote, remoteSha: expectedTargetSha, fastForwarded, alreadyUpToDate: !fastForwarded };
     } catch (error) {
       if (
         error instanceof AppError &&

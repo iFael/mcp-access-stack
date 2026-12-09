@@ -1099,6 +1099,96 @@ describe("GitRepositoryService explicit stash", () => {
   });
 });
 
+describe("GitRepositoryService local checkout", () => {
+  async function prepareLocal() {
+    const { service, headSha: baseSha } = await setupRepository();
+    const root = fixture!.workspacePath;
+    git(root, ["checkout", "-b", "feature/local"]);
+    await writeWorkspaceFile(root, "local.txt", "local only\n");
+    git(root, ["add", "local.txt"]);
+    git(root, ["commit", "-m", "local change"]);
+    const targetSha = head();
+    git(root, ["checkout", "main"]);
+    const input = { workspaceId: "test", mode: "local" as const, branch: "feature/local",
+      expectedCurrentBranch: "main", expectedCurrentHeadSha: baseSha, expectedLocalSha: targetSha };
+    return { service, root, input, baseSha, targetSha };
+  }
+
+  it("switches to an unpublished branch without a remote and keeps both refs unchanged", async () => {
+    const { service, root, input, baseSha, targetSha } = await prepareLocal();
+    expect(git(root, ["remote"])).toBe("");
+    const result = await service.syncBranch(input);
+    expect(result).toEqual({ root: ".", mode: "local", branch: "feature/local", previousBranch: "main",
+      previousHeadSha: baseSha, previousTargetHeadSha: targetSha, headSha: targetSha,
+      switched: true, fastForwarded: false, alreadyUpToDate: true });
+    expect(currentBranch()).toBe("feature/local");
+    expect(await readFile(path.join(root, "local.txt"), "utf8")).toBe("local only\n");
+    await expect(service.syncBranch({ ...input, expectedCurrentBranch: "feature/local",
+      expectedCurrentHeadSha: targetSha })).resolves.toMatchObject({ switched: false });
+    await expect(service.syncBranch({ ...input, branch: "main", expectedCurrentBranch: "feature/local",
+      expectedCurrentHeadSha: targetSha, expectedLocalSha: baseSha })).resolves.toMatchObject({ headSha: baseSha });
+    expect(git(root, ["rev-parse", "feature/local"]).trim()).toBe(targetSha);
+    expect(currentBranch()).toBe("main");
+    expect(git(root, ["status", "--porcelain"])).toBe("");
+  });
+
+  it("rejects stale current branch, current SHA, target SHA and absent target", async () => {
+    const { service, root, input, baseSha, targetSha } = await prepareLocal();
+    for (const changed of [
+      { expectedCurrentBranch: "wrong" }, { expectedCurrentHeadSha: targetSha },
+      { expectedLocalSha: baseSha }, { branch: "missing" },
+    ]) await expect(service.syncBranch({ ...input, ...changed })).rejects.toThrow();
+    expect(currentBranch()).toBe("main");
+    expect(head()).toBe(baseSha);
+    expect(git(root, ["rev-parse", "feature/local"]).trim()).toBe(targetSha);
+  });
+
+  it.each(["untracked", "unstaged", "staged"] as const)("preserves %s changes", async (dirty) => {
+    const { service, root, input, baseSha } = await prepareLocal();
+    const file = dirty === "untracked" ? "private.txt" : "base.txt";
+    await writeWorkspaceFile(root, file, "preserve\n");
+    if (dirty === "staged") git(root, ["add", file]);
+    const before = git(root, ["status", "--porcelain"]);
+    await expect(service.syncBranch(input)).rejects.toMatchObject({ code: "GIT_MERGE_NOT_FAST_FORWARD" });
+    expect(head()).toBe(baseSha);
+    expect(currentBranch()).toBe("main");
+    expect(git(root, ["status", "--porcelain"])).toBe(before);
+    expect(await readFile(path.join(root, file), "utf8")).toBe("preserve\n");
+  });
+
+  it("does not take a branch checked out by another worktree", async () => {
+    const { service, root, input, baseSha, targetSha } = await prepareLocal();
+    const other = path.join(fixture!.basePath, "other-checkout");
+    git(root, ["worktree", "add", other, "feature/local"]);
+    await expect(service.syncBranch(input)).rejects.toThrow();
+    expect(currentBranch()).toBe("main");
+    expect(head()).toBe(baseSha);
+    expect(git(other, ["rev-parse", "HEAD"]).trim()).toBe(targetSha);
+  });
+
+  it("rejects ignored-file collision before checkout", async () => {
+    const { service } = await setupRepository();
+    const root = fixture!.workspacePath;
+    await writeWorkspaceFile(root, ".gitignore", "/cache/\n");
+    git(root, ["add", ".gitignore"]);
+    git(root, ["commit", "-m", "ignore cache"]);
+    const baseSha = head();
+    git(root, ["checkout", "-b", "feature/local"]);
+    await writeWorkspaceFile(root, "cache/private.txt", "tracked\n");
+    git(root, ["add", "-f", "cache/private.txt"]);
+    git(root, ["commit", "-m", "track cache"]);
+    const targetSha = head();
+    git(root, ["checkout", "main"]);
+    await writeWorkspaceFile(root, "cache/private.txt", "preserve\n");
+    await expect(service.syncBranch({ workspaceId: "test", mode: "local", branch: "feature/local",
+      expectedCurrentBranch: "main", expectedCurrentHeadSha: baseSha, expectedLocalSha: targetSha }))
+      .rejects.toMatchObject({ code: "GIT_INDEX_CHANGED" });
+    expect(currentBranch()).toBe("main");
+    expect(head()).toBe(baseSha);
+    expect(await readFile(path.join(root, "cache/private.txt"), "utf8")).toBe("preserve\n");
+  });
+});
+
 describe("GitRepositoryService sync", () => {
   async function addBareOriginForSync(): Promise<string> {
     const remoteRoot = path.join(fixture!.basePath, "sync-remote.git");
