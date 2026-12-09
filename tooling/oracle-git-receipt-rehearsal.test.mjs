@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { remoteHostEnrollmentResultSchema } from "@vs-code-gpt/shared";
 import { test } from "node:test";
 import { FileMutationReceiptStore } from "../services/workspace-agent/dist/source-control/file-mutation-receipt-store.js";
 import { rehearseOracleGitReceipts, inspectOraclePendingGitReceipts } from "./oracle-git-receipt-rehearsal.mjs";
@@ -43,6 +45,20 @@ async function fixture(t) {
   const options = { readApproval: async () => plan, hostName: () => plan.hostId, now: () => now, temporaryRoot };
   return { store, plan, options, git, temporaryRoot };
 }
+
+test("CLI emits a fail-closed JSON result through the installed release symlink", { skip: process.platform !== "linux" }, async t => {
+  const base = await mkdtemp(join(tmpdir(), "mcp-receipt-entrypoint-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const current = join(base, "current");
+  await symlink(fileURLToPath(new URL("..", import.meta.url)), current, "dir");
+  const entry = join(current, "tooling", "oracle-git-receipt-rehearsal.mjs");
+  for (const args of [["invalid-fixture"], ["--pending", "invalid-fixture"]]) {
+    const result = spawnSync(process.execPath, [entry, ...args], { encoding: "utf8", timeout: 15000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { status: "blocked", reason: "approval_unavailable" });
+  }
+});
 
 test("checks the enrolled Oracle source and restores a private SQLite copy without replaying an effect", async t => {
   const { store, options, temporaryRoot } = await fixture(t);
@@ -87,6 +103,10 @@ test("individual inspection requires a distinct purpose and returns only snapsho
   const scoped = { ...options, readApproval: async () => approval };
   const report = await inspectOraclePendingGitReceipts(operationId, scoped);
   assert.equal(report.status, "inspected");
+  const publicResult = remoteHostEnrollmentResultSchema.safeParse({
+    workspaceId: "mcp-access-stack-local-e3b4a051", operationId, status: "inspected", report,
+  });
+  assert.equal(publicResult.success, true, publicResult.error?.message);
   assert.deepEqual(report.scope, {
     source: "oracle", workspaceId, hostId: plan.hostId, ownerId: plan.ownerId,
     repositoryId: plan.repositoryId, materializationId: plan.materializationId,

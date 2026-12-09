@@ -2,7 +2,6 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync, backup } from "node:sqlite";
-import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { GITHUB_OPERATION_WORKFLOWS, parseMutationReceipt } from "@vs-code-gpt/shared";
 import { createOracleProtectedApprovalReader } from "../services/oracle-release-orchestrator/src/oracle-protected-approval-reader.ts";
@@ -215,7 +214,7 @@ export function inspectOraclePendingGitReceipts(operationId, options) {
   return withApprovedOracleSnapshot(operationId, options, pendingPurpose, describePendingReceipts);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (import.meta.main) {
   const pending = process.argv.length === 4 && process.argv[2] === "--pending";
   const result = process.platform === "linux" && (pending || process.argv.length === 3)
     ? await (pending ? inspectOraclePendingGitReceipts : rehearseOracleGitReceipts)(process.argv[pending ? 3 : 2], {
