@@ -116,7 +116,7 @@ test("individual inspection requires a distinct purpose and returns only snapsho
   assert.deepEqual(report.counts, before.counts);
   assert.equal(new Set(report.pending.map(row => row.slot)).size, 11);
   assert.deepEqual(await inspectOraclePendingGitReceipts(operationId, scoped), report);
-  assert.ok(report.pending.every(row => row.evidenceStatus === "not_evaluated"));
+  assert.ok(report.pending.every(row => row.evidenceStatus === "unknown" && row.evidenceReason === "evidence_missing" && row.replayProtection === "preserved"));
   assert.equal(report.pending.filter(row => row.locator?.kind === "github_pull" && row.locator.pullNumber === 123).length, 2);
   assert.ok(report.pending.every(row => row.locator?.pullNumber !== 456));
   assert.ok(report.pending.some(row => row.locator?.kind === "github_workflow" && row.locator.workflow === "release.yml"));

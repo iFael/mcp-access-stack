@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { parseMutationReceipt, reserveMutationReceipt } from "@vs-code-gpt/shared";
+import { isDeepStrictEqual } from "node:util";
+import {
+  parseMutationReceipt, reserveMutationReceipt, gitDeleteBranchCompletedResultSchema,
+  gitCreateBranchResultSchema, gitCreateWorktreeResultSchema, gitRemoveWorktreeResultSchema,
+  gitCommitResultSchema, gitStashPathsResultSchema, gitMergeBranchResultSchema, gitSyncBranchResultSchema,
+} from "@vs-code-gpt/shared";
 
 const APP_ID = 0x4d435042; // MCPB; never initialize an existing runtime database.
 const ALLOWED = {
@@ -165,6 +170,68 @@ export function openMigrationStaging(db) {
   return {importBatch,reconcile};
 }
 
+// Only an independently verified receipt for the complete original identity
+// can corroborate a terminal outcome. A native result may describe an
+// already-existing remote effect rather than this invocation's change.
+// Applied/not_applied describe the exact native receipt's verified target
+// outcome, not attribution of an external actor or permission to retry.
+// Evidence never authorizes replay or changes the production receipt.
+function assessTerminalOutcome(original, evidence) {
+  const unknown = evidenceReason => ({ evidenceStatus: "unknown", evidenceReason });
+  if (evidence === undefined) return unknown("evidence_missing");
+  if (!isDeepStrictEqual(evidence.identity, original.identity)) return unknown("identity_conflict");
+  if (evidence.state !== "completed") return unknown("evidence_pending");
+  const { operation, targetResource } = original.identity;
+  const schemas = {
+    git_create_branch: gitCreateBranchResultSchema,
+    git_create_worktree: gitCreateWorktreeResultSchema,
+    git_remove_worktree: gitRemoveWorktreeResultSchema,
+    git_delete_branch: gitDeleteBranchCompletedResultSchema,
+    git_commit: gitCommitResultSchema,
+    git_stash_paths: gitStashPathsResultSchema,
+    git_merge_branch: gitMergeBranchResultSchema,
+    git_sync_branch: gitSyncBranchResultSchema,
+  };
+  const parsed = Object.hasOwn(schemas, operation) ? schemas[operation].safeParse(evidence.result) : undefined;
+  if (!parsed?.success) return unknown("terminal_outcome_ambiguous");
+  const result = parsed.data;
+  const root = "git:" + original.identity.workspaceId + ":" + result.root;
+  let expectedTarget = root;
+  if (operation === "git_delete_branch") {
+    expectedTarget += ":" + (result.scope === "remote" ? "origin" : "local") + ":refs/heads/" + result.branch;
+  } else if (operation === "git_create_worktree" || operation === "git_remove_worktree") {
+    expectedTarget += ":" + result.destination;
+  } else if (operation === "git_sync_branch") {
+    expectedTarget += result.mode === "local" ? ":local:checkout:refs/heads/" + result.branch
+      : ":" + result.remote + ":refs/heads/" + result.branch;
+  }
+  if (targetResource !== expectedTarget) return unknown("terminal_outcome_ambiguous");
+  if (operation === "git_merge_branch" && result.headSha !== result.sourceHeadSha) {
+    return unknown("terminal_outcome_ambiguous");
+  }
+  if (operation === "git_sync_branch" && result.mode !== "local" &&
+      (result.headSha !== result.remoteSha ||
+        result.switched !== (result.previousBranch !== result.branch) ||
+        result.fastForwarded !== (result.previousTargetHeadSha !== result.headSha) ||
+        (!result.switched && result.previousHeadSha !== result.previousTargetHeadSha))) {
+    return unknown("terminal_outcome_ambiguous");
+  }
+  if (operation === "git_stash_paths" && result.previousStashSha === result.stashSha) {
+    return unknown("terminal_outcome_ambiguous");
+  }
+  const noTargetChange = (operation === "git_delete_branch" && result.alreadyAbsent) ||
+    (operation === "git_merge_branch" && result.previousHeadSha === result.headSha) ||
+    (operation === "git_sync_branch" && !result.switched && !result.fastForwarded);
+  return noTargetChange
+    ? { evidenceStatus: "not_applied", evidenceReason: "verified_no_target_change" }
+    : { evidenceStatus: "applied", evidenceReason: "verified_terminal_effect" };
+}
+
+// Repository names on GitHub are case-insensitive, branch names are not.
+function canonicalReceiptTarget(target) {
+  return target.replace(/^github:([^:]+):/u, (_, repository) => "github:" + repository.toLowerCase() + ":");
+}
+
 /**
  * Offline rehearsal for one independently verified source materialization.
  * The caller supplies a trusted binding and inventory manifest. This database
@@ -215,7 +282,7 @@ export function openGitReceiptStaging(db, binding, { readOnly = false } = {}) {
       previous = name;
       counts[receipt.state]++;
       hashes.push(name + ":" + hash(content));
-      visit(receipt);
+      visit(receipt, hashes.length);
     }
     if (hashes.length !== header.count || hash(JSON.stringify([header.namespace, hashes])) !== header.digest) {
       invalid("GIT_RECEIPT_MANIFEST_MISMATCH");
@@ -228,8 +295,8 @@ export function openGitReceiptStaging(db, binding, { readOnly = false } = {}) {
     return row;
   }
 
-  function inspect(manifest, visit = () => {}) {
-    const rows = table.listing.iterate();
+  function inspect(manifest, visit = () => {}, source = table, checkHeader = () => {}) {
+    const rows = source.listing.iterate();
     try {
       const first = rows.next().value;
       if (first?.key !== "") invalid("GIT_RECEIPT_MANIFEST_MISMATCH");
@@ -239,6 +306,7 @@ export function openGitReceiptStaging(db, binding, { readOnly = false } = {}) {
       catch { invalid("MIGRATION_STAGING_CORRUPT"); }
       const header = headerFor({ ...metadata, workspaceId }, manifest);
       if (payload !== JSON.stringify(header)) invalid("GIT_RECEIPT_MANIFEST_MISMATCH");
+      checkHeader(header);
       function* files() {
         for (const row of rows) {
           if (row.payload.length > Math.ceil(maxFileBytes / 3) * 4) invalid("MIGRATION_STAGING_CORRUPT");
@@ -272,14 +340,59 @@ export function openGitReceiptStaging(db, binding, { readOnly = false } = {}) {
     return { ...state, inserted: repeated === 0 ? header.count : 0, repeated: repeated === 0 ? 0 : header.count };
   }
 
+  // Optional corroboration is a separately obtained private snapshot whose
+  // manifest and host binding were authenticated by the trusted caller.
+  // It is not a public MCP input, user assertion or live Git observation.
+  // Check both complete snapshots before returning any sanitized assessment.
+  function assessPending(manifest, corroboration) {
+    const pending = new Map();
+    let sourceHeader;
+    inspect(manifest, (receipt, slot) => {
+      if (receipt.state === "completed") return;
+      const replay = reserveMutationReceipt(receipt, receipt.identity);
+      if (replay.disposition !== "reconciliation_required" || !isDeepStrictEqual(replay.receipt, receipt)) {
+        invalid("GIT_RECEIPT_REPLAY_VERIFICATION_FAILED");
+      }
+      pending.set(receipt.identity.idempotencyKey, { receipt, slot });
+    }, table, header => { sourceHeader = header; });
+
+    const evidence = new Map();
+    if (corroboration !== undefined) {
+      if (!corroboration?.db || corroboration.db === db) invalid("GIT_RECEIPT_INVALID_CORROBORATION");
+      const source = openStagingTable(corroboration.db, 0x4d435047, true);
+      inspect(corroboration.manifest, receipt => {
+        if (pending.has(receipt.identity.idempotencyKey)) evidence.set(receipt.identity.idempotencyKey, receipt);
+      }, source, header => {
+        if (header.namespace !== sourceHeader.namespace || header.layout !== sourceHeader.layout) {
+          invalid("GIT_RECEIPT_MANIFEST_MISMATCH");
+        }
+      });
+    }
+    return [...pending.values()].map(({ receipt, slot }) => ({
+      slot, operation: receipt.identity.operation, state: receipt.state,
+      ...assessTerminalOutcome(receipt, evidence.get(receipt.identity.idempotencyKey)),
+      replayProtection: "preserved",
+    }));
+  }
+
   function replay(identity, manifest) {
     let existing;
+    let pendingTarget = false;
     inspect(manifest, receipt => {
       if (identity?.idempotencyKey === receipt.identity.idempotencyKey) existing = receipt;
+      if (receipt.state !== "completed" && typeof identity?.targetResource === "string" &&
+          canonicalReceiptTarget(identity.targetResource) === canonicalReceiptTarget(receipt.identity.targetResource)) {
+        pendingTarget = true;
+      }
     });
-    if (!existing) invalid("GIT_RECEIPT_NOT_FOUND");
+    if (!existing) {
+      // A fresh key must not bypass an unresolved receipt on the same target.
+      // This offline reader never admits new effects, even on another target.
+      if (pendingTarget) invalid("GIT_RECEIPT_TARGET_RECONCILIATION_REQUIRED");
+      invalid("GIT_RECEIPT_NOT_FOUND");
+    }
     return reserveMutationReceipt(existing, identity);
   }
 
-  return { importSnapshot, verifySnapshot: manifest => inspect(manifest), replay };
+  return { importSnapshot, verifySnapshot: manifest => inspect(manifest), assessPending, replay };
 }
