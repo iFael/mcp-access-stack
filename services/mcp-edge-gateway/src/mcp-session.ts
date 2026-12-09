@@ -2000,7 +2000,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       return this.handleNativeCredentialEnrollment(request, body, principal, invocation.arguments);
     }
     if (invocation.name === "remote_host_enrollment" &&
-        ["inspect_receipt_rehearsal_approval", "authorize_receipt_rehearsal"].includes(String(invocation.arguments.action))) {
+        ["inspect_receipt_rehearsal_approval", "authorize_receipt_rehearsal", "inspect_receipt_reconciliation", "authorize_receipt_reconciliation"].includes(String(invocation.arguments.action))) {
       const { ownerId, repositoryId, materializationId } = invocation.arguments;
       if (principal.ownerScope !== "owner" || !principal.userId || principal.userId !== ownerId ||
           !parseAuthenticatedEdgePrincipal(principal) || typeof repositoryId !== "string" ||

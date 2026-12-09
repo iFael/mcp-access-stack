@@ -86,6 +86,82 @@ class Tests(unittest.TestCase):
                 self.assertEqual(subject.receipt_rehearsal_approval(req)["status"], "blocked")
                 self.assertEqual(approval.read_bytes(), before)
 
+    def test_pending_receipt_approval_is_separate_and_read_requires_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subject = enrollment.Enrollment(root)
+            subject.save({"operationId": enrollment.INVENTORY_ID, "target": "primary", "status": "active",
+                          "publicKey": key(b"x"), "peerKeySha256": hashlib.sha256(key(b"y").encode()).hexdigest()})
+            old = self.receipt_rehearsal_request()
+            grant = {**old, "phase": "issue_receipt_reconciliation_approval"}
+            inspect = {**old, "phase": "inspect_receipt_reconciliation_approval"}
+            read = {**old, "phase": "read_pending_receipt_reconciliation"}
+            self.assertEqual(enrollment.validate(grant), grant)
+            for bad in ({**read, "command": "id"}, {**grant, "target": "auxiliary"}, {**read, "purpose": "rehearsal"}):
+                with self.assertRaises(ValueError):
+                    enrollment.validate(bad)
+            with patch.object(enrollment, "REHEARSAL_APPROVALS", root / "old"), \
+                 patch.object(enrollment, "RECONCILIATION_APPROVALS", root / "new"), \
+                 patch.object(enrollment, "trusted_directory", side_effect=lambda path, create=False: path.mkdir(exist_ok=True) if create else None), \
+                 patch.object(enrollment, "trusted_bytes", side_effect=lambda path, limit=0: path.read_bytes()), \
+                 patch.object(enrollment.pwd, "getpwnam", return_value=SimpleNamespace(pw_gid=os.getgid())), \
+                 patch.object(enrollment.os, "fchown"), patch.object(enrollment.time, "time", return_value=1000) as now, \
+                 patch.object(enrollment, "inspect_pending_receipts", return_value={"status": "inspected", "scope": {
+                     "source": "oracle", "hostId": "mcp-access-stack", "workspaceId": "mcp-access-stack",
+                     "ownerId": "usr_" + ID, "repositoryId": "repo_" + ID, "materializationId": "mat_" + ID}}) as execute:
+                self.assertEqual(subject.receipt_rehearsal_approval(old)["status"], "authorized")
+                self.assertEqual(subject.receipt_rehearsal_approval(inspect)["status"], "not_found")
+                self.assertEqual(subject.read_pending_receipt_reconciliation(read)["status"], "not_found")
+                execute.assert_not_called()
+                self.assertEqual(subject.receipt_rehearsal_approval(grant)["status"], "authorized")
+                approval = root / "new" / (ID + ".json")
+                self.assertEqual(json.loads(approval.read_bytes())["purpose"], "pending-receipt-reconciliation")
+                self.assertEqual(stat.S_IMODE(approval.stat().st_mode), 0o640)
+                self.assertEqual(subject.read_pending_receipt_reconciliation({**read, "materializationId": "mat_" + OTHER})["status"], "operation_conflict")
+                execute.assert_not_called()
+                self.assertEqual(subject.read_pending_receipt_reconciliation(read)["status"], "inspected")
+                execute.assert_called_once()
+                execute.return_value = {"status": "blocked", "reason": "snapshot_unavailable"}
+                self.assertEqual(subject.read_pending_receipt_reconciliation(read)["receiptDiagnostic"], "snapshot_unavailable")
+                execute.return_value = {"status": "blocked", "reason": "private unexpected output"}
+                self.assertEqual(subject.read_pending_receipt_reconciliation(read)["receiptDiagnostic"], "report_invalid")
+                execute.side_effect = lambda _: (setattr(now, "return_value", 2800) or {"status": "inspected"})
+                self.assertEqual(subject.read_pending_receipt_reconciliation(read)["receiptDiagnostic"], "approval_unavailable")
+                execute.reset_mock()
+                self.assertEqual(subject.read_pending_receipt_reconciliation(read)["status"], "blocked")
+                execute.assert_not_called()
+
+    def test_pending_reader_uses_fixed_unprivileged_command_and_bounded_output(self):
+        account = SimpleNamespace(pw_uid=1234, pw_gid=1234, pw_dir="/var/lib/mcp-access-stack")
+        def child(args, **kwargs):
+            self.assertEqual(args, ["/opt/mcp-access-stack/node-v26.10.0-linux-x64/bin/node",
+                                    "/var/lib/mcp-access-stack/current/tooling/oracle-git-receipt-rehearsal.mjs",
+                                    "--pending", ID])
+            self.assertEqual(kwargs["user"], 1234)
+            self.assertEqual(kwargs["group"], 1234)
+            self.assertEqual(kwargs["extra_groups"], [])
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+            self.assertNotIn("NODE_OPTIONS", kwargs["env"])
+            kwargs["stdout"].write(b'{"status":"inspected"}')
+            return SimpleNamespace(returncode=0)
+        with patch.object(enrollment.pwd, "getpwnam", return_value=account), patch.object(enrollment.subprocess, "run", side_effect=child):
+            self.assertEqual(enrollment.inspect_pending_receipts(ID), {"status": "inspected"})
+        for payload, code, reason in (
+                (b'{"status":"blocked","reason":"snapshot_unavailable"}', 1, "snapshot_unavailable"),
+                (b'{"status":"blocked","reason":"private unexpected output"}', 1, "report_invalid"),
+                (b'not-json', 1, "report_invalid"),
+                (b'x' * enrollment.PENDING_REPORT_LIMIT, 0, "report_unavailable")):
+            def blocked_child(args, **kwargs):
+                kwargs["stdout"].write(payload)
+                return SimpleNamespace(returncode=code)
+            with patch.object(enrollment.pwd, "getpwnam", return_value=account), patch.object(enrollment.subprocess, "run", side_effect=blocked_child):
+                self.assertEqual(enrollment.inspect_pending_receipts(ID), {"status": "blocked", "reason": reason})
+        with patch.object(enrollment.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=0, pw_gid=0)), patch.object(enrollment.subprocess, "run") as child:
+            with self.assertRaises(ValueError):
+                enrollment.inspect_pending_receipts(ID)
+            child.assert_not_called()
+
     def test_exact_release_payloads_and_target(self):
         self.assertEqual(enrollment.validate(request()), request())
         for bad in ({**request(), "command": "id"}, {**request(), "path": "/tmp"},

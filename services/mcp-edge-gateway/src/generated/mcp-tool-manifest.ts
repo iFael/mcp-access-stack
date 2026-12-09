@@ -4744,7 +4744,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Owner-only independent Windows companion enrollment with fixed pinned artifacts and owner SSH identity. Inventory preserves its operation ID; auxiliary swap grant uses original ID f66b469e-efcc-4c7b-831a-7c1975c711f3 after OCI reconciliation. Credential actions inspect_credentials, authorize_credentials, bootstrap_credentials, status_credentials, diagnose_credentials, provision_credentials, status_credential_key and activate_credentials bind one primary-host synthetic qualification operation. diagnose_credentials is owner-consented read-only host preflight, returning fixed diagnostic codes without reading key contents; a pass does not establish systemd sandbox readiness or resolve a historical failure. The fixed Node ownership repair uses separate local consent via authorize_node_repair_credentials, one repair_node_credentials dispatch, and read-only status_node_repair_credentials with the same original credential operation ID. It verifies the official pinned distribution and exact existing tree, atomically exchanges it, and retains the old tree. Do not repeat an uncertain repair. Root generates the HMAC, Edge receives only an encrypted enrollment receipt through the authenticated companion, and activation requires a signed service probe. Install/start via oracle_credential_service_provision after key provisioning. For a private Oracle Git receipt rehearsal, inspect_receipt_rehearsal_approval checks the protected approval for the exact owner, repository and registered Oracle materialization. authorize_receipt_rehearsal requests separate Windows consent and publishes a 30-minute approval for that operation. Inspect the same ID after uncertainty. The approval neither invokes the rehearsal nor changes production write authority. Never supply secrets, keys, arbitrary commands, paths or targets; never redispatch uncertain mutations. Next: Inventory: authorize, prepare, activate auxiliary then primary. Swap: reconcile OCI before grant. Credentials: authorize, bootstrap, provision, install/start via oracle_credential_service_provision, activate.",
+    "description": "Owner-only independent Windows companion enrollment with fixed pinned artifacts and owner SSH identity. Inventory preserves its operation ID; auxiliary swap grant uses original ID f66b469e-efcc-4c7b-831a-7c1975c711f3 after OCI reconciliation. Credential actions inspect_credentials, authorize_credentials, bootstrap_credentials, status_credentials, diagnose_credentials, provision_credentials, status_credential_key and activate_credentials bind one primary-host synthetic qualification operation. diagnose_credentials is owner-consented read-only host preflight, returning fixed diagnostic codes without reading key contents; a pass does not establish systemd sandbox readiness or resolve a historical failure. The fixed Node ownership repair uses separate local consent via authorize_node_repair_credentials, one repair_node_credentials dispatch, and read-only status_node_repair_credentials with the same original credential operation ID. It verifies the official pinned distribution and exact existing tree, atomically exchanges it, and retains the old tree. Do not repeat an uncertain repair. Root generates the HMAC, Edge receives only an encrypted enrollment receipt through the authenticated companion, and activation requires a signed service probe. Install/start via oracle_credential_service_provision after key provisioning. For a private Oracle Git receipt rehearsal, inspect_receipt_rehearsal_approval checks the protected approval for the exact owner, repository and registered Oracle materialization. authorize_receipt_rehearsal requests separate Windows consent and publishes a 30-minute approval for that operation. Inspect the same ID after uncertainty. The approval neither invokes the rehearsal nor changes production write authority. For individual pending Git receipts, authorize_receipt_reconciliation obtains separate Windows consent and issues a purpose-bound 30-minute approval for that exact scope. inspect_receipt_reconciliation reads only sanitized snapshot-bound evidence locators as the unprivileged Oracle runtime user; an inspected report does not prove an effect or authorize replay, reconciliation writes or migration. Never supply secrets, keys, arbitrary commands, paths or targets; never redispatch uncertain mutations. Next: Inventory: authorize, prepare, activate auxiliary then primary. Swap: reconcile OCI before grant. Credentials: authorize, bootstrap, provision, install/start via oracle_credential_service_provision, activate.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -4777,7 +4777,9 @@ export const EDGE_MCP_TOOL_MANIFEST = [
             "status_credential_key",
             "activate_credentials",
             "inspect_receipt_rehearsal_approval",
-            "authorize_receipt_rehearsal"
+            "authorize_receipt_rehearsal",
+            "inspect_receipt_reconciliation",
+            "authorize_receipt_reconciliation"
           ],
           "type": "string"
         },
@@ -4863,6 +4865,336 @@ export const EDGE_MCP_TOOL_MANIFEST = [
           ],
           "type": "string"
         },
+        "receiptDiagnostic": {
+          "enum": [
+            "approval_unavailable",
+            "scope_unverified",
+            "snapshot_unavailable",
+            "verification_unavailable",
+            "report_invalid",
+            "report_unavailable"
+          ],
+          "type": "string"
+        },
+        "report": {
+          "additionalProperties": false,
+          "properties": {
+            "count": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "counts": {
+              "additionalProperties": false,
+              "properties": {
+                "completed": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "executing": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "reconciliation_required": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "reserved": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "completed",
+                "reserved",
+                "executing",
+                "reconciliation_required"
+              ],
+              "type": "object"
+            },
+            "pending": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "evidenceStatus": {
+                    "const": "not_evaluated",
+                    "type": "string"
+                  },
+                  "locator": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "github_pull",
+                            "type": "string"
+                          },
+                          "pullNumber": {
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "pullNumber"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "base": {
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$",
+                            "type": "string"
+                          },
+                          "head": {
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$",
+                            "type": "string"
+                          },
+                          "kind": {
+                            "const": "github_pull_create",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "head",
+                          "base"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "github_workflow",
+                            "type": "string"
+                          },
+                          "operationId": {
+                            "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+                            "type": "string"
+                          },
+                          "workflow": {
+                            "enum": [
+                              "edge-f09-guarded-rollout.yml",
+                              "release-tag-bootstrap.yml",
+                              "release.yml",
+                              "edge-cas-candidate-stage.yml",
+                              "edge-catalog-activate.yml",
+                              "edge-catalog-recover-prepare.yml",
+                              "companion-only-distribution.yml",
+                              "cloudflare-version-inventory.yml",
+                              "github-credential-qualification.yml"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "workflow",
+                          "operationId"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "git_root",
+                            "type": "string"
+                          },
+                          "root": {
+                            "maxLength": 211,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "root"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "destination": {
+                            "maxLength": 211,
+                            "type": "string"
+                          },
+                          "kind": {
+                            "const": "git_worktree",
+                            "type": "string"
+                          },
+                          "root": {
+                            "maxLength": 211,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "root",
+                          "destination"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "branch": {
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$",
+                            "type": "string"
+                          },
+                          "kind": {
+                            "const": "git_branch",
+                            "type": "string"
+                          },
+                          "root": {
+                            "maxLength": 211,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "root",
+                          "branch"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "operation": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "git_create_branch",
+                          "git_delete_branch",
+                          "git_create_worktree",
+                          "git_remove_worktree",
+                          "git_detach_worktree",
+                          "git_stash_paths",
+                          "git_stage_paths",
+                          "git_unstage_paths",
+                          "git_commit",
+                          "git_merge_branch",
+                          "git_sync_branch",
+                          "git_push_branch",
+                          "git_publish_tag",
+                          "github_get_repository",
+                          "github_get_commit_checks",
+                          "github_materialize_actions_artifact",
+                          "github_start_commit_checks_watch",
+                          "github_get_commit_checks_watches",
+                          "github_wait_commit_checks_watch",
+                          "github_workflow_operation",
+                          "github_rerun_failed_jobs",
+                          "github_create_repository",
+                          "github_get_pull_request",
+                          "github_create_pull_request",
+                          "github_close_pull_request",
+                          "github_mark_pull_request_ready",
+                          "github_merge_pull_request",
+                          "github_read",
+                          "github_issue_write"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "const": "oracle_release_advance",
+                        "type": "string"
+                      },
+                      {
+                        "const": "workspace_install_dependencies",
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "slot": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "state": {
+                    "enum": [
+                      "reserved",
+                      "executing",
+                      "reconciliation_required"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "slot",
+                  "operation",
+                  "state",
+                  "evidenceStatus"
+                ],
+                "type": "object"
+              },
+              "maxItems": 512,
+              "type": "array"
+            },
+            "scope": {
+              "additionalProperties": false,
+              "properties": {
+                "hostId": {
+                  "const": "mcp-access-stack",
+                  "type": "string"
+                },
+                "materializationId": {
+                  "pattern": "^mat_[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+                  "type": "string"
+                },
+                "ownerId": {
+                  "pattern": "^usr_[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+                  "type": "string"
+                },
+                "repositoryId": {
+                  "pattern": "^repo_[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+                  "type": "string"
+                },
+                "source": {
+                  "const": "oracle",
+                  "type": "string"
+                },
+                "workspaceId": {
+                  "const": "mcp-access-stack",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ownerId",
+                "repositoryId",
+                "materializationId",
+                "source",
+                "hostId",
+                "workspaceId"
+              ],
+              "type": "object"
+            },
+            "snapshotDigest": {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            "status": {
+              "const": "inspected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "scope",
+            "snapshotDigest",
+            "count",
+            "counts",
+            "pending"
+          ],
+          "type": "object"
+        },
         "status": {
           "enum": [
             "consent_required",
@@ -4878,7 +5210,8 @@ export const EDGE_MCP_TOOL_MANIFEST = [
             "busy",
             "operation_conflict",
             "outcome_unknown",
-            "unavailable"
+            "unavailable",
+            "inspected"
           ],
           "type": "string"
         },
@@ -34258,15 +34591,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "2d33d3802488bc1b854953700610c094b99ee1c244440a26d9fb1d7db7d24690",
-  "serverVersion": "0.4.0-catalog.c2d33d3802488.seff6645bb33d",
+  "contractRevision": "fa6fee193ec0661f055cf360e87428a16141c3489cc0e79df93fa9d185eff32a",
+  "serverVersion": "0.4.0-catalog.cfa6fee193ec0.seff6645bb33d",
   "toolCount": 149,
   "toolSetRevision": "eff6645bb33d21a050d79ad3a442500344cb979983e437a8a066c34ba4784643"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.c2d33d3802488.seff6645bb33d"
+  "version": "0.4.0-catalog.cfa6fee193ec0.seff6645bb33d"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack (MCP GPT - OFICIAL V3). At the start or resumption of MCP work, discover the MCP V3 tools through the host tool discovery mechanism if they are not already available; rediscover once if the namespace is missing. Before reporting MCP or workspace access unavailable, call list_workspaces or get_workspace_context for the known workspace. A missing preloaded tool is not evidence of an unavailable execution plane. Distinguish missing tool discovery, stale catalog, AGENT_UNAVAILABLE, and workspace authorization; report the actual error or that discovery found no callable MCP tool. Do not use unrelated tools as a fallback. Never require the user to ask for this initial verification again. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";
