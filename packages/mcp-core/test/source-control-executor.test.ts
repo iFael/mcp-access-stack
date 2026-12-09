@@ -94,6 +94,13 @@ describe("source-control executor ports", () => {
       },
       async syncBranch(input: GitSyncBranchInput) {
         calls.push("syncBranch");
+        if ("mode" in input) return {
+          root: input.root ?? ".", mode: "local" as const, branch: input.branch,
+          previousBranch: input.expectedCurrentBranch, previousHeadSha: input.expectedCurrentHeadSha,
+          previousTargetHeadSha: input.expectedLocalSha, headSha: input.expectedLocalSha,
+          switched: input.expectedCurrentBranch !== input.branch,
+          fastForwarded: false as const, alreadyUpToDate: true as const,
+        };
         return {
           root: input.root ?? ".",
           remote: input.remote,

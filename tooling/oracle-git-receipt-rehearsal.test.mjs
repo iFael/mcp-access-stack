@@ -78,6 +78,7 @@ test("individual inspection requires a distinct purpose and returns only snapsho
   await add("private-create-key", "github_create_pull_request", "github:iFael/mcp-access-stack:pulls:feat/fixture->main", "reconciliation_required");
   await add("private-delete-remote", "git_delete_branch", "git:mcp-access-stack:.:origin:refs/heads/feat/obsolete", "reconciliation_required");
   await add("private-delete-local", "git_delete_branch", "git:mcp-access-stack:.:local:refs/heads/feat/obsolete", "reconciliation_required");
+  await add("private-local-checkout", "git_sync_branch", "git:mcp-access-stack:.:local:checkout:refs/heads/feat/local", "reconciliation_required");
   const before = await store.inventory();
   assert.deepEqual(await inspectOraclePendingGitReceipts(operationId, options), {
     status: "blocked", reason: "approval_unavailable",
@@ -91,9 +92,9 @@ test("individual inspection requires a distinct purpose and returns only snapsho
     repositoryId: plan.repositoryId, materializationId: plan.materializationId,
   });
   assert.equal(report.snapshotDigest, before.digest);
-  assert.equal(report.pending.length, 10);
+  assert.equal(report.pending.length, 11);
   assert.deepEqual(report.counts, before.counts);
-  assert.equal(new Set(report.pending.map(row => row.slot)).size, 10);
+  assert.equal(new Set(report.pending.map(row => row.slot)).size, 11);
   assert.deepEqual(await inspectOraclePendingGitReceipts(operationId, scoped), report);
   assert.ok(report.pending.every(row => row.evidenceStatus === "not_evaluated"));
   assert.equal(report.pending.filter(row => row.locator?.kind === "github_pull" && row.locator.pullNumber === 123).length, 2);
@@ -103,6 +104,7 @@ test("individual inspection requires a distinct purpose and returns only snapsho
   assert.ok(report.pending.some(row => row.locator?.kind === "github_pull_create" && row.locator.head === "feat/fixture"));
   assert.ok(report.pending.some(row => row.locator?.kind === "git_branch" && row.locator.scope === "remote" && row.locator.branch === "feat/obsolete"));
   assert.ok(report.pending.some(row => row.locator?.kind === "git_branch" && row.locator.scope === "local" && row.locator.branch === "feat/obsolete"));
+  assert.ok(report.pending.some(row => row.operation === "git_sync_branch" && row.locator?.kind === "git_root" && row.locator.root === "."));
   const serialized = JSON.stringify(report);
   for (const privateValue of ["private-", "pending-fixture-idempotency", "another-owner", "another-repo", "../other", "origin/fixture", "canonicalArgumentsDigest", "idempotencyKey", plan.workspaceRoot, plan.stateRoot]) {
     assert.equal(serialized.includes(privateValue), false, privateValue);

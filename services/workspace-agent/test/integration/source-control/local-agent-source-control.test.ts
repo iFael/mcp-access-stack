@@ -149,7 +149,13 @@ function fakeGitExecutor(): GitRepositoryExecutor {
       sourceHeadSha: input.expectedSourceHeadSha.toLowerCase(),
       fastForwarded: true as const,
     })),
-    syncBranch: jest.fn<GitRepositoryExecutor["syncBranch"]>(async (input) => ({
+    syncBranch: jest.fn<GitRepositoryExecutor["syncBranch"]>(async (input) => "mode" in input ? ({
+      root: input.root ?? ".", mode: "local" as const, branch: input.branch,
+      previousBranch: input.expectedCurrentBranch, previousHeadSha: input.expectedCurrentHeadSha.toLowerCase(),
+      previousTargetHeadSha: input.expectedLocalSha.toLowerCase(), headSha: input.expectedLocalSha.toLowerCase(),
+      switched: input.expectedCurrentBranch !== input.branch,
+      fastForwarded: false as const, alreadyUpToDate: true as const,
+    }) : ({
       root: input.root ?? ".",
       remote: input.remote,
       branch: input.branch,
@@ -586,6 +592,20 @@ describe("LocalAgent typed source-control authorization", () => {
 });
 
 describe("LocalAgent direct authorization and mutation receipts", () => {
+  it("preserves the sync capability and replays local checkout receipts without a second mutation", async () => {
+    const input = { workspaceId: "test", mode: "local" as const, branch: "feature/local",
+      expectedCurrentBranch: "main", expectedCurrentHeadSha: SHA_A, expectedLocalSha: SHA_B };
+    const denied = await setupAgent({ capabilities: ["git.branch.write"], confirmationMode: "trusted-workspace" });
+    await expect(denied.agent.gitSyncBranch(input, { idempotencyKey: "local-checkout-denied" })).rejects.toMatchObject({ code: "SOURCE_CONTROL_CAPABILITY_DENIED" });
+    expect(denied.gitExecutor.syncBranch).not.toHaveBeenCalled();
+    const allowed = await setupAgent({ capabilities: ["git.merge.write"], confirmationMode: "trusted-workspace" });
+    const context = { idempotencyKey: "local-checkout-once" };
+    const result = await allowed.agent.gitSyncBranch(input, context);
+    expect(result).toMatchObject({ mode: "local", headSha: SHA_B, fastForwarded: false });
+    await expect(allowed.agent.gitSyncBranch(input, context)).resolves.toEqual(result);
+    expect(allowed.gitExecutor.syncBranch).toHaveBeenCalledTimes(1);
+  });
+
   it("requires the scope-specific capability and replays a completed deletion receipt", async () => {
     const input = { workspaceId: "test", scope: "remote", branch: "feature/obsolete", expectedBranchSha: SHA_A, baseBranch: "main", expectedBaseSha: SHA_B };
     const denied = await setupAgent({ capabilities: ["git.branch.write"], confirmationMode: "trusted-workspace" });

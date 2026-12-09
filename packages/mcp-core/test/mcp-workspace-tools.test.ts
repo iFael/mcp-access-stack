@@ -2067,6 +2067,10 @@ class MockSourceControlExecutor {
   }
   async syncBranch(input: any, context?: unknown) {
     this.record("syncBranch", input, context);
+    if (input.mode === "local") return { root: input.root ?? ".", mode: "local" as const,
+      branch: input.branch, previousBranch: input.expectedCurrentBranch, previousHeadSha: input.expectedCurrentHeadSha,
+      previousTargetHeadSha: input.expectedLocalSha, headSha: input.expectedLocalSha,
+      switched: input.expectedCurrentBranch !== input.branch, fastForwarded: false as const, alreadyUpToDate: true as const };
     return { root: input.root ?? ".", remote: input.remote, branch: input.branch, previousBranch: "feature/task7", previousHeadSha: sourceControlShaA, previousTargetHeadSha: sourceControlShaA, remoteSha: input.expectedRemoteSha, headSha: input.expectedRemoteSha, switched: true, fastForwarded: true, alreadyUpToDate: false };
   }
   async pushBranch(input: any, context?: unknown) {

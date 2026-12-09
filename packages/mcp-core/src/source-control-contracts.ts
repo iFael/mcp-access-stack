@@ -525,19 +525,28 @@ export const gitMergeBranchResultSchema = z
   .strict();
 export type GitMergeBranchResult = z.infer<typeof gitMergeBranchResultSchema>;
 
-export const gitSyncBranchInputSchema = z
-  .object({
+export const gitSyncBranchInputSchema = z.union([
+  z.object({
     workspaceId: workspaceIdSchema,
     root: rootSchema.optional(),
     branch: gitBranchSchema,
     remote: gitRemoteSchema,
     expectedRemoteSha: gitShaSchema,
-  })
-  .strict();
+  }).strict(),
+  z.object({
+    workspaceId: workspaceIdSchema,
+    root: rootSchema.optional(),
+    branch: gitBranchSchema,
+    mode: z.literal("local"),
+    expectedCurrentBranch: gitBranchSchema,
+    expectedCurrentHeadSha: gitShaSchema,
+    expectedLocalSha: gitShaSchema,
+  }).strict(),
+]);
 export type GitSyncBranchInput = z.input<typeof gitSyncBranchInputSchema>;
 
-export const gitSyncBranchResultSchema = z
-  .object({
+export const gitSyncBranchResultSchema = z.union([
+  z.object({
     root: rootSchema,
     remote: gitRemoteSchema,
     branch: gitBranchSchema,
@@ -549,12 +558,28 @@ export const gitSyncBranchResultSchema = z
     switched: z.boolean(),
     fastForwarded: z.boolean(),
     alreadyUpToDate: z.boolean(),
-  })
-  .strict()
-  .refine(
+  }).strict().refine(
     (value) => value.fastForwarded !== value.alreadyUpToDate,
     "Exactly one of fastForwarded/alreadyUpToDate must be true.",
-  );
+  ),
+  z.object({
+    root: rootSchema,
+    mode: z.literal("local"),
+    branch: gitBranchSchema,
+    previousBranch: gitBranchSchema,
+    previousHeadSha: gitShaSchema,
+    previousTargetHeadSha: gitShaSchema,
+    headSha: gitShaSchema,
+    switched: z.boolean(),
+    fastForwarded: z.literal(false),
+    alreadyUpToDate: z.literal(true),
+  }).strict().refine(
+    (value) => value.headSha === value.previousTargetHeadSha &&
+      value.switched === (value.branch !== value.previousBranch) &&
+      (value.switched || value.headSha === value.previousHeadSha),
+    "Local checkout must preserve the target ref and report the actual switch.",
+  ),
+]);
 export type GitSyncBranchResult = z.infer<typeof gitSyncBranchResultSchema>;
 
 export const gitPushBranchInputSchema = z

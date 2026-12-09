@@ -1684,11 +1684,12 @@ export class LocalAgent {
       context,
       async (workspace, parsed, activeContext, metadata) => {
         const root = parsed.root ?? ".";
+        const local = "mode" in parsed;
         const targetResource =
-          `${localGitRepositoryTarget(workspace.id, root)}:${parsed.remote}:refs/heads/${parsed.branch}`;
+          `${localGitRepositoryTarget(workspace.id, root)}:${local ? "local:checkout" : parsed.remote}:refs/heads/${parsed.branch}`;
         metadata.sourceControlCapability = "git.merge.write";
         metadata.targetResource = targetResource;
-        metadata.expectedSha = parsed.expectedRemoteSha;
+        metadata.expectedSha = local ? parsed.expectedLocalSha : parsed.expectedRemoteSha;
         return this.executeSourceControlMutation({
           workspace,
           operation: "git_sync_branch",
