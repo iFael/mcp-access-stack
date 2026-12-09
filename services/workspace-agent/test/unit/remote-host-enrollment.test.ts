@@ -129,6 +129,72 @@ describe("independent receipt rehearsal approval", () => {
   });
 });
 
+describe("independent pending receipt inspection", () => {
+  const request = {
+    workspaceId: "mcp-access-stack-local-e3b4a051", operationId,
+    ownerId: "usr_" + operationId, repositoryId: "repo_" + operationId, materializationId: "mat_" + operationId,
+  } as const;
+  const report = { status: "inspected", scope: {
+    source: "oracle", hostId: "mcp-access-stack", workspaceId: "mcp-access-stack",
+    ownerId: request.ownerId, repositoryId: request.repositoryId, materializationId: request.materializationId,
+  }, snapshotDigest: "a".repeat(64), count: 2, counts: {
+    completed: 1, reserved: 1, executing: 0, reconciliation_required: 0,
+  }, pending: [{ slot: 2, operation: "git_push_branch", state: "reserved", evidenceStatus: "not_evaluated",
+    locator: { kind: "git_branch", root: ".", branch: "feat/example" } }] } as const;
+
+  it("rejects report leakage, invalid slots and traversal", () => {
+    const result = { workspaceId: request.workspaceId, operationId, status: "inspected", report };
+    expect(remoteHostEnrollmentResultSchema.safeParse(result).success).toBe(true);
+    expect(remoteHostEnrollmentResultSchema.safeParse({ workspaceId: request.workspaceId, operationId,
+      status: "blocked", receiptDiagnostic: "snapshot_unavailable" }).success).toBe(true);
+    for (const bad of [
+      { ...result, receiptDiagnostic: "snapshot_unavailable" },
+      { workspaceId: request.workspaceId, operationId, status: "blocked", receiptDiagnostic: "arbitrary private error" },
+      { ...result, status: "authorized" },
+      { ...result, report: { ...report, pending: [{ ...report.pending[0], idempotencyKey: "never-return" }] } },
+      { ...result, report: { ...report, pending: [{ ...report.pending[0], slot: 3 }] } },
+      { ...result, report: { ...report, pending: [{ ...report.pending[0], locator: { kind: "git_branch", root: "../outside", branch: "main" } }] } },
+      { ...result, report: { ...report, counts: { ...report.counts, reserved: 0 } } },
+    ]) expect(remoteHostEnrollmentResultSchema.safeParse(bad).success).toBe(false);
+    for (const action of ["inspect_receipt_reconciliation", "authorize_receipt_reconciliation"]) {
+      expect(remoteHostEnrollmentInputSchema.safeParse({ ...request, action }).success).toBe(true);
+      expect(remoteHostEnrollmentInputSchema.safeParse({ ...request, action, repositoryId: undefined }).success).toBe(false);
+    }
+  });
+
+  it("never uses rehearsal consent for pending inspection, and reconciles lost grants without redispatch", async () => {
+    let granted = false;
+    let dispatched = false;
+    const authorize = jest.fn(async () => { dispatched = true; throw new Error("lost response"); });
+    const inspect = jest.fn(async (binding: { purpose?: string }) =>
+      binding.purpose === "pending-receipt-reconciliation" && !granted ? "not_found" as const : "authorized" as const);
+    const read = jest.fn(async () => remoteHostEnrollmentResultSchema.parse({
+      workspaceId: request.workspaceId, operationId, status: "inspected", report,
+    }));
+    const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
+      approval: async () => "70cf105c-8bfd-45af-9384-099203f03099",
+      approve: async () => "blocked" as const, reserve: async () => true,
+      request: async () => ({ status: "not_found" as const }),
+      inspectReceiptRehearsal: inspect, receiptRehearsalDispatched: async () => dispatched,
+      authorizeReceiptRehearsal: authorize, readPendingReceiptReport: read,
+    }) });
+    const call = (action: string) => service.execute(remoteHostEnrollmentInputSchema.parse({ ...request, action }));
+    expect((await call("inspect_receipt_rehearsal_approval")).status).toBe("authorized");
+    expect((await call("inspect_receipt_reconciliation")).status).toBe("not_found");
+    expect(read).not.toHaveBeenCalled();
+    expect(authorize).not.toHaveBeenCalled();
+    expect((await call("authorize_receipt_reconciliation")).status).toBe("outcome_unknown");
+    expect((await call("authorize_receipt_reconciliation")).status).toBe("outcome_unknown");
+    expect(authorize).toHaveBeenCalledTimes(1);
+    granted = true;
+    expect((await call("authorize_receipt_reconciliation")).status).toBe("authorized");
+    expect(read).not.toHaveBeenCalled();
+    expect((await call("inspect_receipt_reconciliation")).report).toEqual(report);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(inspect.mock.calls.some(([scope]) => scope.purpose === "pending-receipt-reconciliation")).toBe(true);
+  });
+});
+
 describe("independent swap grant", () => {
   const inventoryId = "70cf105c-8bfd-45af-9384-099203f03099";
   const swapId = "f66b469e-efcc-4c7b-831a-7c1975c711f3";

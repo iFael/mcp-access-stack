@@ -163,6 +163,12 @@ describe("McpSession Oracle receipt rehearsal approval", () => {
     expect(relay).not.toHaveBeenCalled();
     expect((await call(args))?.status).toBe(200);
     expect(relay).toHaveBeenCalledTimes(1);
+    for (const action of ["authorize_receipt_reconciliation", "inspect_receipt_reconciliation"]) {
+      expect(await errorText(await call({ ...args, action, ownerId: "usr_" + NEW_EPOCH }))).toContain("PERMISSION_DENIED");
+      expect(await errorText(await call({ ...args, action, materializationId: "mat_" + OLD_EPOCH }))).toContain("PERMISSION_DENIED");
+      expect((await call({ ...args, action }))?.status).toBe(200);
+    }
+    expect(relay).toHaveBeenCalledTimes(3);
   });
 });
 

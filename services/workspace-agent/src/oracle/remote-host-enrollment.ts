@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, open, readFile, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { receiptRehearsalApprovalScopeSchema, remoteHostEnrollmentInputSchema, remoteHostEnrollmentResultSchema, type RemoteHostEnrollmentInput, type RemoteHostEnrollmentResult } from "@vs-code-gpt/shared";
+import { pendingReceiptReportSchema, receiptRehearsalApprovalScopeSchema, remoteHostEnrollmentInputSchema, remoteHostEnrollmentResultSchema, type RemoteHostEnrollmentInput, type RemoteHostEnrollmentResult } from "@vs-code-gpt/shared";
 
 const HOSTS = { primary: "168.75.104.15", auxiliary: "163.176.102.65" } as const;
 type Target = keyof typeof HOSTS;
@@ -32,7 +32,7 @@ const CREDENTIAL_PINS = {
     "services/mcp-gateway/dist/credentials/qualification-runtime.js": "0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3",
 } as const;
 const PINS = {
-  [CAPSULE]: "9b4fb12874527b296ce3b3bdbabfd5bf1a23ef4824c22c6cdf5209f203b1383a",
+  [CAPSULE]: "99a485e5e7efa2578401c63d219df426aaaea2cbd02eb5d4f33dc9c8cf2a9c1b",
   "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "a75f23973ef5755a616f80f289f25d0ce463bb8c4e0e645e95abd27ac999559f",
   "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
   "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
@@ -65,7 +65,7 @@ async function regular(path: string): Promise<void> {
   const info = await lstat(path);
   if (!info.isFile() || info.isSymbolicLink()) throw new Error("untrusted_file");
 }
-async function run(executable: string, args: string[], payload: string, signal?: AbortSignal, timeoutMs = 45000): Promise<{ code: number | null; stdout: string }> {
+async function run(executable: string, args: string[], payload: string, signal?: AbortSignal, timeoutMs = 45000, maxOutputBytes = 4096): Promise<{ code: number | null; stdout: string }> {
   if (signal?.aborted) throw new Error("cancelled");
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, { shell: false, windowsHide: false, stdio: ["pipe", "pipe", "ignore"], signal });
@@ -73,7 +73,7 @@ async function run(executable: string, args: string[], payload: string, signal?:
     let failed = false;
     const timer = setTimeout(() => { failed = true; child.kill(); }, timeoutMs);
     child.stdout.on("data", (data: Buffer) => {
-      if (output.length + data.length > 4096) { failed = true; child.kill(); return; }
+      if (output.length + data.length > maxOutputBytes) { failed = true; child.kill(); return; }
       output = Buffer.concat([output, data]);
     });
     child.stdin.on("error", () => { failed = true; child.kill(); });
@@ -91,10 +91,14 @@ type ConsentStatus = "authorized" | "blocked" | "busy" | "operation_conflict" | 
 const operationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const pendingConsent = new Set<string>();
 
-type RehearsalBinding = ReturnType<typeof receiptRehearsalApprovalScopeSchema.parse> & { operationId: string };
-type RehearsalPhase = "inspect_receipt_rehearsal_approval" | "issue_receipt_rehearsal_approval";
+type RehearsalBinding = ReturnType<typeof receiptRehearsalApprovalScopeSchema.parse> & {
+  operationId: string;
+  purpose?: "pending-receipt-reconciliation";
+};
+type RehearsalPhase = "inspect_receipt_rehearsal_approval" | "issue_receipt_rehearsal_approval" |
+  "inspect_receipt_reconciliation_approval" | "issue_receipt_reconciliation_approval";
 type RehearsalStatus = Exclude<SwapGrantStatus, "granted"> | "authorized";
-type EnrollmentScope = "inventory" | "swap" | "credentials" | "node-repair" | `receipt-rehearsal-${string}`;
+type EnrollmentScope = "inventory" | "swap" | "credentials" | "node-repair" | `receipt-rehearsal-${string}` | `receipt-reconciliation-${string}`;
 
 // A durable binding is not a lock on the dialog. Publish complete markers
 // atomically; an interrupted write must never create a false approval.
@@ -164,6 +168,7 @@ export async function requestEnrollmentConsent(
 
 interface EnrollmentContext {
   inspectReceiptRehearsal?(binding: RehearsalBinding, signal?: AbortSignal): Promise<RehearsalStatus>;
+  readPendingReceiptReport?(binding: RehearsalBinding, signal?: AbortSignal): Promise<RemoteHostEnrollmentResult>;
   receiptRehearsalDispatched?(binding: RehearsalBinding): Promise<boolean>;
   authorizeReceiptRehearsal?(binding: RehearsalBinding, signal?: AbortSignal): Promise<RehearsalStatus | ConsentStatus>;
   approval(): Promise<string | undefined>;
@@ -222,21 +227,22 @@ async function prepareContext(): Promise<EnrollmentContext> {
   const swapMarkers = enrollmentMarkers(state, "swap");
   const credentialMarkers = enrollmentMarkers(state, "credentials");
   const nodeRepairMarkers = enrollmentMarkers(state, "node-repair");
-  async function exchange(target: Target, payload: string, signal?: AbortSignal, timeoutMs = 45000): Promise<string> {
+  async function exchange(target: Target, payload: string, signal?: AbortSignal, timeoutMs = 45000, maxOutputBytes = 4096): Promise<string> {
     if (Buffer.byteLength(payload) > 131072) throw new Error("payload_limit");
     const result = await run(ssh, ["-F", "NUL", "-T", "-o", "StrictHostKeyChecking=yes",
       "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
       "-o", "GlobalKnownHostsFile=NUL", "-o", 'UserKnownHostsFile="' + configPath + '"',
       "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ProxyCommand=none",
-      "-o", "ConnectTimeout=8", "-i", identity, "--", "ubuntu@" + HOSTS[target], command], capsule + payload, signal, timeoutMs);
+      "-o", "ConnectTimeout=8", "-i", identity, "--", "ubuntu@" + HOSTS[target], command], capsule + payload, signal, timeoutMs, maxOutputBytes);
     if (result.code !== 0) throw new Error("remote_outcome_unknown");
     return result.stdout;
   }
   const rehearsalScope = (binding: RehearsalBinding): EnrollmentScope =>
-    "receipt-rehearsal-" + digest(JSON.stringify(binding)) as EnrollmentScope;
+    ((binding.purpose === undefined ? "receipt-rehearsal-" : "receipt-reconciliation-") + digest(JSON.stringify(binding))) as EnrollmentScope;
   const rehearsalMarkers = (binding: RehearsalBinding) => enrollmentMarkers(state, rehearsalScope(binding));
   async function rehearsalRequest(phase: RehearsalPhase, binding: RehearsalBinding, signal?: AbortSignal): Promise<RehearsalStatus> {
-    const payload = JSON.stringify({ ...binding, target: "primary", phase });
+    const { purpose: _purpose, ...wireBinding } = binding;
+    const payload = JSON.stringify({ ...wireBinding, target: "primary", phase });
     const receipt = JSON.parse(await exchange("primary", payload, signal));
     if (!receipt || Object.keys(receipt).length !== 3 || receipt.operationId !== binding.operationId ||
         receipt.target !== "primary" ||
@@ -246,18 +252,39 @@ async function prepareContext(): Promise<EnrollmentContext> {
   }
 
   return {
-    inspectReceiptRehearsal: (binding, signal) => rehearsalRequest("inspect_receipt_rehearsal_approval", binding, signal),
+    inspectReceiptRehearsal: (binding, signal) => rehearsalRequest(binding.purpose === undefined ?
+      "inspect_receipt_rehearsal_approval" : "inspect_receipt_reconciliation_approval", binding, signal),
+    async readPendingReceiptReport(binding, signal) {
+      const { purpose, ...wireBinding } = binding;
+      if (purpose !== "pending-receipt-reconciliation") throw new Error("receipt_reconciliation_purpose");
+      const payload = JSON.stringify({ ...wireBinding, target: "primary", phase: "read_pending_receipt_reconciliation" });
+      const raw = JSON.parse(await exchange("primary", payload, signal, 100000, 70 * 1024));
+      if (!raw || raw.target !== "primary" || raw.operationId !== binding.operationId)
+        throw new Error("receipt_reconciliation_binding");
+      const { target: _target, ...receipt } = raw;
+      if (Object.keys(receipt).length !== (receipt.status === "inspected" || (receipt.status === "blocked" && receipt.receiptDiagnostic !== undefined) ? 3 : 2) ||
+          !["inspected", "blocked", "not_found", "busy", "operation_conflict", "outcome_unknown"].includes(receipt.status))
+        throw new Error("receipt_reconciliation_status");
+      const result = remoteHostEnrollmentResultSchema.parse({ ...receipt, workspaceId: "mcp-access-stack-local-e3b4a051" });
+      if (result.report) {
+        const scope = pendingReceiptReportSchema.parse(result.report).scope;
+        if (scope.ownerId !== binding.ownerId || scope.repositoryId !== binding.repositoryId ||
+            scope.materializationId !== binding.materializationId) throw new Error("receipt_reconciliation_scope");
+      }
+      return result;
+    },
     receiptRehearsalDispatched: async binding => (await rehearsalMarkers(binding).read("dispatch")) === binding.operationId,
     async authorizeReceiptRehearsal(binding, signal) {
       const consent = await requestEnrollmentConsent(state, binding.operationId, async () => {
-        const result = await run(broker, ["--mode", "approve-host-receipt-rehearsal", "--operation-id", binding.operationId], "", signal, 120000);
+        const mode = binding.purpose === undefined ? "approve-host-receipt-rehearsal" : "approve-host-receipt-reconciliation";
+        const result = await run(broker, ["--mode", mode, "--operation-id", binding.operationId], "", signal, 120000);
         return result.code;
       }, signal, rehearsalScope(binding));
       if (consent !== "authorized") return consent;
       const markers = rehearsalMarkers(binding);
       if (signal?.aborted || await markers.approval(120000) !== binding.operationId) return "blocked";
       if (!await markers.reserve("dispatch", binding.operationId)) return "outcome_unknown";
-      return rehearsalRequest("issue_receipt_rehearsal_approval", binding, signal);
+      return rehearsalRequest(binding.purpose === undefined ? "issue_receipt_rehearsal_approval" : "issue_receipt_reconciliation_approval", binding, signal);
     },
     credentialApproval: credentialMarkers.approval,
     credentialDispatched: () => credentialMarkers.read("dispatch"),
@@ -381,14 +408,20 @@ export class RemoteHostEnrollmentService {
       if (["provision_credentials", "status_credential_key", "activate_credentials"].includes(action)) return result("blocked");
       const ctx = await (this.deps.context ?? prepareContext)();
       const approved = await ctx.approval();
-      if (action === "inspect_receipt_rehearsal_approval" || action === "authorize_receipt_rehearsal") {
+      if (action === "inspect_receipt_rehearsal_approval" || action === "authorize_receipt_rehearsal" ||
+          action === "inspect_receipt_reconciliation" || action === "authorize_receipt_reconciliation") {
+        const pending = action === "inspect_receipt_reconciliation" || action === "authorize_receipt_reconciliation";
         if (approved !== INVENTORY_ID || !ctx.inspectReceiptRehearsal ||
-            !ctx.receiptRehearsalDispatched || !ctx.authorizeReceiptRehearsal) return result("blocked");
-        const scope = { operationId, ...receiptRehearsalApprovalScopeSchema.parse(input) };
+            !ctx.receiptRehearsalDispatched || !ctx.authorizeReceiptRehearsal ||
+            (pending && !ctx.readPendingReceiptReport)) return result("blocked");
+        const scope: RehearsalBinding = { operationId, ...receiptRehearsalApprovalScopeSchema.parse(input),
+          ...(pending ? { purpose: "pending-receipt-reconciliation" as const } : {}) };
         const observed = await ctx.inspectReceiptRehearsal(scope, signal);
+        if (action === "inspect_receipt_reconciliation" && observed === "authorized")
+          return await ctx.readPendingReceiptReport!(scope, signal);
         if (observed !== "not_found") return result(observed);
         if (await ctx.receiptRehearsalDispatched(scope)) return result("outcome_unknown");
-        if (action === "inspect_receipt_rehearsal_approval") return result(observed);
+        if (action === "inspect_receipt_rehearsal_approval" || action === "inspect_receipt_reconciliation") return result(observed);
         return result(await ctx.authorizeReceiptRehearsal(scope, signal));
       }
       if (action.endsWith("_credentials")) {

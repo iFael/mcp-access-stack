@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { mutationReceiptOperationSchema } from "./mutation-receipts.js";
+import { GITHUB_OPERATION_WORKFLOWS } from "./source-control-contracts.js";
 
 const binding = {
   workspaceId: z.literal("mcp-access-stack-local-e3b4a051"),
@@ -13,22 +15,72 @@ export const receiptRehearsalApprovalScopeSchema = z.object({
 
 export const remoteHostEnrollmentInputSchema = z.strictObject({
   ...binding,
-  action: z.enum(["inspect", "authorize", "prepare_primary", "prepare_auxiliary", "activate_auxiliary", "activate_primary", "status", "inspect_swap", "authorize_swap", "grant_swap", "status_swap", "inspect_credentials", "authorize_credentials", "bootstrap_credentials", "status_credentials", "diagnose_credentials", "authorize_node_repair_credentials", "repair_node_credentials", "status_node_repair_credentials", "provision_credentials", "status_credential_key", "activate_credentials", "inspect_receipt_rehearsal_approval", "authorize_receipt_rehearsal"]),
+  action: z.enum(["inspect", "authorize", "prepare_primary", "prepare_auxiliary", "activate_auxiliary", "activate_primary", "status", "inspect_swap", "authorize_swap", "grant_swap", "status_swap", "inspect_credentials", "authorize_credentials", "bootstrap_credentials", "status_credentials", "diagnose_credentials", "authorize_node_repair_credentials", "repair_node_credentials", "status_node_repair_credentials", "provision_credentials", "status_credential_key", "activate_credentials", "inspect_receipt_rehearsal_approval", "authorize_receipt_rehearsal", "inspect_receipt_reconciliation", "authorize_receipt_reconciliation"]),
   ...receiptRehearsalApprovalScopeSchema.partial().shape,
 }).superRefine((input, context) => {
-  const scoped = input.action === "inspect_receipt_rehearsal_approval" || input.action === "authorize_receipt_rehearsal";
+  const scoped = ["inspect_receipt_rehearsal_approval", "authorize_receipt_rehearsal", "inspect_receipt_reconciliation", "authorize_receipt_reconciliation"].includes(input.action);
   if (scoped ? !receiptRehearsalApprovalScopeSchema.safeParse(input).success
              : [input.ownerId, input.repositoryId, input.materializationId].some(value => value !== undefined)) {
-    context.addIssue({ code: "custom", message: "Receipt rehearsal approval requires exactly one owner, repository and materialization scope." });
+    context.addIssue({ code: "custom", message: "Receipt approval requires exactly one owner, repository and materialization scope." });
   }
 });
+// A report contains only the already-approved public evidence locators, not
+// receipt identities, arguments, results, paths outside the workspace or keys.
+const safeRef = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/u).refine(value =>
+  !value.includes("..") && !value.endsWith(".") &&
+  value.split("/").every(part => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock")));
+const safeRoot = z.string().max(211).refine(value => value === "." ||
+  (value.startsWith(".worktrees/") && safeRef.safeParse(value.slice(".worktrees/".length)).success));
+const locator = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("github_pull"), pullNumber: z.number().int().positive() }),
+  z.strictObject({ kind: z.literal("github_pull_create"), head: safeRef, base: safeRef }),
+  z.strictObject({ kind: z.literal("github_workflow"), workflow: z.enum(GITHUB_OPERATION_WORKFLOWS), operationId: z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u) }),
+  z.strictObject({ kind: z.literal("git_root"), root: safeRoot }),
+  z.strictObject({ kind: z.literal("git_worktree"), root: safeRoot, destination: safeRoot.refine(value => value !== ".") }),
+  z.strictObject({ kind: z.literal("git_branch"), root: safeRoot, branch: safeRef }),
+]);
+const count = z.number().int().nonnegative();
+export const pendingReceiptReportSchema = z.strictObject({
+  status: z.literal("inspected"),
+  scope: z.strictObject({
+    ...receiptRehearsalApprovalScopeSchema.shape,
+    source: z.literal("oracle"), hostId: z.literal("mcp-access-stack"), workspaceId: z.literal("mcp-access-stack"),
+  }),
+  snapshotDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+  count,
+  counts: z.strictObject({ completed: count, reserved: count, executing: count, reconciliation_required: count }),
+  pending: z.array(z.strictObject({
+    slot: z.number().int().positive(), operation: mutationReceiptOperationSchema,
+    state: z.enum(["reserved", "executing", "reconciliation_required"]),
+    evidenceStatus: z.literal("not_evaluated"), locator: locator.optional(),
+  })).max(512),
+}).superRefine((report, ctx) => {
+  const { counts, pending } = report;
+  const valid = Object.values(counts).reduce((a, b) => a + b, 0) === report.count &&
+    pending.length === report.count - counts.completed &&
+    new Set(pending.map(item => item.slot)).size === pending.length &&
+    pending.every(item => item.slot <= report.count) &&
+    (["reserved", "executing", "reconciliation_required"] as const).every(state =>
+      pending.filter(item => item.state === state).length === counts[state]);
+  if (!valid) ctx.addIssue({ code: "custom", message: "Receipt report counts or slots do not match." });
+});
+
 const hostState = z.enum(["not_found", "prepared", "active", "blocked", "busy", "operation_conflict", "outcome_unknown"]);
 export const remoteHostEnrollmentResultSchema = z.strictObject({
   ...binding,
-  status: z.enum(["consent_required", "authorized", "prepared", "active", "granted", "bootstrap_installed", "key_provisioned", "repaired", "not_found", "blocked", "busy", "operation_conflict", "outcome_unknown", "unavailable"]),
+  status: z.enum(["consent_required", "authorized", "prepared", "active", "granted", "bootstrap_installed", "key_provisioned", "repaired", "not_found", "blocked", "busy", "operation_conflict", "outcome_unknown", "unavailable", "inspected"]),
+  report: pendingReceiptReportSchema.optional(),
+  receiptDiagnostic: z.enum(["approval_unavailable", "scope_unverified", "snapshot_unavailable", "verification_unavailable", "report_invalid", "report_unavailable"]).optional(),
   diagnostic: z.enum(["runtime_untrusted", "node_untrusted", "node_version_directory_untrusted", "node_version_owner_untrusted", "node_bin_directory_untrusted", "node_bin_owner_untrusted", "node_link_directory_untrusted", "node_link_directory_owner_untrusted", "node_binary_untrusted", "node_binary_owner_untrusted", "node_link_untrusted", "config_untrusted", "owner_metadata_untrusted", "key_metadata_untrusted", "unit_untrusted", "host_preconditions_pass"]).optional(),
   primary: hostState.optional(),
   auxiliary: hostState.optional(),
+}).superRefine((result, ctx) => {
+  if (result.receiptDiagnostic !== undefined && result.status !== "blocked") {
+    ctx.addIssue({ code: "custom", message: "Only a blocked receipt inspection may contain a diagnostic." });
+  }
+  if ((result.status === "inspected") !== (result.report !== undefined)) {
+    ctx.addIssue({ code: "custom", message: "Only an inspected receipt result may contain a report." });
+  }
 });
 export type RemoteHostEnrollmentInput = z.infer<typeof remoteHostEnrollmentInputSchema>;
 export type RemoteHostEnrollmentResult = z.infer<typeof remoteHostEnrollmentResultSchema>;

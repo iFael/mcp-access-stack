@@ -5,7 +5,7 @@ import { DatabaseSync, backup } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { GITHUB_OPERATION_WORKFLOWS, parseMutationReceipt } from "@vs-code-gpt/shared";
-import { createOracleProtectedApprovalReader } from "../services/oracle-release-orchestrator/dist/oracle-host-approval-source.js";
+import { createOracleProtectedApprovalReader } from "../services/oracle-release-orchestrator/src/oracle-protected-approval-reader.ts";
 import { FileMutationReceiptStore } from "../services/workspace-agent/dist/source-control/file-mutation-receipt-store.js";
 import { HardenedGitProcessRunner } from "../services/workspace-agent/dist/source-control/git-process-runner.js";
 import { parseGitHubRepositoryOrigin } from "../services/workspace-agent/dist/source-control/github-http-client.js";
