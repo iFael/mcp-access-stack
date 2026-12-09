@@ -70,7 +70,7 @@ function testReplay(staging, snapshot, inventory) {
   return [...tested].sort();
 }
 
-async function verifyRestoredCopy(snapshot, inventory, scope, temporaryRoot) {
+async function withRestoredCopy(snapshot, inventory, scope, temporaryRoot, inspect) {
   const directory = await mkdtemp(join(temporaryRoot, "mcp-git-receipt-rehearsal-"));
   try {
     const filename = join(directory, "recovery.sqlite");
@@ -87,13 +87,22 @@ async function verifyRestoredCopy(snapshot, inventory, scope, temporaryRoot) {
       const staging = openGitReceiptStaging(restored, scope, { readOnly: true });
       const { count, counts } = staging.verifySnapshot(inventory);
       if (!isDeepStrictEqual(counts, inventory.counts)) throw new Error("GIT_RECEIPT_COUNTS_MISMATCH");
-      return { status: "verified", count, counts, testedStates: testReplay(staging, snapshot, inventory) };
+      return inspect(staging, count, counts);
     } finally {
       restored.close();
     }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+}
+
+async function verifyRestoredCopy(snapshot, inventory, scope, temporaryRoot) {
+  return withRestoredCopy(snapshot, inventory, scope, temporaryRoot, (staging, count, counts) => {
+    if (staging.assessPending(inventory).length !== count - counts.completed) {
+      throw new Error("GIT_RECEIPT_COUNTS_MISMATCH");
+    }
+    return { status: "verified", count, counts, testedStates: testReplay(staging, snapshot, inventory) };
+  });
 }
 
 function safeRef(value) {
@@ -149,21 +158,22 @@ function evidenceLocator({ operation, targetResource }) {
   return undefined;
 }
 
-function describePendingReceipts(snapshot, inventory, scope) {
-  const pending = [];
-  for (const [index, file] of snapshot.files.entries()) {
-    const receipt = parseMutationReceipt(JSON.parse(file.content.toString("utf8")));
-    if (receipt.state === "completed") continue;
-    const locator = evidenceLocator(receipt.identity);
-    pending.push({
-      slot: index + 1, operation: receipt.identity.operation, state: receipt.state,
-      evidenceStatus: "not_evaluated", ...(locator === undefined ? {} : { locator }),
+async function describePendingReceipts(snapshot, inventory, scope, temporaryRoot) {
+  return withRestoredCopy(snapshot, inventory, scope, temporaryRoot, (staging, count, counts) => {
+    // The live inspection has no independently authenticated historical
+    // corroboration source. Never substitute observations of current refs,
+    // PRs or absent history for exact evidence. All such receipts stay blocked.
+    const pending = staging.assessPending(inventory).map(row => {
+      const receipt = parseMutationReceipt(JSON.parse(snapshot.files[row.slot - 1].content.toString("utf8")));
+      if (receipt.state !== row.state || receipt.identity.operation !== row.operation) {
+        throw new Error("GIT_RECEIPT_REPLAY_VERIFICATION_FAILED");
+      }
+      const locator = evidenceLocator(receipt.identity);
+      return { ...row, ...(locator === undefined ? {} : { locator }) };
     });
-  }
-  if (pending.length !== inventory.count - inventory.counts.completed) {
-    throw new Error("GIT_RECEIPT_COUNTS_MISMATCH");
-  }
-  return { status: "inspected", scope, snapshotDigest: snapshot.digest, count: inventory.count, counts: inventory.counts, pending };
+    if (pending.length !== count - counts.completed) throw new Error("GIT_RECEIPT_COUNTS_MISMATCH");
+    return { status: "inspected", scope, snapshotDigest: snapshot.digest, count, counts, pending };
+  });
 }
 
 /** The callback sees receipt bytes only inside this protected host process. */
@@ -208,8 +218,8 @@ export function rehearseOracleGitReceipts(operationId, options) {
   return withApprovedOracleSnapshot(operationId, options, undefined, verifyRestoredCopy);
 }
 
-/** Read-only locator report. Slots are meaningful only with this snapshot digest.
- * No effect is executed or certified, and no receipt state is changed. */
+/** Read-only evidence and staged replay report, bound to the snapshot digest.
+ * No effect is executed, no production receipt state or writer is changed. */
 export function inspectOraclePendingGitReceipts(operationId, options) {
   return withApprovedOracleSnapshot(operationId, options, pendingPurpose, describePendingReceipts);
 }

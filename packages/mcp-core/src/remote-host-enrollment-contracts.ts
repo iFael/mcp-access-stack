@@ -52,7 +52,13 @@ export const pendingReceiptReportSchema = z.strictObject({
   pending: z.array(z.strictObject({
     slot: z.number().int().positive(), operation: mutationReceiptOperationSchema,
     state: z.enum(["reserved", "executing", "reconciliation_required"]),
-    evidenceStatus: z.literal("not_evaluated"), locator: locator.optional(),
+    evidenceStatus: z.enum(["not_evaluated", "applied", "not_applied", "unknown"]),
+    evidenceReason: z.enum(["verified_terminal_effect", "verified_no_target_change", "evidence_missing",
+      "identity_conflict", "evidence_pending", "terminal_outcome_ambiguous"]).optional(),
+    // Preserved means exact-key blocking verified in the restored private
+    // staging snapshot, not production write authority or cutover readiness.
+    replayProtection: z.literal("preserved").optional(),
+    locator: locator.optional(),
   })).max(512),
 }).superRefine((report, ctx) => {
   const { counts, pending } = report;
@@ -60,6 +66,13 @@ export const pendingReceiptReportSchema = z.strictObject({
     pending.length === report.count - counts.completed &&
     new Set(pending.map(item => item.slot)).size === pending.length &&
     pending.every(item => item.slot <= report.count &&
+      (item.evidenceStatus === "not_evaluated"
+        ? item.evidenceReason === undefined && item.replayProtection === undefined
+        : item.replayProtection === "preserved" &&
+          (item.evidenceStatus === "applied" ? item.evidenceReason === "verified_terminal_effect"
+            : item.evidenceStatus === "not_applied" ? item.evidenceReason === "verified_no_target_change"
+            : item.evidenceReason !== undefined && ["evidence_missing", "identity_conflict",
+              "evidence_pending", "terminal_outcome_ambiguous"].includes(item.evidenceReason))) &&
       (item.locator?.kind !== "git_branch" ||
         (item.operation === "git_delete_branch" ? item.locator.scope !== undefined : item.locator.scope === undefined))) &&
     (["reserved", "executing", "reconciliation_required"] as const).every(state =>

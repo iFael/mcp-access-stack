@@ -143,11 +143,162 @@ test("stages exact receipt bytes and proves offline replay after restoring SQLit
     assert.deepEqual(recovered.verifySnapshot(manifest), { ...manifest, counts: repeated.counts });
     assert.deepEqual(recovered.replay(completed.identity, manifest), { disposition: "replay_completed", receipt: completed });
     assert.deepEqual(recovered.replay(pending.identity, manifest), { disposition: "reconciliation_required", receipt: pending });
-    assert.throws(() => recovered.replay(receiptIdentity("absent"), manifest), /GIT_RECEIPT_NOT_FOUND/u);
+    assert.throws(() => recovered.replay(receiptIdentity("absent"), manifest), /GIT_RECEIPT_TARGET_RECONCILIATION_REQUIRED/u);
+    assert.throws(() => recovered.replay({ ...receiptIdentity("absent"), targetResource: "unrelated" }, manifest), /GIT_RECEIPT_NOT_FOUND/u);
     assert.throws(() => recovered.replay({ ...completed.identity, targetResource: "another-target" }, manifest), /idempotency/iu);
   } finally {
     restored.close();
   }
+});
+
+test("assesses every pending receipt without inferring an effect from a target match", t => {
+  const target = "git:fixture-workspace:.:local:refs/heads/obsolete";
+  const identity = key => ({ ...receiptIdentity(key), operation: "git_delete_branch", targetResource: target });
+  const pending = ["exact", "noop", "conflict", "missing", "ambiguous"].map(key => ({
+    identity: identity(key), state: "reconciliation_required",
+  }));
+  pending.push({ identity: identity("reserved"), state: "reserved" });
+  const snapshot = receiptSnapshot(pending);
+  const manifest = { count: pending.length, digest: snapshot.digest };
+  const db = memory(t);
+  const staging = openGitReceiptStaging(db, receiptScope);
+  staging.importSnapshot(snapshot, manifest);
+  const result = alreadyAbsent => ({
+    status: "completed", root: ".", scope: "local", branch: "obsolete",
+    expectedBranchSha: "a".repeat(40), baseBranch: "main", expectedBaseSha: "b".repeat(40), alreadyAbsent,
+  });
+  const proof = receiptSnapshot([
+    { identity: identity("exact"), state: "completed", result: result(false) },
+    { identity: identity("noop"), state: "completed", result: result(true) },
+    { identity: { ...identity("conflict"), canonicalArgumentsDigest: "2".repeat(64) }, state: "completed", result: result(false) },
+    { identity: identity("ambiguous"), state: "completed", result: { status: "completed" } },
+    { identity: identity("other-key"), state: "completed", result: result(false) },
+  ]);
+  const evidenceDb = memory(t);
+  const evidenceManifest = { count: proof.files.length, digest: proof.digest };
+  openGitReceiptStaging(evidenceDb, receiptScope).importSnapshot(proof, evidenceManifest);
+  const baseline = staging.assessPending(manifest);
+  assert.equal(baseline.length, pending.length);
+  assert.ok(baseline.every(row => row.evidenceStatus === "unknown" && row.evidenceReason === "evidence_missing" && row.replayProtection === "preserved"));
+  const assessed = staging.assessPending(manifest, { db: evidenceDb, manifest: evidenceManifest });
+  const byKey = key => assessed.find(row => row.slot === snapshot.files.findIndex(file => file.name === receiptHash(key) + ".json") + 1);
+  assert.equal(byKey("exact").evidenceStatus, "applied");
+  assert.equal(byKey("noop").evidenceStatus, "not_applied");
+  assert.equal(byKey("conflict").evidenceReason, "identity_conflict");
+  assert.equal(byKey("ambiguous").evidenceReason, "terminal_outcome_ambiguous");
+  assert.equal(byKey("missing").evidenceReason, "evidence_missing");
+  assert.equal(byKey("reserved").evidenceStatus, "unknown");
+  assert.ok(assessed.every(row => row.replayProtection === "preserved"));
+  assert.doesNotMatch(JSON.stringify(assessed), /idempotencyKey|canonicalArgumentsDigest|obsolete|other-key/u);
+  for (const receipt of pending) {
+    assert.deepEqual(staging.replay(receipt.identity, manifest), { disposition: "reconciliation_required", receipt });
+  }
+  assert.throws(() => staging.replay(identity("new-key"), manifest), /GIT_RECEIPT_TARGET_RECONCILIATION_REQUIRED/u);
+  assert.throws(() => staging.assessPending(manifest, { db: evidenceDb, manifest: { ...evidenceManifest, digest: "0".repeat(64) } }), /GIT_RECEIPT_MANIFEST_MISMATCH/u);
+  const otherDb = memory(t);
+  openGitReceiptStaging(otherDb, { ...receiptScope, ownerId: "other-owner" }).importSnapshot(proof, evidenceManifest);
+  assert.throws(() => staging.assessPending(manifest, { db: otherDb, manifest: evidenceManifest }), /GIT_RECEIPT_MANIFEST_MISMATCH/u);
+  assert.deepEqual(staging.verifySnapshot(manifest).counts, { reserved: 1, executing: 0, completed: 0, reconciliation_required: 5 });
+});
+
+test("uses native result contracts and leaves ambiguous terminal outcomes unresolved", t => {
+  const a = "a".repeat(40), b = "b".repeat(40);
+  const root = "git:" + receiptScope.workspaceId + ":.";
+  const target = root + ":.worktrees/fixture";
+  const ref = root + ":origin:refs/heads/main";
+  const checkout = root + ":local:checkout:refs/heads/main";
+  const sync = { root: ".", remote: "origin", branch: "main", previousBranch: "main",
+    previousHeadSha: a, previousTargetHeadSha: a, headSha: b, remoteSha: b,
+    switched: false, fastForwarded: true, alreadyUpToDate: false };
+  const merge = { root: ".", branch: "main", previousHeadSha: a, headSha: b,
+    sourceHeadSha: b, fastForwarded: true };
+  const cases = [
+    ["git_create_branch", root, { root: ".", branch: "fixture", headSha: a }, "applied"],
+    ["git_create_worktree", target, { root: ".", destination: ".worktrees/fixture", previousHeadSha: a, headSha: b, detached: true, created: true }, "applied"],
+    ["git_remove_worktree", target, { root: ".", destination: ".worktrees/fixture", sourceHeadSha: a, removedWorktreeHeadSha: b, removed: true }, "applied"],
+    ["git_commit", root, { root: ".", branch: "fixture", commitSha: b }, "applied"],
+    ["git_stash_paths", root, { root: ".", branch: "fixture", headSha: a, previousStashSha: a, stashSha: b, paths: ["file.txt"] }, "applied"],
+    ["git_stash_paths", root, { root: ".", branch: "fixture", headSha: a, previousStashSha: b, stashSha: b, paths: ["file.txt"] }, "unknown"],
+    ["git_merge_branch", root, merge, "applied"],
+    ["git_merge_branch", root, { ...merge, previousHeadSha: b }, "not_applied"],
+    ["git_merge_branch", root, { ...merge, sourceHeadSha: a }, "unknown"],
+    ["git_sync_branch", ref, sync, "applied"],
+    ["git_sync_branch", ref, { ...sync, previousHeadSha: b, previousTargetHeadSha: b, fastForwarded: false, alreadyUpToDate: true }, "not_applied"],
+    ["git_sync_branch", ref, { ...sync, fastForwarded: false, alreadyUpToDate: true }, "unknown"],
+    ["git_sync_branch", checkout, { root: ".", mode: "local", branch: "main", previousBranch: "fixture",
+      previousHeadSha: a, previousTargetHeadSha: b, headSha: b, switched: true, fastForwarded: false, alreadyUpToDate: true }, "applied"],
+    ["git_create_worktree", target + "-other", { root: ".", destination: ".worktrees/fixture", previousHeadSha: a, headSha: b, detached: true, created: true }, "unknown"],
+    ["git_push_branch", ref, { status: "completed", root: ".", remote: "origin", branch: "main", localSha: b, remoteSha: b }, "unknown"],
+    ["github_merge_pull_request", "github:iFael/mcp-access-stack:pull/123", { status: "completed", number: 123, merged: true, mergeSha: b }, "unknown"],
+    ["github_workflow_operation", "github:iFael/mcp-access-stack:workflow/release.yml:operation/aa9d1ae1-ad3a-4bc1-8118-be0101d5a021", { status: "submitted", operationId: "aa9d1ae1-ad3a-4bc1-8118-be0101d5a021" }, "unknown"],
+  ];
+  const rows = cases.map(([operation, targetResource], index) => ({
+    identity: { ...receiptIdentity("case-" + index), operation, targetResource }, state: "reconciliation_required",
+  }));
+  const source = receiptSnapshot(rows);
+  const evidence = receiptSnapshot(rows.map((row, index) => ({ ...row, state: "completed", result: cases[index][2] })));
+  const manifest = { count: rows.length, digest: source.digest };
+  const evidenceManifest = { count: rows.length, digest: evidence.digest };
+  const sourceDb = memory(t), evidenceDb = memory(t);
+  const staging = openGitReceiptStaging(sourceDb, receiptScope);
+  staging.importSnapshot(source, manifest);
+  openGitReceiptStaging(evidenceDb, receiptScope).importSnapshot(evidence, evidenceManifest);
+  const report = staging.assessPending(manifest, { db: evidenceDb, manifest: evidenceManifest });
+  for (const [index, row] of rows.entries()) {
+    const slot = source.files.findIndex(file => file.name === receiptHash(row.identity.idempotencyKey) + ".json") + 1;
+    assert.equal(report.find(item => item.slot === slot).evidenceStatus, cases[index][3], "case " + index);
+  }
+  assert.throws(() => staging.replay({ ...rows[15].identity, targetResource: "github:ifael/mcp-access-stack:pull/123", idempotencyKey: "fresh-key" }, manifest),
+    /GIT_RECEIPT_TARGET_RECONCILIATION_REQUIRED/u);
+  assert.throws(() => staging.assessPending(manifest, { db: sourceDb, manifest }), /GIT_RECEIPT_INVALID_CORROBORATION/u);
+  evidenceDb.prepare("UPDATE migration_shadow SET payload=? WHERE key<>''").run("corrupt");
+  assert.throws(() => staging.assessPending(manifest, { db: evidenceDb, manifest: evidenceManifest }), /MIGRATION_STAGING_CORRUPT/u);
+});
+
+test("preserves the entire pending population at the observed Oracle inventory scale", t => {
+  const rows = Array.from({ length: 3967 }, (_, index) => {
+    const identity = receiptIdentity("scale-fixture-" + index);
+    return index < 3880 ? { identity, state: "completed", result: { remoteSha: "a".repeat(40) } }
+      : { identity, state: index === 3880 ? "reserved" : "reconciliation_required" };
+  });
+  const snapshot = receiptSnapshot(rows);
+  const manifest = { count: rows.length, digest: snapshot.digest };
+  const staging = openGitReceiptStaging(memory(t), receiptScope);
+  const imported = staging.importSnapshot(snapshot, manifest);
+  assert.deepEqual(imported.counts, { completed: 3880, reserved: 1, executing: 0, reconciliation_required: 86 });
+  const report = staging.assessPending(manifest);
+  assert.equal(report.length, 87);
+  assert.equal(new Set(report.map(row => row.slot)).size, 87);
+  assert.ok(report.every(row => row.evidenceStatus === "unknown" && row.replayProtection === "preserved"));
+  assert.equal(report.filter(row => row.state === "reserved").length, 1);
+  assert.doesNotMatch(JSON.stringify(report), /scale-fixture-|idempotencyKey|canonicalArgumentsDigest/u);
+  assert.deepEqual(staging.verifySnapshot(manifest).counts, imported.counts);
+});
+
+test("all pending identities survive restore and changed manifest or corruption fails closed", async t => {
+  const rows = ["reserved", "executing", "reconciliation_required", "reconciliation_required"].map((state, index) => ({
+    identity: receiptIdentity("preserve-" + index), state,
+  }));
+  const snapshot = receiptSnapshot(rows);
+  const manifest = { count: rows.length, digest: snapshot.digest };
+  const db = memory(t);
+  const staging = openGitReceiptStaging(db, receiptScope);
+  staging.importSnapshot(snapshot, manifest);
+  const before = staging.assessPending(manifest);
+  const directory = mkdtempSync(join(tmpdir(), "mcp-pending-restore-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const filename = join(directory, "copy.sqlite");
+  await backup(db, filename);
+  const restored = new DatabaseSync(filename, { readOnly: true });
+  try {
+    const copy = openGitReceiptStaging(restored, receiptScope, { readOnly: true });
+    assert.deepEqual(copy.assessPending(manifest), before);
+    for (const receipt of rows) assert.equal(copy.replay(receipt.identity, manifest).disposition, "reconciliation_required");
+    assert.throws(() => copy.replay(receiptIdentity("fresh"), manifest), /GIT_RECEIPT_TARGET_RECONCILIATION_REQUIRED/u);
+    assert.throws(() => copy.assessPending({ ...manifest, count: 3 }), /GIT_RECEIPT_MANIFEST_MISMATCH/u);
+  } finally { restored.close(); }
+  db.prepare("UPDATE migration_shadow SET payload=? WHERE key<>''").run("corrupted");
+  assert.throws(() => staging.assessPending(manifest), /MIGRATION_STAGING_CORRUPT/u);
 });
 
 test("imports the file store snapshot without mutating it or repeating its Git effect", async t => {

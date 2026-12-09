@@ -153,7 +153,19 @@ describe("independent pending receipt inspection", () => {
     for (const scope of ["local", "remote"]) {
       expect(remoteHostEnrollmentResultSchema.safeParse(deletion(scope)).success).toBe(true);
     }
+    const assessment = (evidenceStatus: string, evidenceReason?: string, replayProtection?: string) => ({
+      ...result, report: { ...report, pending: [{ ...report.pending[0], evidenceStatus, evidenceReason, replayProtection }] },
+    });
+    for (const valid of [
+      assessment("unknown", "evidence_missing", "preserved"),
+      assessment("unknown", "identity_conflict", "preserved"),
+      assessment("applied", "verified_terminal_effect", "preserved"),
+      assessment("not_applied", "verified_no_target_change", "preserved"),
+    ]) expect(remoteHostEnrollmentResultSchema.safeParse(valid).success).toBe(true);
     for (const bad of [
+      assessment("unknown"), assessment("applied", "evidence_missing", "preserved"),
+      assessment("not_applied", "verified_no_target_change"), assessment("unknown", "verified_terminal_effect", "preserved"),
+      assessment("not_evaluated", "evidence_missing", "preserved"),
       deletion(), deletion("unknown"),
       { ...result, report: { ...report, pending: [{ ...report.pending[0], locator: { ...report.pending[0].locator, scope: "local" } }] } },
       { ...result, receiptDiagnostic: "snapshot_unavailable" },
