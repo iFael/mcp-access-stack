@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import socket
 import stat
 import subprocess
@@ -48,6 +49,10 @@ INVENTORY_ID = "70cf105c-8bfd-45af-9384-099203f03099"
 CONFIG = Path("/etc/mcp-access-stack/remote-host-admin")
 REHEARSAL_APPROVALS = CONFIG.parent / "git-receipt-rehearsal"
 REHEARSAL_PHASES = ("inspect_receipt_rehearsal_approval", "issue_receipt_rehearsal_approval")
+RECONCILIATION_APPROVALS = CONFIG.parent / "git-receipt-reconciliation"
+RECONCILIATION_PHASES = ("inspect_receipt_reconciliation_approval", "issue_receipt_reconciliation_approval")
+PENDING_READ_PHASE = "read_pending_receipt_reconciliation"
+PENDING_REPORT_LIMIT = 65536
 REHEARSAL_ID_PREFIXES = {"ownerId": "usr_", "repositoryId": "repo_", "materializationId": "mat_"}
 REHEARSAL_LIFETIME_MS = 30 * 60 * 1000
 SUDOERS = Path("/etc/sudoers.d/mcp-v3-remote-host-admin")
@@ -103,7 +108,7 @@ def validate(request):
     if not isinstance(request, dict):
         raise ValueError("invalid_request")
     phase = request.get("phase")
-    if phase in REHEARSAL_PHASES:
+    if phase in (*REHEARSAL_PHASES, *RECONCILIATION_PHASES, PENDING_READ_PHASE):
         fields = {"phase", "target", "operationId", *REHEARSAL_ID_PREFIXES}
         if (set(request) != fields or request["target"] != "primary"
                 or not isinstance(request["operationId"], str) or not UUID.fullmatch(request["operationId"])
@@ -541,6 +546,42 @@ def load_admin():
     admin.verify_helper()
     return admin
 
+def inspect_pending_receipts(operation_id):
+    # The existing root enrollment channel only supplies the host namespace.
+    # Never execute release-owned code with root privileges or inherited secrets.
+    if not UUID.fullmatch(operation_id):
+        raise ValueError("invalid_operation")
+    account = pwd.getpwnam("mcp-access-stack")
+    if account.pw_uid <= 0 or account.pw_gid <= 0:
+        raise ValueError("invalid_runtime_identity")
+    def limit_output():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (PENDING_REPORT_LIMIT, PENDING_REPORT_LIMIT))
+    with tempfile.TemporaryFile() as output:
+        result = subprocess.run(
+            [str(NODE_ROOT / "bin/node"),
+             "/var/lib/mcp-access-stack/current/tooling/oracle-git-receipt-rehearsal.mjs",
+             "--pending", operation_id],
+            cwd="/srv/mcp-access-stack", user=account.pw_uid, group=account.pw_gid,
+            extra_groups=[], umask=0o077, preexec_fn=limit_output,
+            env={"PATH": "/usr/bin:/bin", "HOME": account.pw_dir, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL, timeout=85)
+        output.flush()
+        if os.fstat(output.fileno()).st_size >= PENDING_REPORT_LIMIT:
+            return {"status": "blocked", "reason": "report_unavailable"}
+        output.seek(0)
+        try:
+            report = json.loads(output.read(PENDING_REPORT_LIMIT), object_pairs_hook=unique_object)
+        except (ValueError, UnicodeError):
+            return {"status": "blocked", "reason": "report_invalid"}
+        if isinstance(report, dict):
+            if result.returncode == 0 and report.get("status") == "inspected":
+                return report
+            if result.returncode == 1 and set(report) == {"status", "reason"} and report["status"] == "blocked" and report["reason"] in (
+                    "approval_unavailable", "scope_unverified", "snapshot_unavailable", "verification_unavailable"):
+                return report
+        return {"status": "blocked", "reason": "report_invalid"}
+
+
 class Enrollment:
     def __init__(self, state=STATE, stage_files=stage, install=run_installer):
         self.state, self.stage_files, self.install = state, stage_files, install
@@ -579,7 +620,7 @@ class Enrollment:
         trusted_directory(self.state)
         if stat.S_IMODE(self.state.lstat().st_mode) != 0o700:
             raise ValueError("untrusted_state")
-        if phase in (*REHEARSAL_PHASES, "inspect", "inspect_swap", "grant_swap", "inspect_credentials", "bootstrap_credentials", "diagnose_credentials", "repair_node_credentials", "status_node_repair_credentials", "inspect_credential_key", "provision_credential_key") and not (self.state / "lock").exists():
+        if phase in (*REHEARSAL_PHASES, *RECONCILIATION_PHASES, PENDING_READ_PHASE, "inspect", "inspect_swap", "grant_swap", "inspect_credentials", "bootstrap_credentials", "diagnose_credentials", "repair_node_credentials", "status_node_repair_credentials", "inspect_credential_key", "provision_credential_key") and not (self.state / "lock").exists():
             return self.receipt(request, "not_found")
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
         if phase in ("prepare", "activate"):
@@ -593,8 +634,10 @@ class Enrollment:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return self.receipt(request, "busy")
-            if phase in REHEARSAL_PHASES:
+            if phase in (*REHEARSAL_PHASES, *RECONCILIATION_PHASES):
                 return self.receipt_rehearsal_approval(request)
+            if phase == PENDING_READ_PHASE:
+                return self.read_pending_receipt_reconciliation(request)
             if phase in ("inspect_swap", "grant_swap"):
                 return self.swap_grant(request)
             if phase == "diagnose_credentials":
@@ -618,11 +661,14 @@ class Enrollment:
             return self.receipt(request, "blocked")
         public_key(enrollment["publicKey"])
 
-        path = REHEARSAL_APPROVALS / (request["operationId"] + ".json")
+        pending = request["phase"] in RECONCILIATION_PHASES
+        path = (RECONCILIATION_APPROVALS if pending else REHEARSAL_APPROVALS) / (request["operationId"] + ".json")
         binding = {"operationId": request["operationId"], "workspaceId": "mcp-access-stack",
                    "hostId": "mcp-access-stack", "workspaceRoot": "/srv/mcp-access-stack",
                    "stateRoot": "/var/lib/mcp-access-stack",
                    **{field: request[field] for field in REHEARSAL_ID_PREFIXES}}
+        if pending:
+            binding["purpose"] = "pending-receipt-reconciliation"
         timestamp = int(time.time() * 1000)
         gid = pwd.getpwnam("mcp-access-stack").pw_gid
         if path.exists() or path.is_symlink():
@@ -640,11 +686,34 @@ class Enrollment:
             valid = (type(issued) is int and type(expires) is int
                      and issued <= timestamp < expires <= issued + REHEARSAL_LIFETIME_MS)
             return self.receipt(request, "authorized" if valid else "blocked")
-        if request["phase"] == "inspect_receipt_rehearsal_approval":
+        if request["phase"] in ("inspect_receipt_rehearsal_approval", "inspect_receipt_reconciliation_approval"):
             return self.receipt(request, "not_found")
         plan = {**binding, "issuedAtMs": timestamp, "expiresAtMs": timestamp + REHEARSAL_LIFETIME_MS}
         publish(path, json.dumps(plan, separators=(",", ":")).encode(), mode=0o640, gid=gid)
         return self.receipt(request, "authorized")
+
+    def read_pending_receipt_reconciliation(self, request):
+        inspect = {**request, "phase": "inspect_receipt_reconciliation_approval"}
+        observed = self.receipt_rehearsal_approval(inspect)
+        if observed["status"] != "authorized":
+            return observed
+        try:
+            report = inspect_pending_receipts(request["operationId"])
+            scope = {"source": "oracle", "hostId": "mcp-access-stack", "workspaceId": "mcp-access-stack",
+                     **{field: request[field] for field in REHEARSAL_ID_PREFIXES}}
+            if self.receipt_rehearsal_approval(inspect)["status"] != "authorized":
+                return self.receipt(request, "blocked", receiptDiagnostic="approval_unavailable")
+            if report.get("status") == "blocked":
+                reason = report.get("reason")
+                if reason not in ("approval_unavailable", "scope_unverified", "snapshot_unavailable",
+                                  "verification_unavailable", "report_invalid", "report_unavailable"):
+                    reason = "report_invalid"
+                return self.receipt(request, "blocked", receiptDiagnostic=reason)
+            if report.get("status") != "inspected" or report.get("scope") != scope:
+                return self.receipt(request, "blocked", receiptDiagnostic="report_invalid")
+            return self.receipt(request, "inspected", report=report)
+        except Exception:
+            return self.receipt(request, "blocked", receiptDiagnostic="report_unavailable")
 
     def credential_diagnose(self, request):
         observed = self.credential_bootstrap({**request, "phase": "inspect_credentials"})

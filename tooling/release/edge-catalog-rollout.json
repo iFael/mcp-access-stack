@@ -2,9 +2,9 @@
   "worker": "mcp-access-stack",
   "mode": "catalog",
   "origin": "https://mcp-access-stack.rafaeldamasio77.workers.dev",
-  "previousRevision": "cff64bb26fb5431ab9ac8da90621f1e3ad56e19a23542de7e5c07fda5ca7eb61",
+  "previousRevision": "2d33d3802488bc1b854953700610c094b99ee1c244440a26d9fb1d7db7d24690",
   "previousToolCount": 149,
-  "targetRevision": "2d33d3802488bc1b854953700610c094b99ee1c244440a26d9fb1d7db7d24690",
+  "targetRevision": "fa6fee193ec0661f055cf360e87428a16141c3489cc0e79df93fa9d185eff32a",
   "targetToolCount": 149,
   "requiredTools": [
     "credential_qualification",
