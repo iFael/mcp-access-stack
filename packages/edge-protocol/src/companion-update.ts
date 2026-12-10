@@ -26,6 +26,8 @@ export type CompanionUpdateStatus = {
   updateId: string;
   phase: CompanionUpdatePhase;
   state: "running" | "succeeded" | "failed" | "needs_confirmation";
+  /** Exact admitted resume attempt; absent for initial and legacy responses. */
+  attempt?: number;
   error?: { code: string; message: string };
   confirmation?: { confirmationId: string; reasons: string[]; expiresAt: string };
 };
@@ -52,12 +54,15 @@ export function parseCompanionUpdateRequest(value: unknown): CompanionUpdateRequ
 }
 
 export function parseCompanionUpdateStatus(value: unknown): CompanionUpdateStatus | null {
-  if (!isRecord(value) || !onlyKeys(value, ["updateId", "phase", "state", "error", "confirmation"])) return null;
+  if (!isRecord(value) || !onlyKeys(value, ["updateId", "phase", "state", "error", "confirmation", "attempt"])) return null;
   if (typeof value.updateId !== "string" || !UPDATE_ID.test(value.updateId)) return null;
   if (value.phase !== "prepare" && value.phase !== "promote") return null;
   if (value.state !== "running" && value.state !== "succeeded" && value.state !== "failed" &&
       value.state !== "needs_confirmation") return null;
-  const status: CompanionUpdateStatus = { updateId: value.updateId, phase: value.phase, state: value.state };
+  if (value.attempt !== undefined &&
+      (typeof value.attempt !== "number" || !Number.isInteger(value.attempt) || value.attempt < 1 || value.attempt > 99)) return null;
+  const status: CompanionUpdateStatus = { updateId: value.updateId, phase: value.phase, state: value.state,
+    ...(value.attempt === undefined ? {} : { attempt: value.attempt }) };
   if (value.error !== undefined) {
     const error = value.error;
     if (!isRecord(error) || !onlyKeys(error, ["code", "message"]) ||

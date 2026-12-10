@@ -120,6 +120,42 @@ describe("the Windows half of an MCP update on the companion", () => {
     expect(attempts).toBe(2);
   });
 
+  it("reports a verified retry's terminal error and never starts without its original ledger", async () => {
+    const env = device();
+    let attempts = 0;
+    env.port.prepare = async () => ({ status: "started", taskId: "task_" + ++attempts });
+    env.port.task = async () => "failed";
+    const runner = companion(env.port);
+    await runner.handle({ updateId: OTHER, tag: TAG, attempt: 1 });
+    expect(await runner.read(OTHER)).toBeNull();
+    expect(statuses.at(-1)).toMatchObject({ updateId: OTHER, attempt: 1, state: "failed", error: { code: "PREPARE_RECONCILIATION_REQUIRED" } });
+    expect(attempts).toBe(0);
+    await runner.handle({ updateId: UPDATE, tag: TAG });
+    expect(await runner.settled(UPDATE)).toMatchObject({ state: "failed", data: { prepareTaskId: "task_1" } });
+    await runner.handle({ updateId: UPDATE, tag: TAG, attempt: 1 });
+    expect(await runner.settled(UPDATE)).toMatchObject({ state: "failed", attempt: 1,
+      data: { failedPrepareTaskIds: ["task_1"], prepareTaskId: "task_2" } });
+    expect(statuses.at(-1)).toMatchObject({ updateId: UPDATE, attempt: 1, state: "failed", error: { code: "PREPARE_FAILED" } });
+    expect(attempts).toBe(2);
+  });
+
+  it("reports refusal of a retry when terminal task evidence cannot be read", async () => {
+    const env = device();
+    let attempts = 0;
+    env.port.prepare = async () => { attempts++; return { status: "started", taskId: "task_1" }; };
+    env.port.task = async () => "failed";
+    const runner = companion(env.port);
+    await runner.handle({ updateId: UPDATE, tag: TAG });
+    await runner.settled(UPDATE);
+    env.port.task = async () => { throw new Error("private diagnostic fixture"); };
+    await runner.handle({ updateId: UPDATE, tag: TAG, attempt: 1 });
+    expect(statuses.at(-1)).toMatchObject({ updateId: UPDATE, attempt: 1, state: "failed",
+      error: { code: "PREPARE_RECONCILIATION_REQUIRED" } });
+    expect(JSON.stringify(statuses.at(-1))).not.toContain("private diagnostic fixture");
+    expect(await runner.read(UPDATE)).toMatchObject({ state: "failed", data: { prepareTaskId: "task_1" } });
+    expect(attempts).toBe(1);
+  });
+
   it("calls a return to the old release a rollback", async () => {
     const env = device();
     env.port.promote = async () => {
@@ -151,6 +187,11 @@ describe("the Windows half of an MCP update on the companion", () => {
       cutoverReceipt: recovered, failedCutoverReceipts: [receipt],
     } });
     await runner.handle({ updateId: UPDATE, tag: TAG, attempt: 1 });
+    expect(statuses.at(-1)).toMatchObject({ state: "succeeded", attempt: 1 });
+    env.state.active = "1.1.0-companion.40000";
+    await runner.handle({ updateId: UPDATE, tag: TAG, attempt: 2 });
+    expect(statuses.at(-1)).toMatchObject({ state: "failed", attempt: 2,
+      error: { code: "PREPARE_RECONCILIATION_REQUIRED" } });
     expect(attempts).toBe(2);
   });
 

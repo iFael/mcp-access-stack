@@ -666,11 +666,16 @@ export class McpUpdateRunner {
         }
         return false;
       }
+      // An explicitly identified status must belong to this request. Old
+      // peers may omit the attempt; preserve the existing conservative
+      // fallback only for their unverified failure responses.
+      if (status.attempt !== undefined && status.attempt !== request.attempt) {
+        if (this.now().getTime() - askedSince < this.companionAnswerMs) return false;
+        throw new StopUpdate("COMPANION_ATTEMPT_UNVERIFIED",
+          "Windows reported a different attempt; reconcile the existing installation.");
+      }
       if (status.state === "failed") {
-        // The V1 response has no attempt identity. After resume, a delayed
-        // terminal answer can describe the previous attempt. Give the same
-        // installation a bounded chance to report progress or success.
-        if ((request.attempt ?? 0) > 0) {
+        if ((request.attempt ?? 0) > 0 && status.attempt === undefined) {
           if (this.now().getTime() - askedSince < this.companionAnswerMs) return false;
           throw new StopUpdate("COMPANION_ATTEMPT_UNVERIFIED",
             "Windows reported a failure without an attempt identity; reconcile the existing installation.");

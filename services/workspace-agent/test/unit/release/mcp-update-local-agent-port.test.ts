@@ -17,6 +17,26 @@ function portWithRefs(result: unknown, observed?: unknown[]) {
   return createLocalAgentMcpUpdatePort(() => agent, { requestCompanionUpdate: () => undefined });
 }
 
+describe("native prepare failure diagnostic", () => {
+  it("reports only a fixed classification from the exact failed prepare task and owner", async () => {
+    const id = "00000000-0000-4000-8000-000000000001";
+    let task: unknown = { id, operation: "prepare_release", state: "failed",
+      result: { status: "executed", exitCode: 1, timedOut: false,
+        stderr: "Get-FileHash: Access to the path private diagnostic fixture is denied." } };
+    const observed: unknown[] = [];
+    const agent = { getBackgroundTask: async (...args: unknown[]) => { observed.push(args); return { task }; } } as unknown as LocalAgent;
+    const port = createLocalAgentReleasePort(() => agent, "local-companion", "win32");
+    const diagnostic = await port.prepareFailureSummary!(id, "user:fixture");
+    expect(diagnostic).toBe("exitCode=1; failureCode=HASH_READ_ACCESS_DENIED");
+    expect(diagnostic).not.toContain("private diagnostic fixture");
+    expect(observed).toEqual([[{ workspaceId: "local-companion", id }, { ownerScope: "user:fixture" }]]);
+    task = { id, operation: "other", state: "failed" };
+    await expect(port.prepareFailureSummary!(id, "user:fixture")).resolves.toBeNull();
+    task = null;
+    await expect(port.prepareFailureSummary!(id, "user:fixture")).resolves.toBeNull();
+  });
+});
+
 describe("native update rollout mode preflight", () => {
   const origin = "https://mcp-access-stack.rafaeldamasio77.workers.dev";
   const previousRevision = "1".repeat(64);
