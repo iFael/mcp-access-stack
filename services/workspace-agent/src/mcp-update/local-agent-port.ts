@@ -221,6 +221,19 @@ export function createLocalAgentReleasePort(agent: () => LocalAgent, workspaceId
       if (task === null) throw new AppError("TASK_NOT_FOUND", `Background task ${taskId} is gone.`);
       return task.state === "succeeded" ? "succeeded" : task.state === "starting" || task.state === "running" ? "running" : "failed";
     },
+    prepareFailureSummary: async (taskId, ownerScope) => {
+      const { task } = await agent().getBackgroundTask({ workspaceId, id: taskId },
+        ownerScope === undefined ? {} : { ownerScope });
+      if (!task || task.id !== taskId || task.operation !== "prepare_release" || task.state !== "failed" ||
+          task.result?.status !== "executed") return null;
+      const { exitCode, timedOut, stderr } = task.result;
+      // Report a fixed symptom classification, not an inferred security
+      // vendor or raw stderr/paths/credentials from the private task.
+      const failureCode = timedOut ? "PREPARE_TIMEOUT" :
+        /Get-FileHash/iu.test(stderr) && /Access to the path/iu.test(stderr) && /is denied/iu.test(stderr)
+          ? "HASH_READ_ACCESS_DENIED" : "unknown";
+      return `exitCode=${Number.isSafeInteger(exitCode) ? exitCode : "unknown"}; failureCode=${failureCode}`;
+    },
     promote: async (releaseId, confirmationId) => {
       const result = await agent().promoteRelease({ workspaceId, releaseId, ...(confirmationId === undefined ? {} : { confirmationId }) });
       if (result.status === "confirmation_required") return confirmation(result);

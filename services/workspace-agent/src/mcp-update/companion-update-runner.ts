@@ -23,6 +23,8 @@ export type CompanionUpdateStatus = {
   updateId: string;
   phase: "prepare" | "promote";
   state: "running" | "succeeded" | "failed" | "needs_confirmation";
+  /** Exact admitted resume attempt; absent for initial and legacy responses. */
+  attempt?: number;
   error?: { code: string; message: string };
   confirmation?: { confirmationId: string; reasons: string[]; expiresAt: string };
 };
@@ -34,8 +36,6 @@ export interface CompanionUpdateRecord extends CompanionUpdateStatus {
   updatedAt: string;
   /** The approved confirmation, kept until the phase that asked for it is done. */
   approvedConfirmationId?: string;
-  /** The resume of the update this install runs for; a higher one tries a failed install again. */
-  attempt?: number;
   data: ReleaseInstallData;
 }
 
@@ -85,6 +85,7 @@ export class CompanionUpdateRunner {
     const next = this.queue.then(() => this.accept(request)).catch(error => {
       if (error instanceof StopUpdate && error.code === "UPDATE_LEDGER_UNAVAILABLE") {
         this.options.report({ updateId: request.updateId, phase: "prepare", state: "failed",
+          ...(request.attempt === undefined ? {} : { attempt: request.attempt }),
           error: { code: error.code, message: error.message } });
       }
       throw error;
@@ -102,6 +103,7 @@ export class CompanionUpdateRunner {
           !["prepare", "promote"].includes(record.phase) ||
           !["running", "succeeded", "failed", "needs_confirmation"].includes(record.state) ||
           !Number.isFinite(Date.parse(record.createdAt)) || !Number.isFinite(Date.parse(record.updatedAt)) ||
+          (record.attempt !== undefined && (!Number.isInteger(record.attempt) || record.attempt < 1 || record.attempt > 99)) ||
           !record.data || typeof record.data !== "object" || Array.isArray(record.data)) {
         throw new Error("Invalid companion update record");
       }
@@ -121,12 +123,24 @@ export class CompanionUpdateRunner {
   private async accept(request: CompanionUpdateRequest): Promise<void> {
     if (!UPDATE_ID.test(request.updateId) || !COMPANION_TAG.test(request.tag)) return;
     let record = await this.read(request.updateId);
+    const attempt = request.attempt === undefined ? {} : { attempt: request.attempt };
+    const refuseRetry = (phase: "prepare" | "promote" = "prepare") => this.options.report({
+      updateId: request.updateId, phase, state: "failed", ...attempt,
+      error: { code: "PREPARE_RECONCILIATION_REQUIRED",
+        message: "The previous installation or release state could not be verified; do not prepare again." },
+    });
     const active = (await this.list()).filter(other => other.state === "running" || other.state === "needs_confirmation");
     if (active.length > 1) throw new StopUpdate("UPDATE_LEDGER_UNAVAILABLE", "Multiple active companion updates require reconciliation.");
     if (record === null) {
+      // A missing ledger after resume cannot prove that the previous effect
+      // never happened. Never create a fresh installation for this request.
+      if (request.attempt !== undefined) {
+        refuseRetry();
+        return;
+      }
       const open = active[0];
       if (open) {
-        this.options.report({ updateId: request.updateId, phase: "prepare", state: "failed",
+        this.options.report({ updateId: request.updateId, phase: "prepare", state: "failed", ...attempt,
           error: { code: "UPDATE_IN_PROGRESS", message: `This companion is installing ${open.tag} for ${open.updateId}.` } });
         return;
       }
@@ -148,7 +162,7 @@ export class CompanionUpdateRunner {
       if (this.driving.has(record.updateId)) return;
       const open = active.find(other => other.updateId !== record!.updateId);
       if (open) {
-        this.options.report({ updateId: request.updateId, phase: record.phase, state: "failed",
+        this.options.report({ updateId: request.updateId, phase: record.phase, state: "failed", ...attempt,
           error: { code: "UPDATE_IN_PROGRESS", message: "Another companion update is active." } });
         return;
       }
@@ -159,12 +173,19 @@ export class CompanionUpdateRunner {
         const port = this.options.port();
         if (!port || !data.prepareRequested || !previous || !data.activeBefore ||
             data.failedPrepareTaskIds?.includes(previous)) {
-          this.options.report(statusOf(record));
+          refuseRetry();
           return;
         }
-        const [task, state] = await Promise.all([port.task(previous), port.releaseState()]);
-        if (task !== "failed" || state.active !== data.activeBefore || state.candidate !== null) {
-          this.options.report(statusOf(record));
+        // The refusal belongs to the requested attempt, not to the older
+        // terminal response. Do not mutate the ledger or reveal private logs.
+        try {
+          const [task, state] = await Promise.all([port.task(previous), port.releaseState()]);
+          if (task !== "failed" || state.active !== data.activeBefore || state.candidate !== null) {
+            refuseRetry();
+            return;
+          }
+        } catch {
+          refuseRetry();
           return;
         }
         data.failedPrepareTaskIds = [...(data.failedPrepareTaskIds ?? []), previous];
@@ -173,6 +194,20 @@ export class CompanionUpdateRunner {
       }
       record = { ...failed, state: "running", attempt: request.attempt!, data };
       await this.save(record);
+    }
+    if (record.state === "succeeded" && (request.attempt ?? 0) > (record.attempt ?? 0)) {
+      // A lost terminal response may cause a resume after success. Verify
+      // the exact active release rather than relabeling stale success.
+      try {
+        const port = this.options.port();
+        const state = port && await port.releaseState();
+        if (state && state.active === releaseIdOf(record.tag) && state.candidate === null) {
+          this.options.report({ ...statusOf(record), ...attempt });
+          return;
+        }
+      } catch { /* report reconciliation required without forwarding raw errors */ }
+      refuseRetry(record.phase);
+      return;
     }
     if (record.state === "running") this.drive(record.updateId);
     this.options.report(statusOf(record));
@@ -272,6 +307,7 @@ function statusOf(record: CompanionUpdateRecord): CompanionUpdateStatus {
     updateId: record.updateId,
     phase: record.phase,
     state: record.state,
+    ...(record.attempt === undefined ? {} : { attempt: record.attempt }),
     ...(record.error === undefined ? {} : { error: record.error }),
     ...(record.confirmation === undefined ? {} : { confirmation: record.confirmation }),
   };

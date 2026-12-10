@@ -294,7 +294,7 @@ describe("EdgeConnector", () => {
       heartbeatIntervalMs: 5_000,
       onCompanionUpdateStatus: (status) => answers.push(status),
     });
-    const request = { updateId: "upd_00000000-0000-4000-8000-000000000001", tag: "v1.1.0-companion.4242" };
+    const request = { updateId: "upd_00000000-0000-4000-8000-000000000001", tag: "v1.1.0-companion.4242", attempt: 2 };
     // Not held: the update asks again while it waits.
     connector.requestCompanionUpdate(request);
     const runPromise = connector.run(controller.signal);
@@ -305,7 +305,7 @@ describe("EdgeConnector", () => {
     let deadline = Date.now() + 5_000;
     while (received.length < 1 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
     connector.requestCompanionUpdate(request);
-    const status = { updateId: request.updateId, phase: "promote", state: "running" };
+    const status = { updateId: request.updateId, phase: "promote", state: "running", attempt: request.attempt };
     edgeSocket.send(JSON.stringify({ type: "edge-companion-update-status", protocolVersion: EDGE_PROTOCOL_VERSION, status }));
     deadline = Date.now() + 5_000;
     while ((received.length < 2 || answers.length < 1) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));

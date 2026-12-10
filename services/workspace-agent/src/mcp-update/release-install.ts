@@ -60,6 +60,8 @@ export interface ReleaseInstallPort {
   /** ownerScope: the user who asked for the update, so the task is theirs to read like one they started. */
   prepare(tag: string, confirmationId?: string, ownerScope?: string): Promise<ReleaseConfirmation | { status: "started"; taskId: string }>;
   task(taskId: string, ownerScope?: string): Promise<"running" | "succeeded" | "failed">;
+  /** Sanitized diagnostic from the exact failed prepare task, under the same owner scope. */
+  prepareFailureSummary?(taskId: string, ownerScope?: string): Promise<string | null>;
   promote(releaseId: string, confirmationId?: string): Promise<ReleaseConfirmation | { status: "handover_started"; cutoverReceipt?: CutoverReceipt }>;
   /** New native handoffs must retain their exact receipt; legacy records may lack it. */
   requiresCutoverReceipt?: boolean;
@@ -120,7 +122,10 @@ export async function prepareOnce(context: ReleaseInstallContext, tag: string, d
   }
   await context.until("PREPARE_TIMEOUT", "prepare_release", async () => {
     const state = await port.task(taskId!, ownerScope);
-    if (state === "failed") throw new StopUpdate("PREPARE_FAILED", `The prepare_release task ${taskId} failed.`);
+    if (state === "failed") {
+      const summary = await port.prepareFailureSummary?.(taskId!, ownerScope).catch(() => null);
+      throw new StopUpdate("PREPARE_FAILED", `The prepare_release task ${taskId} failed.${summary ? " " + summary : ""}`);
+    }
     return state === "succeeded";
   });
   const state = await port.releaseState();

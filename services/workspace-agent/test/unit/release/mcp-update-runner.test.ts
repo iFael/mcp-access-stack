@@ -978,6 +978,40 @@ describe("the autonomous MCP update on the execution node", () => {
     expect(env.windows).toEqual({ active: "1.1.0-companion.4242", candidate: null });
   });
 
+  it("reports the exact resumed attempt's failed prepare with a safe terminal diagnostic", async () => {
+    const env = world();
+    let attempts = 0;
+    env.windowsPort.prepare = async () => ({ status: "started", taskId: "failed_" + ++attempts });
+    env.windowsPort.task = async () => "failed";
+    Object.assign(env.windowsPort, { prepareFailureSummary: async () => "exitCode=1; failureCode=HASH_READ_ACCESS_DENIED" });
+    const updates = runner(env.port, tick, 500);
+    const failed = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(failed.error).toMatchObject({ code: "PREPARE_FAILED" });
+    await updates.resume(failed.updateId);
+    const resumed = await updates.settled(failed.updateId);
+    expect(resumed).toMatchObject({ status: "failed", step: "windows_prepare", error: { code: "PREPARE_FAILED" } });
+    expect(resumed.error?.message).toContain("failed_2");
+    expect(resumed.error?.message).toContain("HASH_READ_ACCESS_DENIED");
+    expect(attempts).toBe(2);
+  });
+
+  it("never accepts a different attempt's success as the resumed install", async () => {
+    const env = world();
+    env.windowsPort.prepare = async () => ({ status: "started", taskId: "failed_task" });
+    env.windowsPort.task = async () => "failed";
+    const updates = runner(env.port, tick, 500);
+    const failed = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(failed.error?.code).toBe("PREPARE_FAILED");
+    env.port.requestCompanionUpdate = input => {
+      updates.observeCompanionUpdate({ updateId: input.updateId, phase: "promote", state: "succeeded", attempt: 2 });
+    };
+    await updates.resume(failed.updateId);
+    expect(await updates.settled(failed.updateId)).toMatchObject({
+      status: "failed", step: "windows_prepare", error: { code: "COMPANION_ATTEMPT_UNVERIFIED" },
+    });
+    expect(env.windows.active).toBe("1.1.0-companion.40000");
+  });
+
   it("stops with the companion's own error, tries again once resumed, and stops when no companion answers", async () => {
     const pending = world();
     let fail = true;

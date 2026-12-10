@@ -763,8 +763,8 @@ describe("CompanionConnector end-to-end", () => {
     const edgePort = await listen(edgeHttp);
     servers.push({ close: () => stopWebSocketServer(edgeWss, edgeHttp) });
 
-    const request = { updateId: "upd_00000000-0000-4000-8000-000000000001", tag: "v1.1.0-companion.4242" };
-    const status = { updateId: request.updateId, phase: "prepare" as const, state: "running" as const };
+    const request = { updateId: "upd_00000000-0000-4000-8000-000000000001", tag: "v1.1.0-companion.4242", attempt: 2 };
+    const status = { updateId: request.updateId, phase: "prepare" as const, state: "running" as const, attempt: request.attempt };
     const answered: unknown[] = [];
     edgeWss.on("connection", (socket) => {
       socket.send(JSON.stringify({ type: "companion-hello", protocolVersion: COMPANION_PROTOCOL_VERSION }));
