@@ -10,8 +10,12 @@ import type { GitHubCredentialProvider } from "./github-credential-provider.js";
 const API = "https://api.github.com";
 const MAX_METADATA_BYTES = 1_000_000;
 const MAX_ARCHIVE_BYTES = 300_000_000;
-const EXPECTED_WORKFLOW = "Windows companion-only signed distribution";
-const actionArtifactPattern = /^windows-companion-[0-9]+\.[0-9]+\.[0-9]+-companion\.[0-9]+-[a-f0-9]{40}$/u;
+const EXPECTED_WORKFLOW_PATH = ".github/workflows/companion-only-distribution.yml";
+const EXPECTED_WORKFLOW_NAMES = new Set([
+  "Windows companion-only signed distribution",
+  "Windows companion-only checksummed distribution",
+]);
+const actionArtifactPattern = /^windows-companion-[0-9]+\.[0-9]+\.[0-9]+-companion\.([0-9]+)-([a-f0-9]{40})$/u;
 
 export interface ActionsArtifactRequest {
   owner: string;
@@ -52,11 +56,11 @@ export class GitHubActionsArtifactIngestor {
     workspaceRoot: string,
     context: OperationContext = {},
   ): Promise<MaterializedActionsArtifact> {
+    const artifactIdentity = actionArtifactPattern.exec(input.artifactName);
     if (!Number.isSafeInteger(input.runId) || input.runId <= 0 ||
       !/^[a-f0-9]{40}$/u.test(input.expectedCommitSha) ||
       !/^[a-f0-9]{64}$/u.test(input.expectedArtifactSha256) ||
-      !actionArtifactPattern.test(input.artifactName) ||
-      !input.artifactName.endsWith("-" + input.expectedCommitSha) ||
+      !artifactIdentity || artifactIdentity[2] !== input.expectedCommitSha ||
       !/^[A-Za-z0-9-]{1,100}$/u.test(input.owner) ||
       !/^[A-Za-z0-9._-]{1,100}$/u.test(input.repository)) {
       throw new AppError("INVALID_ARGUMENT", "Invalid pinned GitHub Actions artifact identity.");
@@ -94,8 +98,11 @@ export class GitHubActionsArtifactIngestor {
       };
       const prefix = API + "/repos/" + encodeURIComponent(input.owner) + "/" + encodeURIComponent(input.repository);
       const run = await readJson(this.fetchImpl, prefix + "/actions/runs/" + input.runId, authHeaders, context.signal);
-      if (run?.status !== "completed" || run?.conclusion !== "success" ||
-        run?.event !== "workflow_run" || run?.name !== EXPECTED_WORKFLOW ||
+      if (run?.id !== input.runId || run?.path !== EXPECTED_WORKFLOW_PATH ||
+        run?.status !== "completed" || run?.conclusion !== "success" ||
+        run?.event !== "workflow_run" ||
+        (!EXPECTED_WORKFLOW_NAMES.has(run?.name) &&
+          run?.name !== `companion CI-${artifactIdentity[1]} @ ${input.expectedCommitSha}`) ||
         run?.head_sha !== input.expectedCommitSha || run?.head_branch !== "main" ||
         run?.repository?.full_name?.toLowerCase() !== (input.owner + "/" + input.repository).toLowerCase()) {
         throw new AppError("INVALID_ARGUMENT", "Actions run does not match the pinned successful main distribution.");
