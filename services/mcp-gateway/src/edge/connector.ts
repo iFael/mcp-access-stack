@@ -1,3 +1,4 @@
+import { parseEdgeToConnectorMessage, type CompanionUpdateStatus } from "@mcp-access-stack/edge-protocol/companion-update-attempt";
 import {
   BROWSER_LATENCY_ID_HEADER, BROWSER_LATENCY_RELAY_HEADER, browserLatencyOperation, createBrowserLatencyRecorder, latencyId,
   EDGE_PROTOCOL_VERSION,
@@ -7,13 +8,11 @@ import {
   UPDATE_WAKE_FEATURE,
   COMPANION_UPDATE_FEATURE,
   type CompanionUpdateRequest,
-  type CompanionUpdateStatus,
   type ProgressUpdate,
   type WakeEvent,
   MAX_EDGE_REQUEST_BODY_BYTES,
   MAX_EDGE_RESPONSE_BODY_BYTES,
   isAllowedEdgeRequest,
-  parseEdgeToConnectorMessage,
   utf8ByteLength,
   type ConnectorRuntimeIdentity,
   type EdgeHttpResponseMessage,

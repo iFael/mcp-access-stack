@@ -1,4 +1,5 @@
 import os from "node:os";
+import type { CompanionUpdateStatus } from "@mcp-access-stack/edge-protocol/companion-update-attempt";
 import {
   BROWSER_LATENCY_ID_HEADER, BROWSER_LATENCY_RELAY_HEADER, browserLatencyOperation, createBrowserLatencyRecorder, latencyId,
   COMPANION_PROTOCOL_VERSION,
@@ -10,7 +11,6 @@ import {
   WAKE_ACK_FEATURE,
   UPDATE_WAKE_CAPABILITY,
   type CompanionUpdateRequest,
-  type CompanionUpdateStatus,
   type ProgressUpdate,
   MAX_EDGE_REQUEST_BODY_BYTES,
   MAX_EDGE_RESPONSE_BODY_BYTES,

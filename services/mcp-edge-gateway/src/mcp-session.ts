@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { parseCompanionToEdgeMessage, type CompanionUpdateStatus } from "@mcp-access-stack/edge-protocol/companion-update-attempt";
 import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, COMPANION_RECEIPT_ORIGIN_SCOPE } from "@mcp-access-stack/edge-protocol/receipt-origin";
 import {
   BROWSER_LATENCY_ID_HEADER, browserLatencyOperation, createBrowserLatencyRecorder, latencyId,
@@ -21,9 +22,7 @@ import {
   importCredentialServiceKey, signCredentialServiceFrame, verifyCredentialServiceFrame, readCredentialServiceFrame,
   isCredentialTicketId, parseCredentialInputReceipt, parseCredentialStateReceipt, parseAuthenticatedEdgePrincipal,
   type CompanionUpdateRequest,
-  type CompanionUpdateStatus,
   type WakeEvent,
-  parseCompanionToEdgeMessage,
   type AuthenticatedEdgePrincipal,
   type CompanionHttpRequestMessage,
   type CompanionPlatform,
