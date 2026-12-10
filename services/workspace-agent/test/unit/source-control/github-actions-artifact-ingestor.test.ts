@@ -27,16 +27,18 @@ function json(value: unknown): Response {
     status: 200, headers: { "content-type": "application/json" },
   });
 }
-function makeFetch(options: { wrongCommit?: boolean; wrongDigest?: boolean; redirect?: string; payload?: Buffer } = {}) {
+function makeFetch(options: { wrongCommit?: boolean; wrongDigest?: boolean; redirect?: string; payload?: Buffer; runOverrides?: Record<string, unknown> } = {}) {
   const actual = options.payload ?? payload;
   return jest.fn(async (_url: string, init?: RequestInit): Promise<Response> => {
     const url = String(_url);
     if (url.endsWith("/actions/runs/" + runId)) {
       return json({
         status: "completed", conclusion: "success", event: "workflow_run",
-        name: "Windows companion-only signed distribution",
+        id: runId, path: ".github/workflows/companion-only-distribution.yml",
+        name: "Windows companion-only checksummed distribution",
         head_sha: options.wrongCommit ? "b".repeat(40) : sha,
         head_branch: "main", repository: { full_name: "octo/repo" },
+        ...options.runOverrides,
       });
     }
     if (url.endsWith("/actions/runs/" + runId + "/artifacts?per_page=100")) {
@@ -88,6 +90,43 @@ describe("native GitHub Actions artifact materialization", () => {
     const second = await ingestor.materialize(request(), root);
     expect(second).toMatchObject({ status: "already_materialized", archivePath: first.archivePath });
     expect(fetchImpl).toHaveBeenCalledTimes(6); // Replay revalidates GitHub run and artifact metadata.
+  });
+
+  it("accepts the historical signed workflow name only at the canonical workflow path", async () => {
+    const root = await fixture();
+    const fetchImpl = makeFetch({ runOverrides: { name: "Windows companion-only signed distribution" } });
+    const ingestor = new GitHubActionsArtifactIngestor({ credentialProvider: provider, fetchImpl: fetchImpl as typeof fetch });
+    await expect(ingestor.materialize(request(), root)).resolves.toMatchObject({ status: "materialized", archiveSha256: digest });
+  });
+
+  it("accepts the exact canonical run title returned by GitHub", async () => {
+    const root = await fixture();
+    const fetchImpl = makeFetch({ runOverrides: { name: "companion CI-37776640817 @ " + sha } });
+    const ingestor = new GitHubActionsArtifactIngestor({ credentialProvider: provider, fetchImpl: fetchImpl as typeof fetch });
+    await expect(ingestor.materialize(request(), root)).resolves.toMatchObject({ status: "materialized", archiveSha256: digest });
+  });
+
+  it.each([
+    ["mismatched canonical CI title", { name: "companion CI-37776640818 @ " + sha }],
+    ["mismatched title SHA", { name: "companion CI-37776640817 @ " + "b".repeat(40) }],
+    ["canonical title at wrong path", { name: "companion CI-37776640817 @ " + sha, path: ".github/workflows/other.yml" }],
+    ["another workflow path", { path: ".github/workflows/other.yml" }],
+    ["missing workflow path", { path: undefined }],
+    ["another workflow name", { name: "Windows companion distribution" }],
+    ["another run id", { id: runId + 1 }],
+    ["another branch", { head_branch: "dev" }],
+    ["another repository", { repository: { full_name: "octo/other" } }],
+    ["another event", { event: "workflow_dispatch" }],
+    ["unfinished run", { status: "in_progress" }],
+    ["unsuccessful run", { conclusion: "failure" }],
+    ["legacy name at wrong path", { name: "Windows companion-only signed distribution", path: ".github/workflows/other.yml" }],
+  ] as Array<[string, Record<string, unknown>]>)("rejects %s before artifact retrieval", async (_label, runOverrides) => {
+    const root = await fixture();
+    const fetchImpl = makeFetch({ runOverrides });
+    const ingestor = new GitHubActionsArtifactIngestor({ credentialProvider: provider, fetchImpl: fetchImpl as typeof fetch });
+    await expect(ingestor.materialize(request(), root)).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(await readdir(path.join(root, ".runtime-tools", "github-actions-artifacts", String(runId)))).toHaveLength(0);
   });
 
   it("rejects mismatched source commit before download", async () => {
