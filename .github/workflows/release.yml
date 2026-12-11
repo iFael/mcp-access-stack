@@ -252,6 +252,16 @@ jobs:
           pwsh -NoLogo -NoProfile -File deploy/windows/Test-McpWindowsExecutionNodePackage.ps1 `
             -ReleaseRoot (Join-Path $env:RUNNER_TEMP "public-distribution\stage\releases\$env:RELEASE_ID") `
 
+      - name: Validate actual Windows archive prepare
+        env:
+          RELEASE_ID: ${{ needs.metadata.outputs.version }}
+          RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
+          SOURCE_COMMIT: ${{ needs.metadata.outputs.commit }}
+        run: |
+          & ./deploy/windows/Test-McpWindowsExecutionNodeArchive.ps1 `
+            -ArchivePath (Join-Path $env:RUNNER_TEMP "public-distribution/$env:RELEASE_TAG-windows-x64.zip") `
+            -ExpectedReleaseId $env:RELEASE_ID -ExpectedCommit $env:SOURCE_COMMIT
+
       - name: Upload checksummed Windows assets for publisher job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

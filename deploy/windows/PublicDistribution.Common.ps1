@@ -73,6 +73,28 @@ function Resolve-McpPublicChildPath {
     return $resolved
 }
 
+function Get-McpPublicSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][ValidateSet('archive', 'distribution', 'release', 'attestation')][string]$Phase
+    )
+    try {
+        return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    }
+    catch {
+        # Classification describes the observed failure, never its security vendor.
+        $denied = $_.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::PermissionDenied
+        for ($exception = $_.Exception; $null -ne $exception; $exception = $exception.InnerException) {
+            if ($exception -is [UnauthorizedAccessException]) {
+                $denied = $true
+                break
+            }
+        }
+        $code = if ($denied) { 'HASH_READ_ACCESS_DENIED' } else { 'HASH_READ_FAILED' }
+        throw [IO.IOException]::new("MCP_HASH_DIAGNOSTIC code=$code phase=$Phase", $_.Exception)
+    }
+}
+
 function Assert-McpPublicDistribution {
     param(
         [Parameter(Mandatory = $true)][string]$Root,
@@ -110,7 +132,7 @@ function Assert-McpPublicDistribution {
             throw "Distribution file is missing: $($entry.path)"
         }
         $expected = ([string]$entry.sha256).ToLowerInvariant()
-        $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $actual = Get-McpPublicSha256 -Path $path -Phase distribution
         if ($expected -notmatch '^[a-f0-9]{64}$' -or $actual -ne $expected) {
             throw "Distribution file hash mismatch: $($entry.path)"
         }
@@ -138,7 +160,7 @@ function Assert-McpPublicReleaseFiles {
             [string]$VerifiedFileHashes[$relativePath]
         }
         else {
-            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            Get-McpPublicSha256 -Path $path -Phase release
         }
         if ($actual -ne ([string]$entry.sha256).ToLowerInvariant()) {
             throw "Immutable release file hash mismatch: $($entry.path)"
@@ -181,7 +203,7 @@ function Assert-McpPublicReleaseAttestation {
         throw 'Release attestation identity does not match manifest.json.'
     }
     $expectedManifestHash = ([string]$attestation.manifestSha256).ToLowerInvariant()
-    $actualManifestHash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualManifestHash = Get-McpPublicSha256 -Path $manifestPath -Phase attestation
     if ($expectedManifestHash -notmatch '^[a-f0-9]{64}$' -or $actualManifestHash -ne $expectedManifestHash) {
         throw 'Release attestation manifest hash mismatch.'
     }

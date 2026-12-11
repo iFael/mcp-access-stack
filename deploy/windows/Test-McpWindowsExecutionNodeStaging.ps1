@@ -55,7 +55,8 @@ function New-TestDistribution {
         [Parameter(Mandatory = $true)][string]$Root,
         [Parameter(Mandatory = $true)][string]$ReleaseId,
         [Parameter(Mandatory = $true)][string]$Commit,
-        [switch]$LegacyFormat
+        [switch]$LegacyFormat,
+        [switch]$IncludeBootstrap
     )
 
     $release = Join-Path $Root "releases\$ReleaseId"
@@ -172,6 +173,14 @@ function New-TestDistribution {
         manifestSha256 = (Get-FileHash -LiteralPath $releaseManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
     })
 
+    if ($IncludeBootstrap) {
+        $bootstrap = Join-Path $Root 'deploy\windows'
+        New-Item -ItemType Directory -Path $bootstrap -Force | Out-Null
+        foreach ($name in @('Stage-McpWindowsExecutionNodeCandidate.ps1', 'PublicDistribution.Common.ps1', 'WindowsExecutionNode.Common.ps1')) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $bootstrap
+        }
+    }
+
     $distributionFiles = @(
         Get-ChildItem -LiteralPath $Root -Recurse -File |
             Where-Object { $_.Name -ne 'distribution-manifest.ps1' } |
@@ -241,6 +250,28 @@ try {
     if ($null -ne $state.active -or [string]$state.candidate.releaseId -ne $releaseId) {
         throw 'Candidate staging changed active or failed to persist candidate.'
     }
+
+    # Validate the exact archive gate used by the packaging workflows.
+    $archiveDistribution = Join-Path $testRoot 'archive-distribution'
+    New-TestDistribution -Root $archiveDistribution -ReleaseId $releaseId -Commit ('a' * 40) -IncludeBootstrap
+    $archive = Join-Path $testRoot 'fixture-windows-x64.zip'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($archiveDistribution, $archive)
+    $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-TestUtf8 -Path "$archive.sha256" -Content "$archiveHash *fixture-windows-x64.zip"
+    $archiveProof = & (Join-Path $PSScriptRoot 'Test-McpWindowsExecutionNodeArchive.ps1') `
+        -ArchivePath $archive -ExpectedReleaseId $releaseId -ExpectedCommit ('a' * 40) | ConvertFrom-Json
+    if ($archiveProof.status -cne 'passed' -or $archiveProof.promoted -ne $false) {
+        throw 'Archive prepare proof is invalid.'
+    }
+    Write-TestUtf8 -Path "$archive.sha256" -Content (('0' * 64) + ' *fixture-windows-x64.zip')
+    $archiveRejected = $false
+    try {
+        & (Join-Path $PSScriptRoot 'Test-McpWindowsExecutionNodeArchive.ps1') `
+            -ArchivePath $archive -ExpectedReleaseId $releaseId -ExpectedCommit ('a' * 40) | Out-Null
+    }
+    catch { $archiveRejected = $_.Exception.Message -like '*archive SHA-256 validation failed*' }
+    if (-not $archiveRejected) { throw 'Archive prepare accepted a wrong checksum.' }
 
     $second = Invoke-TestStage -DistributionRoot $distribution -InstallationRoot $installation
     if ($second.alreadyPrepared -ne $true -or $second.activeChanged -ne $false) {

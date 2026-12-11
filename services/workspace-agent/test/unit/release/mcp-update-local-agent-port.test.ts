@@ -30,6 +30,18 @@ describe("native prepare failure diagnostic", () => {
     expect(diagnostic).toBe("exitCode=1; failureCode=HASH_READ_ACCESS_DENIED");
     expect(diagnostic).not.toContain("private diagnostic fixture");
     expect(observed).toEqual([[{ workspaceId: "local-companion", id }, { ownerScope: "user:fixture" }]]);
+    for (const [stderr, timedOut, expected] of [
+      ["MCP_HASH_DIAGNOSTIC code=HASH_READ_ACCESS_DENIED phase=distribution private fixture", false, "HASH_READ_ACCESS_DENIED; phase=distribution"],
+      ["MCP_HASH_DIAGNOSTIC code=HASH_READ_FAILED phase=archive private fixture", false, "HASH_READ_FAILED; phase=archive"],
+      ["MCP_HASH_DIAGNOSTIC code=arbitrary phase=distribution", false, "unknown"],
+      ["MCP_HASH_DIAGNOSTIC code=HASH_READ_FAILED phase=arbitrary", false, "unknown"],
+      ["MCP_HASH_DIAGNOSTIC code=HASH_READ_FAILED phase=archive", true, "PREPARE_TIMEOUT"],
+    ] as const) {
+      task = { id, operation: "prepare_release", state: "failed",
+        result: { status: "executed", exitCode: 1, timedOut, stderr } };
+      await expect(port.prepareFailureSummary!(id, "user:fixture"))
+        .resolves.toBe("exitCode=1; failureCode=" + expected);
+    }
     task = { id, operation: "other", state: "failed" };
     await expect(port.prepareFailureSummary!(id, "user:fixture")).resolves.toBeNull();
     task = null;
