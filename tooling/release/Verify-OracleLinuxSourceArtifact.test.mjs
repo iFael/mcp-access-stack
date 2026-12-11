@@ -70,6 +70,10 @@ test("Oracle-only workflow enforces existing tag, main CAS and successful CI", (
   assert.match(workflow, /workflow_id == \$id/);
   assert.match(workflow, /git\/ref\/heads\/main/g);
   assert.match(workflow, /duplicate_count/);
+  assert.match(workflow, /inputs\.operation_id/);
+  assert.match(workflow, /GITHUB_RUN_ATTEMPT.*"1"/);
+  assert.match(workflow, /startswith\(\$title \+ " \["\)/);
+  assert.match(workflow, /commit:\$EXPECTED_SHA/);
   assert.match(workflow, /cancel-in-progress: false/);
   assert.match(workflow, /git archive --format=tar/);
   assert.match(workflow, /gzip -n/);

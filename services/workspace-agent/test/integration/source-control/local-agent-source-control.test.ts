@@ -45,6 +45,7 @@ function sourceControlPolicy(capabilities: string[], options: {
 
 async function setupAgent(options: {
   capabilities: string[];
+  workspaceId?: string;
   accountOwners?: string[];
   additionalRepositories?: string[];
   origin?: string;
@@ -70,6 +71,7 @@ async function setupAgent(options: {
         ? {}
         : { confirmationMode: options.confirmationMode }),
     }),
+    ...(options.workspaceId===undefined ? {} : {id:options.workspaceId}),
     sourceControl: sourceControlPolicy(options.capabilities, {
       ...(options.accountOwners === undefined ? {} : { accountOwners: options.accountOwners }),
       ...(options.additionalRepositories === undefined ? {} : { additionalRepositories: options.additionalRepositories }),
@@ -340,6 +342,24 @@ describe("LocalAgent unified guarded GitHub workflow operation", () => {
     expect(count).toBe(0);
     expect((await agent.githubWorkflowOperation({...input,mode:"reconcile"},context)).status)
       .toBe("outcome_unknown");
+  });
+
+  it("requires the separate publication permission for Oracle-only, not generic workflow dispatch",async()=>{
+    let count=0;
+    const workflowClient:GitHubWorkflowApiClient={
+      getMainRef:async()=>({ref:"refs/heads/main",object:{type:"commit",sha:SHA_A}}),
+      getWorkflowRuns:async()=>({total_count:0,workflow_runs:[]}),
+      dispatchWorkflow:async()=>{count++;},
+    };
+    const {agent}=await setupAgent({workspaceId:"mcp-access-stack",
+      capabilities:["github.repository.read","github.workflow.dispatch","github.workflow.bootstrap"],
+      workflowClient,origin:"https://github.com/iFael/mcp-access-stack.git"});
+    const oracle={...input,workspaceId:"mcp-access-stack",owner:"iFael",repository:"mcp-access-stack",
+      workflow:"oracle-linux-only-distribution.yml" as const,tag:"v1.1.0-oracle.1",
+      ciRunId:123,bootstrapOperationId:"11111111-2222-4333-8444-555555555556"};
+    await expect(agent.githubWorkflowOperation({...oracle,mode:"dispatch"},context)).rejects.toThrow();
+    expect(count).toBe(0);
+    expect((await agent.githubWorkflowOperation({...oracle,mode:"reconcile"},context)).status).toBe("outcome_unknown");
   });
 
   it("submits at most once, then reconciles by the exact durable operationId",async()=>{

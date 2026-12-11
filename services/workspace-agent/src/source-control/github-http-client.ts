@@ -2,6 +2,7 @@ import {
   abortSignalError,
   AppError,
   githubRepositoryFullNameSchema,
+  isOracleOnlyReleaseTag,
   type OperationContext,
 } from "@vs-code-gpt/shared";
 import type { GitHubCredentialProvider } from "./github-credential-provider.js";
@@ -453,13 +454,21 @@ export class GitHubHttpClient implements GitHubApiClient {
     expectedSha: string, inputs: Record<string, string>, context?: OperationContext): Promise<void> {
     if (!["edge-f09-guarded-rollout.yml","release-tag-bootstrap.yml","release.yml",
       "edge-cas-candidate-stage.yml","edge-catalog-activate.yml","edge-catalog-recover-prepare.yml",
-      "companion-only-distribution.yml","cloudflare-version-inventory.yml","github-credential-qualification.yml"].includes(workflow)) {
+      "companion-only-distribution.yml","oracle-linux-only-distribution.yml","cloudflare-version-inventory.yml","github-credential-qualification.yml"].includes(workflow)) {
       throw new AppError("INVALID_ARGUMENT", "Workflow dispatch is not allowlisted.");
     }
     if (workflow === "github-credential-qualification.yml" && (owner !== "iFael" || repository !== "mcp-access-stack")) {
       throw new AppError("INVALID_ARGUMENT", "Credential qualification repository is not allowlisted.");
     }
-    const requestInputs = workflow === "release-tag-bootstrap.yml"
+    const oracleTag = isOracleOnlyReleaseTag(inputs.tag ?? "");
+    const canonical = owner === "iFael" && repository === "mcp-access-stack";
+    if ((workflow === "oracle-linux-only-distribution.yml" && (!canonical || !oracleTag)) ||
+        (workflow === "release-tag-bootstrap.yml" && (inputs.tag ?? "").includes("-oracle.") && (!canonical || !oracleTag))) {
+      throw new AppError("INVALID_ARGUMENT", "Oracle-only distribution identity is not allowlisted.");
+    }
+    const requestInputs = workflow === "oracle-linux-only-distribution.yml"
+      ? {operation_id: inputs.operation_id ?? "",tag: inputs.tag ?? "",expected_sha: expectedSha,ci_run_id: inputs.ci_run_id ?? ""}
+      : workflow === "release-tag-bootstrap.yml"
       ? {operation_id: inputs.operation_id ?? "",tag: inputs.tag ?? "",expected_sha: expectedSha}
       : workflow === "release.yml"
         ? {operation_id: inputs.operation_id ?? "",tag: inputs.tag ?? "",expected_main_sha: expectedSha,release_mode: "build_publish"}

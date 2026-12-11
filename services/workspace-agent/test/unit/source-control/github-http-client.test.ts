@@ -230,6 +230,18 @@ describe("GitHubHttpClient fixed transport", () => {
     expect(JSON.parse(String(requestOf(fetchImpl).init.body))).toEqual({
       ref:"main",inputs:{operation_id:op,expected_main_sha:"a".repeat(40)}});
   });
+  it("dispatches Oracle-only only for the canonical repository with exact typed inputs",async()=>{
+    const fetchImpl=jest.fn(async()=>new Response(null,{status:204}));
+    const client=new GitHubHttpClient({credentialProvider,fetchImpl:fetchImpl as typeof fetch});
+    const op="11111111-2222-4333-8444-555555555555";
+    const inputs={operation_id:op,tag:"v1.1.0-oracle.1",ci_run_id:"123",stage_run_id:"must-not-forward"};
+    await expect(client.dispatchWorkflow("octo","app","oracle-linux-only-distribution.yml","a".repeat(40),inputs)).rejects.toMatchObject({code:"INVALID_ARGUMENT"});
+    await client.dispatchWorkflow("iFael","mcp-access-stack","oracle-linux-only-distribution.yml","a".repeat(40),inputs);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(requestOf(fetchImpl).url).toBe("https://api.github.com/repos/iFael/mcp-access-stack/actions/workflows/oracle-linux-only-distribution.yml/dispatches");
+    expect(JSON.parse(String(requestOf(fetchImpl).init.body))).toEqual({
+      ref:"main",inputs:{operation_id:op,tag:"v1.1.0-oracle.1",expected_sha:"a".repeat(40),ci_run_id:"123"}});
+  });
   it("dispatches the companion publication with only the operation, main SHA and CI run inputs", async () => {
     const fetchImpl=jest.fn(async()=>new Response(null,{status:204}));
     const client=new GitHubHttpClient({credentialProvider,fetchImpl:fetchImpl as typeof fetch});

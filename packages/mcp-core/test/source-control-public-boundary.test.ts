@@ -172,6 +172,22 @@ describe("unified workflow bootstrap provenance",()=>{
       {token:"synthetic-fixture"},{tag:"v1.0.0"},{ciRunId:1},{stageRunId:1}])
       expect(githubWorkflowOperationInputSchema.safeParse({...qualification,...invalid}).success).toBe(false);
   });
+  it("restricts Oracle-only publication to the canonical repository, reserved tag and exact CI/bootstrap identity",()=>{
+    const oracle={...base,workspaceId:"mcp-access-stack",owner:"iFael",repository:"mcp-access-stack",
+      workflow:"oracle-linux-only-distribution.yml",tag:"v1.1.0-oracle.1",ciRunId:123,
+      bootstrapOperationId:"11111111-2222-4333-8444-555555555555"};
+    expect(githubWorkflowOperationInputSchema.safeParse(oracle).success).toBe(true);
+    expect(githubWorkflowOperationInputSchema.safeParse({...oracle,mode:"reconcile"}).success).toBe(true);
+    for(const invalid of [{workspaceId:"other"},{owner:"other"},{repository:"other"},
+      {tag:"v1.1.0-beta.90"},{tag:"v1.1.0-companion.1"},{tag:"v1.1.0-oracle.0"},
+      {ciRunId:undefined},{ciRunId:0},{stageRunId:1},{bootstrapOperationId:undefined},
+      {bootstrapOperationId:oracle.operationId}])
+      expect(githubWorkflowOperationInputSchema.safeParse({...oracle,...invalid}).success).toBe(false);
+    const bootstrap={...oracle,workflow:"release-tag-bootstrap.yml",ciRunId:undefined,bootstrapOperationId:undefined};
+    expect(githubWorkflowOperationInputSchema.safeParse(bootstrap).success).toBe(true);
+    expect(githubWorkflowOperationInputSchema.safeParse({...bootstrap,workspaceId:"other"}).success).toBe(false);
+    expect(githubWorkflowOperationInputSchema.safeParse({...oracle,workflow:"release.yml",ciRunId:undefined}).success).toBe(false);
+  });
   it("accepts the companion publication with ciRunId only, and ciRunId nowhere else",()=>{
     const companion={workspaceId:"repo",owner:"octo",repository:"app",mode:"dispatch" as const,
       workflow:"companion-only-distribution.yml" as const,
