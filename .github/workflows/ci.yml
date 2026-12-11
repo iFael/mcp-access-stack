@@ -587,9 +587,6 @@ jobs:
       - name: Validate Windows distribution
         run: pwsh -NoLogo -NoProfile -File deploy/windows/Test-WindowsDistribution.ps1
 
-      - name: Diagnose published companion prepare (isolated runner)
-        run: pwsh -NoLogo -NoProfile -File deploy/windows/Test-McpPublishedCompanionPrepare.ps1
-
   pr-linux-runtime:
     needs: impact
     if: >-

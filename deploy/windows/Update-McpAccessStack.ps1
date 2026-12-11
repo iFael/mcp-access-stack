@@ -62,7 +62,7 @@ try {
         (Get-Content -LiteralPath $hashPath -Raw),
         '(?i)\b[a-f0-9]{64}\b'
     )).Value.ToLowerInvariant()
-    $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actualHash = Get-McpPublicSha256 -Path $archivePath -Phase archive
     if (-not $expectedHash -or $actualHash -ne $expectedHash) {
         throw 'Downloaded release archive failed SHA-256 validation.'
     }

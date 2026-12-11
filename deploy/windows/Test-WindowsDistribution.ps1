@@ -69,6 +69,7 @@ Assert-ContainsAll -Label 'Public release workflow' -Source $releaseWorkflow -To
     'New-McpWindowsExecutionNodeArtifacts.ps1',
     'New-McpPublicDistribution.ps1',
     'Test-McpWindowsExecutionNodePackage.ps1',
+    'Test-McpWindowsExecutionNodeArchive.ps1',
     'timeout-minutes: 5'
 )
 Assert-ContainsNone -Label 'Public release workflow' -Source $releaseWorkflow -Tokens @(
@@ -101,6 +102,7 @@ Assert-ContainsAll -Label 'Companion-only workflow' -Source $companionWorkflow -
     'New-McpPublicDistribution.ps1',
     "-WorkflowName 'Companion-only distribution'",
     'Test-McpWindowsExecutionNodePackage.ps1',
+    'Test-McpWindowsExecutionNodeArchive.ps1',
     'Get-FileHash',
     'actions/upload-artifact@',
     'retention-days: 30',
@@ -371,6 +373,8 @@ Assert-ContainsNone -Label 'Windows updater' -Source $updater -Tokens @(
 )
 
 & (Join-Path $PSScriptRoot 'Test-McpWindowsScheduledTaskSecurity.ps1')
+
+& (Join-Path $PSScriptRoot 'Test-McpPublicHashDiagnostic.ps1')
 
 & (Join-Path $PSScriptRoot 'Test-McpWindowsExecutionNodeStaging.ps1')
 

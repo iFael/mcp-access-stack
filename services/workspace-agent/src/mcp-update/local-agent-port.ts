@@ -229,10 +229,12 @@ export function createLocalAgentReleasePort(agent: () => LocalAgent, workspaceId
       const { exitCode, timedOut, stderr } = task.result;
       // Report a fixed symptom classification, not an inferred security
       // vendor or raw stderr/paths/credentials from the private task.
-      const failureCode = timedOut ? "PREPARE_TIMEOUT" :
-        /Get-FileHash/iu.test(stderr) && /Access to the path/iu.test(stderr) && /is denied/iu.test(stderr)
-          ? "HASH_READ_ACCESS_DENIED" : "unknown";
-      return `exitCode=${Number.isSafeInteger(exitCode) ? exitCode : "unknown"}; failureCode=${failureCode}`;
+      const nativeHash = local ? /MCP_HASH_DIAGNOSTIC code=(HASH_READ_ACCESS_DENIED|HASH_READ_FAILED) phase=(archive|distribution|release|attestation)(?![\w-])/u.exec(stderr) : null;
+      const failureCode = timedOut ? "PREPARE_TIMEOUT" : nativeHash?.[1] ??
+        (/Get-FileHash/iu.test(stderr) && /Access to the path/iu.test(stderr) && /is denied/iu.test(stderr)
+          ? "HASH_READ_ACCESS_DENIED" : "unknown");
+      const phase = !timedOut && nativeHash ? `; phase=${nativeHash[2]}` : "";
+      return `exitCode=${Number.isSafeInteger(exitCode) ? exitCode : "unknown"}; failureCode=${failureCode}${phase}`;
     },
     promote: async (releaseId, confirmationId) => {
       const result = await agent().promoteRelease({ workspaceId, releaseId, ...(confirmationId === undefined ? {} : { confirmationId }) });

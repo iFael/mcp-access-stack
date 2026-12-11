@@ -222,6 +222,15 @@ jobs:
             throw 'Companion distribution checksum mismatch.'
           }
 
+      - name: Validate actual companion archive prepare
+        env:
+          RELEASE_ID: ${{ needs.preflight.outputs.release-id }}
+          SOURCE_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          & ./deploy/windows/Test-McpWindowsExecutionNodeArchive.ps1 `
+            -ArchivePath (Join-Path $env:RUNNER_TEMP "companion-distribution/v$env:RELEASE_ID-windows-x64.zip") `
+            -ExpectedReleaseId $env:RELEASE_ID -ExpectedCommit $env:SOURCE_COMMIT
+
       - name: Recheck main CAS before making the checksummed artifact available
         env:
           GH_TOKEN: ${{ github.token }}

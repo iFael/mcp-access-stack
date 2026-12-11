@@ -378,7 +378,7 @@ function Assert-McpWindowsExecutionNodeMaterializedRelease {
             throw "Materialized execution-node release is missing a manifest file: $relativePath"
         }
         $expectedHash = ([string]$entry.sha256).ToLowerInvariant()
-        $actualHash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $actualHash = Get-McpPublicSha256 -Path $targetPath -Phase release
         if ($expectedHash -notmatch '^[a-f0-9]{64}$' -or $actualHash -ne $expectedHash) {
             throw "Materialized execution-node release hash mismatch: $relativePath"
         }
@@ -454,7 +454,7 @@ function Assert-McpWindowsExecutionNodeRelease {
             return [string]$VerifiedFileHashes[$key]
         }
         $path = Resolve-McpPublicChildPath -Root $release -RelativePath $RelativePath
-        return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        return Get-McpPublicSha256 -Path $path -Phase release
     }
 
     $releaseManifest = Assert-McpPublicReleaseFiles -ReleaseRoot $release -VerifiedFileHashes $VerifiedFileHashes
