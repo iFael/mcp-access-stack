@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  AppError, type MutationReceiptIdentity, type MutationReceiptStore, type OperationContext,
+  AppError, isOracleOnlyReleaseTag, type MutationReceiptIdentity, type MutationReceiptStore, type OperationContext,
 } from "@vs-code-gpt/shared";
 import type { GitHubWorkflowApiClient, GitHubWorkflowRunRecord } from "./github-http-client.js";
 
@@ -13,9 +13,10 @@ const EDGE_STAGE = "edge-cas-candidate-stage.yml" as const;
 const EDGE_ACTIVATE = "edge-catalog-activate.yml" as const;
 const EDGE_RECOVER = "edge-catalog-recover-prepare.yml" as const;
 const COMPANION = "companion-only-distribution.yml" as const;
+const ORACLE_ONLY = "oracle-linux-only-distribution.yml" as const;
 const CLOUDFLARE_INVENTORY = "cloudflare-version-inventory.yml" as const;
 const GITHUB_CREDENTIAL_QUALIFICATION = "github-credential-qualification.yml" as const;
-const WORKFLOWS = [F09_WORKFLOW, TAG_BOOTSTRAP, PUBLIC_RELEASE, EDGE_STAGE, EDGE_ACTIVATE, EDGE_RECOVER, COMPANION, CLOUDFLARE_INVENTORY, GITHUB_CREDENTIAL_QUALIFICATION] as const;
+const WORKFLOWS = [F09_WORKFLOW, TAG_BOOTSTRAP, PUBLIC_RELEASE, EDGE_STAGE, EDGE_ACTIVATE, EDGE_RECOVER, COMPANION, ORACLE_ONLY, CLOUDFLARE_INVENTORY, GITHUB_CREDENTIAL_QUALIFICATION] as const;
 // Each workflow's run-name; the operation finds its own run only by this title.
 const RUN_TITLE_PREFIX: Record<(typeof WORKFLOWS)[number], string> = {
   [F09_WORKFLOW]: "mcp-release-",
@@ -25,6 +26,7 @@ const RUN_TITLE_PREFIX: Record<(typeof WORKFLOWS)[number], string> = {
   [EDGE_ACTIVATE]: "mcp-edge-catalog-",
   [EDGE_RECOVER]: "mcp-edge-catalog-recovery-",
   [COMPANION]: "mcp-companion-publish-",
+  [ORACLE_ONLY]: "oracle-linux ",
   [CLOUDFLARE_INVENTORY]: "mcp-cloudflare-inventory-",
   [GITHUB_CREDENTIAL_QUALIFICATION]: "mcp-github-credential-",
 };
@@ -85,6 +87,7 @@ export class GitHubReleaseWorkflowOperation {
     // Validate remote provenance BEFORE reserving an intent: temporary missing
     // bootstrap/CI evidence must never consume the one-shot dispatch receipt.
     if (input.workflow === PUBLIC_RELEASE && !await this.preflightPublicRelease(input,context)) return unknown;
+    if (input.workflow === ORACLE_ONLY && !await this.preflightOracleOnly(input,context)) return unknown;
     const reservation = await this.options.receipts.reserve(identity);
     if (reservation.disposition === "replay_completed") return {status:"submitted",operationId:input.operationId};
     if (reservation.disposition !== "execute") return unknown;
@@ -94,6 +97,9 @@ export class GitHubReleaseWorkflowOperation {
           ref.object.sha !== input.expectedMainSha) throw new Error("RELEASE_MAIN_SHA_MISMATCH");
       if (input.workflow === PUBLIC_RELEASE && !await this.preflightPublicRelease(input,context)) {
         throw new Error("PUBLIC_RELEASE_PRECONDITION_CHANGED");
+      }
+      if (input.workflow === ORACLE_ONLY && !await this.preflightOracleOnly(input,context)) {
+        throw new Error("ORACLE_ONLY_PRECONDITION_CHANGED");
       }
       const prior = await this.matchingRuns(input,context);
       if (prior !== null) throw new Error("RELEASE_WORKFLOW_ALREADY_EXISTS");
@@ -118,6 +124,10 @@ export class GitHubReleaseWorkflowOperation {
   async reconcile(input: GitHubReleaseWorkflowInput, context: OperationContext): Promise<GitHubReleaseWorkflowObservation> {
     const identity = this.identity(input,context);
     const receipt = await this.options.receipts.get(identity.idempotencyKey);
+    // Oracle-only reconciliation must preserve all original inputs, including
+    // CI/bootstrap identity; a run title alone cannot establish their receipt.
+    if (input.workflow===ORACLE_ONLY && receipt===undefined)
+      return {status:"outcome_unknown",operationId:input.operationId};
     if (receipt !== undefined) await this.options.receipts.reserve(identity);
     try {
       const observed = await this.matchingRuns(input,context);
@@ -199,6 +209,31 @@ export class GitHubReleaseWorkflowOperation {
     } catch { return false; }
   }
 
+  private async preflightOracleOnly(input: GitHubReleaseWorkflowInput,context: OperationContext):Promise<boolean> {
+    try {
+      if (!this.options.client.getTagRef || !input.bootstrapOperationId) return false;
+      const bootstrapInput:GitHubReleaseWorkflowInput={
+        workspaceId:input.workspaceId,owner:input.owner,repository:input.repository,
+        workflow:TAG_BOOTSTRAP,tag:input.tag!,expectedMainSha:input.expectedMainSha,
+        operationId:input.bootstrapOperationId,
+      };
+      const expected=this.identity(bootstrapInput,context);
+      const receipt=await this.options.receipts.get(expected.idempotencyKey);
+      if (receipt?.state!=="completed" ||
+          receipt.identity.canonicalArgumentsDigest!==expected.canonicalArgumentsDigest) return false;
+      const bootstrap=await this.matchingRuns(bootstrapInput,context);
+      if (bootstrap?.status!=="completed" || bootstrap.conclusion!=="success") return false;
+      const ref=await this.options.client.getTagRef(input.owner,input.repository,input.tag!,context);
+      if (ref.ref!=="refs/tags/"+input.tag || ref.object.type!=="commit" ||
+          ref.object.sha!==input.expectedMainSha) return false;
+      const response=await this.options.client.getWorkflowRuns(input.owner,input.repository,ORACLE_ONLY,input.expectedMainSha,context);
+      if (!Number.isSafeInteger(response.total_count) || response.total_count<0 || response.total_count>=100 ||
+          !Array.isArray(response.workflow_runs) || response.workflow_runs.length!==response.total_count) return false;
+      const title="oracle-linux "+input.tag+" @ "+input.expectedMainSha;
+      return !response.workflow_runs.some(run=>run.display_title===title || run.display_title.startsWith(title+" ["));
+    } catch { return false; }
+  }
+
   private async matchingRuns(input: GitHubReleaseWorkflowInput,context: OperationContext):Promise<GitHubWorkflowRunRecord|null> {
     const response=await this.options.client.getWorkflowRuns(input.owner,input.repository,input.workflow,input.expectedMainSha,context);
     if (!Number.isSafeInteger(response.total_count) || response.total_count<0 ||
@@ -206,7 +241,9 @@ export class GitHubReleaseWorkflowOperation {
         response.workflow_runs.length>100 || response.workflow_runs.length!==response.total_count) {
       throw new Error("RELEASE_WORKFLOW_RUNS_NOT_EXHAUSTIVE");
     }
-    const title=RUN_TITLE_PREFIX[input.workflow]+input.operationId;
+    const title=input.workflow===ORACLE_ONLY
+      ? "oracle-linux "+input.tag+" @ "+input.expectedMainSha+" ["+input.operationId+"]"
+      : RUN_TITLE_PREFIX[input.workflow]+input.operationId;
     const matches=response.workflow_runs.filter(run=>run.display_title===title);
     if(matches.length>1)throw new Error("RELEASE_WORKFLOW_IDENTITY_AMBIGUOUS");
     const run=matches[0];
@@ -227,15 +264,20 @@ export class GitHubReleaseWorkflowOperation {
       !WORKFLOWS.includes(input.workflow) ||
       (input.workflow===GITHUB_CREDENTIAL_QUALIFICATION &&
         (input.workspaceId!=="mcp-access-stack" || input.owner!=="iFael" || input.repository!=="mcp-access-stack")) ||
-      (input.workflow===PUBLIC_RELEASE || input.workflow===TAG_BOOTSTRAP
-        ? !input.tag || !PUBLIC_TAG.test(input.tag) || input.tag.includes("-oracle.") ||
-          input.tag.includes("-companion.") : input.tag!==undefined) ||
-      (input.workflow !== PUBLIC_RELEASE && input.bootstrapOperationId!==undefined) ||
+      (input.workflow===PUBLIC_RELEASE || input.workflow===TAG_BOOTSTRAP || input.workflow===ORACLE_ONLY
+        ? !input.tag || !PUBLIC_TAG.test(input.tag) || input.tag.includes("-companion.") ||
+          (input.tag.includes("-oracle.") && (!isOracleOnlyReleaseTag(input.tag) ||
+            input.workflow===PUBLIC_RELEASE || input.workspaceId!=="mcp-access-stack" ||
+            input.owner!=="iFael" || input.repository!=="mcp-access-stack"))
+        : input.tag!==undefined) ||
+      (input.workflow===ORACLE_ONLY && (!input.tag || !isOracleOnlyReleaseTag(input.tag) ||
+        !input.bootstrapOperationId || input.bootstrapOperationId===input.operationId || input.ciRunId===undefined)) ||
+      (input.workflow !== PUBLIC_RELEASE && input.workflow !== ORACLE_ONLY && input.bootstrapOperationId!==undefined) ||
       (input.bootstrapOperationId!==undefined && !UUID.test(input.bootstrapOperationId)) ||
       (input.workflow === EDGE_ACTIVATE
         ? input.stageRunId!==undefined && (!Number.isSafeInteger(input.stageRunId) || input.stageRunId<1)
         : input.stageRunId!==undefined) ||
-      (input.workflow === COMPANION
+      (input.workflow === COMPANION || input.workflow === ORACLE_ONLY
         ? input.ciRunId!==undefined && (!Number.isSafeInteger(input.ciRunId) || input.ciRunId<1)
         : input.ciRunId!==undefined) ||
       !SHA.test(input.expectedMainSha) ||
@@ -263,6 +305,6 @@ export class GitHubReleaseWorkflowOperation {
           ? `release-workflow:${input.workspaceId}:${input.workflow}:${input.operationId}`
         : input.workflow === TAG_BOOTSTRAP
           ? `release-workflow:${input.workspaceId}:tag-bootstrap:${input.operationId}`
-          : `release-workflow:${input.workspaceId}:public:${input.owner.toLowerCase()}/${input.repository.toLowerCase()}:${input.tag}`};
+          : `release-workflow:${input.workspaceId}:${input.workflow===ORACLE_ONLY?"oracle-only":"public"}:${input.owner.toLowerCase()}/${input.repository.toLowerCase()}:${input.tag}`};
   }
 }

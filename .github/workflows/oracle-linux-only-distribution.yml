@@ -1,10 +1,14 @@
 name: Oracle Linux-only source distribution
 
-run-name: oracle-linux ${{ inputs.tag }} @ ${{ inputs.expected_sha }}
+run-name: ${{ inputs.operation_id != '' && format('oracle-linux {0} @ {1} [{2}]', inputs.tag, inputs.expected_sha, inputs.operation_id) || format('oracle-linux {0} @ {1}', inputs.tag, inputs.expected_sha) }}
 
 on:
   workflow_dispatch:
     inputs:
+      operation_id:
+        description: Stable UUID for typed publication (optional for legacy owner dispatch)
+        required: false
+        type: string
       tag:
         description: Existing reserved Oracle tag vX.Y.Z[-pre]-oracle.N
         required: true
@@ -50,15 +54,20 @@ jobs:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
           CI_RUN_ID: ${{ inputs.ci_run_id }}
           RELEASE_TAG: ${{ inputs.tag }}
+          OPERATION_ID: ${{ inputs.operation_id }}
         run: |
           set -euo pipefail
+          if [[ -n "$OPERATION_ID" ]]; then
+            [[ "$GITHUB_RUN_ATTEMPT" == "1" ]]
+            [[ "$OPERATION_ID" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]]
+          fi
           [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$CI_RUN_ID" =~ ^[1-9][0-9]{0,15}$ ]]
           [[ ${#RELEASE_TAG} -le 64 ]]
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?-oracle\.[1-9][0-9]*$ ]]
           [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
-          tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')"
-          [[ "$tag_sha" == "$EXPECTED_SHA" ]]
+          tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.type + ":" + .object.sha')"
+          [[ "$tag_sha" == "commit:$EXPECTED_SHA" ]]
           remote_main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
           [[ "$remote_main" == "$EXPECTED_SHA" ]]
           evidence="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID" \
@@ -74,7 +83,7 @@ jobs:
           [[ "$(jq 'length' <<< "$previous")" -lt 100 ]]
           duplicate_count="$(jq -r --arg title "oracle-linux $RELEASE_TAG @ $EXPECTED_SHA" \
             --argjson current "$GITHUB_RUN_ID" \
-            '[.[] | select(.displayTitle == $title and .databaseId != $current)] | length' \
+            '[.[] | select((.displayTitle == $title or (.displayTitle | startswith($title + " ["))) and .databaseId != $current)] | length' \
             <<< "$previous")"
           [[ "$duplicate_count" == "0" ]]
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json id >/dev/null 2>&1; then

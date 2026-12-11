@@ -96,6 +96,9 @@ describe("deterministic tool-result checkpoints",()=>{
     expect(checkpoint).toMatchObject({kind:"issue",recordId:"mcp-workflow:"+operationId,
       confidence:"inferred",evidenceRefs:["github:run:45083739015"]});
     expect(checkpoint!.content).toContain("failure");
+    expect(checkpointFromNativeTool("github_workflow_operation",
+      {...input,workflow:"oracle-linux-only-distribution.yml"},result,repo)?.content)
+      .toContain("oracle-linux-only-distribution.yml");
     expect(checkpoint!.content).not.toContain("secret-not-to-persist");
     expect(checkpointFromNativeTool("github_workflow_operation",input,result,repo)).toEqual(checkpoint);
     expect(checkpointFromNativeTool("github_workflow_operation",input,

@@ -977,10 +977,16 @@ export const GITHUB_OPERATION_WORKFLOWS = [
   "edge-catalog-activate.yml",
   "edge-catalog-recover-prepare.yml",
   "companion-only-distribution.yml",
+  "oracle-linux-only-distribution.yml",
   "cloudflare-version-inventory.yml",
   "github-credential-qualification.yml",
 ] as const;
 export type GitHubOperationWorkflow = (typeof GITHUB_OPERATION_WORKFLOWS)[number];
+
+export function isOracleOnlyReleaseTag(tag: string): boolean {
+  return tag.length <= 64 && /^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?-oracle\.[1-9][0-9]*$/u.test(tag)
+    && !tag.includes("-companion.") && tag.indexOf("-oracle.") === tag.lastIndexOf("-oracle.");
+}
 
 export const githubWorkflowOperationInputSchema = z.object({
   workspaceId: workspaceIdSchema,
@@ -1001,12 +1007,19 @@ export const githubWorkflowOperationInputSchema = z.object({
     ctx.addIssue({code:"custom",message:"Credential qualification is restricted to the canonical MCP V3 repository."});
   }
   const isPublic=input.workflow==="release.yml";
-  const needsTag=isPublic || input.workflow==="release-tag-bootstrap.yml";
-  if((needsTag && (!input.tag || input.tag.includes("-oracle.") || input.tag.includes("-companion."))) ||
+  const isOracle=input.workflow==="oracle-linux-only-distribution.yml";
+  const isBootstrap=input.workflow==="release-tag-bootstrap.yml";
+  const oracleTag=input.tag!==undefined && isOracleOnlyReleaseTag(input.tag);
+  const canonical=input.workspaceId==="mcp-access-stack" && input.owner==="iFael" && input.repository==="mcp-access-stack";
+  const needsTag=isPublic || isOracle || isBootstrap;
+  if((needsTag && (!input.tag || input.tag.includes("-companion.") ||
+        (input.tag.includes("-oracle.") && (!oracleTag || !canonical || !(isOracle || isBootstrap))))) ||
+      (isOracle && (!oracleTag || !canonical || !input.bootstrapOperationId ||
+        input.bootstrapOperationId===input.operationId)) ||
       (!needsTag && input.tag!==undefined) ||
       (isPublic && input.mode==="dispatch" && !input.bootstrapOperationId) ||
-      (!isPublic && input.bootstrapOperationId!==undefined)){
-    ctx.addIssue({code:"custom",message:"Public release dispatch needs an exact bootstrapOperationId; other workflows forbid that field."});
+      (!isPublic && !isOracle && input.bootstrapOperationId!==undefined)){
+    ctx.addIssue({code:"custom",message:"Release publication requires the permitted tag and bootstrap identity; Oracle-only requires a distinct bootstrap operation in the canonical repository."});
   }
   const isActivation=input.workflow==="edge-catalog-activate.yml";
   if((isActivation && input.mode==="dispatch" && input.stageRunId===undefined) ||
@@ -1014,9 +1027,9 @@ export const githubWorkflowOperationInputSchema = z.object({
     ctx.addIssue({code:"custom",message:"Edge catalog activation dispatch needs stageRunId; other workflows forbid that field."});
   }
   const isCompanion=input.workflow==="companion-only-distribution.yml";
-  if((isCompanion && input.mode==="dispatch" && input.ciRunId===undefined) ||
-      (!isCompanion && input.ciRunId!==undefined)){
-    ctx.addIssue({code:"custom",message:"Companion publication dispatch needs ciRunId; other workflows forbid that field."});
+  if(((isCompanion && input.mode==="dispatch") || isOracle) && input.ciRunId===undefined ||
+      (!isCompanion && !isOracle && input.ciRunId!==undefined)){
+    ctx.addIssue({code:"custom",message:"Companion and Oracle-only publication require the pinned CI run; other workflows forbid that field."});
   }
 });
 export type GitHubWorkflowOperationInput = z.infer<typeof githubWorkflowOperationInputSchema>;

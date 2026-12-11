@@ -2019,7 +2019,7 @@ export class LocalAgent {
           : parsed.workflow === "release-tag-bootstrap.yml"
             ? "github.workflow.bootstrap" as const
             // The companion publication creates a public GitHub release too.
-            : parsed.workflow === "release.yml" || parsed.workflow === "companion-only-distribution.yml"
+            : parsed.workflow === "release.yml" || parsed.workflow === "companion-only-distribution.yml" || parsed.workflow === "oracle-linux-only-distribution.yml"
               ? "github.workflow.public_release" as const
               : "github.workflow.dispatch" as const;
         metadata.sourceControlCapability = capability;
@@ -2035,7 +2035,7 @@ export class LocalAgent {
             await this.assertGitHubRepositoryCapability(workspace,
               parsed.workflow === "release-tag-bootstrap.yml"
                 ? "github.workflow.bootstrap"
-                : parsed.workflow === "release.yml" || parsed.workflow === "companion-only-distribution.yml"
+                : parsed.workflow === "release.yml" || parsed.workflow === "companion-only-distribution.yml" || parsed.workflow === "oracle-linux-only-distribution.yml"
                   ? "github.workflow.public_release" : "github.workflow.dispatch",
               repository, parsed.root ?? ".", true, activeContext.signal);
             return true;

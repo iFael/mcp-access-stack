@@ -234,6 +234,50 @@ describe("GitHub release workflow operation using canonical mutation receipts",(
     expect(f.dispatched()).toBe(0);
   });
 
+  it("publishes Oracle-only from the exact approved reserved tag and reconciles only its typed run",async()=>{
+    const f=setup();
+    const bootstrap={...input,workflow:"release-tag-bootstrap.yml" as const,tag:"v1.1.0-oracle.1"};
+    const publish={...bootstrap,workflow:"oracle-linux-only-distribution.yml",ciRunId:123,
+      bootstrapOperationId:operationId,operationId:"11111111-2222-4333-8444-555555555556"} as GitHubReleaseWorkflowInput;
+    expect((await f.coordinator.dispatch(publish,context)).status).toBe("outcome_unknown");
+    expect(f.dispatched()).toBe(0);
+    expect((await f.coordinator.dispatch(bootstrap,context)).status).toBe("submitted");
+    f.addRun({workflow:"release-tag-bootstrap.yml",status:"completed",conclusion:"success"});
+    expect((await f.coordinator.dispatch(publish,context)).status).toBe("submitted");
+    expect((await f.coordinator.dispatch(publish,context)).status).toBe("submitted");
+    expect(f.dispatched()).toBe(2);
+    f.addRun({workflow:publish.workflow,display_title:"oracle-linux "+publish.tag+" @ "+sha});
+    expect((await f.coordinator.reconcile(publish,context)).status).toBe("outcome_unknown");
+    f.addRun({workflow:publish.workflow,display_title:"oracle-linux "+publish.tag+" @ "+sha+" ["+publish.operationId+"]",
+      status:"completed",conclusion:"success"});
+    expect(await f.coordinator.reconcile(publish,context)).toMatchObject({status:"observed",conclusion:"success"});
+    await expect(f.coordinator.dispatch({...publish,operationId:"11111111-2222-4333-8444-555555555557"},context)).rejects.toThrow();
+    expect(f.dispatched()).toBe(2);
+    await expect(f.coordinator.reconcile({...publish,ciRunId:124},context)).rejects.toThrow();
+  });
+
+  it("rejects unbound Oracle-only runs, wrong bootstrap tags and existing legacy publications",async()=>{
+    const f=setup();
+    const bootstrap={...input,workflow:"release-tag-bootstrap.yml" as const,tag:"v1.1.0-oracle.1"};
+    const publish={...bootstrap,workflow:"oracle-linux-only-distribution.yml" as const,ciRunId:123,
+      bootstrapOperationId:operationId,operationId:"11111111-2222-4333-8444-555555555556"};
+    f.addRun({workflow:publish.workflow,display_title:"oracle-linux "+publish.tag+" @ "+sha+" ["+publish.operationId+"]",
+      status:"completed",conclusion:"success"});
+    expect((await f.coordinator.reconcile(publish,context)).status).toBe("outcome_unknown");
+    expect(f.dispatched()).toBe(0);
+    const g=setup();
+    await g.coordinator.dispatch({...bootstrap,tag:"v1.1.0-oracle.2"},context);
+    g.addRun({workflow:bootstrap.workflow,status:"completed",conclusion:"success"});
+    expect((await g.coordinator.dispatch(publish,context)).status).toBe("outcome_unknown");
+    expect(g.dispatched()).toBe(1);
+    const h=setup();
+    await h.coordinator.dispatch(bootstrap,context);
+    h.addRun({workflow:bootstrap.workflow,status:"completed",conclusion:"success"});
+    h.addRun({workflow:publish.workflow,display_title:"oracle-linux "+publish.tag+" @ "+sha});
+    expect((await h.coordinator.dispatch(publish,context)).status).toBe("outcome_unknown");
+    expect(h.dispatched()).toBe(1);
+  });
+
   it("rejects unlisted workflows and missing owner identity",async()=>{
     const f=setup();
     await expect(f.coordinator.dispatch({...input,workflow:"release.yml" as never},context))
