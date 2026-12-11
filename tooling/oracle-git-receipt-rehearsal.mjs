@@ -71,8 +71,11 @@ function testReplay(staging, snapshot, inventory) {
 }
 
 async function withRestoredCopy(snapshot, inventory, scope, temporaryRoot, inspect) {
-  const directory = await mkdtemp(join(temporaryRoot, "mcp-git-receipt-rehearsal-"));
+  let directory;
+  let failure = "staging_unavailable";
+  let result;
   try {
+    directory = await mkdtemp(join(temporaryRoot, "mcp-git-receipt-rehearsal-"));
     const filename = join(directory, "recovery.sqlite");
     await writeFile(filename, "", { flag: "wx", mode: 0o600 });
     const db = new DatabaseSync(":memory:");
@@ -82,18 +85,30 @@ async function withRestoredCopy(snapshot, inventory, scope, temporaryRoot, inspe
     } finally {
       db.close();
     }
+    failure = "restore_unavailable";
     const restored = new DatabaseSync(filename, { readOnly: true });
     try {
       const staging = openGitReceiptStaging(restored, scope, { readOnly: true });
       const { count, counts } = staging.verifySnapshot(inventory);
       if (!isDeepStrictEqual(counts, inventory.counts)) throw new Error("GIT_RECEIPT_COUNTS_MISMATCH");
-      return inspect(staging, count, counts);
+      failure = "assessment_unavailable";
+      result = inspect(staging, count, counts);
     } finally {
       restored.close();
     }
+  } catch {
+    // Only fixed phase codes leave the protected process, never exceptions.
+    result = blocked(failure);
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    if (directory !== undefined) {
+      try {
+        await rm(directory, { recursive: true, force: true });
+      } catch {
+        result = blocked("cleanup_unavailable");
+      }
+    }
   }
+  return result;
 }
 
 async function verifyRestoredCopy(snapshot, inventory, scope, temporaryRoot) {
@@ -182,14 +197,17 @@ async function withApprovedOracleSnapshot(operationId, {
 }, purpose, inspect) {
   if (typeof operationId !== "string" || !operationPattern.test(operationId)) return blocked("approval_unavailable");
   let plan;
+  let failure = "approval_unavailable";
   try {
     plan = await readApproval(operationId);
     if (!validApproval(plan, operationId, hostName(), now(), purpose)) return blocked("approval_unavailable");
+    failure = "scope_unverified";
     const git = gitExecutable === undefined
       ? await HardenedGitProcessRunner.create()
       : new HardenedGitProcessRunner({ gitExecutable });
     if (!await scopeMatches(plan, git)) return blocked("scope_unverified");
 
+    failure = "snapshot_unavailable";
     const store = new FileMutationReceiptStore(plan.workspaceRoot, { workspaceId, stateRoot: plan.stateRoot });
     const inventory = await store.inventory();
     if (inventory.state !== "ready" || inventory.layout !== "external" || inventory.count === 0) {
@@ -201,15 +219,23 @@ async function withApprovedOracleSnapshot(operationId, {
       const latest = await readApproval(operationId);
       return validApproval(latest, operationId, hostName(), now(), purpose) && isDeepStrictEqual(latest, plan);
     };
+    failure = "approval_unavailable";
     if (!await stillApproved()) return blocked("approval_unavailable");
+    failure = "verification_unavailable";
     const result = await inspect(snapshot, inventory, {
       source: "oracle", ownerId: plan.ownerId, repositoryId: plan.repositoryId,
       materializationId: plan.materializationId, hostId: plan.hostId, workspaceId,
     }, temporaryRoot);
+    failure = "scope_unverified";
     if (!await scopeMatches(plan, git)) return blocked("scope_unverified");
-    return await stillApproved() ? result : blocked("approval_unavailable");
+    failure = "approval_unavailable";
+    if (!await stillApproved()) return blocked("approval_unavailable");
+    // Keep the legacy rehearsal's error contract; the pending report supports
+    // more precise fixed diagnostics after its distinct approval.
+    return purpose === undefined && result.status === "blocked"
+      ? blocked("verification_unavailable") : result;
   } catch {
-    return blocked("verification_unavailable");
+    return blocked(purpose === undefined ? "verification_unavailable" : failure);
   }
 }
 
