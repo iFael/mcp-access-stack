@@ -22,4 +22,8 @@ if ([string]$verification.executionManifest.runtimeMode -ne 'bundled-node' -or
     throw 'Execution-node package validation returned an unexpected runtime or integrity mode.'
 }
 
+& (Join-Path $PSScriptRoot 'Test-McpEdgeHostContract.ps1') `
+    -ReleaseRoot $ReleaseRoot `
+    -ExpectedManifestSha256 $verification.executionManifestSha256
+
 Write-Output 'Windows execution-node package passed manifest, SHA-256 and runtime smoke validation.'

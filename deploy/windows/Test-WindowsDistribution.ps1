@@ -374,4 +374,6 @@ Assert-ContainsNone -Label 'Windows updater' -Source $updater -Tokens @(
 
 & (Join-Path $PSScriptRoot 'Test-McpWindowsExecutionNodeStaging.ps1')
 
+& (Join-Path $PSScriptRoot 'Test-McpEdgeHostContract.ps1')
+
 Write-Output 'Windows Edge distribution contract passed current build, staging and cutover gates.'

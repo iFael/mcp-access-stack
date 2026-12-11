@@ -358,7 +358,11 @@ internal static class Program
         IList services = RequireJsonList(executionManifest, "services");
         ValidateService(services, "edge-runtime", "edge-host");
         ValidateService(services, "browser-worker", "node-host-launcher");
-        if (services.Count != 2)
+        if (services.Count == 3)
+        {
+            ValidateService(services, "local-companion", "node-host-launcher");
+        }
+        else if (services.Count != 2)
         {
             throw new InvalidDataException("Execution-node manifest contains an unsupported logical service.");
         }
