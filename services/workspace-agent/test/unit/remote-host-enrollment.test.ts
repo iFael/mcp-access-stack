@@ -145,8 +145,12 @@ describe("independent pending receipt inspection", () => {
   it("rejects report leakage, invalid slots and traversal", () => {
     const result = { workspaceId: request.workspaceId, operationId, status: "inspected", report };
     expect(remoteHostEnrollmentResultSchema.safeParse(result).success).toBe(true);
-    expect(remoteHostEnrollmentResultSchema.safeParse({ workspaceId: request.workspaceId, operationId,
-      status: "blocked", receiptDiagnostic: "snapshot_unavailable" }).success).toBe(true);
+    for (const receiptDiagnostic of ["snapshot_unavailable", "verification_unavailable",
+      "staging_unavailable", "restore_unavailable", "assessment_unavailable", "cleanup_unavailable"]) {
+      expect(remoteHostEnrollmentResultSchema.safeParse({ workspaceId: request.workspaceId, operationId,
+        status: "blocked", receiptDiagnostic }).success).toBe(true);
+      expect(remoteHostEnrollmentResultSchema.safeParse({ ...result, receiptDiagnostic }).success).toBe(false);
+    }
     const deletion = (scope?: string) => ({ ...result, report: { ...report, pending: [{
       ...report.pending[0], operation: "git_delete_branch", locator: { ...report.pending[0].locator, scope },
     }] } });

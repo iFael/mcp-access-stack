@@ -53,6 +53,9 @@ RECONCILIATION_APPROVALS = CONFIG.parent / "git-receipt-reconciliation"
 RECONCILIATION_PHASES = ("inspect_receipt_reconciliation_approval", "issue_receipt_reconciliation_approval")
 PENDING_READ_PHASE = "read_pending_receipt_reconciliation"
 PENDING_REPORT_LIMIT = 65536
+PENDING_INSPECTION_FAILURES = ("approval_unavailable", "scope_unverified", "snapshot_unavailable",
+                               "verification_unavailable", "staging_unavailable", "restore_unavailable",
+                               "assessment_unavailable", "cleanup_unavailable")
 REHEARSAL_ID_PREFIXES = {"ownerId": "usr_", "repositoryId": "repo_", "materializationId": "mat_"}
 REHEARSAL_LIFETIME_MS = 30 * 60 * 1000
 SUDOERS = Path("/etc/sudoers.d/mcp-v3-remote-host-admin")
@@ -576,8 +579,7 @@ def inspect_pending_receipts(operation_id):
         if isinstance(report, dict):
             if result.returncode == 0 and report.get("status") == "inspected":
                 return report
-            if result.returncode == 1 and set(report) == {"status", "reason"} and report["status"] == "blocked" and report["reason"] in (
-                    "approval_unavailable", "scope_unverified", "snapshot_unavailable", "verification_unavailable"):
+            if result.returncode == 1 and set(report) == {"status", "reason"} and report["status"] == "blocked" and report["reason"] in PENDING_INSPECTION_FAILURES:
                 return report
         return {"status": "blocked", "reason": "report_invalid"}
 
@@ -705,8 +707,7 @@ class Enrollment:
                 return self.receipt(request, "blocked", receiptDiagnostic="approval_unavailable")
             if report.get("status") == "blocked":
                 reason = report.get("reason")
-                if reason not in ("approval_unavailable", "scope_unverified", "snapshot_unavailable",
-                                  "verification_unavailable", "report_invalid", "report_unavailable"):
+                if reason not in (*PENDING_INSPECTION_FAILURES, "report_invalid", "report_unavailable"):
                     reason = "report_invalid"
                 return self.receipt(request, "blocked", receiptDiagnostic=reason)
             if report.get("status") != "inspected" or report.get("scope") != scope:

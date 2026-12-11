@@ -121,8 +121,10 @@ class Tests(unittest.TestCase):
                 execute.assert_not_called()
                 self.assertEqual(subject.read_pending_receipt_reconciliation(read)["status"], "inspected")
                 execute.assert_called_once()
-                execute.return_value = {"status": "blocked", "reason": "snapshot_unavailable"}
-                self.assertEqual(subject.read_pending_receipt_reconciliation(read)["receiptDiagnostic"], "snapshot_unavailable")
+                for reason in ("snapshot_unavailable", "staging_unavailable", "restore_unavailable",
+                               "assessment_unavailable", "cleanup_unavailable"):
+                    execute.return_value = {"status": "blocked", "reason": reason}
+                    self.assertEqual(subject.read_pending_receipt_reconciliation(read)["receiptDiagnostic"], reason)
                 execute.return_value = {"status": "blocked", "reason": "private unexpected output"}
                 self.assertEqual(subject.read_pending_receipt_reconciliation(read)["receiptDiagnostic"], "report_invalid")
                 execute.side_effect = lambda _: (setattr(now, "return_value", 2800) or {"status": "inspected"})
@@ -148,7 +150,9 @@ class Tests(unittest.TestCase):
         with patch.object(enrollment.pwd, "getpwnam", return_value=account), patch.object(enrollment.subprocess, "run", side_effect=child):
             self.assertEqual(enrollment.inspect_pending_receipts(ID), {"status": "inspected"})
         for payload, code, reason in (
-                (b'{"status":"blocked","reason":"snapshot_unavailable"}', 1, "snapshot_unavailable"),
+                *((json.dumps({"status": "blocked", "reason": reason}).encode(), 1, reason)
+                  for reason in ("snapshot_unavailable", "staging_unavailable", "restore_unavailable",
+                                 "assessment_unavailable", "cleanup_unavailable")),
                 (b'{"status":"blocked","reason":"private unexpected output"}', 1, "report_invalid"),
                 (b'not-json', 1, "report_invalid"),
                 (b'x' * enrollment.PENDING_REPORT_LIMIT, 0, "report_unavailable")):

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, realpath, rm, symlink } from "node:fs/promises";
+import fsPromises, { mkdir, mkdtemp, readdir, realpath, rm, symlink } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { remoteHostEnrollmentResultSchema } from "@vs-code-gpt/shared";
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { FileMutationReceiptStore } from "../services/workspace-agent/dist/source-control/file-mutation-receipt-store.js";
 import { rehearseOracleGitReceipts, inspectOraclePendingGitReceipts } from "./oracle-git-receipt-rehearsal.mjs";
 
@@ -139,6 +141,83 @@ test("individual inspection requires a distinct purpose and returns only snapsho
   assert.deepEqual(await rehearseOracleGitReceipts(operationId, scoped), {
     status: "blocked", reason: "approval_unavailable",
   });
+});
+
+test("pending inspection reports fixed failure phases without leaking exceptions or changing receipts", async t => {
+  const { store, plan, options, temporaryRoot } = await fixture(t);
+  const approval = { ...plan, purpose: "pending-receipt-reconciliation" };
+  const scoped = { ...options, readApproval: async () => approval };
+  const before = await store.inventory();
+  const privateFailure = () => { throw new Error("private fixture failure: " + plan.stateRoot); };
+  async function expectBlocked(reason, overrides = {}) {
+    const result = await inspectOraclePendingGitReceipts(operationId, { ...scoped, ...overrides });
+    assert.deepEqual(result, { status: "blocked", reason });
+    assert.deepEqual(await readdir(temporaryRoot), []);
+  }
+
+  await t.test("approval read", async () => {
+    await expectBlocked("approval_unavailable", { readApproval: privateFailure });
+  });
+  await t.test("snapshot changes", async sub => {
+    sub.mock.method(FileMutationReceiptStore.prototype, "snapshotForMigration", privateFailure);
+    await expectBlocked("snapshot_unavailable");
+  });
+  await t.test("private staging directory", async () => {
+    await expectBlocked("staging_unavailable", { temporaryRoot: join(temporaryRoot, "absent") });
+  });
+  await t.test("staging database", async sub => {
+    const original = DatabaseSync.prototype.exec;
+    sub.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+      if (sql === "BEGIN IMMEDIATE") privateFailure();
+      return original.call(this, sql);
+    });
+    await expectBlocked("staging_unavailable");
+  });
+  await t.test("restored database", async sub => {
+    const original = DatabaseSync.prototype.exec;
+    sub.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+      if (sql === "BEGIN") privateFailure();
+      return original.call(this, sql);
+    });
+    await expectBlocked("restore_unavailable");
+  });
+  await t.test("pending assessment", async sub => {
+    const original = DatabaseSync.prototype.prepare;
+    let listings = 0;
+    sub.mock.method(DatabaseSync.prototype, "prepare", function (sql) {
+      const statement = original.call(this, sql);
+      if (sql === "SELECT key,payload,digest FROM migration_shadow ORDER BY key" && ++listings === 2) {
+        const iterate = statement.iterate.bind(statement);
+        let reads = 0;
+        sub.mock.method(statement, "iterate", () => {
+          if (++reads === 2) privateFailure();
+          return iterate();
+        });
+      }
+      return statement;
+    });
+    await expectBlocked("assessment_unavailable");
+  });
+  await t.test("failed cleanup suppresses the successful report", async sub => {
+    const remove = fsPromises.rm;
+    const mocked = sub.mock.method(fsPromises, "rm", async path => {
+      if (String(path).startsWith(join(temporaryRoot, "mcp-git-receipt-rehearsal-"))) privateFailure();
+      return remove(path, { recursive: true, force: true });
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual(await inspectOraclePendingGitReceipts(operationId, scoped),
+        { status: "blocked", reason: "cleanup_unavailable" });
+      assert.equal((await readdir(temporaryRoot)).length, 1);
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+      for (const name of await readdir(temporaryRoot)) {
+        await rm(join(temporaryRoot, name), { recursive: true, force: true });
+      }
+    }
+  });
+  assert.deepEqual(await store.inventory(), before);
 });
 
 test("rejects missing, changed, expired and wrong-host approvals before returning any receipt data", async t => {
