@@ -330,6 +330,53 @@ test("imports the file store snapshot without mutating it or repeating its Git e
   assert.deepEqual(await store.inventory(), inventory);
 });
 
+test("imports a fenced Oracle snapshot and preserves unresolved receipts after restore", { skip: process.platform !== "linux" }, async t => {
+  const { register } = await import("tsx/esm/api");
+  const unregister = register();
+  let FileMutationReceiptStore;
+  try {
+    ({ FileMutationReceiptStore } = await import("../services/workspace-agent/src/source-control/file-mutation-receipt-store.ts"));
+  } finally {
+    unregister();
+  }
+  const directory = mkdtempSync(join(tmpdir(), "mcp-fenced-receipt-fixture-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const workspaceRoot = join(directory, "checkout");
+  mkdirSync(workspaceRoot);
+  const options = { workspaceId: receiptScope.workspaceId, stateRoot: join(directory, "state") };
+  const store = new FileMutationReceiptStore(workspaceRoot, options);
+  const pending = receiptIdentity("pending-old-effect");
+  const completed = receiptIdentity("completed-old-effect");
+  await store.reserve(pending);
+  await store.markExecuting(pending);
+  const original = await store.markReconciliationRequired(pending);
+  await store.reserve(completed);
+  await store.markExecuting(completed);
+  const terminal = await store.markCompleted(completed, { remoteSha: "a".repeat(40) });
+  const inventory = await store.inventory();
+  assert.equal(inventory.state, "ready");
+  const snapshot = await store.fenceForMigration(inventory.digest);
+  const db = memory(t);
+  const staging = openGitReceiptStaging(db, receiptScope);
+  assert.equal(staging.importSnapshot(snapshot, inventory).inserted, 2);
+  assert.equal(staging.importSnapshot(snapshot, inventory).repeated, 2);
+  const filename = join(directory, "restore.sqlite");
+  await backup(db, filename);
+  const restored = new DatabaseSync(filename, { readOnly: true });
+  try {
+    const copy = openGitReceiptStaging(restored, receiptScope, { readOnly: true });
+    assert.deepEqual(copy.verifySnapshot(inventory).counts, inventory.counts);
+    assert.deepEqual(copy.replay(pending, inventory), { disposition: "reconciliation_required", receipt: original });
+    assert.deepEqual(copy.replay(completed, inventory), { disposition: "replay_completed", receipt: terminal });
+    assert.throws(() => copy.replay(receiptIdentity("fresh-key"), inventory), /GIT_RECEIPT_TARGET_RECONCILIATION_REQUIRED/u);
+  } finally {
+    restored.close();
+  }
+  const oldWriter = new FileMutationReceiptStore(workspaceRoot, options);
+  await assert.rejects(oldWriter.reserve(receiptIdentity("fresh-key")));
+  assert.deepEqual(await oldWriter.snapshotForMigration(inventory.digest), snapshot);
+});
+
 test("rejects changed manifests, wrong sources, unbound identities and database corruption", t => {
   const receipt = { identity: receiptIdentity("done"), state: "reserved" };
   const snapshot = receiptSnapshot([receipt]);
