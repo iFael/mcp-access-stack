@@ -231,6 +231,20 @@ describe("public central-memory tools",()=>{
       })]));
     }
   });
+  it("keeps the catalog unchanged and rejects reads and writes without the authority",async()=>{
+    const live=await fixture("user:alice");
+    const handover=await fixture("user:alice",false);
+    expect((await handover.listTools()).tools).toEqual((await live.listTools()).tools);
+    const read=await handover.callTool({name:"memory_context",arguments:{
+      workspaceId:"mcp-access-stack",repositoryId:repo,
+    }});
+    const write=await handover.callTool({name:"memory_update",arguments:updateArgs});
+    for(const result of [read,write]){
+      expect(result.isError).toBe(true);
+      expect(result.content).toEqual(expect.arrayContaining([expect.objectContaining({text:"MEMORY_UNAVAILABLE"})]));
+      expect(result.structuredContent).toBeUndefined();
+    }
+  });
   it("cannot select another runtime through the tool arguments",async()=>{
     const client=await fixture("user:alice");
     const result=await client.callTool({name:"memory_context",arguments:{

@@ -16,6 +16,17 @@ describe("edge connector CLI wiring", () => {
     expect(source).toContain('await mcpUpdates?.recover()');
   });
 
+  it("does not open a second memory authority or monitor during handover", () => {
+    const source = readFileSync(fileURLToPath(new URL("../../../src/edge-connector-cli.ts", import.meta.url)), "utf8");
+    expect(source).toContain('const memoryStore = process.env.MCP_CONNECTOR_HANDOVER === "1" ? undefined : CentralMemoryStore.open(');
+    expect(source).toContain('...(memoryStore === undefined ? {} : { memoryStore })');
+    expect(source).toContain("const operationalMonitor = memoryStore === undefined ? undefined : new CentralMemoryOperationalMonitor(memoryStore,");
+    expect(source).toContain("operationalMonitor?.start(controller.signal)");
+    expect(source).toContain("operationalMonitor?.stop()");
+    expect(source).toContain("memoryStore?.close()");
+    expect(source).toContain('startupPhase("memory-skipped")');
+  });
+
   it("emits bounded startup phase timings before connector registration", () => {
     const source = readFileSync(fileURLToPath(new URL("../../../src/edge-connector-cli.ts", import.meta.url)), "utf8");
     const phases = ["entry", "memory-open", "local-agent-ready", "browser-probed", "loopback-listening", "update-recovered"];

@@ -55,8 +55,10 @@ async function main(): Promise<void> {
   const connectorInstanceId = randomUUID();
   const processStartedAt = new Date().toISOString();
   const runtime = loadConnectorRuntimeConfig(process.env);
-  const memoryStore = CentralMemoryStore.open(path.join(runtime.runtimeRoot,"central-memory","memory.sqlite"),runtime.releaseRoot);
-  startupPhase("memory-open");
+  // A transient connector has an isolated runtime, not the canonical memory authority.
+  const memoryStore = process.env.MCP_CONNECTOR_HANDOVER === "1" ? undefined : CentralMemoryStore.open(path.join(runtime.runtimeRoot,"central-memory","memory.sqlite"),runtime.releaseRoot);
+  if (memoryStore) startupPhase("memory-open");
+  else startupPhase("memory-skipped");
   const connectorToken = await readConnectorToken(runtime.tokenFile);
   const gatewayConfig = loadGatewayConfig({
     ...process.env,
@@ -189,7 +191,7 @@ async function main(): Promise<void> {
     workspaceExecutor,
     sourceControlExecutor,
     companionRepositoryBinder: repositories,
-    memoryStore,
+    ...(memoryStore === undefined ? {} : { memoryStore }),
     policyAdmin,
     worktreePolicyAdmin,
     dependencyInstallPolicyAdmin,
@@ -260,10 +262,10 @@ async function main(): Promise<void> {
   startupPhase("update-recovered");
 
   const controller = new AbortController();
-  const operationalMonitor = new CentralMemoryOperationalMonitor(memoryStore,
+  const operationalMonitor = memoryStore === undefined ? undefined : new CentralMemoryOperationalMonitor(memoryStore,
     () => ({workspaceBackendReady: reloadable.ready, edgeConnectorReady}),
     code => writeLog({event: "mcp_operational_monitor_error", reason: code}));
-  operationalMonitor.start(controller.signal);
+  operationalMonitor?.start(controller.signal);
   const stop = (signal: NodeJS.Signals) => {
     writeLog({ event: "edge_connector_process_signal", signal, at: new Date().toISOString(), connectorInstanceId });
     controller.abort();
@@ -310,11 +312,11 @@ async function main(): Promise<void> {
     connector.stop();
     process.removeListener("SIGINT", onSigint);
     process.removeListener("SIGTERM", onSigterm);
-    operationalMonitor.stop();
+    operationalMonitor?.stop();
     await gateway.close();
     await closeLoopbackGateway(loopback.server);
     await browserPool?.close();
-    memoryStore.close();
+    memoryStore?.close();
     writeLog({ event: "edge_connector_process_stopped" });
   }
 }
