@@ -61,6 +61,8 @@ export interface FileMutationReceiptStoreOptions {
 // release or later) using the same persistent state root and namespace lease.
 const ACTIVATE_EXTERNAL_RECEIPTS = true;
 const EXTERNAL_RECEIPTS_MARKER = "external-receipts-v1";
+// Older marker-aware runtimes reject this value instead of reviving the writer.
+const FENCED_RECEIPTS_MARKER = /^fenced-v1:([a-f0-9]{64})\n$/u;
 const receiptQueues = new Map<string, Promise<unknown>>();
 const receiptLease = new CampaignRunLease();
 
@@ -286,13 +288,14 @@ function assertInventoryDirectory(directory: string): Promise<boolean> {
   return assertDirectory(directory, () => new ReceiptInventoryBlocked("layout_conflict"));
 }
 
-async function inventoryNames(directory: string, allowMarker = false): Promise<string[]> {
+async function inventoryNames(directory: string, allowMarker = false, heldLease = false): Promise<string[]> {
   if (!(await assertInventoryDirectory(directory))) throw new ReceiptInventoryBlocked("snapshot_changed");
   const dir = await opendir(directory);
   const names: string[] = [];
   for await (const child of dir) {
     if (!child.isFile() || child.isSymbolicLink()) throw new ReceiptInventoryBlocked("unexpected_entry");
     if (allowMarker && child.name === EXTERNAL_RECEIPTS_MARKER) continue;
+    if (heldLease && child.name === ".receipt.lock") continue;
     if (!RECEIPT_FILE.test(child.name)) throw new ReceiptInventoryBlocked("unexpected_entry");
     if (names.length >= INVENTORY_MAX_FILES) throw new ReceiptInventoryBlocked("inventory_limit");
     names.push(child.name);
@@ -435,10 +438,50 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
     return snapshot;
   }
 
+  /**
+   * Internal Oracle migration primitive, not a public capability or permission grant.
+   * The caller must separately authorize retirement, quiesce admission and verify
+   * outstanding external effects. Never use this as a replacement for that gate.
+   * Under the same lease as reserve/markExecuting, bind the irreversible fence
+   * to exact receipt bytes. Old marker-aware binaries fail closed on this value.
+   */
+  async fenceForMigration(expectedDigest: string): Promise<MutationReceiptSnapshot> {
+    if (process.platform !== "linux" || !/^[a-f0-9]{64}$/u.test(expectedDigest)) {
+      throw migrationConflict();
+    }
+    return this.withNamespaceLease(async (_workspaceRoot, directory) => {
+      let snapshot: MutationReceiptSnapshot | undefined;
+      const inventory = await this.scanInventory(undefined, candidate => { snapshot = candidate; }, false, directory);
+      if (inventory.state !== "ready" || inventory.layout !== "external" ||
+          inventory.digest !== expectedDigest || inventory.counts.executing !== 0 || !snapshot) {
+        throw migrationConflict();
+      }
+      const marker = path.join(directory, EXTERNAL_RECEIPTS_MARKER);
+      const fenced = "fenced-v1:" + expectedDigest + "\n";
+      const current = await readRegularReceipt(marker);
+      if (current !== "1\n" && current !== fenced) throw migrationConflict();
+      if (current !== fenced) {
+        const temporary = marker + ".fence-" + randomBytes(8).toString("hex");
+        try {
+          await writeFile(temporary, fenced, { encoding: "utf8", mode: 0o600, flag: "wx", flush: true });
+          await rename(temporary, marker);
+        } finally {
+          await rm(temporary, { force: true });
+        }
+      }
+      // Do not report retirement before the directory entry is durable.
+      // An uncertain response can be reconciled against the same digest.
+      const handle = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY);
+      try { await handle.sync(); } finally { await handle.close(); }
+      return snapshot;
+    });
+  }
+
   private async scanInventory(
     onLegacyMismatch?: (identity: MutationReceiptIdentity) => void,
     onSnapshot?: (snapshot: MutationReceiptSnapshot) => void,
     includePendingOperations = false,
+    heldLeaseDirectory?: string,
   ): Promise<MutationReceiptInventory> {
     try {
       const workspaceRoot = await realpath(path.resolve(this.workspaceRoot));
@@ -453,23 +496,26 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
       const legacyParent = path.join(workspaceRoot, ".runtime-private");
       const legacy = path.join(legacyParent, "source-control-receipts");
 
+      // Only fenceForMigration passes its own lease directory, never an external caller.
+      const heldLease = heldLeaseDirectory === external;
+      if (heldLeaseDirectory !== undefined && !heldLease) throw new ReceiptInventoryBlocked("layout_conflict");
       const layout = async () => {
         const legacyExists = await assertInventoryDirectory(legacyParent) && await assertInventoryDirectory(legacy);
         if (await entryStat(legacy + ".migrating")) throw new ReceiptInventoryBlocked("migration_incomplete");
         const externalExists = await assertInventoryDirectory(privateRoot) &&
           await assertInventoryDirectory(externalParent) && await assertInventoryDirectory(external);
-        if (externalExists && (await entryStat(path.join(external, ".receipt.lock")) ||
+        if (externalExists && ((!heldLease && await entryStat(path.join(external, ".receipt.lock"))) ||
             await entryStat(path.join(external, ".receipt.lock.recovery.lock")))) {
           throw new ReceiptInventoryBlocked("lease_present");
         }
         const markerFile = path.join(external, EXTERNAL_RECEIPTS_MARKER);
         const marker = externalExists && await entryStat(markerFile) !== undefined;
         if (marker) {
-          const markerBytes = await boundedReceiptForInventory(markerFile, 2);
-          if (markerBytes.toString("utf8") !== "1\n" || legacyExists) {
+          const value = (await boundedReceiptForInventory(markerFile, 75)).toString("utf8");
+          if (legacyExists || (value !== "1\n" && !FENCED_RECEIPTS_MARKER.test(value))) {
             throw new ReceiptInventoryBlocked("layout_conflict");
           }
-          return "external" as const;
+          return value === "1\n" ? "external" as const : value;
         }
         // During the compatibility release an empty external namespace can
         // coexist with legacy; any files without a marker make it ambiguous.
@@ -479,9 +525,11 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
         return legacyExists ? "legacy" as const : "absent" as const;
       };
 
-      const mode = await layout();
+      const initialLayout = await layout();
+      const fenceDigest = FENCED_RECEIPTS_MARKER.exec(initialLayout)?.[1];
+      const mode = initialLayout === "absent" || initialLayout === "legacy" ? initialLayout : "external";
       if (mode === "absent") {
-        if (await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
+        if (await layout() !== initialLayout) throw new ReceiptInventoryBlocked("snapshot_changed");
         return { state: "absent", count: 0 };
       }
       const dir = mode === "external" ? external : legacy;
@@ -491,7 +539,7 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
         pendingByOperation?: GitReceiptPendingOperation[];
         mismatch?: MutationReceiptIdentity;
       }> => {
-        const names = await inventoryNames(dir, mode === "external");
+        const names = await inventoryNames(dir, mode === "external", heldLease && mode === "external");
         const hashes: string[] = [];
         const files: ReceiptSnapshotFile[] = [];
         const pending = collectPendingOperations ? new Map<MutationReceiptIdentity["operation"], GitReceiptPendingOperation>() : undefined;
@@ -533,7 +581,7 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
           hashes.push(name + ":" + createHash("sha256").update(content).digest("hex"));
           if (captureFiles) files.push({ name, content });
         }
-        if (JSON.stringify(names) !== JSON.stringify(await inventoryNames(dir, mode === "external"))) {
+        if (JSON.stringify(names) !== JSON.stringify(await inventoryNames(dir, mode === "external", heldLease && mode === "external"))) {
           throw new ReceiptInventoryBlocked("snapshot_changed");
         }
         const pendingByOperation = pending && [...pending.values()].sort((a, b) => a.operation.localeCompare(b.operation));
@@ -544,9 +592,10 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
       };
 
       const first = await scan();
-      if (await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
+      if (await layout() !== initialLayout) throw new ReceiptInventoryBlocked("snapshot_changed");
       const second = await scan(onSnapshot !== undefined, includePendingOperations);
-      if (first.digest !== second.digest || await layout() !== mode) throw new ReceiptInventoryBlocked("snapshot_changed");
+      if (first.digest !== second.digest || await layout() !== initialLayout ||
+          (fenceDigest !== undefined && fenceDigest !== second.digest)) throw new ReceiptInventoryBlocked("snapshot_changed");
       if (second.mismatch) {
         if (!first.mismatch || !onLegacyMismatch) throw new ReceiptInventoryBlocked("snapshot_changed");
         onLegacyMismatch(second.mismatch);
@@ -677,15 +726,19 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
   }
 
   private async serialize<T>(operation: (directory: string) => Promise<T>): Promise<T> {
+    return this.withNamespaceLease(async (workspaceRoot, directory) => {
+      const active = await this.activeDirectory(workspaceRoot, directory);
+      if (!(await assertDirectory(active))) throw migrationConflict();
+      return operation(active);
+    });
+  }
+
+  private async withNamespaceLease<T>(operation: (workspaceRoot: string, directory: string) => Promise<T>): Promise<T> {
     const { workspaceRoot, directory } = await this.namespace();
     const previous = receiptQueues.get(directory) ?? Promise.resolve();
     const current = previous.catch(() => undefined).then(async () => {
       if (!(await assertDirectory(directory))) throw migrationConflict();
-      return withReceiptLease(path.join(directory, ".receipt.lock"), async () => {
-        const active = await this.activeDirectory(workspaceRoot, directory);
-        if (!(await assertDirectory(active))) throw migrationConflict();
-        return operation(active);
-      });
+      return withReceiptLease(path.join(directory, ".receipt.lock"), () => operation(workspaceRoot, directory));
     });
     receiptQueues.set(directory, current);
     return current.finally(() => {
