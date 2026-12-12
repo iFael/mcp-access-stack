@@ -49,7 +49,7 @@ import {
 import { EdgeRepositoryControlPlane } from "./control-plane/repository-control-plane.js";
 import { mirrorMemoryUpdateResponse, mirrorLegacyActivationResponse, mirrorNativeCheckpointResponse, mirrorMonitorRecoveryPage, markNativeCheckpointDeferred, exportCentralMemoryRecovery, verifyLegacyCutoverRecovery } from "./control-plane/central-memory-recovery.js";
 import { mirrorLegacyImportResponse } from "./control-plane/central-memory-legacy-archive.js";
-import { findMemoryRepositoryId, memoryContextMessage, appendMemoryContextText, governanceBriefing, repositoryGovernanceBriefing, GOVERNANCE_QUERY, WorkspaceMemoryReads } from "./control-plane/central-memory-context.js";
+import { findMemoryRepositoryId, memoryContextMessage, appendMemoryContextText, governanceBriefing, repositoryGovernanceBriefing, GOVERNANCE_QUERY, WorkspaceMemoryReads, supportsRepositoryGovernance } from "./control-plane/central-memory-context.js";
 import { authorizeCentralMemory } from "./control-plane/central-memory-access.js";
 import { DeviceAdminDashboard } from "./control-plane/device-admin-dashboard.js";
 import { CloudAuditStore, parseReceiptOriginProbe, receiptOriginRepositoryMatches, type ReceiptOriginEvidence } from "./control-plane/cloud-audit-store.js";
@@ -638,6 +638,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       this.contractRolloutState = promotion.state;
       this.activeMcpCatalog = promotedCatalog;
       this.controlRuntime = undefined;
+      this.workspaceMemoryReads.invalidateAll();
     }
     this.refreshOpenConnectorContractCompatibility();
     return {
@@ -703,6 +704,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       this.contractRolloutState = rollback.state;
       this.activeMcpCatalog = restoredCatalog;
       this.controlRuntime = undefined;
+      this.workspaceMemoryReads.invalidateAll();
     }
     this.refreshOpenConnectorContractCompatibility();
     return {
@@ -1479,6 +1481,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (!this.activeMcpCatalog) {
       throw new EdgeControlPlaneConfigurationError("Active MCP catalog snapshot is unavailable.");
     }
+    const catalog = this.activeMcpCatalog;
     this.controlRuntime ??= createEdgeControlPlaneRuntime(
       this.edgeEnv,
       this.ctx.storage,
@@ -1496,7 +1499,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           );
         },
       },
-      this.activeMcpCatalog,
+      catalog,
       {
         handle: async (body, principal, request) => {
           // Preserve the deployed release protocol during the catalog transition.
@@ -1541,7 +1544,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           // Completion notices must not turn a completed native operation into a failed call.
           console.warn(JSON.stringify({ event: "mcp_completion_event_delivery_deferred" }));
         }
-        return this.attachPendingUserMessages(body, principal, response, request);
+        response = await this.attachPendingUserMessages(body, principal, response, request);
+        return request
+          ? this.appendCentralMemoryOnWorkspaceContext(request,body,principal,response,catalog)
+          : response;
       },
     );
     return this.controlRuntime;
@@ -1708,9 +1714,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       principal,
       unavailableResponse,
     );
-    if (companionResponse) return this.appendCentralMemoryOnWorkspaceContext(
-      request,body,principal,companionResponse,
-    );
+    if (companionResponse) return companionResponse;
     const primaryResponse = await this.relayAuthenticatedRequest(
       request,
       JSON.stringify(body),
@@ -1771,20 +1775,26 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         });
       }
     }
-    return this.appendCentralMemoryOnWorkspaceContext(request,body,principal,primaryResponse);
+    return primaryResponse;
   }
 
   private async appendCentralMemoryOnWorkspaceContext(
-    request:Request,body:unknown,principal:AuthenticatedEdgePrincipal,response:Response,
+    request:Request,body:unknown,principal:AuthenticatedEdgePrincipal,response:Response,catalog:EdgeMcpCatalog,
   ):Promise<Response>{
     const invocation=readMcpToolInvocation(body);
     if(!principal.userId||invocation?.name!=="get_workspace_context"||
       typeof invocation.arguments.workspaceId!=="string"||!response.ok)return response;
     if(!await readMcpStructuredContent(response.clone()))return response;
+    const catalogUnchanged=()=>this.activeMcpCatalog===catalog &&
+      this.contractRolloutState.activeContractRevision===catalog.catalogMetadata.contractRevision;
+    const catalogChanged=()=>appendMemoryContextText(response,
+      "MCP V3 Central Memory catalog changed during workspace context read. Retry workspace context.",true);
+    if(!catalogUnchanged())return catalogChanged();
+    const projectGovernanceEnabled=supportsRepositoryGovernance(catalog.catalogMetadata.contractRevision);
     const session=progressSession(body);
     const workspaceId=invocation.arguments.workspaceId;
     const sequence=session?this.workspaceMemoryReads.beginRead(principal.userId,session,workspaceId):undefined;
-    const markRead=()=>{if(session&&sequence!==undefined)this.workspaceMemoryReads.markRead(principal.userId!,session,workspaceId,sequence);};
+    const markRead=()=>{if(catalogUnchanged()&&session&&sequence!==undefined)this.workspaceMemoryReads.markRead(principal.userId!,session,workspaceId,sequence);};
     let repositoryId:string|null=null;
     try{
       const repositories=await this.accountStore.listRepositories(principal.userId);
@@ -1848,7 +1858,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       if(!authorized)return appendMemoryContextText(response,
         "MCP V3 Central Memory repository access no longer available. Reconcile workspace context.",true);
       let projectGovernance:string|undefined;
-      if(repositoryId!==authorityRepositoryId){
+      if(projectGovernanceEnabled&&repositoryId!==authorityRepositoryId){
         const projectPolicyResponse=await this.relayAuthenticatedRequest(request,JSON.stringify({
           jsonrpc:"2.0",id:"edge-memory-project-governance-"+crypto.randomUUID(),
           method:"tools/call",params:{name:"memory_context",arguments:{
@@ -1904,8 +1914,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       const note=memoryContextMessage(repositoryId,briefingData?.records,governance,projectGovernance);
       const warning=backupPending
         ?"\nOperational-monitor recovery copy pending; Oracle data remains authoritative. Retry workspace context to reconcile.":"";
+      if(!catalogUnchanged())return catalogChanged();
       if(!note&&!warning){markRead();return response;}
       const updated=await appendMemoryContextText(response,(note??"")+warning,true);
+      if(!catalogUnchanged())return catalogChanged();
       if(updated!==response)markRead();
       return updated;
     }catch{

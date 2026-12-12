@@ -124,6 +124,91 @@ const RUNTIME_ID = "rt_33333333-3333-4333-8333-333333333333";
 const OLD_EPOCH = "44444444-4444-4444-8444-444444444444";
 const NEW_EPOCH = "55555555-5555-4555-8555-555555555555";
 
+describe("McpSession workspace governance catalog transition", () => {
+  it("reads local governance only under the active build and refuses an in-flight rollback", async () => {
+    const { EXPECTED_MCP_CONTRACT_REVISION } = await import("../src/contract-compatibility.js");
+    const ownerRepo = "repo_" + OLD_EPOCH;
+    const projectRepo = "repo_" + NEW_EPOCH;
+    const workspaceId = "project";
+    const oldCatalog = { catalogMetadata: { contractRevision: "1".repeat(64) } };
+    const newCatalog = { catalogMetadata: { contractRevision: EXPECTED_MCP_CONTRACT_REVISION } };
+    const owner = { subject: "user:fixture", scopes: ["workspaces:read"], ownerScope: "owner", userId: USER_ID };
+    const session = await createSession(new MemoryStorage());
+    const runtime = session as unknown as {
+      appendCentralMemoryOnWorkspaceContext(request: Request, body: unknown, principal: unknown, response: Response, catalog: unknown): Promise<Response>;
+      workspaceMemoryReads: { needsRead(user: string, chat: string, workspace: string): boolean; invalidateAll(): void };
+    };
+    const activate = (catalog: typeof oldCatalog) => Object.assign(session, {
+      activeMcpCatalog: catalog,
+      contractRolloutState: { version: 1, activeContractRevision: catalog.catalogMetadata.contractRevision },
+    });
+    const rule = (repositoryId: string, id: string, content: string) => ({
+      repositoryId, recordId: "governance:" + id, title: id, kind: "decision",
+      status: "active", confidence: "user_reported", revision: 1, content,
+    });
+    const ownerRules = ["principles", "policy:security", "rule:runtime"].map(id =>
+      rule(ownerRepo, id, "x".repeat(2500) + " END-OWNER-" + id));
+    const projectRules = [rule(projectRepo, "rule:branch", "y".repeat(7800) + " END-PROJECT")];
+    const structured = (data: unknown) => Response.json({ result: {
+      content: [{ type: "text", text: "context" }], structuredContent: data,
+    } });
+    let rollbackDuringRead = false;
+    const relay = jest.fn(async (_request: unknown, body: string) => {
+      const args = JSON.parse(body).params.arguments;
+      if (args.query === "governance:") {
+        return structured({ repositoryId: args.repositoryId, legacyStatus: "active",
+          records: args.repositoryId === ownerRepo ? ownerRules : projectRules });
+      }
+      if (rollbackDuringRead) activate(oldCatalog);
+      return structured({ repositoryId: projectRepo, records: [] });
+    });
+    Object.assign(session, {
+      accountStore: {
+        listRepositories: async () => [
+          { role: "owner", repository: { id: ownerRepo, normalizedName: "mcp-access-stack" } },
+          { role: "owner", repository: { id: projectRepo, normalizedName: "project" } },
+        ],
+        listMaterializations: async (userId: string, id: string) => userId === USER_ID && id === projectRepo
+          ? [{ repositoryId: projectRepo, userId: USER_ID, workspaceId }] : [],
+        getRepositoryForUser: async () => ({ role: "owner" }),
+      },
+      getPreferredExecutionReadyConnector: () => null,
+      relayAuthenticatedRequest: relay,
+    });
+    const call = async (catalog: typeof oldCatalog, chat: string) => {
+      const body = { ...toolCall("get_workspace_context", { workspaceId }),
+        params: { name: "get_workspace_context", arguments: { workspaceId }, _meta: { sessionId: chat } } };
+      const result = await runtime.appendCentralMemoryOnWorkspaceContext(
+        new Request("https://edge.example/mcp", { method: "POST" }), body, owner, structured({ workspaceId }), catalog);
+      return (await result.json() as { result: { structuredContent: { operationalBriefing: string } } })
+        .result.structuredContent.operationalBriefing;
+    };
+    activate(oldCatalog);
+    const legacy = await call(oldCatalog, "old");
+    expect(legacy).toContain("END-OWNER-rule:runtime");
+    expect(legacy.length).toBeLessThanOrEqual(10_000);
+    expect(legacy).not.toContain("END-PROJECT");
+    expect(relay).toHaveBeenCalledTimes(2);
+    expect(runtime.workspaceMemoryReads.needsRead(USER_ID, "old", workspaceId)).toBe(false);
+    activate(newCatalog);
+    runtime.workspaceMemoryReads.invalidateAll();
+    const expanded = await call(newCatalog, "new");
+    expect(expanded).toContain("END-PROJECT");
+    expect(expanded.length).toBeGreaterThan(10_000);
+    expect(expanded.length).toBeLessThanOrEqual(18_000);
+    expect(relay).toHaveBeenCalledTimes(5);
+    expect(runtime.workspaceMemoryReads.needsRead(USER_ID, "new", workspaceId)).toBe(false);
+    rollbackDuringRead = true;
+    const stale = await call(newCatalog, "stale");
+    expect(stale).toContain("catalog changed");
+    expect(stale).not.toContain("END-PROJECT");
+    expect(runtime.workspaceMemoryReads.needsRead(USER_ID, "stale", workspaceId)).toBe(true);
+    const restored = await call(oldCatalog, "restored");
+    expect(restored.length).toBeLessThanOrEqual(10_000);
+    expect(restored).not.toContain("END-PROJECT");
+  });
+});
+
 describe("McpSession Oracle receipt rehearsal approval", () => {
   it("relays only for the authenticated canonical Oracle materialization", async () => {
     const workspaceId = "mcp-access-stack-local-e3b4a051";

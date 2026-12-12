@@ -1,3 +1,10 @@
+import { EXPECTED_MCP_CONTRACT_REVISION } from "../contract-compatibility.js";
+
+/** Only the active build contract permits the expanded project briefing. */
+export function supportsRepositoryGovernance(activeRevision:unknown):boolean {
+  return activeRevision===EXPECTED_MCP_CONTRACT_REVISION;
+}
+
 /** Resolve repository memory from the caller's registered materialization. */
 export async function findMemoryRepositoryId(
   workspaceId: string,
@@ -149,6 +156,7 @@ export class WorkspaceMemoryReads {
     this.entries.delete(key);
     this.entries.set(key,{readAt:now,lastAt:now});
   }
+  invalidateAll():void { this.entries.clear(); }
   invalidateUser(userId:string):void {
     for(const key of this.entries.keys())if((JSON.parse(key) as string[])[0]===userId)this.entries.delete(key);
   }
