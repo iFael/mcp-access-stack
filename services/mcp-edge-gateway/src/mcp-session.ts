@@ -49,7 +49,7 @@ import {
 import { EdgeRepositoryControlPlane } from "./control-plane/repository-control-plane.js";
 import { mirrorMemoryUpdateResponse, mirrorLegacyActivationResponse, mirrorNativeCheckpointResponse, mirrorMonitorRecoveryPage, markNativeCheckpointDeferred, exportCentralMemoryRecovery, verifyLegacyCutoverRecovery } from "./control-plane/central-memory-recovery.js";
 import { mirrorLegacyImportResponse } from "./control-plane/central-memory-legacy-archive.js";
-import { findMemoryRepositoryId, memoryContextMessage, appendMemoryContextText, governanceBriefing, GOVERNANCE_QUERY, WorkspaceMemoryReads } from "./control-plane/central-memory-context.js";
+import { findMemoryRepositoryId, memoryContextMessage, appendMemoryContextText, governanceBriefing, repositoryGovernanceBriefing, GOVERNANCE_QUERY, WorkspaceMemoryReads } from "./control-plane/central-memory-context.js";
 import { authorizeCentralMemory } from "./control-plane/central-memory-access.js";
 import { DeviceAdminDashboard } from "./control-plane/device-admin-dashboard.js";
 import { CloudAuditStore, parseReceiptOriginProbe, receiptOriginRepositoryMatches, type ReceiptOriginEvidence } from "./control-plane/cloud-audit-store.js";
@@ -1847,6 +1847,19 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       const authorized=await this.accountStore.getRepositoryForUser(principal.userId,repositoryId);
       if(!authorized)return appendMemoryContextText(response,
         "MCP V3 Central Memory repository access no longer available. Reconcile workspace context.",true);
+      let projectGovernance:string|undefined;
+      if(repositoryId!==authorityRepositoryId){
+        const projectPolicyResponse=await this.relayAuthenticatedRequest(request,JSON.stringify({
+          jsonrpc:"2.0",id:"edge-memory-project-governance-"+crypto.randomUUID(),
+          method:"tools/call",params:{name:"memory_context",arguments:{
+            workspaceId:"mcp-access-stack",repositoryId,query:GOVERNANCE_QUERY,limit:12,
+          }},
+        }),principal);
+        const complete=repositoryGovernanceBriefing(await readMcpStructuredContent(projectPolicyResponse),repositoryId);
+        if(complete===null)return appendMemoryContextText(response,
+          "MCP V3 Central Memory repository governance incomplete or unavailable. Reconcile the selected repository's policy using memory_context.",true);
+        projectGovernance=complete;
+      }
       const canMirror=authorized.role!=="viewer" && instanceId!==undefined;
       let briefingData:Record<string,unknown>|null=null;
       let backupPending=false;
@@ -1888,7 +1901,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           backupPending=true;break; // Never claim the off-host mirror succeeded.
         }
       }
-      const note=memoryContextMessage(repositoryId,briefingData?.records,governance);
+      const note=memoryContextMessage(repositoryId,briefingData?.records,governance,projectGovernance);
       const warning=backupPending
         ?"\nOperational-monitor recovery copy pending; Oracle data remains authoritative. Retry workspace context to reconcile.":"";
       if(!note&&!warning){markRead();return response;}

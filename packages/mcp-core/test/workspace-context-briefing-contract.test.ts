@@ -17,9 +17,13 @@ describe("workspace operational briefing contract", () => {
       ...base,
       operationalBriefing: "MCP V3 AUTOMATIC OPERATIONAL BRIEFING",
     }).operationalBriefing).toContain("OPERATIONAL BRIEFING");
+    expect(getWorkspaceContextResultSchema.parse({
+      ...base,
+      operationalBriefing: "x".repeat(18_000),
+    }).operationalBriefing).toHaveLength(18_000);
     expect(() => getWorkspaceContextResultSchema.parse({
       ...base,
-      operationalBriefing: "x".repeat(10_001),
+      operationalBriefing: "x".repeat(18_001),
     })).toThrow();
   });
 });

@@ -1,5 +1,5 @@
 import {describe,expect,it} from "@jest/globals";
-import {appendMemoryContextText,findMemoryRepositoryId,memoryContextMessage,governanceBriefing,WorkspaceMemoryReads}
+import {appendMemoryContextText,findMemoryRepositoryId,memoryContextMessage,governanceBriefing,repositoryGovernanceBriefing,WorkspaceMemoryReads}
   from "../src/control-plane/central-memory-context.js";
 
 describe("automatic workspace memory context",()=>{
@@ -94,6 +94,38 @@ describe("automatic workspace memory context",()=>{
     expect(governanceBriefing(policies.map(r=>({...r,content:"x".repeat(2000)})))).toBeNull();
   });
 
+  it("validates project governance independently, including empty, foreign, malformed and oversized responses",()=>{
+    const rule={repositoryId:"repo_b",recordId:"governance:rule:branch",title:"Branch",kind:"decision",
+      status:"active",confidence:"user_reported",revision:3,content:"Use dev and squash in repo_b"};
+    const data={repositoryId:"repo_b",records:[rule]};
+    expect(repositoryGovernanceBriefing(data,"repo_b")).toContain("Use dev and squash in repo_b");
+    expect(repositoryGovernanceBriefing(data,"repo_c")).toBeNull();
+    expect(repositoryGovernanceBriefing({...data,records:[{...rule,repositoryId:"repo_c"}]},"repo_b")).toBeNull();
+    expect(repositoryGovernanceBriefing({...data,records:[rule,rule]},"repo_b")).toBeNull();
+    expect(repositoryGovernanceBriefing({...data,records:[{...rule,status:"resolved"}]},"repo_b")).toBeNull();
+    expect(repositoryGovernanceBriefing({...data,records:[{...rule,confidence:"inferred"}]},"repo_b")).toBeNull();
+    expect(repositoryGovernanceBriefing({...data,records:[{...rule,content:"x".repeat(8000)}]},"repo_b")).toBeNull();
+    expect(repositoryGovernanceBriefing({...data,records:Array.from({length:12},(_,i)=>({...rule,recordId:"governance:rule:"+i}))},"repo_b")).toBeNull();
+    expect(repositoryGovernanceBriefing({...data,records:undefined},"repo_b")).toBeNull();
+    expect(repositoryGovernanceBriefing(null,"repo_b")).toBeNull();
+    expect(repositoryGovernanceBriefing({...data,records:[]},"repo_b")).toBe("");
+    expect(memoryContextMessage("repo_b",[],undefined,"")).toContain("No repository-specific governance records");
+  });
+
+  it("includes complete local governance before excerpts and keeps the system repository conventions scoped",()=>{
+    const ownerPolicy = "owner-wide requirements " + "x".repeat(7900) + " END-OWNER";
+    const projectPolicy = "project-specific branch conventions " + "y".repeat(7900) + " END-PROJECT";
+    const note = memoryContextMessage("repo_b", [
+      {recordId:"incident:one",title:"An incident",kind:"issue",content:"z".repeat(9000),revision:1},
+    ],ownerPolicy,projectPolicy)!;
+    expect(note).toContain("END-OWNER");
+    expect(note).toContain("END-PROJECT");
+    expect(note).toContain("REPOSITORY-SPECIFIC GOVERNANCE");
+    expect(note).toContain("Do not assume the MCP system repository");
+    expect(note.indexOf("END-PROJECT")).toBeLessThan(note.indexOf("An incident"));
+    expect(note.length).toBeLessThanOrEqual(17_600);
+  });
+
   it("refreshes only at session/workspace boundaries, idle expiry, maximum age or policy changes",()=>{
     let now=1;
     const reads=new WorkspaceMemoryReads(()=>now);
@@ -177,6 +209,12 @@ describe("automatic workspace memory context",()=>{
     expect(firstBody.result.content[1]).toEqual(base.result.content[0]);
     expect((firstBody.result.structuredContent as typeof base.result.structuredContent &
       {operationalBriefing?:string}).operationalBriefing).toBe("Priority briefing");
+    const longBriefing = "x".repeat(18_000);
+    const long = await appendMemoryContextText(new Response(JSON.stringify(base)),longBriefing,true);
+    expect((await long.json() as {result:{structuredContent:{operationalBriefing:string}}}).result
+      .structuredContent.operationalBriefing).toBe(longBriefing);
+    const oversized = new Response(JSON.stringify(base));
+    expect(await appendMemoryContextText(oversized,"x".repeat(18_001),true)).toBe(oversized);
     expect((firstBody.result.structuredContent as typeof base.result.structuredContent).git)
       .toEqual(base.result.structuredContent.git);
     const error=new Response(JSON.stringify({...base,result:{...base.result,isError:true}}));
