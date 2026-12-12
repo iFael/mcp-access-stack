@@ -843,7 +843,7 @@ export const getWorkspaceContextResultSchema = z
     skills: z.array(skillSummarySchema),
     git: gitWorktreeHintSchema,
     /** Untrusted operational observations injected by the authenticated Edge. */
-    operationalBriefing: z.string().max(10_000).optional(),
+    operationalBriefing: z.string().max(18_000).optional(),
   })
   .strict();
 
