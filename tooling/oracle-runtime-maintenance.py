@@ -51,7 +51,8 @@ def parse_approval(raw, expected_digest, now):
     if hashlib.sha256(raw).hexdigest() != expected_digest:
         raise ValueError("approval changed")
     plan = json.loads(raw, object_pairs_hook=unique_object)
-    if (not isinstance(plan, dict) or set(plan) != PLAN_FIELDS
+    if (not isinstance(plan, dict) or not PLAN_FIELDS <= set(plan) <= PLAN_FIELDS | {"pauseChannel"}
+            or type(plan.get("pauseChannel", False)) is not bool
             or not matches(UUID, plan["operationId"])
             or not matches(SHA, plan["expectedCurrentSha"])
             or not matches(SHA, plan["sourceCommitSha"])
@@ -173,6 +174,10 @@ def save_receipt(path, record):
             stage.unlink(missing_ok=True)
 
 
+class PausePreconditionChanged(ValueError):
+    """No service mutation was dispatched."""
+
+
 def run_maintenance(plan, plan_digest, state, runtime, authorized):
     receipt_path = state / (plan["operationId"] + ".json")
     lock = os.open(state / "maintenance.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -212,7 +217,10 @@ def run_maintenance(plan, plan_digest, state, runtime, authorized):
         try:
             if not authorized():
                 return record("blocked", "reserved")
-            runtime.preflight(plan)
+            channel_was_active = runtime.preflight(plan)
+            if type(channel_was_active) is not bool or (channel_was_active and not plan.get("pauseChannel", False)):
+                raise ValueError("channel pause not approved")
+            state_record["channelWasActive"] = channel_was_active
         except Exception:
             return record("blocked", "reserved")
 
@@ -223,7 +231,7 @@ def run_maintenance(plan, plan_digest, state, runtime, authorized):
                 return record("blocked", "reserved")
             record("running", "pausing")
             pause_attempted = True
-            runtime.pause(plan)
+            runtime.pause(plan, channel_was_active)
             record("running", "paused")
             snapshots = state / "snapshots"
             snapshots.mkdir(mode=0o700, exist_ok=True)
@@ -241,11 +249,13 @@ def run_maintenance(plan, plan_digest, state, runtime, authorized):
             runtime.prepare(plan)
             runtime.verify_prepared(plan)
             return record("succeeded", "prepared")
+        except PausePreconditionChanged:
+            return record("blocked", "reserved")
         except Exception:
             if not pause_attempted:
                 return record("blocked", "reserved")
             try:
-                restored = runtime.restore_previous(plan)
+                restored = runtime.restore_previous(plan, channel_was_active)
             except Exception:
                 restored = False
             if restored:
@@ -297,9 +307,13 @@ def artifact_path(plan):
 
 class InstalledRuntime:
     def preflight(self, plan):
+        channel_was_active = observe_unit(CHANNEL) == "active"
         if (not current_is(plan["expectedCurrentSha"])
-                or observe_unit(API) != "active" or observe_unit(CHANNEL) != "inactive"):
-            raise ValueError("runtime state changed")
+                or observe_unit(API) != "active"
+                or (channel_was_active and not plan.get("pauseChannel", False))):
+            raise ValueError("runtime state changed or channel pause not approved")
+        if not self.previous_units_match(plan):
+            raise ValueError("installed unit templates differ from current release")
         artifact = artifact_path(plan)
         info = trusted(artifact)
         if not 0 < info.st_size <= 64 * 1024 * 1024 or sha256(artifact) != plan["artifactSha256"]:
@@ -307,12 +321,28 @@ class InstalledRuntime:
         trusted(STAGER)
         with closing(read_only_db(known_ledger())) as ledger:
             assert_settled(ledger)
+        return channel_was_active
 
-    def pause(self, plan):
-        if (not current_is(plan["expectedCurrentSha"])
-                or observe_unit(API) != "active" or observe_unit(CHANNEL) != "inactive"):
-            raise ValueError("runtime state changed")
+    def pause(self, plan, channel_was_active):
+        expected_channel = "active" if channel_was_active else "inactive"
+        # A mismatch before the first stop must not trigger recovery starts
+        # for services this operation never stopped.
+        try:
+            ready = (current_is(plan["expectedCurrentSha"])
+                     and observe_unit(API) == "active" and observe_unit(CHANNEL) == expected_channel
+                     and self.previous_units_match(plan)
+                     and (not channel_was_active or plan.get("pauseChannel", False)))
+        except Exception as error:
+            raise PausePreconditionChanged("runtime observation unavailable") from error
+        if not ready:
+            raise PausePreconditionChanged("runtime state changed or channel pause not approved")
+        if channel_was_active:
+            unit_command("stop", CHANNEL)
+        if (not current_is(plan["expectedCurrentSha"]) or observe_unit(CHANNEL) != "inactive"
+                or observe_unit(API) != "active"):
+            raise ValueError("runtime state changed while pausing channel")
         unit_command("stop", API)
+        self.assert_inactive()
 
     def snapshot(self, destination):
         self.assert_inactive()
@@ -339,12 +369,32 @@ class InstalledRuntime:
         if observe_unit(API) != "inactive" or observe_unit(CHANNEL) != "inactive":
             raise ValueError("runtime still active")
 
-    def restore_previous(self, plan):
-        if not current_is(plan["expectedCurrentSha"]) or observe_unit(CHANNEL) != "inactive":
+    @staticmethod
+    def previous_units_match(plan):
+        # A partial prepare may have replaced systemd templates even when
+        # current still points to the old runtime. Never start mixed versions.
+        for unit in (API, CHANNEL):
+            installed = Path("/etc/systemd/system") / unit
+            expected = RUNTIME / "releases" / plan["expectedCurrentSha"] / "deploy/linux" / unit
+            for item in (installed, expected):
+                if trusted(item).st_size > 65536:
+                    return False
+            if installed.read_bytes() != expected.read_bytes():
+                return False
+        return True
+
+    def restore_previous(self, plan, channel_was_active):
+        if (not current_is(plan["expectedCurrentSha"]) or not self.previous_units_match(plan)
+                or (not channel_was_active and observe_unit(CHANNEL) != "inactive")):
             return False
         if observe_unit(API) == "inactive":
             unit_command("start", API)
-        return observe_unit(API) == "active"
+        if observe_unit(API) != "active" or not current_is(plan["expectedCurrentSha"]):
+            return False
+        if channel_was_active and observe_unit(CHANNEL) == "inactive":
+            unit_command("start", CHANNEL)
+        expected_channel = "active" if channel_was_active else "inactive"
+        return observe_unit(API) == "active" and observe_unit(CHANNEL) == expected_channel
 
 
 def maintenance_details(plan, digest, phase=None):

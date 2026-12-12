@@ -32,6 +32,7 @@ class MaintenanceTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.state = Path(directory.name)
         self.runtime = Mock()
+        self.runtime.preflight.return_value = False
         self.runtime.snapshot.return_value = "b" * 64
         self.runtime.restore_previous.return_value = True
         self.authorize = Mock(return_value=True)
@@ -64,6 +65,98 @@ class MaintenanceTest(unittest.TestCase):
         self.assertEqual(self.runtime.prepare.call_count, 1)
         self.assertEqual(self.apply("c" * 64)["status"], "operation_conflict")
 
+    def test_active_channel_requires_explicit_root_plan_opt_in(self):
+        plan = {**PLAN, "pauseChannel": True}
+        raw = json.dumps(plan).encode()
+        self.assertEqual(maintenance.parse_approval(raw, hashlib.sha256(raw).hexdigest(), 1800), plan)
+        for invalid in ("true", 1, None):
+            raw = json.dumps({**PLAN, "pauseChannel": invalid}).encode()
+            with self.assertRaises(ValueError):
+                maintenance.parse_approval(raw, hashlib.sha256(raw).hexdigest(), 1800)
+
+    def test_pause_orders_channel_before_api_and_preserves_old_plan_boundary(self):
+        states = {maintenance.API: "active", maintenance.CHANNEL: "active"}
+
+        def command(verb, unit):
+            self.assertEqual(verb, "stop")
+            states[unit] = "inactive"
+
+        runtime = maintenance.InstalledRuntime()
+        with patch.object(maintenance, "current_is", return_value=True), \
+             patch.object(runtime, "previous_units_match", return_value=True), \
+             patch.object(maintenance, "observe_unit", side_effect=states.__getitem__), \
+             patch.object(maintenance, "unit_command", side_effect=command) as execute:
+            with self.assertRaises(maintenance.PausePreconditionChanged):
+                runtime.pause(PLAN, True)
+            execute.assert_not_called()
+            runtime.pause({**PLAN, "pauseChannel": True}, True)
+            self.assertEqual([call.args for call in execute.call_args_list],
+                             [("stop", maintenance.CHANNEL), ("stop", maintenance.API)])
+            self.assertEqual(set(states.values()), {"inactive"})
+
+    def test_pause_refuses_drift_from_observed_channel_state(self):
+        runtime = maintenance.InstalledRuntime()
+        with patch.object(maintenance, "current_is", return_value=True), \
+             patch.object(maintenance, "observe_unit", return_value="active"), \
+             patch.object(maintenance, "unit_command") as execute:
+            with self.assertRaises(ValueError):
+                runtime.pause({**PLAN, "pauseChannel": True}, False)
+            execute.assert_not_called()
+
+    def test_pre_pause_drift_never_starts_services_as_recovery(self):
+        self.runtime.pause.side_effect = maintenance.PausePreconditionChanged("drift")
+        result = self.apply()
+        self.assertEqual((result["status"], result["phase"]), ("blocked", "reserved"))
+        self.runtime.restore_previous.assert_not_called()
+        self.runtime.snapshot.assert_not_called()
+        self.runtime.prepare.assert_not_called()
+
+    def test_recovery_restarts_only_originally_active_units_in_dependency_order(self):
+        runtime = maintenance.InstalledRuntime()
+        for channel_was_active in (False, True):
+            states = {maintenance.API: "inactive", maintenance.CHANNEL: "inactive"}
+
+            def command(verb, unit):
+                self.assertEqual(verb, "start")
+                states[unit] = "active"
+
+            with self.subTest(channel_was_active=channel_was_active), \
+                 patch.object(maintenance, "current_is", return_value=True), \
+                 patch.object(runtime, "previous_units_match", return_value=True), \
+                 patch.object(maintenance, "observe_unit", side_effect=states.__getitem__), \
+                 patch.object(maintenance, "unit_command", side_effect=command) as execute:
+                self.assertTrue(runtime.restore_previous(PLAN, channel_was_active))
+                expected = [("start", maintenance.API)]
+                if channel_was_active:
+                    expected.append(("start", maintenance.CHANNEL))
+                self.assertEqual([call.args for call in execute.call_args_list], expected)
+
+    def test_recovery_refuses_changed_current_or_unit_templates(self):
+        runtime = maintenance.InstalledRuntime()
+        for current, templates in ((False, True), (True, False)):
+            with patch.object(maintenance, "current_is", return_value=current), \
+                 patch.object(runtime, "previous_units_match", return_value=templates), \
+                 patch.object(maintenance, "unit_command") as execute:
+                self.assertFalse(runtime.restore_previous(PLAN, True))
+                execute.assert_not_called()
+
+    def test_channel_state_is_persisted_before_service_pause(self):
+        self.runtime.preflight.return_value = True
+        plan = {**PLAN, "pauseChannel": True}
+        pin = hashlib.sha256(json.dumps(plan).encode()).hexdigest()
+
+        def pause(received, channel_was_active):
+            record = json.loads((self.state / (OP + ".json")).read_bytes())
+            self.assertEqual(record["phase"], "pausing")
+            self.assertIs(record["channelWasActive"], True)
+            self.assertEqual(received, plan)
+            self.assertIs(channel_was_active, True)
+
+        self.runtime.pause.side_effect = pause
+        done = maintenance.run_maintenance(plan, pin, self.state, self.runtime, self.authorize)
+        self.assertEqual(done["status"], "succeeded")
+        self.assertIs(done["channelWasActive"], True)
+
     def test_rejects_unsettled_runs_before_pausing(self):
         self.runtime.preflight.side_effect = ValueError("unsettled")
         result = self.apply()
@@ -77,7 +170,7 @@ class MaintenanceTest(unittest.TestCase):
         result = self.apply()
         self.assertEqual((result["status"], result["phase"]), ("failed", "reader_restored"))
         self.runtime.prepare.assert_not_called()
-        self.runtime.restore_previous.assert_called_once_with(PLAN)
+        self.runtime.restore_previous.assert_called_once_with(PLAN, False)
 
     def test_unverifiable_install_preserves_the_snapshot_and_never_reapplies(self):
         self.runtime.prepare.side_effect = OSError("install result unknown")
