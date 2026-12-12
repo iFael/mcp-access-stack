@@ -231,4 +231,116 @@ export const LEDGER_MIGRATIONS: readonly LedgerMigration[] = [
         BEGIN SELECT RAISE(ABORT, 'release_run_scope_is_immutable'); END;
     `,
   },
+  {
+    version: 5,
+    sql: `
+      CREATE TABLE mutation_receipt_sources (
+        owner_scope TEXT NOT NULL,
+        repository_id TEXT NOT NULL,
+        materialization_id TEXT NOT NULL,
+        binding_json TEXT NOT NULL,
+        namespace TEXT NOT NULL CHECK (length(namespace) = 64),
+        digest TEXT NOT NULL CHECK (length(digest) = 64),
+        receipt_count INTEGER NOT NULL CHECK (receipt_count BETWEEN 0 AND 10000),
+        PRIMARY KEY (owner_scope, repository_id, materialization_id)
+      );
+      CREATE TABLE mutation_receipt_authorities (
+        owner_scope TEXT NOT NULL,
+        repository_id TEXT NOT NULL,
+        source_set_sha TEXT NOT NULL CHECK (length(source_set_sha) = 64),
+        PRIMARY KEY (owner_scope, repository_id)
+      );
+      CREATE TABLE mutation_receipts (
+        owner_scope TEXT NOT NULL,
+        repository_id TEXT NOT NULL,
+        materialization_id TEXT NOT NULL,
+        key_sha TEXT NOT NULL CHECK (length(key_sha) = 64),
+        payload BLOB NOT NULL,
+        payload_sha TEXT NOT NULL CHECK (length(payload_sha) = 64),
+        state TEXT NOT NULL CHECK (state IN ('reserved', 'executing', 'completed', 'reconciliation_required')),
+        historical INTEGER NOT NULL CHECK (historical IN (0, 1)),
+        PRIMARY KEY (owner_scope, repository_id, materialization_id, key_sha),
+        FOREIGN KEY (owner_scope, repository_id, materialization_id)
+          REFERENCES mutation_receipt_sources (owner_scope, repository_id, materialization_id)
+      );
+      CREATE INDEX mutation_receipts_pending ON mutation_receipts
+        (owner_scope, repository_id, state);
+      CREATE TABLE mutation_receipt_events (
+        seq INTEGER PRIMARY KEY,
+        owner_scope TEXT NOT NULL,
+        repository_id TEXT NOT NULL,
+        materialization_id TEXT NOT NULL,
+        key_sha TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('reserved', 'executing', 'completed', 'reconciliation_required')),
+        recorded_at TEXT NOT NULL,
+        FOREIGN KEY (owner_scope, repository_id, materialization_id, key_sha)
+          REFERENCES mutation_receipts (owner_scope, repository_id, materialization_id, key_sha)
+      );
+      -- REPLACE can delete an existing row without firing delete triggers
+      -- when recursive_triggers is off. Reject duplicate INSERTs explicitly.
+      CREATE TRIGGER mutation_receipt_sources_no_replace
+        BEFORE INSERT ON mutation_receipt_sources
+        WHEN EXISTS (SELECT 1 FROM mutation_receipt_sources
+          WHERE owner_scope = NEW.owner_scope AND repository_id = NEW.repository_id
+            AND materialization_id = NEW.materialization_id)
+        BEGIN SELECT RAISE(ABORT, 'receipt_source_is_immutable'); END;
+      CREATE TRIGGER mutation_receipt_sources_no_update
+        BEFORE UPDATE ON mutation_receipt_sources
+        BEGIN SELECT RAISE(ABORT, 'receipt_source_is_immutable'); END;
+      CREATE TRIGGER mutation_receipt_sources_no_delete
+        BEFORE DELETE ON mutation_receipt_sources
+        BEGIN SELECT RAISE(ABORT, 'receipt_source_is_immutable'); END;
+      CREATE TRIGGER mutation_receipt_sources_after_activation
+        BEFORE INSERT ON mutation_receipt_sources
+        WHEN EXISTS (SELECT 1 FROM mutation_receipt_authorities
+          WHERE owner_scope = NEW.owner_scope AND repository_id = NEW.repository_id)
+        BEGIN SELECT RAISE(ABORT, 'receipt_authority_already_active'); END;
+      CREATE TRIGGER mutation_receipt_authorities_no_replace
+        BEFORE INSERT ON mutation_receipt_authorities
+        WHEN EXISTS (SELECT 1 FROM mutation_receipt_authorities
+          WHERE owner_scope = NEW.owner_scope AND repository_id = NEW.repository_id)
+        BEGIN SELECT RAISE(ABORT, 'receipt_authority_is_immutable'); END;
+      CREATE TRIGGER mutation_receipt_authorities_no_update
+        BEFORE UPDATE ON mutation_receipt_authorities
+        BEGIN SELECT RAISE(ABORT, 'receipt_authority_is_immutable'); END;
+      CREATE TRIGGER mutation_receipt_authorities_no_delete
+        BEFORE DELETE ON mutation_receipt_authorities
+        BEGIN SELECT RAISE(ABORT, 'receipt_authority_is_immutable'); END;
+      CREATE TRIGGER mutation_receipts_historical_insert_guard
+        BEFORE INSERT ON mutation_receipts
+        WHEN NEW.historical = 1 AND EXISTS (SELECT 1 FROM mutation_receipt_authorities
+          WHERE owner_scope = NEW.owner_scope AND repository_id = NEW.repository_id)
+        BEGIN SELECT RAISE(ABORT, 'receipt_authority_already_active'); END;
+      CREATE TRIGGER mutation_receipts_live_insert_guard
+        BEFORE INSERT ON mutation_receipts
+        WHEN NEW.historical = 0 AND NOT EXISTS (SELECT 1 FROM mutation_receipt_authorities
+          WHERE owner_scope = NEW.owner_scope AND repository_id = NEW.repository_id)
+        BEGIN SELECT RAISE(ABORT, 'receipt_authority_inactive'); END;
+      CREATE TRIGGER mutation_receipts_no_replace
+        BEFORE INSERT ON mutation_receipts
+        WHEN EXISTS (SELECT 1 FROM mutation_receipts
+          WHERE owner_scope = NEW.owner_scope AND repository_id = NEW.repository_id
+            AND materialization_id = NEW.materialization_id AND key_sha = NEW.key_sha)
+        BEGIN SELECT RAISE(ABORT, 'receipt_identity_or_history_is_immutable'); END;
+      CREATE TRIGGER mutation_receipts_no_rewrite_history
+        BEFORE UPDATE ON mutation_receipts
+        WHEN OLD.historical = 1 OR NEW.historical != OLD.historical OR
+          NEW.owner_scope != OLD.owner_scope OR NEW.repository_id != OLD.repository_id OR
+          NEW.materialization_id != OLD.materialization_id OR NEW.key_sha != OLD.key_sha
+        BEGIN SELECT RAISE(ABORT, 'receipt_identity_or_history_is_immutable'); END;
+      CREATE TRIGGER mutation_receipts_no_delete
+        BEFORE DELETE ON mutation_receipts
+        BEGIN SELECT RAISE(ABORT, 'receipts_are_not_deleted'); END;
+      CREATE TRIGGER mutation_receipt_events_no_replace
+        BEFORE INSERT ON mutation_receipt_events
+        WHEN EXISTS (SELECT 1 FROM mutation_receipt_events WHERE seq = NEW.seq)
+        BEGIN SELECT RAISE(ABORT, 'receipt_events_are_append_only'); END;
+      CREATE TRIGGER mutation_receipt_events_no_update
+        BEFORE UPDATE ON mutation_receipt_events
+        BEGIN SELECT RAISE(ABORT, 'receipt_events_are_append_only'); END;
+      CREATE TRIGGER mutation_receipt_events_no_delete
+        BEFORE DELETE ON mutation_receipt_events
+        BEGIN SELECT RAISE(ABORT, 'receipt_events_are_append_only'); END;
+    `,
+  },
 ];

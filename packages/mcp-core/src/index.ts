@@ -29,6 +29,7 @@ export * from "./mcp-user-messages.js";
 export * from "./mcp-conversation-tracking.js";
 export * from "./mcp-workspace-tools.js";
 export * from "./mutation-receipts.js";
+export * from "./mutation-receipt-snapshot.js";
 export * from "./operation-guide.js";
 export * from "./policy.js";
 export * from "./policy-merge.js";

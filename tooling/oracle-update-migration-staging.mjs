@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  parseMutationReceipt, reserveMutationReceipt, gitDeleteBranchCompletedResultSchema,
+  verifyMutationReceiptSnapshot, reserveMutationReceipt, gitDeleteBranchCompletedResultSchema,
   gitCreateBranchResultSchema, gitCreateWorktreeResultSchema, gitRemoveWorktreeResultSchema,
   gitCommitResultSchema, gitStashPathsResultSchema, gitMergeBranchResultSchema, gitSyncBranchResultSchema,
 } from "@vs-code-gpt/shared";
@@ -248,7 +248,6 @@ export function openGitReceiptStaging(db, binding, { readOnly = false } = {}) {
   const workspaceId = scope[5];
   const maxFiles = 10_000;
   const maxFileBytes = 512 * 1024;
-  const maxTotalBytes = 32 * 1024 * 1024;
 
   function headerFor(snapshot, manifest) {
     if (!manifest || !Number.isSafeInteger(manifest.count) || manifest.count < 0 || manifest.count > maxFiles ||
@@ -261,33 +260,9 @@ export function openGitReceiptStaging(db, binding, { readOnly = false } = {}) {
   }
 
   function checkFiles(files, header, visit) {
-    const hashes = [];
-    const counts = { reserved: 0, executing: 0, completed: 0, reconciliation_required: 0 };
-    let previous = "";
-    let budget = maxTotalBytes;
-    for (const { name, content } of files) {
-      if (typeof name !== "string" || name <= previous || !/^[a-f0-9]{64}\.json$/u.test(name) ||
-          !Buffer.isBuffer(content) || content.length === 0 || content.length > Math.min(maxFileBytes, budget) ||
-          hashes.length >= header.count) invalid("GIT_RECEIPT_INVALID_SNAPSHOT");
-      let receipt;
-      try {
-        receipt = parseMutationReceipt(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(content)));
-      } catch {
-        invalid("GIT_RECEIPT_INVALID_SNAPSHOT");
-      }
-      if (receipt.identity.workspaceId !== workspaceId || name !== hash(receipt.identity.idempotencyKey) + ".json") {
-        invalid("GIT_RECEIPT_INVALID_SNAPSHOT");
-      }
-      budget -= content.length;
-      previous = name;
-      counts[receipt.state]++;
-      hashes.push(name + ":" + hash(content));
-      visit(receipt, hashes.length);
-    }
-    if (hashes.length !== header.count || hash(JSON.stringify([header.namespace, hashes])) !== header.digest) {
-      invalid("GIT_RECEIPT_MANIFEST_MISMATCH");
-    }
-    return { count: header.count, digest: header.digest, counts };
+    return verifyMutationReceiptSnapshot(files, {
+      workspaceId, namespace: header.namespace, count: header.count, digest: header.digest,
+    }, visit);
   }
 
   function checkedRecord(row) {
