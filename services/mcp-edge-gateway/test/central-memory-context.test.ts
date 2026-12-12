@@ -1,8 +1,60 @@
 import {describe,expect,it} from "@jest/globals";
-import {appendMemoryContextText,findMemoryRepositoryId,memoryContextMessage,governanceBriefing,repositoryGovernanceBriefing,WorkspaceMemoryReads}
+import {appendMemoryContextText,findMemoryRepositoryId,memoryContextMessage,governanceBriefing,repositoryGovernanceBriefing,WorkspaceMemoryReads,supportsRepositoryGovernance}
   from "../src/control-plane/central-memory-context.js";
 
+import {EXPECTED_MCP_CONTRACT_REVISION,prepareMcpContractRolloutState,promoteMcpContractRolloutState,rollbackMcpContractRolloutState} from "../src/contract-compatibility.js";
+
 describe("automatic workspace memory context",()=>{
+  it("keeps the legacy briefing until the new catalog is active and restores it on rollback",()=>{
+    const oldRevision="1".repeat(64);
+    const nextRevision=EXPECTED_MCP_CONTRACT_REVISION;
+    const timestamp="2026-12-11T00:00:00Z";
+    const oldState={version:1 as const,activeContractRevision:oldRevision};
+    const prepared=prepareMcpContractRolloutState(oldState,oldRevision,nextRevision,timestamp);
+    if(!prepared.ok)throw new Error("expected preparation");
+    const promoted=promoteMcpContractRolloutState(prepared.state,oldRevision,nextRevision,nextRevision,timestamp);
+    if(!promoted.ok)throw new Error("expected promotion");
+    const rolledBack=rollbackMcpContractRolloutState(promoted.state,nextRevision,oldRevision,oldRevision,timestamp);
+    if(!rolledBack.ok)throw new Error("expected rollback");
+    const owner="x".repeat(7900)+" END-OWNER";
+    const project="y".repeat(7900)+" END-PROJECT";
+    for(const [revision,expanded] of [
+      [oldState.activeContractRevision,false],
+      [prepared.state.activeContractRevision,false],
+      [promoted.state.activeContractRevision,true],
+      [rolledBack.state.activeContractRevision,false],
+      [undefined,false],
+    ] as const){
+      expect(supportsRepositoryGovernance(revision)).toBe(expanded);
+      const note=memoryContextMessage("repo_b",[],owner,supportsRepositoryGovernance(revision)?project:undefined)!;
+      expect(note).toContain("END-OWNER");
+      if(expanded){
+        expect(note).toContain("END-PROJECT");
+        expect(note.length).toBeGreaterThan(10_000);
+        expect(note.length).toBeLessThanOrEqual(17_600);
+      }else{
+        expect(note).not.toContain("END-PROJECT");
+        expect(note.length).toBeLessThanOrEqual(9_600);
+      }
+    }
+  });
+
+  it("invalidates completed and in-flight context receipts across catalog changes",()=>{
+    const reads=new WorkspaceMemoryReads(()=>1);
+    const finished=reads.beginRead("owner","chat-a","repo");
+    reads.markRead("owner","chat-a","repo",finished);
+    const pending=reads.beginRead("other","chat-b","repo");
+    reads.invalidateAll();
+    reads.markRead("other","chat-b","repo",pending);
+    expect(reads.needsRead("owner","chat-a","repo")).toBe(true);
+    expect(reads.needsRead("other","chat-b","repo")).toBe(true);
+    const fresh=reads.beginRead("other","chat-b","repo");
+    reads.markRead("other","chat-b","repo",pending);
+    expect(reads.needsRead("other","chat-b","repo")).toBe(true);
+    reads.markRead("other","chat-b","repo",fresh);
+    expect(reads.needsRead("other","chat-b","repo")).toBe(false);
+  });
+
   const identity={
     userId:"usr_owner",
     isActiveDevice:async(deviceId:string)=>deviceId==="dev_active",
