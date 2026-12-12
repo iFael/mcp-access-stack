@@ -377,6 +377,72 @@ test("imports a fenced Oracle snapshot and preserves unresolved receipts after r
   assert.deepEqual(await oldWriter.snapshotForMigration(inventory.digest), snapshot);
 });
 
+test("moves a genuinely fenced fixture to canonical ledger admission without repeating its effect", { skip: process.platform !== "linux" }, async t => {
+  const { register } = await import("tsx/esm/api");
+  const unregister = register();
+  let FileMutationReceiptStore, SqliteReleaseLedger, SqliteMutationReceiptStore;
+  try {
+    ({ FileMutationReceiptStore } = await import("../services/workspace-agent/src/source-control/file-mutation-receipt-store.ts"));
+    ({ SqliteReleaseLedger } = await import("../services/oracle-release-orchestrator/src/storage/sqlite-release-ledger.ts"));
+    ({ SqliteMutationReceiptStore } = await import("../services/oracle-release-orchestrator/src/storage/sqlite-mutation-receipt-store.ts"));
+  } finally {
+    unregister();
+  }
+  const native = await import("@vs-code-gpt/shared");
+  const directory = mkdtempSync(join(tmpdir(), "mcp-ledger-fence-fixture-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const workspaceRoot = join(directory, "checkout");
+  mkdirSync(workspaceRoot);
+  const binding = {
+    ownerScope: "user:usr_00000000-0000-4000-8000-000000000001",
+    repositoryId: "repo_00000000-0000-4000-8000-000000000001",
+    materializationId: "mat_00000000-0000-4000-8000-000000000001",
+    hostId: "oracle-fixture", workspaceId: receiptScope.workspaceId, source: "oracle",
+    canonicalRepository: "fixture/repo",
+  };
+  const options = { workspaceId: binding.workspaceId, stateRoot: join(directory, "state") };
+  const legacy = new FileMutationReceiptStore(workspaceRoot, options);
+  const pending = { ...receiptIdentity("pending-push"),
+    targetResource: "git:" + binding.workspaceId + ":.:origin:refs/heads/fixture" };
+  const completed = { ...pending, idempotencyKey: "completed-push" };
+  await legacy.reserve(pending);
+  await legacy.markExecuting(pending);
+  const original = await legacy.markReconciliationRequired(pending);
+  await legacy.reserve(completed);
+  await legacy.markExecuting(completed);
+  const terminal = await legacy.markCompleted(completed, { remoteSha: "a".repeat(40) });
+  const inventory = await legacy.inventory();
+  assert.equal(inventory.state, "ready");
+  const snapshot = await legacy.fenceForMigration(inventory.digest);
+  const databasePath = join(directory, "ledger.sqlite");
+  const ledger = SqliteReleaseLedger.open({ databasePath, releaseRoot: workspaceRoot });
+  try {
+    const adapter = new SqliteMutationReceiptStore(ledger, native, binding);
+    assert.equal(adapter.importSnapshot(snapshot, inventory).inserted, 2);
+    await assert.rejects(adapter.reserve(pending));
+    // Only this disposable fixture has a complete, independently fenced source set.
+    assert.equal(adapter.activateVerifiedSources([{ binding, digest: inventory.digest }]).activated, true);
+    assert.deepEqual(await adapter.reserve(pending), { disposition: "reconciliation_required", receipt: original });
+    assert.deepEqual(await adapter.reserve(completed), { disposition: "replay_completed", receipt: terminal });
+    await assert.rejects(adapter.reserve({ ...pending, idempotencyKey: "fresh-key",
+      targetResource: "git:" + binding.workspaceId + ":.:different-remote:refs/heads/fixture" }));
+    await assert.rejects(adapter.markCompleted(pending, { remoteSha: "b".repeat(40) }));
+    const independent = { ...pending, idempotencyKey: "independent-issue",
+      operation: "github_issue_write", targetResource: "github:Fixture/Repo:issues" };
+    assert.equal((await adapter.reserve(independent)).disposition, "execute");
+    await adapter.markExecuting(independent);
+    await adapter.markCompleted(independent, { ok: true });
+    await assert.rejects(new FileMutationReceiptStore(workspaceRoot, options).reserve(independent));
+    assert.deepEqual(await legacy.snapshotForMigration(inventory.digest), snapshot);
+  } finally { ledger.close(); }
+  const reopened = SqliteReleaseLedger.open({ databasePath, releaseRoot: workspaceRoot });
+  try {
+    const adapter = new SqliteMutationReceiptStore(reopened, native, binding);
+    assert.deepEqual(await adapter.reserve(pending), { disposition: "reconciliation_required", receipt: original });
+    assert.deepEqual(await adapter.reserve(completed), { disposition: "replay_completed", receipt: terminal });
+  } finally { reopened.close(); }
+});
+
 test("rejects changed manifests, wrong sources, unbound identities and database corruption", t => {
   const receipt = { identity: receiptIdentity("done"), state: "reserved" };
   const snapshot = receiptSnapshot([receipt]);

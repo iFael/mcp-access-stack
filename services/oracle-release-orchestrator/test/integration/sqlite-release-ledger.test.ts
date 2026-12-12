@@ -1,9 +1,12 @@
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "@jest/globals";
 import { ReleaseOrchestrator } from "../../src/engine/release-orchestrator.js";
 import { SqliteReleaseLedger } from "../../src/storage/sqlite-release-ledger.js";
+import { LEDGER_MIGRATIONS } from "../../src/storage/migrations.js";
 
 describe("SQLite release ledger", () => {
   let root: string;
@@ -26,13 +29,44 @@ describe("SQLite release ledger", () => {
     expect(ledger.get<{ journal_mode: string }>("PRAGMA journal_mode")?.journal_mode).toBe("wal");
     expect(ledger.get<{ synchronous: number }>("PRAGMA synchronous")?.synchronous).toBe(2);
     expect(ledger.all<{ version: number }>("SELECT version FROM schema_migrations ORDER BY version"))
-      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
+      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]);
     ledger.close();
 
     ledger = SqliteReleaseLedger.open({ databasePath, releaseRoot });
     expect(ledger.all<{ version: number }>("SELECT version FROM schema_migrations ORDER BY version"))
-      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
+      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]);
     ledger.close();
+  });
+
+  it("adds receipt admission to a populated version-four ledger without changing existing rows", () => {
+    mkdirSync(path.dirname(databasePath), { recursive: true });
+    const old = new DatabaseSync(databasePath);
+    const stamp = "2026-01-01T00:00:00.000Z";
+    const digest = "a".repeat(64);
+    try {
+      old.exec("PRAGMA foreign_keys=ON; CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)");
+      for (const migration of LEDGER_MIGRATIONS.filter(item => item.version <= 4)) {
+        old.exec(migration.sql);
+        old.prepare("INSERT INTO schema_migrations VALUES (?, ?, ?)").run(
+          migration.version, createHash("sha256").update(migration.sql).digest("hex"), stamp);
+      }
+      old.prepare("INSERT INTO workflow_blueprints VALUES (?, ?, ?, ?, ?)").run("prior-workflow",1,digest,"{}",stamp);
+      old.prepare("INSERT INTO release_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+        "prior-run","prior-workflow",1,digest,"prior-release","a".repeat(40),"planned","prior-key",digest,stamp,stamp,0);
+      old.prepare("INSERT INTO release_run_scopes VALUES (?, ?)").run("prior-run",'["owner","repo","repository"]');
+    } finally { old.close(); }
+    const upgraded = SqliteReleaseLedger.open({ databasePath, releaseRoot });
+    try {
+      expect(upgraded.get("SELECT run_id, status, last_seq FROM release_runs")).toEqual({
+        run_id:"prior-run",status:"planned",last_seq:0,
+      });
+      expect(upgraded.get("SELECT scope_json FROM release_run_scopes")).toEqual({scope_json:'["owner","repo","repository"]'});
+      expect(upgraded.all("SELECT * FROM mutation_receipt_sources")).toEqual([]);
+      expect(upgraded.all("SELECT * FROM mutation_receipt_authorities")).toEqual([]);
+      expect(upgraded.get("PRAGMA integrity_check")).toEqual({integrity_check:"ok"});
+      expect(upgraded.all("SELECT version FROM schema_migrations ORDER BY version")).toEqual(
+        [1,2,3,4,5].map(version => ({version})));
+    } finally { upgraded.close(); }
   });
 
   it("restores an offline SQLite snapshot with the same run and event sequence", () => {
