@@ -86,6 +86,94 @@ async function readTextOrUndefined(filePath: string): Promise<string | undefined
 }
 
 describe("FileMutationReceiptStore", () => {
+  const linuxIt = process.platform === "linux" ? it : it.skip;
+
+  linuxIt("fences the exact snapshot without resolving reserved or unknown receipts", async () => {
+    const store = storeFor();
+    const reserved = identity();
+    const unknown = identity({ idempotencyKey: "unknown" });
+    const done = identity({ idempotencyKey: "done" });
+    await store.reserve(reserved);
+    await store.reserve(unknown);
+    await store.markExecuting(unknown);
+    await store.markReconciliationRequired(unknown);
+    await store.reserve(done);
+    await store.markExecuting(done);
+    await store.markCompleted(done, { ok: true });
+    const inventory = await store.inventory();
+    if (inventory.state !== "ready") throw new Error("Fixture inventory unavailable");
+    const before = await store.snapshotForMigration(inventory.digest);
+
+    const fenced = await store.fenceForMigration(inventory.digest);
+    expect(fenced).toEqual(before);
+    const reloaded = storeFor();
+    expect(await reloaded.inventory()).toEqual(inventory);
+    expect(await reloaded.snapshotForMigration(inventory.digest)).toEqual(before);
+    expect(await reloaded.fenceForMigration(inventory.digest)).toEqual(before);
+    await expect(reloaded.fenceForMigration("0".repeat(64))).rejects.toThrow();
+    await expect(store.markExecuting(reserved)).rejects.toThrow();
+    await expect(reloaded.reserve(identity({ idempotencyKey: "new" }))).rejects.toThrow();
+    await expect(reloaded.markCompleted(unknown, { ok: true })).rejects.toThrow();
+    await expect(storeFor("repo", undefined, false).reserve(done)).rejects.toThrow();
+    expect(await reloaded.snapshotForMigration(inventory.digest)).toEqual(before);
+  });
+
+  linuxIt("refuses to fence executing receipts or a stale inventory without disabling the writer", async () => {
+    const store = storeFor();
+    const pending = identity();
+    await store.reserve(pending);
+    const initial = await store.inventory();
+    if (initial.state !== "ready") throw new Error("Fixture inventory unavailable");
+    await store.markExecuting(pending);
+    const executing = await store.inventory();
+    if (executing.state !== "ready") throw new Error("Fixture inventory unavailable");
+    await expect(store.fenceForMigration(initial.digest)).rejects.toThrow();
+    await expect(store.fenceForMigration(executing.digest)).rejects.toThrow();
+    await store.markReconciliationRequired(pending);
+    const current = await store.inventory();
+    if (current.state !== "ready") throw new Error("Fixture inventory unavailable");
+    await expect(store.fenceForMigration(executing.digest)).rejects.toThrow();
+    expect((await store.reserve(identity({ idempotencyKey: "another" }))).disposition).toBe("execute");
+  });
+
+  linuxIt("serializes retirement with a competing execution and refuses an independently held lease", async () => {
+    const store = storeFor();
+    const pending = identity();
+    await store.reserve(pending);
+    const inventory = await store.inventory();
+    if (inventory.state !== "ready") throw new Error("Fixture inventory unavailable");
+    const lock = path.join(await receiptDirectory(), ".receipt.lock");
+    await new CampaignRunLease().run(lock, async () => {
+      await expect(store.fenceForMigration(inventory.digest)).rejects.toThrow();
+    });
+    const [fence, execution] = await Promise.allSettled([
+      store.fenceForMigration(inventory.digest),
+      storeFor().markExecuting(pending),
+    ]);
+    expect([fence.status, execution.status].filter(status => status === "fulfilled")).toHaveLength(1);
+    if (fence.status === "fulfilled") {
+      expect(await store.snapshotForMigration(inventory.digest)).toEqual(fence.value);
+      await expect(storeFor().reserve(identity({ idempotencyKey: "after-race" }))).rejects.toThrow();
+    } else {
+      expect(await store.get(pending.idempotencyKey)).toMatchObject({ state: "executing" });
+    }
+  });
+
+  linuxIt("rejects post-fence corruption and never resumes the old writer", async () => {
+    const store = storeFor();
+    await store.reserve(identity());
+    const inventory = await store.inventory();
+    if (inventory.state !== "ready") throw new Error("Fixture inventory unavailable");
+    await store.fenceForMigration(inventory.digest);
+    const filename = path.join(await receiptDirectory(), receiptName());
+    const original = await readFile(filename, "utf8");
+    await writeFile(filename, original + "\n");
+    expect((await store.inventory()).state).toBe("blocked");
+    await expect(store.snapshotForMigration(inventory.digest)).rejects.toThrow();
+    await expect(store.fenceForMigration(inventory.digest)).rejects.toThrow();
+    await expect(store.reserve(identity({ idempotencyKey: "after-corruption" }))).rejects.toThrow();
+  });
+
   it("returns only a complete stable snapshot for the expected inventory digest", async () => {
     const store = storeFor();
     const expected = identity();
