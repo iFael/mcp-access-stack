@@ -30,7 +30,7 @@ HOSTS = {
     "auxiliary": ("mcp-access-stack-free-2", "ocid1.instance.oc1.sa-saopaulo-1.antxeljrlxbvmxica7iotvhxgndlcnt3nvll6iszcnq4dokh7a4kchvtyc5a", "10.0.0.144"),
 }
 PINS = {
-    "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "a75f23973ef5755a616f80f289f25d0ce463bb8c4e0e645e95abd27ac999559f",
+    "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "f9040b3d5c36728e90d7ad51bc04f41b53eac247381644b28c76fa1ba8697248",
     "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
     "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
     "deploy/linux/mcp-v3-remote-host-admin-shell": "535e93bb4b1c00209f86967e5e1358cb62eed15a239ed9cdc4ec784f03d330b4",

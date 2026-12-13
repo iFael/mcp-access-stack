@@ -45,6 +45,14 @@ Status: versioned deployment preparation only. This documentation does not provi
 - `mcp-v3-update-control-oracle-channel.service` is a separate outbound connector. It reads the WSS URL from `/etc/mcp-access-stack/update-control/oracle-channel.env` and channel/API credentials through protected systemd credential files. It has no inbound listener, offline RPC queue, or run cache.
 - The units and credential paths are versioned templates only. They are not installed, enabled, started, or restarted by this code-only change.
 
+## Oracle runtime maintenance
+
+The independently administered, digest-bound runtime maintenance plan may include the optional boolean `pauseChannel`. Only an explicit `true` in the root-owned approved plan permits stopping an active outbound WSS channel; existing plans remain restricted to an already inactive channel. The broker still requires the same operation ID, current/candidate commit, artifact digest, expiration and plan digest. It does not authorize or stage its own package.
+
+The maintenance helper records the original channel state before making service changes, stops the channel before the API, verifies both are inactive, and validates an offline SQLite backup before preparing the candidate. Pre-dispatch drift blocks the operation. If preparation fails, it restores only the originally active units, API first, when the original release and installed unit templates still match. Otherwise the existing outcome-unknown receipt and backup are preserved for administrative reconciliation; do not retry with a new ID.
+
+Successful preparation leaves both units stopped; activation of the new runtime is separate. Before starting the API, confirm schema compatibility and recovery of the verified snapshot. A prior binary that does not recognize a newly applied migration cannot be used as a binary-only rollback. Do not restore an earlier snapshot after new effects without reconciling them. Start the API before the WSS channel and verify the authenticated read path. No live receipt-authority migration is implied.
+
 ## Oracle workflow bridge read enrollment
 
 `Update Control deploy` has a separate `oracle-workflow-read-enrollment` operation. This operation binds enrollment to the requested full `main` SHA and the existing `update-control-production` environment. It validates and installs just the dedicated workflow provider token and signing key. The existing Worker code, Oracle source-read credentials, and control settings are outside this operation. Wrangler secret changes can create Worker configuration versions.
