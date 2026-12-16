@@ -41,6 +41,62 @@ def request(phase="prepare", operation_id=ID, target="primary", peer=key(b"y")):
 
 class Tests(unittest.TestCase):
 
+    def maintenance_request(self, phase="issue_runtime_maintenance_approval"):
+        plan = json.dumps({"operationId": ID, "expectedCurrentSha": "1" * 40,
+                           "sourceCommitSha": "2" * 40, "artifactSha256": "a" * 64,
+                           "expiresAtUnixSeconds": 1600, "pauseChannel": True}, separators=(",", ":"))
+        return {"phase": phase, "target": "primary", "operationId": ID,
+                "plan": plan, "planSha256": hashlib.sha256(plan.encode()).hexdigest()}
+
+    def test_maintenance_rejects_changed_plan_digest_target_and_extra_fields(self):
+        req = self.maintenance_request()
+        self.assertEqual(enrollment.validate(req), req)
+        for bad in ({**req, "target": "auxiliary"}, {**req, "path": "/tmp/file"},
+                    {**req, "planSha256": "b" * 64}, {**req, "operationId": OTHER},
+                    {**req, "plan": req["plan"].replace("true", "false")}):
+            with self.assertRaises(ValueError):
+                enrollment.validate(bad)
+
+    def test_maintenance_inspects_and_only_invokes_pinned_enrollment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subject = enrollment.Enrollment(root)
+            config = root / "plan.json"
+            archive = root / "archive"
+            archive.mkdir()
+            helper = root / "helper.py"
+            helper.write_bytes(b"pinned helper")
+            helper.chmod(0o755)
+            req = self.maintenance_request()
+            inspect = {**req, "phase": "inspect_runtime_maintenance_approval"}
+            def execute(args, **kwargs):
+                self.assertEqual(args, ["/usr/bin/python3", "-I", "-B", str(helper), "enroll", req["planSha256"]])
+                self.assertEqual(kwargs["input"], req["plan"].encode())
+                config.write_bytes(kwargs["input"])
+                config.chmod(0o644)
+                return SimpleNamespace(returncode=0, stdout=b"")
+            with patch.object(subject, "primary_enrollment_active", return_value=True), \
+                 patch.object(enrollment, "MAINTENANCE_CONFIG", config), \
+                 patch.object(enrollment, "MAINTENANCE_ARCHIVE", archive), \
+                 patch.object(enrollment, "MAINTENANCE_HELPER", helper), \
+                 patch.object(enrollment, "MAINTENANCE_HELPER_PIN", hashlib.sha256(helper.read_bytes()).hexdigest()), \
+                 patch.object(enrollment, "trusted_directory"), \
+                 patch.object(enrollment, "trusted_bytes", side_effect=lambda path, limit=0: path.read_bytes()), \
+                 patch.object(enrollment.time, "time", return_value=1000), \
+                 patch.object(enrollment.subprocess, "run", side_effect=execute) as run:
+                with patch.object(enrollment, "MAINTENANCE_HELPER_PIN", "b" * 64):
+                    self.assertEqual(subject.runtime_maintenance_approval(inspect)["status"], "blocked")
+                self.assertEqual(subject.runtime_maintenance_approval(inspect)["status"], "not_found")
+                run.assert_not_called()
+                self.assertEqual(subject.runtime_maintenance_approval(req)["planSha256"], req["planSha256"])
+                self.assertEqual(subject.runtime_maintenance_approval(inspect)["status"], "authorized")
+                self.assertEqual(subject.runtime_maintenance_approval(req)["status"], "authorized")
+                run.assert_called_once()
+                config.unlink()
+                (archive / (ID + ".json")).write_text(req["plan"])
+                self.assertEqual(subject.runtime_maintenance_approval(req)["status"], "outcome_unknown")
+                run.assert_called_once()
+
     def receipt_rehearsal_request(self, phase="issue_receipt_rehearsal_approval"):
         return {"phase": phase, "target": "primary", "operationId": ID,
                 "ownerId": "usr_" + ID, "repositoryId": "repo_" + ID,

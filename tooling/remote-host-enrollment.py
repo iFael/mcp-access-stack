@@ -30,7 +30,7 @@ HOSTS = {
     "auxiliary": ("mcp-access-stack-free-2", "ocid1.instance.oc1.sa-saopaulo-1.antxeljrlxbvmxica7iotvhxgndlcnt3nvll6iszcnq4dokh7a4kchvtyc5a", "10.0.0.144"),
 }
 PINS = {
-    "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "f9040b3d5c36728e90d7ad51bc04f41b53eac247381644b28c76fa1ba8697248",
+    "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "99fb5e11f1c0d8ce3bcb8cb3e3d90efa882eb00d154994fff5571429a6977f56",
     "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
     "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
     "deploy/linux/mcp-v3-remote-host-admin-shell": "535e93bb4b1c00209f86967e5e1358cb62eed15a239ed9cdc4ec784f03d330b4",
@@ -52,6 +52,11 @@ REHEARSAL_PHASES = ("inspect_receipt_rehearsal_approval", "issue_receipt_rehears
 RECONCILIATION_APPROVALS = CONFIG.parent / "git-receipt-reconciliation"
 RECONCILIATION_PHASES = ("inspect_receipt_reconciliation_approval", "issue_receipt_reconciliation_approval")
 PENDING_READ_PHASE = "read_pending_receipt_reconciliation"
+MAINTENANCE_PHASES = ("inspect_runtime_maintenance_approval", "issue_runtime_maintenance_approval")
+MAINTENANCE_HELPER = Path("/usr/local/libexec/mcp-v3-oracle-runtime-maintenance.py")
+MAINTENANCE_HELPER_PIN = "f827ac4619dd8d5cf54e3f114b49f65678dcda855538edda71b9df98ce938cbe"
+MAINTENANCE_CONFIG = CONFIG / "oracle-runtime-maintenance.json"
+MAINTENANCE_ARCHIVE = Path("/var/lib/mcp-v3-oracle-runtime-maintenance/enrollments")
 PENDING_REPORT_LIMIT = 65536
 PENDING_INSPECTION_FAILURES = ("approval_unavailable", "scope_unverified", "snapshot_unavailable",
                                "verification_unavailable", "staging_unavailable", "restore_unavailable",
@@ -107,10 +112,39 @@ def unique_object(pairs):
         value[key] = item
     return value
 
+def maintenance_plan(request):
+    raw = request["plan"]
+    if not isinstance(raw, str) or len(raw) > 4096:
+        raise ValueError("invalid_maintenance_plan")
+    plan = json.loads(raw, object_pairs_hook=unique_object)
+    fields = ("operationId", "expectedCurrentSha", "sourceCommitSha", "artifactSha256",
+              "expiresAtUnixSeconds", "pauseChannel")
+    if (not isinstance(plan, dict) or set(plan) != set(fields)
+            or plan["operationId"] != request["operationId"]
+            or any(not isinstance(plan[name], str) or not re.fullmatch(r"[a-f0-9]{40}", plan[name])
+                   for name in ("expectedCurrentSha", "sourceCommitSha"))
+            or plan["expectedCurrentSha"] == plan["sourceCommitSha"]
+            or not isinstance(plan["artifactSha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", plan["artifactSha256"])
+            or type(plan["expiresAtUnixSeconds"]) is not int or not 0 < plan["expiresAtUnixSeconds"] <= 9007199254740991
+            or type(plan["pauseChannel"]) is not bool):
+        raise ValueError("invalid_maintenance_plan")
+    canonical = json.dumps({name: plan[name] for name in fields}, separators=(",", ":"))
+    if raw != canonical or hashlib.sha256(raw.encode()).hexdigest() != request["planSha256"]:
+        raise ValueError("maintenance_plan_binding")
+    return plan
+
+
 def validate(request):
     if not isinstance(request, dict):
         raise ValueError("invalid_request")
     phase = request.get("phase")
+    if phase in MAINTENANCE_PHASES:
+        if (set(request) != {"phase", "target", "operationId", "plan", "planSha256"}
+                or request["target"] != "primary" or not isinstance(request["operationId"], str)
+                or not UUID.fullmatch(request["operationId"])):
+            raise ValueError("invalid_maintenance_approval")
+        maintenance_plan(request)
+        return request
     if phase in (*REHEARSAL_PHASES, *RECONCILIATION_PHASES, PENDING_READ_PHASE):
         fields = {"phase", "target", "operationId", *REHEARSAL_ID_PREFIXES}
         if (set(request) != fields or request["target"] != "primary"
@@ -622,7 +656,7 @@ class Enrollment:
         trusted_directory(self.state)
         if stat.S_IMODE(self.state.lstat().st_mode) != 0o700:
             raise ValueError("untrusted_state")
-        if phase in (*REHEARSAL_PHASES, *RECONCILIATION_PHASES, PENDING_READ_PHASE, "inspect", "inspect_swap", "grant_swap", "inspect_credentials", "bootstrap_credentials", "diagnose_credentials", "repair_node_credentials", "status_node_repair_credentials", "inspect_credential_key", "provision_credential_key") and not (self.state / "lock").exists():
+        if phase in (*MAINTENANCE_PHASES, *REHEARSAL_PHASES, *RECONCILIATION_PHASES, PENDING_READ_PHASE, "inspect", "inspect_swap", "grant_swap", "inspect_credentials", "bootstrap_credentials", "diagnose_credentials", "repair_node_credentials", "status_node_repair_credentials", "inspect_credential_key", "provision_credential_key") and not (self.state / "lock").exists():
             return self.receipt(request, "not_found")
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
         if phase in ("prepare", "activate"):
@@ -636,6 +670,8 @@ class Enrollment:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return self.receipt(request, "busy")
+            if phase in MAINTENANCE_PHASES:
+                return self.runtime_maintenance_approval(request)
             if phase in (*REHEARSAL_PHASES, *RECONCILIATION_PHASES):
                 return self.receipt_rehearsal_approval(request)
             if phase == PENDING_READ_PHASE:
@@ -652,17 +688,67 @@ class Enrollment:
                 return self.credential_key(request)
             return self.locked(request)
 
-    def receipt_rehearsal_approval(self, request):
+    def primary_enrollment_active(self):
         if not self.path.exists():
-            return self.receipt(request, "blocked")
+            return False
         enrollment = json.loads(trusted_bytes(self.path, 2048), object_pairs_hook=unique_object)
         if (set(enrollment) != {"operationId", "target", "status", "publicKey", "peerKeySha256"}
                 or enrollment["operationId"] != INVENTORY_ID or enrollment["target"] != "primary"
                 or enrollment["status"] != "active"
                 or not re.fullmatch(r"[0-9a-f]{64}", enrollment["peerKeySha256"])):
-            return self.receipt(request, "blocked")
+            return False
         public_key(enrollment["publicKey"])
+        return True
 
+    def runtime_maintenance_approval(self, request):
+        if not self.primary_enrollment_active():
+            return self.receipt(request, "blocked")
+        plan = maintenance_plan(request)
+        raw = request["plan"].encode()
+        pin = request["planSha256"]
+        now = int(time.time())
+        if not now < plan["expiresAtUnixSeconds"] <= now + 2700:
+            return self.receipt(request, "blocked")
+        trusted_directory(MAINTENANCE_CONFIG.parent)
+        if MAINTENANCE_CONFIG.exists() or MAINTENANCE_CONFIG.is_symlink():
+            current = trusted_bytes(MAINTENANCE_CONFIG, 4096)
+            if stat.S_IMODE(MAINTENANCE_CONFIG.lstat().st_mode) != 0o644:
+                return self.receipt(request, "blocked")
+            if current == raw:
+                return self.receipt(request, "authorized", planSha256=pin)
+            previous = json.loads(current, object_pairs_hook=unique_object)
+            if previous.get("operationId") == request["operationId"]:
+                return self.receipt(request, "operation_conflict")
+            if type(previous.get("expiresAtUnixSeconds")) is not int or previous["expiresAtUnixSeconds"] > now:
+                return self.receipt(request, "blocked")
+        reservation = MAINTENANCE_ARCHIVE / (request["operationId"] + ".json")
+        if reservation.exists() or reservation.is_symlink():
+            trusted_directory(reservation.parent)
+            saved = trusted_bytes(reservation, 4096)
+            return self.receipt(request, "outcome_unknown" if saved == raw else "operation_conflict")
+        try:
+            trusted_directory(MAINTENANCE_HELPER.parent)
+            helper_ready = (stat.S_IMODE(MAINTENANCE_HELPER.lstat().st_mode) == 0o755
+                            and hashlib.sha256(trusted_bytes(MAINTENANCE_HELPER)).hexdigest() == MAINTENANCE_HELPER_PIN)
+        except (OSError, ValueError):
+            helper_ready = False
+        if not helper_ready:
+            return self.receipt(request, "blocked")
+        if request["phase"] == MAINTENANCE_PHASES[0]:
+            return self.receipt(request, "not_found")
+        result = subprocess.run(["/usr/bin/python3", "-I", "-B", str(MAINTENANCE_HELPER), "enroll", pin],
+                                cwd="/", env=ENV, input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=70, check=False)
+        inspected = self.runtime_maintenance_approval({**request, "phase": MAINTENANCE_PHASES[0]})
+        if inspected["status"] == "authorized":
+            return inspected
+        if result.returncode == 1 and result.stdout == b'{"status":"busy"}\n' and inspected["status"] == "not_found":
+            return self.receipt(request, "busy")
+        return self.receipt(request, "outcome_unknown")
+
+    def receipt_rehearsal_approval(self, request):
+        if not self.primary_enrollment_active():
+            return self.receipt(request, "blocked")
         pending = request["phase"] in RECONCILIATION_PHASES
         path = (RECONCILIATION_APPROVALS if pending else REHEARSAL_APPROVALS) / (request["operationId"] + ".json")
         binding = {"operationId": request["operationId"], "workspaceId": "mcp-access-stack",

@@ -254,6 +254,14 @@ describe("McpSession Oracle receipt rehearsal approval", () => {
       expect((await call({ ...args, action }))?.status).toBe(200);
     }
     expect(relay).toHaveBeenCalledTimes(3);
+    const maintenancePlan = { expectedCurrentSha: "1".repeat(40), sourceCommitSha: "2".repeat(40),
+      artifactSha256: "a".repeat(64), expiresAtUnixSeconds: Math.floor(Date.now() / 1000) + 600, pauseChannel: true };
+    for (const action of ["inspect_runtime_maintenance_approval", "authorize_runtime_maintenance"]) {
+      expect(await errorText(await call({ ...args, action, maintenancePlan, ownerId: "usr_" + NEW_EPOCH }))).toContain("PERMISSION_DENIED");
+      expect(await errorText(await call({ ...args, action, maintenancePlan, materializationId: "mat_" + OLD_EPOCH }))).toContain("PERMISSION_DENIED");
+      expect((await call({ ...args, action, maintenancePlan }))?.status).toBe(200);
+    }
+    expect(relay).toHaveBeenCalledTimes(5);
   });
 });
 

@@ -90,6 +90,37 @@ try {
         }
         finally { $consentProcess.Dispose() }
     }
+    $op = 'b6ed7ef2-f66a-47d2-832e-e5cd1d50ba48'
+    $plan = [ordered]@{
+        operationId = $op
+        expectedCurrentSha = ('1' * 40)
+        sourceCommitSha = ('2' * 40)
+        artifactSha256 = ('a' * 64)
+        expiresAtUnixSeconds = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 600
+        pauseChannel = $true
+    } | ConvertTo-Json -Compress
+    $pin = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($plan))).ToLowerInvariant()
+    foreach ($case in @(
+        @{ Plan = $plan; Pin = $pin; Exit = 8 },
+        @{ Plan = $plan; Pin = ('b' * 64); Exit = 2 },
+        @{ Plan = $plan.Replace('true', 'false'); Pin = $pin; Exit = 2 }
+    )) {
+        $info = [Diagnostics.ProcessStartInfo]::new($broker)
+        $info.UseShellExecute = $false
+        foreach ($arg in @('--mode', 'approve-host-runtime-maintenance', '--operation-id', $op,
+                             '--maintenance-plan', $case.Plan, '--plan-sha256', $case.Pin)) {
+            $info.ArgumentList.Add($arg)
+        }
+        $process = [Diagnostics.Process]::Start($info)
+        try {
+            if (-not $process.WaitForExit(10000)) {
+                $process.Kill()
+                throw 'Maintenance approval did not respect the held mutex.'
+            }
+            if ($process.ExitCode -ne $case.Exit) { throw "Unexpected maintenance approval exit: $($process.ExitCode)." }
+        }
+        finally { $process.Dispose() }
+    }
 }
 finally {
     if ($ownsMutex) { $dialogMutex.ReleaseMutex() }
