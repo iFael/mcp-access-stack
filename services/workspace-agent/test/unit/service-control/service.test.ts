@@ -193,27 +193,80 @@ describe("LinuxServiceControlService", () => {
     expect(runner.calls).toHaveLength(1);
   });
 
-  it("reports a denied start as not-started after reconciling inactive state", async () => {
+  it.each(["Access denied", "Interactive authentication required."])(
+    "reports explicit systemctl authorization denial (%s) as not-started",
+    async (reason) => {
+      const runner = new FakeRunner([
+        commandResult(statusOutput("inactive", 0)),
+        { ...commandResult("", 1), stderr: `Failed to start ${CHANNEL}: ${reason}` },
+        commandResult(statusOutput("inactive", 0)),
+      ]);
+      const service = new LinuxServiceControlService({ platform: "linux", runner });
+
+      await expect(service.start(startInput())).rejects.toMatchObject({
+        code: "PERMISSION_DENIED",
+        details: {
+          operation: "service_start",
+          outcome: "not_started",
+        },
+      });
+      expect(runner.calls[1]).toEqual({
+        executable: "/usr/bin/systemctl",
+        args: ["--no-ask-password", "start", CHANNEL],
+      });
+      expect(runner.calls).toHaveLength(3);
+    },
+  );
+
+  it.each([
+    "",
+    "Job failed because a dependency failed.",
+    "Job failed: private diagnostic permission denied",
+    "Failed to start ssh.service: Access denied",
+  ])(
+    "preserves an unknown outcome for an unclassified start failure (%s)",
+    async (stderr) => {
+      const runner = new FakeRunner([
+        commandResult(statusOutput("inactive", 0)),
+        { ...commandResult("", 1), stderr },
+        commandResult(statusOutput("inactive", 0)),
+      ]);
+      const service = new LinuxServiceControlService({ platform: "linux", runner });
+      await expect(service.start(startInput())).rejects.toMatchObject({
+        code: "EXECUTION_OUTCOME_UNKNOWN",
+        details: { operation: "service_start", outcome: "unknown" },
+      });
+      expect(runner.calls).toHaveLength(3);
+    },
+  );
+
+  it("preserves an unknown outcome when state changed despite explicit denial", async () => {
     const runner = new FakeRunner([
       commandResult(statusOutput("inactive", 0)),
-      commandResult("", 1),
-      commandResult(statusOutput("inactive", 0)),
-      ...Array.from({ length: 20 }, () =>
-        commandResult(statusOutput("inactive", 0))),
+      { ...commandResult("", 1), stderr: `Failed to start ${CHANNEL}: Access denied` },
+      commandResult(statusOutput("inactive", 0).replace("00:22:26", "00:22:27")),
     ]);
     const service = new LinuxServiceControlService({ platform: "linux", runner });
-
     await expect(service.start(startInput())).rejects.toMatchObject({
-      code: "PERMISSION_DENIED",
-      details: {
-        operation: "service_start",
-        outcome: "not_started",
-      },
+      code: "EXECUTION_OUTCOME_UNKNOWN",
+      details: { operation: "service_start", outcome: "unknown" },
     });
-    expect(runner.calls[1]).toEqual({
-      executable: "/usr/bin/systemctl",
-      args: ["--no-ask-password", "start", CHANNEL],
+    expect(runner.calls).toHaveLength(3);
+  });
+
+  it("requires an observed state-change timestamp to classify a denied start", async () => {
+    const inactive = statusOutput("inactive", 0).replace("Tue 2026-10-06 00:22:26 UTC", "");
+    const runner = new FakeRunner([
+      commandResult(inactive),
+      { ...commandResult("", 1), stderr: `Failed to start ${CHANNEL}: Access denied` },
+      commandResult(inactive),
+    ]);
+    const service = new LinuxServiceControlService({ platform: "linux", runner });
+    await expect(service.start(startInput())).rejects.toMatchObject({
+      code: "EXECUTION_OUTCOME_UNKNOWN",
+      details: { operation: "service_start", outcome: "unknown" },
     });
+    expect(runner.calls).toHaveLength(3);
   });
 
   it("rejects non-Linux runtimes and arbitrary unit names", async () => {
