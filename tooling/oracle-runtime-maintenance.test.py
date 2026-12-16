@@ -1,8 +1,10 @@
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import sqlite3
 import tempfile
 import unittest
@@ -75,6 +77,66 @@ class EnrollmentTest(unittest.TestCase):
         artifact = self.state / "artifacts" / (PLAN["sourceCommitSha"] + ".tar.gz")
         self.assertEqual(artifact.read_bytes(), b"package")
         self.assertEqual(artifact.stat().st_mode & 0o777, 0o640)
+
+    def test_terminal_approval_requires_exact_human_confirmation(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        raw = json.dumps(self.plan).encode()
+        pin = hashlib.sha256(raw).hexdigest()
+        for response in ("", "yes\n", "APPROVE " + OP + " extra\n"):
+            display = Terminal()
+            result = maintenance.approve_plan(raw, pin, Terminal(response), display)
+            self.assertEqual(result, {"status": "denied"})
+            self.assertFalse(self.config.exists())
+            self.assertIn(pin, display.getvalue())
+            for field in ("operationId", "expectedCurrentSha", "sourceCommitSha",
+                          "artifactSha256", "expiresAtUnixSeconds", "pauseChannel"):
+                self.assertIn(field, display.getvalue())
+        with patch.object(maintenance, "unit_command") as command:
+            result = maintenance.approve_plan(raw, pin, Terminal("APPROVE " + OP + "\n"), Terminal())
+            self.assertEqual(result["status"], "enrolled")
+            self.assertEqual(result["planSha256"], pin)
+            self.assertEqual(self.config.read_bytes(), raw)
+            command.assert_not_called()
+
+    def test_terminal_approval_rejects_non_tty_and_changed_or_expired_plan(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        raw = json.dumps(self.plan).encode()
+        pin = hashlib.sha256(raw).hexdigest()
+        accepted = "APPROVE " + OP + "\n"
+        with self.assertRaises(ValueError):
+            maintenance.approve_plan(raw, pin, io.StringIO(accepted), Terminal())
+        with self.assertRaises(ValueError):
+            maintenance.approve_plan(raw, pin, Terminal(accepted), io.StringIO())
+        display = Terminal()
+        with self.assertRaises(ValueError):
+            maintenance.approve_plan(raw, "b" * 64, Terminal(accepted), display)
+        self.assertEqual(display.getvalue(), "")
+        with patch.object(maintenance.time, "time", side_effect=[1800, 1901]):
+            with self.assertRaises(ValueError):
+                maintenance.approve_plan(raw, pin, Terminal(accepted), Terminal())
+        self.assertFalse(self.config.exists())
+
+    def test_terminal_command_does_not_take_consent_from_stdin_or_unprivileged_caller(self):
+        raw = json.dumps(self.plan).encode()
+        pin = hashlib.sha256(raw).hexdigest()
+        with patch.object(maintenance.os, "geteuid", return_value=1000), \
+                patch.object(maintenance, "enroll_plan") as enroll:
+            self.assertEqual(maintenance.main(["approve", pin]), 2)
+            enroll.assert_not_called()
+        with patch.object(maintenance.os, "geteuid", return_value=0), \
+                patch.object(maintenance.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw))), \
+                patch("builtins.open", side_effect=OSError("no controlling terminal")) as tty, \
+                patch.object(maintenance, "enroll_plan") as enroll:
+            with self.assertRaises(OSError):
+                maintenance.main(["approve", pin])
+            tty.assert_called_once_with("/dev/tty", "r", encoding="ascii")
+            enroll.assert_not_called()
 
     def test_rejects_mismatched_artifact_and_symlink(self):
         self.package.write_bytes(b"changed")

@@ -86,7 +86,8 @@ if [[ "$phase" == runtime-maintenance ]]; then
   legacy_helper_pin=802b3e6ec9a689977d4b7e26fbdb2ce6b8f525a73fc1c33567e386c8818a3798
   previous_helper_pin=e6df40eb2c9ea4b03aafe67e53a46a6592c41b0c851a410bee18d72d859cbf7d
   coordinated_helper_pin=410c0cb3cdcfeaa5e0cde7b072769a48b14ad829142928ec428f6d787de10c71
-  helper_pin=f827ac4619dd8d5cf54e3f114b49f65678dcda855538edda71b9df98ce938cbe
+  enrolled_helper_pin=f827ac4619dd8d5cf54e3f114b49f65678dcda855538edda71b9df98ce938cbe
+  helper_pin=cf4f4992391e16309386f0ff01047277b4febaef71bdfabb7737c17f7b1e60a2
   stager_pin=05ab393f68bd69a8efee0562c00c9bf139e065fe11cec1bdb2ffbf249f36423e
   unit_pin=518d5bca2ee12735716afdb255ca438b4fe01b99584d9874414dae21a82b0595
   policy_pin=d0a82e955581ce6179a6d184b9d9c175d1525d37223ba8b4ae863b230a392f17
@@ -100,7 +101,7 @@ if [[ "$phase" == runtime-maintenance ]]; then
     trusted "$helper"
     [[ "$(stat -c '%a %h' -- "$helper")" == '755 1' ]] || fail
     read -r installed_helper _ < <(sha256sum -- "$helper")
-    if [[ "$installed_helper" == "$coordinated_helper_pin" || "$installed_helper" == "$previous_helper_pin" || "$installed_helper" == "$legacy_helper_pin" ]]; then
+    if [[ "$installed_helper" == "$enrolled_helper_pin" || "$installed_helper" == "$coordinated_helper_pin" || "$installed_helper" == "$previous_helper_pin" || "$installed_helper" == "$legacy_helper_pin" ]]; then
       # A bounded upgrade of known predecessors; never replace an
       # unrecognized host binary or extend the Polkit grant.
       stage="$(mktemp "$(dirname "$helper")/.mcp-maintenance-upgrade.XXXXXX")"
