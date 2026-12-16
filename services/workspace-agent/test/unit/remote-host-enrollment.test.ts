@@ -102,7 +102,7 @@ describe("independent runtime maintenance approval", () => {
   it("binds consent to the entire plan and reconciles an uncertain dispatch without another prompt", async () => {
     let dispatched = false;
     let observed = false;
-    const authorize = jest.fn(async () => { dispatched = true; throw new Error("lost response"); });
+    const authorize = jest.fn(async (_binding: { operationId: string; plan: string; planSha256: string }, _signal?: AbortSignal) => { dispatched = true; throw new Error("lost response"); });
     const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
       approval: async () => "70cf105c-8bfd-45af-9384-099203f03099", approve: async () => "blocked" as const,
       reserve: async () => true, request: async () => ({ status: "not_found" as const }),
