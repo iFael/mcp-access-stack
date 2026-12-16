@@ -13,12 +13,24 @@ export const receiptRehearsalApprovalScopeSchema = z.object({
   ownerId: scopedId("usr_"), repositoryId: scopedId("repo_"), materializationId: scopedId("mat_"),
 });
 
+const sha = z.string().regex(/^[a-f0-9]{40}$/u);
+const digest = z.string().regex(/^[a-f0-9]{64}$/u);
+export const runtimeMaintenancePlanSchema = z.strictObject({
+  expectedCurrentSha: sha, sourceCommitSha: sha, artifactSha256: digest,
+  expiresAtUnixSeconds: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  pauseChannel: z.boolean(),
+}).refine(plan => plan.expectedCurrentSha !== plan.sourceCommitSha, "Maintenance requires a different source commit.");
+export const runtimeMaintenanceApprovalActions = ["inspect_runtime_maintenance_approval", "authorize_runtime_maintenance"] as const;
+
 export const remoteHostEnrollmentInputSchema = z.strictObject({
   ...binding,
-  action: z.enum(["inspect", "authorize", "prepare_primary", "prepare_auxiliary", "activate_auxiliary", "activate_primary", "status", "inspect_swap", "authorize_swap", "grant_swap", "status_swap", "inspect_credentials", "authorize_credentials", "bootstrap_credentials", "status_credentials", "diagnose_credentials", "authorize_node_repair_credentials", "repair_node_credentials", "status_node_repair_credentials", "provision_credentials", "status_credential_key", "activate_credentials", "inspect_receipt_rehearsal_approval", "authorize_receipt_rehearsal", "inspect_receipt_reconciliation", "authorize_receipt_reconciliation"]),
+  action: z.enum(["inspect", "authorize", "prepare_primary", "prepare_auxiliary", "activate_auxiliary", "activate_primary", "status", "inspect_swap", "authorize_swap", "grant_swap", "status_swap", "inspect_credentials", "authorize_credentials", "bootstrap_credentials", "status_credentials", "diagnose_credentials", "authorize_node_repair_credentials", "repair_node_credentials", "status_node_repair_credentials", "provision_credentials", "status_credential_key", "activate_credentials", "inspect_receipt_rehearsal_approval", "authorize_receipt_rehearsal", "inspect_receipt_reconciliation", "authorize_receipt_reconciliation", ...runtimeMaintenanceApprovalActions]),
   ...receiptRehearsalApprovalScopeSchema.partial().shape,
+  maintenancePlan: runtimeMaintenancePlanSchema.optional(),
 }).superRefine((input, context) => {
-  const scoped = ["inspect_receipt_rehearsal_approval", "authorize_receipt_rehearsal", "inspect_receipt_reconciliation", "authorize_receipt_reconciliation"].includes(input.action);
+  const maintenance = (runtimeMaintenanceApprovalActions as readonly string[]).includes(input.action);
+  const scoped = maintenance || ["inspect_receipt_rehearsal_approval", "authorize_receipt_rehearsal", "inspect_receipt_reconciliation", "authorize_receipt_reconciliation"].includes(input.action);
+  if (maintenance !== (input.maintenancePlan !== undefined)) context.addIssue({ code: "custom", message: "Runtime maintenance requires an exact plan only on maintenance approval actions." });
   if (scoped ? !receiptRehearsalApprovalScopeSchema.safeParse(input).success
              : [input.ownerId, input.repositoryId, input.materializationId].some(value => value !== undefined)) {
     context.addIssue({ code: "custom", message: "Receipt approval requires exactly one owner, repository and materialization scope." });
@@ -84,6 +96,7 @@ const hostState = z.enum(["not_found", "prepared", "active", "blocked", "busy", 
 export const remoteHostEnrollmentResultSchema = z.strictObject({
   ...binding,
   status: z.enum(["consent_required", "authorized", "prepared", "active", "granted", "bootstrap_installed", "key_provisioned", "repaired", "not_found", "blocked", "busy", "operation_conflict", "outcome_unknown", "unavailable", "inspected"]),
+  planSha256: digest.optional(),
   report: pendingReceiptReportSchema.optional(),
   receiptDiagnostic: z.enum(["approval_unavailable", "scope_unverified", "snapshot_unavailable", "verification_unavailable", "report_invalid", "report_unavailable",
     "staging_unavailable", "restore_unavailable", "assessment_unavailable", "cleanup_unavailable"]).optional(),
@@ -91,6 +104,7 @@ export const remoteHostEnrollmentResultSchema = z.strictObject({
   primary: hostState.optional(),
   auxiliary: hostState.optional(),
 }).superRefine((result, ctx) => {
+  if (result.planSha256 !== undefined && result.status !== "authorized") ctx.addIssue({ code: "custom", message: "Only an authorized plan may return a digest." });
   if (result.receiptDiagnostic !== undefined && result.status !== "blocked") {
     ctx.addIssue({ code: "custom", message: "Only a blocked receipt inspection may contain a diagnostic." });
   }

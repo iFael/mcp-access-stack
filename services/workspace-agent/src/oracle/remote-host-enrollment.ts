@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, open, readFile, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { pendingReceiptReportSchema, receiptRehearsalApprovalScopeSchema, remoteHostEnrollmentInputSchema, remoteHostEnrollmentResultSchema, type RemoteHostEnrollmentInput, type RemoteHostEnrollmentResult } from "@vs-code-gpt/shared";
+import { pendingReceiptReportSchema, runtimeMaintenancePlanSchema, receiptRehearsalApprovalScopeSchema, remoteHostEnrollmentInputSchema, remoteHostEnrollmentResultSchema, type RemoteHostEnrollmentInput, type RemoteHostEnrollmentResult } from "@vs-code-gpt/shared";
 
 const HOSTS = { primary: "168.75.104.15", auxiliary: "163.176.102.65" } as const;
 type Target = keyof typeof HOSTS;
@@ -32,7 +32,7 @@ const CREDENTIAL_PINS = {
     "services/mcp-gateway/dist/credentials/qualification-runtime.js": "0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3",
 } as const;
 const PINS = {
-  [CAPSULE]: "3a7c6762809b3cc7428a279a43a1e1ba3345b019922421ef0ed68b46b02fc9c9",
+  [CAPSULE]: "e19e3d0a9eec2cf968cb6d7375c4fc8cf59654ba5b4fd8be7b49ab08bfd24547",
   "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "99fb5e11f1c0d8ce3bcb8cb3e3d90efa882eb00d154994fff5571429a6977f56",
   "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
   "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
@@ -98,23 +98,27 @@ type RehearsalBinding = ReturnType<typeof receiptRehearsalApprovalScopeSchema.pa
 type RehearsalPhase = "inspect_receipt_rehearsal_approval" | "issue_receipt_rehearsal_approval" |
   "inspect_receipt_reconciliation_approval" | "issue_receipt_reconciliation_approval";
 type RehearsalStatus = Exclude<SwapGrantStatus, "granted"> | "authorized";
-type EnrollmentScope = "inventory" | "swap" | "credentials" | "node-repair" | `receipt-rehearsal-${string}` | `receipt-reconciliation-${string}`;
+type MaintenanceBinding = { operationId: string; plan: string; planSha256: string };
+type MaintenancePhase = "inspect_runtime_maintenance_approval" | "issue_runtime_maintenance_approval";
+type EnrollmentScope = "inventory" | "swap" | "credentials" | "node-repair" | `receipt-rehearsal-${string}` | `receipt-reconciliation-${string}` | `runtime-maintenance-${string}`;
 
 // A durable binding is not a lock on the dialog. Publish complete markers
 // atomically; an interrupted write must never create a false approval.
-export function enrollmentMarkers(state: string, scope: EnrollmentScope = "inventory") {
+export function enrollmentMarkers(state: string, scope: EnrollmentScope = "inventory", planSha256?: string) {
+  if (planSha256 !== undefined && !/^[a-f0-9]{64}$/u.test(planSha256)) throw new Error("invalid_plan_digest");
+  const contents = (operationId: string) => JSON.stringify({ operationId, ...(planSha256 === undefined ? {} : { planSha256 }) });
   const marker = (name: string) => join(state, "remote-host-enrollment-" + (scope === "inventory" ? "" : scope + "-") + name + ".json");
   async function read(name: string, maxAgeMs?: number): Promise<string | undefined> {
     const path = marker(name);
     try {
       const info = await lstat(path);
-      if (!info.isFile() || info.isSymbolicLink() || info.size > 128) throw new Error("invalid_marker");
+      if (!info.isFile() || info.isSymbolicLink() || info.size > (planSha256 === undefined ? 128 : 256)) throw new Error("invalid_marker");
       const age = Date.now() - info.mtimeMs;
       if (maxAgeMs !== undefined && (age < 0 || age >= maxAgeMs)) return undefined;
       const raw = await readFile(path, "utf8");
       const value = JSON.parse(raw);
       if (!value || typeof value.operationId !== "string" || !operationIdPattern.test(value.operationId) ||
-          raw !== JSON.stringify({ operationId: value.operationId })) throw new Error("invalid_marker");
+          raw !== contents(value.operationId)) throw new Error("invalid_marker");
       return value.operationId;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
@@ -127,7 +131,7 @@ export function enrollmentMarkers(state: string, scope: EnrollmentScope = "inven
     const stage = destination + "." + randomUUID() + ".tmp";
     const handle = await open(stage, "wx", 0o600);
     try {
-      try { await handle.writeFile(JSON.stringify({ operationId })); await handle.sync(); }
+      try { await handle.writeFile(contents(operationId)); await handle.sync(); }
       finally { await handle.close(); }
       try { await link(stage, destination); return true; }
       catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
@@ -142,12 +146,12 @@ export function enrollmentMarkers(state: string, scope: EnrollmentScope = "inven
 }
 
 export async function requestEnrollmentConsent(
-  state: string, operationId: string, prompt: () => Promise<number | null>, signal?: AbortSignal, scope: EnrollmentScope = "inventory",
+  state: string, operationId: string, prompt: () => Promise<number | null>, signal?: AbortSignal, scope: EnrollmentScope = "inventory", planSha256?: string,
 ): Promise<ConsentStatus> {
   if (pendingConsent.has(state)) return "busy";
   pendingConsent.add(state);
   try {
-    const markers = enrollmentMarkers(state, scope);
+    const markers = enrollmentMarkers(state, scope, planSha256);
     const approved = await markers.approval();
     if (approved) return approved === operationId ? "authorized" : "operation_conflict";
     // Preserve legacy reservations, including the interrupted first request.
@@ -167,6 +171,9 @@ export async function requestEnrollmentConsent(
 }
 
 interface EnrollmentContext {
+  inspectRuntimeMaintenance?(binding: MaintenanceBinding, signal?: AbortSignal): Promise<RehearsalStatus>;
+  runtimeMaintenanceDispatched?(binding: MaintenanceBinding): Promise<boolean>;
+  authorizeRuntimeMaintenance?(binding: MaintenanceBinding, signal?: AbortSignal): Promise<RehearsalStatus>;
   inspectReceiptRehearsal?(binding: RehearsalBinding, signal?: AbortSignal): Promise<RehearsalStatus>;
   readPendingReceiptReport?(binding: RehearsalBinding, signal?: AbortSignal): Promise<RemoteHostEnrollmentResult>;
   receiptRehearsalDispatched?(binding: RehearsalBinding): Promise<boolean>;
@@ -251,7 +258,33 @@ async function prepareContext(): Promise<EnrollmentContext> {
     return receipt.status;
   }
 
+  const maintenanceScope = (binding: MaintenanceBinding): EnrollmentScope => `runtime-maintenance-${binding.operationId}`;
+  const maintenanceMarkers = (binding: MaintenanceBinding) => enrollmentMarkers(state, maintenanceScope(binding), binding.planSha256);
+  async function maintenanceRequest(phase: MaintenancePhase, binding: MaintenanceBinding, signal?: AbortSignal): Promise<RehearsalStatus> {
+    const raw = JSON.parse(await exchange("primary", JSON.stringify({ ...binding, target: "primary", phase }), signal, 90000));
+    if (!raw || raw.target !== "primary" || raw.operationId !== binding.operationId ||
+        !["not_found", "authorized", "blocked", "busy", "operation_conflict", "outcome_unknown"].includes(raw.status) ||
+        Object.keys(raw).length !== (raw.status === "authorized" ? 4 : 3) ||
+        (raw.status === "authorized" && raw.planSha256 !== binding.planSha256)) throw new Error("maintenance_approval_binding");
+    return raw.status;
+  }
+
   return {
+    inspectRuntimeMaintenance: (binding, signal) => maintenanceRequest("inspect_runtime_maintenance_approval", binding, signal),
+    runtimeMaintenanceDispatched: async binding => (await maintenanceMarkers(binding).read("dispatch")) === binding.operationId,
+    async authorizeRuntimeMaintenance(binding, signal) {
+      const consent = await requestEnrollmentConsent(state, binding.operationId, async () => {
+        const result = await run(broker, ["--mode", "approve-host-runtime-maintenance", "--operation-id", binding.operationId,
+          "--maintenance-plan", binding.plan, "--plan-sha256", binding.planSha256], "", signal, 120000);
+        return result.code;
+      }, signal, maintenanceScope(binding), binding.planSha256);
+      if (consent !== "authorized") return consent;
+      const markers = maintenanceMarkers(binding);
+      if (signal?.aborted || await markers.approval(120000) !== binding.operationId ||
+          JSON.parse(binding.plan).expiresAtUnixSeconds <= Math.floor(Date.now() / 1000)) return "blocked";
+      if (!await markers.reserve("dispatch", binding.operationId)) return "outcome_unknown";
+      return maintenanceRequest("issue_runtime_maintenance_approval", binding, signal);
+    },
     inspectReceiptRehearsal: (binding, signal) => rehearsalRequest(binding.purpose === undefined ?
       "inspect_receipt_rehearsal_approval" : "inspect_receipt_reconciliation_approval", binding, signal),
     async readPendingReceiptReport(binding, signal) {
@@ -408,6 +441,23 @@ export class RemoteHostEnrollmentService {
       if (["provision_credentials", "status_credential_key", "activate_credentials"].includes(action)) return result("blocked");
       const ctx = await (this.deps.context ?? prepareContext)();
       const approved = await ctx.approval();
+      if (action === "inspect_runtime_maintenance_approval" || action === "authorize_runtime_maintenance") {
+        if (approved !== INVENTORY_ID || !ctx.inspectRuntimeMaintenance || !ctx.runtimeMaintenanceDispatched ||
+            !ctx.authorizeRuntimeMaintenance) return result("blocked");
+        const values = runtimeMaintenancePlanSchema.parse(input.maintenancePlan);
+        const plan = JSON.stringify({ operationId, ...values });
+        const scoped = { operationId, plan, planSha256: digest(plan) };
+        const observed = await ctx.inspectRuntimeMaintenance(scoped, signal);
+        const receipt = (status: RehearsalStatus): RemoteHostEnrollmentResult => ({
+          ...binding, status, ...(status === "authorized" ? { planSha256: scoped.planSha256 } : {}),
+        });
+        if (observed !== "not_found") return receipt(observed);
+        if (await ctx.runtimeMaintenanceDispatched(scoped)) return result("outcome_unknown");
+        if (action === "inspect_runtime_maintenance_approval") return result("not_found");
+        const now = Math.floor(Date.now() / 1000);
+        if (values.expiresAtUnixSeconds <= now || values.expiresAtUnixSeconds > now + 2700) return result("blocked");
+        return receipt(await ctx.authorizeRuntimeMaintenance(scoped, signal));
+      }
       if (action === "inspect_receipt_rehearsal_approval" || action === "authorize_receipt_rehearsal" ||
           action === "inspect_receipt_reconciliation" || action === "authorize_receipt_reconciliation") {
         const pending = action === "inspect_receipt_reconciliation" || action === "authorize_receipt_reconciliation";

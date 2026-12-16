@@ -7,6 +7,7 @@ using System.IO.Pipes;
 using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -57,6 +58,14 @@ internal static class McpCredentialBrokerProgram
                     mode == "approve-host-receipt-reconciliation" ? "receipt-reconciliation" :
                     mode == "approve-host-receipt-rehearsal" ? "receipt-rehearsal" : "node-repair");
             }
+            if (String.Equals(mode, "approve-host-runtime-maintenance", StringComparison.Ordinal))
+            {
+                if (args.Length != 8 || values.Count != 4) return 2;
+                string operation = Require(values, "operation-id");
+                string details = RuntimeMaintenanceDetails(operation, Require(values, "maintenance-plan"), Require(values, "plan-sha256"));
+                if (details == null) return 2;
+                return RunHostEnrollmentConsent(operation, "runtime-maintenance", details);
+            }
             if (String.Equals(mode, "read", StringComparison.OrdinalIgnoreCase))
             {
                 return RunRead(values);
@@ -82,7 +91,32 @@ internal static class McpCredentialBrokerProgram
         }
     }
 
-    private static int RunHostEnrollmentConsent(string operationId, string scope)
+    private static string RuntimeMaintenanceDetails(string operationId, string plan, string planSha256)
+    {
+        if (plan.Length > 4096 || !Regex.IsMatch(planSha256, @"\A[0-9a-f]{64}\z", RegexOptions.CultureInvariant)) return null;
+        Match match = Regex.Match(plan,
+            @"\A\{""operationId"":""(?<op>[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})"",""expectedCurrentSha"":""(?<current>[0-9a-f]{40})"",""sourceCommitSha"":""(?<source>[0-9a-f]{40})"",""artifactSha256"":""(?<artifact>[0-9a-f]{64})"",""expiresAtUnixSeconds"":(?<expiry>[1-9][0-9]{0,15}),""pauseChannel"":(?<pause>true|false)\}\z",
+            RegexOptions.CultureInvariant);
+        if (!match.Success || match.Groups["op"].Value != operationId ||
+            match.Groups["current"].Value == match.Groups["source"].Value) return null;
+        long expiry;
+        long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+        if (!Int64.TryParse(match.Groups["expiry"].Value, out expiry) || expiry <= now || expiry > now + 2700) return null;
+        using (SHA256 hash = SHA256.Create())
+        {
+            string observed = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(plan))).Replace("-", "").ToLowerInvariant();
+            if (observed != planSha256) return null;
+        }
+        return "Autorizar SOMENTE a inscricao do plano de manutencao na VM Oracle principal? Nao inicia a manutencao nem para servicos." +
+            "\n\nCommit atual: " + match.Groups["current"].Value +
+            "\nCommit candidato: " + match.Groups["source"].Value +
+            "\nSHA-256 do pacote: " + match.Groups["artifact"].Value +
+            "\nSHA-256 do plano: " + planSha256 +
+            "\nExpira (UTC): " + new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(expiry).ToString("u") +
+            "\nAutoriza pausa do canal em manutencao posterior: " + (match.Groups["pause"].Value == "true" ? "Sim" : "Nao") + "\n\n";
+    }
+
+    private static int RunHostEnrollmentConsent(string operationId, string scope, string maintenanceDetails = null)
     {
         // OS-owned mutex is released even on termination or companion reload.
         // Never use the durable operation reservation as a permanent dialog lock.
@@ -109,7 +143,8 @@ internal static class McpCredentialBrokerProgram
                     }
                 }
                 return MessageBox.Show(
-                    (scope == "receipt-reconciliation"
+                    (scope == "runtime-maintenance" ? maintenanceDetails
+                        : scope == "receipt-reconciliation"
                         ? "Autorizar SOMENTE a leitura individual dos recibos Git pendentes do repositorio mcp-access-stack na Oracle principal?\n\n" +
                           "A aprovacao vale por 30 minutos. Exibe localizadores de evidencia sanitizados. Nao executa operacoes pendentes, nao altera recibos nem ativa a escrita operacional.\n\n"
                         : scope == "receipt-rehearsal"

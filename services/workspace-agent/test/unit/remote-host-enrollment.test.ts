@@ -84,6 +84,56 @@ describe("recoverable local host consent", () => {
   });
 });
 
+describe("independent runtime maintenance approval", () => {
+  const request = {
+    workspaceId: "mcp-access-stack-local-e3b4a051", operationId,
+    ownerId: "usr_" + operationId, repositoryId: "repo_" + operationId, materializationId: "mat_" + operationId,
+    maintenancePlan: { expectedCurrentSha: "1".repeat(40), sourceCommitSha: "2".repeat(40),
+      artifactSha256: "a".repeat(64), expiresAtUnixSeconds: Math.floor(Date.now() / 1000) + 600, pauseChannel: true },
+  } as const;
+  it("requires the exact plan and repository scope only for maintenance actions", () => {
+    const input = { ...request, action: "authorize_runtime_maintenance" };
+    expect(remoteHostEnrollmentInputSchema.safeParse(input).success).toBe(true);
+    expect(remoteHostEnrollmentInputSchema.safeParse({ ...input, ownerId: undefined }).success).toBe(false);
+    expect(remoteHostEnrollmentInputSchema.safeParse({ ...input, maintenancePlan: undefined }).success).toBe(false);
+    expect(remoteHostEnrollmentInputSchema.safeParse({ ...input, maintenancePlan: { ...request.maintenancePlan, pauseChannel: "true" } }).success).toBe(false);
+    expect(remoteHostEnrollmentInputSchema.safeParse({ ...input, action: "authorize_receipt_rehearsal" }).success).toBe(false);
+  });
+  it("binds consent to the entire plan and reconciles an uncertain dispatch without another prompt", async () => {
+    let dispatched = false;
+    let observed = false;
+    const authorize = jest.fn(async () => { dispatched = true; throw new Error("lost response"); });
+    const service = new RemoteHostEnrollmentService({ platform: "win32", context: async () => ({
+      approval: async () => "70cf105c-8bfd-45af-9384-099203f03099", approve: async () => "blocked" as const,
+      reserve: async () => true, request: async () => ({ status: "not_found" as const }),
+      inspectRuntimeMaintenance: async () => observed ? "authorized" as const : "not_found" as const,
+      runtimeMaintenanceDispatched: async () => dispatched, authorizeRuntimeMaintenance: authorize,
+    }) });
+    const inspect = remoteHostEnrollmentInputSchema.parse({ ...request, action: "inspect_runtime_maintenance_approval" });
+    const issue = remoteHostEnrollmentInputSchema.parse({ ...request, action: "authorize_runtime_maintenance" });
+    expect((await service.execute(inspect)).status).toBe("not_found");
+    expect(authorize).not.toHaveBeenCalled();
+    expect((await service.execute(issue)).status).toBe("outcome_unknown");
+    expect((await service.execute(issue)).status).toBe("outcome_unknown");
+    const plan = JSON.stringify({ operationId, ...request.maintenancePlan });
+    observed = true;
+    expect(await service.execute(inspect)).toEqual({ workspaceId: request.workspaceId, operationId,
+      status: "authorized", planSha256: hash(plan) });
+    expect(authorize).toHaveBeenCalledTimes(1);
+    expect(authorize).toHaveBeenCalledWith({ operationId, plan, planSha256: hash(plan) }, undefined);
+  });
+  it("cannot reuse a consent marker for a different plan digest", async () => {
+    const state = await mkdtemp(join(tmpdir(), "mcp-maintenance-consent-"));
+    try {
+      const scope = `runtime-maintenance-${operationId}` as const;
+      const prompt = jest.fn(async () => 0);
+      expect(await requestEnrollmentConsent(state, operationId, prompt, undefined, scope, "a".repeat(64))).toBe("authorized");
+      expect(await requestEnrollmentConsent(state, operationId, prompt, undefined, scope, "b".repeat(64))).toBe("outcome_unknown");
+      expect(prompt).toHaveBeenCalledTimes(1);
+    } finally { await rm(state, { recursive: true, force: true }); }
+  });
+});
+
 describe("independent receipt rehearsal approval", () => {
   const request = {
     workspaceId: "mcp-access-stack-local-e3b4a051",

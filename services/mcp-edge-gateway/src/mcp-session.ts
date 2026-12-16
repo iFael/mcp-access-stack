@@ -2024,24 +2024,24 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       return this.handleNativeCredentialEnrollment(request, body, principal, invocation.arguments);
     }
     if (invocation.name === "remote_host_enrollment" &&
-        ["inspect_receipt_rehearsal_approval", "authorize_receipt_rehearsal", "inspect_receipt_reconciliation", "authorize_receipt_reconciliation"].includes(String(invocation.arguments.action))) {
+        ["inspect_receipt_rehearsal_approval", "authorize_receipt_rehearsal", "inspect_receipt_reconciliation", "authorize_receipt_reconciliation", "inspect_runtime_maintenance_approval", "authorize_runtime_maintenance"].includes(String(invocation.arguments.action))) {
       const { ownerId, repositoryId, materializationId } = invocation.arguments;
       if (principal.ownerScope !== "owner" || !principal.userId || principal.userId !== ownerId ||
           !parseAuthenticatedEdgePrincipal(principal) || typeof repositoryId !== "string" ||
           typeof materializationId !== "string") {
-        return mcpToolError(body, "PERMISSION_DENIED", "Receipt rehearsal requires an authenticated repository owner.");
+        return mcpToolError(body, "PERMISSION_DENIED", "Host approval requires an authenticated repository owner.");
       }
       const access = await this.accountStore.getRepositoryForUser(principal.userId, repositoryId);
       if (!access || access.role !== "owner" || access.repository.ownerUserId !== principal.userId ||
           !receiptOriginRepositoryMatches(access.repository.remoteUrls, "ifael/mcp-access-stack")) {
-        return mcpToolError(body, "PERMISSION_DENIED", "Receipt rehearsal requires ownership of the canonical repository.");
+        return mcpToolError(body, "PERMISSION_DENIED", "Host approval requires ownership of the canonical repository.");
       }
       const materials = (await this.accountStore.listMaterializations(principal.userId, repositoryId))
         .filter(material => material.userId === principal.userId && material.repositoryId === repositoryId &&
           material.workspaceId === "mcp-access-stack" && material.platform === "linux" && !material.deviceId &&
           material.path === "/srv/mcp-access-stack");
       if (materials.length !== 1 || materials[0]?.id !== materializationId) {
-        return mcpToolError(body, "PERMISSION_DENIED", "Receipt rehearsal requires the current canonical Oracle materialization.");
+        return mcpToolError(body, "PERMISSION_DENIED", "Host approval requires the current canonical Oracle materialization.");
       }
     }
 
