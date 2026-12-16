@@ -30,7 +30,7 @@ HOSTS = {
     "auxiliary": ("mcp-access-stack-free-2", "ocid1.instance.oc1.sa-saopaulo-1.antxeljrlxbvmxica7iotvhxgndlcnt3nvll6iszcnq4dokh7a4kchvtyc5a", "10.0.0.144"),
 }
 PINS = {
-    "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "99fb5e11f1c0d8ce3bcb8cb3e3d90efa882eb00d154994fff5571429a6977f56",
+    "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "b952aff69144eddfe4db123b07071735da3d693f0a6d96996553243be0a0e1e3",
     "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
     "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
     "deploy/linux/mcp-v3-remote-host-admin-shell": "535e93bb4b1c00209f86967e5e1358cb62eed15a239ed9cdc4ec784f03d330b4",
@@ -54,7 +54,7 @@ RECONCILIATION_PHASES = ("inspect_receipt_reconciliation_approval", "issue_recei
 PENDING_READ_PHASE = "read_pending_receipt_reconciliation"
 MAINTENANCE_PHASES = ("inspect_runtime_maintenance_approval", "issue_runtime_maintenance_approval")
 MAINTENANCE_HELPER = Path("/usr/local/libexec/mcp-v3-oracle-runtime-maintenance.py")
-MAINTENANCE_HELPER_PIN = "f827ac4619dd8d5cf54e3f114b49f65678dcda855538edda71b9df98ce938cbe"
+MAINTENANCE_HELPER_PIN = "cf4f4992391e16309386f0ff01047277b4febaef71bdfabb7737c17f7b1e60a2"
 MAINTENANCE_CONFIG = CONFIG / "oracle-runtime-maintenance.json"
 MAINTENANCE_ARCHIVE = Path("/var/lib/mcp-v3-oracle-runtime-maintenance/enrollments")
 PENDING_REPORT_LIMIT = 65536

@@ -663,7 +663,35 @@ def enroll_plan(raw, fingerprint):
         return {"status": "enrolled", "operationId": plan["operationId"], "planSha256": fingerprint}
 
 
+def approve_plan(raw, fingerprint, reader, writer):
+    """Independent root operator consent; only the existing enrollment can write."""
+    if not reader.isatty() or not writer.isatty():
+        raise ValueError("operator terminal required")
+    now = int(time.time())
+    plan = parse_approval(raw, fingerprint, now)
+    if plan["expiresAtUnixSeconds"] > now + 2700:
+        raise ValueError("enrollment expiry")
+    print("Oracle runtime maintenance enrollment (does not submit or stop services):",
+          file=writer)
+    print(json.dumps({**plan, "pauseChannel": plan.get("pauseChannel", False)},
+                     indent=2, sort_keys=True), file=writer)
+    print("planSha256: " + fingerprint, file=writer)
+    confirmation = "APPROVE " + plan["operationId"]
+    print("To enroll this exact plan, type " + confirmation + ": ", end="", file=writer, flush=True)
+    if reader.readline(128).rstrip("\r\n") != confirmation:
+        return {"status": "denied"}
+    return enroll_plan(raw, fingerprint)
+
+
 def main(args):
+    if len(args) == 2 and args[0] == "approve" and os.geteuid() == 0 and matches(DIGEST, args[1]):
+        raw = sys.stdin.buffer.read(4097)
+        # The plan may arrive via stdin, but the consent never does.
+        with open("/dev/tty", "r", encoding="ascii") as reader, \
+                open("/dev/tty", "w", encoding="ascii") as writer:
+            result = approve_plan(raw, args[1], reader, writer)
+        print(json.dumps(result, separators=(",", ":")))
+        return 0 if result["status"] == "enrolled" else 1
     if len(args) == 2 and args[0] == "enroll" and os.geteuid() == 0 and matches(DIGEST, args[1]):
         result = enroll_plan(sys.stdin.buffer.read(4097), args[1])
         print(json.dumps(result, separators=(",", ":")))
