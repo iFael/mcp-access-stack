@@ -241,10 +241,19 @@ export class LinuxServiceControlService {
           after,
         };
       }
-      if (after.activeState === "inactive") {
+      const denialPrefix = `Failed to start ${serviceName}: `;
+      const denied = command.stderr.split(/\r?\n/u).some(line =>
+        line.startsWith(denialPrefix) &&
+        /^(?:Access denied|Permission denied|Interactive authentication required|Authentication is required)\.?$/u.test(
+          line.slice(denialPrefix.length).trim(),
+        ),
+      );
+      if (after.activeState === "inactive" && after.mainPid === 0 &&
+          before.stateChangeTimestamp !== null &&
+          after.stateChangeTimestamp === before.stateChangeTimestamp && denied) {
         throw new AppError(
           "PERMISSION_DENIED",
-          "Managed service start was denied or did not begin.",
+          "Managed service start authorization was denied.",
           {
             details: {
               operation: "service_start",
