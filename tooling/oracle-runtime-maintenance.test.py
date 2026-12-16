@@ -26,6 +26,124 @@ RAW = json.dumps(PLAN).encode()
 PIN = hashlib.sha256(RAW).hexdigest()
 
 
+class EnrollmentTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        (self.state / "artifacts").mkdir()
+        self.config = self.root / "approval.json"
+        self.source = self.root / "input"
+        self.source.mkdir()
+        self.package = self.source / ("mcp-orchestrator-" + PLAN["sourceCommitSha"] + ".tar.gz")
+        self.package.write_bytes(b"package")
+        self.plan = {**PLAN, "artifactSha256": maintenance.sha256(self.package), "pauseChannel": True}
+        for name, value in (("STATE", self.state), ("CONFIG", self.config), ("ENROLLMENT_SOURCE", self.source)):
+            patcher = patch.object(maintenance, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name, value in (("trusted", lambda path, **kwargs: path.lstat()),
+                            ("maintenance_unit_state", lambda digest: ("unit", "inactive"))):
+            patcher = patch.object(maintenance, name, side_effect=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name, value in (("current_is", True), ("artifact_group", os.getgid())):
+            patcher = patch.object(maintenance, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        preflight = patch.object(maintenance.InstalledRuntime, "preflight", return_value=True)
+        preflight.start()
+        self.addCleanup(preflight.stop)
+        self.clock = patch.object(maintenance.time, "time", return_value=1800)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+
+    def enroll(self, plan=None):
+        raw = json.dumps(plan or self.plan).encode()
+        return maintenance.enroll_plan(raw, hashlib.sha256(raw).hexdigest())
+
+    def test_enrolls_exact_bytes_and_artifact_without_service_changes(self):
+        with patch.object(maintenance, "unit_command") as command:
+            result = self.enroll()
+            self.assertEqual(result["status"], "enrolled")
+            self.assertEqual(self.enroll(), result)
+            command.assert_not_called()
+        self.assertEqual(json.loads(self.config.read_bytes()), self.plan)
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o644)
+        artifact = self.state / "artifacts" / (PLAN["sourceCommitSha"] + ".tar.gz")
+        self.assertEqual(artifact.read_bytes(), b"package")
+        self.assertEqual(artifact.stat().st_mode & 0o777, 0o640)
+
+    def test_rejects_mismatched_artifact_and_symlink(self):
+        self.package.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            self.enroll()
+        self.assertFalse(self.config.exists())
+        self.package.unlink()
+        self.package.symlink_to("/dev/null")
+        with self.assertRaises((ValueError, OSError)):
+            self.enroll()
+        self.assertFalse(self.config.exists())
+
+    def test_does_not_replace_live_plan_or_rebind_operation_id(self):
+        self.enroll()
+        original = self.config.read_bytes()
+        new_op = {**self.plan, "operationId": "44444444-4444-4444-8444-444444444444"}
+        with self.assertRaises(ValueError):
+            self.enroll(new_op)
+        with self.assertRaises(ValueError):
+            self.enroll({**self.plan, "expiresAtUnixSeconds": 1950})
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_expired_plan_can_be_replaced_but_never_reissued(self):
+        self.enroll()
+        with patch.object(maintenance.time, "time", return_value=1901):
+            with self.assertRaises(ValueError):
+                self.enroll({**self.plan, "expiresAtUnixSeconds": 2000})
+            other = {**self.plan, "operationId": "44444444-4444-4444-8444-444444444444",
+                     "expiresAtUnixSeconds": 2000}
+            self.assertEqual(self.enroll(other)["status"], "enrolled")
+        self.assertEqual(json.loads(self.config.read_bytes()), other)
+
+    def test_abandoned_enrollment_reservation_cannot_be_superseded(self):
+        original = maintenance.publish_enrollment_bytes
+        def fail_config(path, raw, mode, **kwargs):
+            if path == self.config:
+                raise OSError("interrupted before config publication")
+            return original(path, raw, mode, **kwargs)
+        with patch.object(maintenance, "publish_enrollment_bytes", side_effect=fail_config):
+            with self.assertRaises(OSError):
+                self.enroll()
+        self.assertFalse(self.config.exists())
+        other = {**self.plan, "operationId": "44444444-4444-4444-8444-444444444444"}
+        with self.assertRaisesRegex(ValueError, "other enrollment pending"):
+            self.enroll(other)
+        self.assertEqual(self.enroll()["status"], "enrolled")
+
+    def test_rejects_modified_staged_artifact(self):
+        self.enroll()
+        artifact = self.state / "artifacts" / (PLAN["sourceCommitSha"] + ".tar.gz")
+        artifact.write_bytes(b"corrupted")
+        with self.assertRaises(ValueError):
+            self.enroll()
+        self.assertEqual(artifact.read_bytes(), b"corrupted")
+
+    def test_drift_and_unresolved_receipt_block_enrollment(self):
+        with patch.object(maintenance, "current_is", return_value=False):
+            with self.assertRaises(ValueError):
+                self.enroll()
+        (self.state / (OP + ".json")).write_text(json.dumps({
+            **self.plan, "planSha256": PIN, "status": "outcome_unknown", "phase": "installing",
+            "snapshotSha256": "b" * 64,
+        }))
+        (self.state / (OP + ".json")).chmod(0o640)
+        with self.assertRaises(ValueError):
+            self.enroll()
+        self.assertFalse(self.config.exists())
+
+
 class MaintenanceTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

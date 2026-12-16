@@ -3,6 +3,7 @@
 
 from contextlib import closing
 import fcntl
+import grp
 import hashlib
 import json
 import os
@@ -17,6 +18,8 @@ import time
 
 CONFIG = Path("/etc/mcp-access-stack/remote-host-admin/oracle-runtime-maintenance.json")
 STATE = Path("/var/lib/mcp-v3-oracle-runtime-maintenance")
+ENROLLMENT_SOURCE = Path("/tmp")
+MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 RUNTIME = Path("/opt/mcp-access-stack/update-control")
 LEDGER = Path("/var/lib/mcp-access-stack-update-control/orchestrator.sqlite")
 PRIVATE_LEDGER = Path("/var/lib/private/mcp-access-stack-update-control/orchestrator.sqlite")
@@ -503,7 +506,168 @@ def broker_request(request):
     return {"status": "running", "maintenance": {**details, "phase": "queued"}}
 
 
+def artifact_group():
+    return grp.getgrnam("mcp-v3-host-admin").gr_gid
+
+
+def publish_enrollment_bytes(path, raw, mode, *, replace=False):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".enrollment-", delete=False) as file:
+        stage = Path(file.name)
+        try:
+            os.fchmod(file.fileno(), mode)
+            file.write(raw)
+            file.flush()
+            os.fsync(file.fileno())
+            if replace:
+                os.replace(stage, path)
+            else:
+                os.link(stage, path)
+        finally:
+            stage.unlink(missing_ok=True)
+    sync_directory(path.parent)
+
+
+def preserve_enrollment(path, raw):
+    try:
+        info = trusted(path)
+    except FileNotFoundError:
+        publish_enrollment_bytes(path, raw, 0o600)
+        return
+    if stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 4096 or path.read_bytes() != raw:
+        raise ValueError("enrollment binding conflict")
+
+
+def stage_enrollment_artifact(plan):
+    destination = artifact_path(plan)
+    trusted(destination.parent, directory=True)
+    gid = artifact_group()
+    try:
+        info = trusted(destination)
+    except FileNotFoundError:
+        source = ENROLLMENT_SOURCE / ("mcp-orchestrator-" + plan["sourceCommitSha"] + ".tar.gz")
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as data:
+            info = os.fstat(data.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_ARTIFACT_BYTES:
+                raise ValueError("invalid source artifact")
+            with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".enrollment-", delete=False) as file:
+                stage = Path(file.name)
+                try:
+                    digest = hashlib.sha256()
+                    size = 0
+                    for block in iter(lambda: data.read(1024 * 1024), b""):
+                        size += len(block)
+                        if size > MAX_ARTIFACT_BYTES:
+                            raise ValueError("artifact size")
+                        digest.update(block)
+                        file.write(block)
+                    if size != info.st_size or digest.hexdigest() != plan["artifactSha256"]:
+                        raise ValueError("artifact digest")
+                    os.fchown(file.fileno(), -1, gid)
+                    os.fchmod(file.fileno(), 0o640)
+                    file.flush()
+                    os.fsync(file.fileno())
+                    os.link(stage, destination)
+                finally:
+                    stage.unlink(missing_ok=True)
+            sync_directory(destination.parent)
+        info = trusted(destination)
+    if (stat.S_IMODE(info.st_mode) != 0o640 or info.st_gid != gid
+            or not 0 < info.st_size <= MAX_ARTIFACT_BYTES or sha256(destination) != plan["artifactSha256"]):
+        raise ValueError("staged artifact drift")
+
+
+def read_enrollment(path, mode=0o644):
+    info = trusted(path)
+    if stat.S_IMODE(info.st_mode) != mode or not 0 < info.st_size <= 4096:
+        raise ValueError("untrusted previous plan")
+    raw = path.read_bytes()
+    expires = json.loads(raw, object_pairs_hook=unique_object)["expiresAtUnixSeconds"]
+    if type(expires) is not int or expires <= 0:
+        raise ValueError("invalid previous expiry")
+    digest = hashlib.sha256(raw).hexdigest()
+    return raw, parse_approval(raw, digest, expires - 1), digest
+
+
+def enroll_plan(raw, fingerprint):
+    """Root-only staging of an independently approved exact plan; never submits it."""
+    now = int(time.time())
+    plan = parse_approval(raw, fingerprint, now)
+    if plan["expiresAtUnixSeconds"] > now + 2700:
+        raise ValueError("enrollment expiry")
+    trusted(STATE, directory=True)
+    trusted(CONFIG.parent, directory=True)
+    fd = os.open(STATE / "maintenance.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "rb") as lock:
+        info = os.fstat(lock.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("unsafe runtime lock")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"status": "busy"}
+        if not current_is(plan["expectedCurrentSha"]):
+            raise ValueError("runtime drift")
+        for path in STATE.glob("*.json"):
+            if not matches(UUID, path.stem):
+                raise ValueError("unknown maintenance receipt")
+            receipt = read_maintenance_receipt(path.stem)
+            if receipt is None or receipt["status"] in ("running", "outcome_unknown") or path.stem == plan["operationId"]:
+                raise ValueError("unresolved or used operation")
+        archive = STATE / "enrollments"
+        if not archive.exists() and not archive.is_symlink():
+            archive.mkdir(mode=0o700)
+            sync_directory(STATE)
+        info = trusted(archive, directory=True)
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("untrusted enrollment archive")
+        previous = None
+        try:
+            previous, old_plan, old_digest = read_enrollment(CONFIG)
+        except FileNotFoundError:
+            pass
+        if previous is not None:
+            if previous != raw and (old_plan["expiresAtUnixSeconds"] > now
+                                    or old_plan["operationId"] == plan["operationId"]):
+                raise ValueError("existing approval conflict")
+            if previous != raw:
+                unit_state = maintenance_unit_state(old_digest)[1]
+                if unit_state == "running" or (unit_state == "failed" and read_maintenance_receipt(old_plan["operationId"]) is None):
+                    raise ValueError("previous outcome unresolved")
+            preserve_enrollment(archive / (old_plan["operationId"] + ".json"), previous)
+        binding = archive / (plan["operationId"] + ".json")
+        for path in archive.glob("*.json"):
+            archived_raw, archived, _ = read_enrollment(path, mode=0o600)
+            if path.stem != archived["operationId"]:
+                raise ValueError("enrollment identity drift")
+            if path == binding:
+                if archived_raw != raw:
+                    raise ValueError("enrollment binding conflict")
+            elif archived["expiresAtUnixSeconds"] > now:
+                raise ValueError("other enrollment pending")
+        stage_enrollment_artifact(plan)
+        # Do not approve a package if the service/ledger preconditions have drifted.
+        InstalledRuntime().preflight(plan)
+        if parse_approval(raw, fingerprint, int(time.time())) != plan:
+            raise ValueError("approval drift")
+        preserve_enrollment(binding, raw)
+        if previous != raw:
+            try:
+                observed, _, _ = read_enrollment(CONFIG)
+            except FileNotFoundError:
+                observed = None
+            if observed != previous:
+                raise ValueError("approval changed")
+            publish_enrollment_bytes(CONFIG, raw, 0o644, replace=previous is not None)
+        return {"status": "enrolled", "operationId": plan["operationId"], "planSha256": fingerprint}
+
+
 def main(args):
+    if len(args) == 2 and args[0] == "enroll" and os.geteuid() == 0 and matches(DIGEST, args[1]):
+        result = enroll_plan(sys.stdin.buffer.read(4097), args[1])
+        print(json.dumps(result, separators=(",", ":")))
+        return 0 if result["status"] == "enrolled" else 1
     if len(args) != 1 or os.geteuid() != 0 or not matches(DIGEST, args[0]):
         return 2
     trusted(STATE, directory=True)
