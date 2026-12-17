@@ -7,6 +7,7 @@ import * as native from "@vs-code-gpt/shared";
 import type { MutationReceipt, MutationReceiptIdentity } from "@vs-code-gpt/shared";
 import { SqliteReleaseLedger } from "../../src/storage/sqlite-release-ledger.js";
 import { SqliteMutationReceiptStore, type ReceiptSourceBinding } from "../../src/storage/sqlite-mutation-receipt-store.js";
+import { activateAuthenticatedReceiptSources } from "../../src/receipt-migration-coordinator.js";
 
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const oracle: ReceiptSourceBinding = {
@@ -177,6 +178,60 @@ describe("canonical SQLite mutation receipt admission", () => {
     expect(ledger.all("SELECT state FROM mutation_receipt_events ORDER BY seq")).toEqual([
       {state:"reserved"},{state:"executing"},{state:"reconciliation_required"},{state:"completed"},{state:"reserved"},
     ]);
+  });
+
+  it("requires exact independent approval and every fenced source, then activates the one ledger", async () => {
+    const a = snapshot(oracle, [{identity:identity("prior"),state:"reconciliation_required"}]);
+    const b = snapshot(windows, []);
+    const principal = { ownerScope:oracle.ownerScope,repositoryId:oracle.repositoryId,authenticatedActorId:"fixture-owner" };
+    const operationId = "00000000-0000-4000-8000-000000000003";
+    const approved = { ...principal, operationId, inventoryRevision:"fixture-revision-1",
+      expiresAtMs:200, effectsQuiescent:true,
+      sources:[{binding:oracle,digest:a.digest},{binding:windows,digest:b.digest}] };
+    let approval = approved;
+    let missing = true;
+    let drift = false;
+    let gateAvailable = false;
+    const activate = () => activateAuthenticatedReceiptSources(ledger,native,principal,operationId,{
+      readApproval: async () => approval,
+      withActivationGate: async (id, work) => {
+        expect(id).toBe(operationId);
+        if (!gateAvailable) throw new Error("fixture gate unavailable");
+        return work();
+      },
+      readFencedSnapshot: async binding => {
+        if (binding.materializationId === windows.materializationId) {
+          if (drift) approval = {...approved,inventoryRevision:"fixture-revision-2"};
+          return missing ? undefined : b;
+        }
+        return a;
+      },
+      now:()=>100,
+    });
+    await expect(activate()).rejects.toThrow();
+    expect(ledger.all("SELECT * FROM mutation_receipt_sources")).toHaveLength(0);
+    missing = false;
+    await expect(activate()).rejects.toThrow("fixture gate unavailable");
+    expect(ledger.all("SELECT * FROM mutation_receipt_sources")).toHaveLength(0);
+    gateAvailable = true;
+    approval = {...approved,authenticatedActorId:"other-owner"};
+    await expect(activate()).rejects.toThrow();
+    approval = {...approved,expiresAtMs:100};
+    await expect(activate()).rejects.toThrow();
+    approval = {...approved,effectsQuiescent:false};
+    await expect(activate()).rejects.toThrow();
+    approval = approved;
+    drift = true;
+    await expect(activate()).rejects.toThrow();
+    expect(ledger.all("SELECT * FROM mutation_receipt_authorities")).toHaveLength(0);
+    expect(ledger.all("SELECT * FROM mutation_receipt_sources")).toHaveLength(0);
+    drift = false;
+    approval = approved;
+    expect(await activate()).toMatchObject({activated:true});
+    expect(await activate()).toMatchObject({activated:false});
+    await expect(store.reserve(identity("new"))).rejects.toThrow();
+    const second = new SqliteMutationReceiptStore(ledger,native,windows);
+    expect((await second.reserve(identity("independent",windows))).disposition).toBe("execute");
   });
 
   it("rejects later source additions and corrupt persisted snapshot bytes on reopen", async () => {

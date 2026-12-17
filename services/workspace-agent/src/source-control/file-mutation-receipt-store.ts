@@ -438,6 +438,18 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
     return snapshot;
   }
 
+  /** Read back the durable fence and exact snapshot without acquiring a
+   * write lease or creating a marker. An ordinary snapshot is not proof of retirement. */
+  async fencedSnapshotForMigration(expectedDigest: string): Promise<MutationReceiptSnapshot> {
+    if (!/^[a-f0-9]{64}$/u.test(expectedDigest)) throw migrationConflict();
+    let snapshot: MutationReceiptSnapshot | undefined;
+    const inventory = await this.scanInventory(undefined, candidate => { snapshot = candidate; },
+      false, undefined, expectedDigest);
+    if (inventory.state !== "ready" || inventory.digest !== expectedDigest ||
+        inventory.counts.executing !== 0 || !snapshot) throw migrationConflict();
+    return snapshot;
+  }
+
   /**
    * Internal Oracle migration primitive, not a public capability or permission grant.
    * The caller must separately authorize retirement, quiesce admission and verify
@@ -482,6 +494,7 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
     onSnapshot?: (snapshot: MutationReceiptSnapshot) => void,
     includePendingOperations = false,
     heldLeaseDirectory?: string,
+    requiredFenceDigest?: string,
   ): Promise<MutationReceiptInventory> {
     try {
       const workspaceRoot = await realpath(path.resolve(this.workspaceRoot));
@@ -527,6 +540,9 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
 
       const initialLayout = await layout();
       const fenceDigest = FENCED_RECEIPTS_MARKER.exec(initialLayout)?.[1];
+      if (requiredFenceDigest !== undefined && fenceDigest !== requiredFenceDigest) {
+        throw new ReceiptInventoryBlocked("snapshot_changed");
+      }
       const mode = initialLayout === "absent" || initialLayout === "legacy" ? initialLayout : "external";
       if (mode === "absent") {
         if (await layout() !== initialLayout) throw new ReceiptInventoryBlocked("snapshot_changed");
