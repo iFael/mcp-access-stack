@@ -101,6 +101,80 @@ class EnrollmentTest(unittest.TestCase):
             self.assertEqual(self.config.read_bytes(), raw)
             command.assert_not_called()
 
+    def test_approved_plan_runs_through_broker_snapshot_and_preparation_once(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        raw = json.dumps(self.plan).encode()
+        pin = hashlib.sha256(raw).hexdigest()
+        database = self.root / "ledger.sqlite"
+        with sqlite3.connect(database) as source:
+            source.executescript(
+                "CREATE TABLE release_runs(status TEXT);"
+                "CREATE TABLE step_attempts(status TEXT);"
+                "INSERT INTO release_runs VALUES ('succeeded');"
+            )
+        source.close()
+        state = {maintenance.API: "active", maintenance.CHANNEL: "active"}
+        current = self.plan["expectedCurrentSha"]
+        unit = "mcp-v3-oracle-runtime-maintenance@" + pin + ".service"
+
+        def command(*args):
+            if args == ("--no-block", "--no-ask-password", "start", unit):
+                return
+            verb, name = args
+            self.assertEqual(verb, "stop")
+            state[name] = "inactive"
+
+        def prepare(plan):
+            nonlocal current
+            self.assertEqual(plan, self.plan)
+            self.assertEqual(set(state.values()), {"inactive"})
+            self.assertEqual(maintenance.sha256(maintenance.artifact_path(plan)), plan["artifactSha256"])
+            snapshot = self.state / "snapshots" / (OP + ".sqlite")
+            with sqlite3.connect(snapshot.as_uri() + "?mode=ro&immutable=1", uri=True) as copy:
+                self.assertEqual(copy.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                self.assertEqual(copy.execute("SELECT status FROM release_runs").fetchall(), [("succeeded",)])
+            current = plan["sourceCommitSha"]
+
+        runtime = maintenance.InstalledRuntime()
+        with patch.object(maintenance, "current_is", side_effect=lambda sha: current == sha), \
+             patch.object(runtime, "previous_units_match", return_value=True), \
+             patch.object(maintenance, "observe_unit", side_effect=state.__getitem__), \
+             patch.object(maintenance, "known_ledger", return_value=database), \
+             patch.object(maintenance, "maintenance_unit_state", return_value=(unit, "inactive")), \
+             patch.object(maintenance, "unit_command", side_effect=command) as execute, \
+             patch.object(runtime, "prepare", side_effect=prepare) as install:
+            approved = maintenance.approve_plan(raw, pin, Terminal("APPROVE " + OP + "\n"), Terminal())
+            self.assertEqual(approved["planSha256"], pin)
+            execute.assert_not_called()
+            request = {"action": "inspect", "operationId": OP}
+            inspected = maintenance.broker_request(request)
+            self.assertEqual(inspected["maintenance"]["planSha256"], pin)
+            submit = {**request, "action": "submit", "planSha256": pin}
+            self.assertEqual(maintenance.broker_request(submit)["maintenance"]["phase"], "queued")
+            plan = maintenance.load_approval(pin)
+            result = maintenance.run_maintenance(
+                plan, pin, self.state, runtime, lambda: maintenance.load_approval(pin) == plan
+            )
+            self.assertEqual((result["status"], result["phase"]), ("succeeded", "prepared"))
+            snapshot = self.state / "snapshots" / (OP + ".sqlite")
+            self.assertEqual(result["snapshotSha256"], maintenance.sha256(snapshot))
+            self.assertEqual(current, plan["sourceCommitSha"])
+            self.assertEqual(set(state.values()), {"inactive"})
+            self.assertEqual(maintenance.broker_request({**submit, "action": "status"})["status"], "succeeded")
+            self.assertEqual(maintenance.broker_request(submit)["status"], "succeeded")
+            self.assertEqual(maintenance.run_maintenance(
+                plan, pin, self.state, runtime, lambda: maintenance.load_approval(pin) == plan
+            ), result)
+            install.assert_called_once_with(plan)
+            self.assertEqual([call.args for call in execute.call_args_list], [
+                ("--no-block", "--no-ask-password", "start", unit),
+                ("stop", maintenance.CHANNEL),
+                ("stop", maintenance.API),
+            ])
+
     def test_terminal_approval_rejects_non_tty_and_changed_or_expired_plan(self):
         class Terminal(io.StringIO):
             def isatty(self):
