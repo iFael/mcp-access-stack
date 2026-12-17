@@ -104,11 +104,15 @@ describe("FileMutationReceiptStore", () => {
     if (inventory.state !== "ready") throw new Error("Fixture inventory unavailable");
     const before = await store.snapshotForMigration(inventory.digest);
 
+    await expect(store.fencedSnapshotForMigration(inventory.digest)).rejects.toThrow();
     const fenced = await store.fenceForMigration(inventory.digest);
     expect(fenced).toEqual(before);
+    expect(await store.fencedSnapshotForMigration(inventory.digest)).toEqual(before);
     const reloaded = storeFor();
     expect(await reloaded.inventory()).toEqual(inventory);
     expect(await reloaded.snapshotForMigration(inventory.digest)).toEqual(before);
+    expect(await reloaded.fencedSnapshotForMigration(inventory.digest)).toEqual(before);
+    await expect(reloaded.fencedSnapshotForMigration("0".repeat(64))).rejects.toThrow();
     expect(await reloaded.fenceForMigration(inventory.digest)).toEqual(before);
     await expect(reloaded.fenceForMigration("0".repeat(64))).rejects.toThrow();
     await expect(store.markExecuting(reserved)).rejects.toThrow();
@@ -170,6 +174,7 @@ describe("FileMutationReceiptStore", () => {
     await writeFile(filename, original + "\n");
     expect((await store.inventory()).state).toBe("blocked");
     await expect(store.snapshotForMigration(inventory.digest)).rejects.toThrow();
+    await expect(store.fencedSnapshotForMigration(inventory.digest)).rejects.toThrow();
     await expect(store.fenceForMigration(inventory.digest)).rejects.toThrow();
     await expect(store.reserve(identity({ idempotencyKey: "after-corruption" }))).rejects.toThrow();
   });
