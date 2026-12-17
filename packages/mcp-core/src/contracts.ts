@@ -784,6 +784,28 @@ export const gitReceiptOriginProbeResultSchema = z.strictObject({
   "Only an eligible legacy receipt can carry an internal origin projection.");
 export type GitReceiptOriginProbeResult = z.infer<typeof gitReceiptOriginProbeResultSchema>;
 
+// Internal host observation only; never transfers receipt bytes or authorizes activation.
+export const gitReceiptFenceProbeInputSchema = z.strictObject({
+  workspaceId: workspaceIdSchema,
+  materializationPath: z.string().min(1).max(4096).refine(value => !/[\u0000\r\n]/u.test(value)),
+  canonicalRepository: originRepository,
+  digest: originDigest,
+});
+export type GitReceiptFenceProbeInput = z.infer<typeof gitReceiptFenceProbeInputSchema>;
+export const gitReceiptFenceProbeResultSchema = z.strictObject({
+  state: z.enum(["verified", "unavailable"]),
+  workspaceId: workspaceIdSchema.optional(),
+  canonicalRepository: originRepository.optional(),
+  digest: originDigest.optional(),
+  count: z.number().int().min(0).max(10_000).optional(),
+}).refine(value => value.state === "verified"
+  ? value.workspaceId !== undefined && value.canonicalRepository !== undefined &&
+    value.digest !== undefined && value.count !== undefined
+  : value.workspaceId === undefined && value.canonicalRepository === undefined &&
+    value.digest === undefined && value.count === undefined,
+  "Only a verified fence can carry a proof.");
+export type GitReceiptFenceProbeResult = z.infer<typeof gitReceiptFenceProbeResultSchema>;
+
 export const inspectGitInputSchema = z
   .object({
     workspaceId: workspaceIdSchema,

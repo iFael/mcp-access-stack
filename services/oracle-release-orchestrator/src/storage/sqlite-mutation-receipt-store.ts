@@ -22,6 +22,8 @@ export interface ReceiptSourceBinding {
   readonly workspaceId: string;
   readonly source: "oracle" | "windows";
   readonly canonicalRepository: string;
+  /** Independently approved old identity, not a replacement for workspaceId. */
+  readonly historicalWorkspaceDigest?: string;
 }
 
 interface SourceRow {
@@ -56,6 +58,14 @@ const REPOSITORY = new RegExp("^repo_" + UUID + "$", "u");
 const MATERIALIZATION = new RegExp("^mat_" + UUID + "$", "u");
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/u;
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
+const historicalDigest = (workspaceId: string) => hash(JSON.stringify(["receipt-origin-workspace-v1", workspaceId]));
+
+/** The approved digest names the historical identity, never the active writer. */
+export function receiptSnapshotMatchesBinding(binding: ReceiptSourceBinding, workspaceId: string): boolean {
+  if (typeof workspaceId !== "string" || !workspaceId) return false;
+  return binding.historicalWorkspaceDigest === undefined ? workspaceId === binding.workspaceId :
+    binding.source === "windows" && workspaceId !== binding.workspaceId && historicalDigest(workspaceId) === binding.historicalWorkspaceDigest;
+}
 
 function blocked(): never {
   return fail("RECONCILIATION_REQUIRED", "Mutation receipt authority or target requires reconciliation.");
@@ -67,13 +77,15 @@ function normalizedBinding(b: ReceiptSourceBinding): ReceiptSourceBinding {
       typeof b.workspaceId !== "string" || !ID.test(b.workspaceId) ||
       (b.source !== "oracle" && b.source !== "windows") ||
       typeof b.canonicalRepository !== "string" || !REPO_NAME.test(b.canonicalRepository) ||
-      b.canonicalRepository.length > 201) {
+      b.canonicalRepository.length > 201 || (b.historicalWorkspaceDigest !== undefined &&
+        (b.source !== "windows" || typeof b.historicalWorkspaceDigest !== "string" || !SHA.test(b.historicalWorkspaceDigest) || b.historicalWorkspaceDigest === historicalDigest(b.workspaceId)))) {
     return fail("INVALID_ARGUMENT", "Receipt source requires a trusted, concrete repository/materialization binding.");
   }
   return {
     ownerScope: b.ownerScope, repositoryId: b.repositoryId, materializationId: b.materializationId,
     hostId: b.hostId, workspaceId: b.workspaceId, source: b.source,
     canonicalRepository: b.canonicalRepository.toLowerCase(),
+    ...(b.historicalWorkspaceDigest === undefined ? {} : { historicalWorkspaceDigest: b.historicalWorkspaceDigest }),
   };
 }
 
@@ -151,8 +163,8 @@ export class SqliteMutationReceiptStore implements MutationReceiptStore {
 
   /** Import exact historical bytes atomically. This NEVER activates admission. */
   importSnapshot(snapshot: Snapshot, manifest: { readonly count: number; readonly digest: string }) {
-    if (!snapshot || snapshot.layout !== "external" || snapshot.workspaceId !== this.binding.workspaceId ||
-        snapshot.digest !== manifest.digest) blocked();
+    if (!snapshot || snapshot.layout !== "external" || !receiptSnapshotMatchesBinding(this.binding, snapshot.workspaceId) ||
+        (this.binding.historicalWorkspaceDigest !== undefined && manifest.count === 0) || snapshot.digest !== manifest.digest) blocked();
     return this.ledger.transaction(() => {
       const existing = this.source();
       if (existing && (existing.binding_json !== JSON.stringify(this.binding) ||
@@ -168,7 +180,7 @@ export class SqliteMutationReceiptStore implements MutationReceiptStore {
       const summary = this.native.verifyMutationReceiptSnapshot(snapshot.files, {
         workspaceId: snapshot.workspaceId, namespace: snapshot.namespace, count: manifest.count, digest: manifest.digest,
       }, (receipt, _slot, file) => {
-        if (receipt.state === "executing") blocked();
+        if (receipt.state === "executing" || !this.matchesReceiptWorkspace(receipt, this.binding, true)) blocked();
         if (!existing) this.insert(receipt, file.content, true);
       });
       // Repeated import is safe only if all stored historical bytes still agree.
@@ -181,7 +193,9 @@ export class SqliteMutationReceiptStore implements MutationReceiptStore {
    * from independently authenticated, fenced materializations. An incomplete
    * or changed set (including a missing Windows source) cannot activate.
    */
-  activateVerifiedSources(expected: readonly ExpectedSource[]) {
+  activateVerifiedSources(expected: readonly ExpectedSource[], operation?: { operationId: string; approvalSha: string }) {
+    if (operation && (!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(operation.operationId) ||
+        !SHA.test(operation.approvalSha))) blocked();
     return this.ledger.transaction(() => {
       const sources = this.sources();
       if (!Array.isArray(expected) || expected.length === 0 || expected.length !== sources.length ||
@@ -203,12 +217,38 @@ export class SqliteMutationReceiptStore implements MutationReceiptStore {
       const sourceSetSha = this.sourceSetSha(sources);
       const current = this.authority();
       if (current !== undefined) {
-        if (current !== sourceSetSha) blocked();
+        const recorded = this.activationOperation();
+        if (current !== sourceSetSha || (recorded && !operation) ||
+            (operation && (!recorded || recorded.operation_id !== operation.operationId ||
+              recorded.approval_sha !== operation.approvalSha || recorded.source_set_sha !== sourceSetSha))) blocked();
         return { activated: false, sourceSetSha };
       }
+      if (this.activationOperation()) blocked();
       this.ledger.run("INSERT INTO mutation_receipt_authorities VALUES (?, ?, ?)", [...this.repository(), sourceSetSha]);
+      if (operation) this.ledger.run("INSERT INTO mutation_receipt_activation_operations VALUES (?, ?, ?, ?, ?)",
+        [...this.repository(), operation.operationId, operation.approvalSha, sourceSetSha]);
       return { activated: true, sourceSetSha };
     });
+  }
+
+  /** Read-only reconciliation of an uncertain activation. Absence is not
+   * permission to release the admission hold or to retry activation. */
+  observeActivation(operationId: string) {
+    return this.ledger.transaction(() => {
+      const recorded = this.activationOperation();
+      const current = this.authority();
+      if (!recorded && !current) return { state: "absent" as const };
+      if (!recorded || recorded.operation_id !== operationId || current !== recorded.source_set_sha) blocked();
+      const sources = this.sources();
+      if (this.sourceSetSha(sources) !== current) blocked();
+      for (const source of sources) this.verifySource(source);
+      return { state: "committed" as const, sourceSetSha: current, approvalSha: recorded.approval_sha };
+    });
+  }
+
+  private activationOperation() {
+    return this.ledger.get<{ operation_id: string; approval_sha: string; source_set_sha: string }>(
+      "SELECT * FROM mutation_receipt_activation_operations WHERE owner_scope = ? AND repository_id = ?", this.repository());
   }
 
   async get(idempotencyKey: string): Promise<MutationReceipt | undefined> {
@@ -218,7 +258,7 @@ export class SqliteMutationReceiptStore implements MutationReceiptStore {
       const row = this.receipt(hash(idempotencyKey));
       if (!row) return undefined;
       const receipt = this.decode(row, this.binding);
-      if (receipt.identity.idempotencyKey !== idempotencyKey) blocked();
+      if (receipt.identity.idempotencyKey !== idempotencyKey || receipt.identity.workspaceId !== this.binding.workspaceId) blocked();
       return receipt;
     });
   }
@@ -229,7 +269,11 @@ export class SqliteMutationReceiptStore implements MutationReceiptStore {
       this.assertActive();
       const keySha = hash(parsed.idempotencyKey);
       const existing = this.receipt(keySha);
-      if (existing) return this.native.reserveMutationReceipt(this.decode(existing, this.binding), parsed);
+      if (existing) {
+        const receipt = this.decode(existing, this.binding);
+        if (receipt.identity.workspaceId !== this.binding.workspaceId) blocked();
+        return this.native.reserveMutationReceipt(receipt, parsed);
+      }
       // This query, conflict check and durable reservation share BEGIN IMMEDIATE.
       // Include matching keys in other materializations, even completed ones,
       // without disclosing or reassigning another materialization's receipt.
@@ -298,6 +342,16 @@ export class SqliteMutationReceiptStore implements MutationReceiptStore {
     return payload;
   }
 
+  private matchesReceiptWorkspace(receipt: MutationReceipt, binding: ReceiptSourceBinding, historical: boolean): boolean {
+    const identity = receipt.identity;
+    if (!historical || binding.historicalWorkspaceDigest === undefined) return identity.workspaceId === binding.workspaceId;
+    if (!receiptSnapshotMatchesBinding(binding, identity.workspaceId)) return false;
+    if (identity.operation.startsWith("github_") &&
+        /^github:([^:]+)(?=:|$)/u.exec(identity.targetResource)?.[1]?.toLowerCase() !== binding.canonicalRepository) return false;
+    return !(identity.operation.startsWith("git_") && identity.targetResource.startsWith("git:") &&
+      !identity.targetResource.startsWith("git:" + identity.workspaceId + ":"));
+  }
+
   private decode(row: ReceiptRow, binding: ReceiptSourceBinding): MutationReceipt {
     if (!(row.payload instanceof Uint8Array) || row.payload.length > 512 * 1024 ||
         hash(row.payload) !== row.payload_sha || (row.historical !== 0 && row.historical !== 1)) blocked();
@@ -305,7 +359,7 @@ export class SqliteMutationReceiptStore implements MutationReceiptStore {
     try {
       receipt = this.native.parseMutationReceipt(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(row.payload)));
     } catch { return blocked(); }
-    if (receipt.identity.workspaceId !== binding.workspaceId || hash(receipt.identity.idempotencyKey) !== row.key_sha ||
+    if (!this.matchesReceiptWorkspace(receipt, binding, row.historical === 1) || hash(receipt.identity.idempotencyKey) !== row.key_sha ||
         receipt.state !== row.state || (row.historical === 1 && receipt.state === "executing")) blocked();
     return receipt;
   }
@@ -367,12 +421,16 @@ export class SqliteMutationReceiptStore implements MutationReceiptStore {
     const rows = this.ledger.all<ReceiptRow>(
       `SELECT * FROM mutation_receipts WHERE owner_scope = ? AND repository_id = ? AND materialization_id = ?
        AND historical = 1 ORDER BY key_sha`, [...this.repository(), source.materialization_id]);
+    let historicalWorkspaceId: string | undefined;
     const files = rows.map(row => {
-      this.decode(row, binding);
+      const receipt = this.decode(row, binding);
+      if (historicalWorkspaceId !== undefined && receipt.identity.workspaceId !== historicalWorkspaceId) blocked();
+      historicalWorkspaceId = receipt.identity.workspaceId;
       return { name: row.key_sha + ".json", content: Buffer.from(row.payload) };
     });
+    if (binding.historicalWorkspaceDigest !== undefined && historicalWorkspaceId === undefined) blocked();
     this.native.verifyMutationReceiptSnapshot(files, {
-      workspaceId: binding.workspaceId, namespace: source.namespace, count: source.receipt_count, digest: source.digest,
+      workspaceId: historicalWorkspaceId ?? binding.workspaceId, namespace: source.namespace, count: source.receipt_count, digest: source.digest,
     });
   }
 

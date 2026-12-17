@@ -1,6 +1,7 @@
 import { measureEdgeMcpRequest } from "./browser-latency.js";
 import { McpSession, type EdgeGatewayEnv } from "./mcp-session.js";
 import { createEdgeHealthStatus } from "./health.js";
+import { authorizeReceiptReader, RECEIPT_READER_PATH } from "./control-plane/receipt-reader.js";
 import {
   EDGE_SESSION_NAME,
   connectorTokenMatches,
@@ -14,6 +15,12 @@ export default {
   async fetch(request: Request, env: EdgeGatewayEnv): Promise<Response> {
     const latencyEntry = { monotonic: performance.now(), wall: Date.now() };
     const url = new URL(request.url);
+    if (url.pathname === RECEIPT_READER_PATH) {
+      const auth = await authorizeReceiptReader(request, env);
+      if (auth instanceof Response) return auth;
+      if (env.MCP_EDGE_ENABLED !== "true") return jsonResponse({error:"receipt_reader_unavailable"},503);
+      return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
+    }
     // Authenticate inspection before resolving the Durable Object.
     if (url.pathname === "/_internal/contract-rollout/status" && request.method === "GET") {
       const expectedToken = env.MCP_CONTRACT_PREPARE_TOKEN;

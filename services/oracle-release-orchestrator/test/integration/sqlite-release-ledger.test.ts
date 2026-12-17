@@ -29,12 +29,12 @@ describe("SQLite release ledger", () => {
     expect(ledger.get<{ journal_mode: string }>("PRAGMA journal_mode")?.journal_mode).toBe("wal");
     expect(ledger.get<{ synchronous: number }>("PRAGMA synchronous")?.synchronous).toBe(2);
     expect(ledger.all<{ version: number }>("SELECT version FROM schema_migrations ORDER BY version"))
-      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]);
+      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }]);
     ledger.close();
 
     ledger = SqliteReleaseLedger.open({ databasePath, releaseRoot });
     expect(ledger.all<{ version: number }>("SELECT version FROM schema_migrations ORDER BY version"))
-      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]);
+      .toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }]);
     ledger.close();
   });
 
@@ -63,9 +63,10 @@ describe("SQLite release ledger", () => {
       expect(upgraded.get("SELECT scope_json FROM release_run_scopes")).toEqual({scope_json:'["owner","repo","repository"]'});
       expect(upgraded.all("SELECT * FROM mutation_receipt_sources")).toEqual([]);
       expect(upgraded.all("SELECT * FROM mutation_receipt_authorities")).toEqual([]);
+      expect(upgraded.all("SELECT * FROM mutation_receipt_activation_operations")).toEqual([]);
       expect(upgraded.get("PRAGMA integrity_check")).toEqual({integrity_check:"ok"});
       expect(upgraded.all("SELECT version FROM schema_migrations ORDER BY version")).toEqual(
-        [1,2,3,4,5].map(version => ({version})));
+        [1,2,3,4,5,6].map(version => ({version})));
     } finally { upgraded.close(); }
   });
 

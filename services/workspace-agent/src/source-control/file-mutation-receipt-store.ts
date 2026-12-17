@@ -274,6 +274,9 @@ const INVENTORY_MAX_FILES = 10_000;
 const INVENTORY_MAX_BYTES = 512 * 1024;
 const INVENTORY_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 const RECEIPT_FILE = /^[a-f0-9]{64}\.json$/u;
+const HISTORICAL_WORKSPACE_DIGEST = /^[a-f0-9]{64}$/u;
+type ApprovedHistoricalIdentity = { workspaceDigest: string; canonicalRepository: string };
+const historicalWorkspaceDigest = (workspaceId: string) => receiptDigest(JSON.stringify(["receipt-origin-workspace-v1", workspaceId]));
 
 class ReceiptInventoryBlocked extends Error {
   constructor(
@@ -414,7 +417,7 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
       targetRepo.toLowerCase() === canonicalRepository.toLowerCase() ? "matching" : "divergent";
     return {
       state: "candidate",
-      workspaceDigest: receiptDigest(JSON.stringify(["receipt-origin-workspace-v1", legacy.workspaceId])),
+      workspaceDigest: historicalWorkspaceDigest(legacy.workspaceId),
       operationTargetDigest: receiptDigest(JSON.stringify(["receipt-origin-operation-target-v1",
         legacy.operation.replace(/_([a-z])/gu, (_, letter: string) => letter.toUpperCase()),
         legacy.targetResource])),
@@ -426,6 +429,44 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
   /** Inspect the namespace without creating files, taking a lease or migrating. */
   async inventory({ includePendingOperations = false }: { includePendingOperations?: boolean } = {}): Promise<MutationReceiptInventory> {
     return this.scanInventory(undefined, undefined, includePendingOperations);
+  }
+
+  /** Private read-only inspection of an independently approved historical
+   * workspace digest. The entire legacy set must match that one identity.
+   * This never repairs, retires, or permits replay of the old writer. */
+  async inspectHistoricalLegacyInventory(approval: ApprovedHistoricalIdentity): Promise<MutationReceiptInventory> {
+    return this.scanInventory(undefined, undefined, false, undefined, undefined, { ...approval });
+  }
+
+  /** Only for a trusted offline rehearsal, never an activation proof.
+   * Preserve the old identity, every filename and every byte verbatim. */
+  async snapshotForHistoricalLegacyRehearsal(
+    approval: ApprovedHistoricalIdentity, expectedDigest: string,
+  ): Promise<MutationReceiptSnapshot> {
+    let snapshot: MutationReceiptSnapshot | undefined;
+    const inventory = await this.scanInventory(undefined, candidate => { snapshot = candidate; },
+      false, undefined, undefined, { ...approval });
+    if (inventory.state !== "ready" || inventory.layout !== "legacy" ||
+        inventory.digest !== expectedDigest || inventory.counts.executing !== 0 || !snapshot) throw migrationConflict();
+    return snapshot;
+  }
+
+  /** Private segregated inspection; this result is never an attributed inventory. */
+  async inspectUnattributedLegacyInventory() {
+    const result = await this.scanInventory(undefined, undefined, false, undefined, undefined, { unattributed: true });
+    if (result.state !== "ready") return result;
+    return { state: "unattributed" as const, count: result.count, counts: result.counts, digest: result.digest };
+  }
+
+  /** Offline quarantine rehearsal only. Deliberately incompatible with a migration snapshot. */
+  async snapshotForUnattributedLegacyRehearsal(expectedDigest: string) {
+    let snapshot: MutationReceiptSnapshot | undefined;
+    const inventory = await this.scanInventory(undefined, candidate => { snapshot = candidate; },
+      false, undefined, undefined, { unattributed: true });
+    if (inventory.state !== "ready" || inventory.layout !== "legacy" ||
+        inventory.digest !== expectedDigest || inventory.counts.executing !== 0 || !snapshot) throw migrationConflict();
+    return { layout: "unattributed-legacy" as const, observedWorkspaceId: this.options.workspaceId,
+      namespace: snapshot.namespace, digest: snapshot.digest, files: snapshot.files };
   }
 
   /** Prepare a copy for an offline rehearsal. A live cutover still needs a writer fence. */
@@ -441,7 +482,8 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
   /** Read back the durable fence and exact snapshot without acquiring a
    * write lease or creating a marker. An ordinary snapshot is not proof of retirement. */
   async fencedSnapshotForMigration(expectedDigest: string): Promise<MutationReceiptSnapshot> {
-    if (!/^[a-f0-9]{64}$/u.test(expectedDigest)) throw migrationConflict();
+    // A marker written on another platform is not a verified durable fence.
+    if (process.platform !== "linux" || !/^[a-f0-9]{64}$/u.test(expectedDigest)) throw migrationConflict();
     let snapshot: MutationReceiptSnapshot | undefined;
     const inventory = await this.scanInventory(undefined, candidate => { snapshot = candidate; },
       false, undefined, expectedDigest);
@@ -495,8 +537,20 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
     includePendingOperations = false,
     heldLeaseDirectory?: string,
     requiredFenceDigest?: string,
+    historical?: ApprovedHistoricalIdentity | { unattributed: true },
   ): Promise<MutationReceiptInventory> {
     try {
+      const approvedHistory = historical && "workspaceDigest" in historical ? historical : undefined;
+      const unattributed = historical !== undefined && "unattributed" in historical;
+      if (historical && (heldLeaseDirectory !== undefined || requiredFenceDigest !== undefined)) {
+        throw new ReceiptInventoryBlocked("identity_mismatch");
+      }
+      if (approvedHistory && (!HISTORICAL_WORKSPACE_DIGEST.test(approvedHistory.workspaceDigest) ||
+          approvedHistory.workspaceDigest === historicalWorkspaceDigest(this.options.workspaceId) ||
+          !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(approvedHistory.canonicalRepository) ||
+          approvedHistory.canonicalRepository.length > 201)) {
+        throw new ReceiptInventoryBlocked("identity_mismatch");
+      }
       const workspaceRoot = await realpath(path.resolve(this.workspaceRoot));
       const stateRoot = path.resolve(this.options.stateRoot ?? getDataDirectory());
       const canonicalState = await canonicalCreationPath(stateRoot);
@@ -539,6 +593,7 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
       };
 
       const initialLayout = await layout();
+      if (historical && initialLayout !== "legacy") throw new ReceiptInventoryBlocked("layout_conflict");
       const fenceDigest = FENCED_RECEIPTS_MARKER.exec(initialLayout)?.[1];
       if (requiredFenceDigest !== undefined && fenceDigest !== requiredFenceDigest) {
         throw new ReceiptInventoryBlocked("snapshot_changed");
@@ -554,6 +609,7 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
         files: ReceiptSnapshotFile[];
         pendingByOperation?: GitReceiptPendingOperation[];
         mismatch?: MutationReceiptIdentity;
+        historicalWorkspaceId?: string;
       }> => {
         const names = await inventoryNames(dir, mode === "external", heldLease && mode === "external");
         const hashes: string[] = [];
@@ -561,6 +617,8 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
         const pending = collectPendingOperations ? new Map<MutationReceiptIdentity["operation"], GitReceiptPendingOperation>() : undefined;
         const counts = { reserved: 0, executing: 0, completed: 0, reconciliation_required: 0 };
         let budget = INVENTORY_MAX_TOTAL_BYTES;
+        let historicalWorkspaceId: string | undefined;
+        let sawMismatch = false;
         for (const name of names) {
           const content = await boundedReceiptForInventory(path.join(dir, name), budget);
           budget -= content.length;
@@ -569,7 +627,23 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
           catch { throw new ReceiptInventoryBlocked("invalid_receipt"); }
           const workspaceIdMismatch = receipt.identity.workspaceId !== this.options.workspaceId;
           const filenameDigestMismatch = name !== receiptDigest(receipt.identity.idempotencyKey) + ".json";
-          if (workspaceIdMismatch || filenameDigestMismatch) {
+          if (unattributed) {
+            if (filenameDigestMismatch) throw new ReceiptInventoryBlocked("identity_mismatch", { layout: mode, workspaceIdMismatch, filenameDigestMismatch });
+            sawMismatch ||= workspaceIdMismatch;
+          } else if (approvedHistory) {
+            // Never infer a historical workspace from the first file alone.
+            // An explicitly foreign GitHub target makes this set ineligible.
+            const origin = /^github:([^:]+)(?=:|$)/u.exec(receipt.identity.targetResource)?.[1];
+            if (!workspaceIdMismatch || filenameDigestMismatch ||
+                historicalWorkspaceDigest(receipt.identity.workspaceId) !== approvedHistory.workspaceDigest ||
+                (historicalWorkspaceId !== undefined && historicalWorkspaceId !== receipt.identity.workspaceId) ||
+                (receipt.identity.operation.startsWith("github_") && origin?.toLowerCase() !== approvedHistory.canonicalRepository.toLowerCase()) ||
+                (receipt.identity.operation.startsWith("git_") && receipt.identity.targetResource.startsWith("git:") &&
+                  !receipt.identity.targetResource.startsWith("git:" + receipt.identity.workspaceId + ":"))) {
+              throw new ReceiptInventoryBlocked("identity_mismatch", { layout: mode, workspaceIdMismatch, filenameDigestMismatch });
+            }
+            historicalWorkspaceId = receipt.identity.workspaceId;
+          } else if (workspaceIdMismatch || filenameDigestMismatch) {
             if (onLegacyMismatch && mode === "legacy" && workspaceIdMismatch && !filenameDigestMismatch) {
               // The prefix and the first mismatching receipt must remain stable
               // across both scans. Do not continue past an untrusted identity.
@@ -600,17 +674,28 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
         if (JSON.stringify(names) !== JSON.stringify(await inventoryNames(dir, mode === "external", heldLease && mode === "external"))) {
           throw new ReceiptInventoryBlocked("snapshot_changed");
         }
+        if ((approvedHistory && historicalWorkspaceId === undefined) || (unattributed && !sawMismatch)) throw new ReceiptInventoryBlocked("identity_mismatch");
         const pendingByOperation = pending && [...pending.values()].sort((a, b) => a.operation.localeCompare(b.operation));
         return {
           count: names.length, counts, digest: receiptDigest(JSON.stringify([namespace, hashes])), files,
           ...(pendingByOperation === undefined ? {} : { pendingByOperation }),
+          ...(historicalWorkspaceId === undefined ? {} : { historicalWorkspaceId }),
         };
       };
 
       const first = await scan();
+      if (requiredFenceDigest !== undefined) {
+        // Readback can follow an interrupted rename before directory fsync.
+        // Finish durability on the already existing marker and directory,
+        // without creating state or granting permission to retire a writer.
+        const marker = await open(path.join(external, EXTERNAL_RECEIPTS_MARKER), constants.O_RDONLY | constants.O_NOFOLLOW);
+        try { await marker.sync(); } finally { await marker.close(); }
+        const directory = await open(external, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+        try { await directory.sync(); } finally { await directory.close(); }
+      }
       if (await layout() !== initialLayout) throw new ReceiptInventoryBlocked("snapshot_changed");
       const second = await scan(onSnapshot !== undefined, includePendingOperations);
-      if (first.digest !== second.digest || await layout() !== initialLayout ||
+      if (first.digest !== second.digest || first.historicalWorkspaceId !== second.historicalWorkspaceId || await layout() !== initialLayout ||
           (fenceDigest !== undefined && fenceDigest !== second.digest)) throw new ReceiptInventoryBlocked("snapshot_changed");
       if (second.mismatch) {
         if (!first.mismatch || !onLegacyMismatch) throw new ReceiptInventoryBlocked("snapshot_changed");
@@ -621,7 +706,7 @@ export class FileMutationReceiptStore implements MutationReceiptStore {
       }
       if (first.mismatch) throw new ReceiptInventoryBlocked("snapshot_changed");
       onSnapshot?.({
-        workspaceId: this.options.workspaceId, layout: mode, namespace, digest: second.digest, files: second.files,
+        workspaceId: second.historicalWorkspaceId ?? this.options.workspaceId, layout: mode, namespace, digest: second.digest, files: second.files,
       });
       return {
         state: "ready", layout: mode, count: second.count, counts: second.counts, digest: second.digest,

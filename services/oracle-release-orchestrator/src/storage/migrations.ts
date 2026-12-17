@@ -343,4 +343,30 @@ export const LEDGER_MIGRATIONS: readonly LedgerMigration[] = [
         BEGIN SELECT RAISE(ABORT, 'receipt_events_are_append_only'); END;
     `,
   },
+  {
+    version: 6,
+    sql: `
+      CREATE TABLE mutation_receipt_activation_operations (
+        owner_scope TEXT NOT NULL,
+        repository_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL CHECK (length(operation_id) = 36),
+        approval_sha TEXT NOT NULL CHECK (length(approval_sha) = 64),
+        source_set_sha TEXT NOT NULL CHECK (length(source_set_sha) = 64),
+        PRIMARY KEY (owner_scope, repository_id),
+        FOREIGN KEY (owner_scope, repository_id)
+          REFERENCES mutation_receipt_authorities (owner_scope, repository_id)
+      );
+      CREATE TRIGGER mutation_receipt_activation_operations_no_replace
+        BEFORE INSERT ON mutation_receipt_activation_operations
+        WHEN EXISTS (SELECT 1 FROM mutation_receipt_activation_operations
+          WHERE owner_scope = NEW.owner_scope AND repository_id = NEW.repository_id)
+        BEGIN SELECT RAISE(ABORT, 'receipt_activation_is_immutable'); END;
+      CREATE TRIGGER mutation_receipt_activation_operations_no_update
+        BEFORE UPDATE ON mutation_receipt_activation_operations
+        BEGIN SELECT RAISE(ABORT, 'receipt_activation_is_immutable'); END;
+      CREATE TRIGGER mutation_receipt_activation_operations_no_delete
+        BEFORE DELETE ON mutation_receipt_activation_operations
+        BEGIN SELECT RAISE(ABORT, 'receipt_activation_is_immutable'); END;
+    `,
+  },
 ];

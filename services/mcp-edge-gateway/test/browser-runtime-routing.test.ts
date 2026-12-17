@@ -1,4 +1,4 @@
-import { describe, expect, it, jest } from "@jest/globals";
+import { beforeAll, describe, expect, it, jest } from "@jest/globals";
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
   DurableObject: class {
@@ -123,6 +123,91 @@ const DEVICE_ID = "dev_22222222-2222-4222-8222-222222222222";
 const RUNTIME_ID = "rt_33333333-3333-4333-8333-333333333333";
 const OLD_EPOCH = "44444444-4444-4444-8444-444444444444";
 const NEW_EPOCH = "55555555-5555-4555-8555-555555555555";
+
+describe("McpSession receipt writer retirement", () => {
+  beforeAll(async () => {
+    await import("../src/control-plane/account-store.js");
+    await import("../src/mcp-session.js");
+  }, 60_000);
+  it.each([1, 3] as const)("protocol %i blocks before send and reconciles only the original late reply", async (version) => {
+    const { EdgeAccountStore } = await import("../src/control-plane/account-store.js");
+    const storage = new MemoryStorage();
+    const store = new EdgeAccountStore(storage);
+    const owner = await store.createSingleUserIdentity("Fixture", { id: USER_ID });
+    const repository = await store.createRepository(owner.id, "mcp-access-stack", ["https://github.com/iFael/mcp-access-stack"]);
+    await store.adoptPrimaryMaterialization(owner.id, RUNTIME_ID, repository.id, "/srv/mcp-access-stack");
+    const device = await store.registerDevice(owner.id, { displayName: "Fixture", platform: "windows" });
+    const material = await store.upsertMaterialization(owner.id, device.id, {
+      repositoryId: repository.id, workspaceId: "fixture-windows", path: "C:/fixture", platform: "windows",
+    });
+    const inventory = await store.readReceiptFenceInventory(owner.id, repository.id);
+    if (!inventory) throw new Error("missing fixture inventory");
+    const session = await createSession(storage);
+    const internals = session as unknown as {
+      ctx: { waitUntil: (work: Promise<unknown>) => void };
+      relayAuthenticatedRequestTo(request: Request, body: string, principal: unknown, socket: object, version: number): Promise<Response>;
+    };
+    const waited: Promise<unknown>[] = [];
+    internals.ctx.waitUntil = work => { waited.push(work); };
+    let sent: (value: { requestId: string }) => void = () => {};
+    let attachment: Record<string, unknown> = version === 1
+      ? { role: "companion", ready: true, protocolVersion: version, userId: owner.id, deviceId: device.id, platform: "windows" }
+      : { role: "connector", ready: true, protocolVersion: version };
+    const socket = {
+      readyState: WebSocket.OPEN,
+      deserializeAttachment: () => attachment,
+      serializeAttachment: (next: Record<string, unknown>) => { attachment = next; },
+      send: jest.fn((raw: string) => { const message = JSON.parse(raw); if (message.type === "http-request") sent(message); }),
+      close: jest.fn(),
+    };
+    const principal = { subject: "user:fixture", scopes: ["workspaces:read"], ownerScope: "owner", userId: owner.id };
+    const args = [owner.id, repository.id, OLD_EPOCH, inventory.revision] as const;
+    const call = (signal?: AbortSignal) => internals.relayAuthenticatedRequestTo(
+      new Request("https://edge.example/mcp", { method: "POST", ...(signal ? { signal } : {}) }),
+      JSON.stringify(toolCall("git_commit_paths", { workspaceId: material.workspaceId })), principal, socket, version);
+    const firstSent = new Promise<{ requestId: string }>(resolve => { sent = resolve; });
+    const first = call();
+    const relay = await firstSent;
+    expect(await store.acquireReceiptAdmission(...args)).toBe(false);
+    session.webSocketMessage(socket as never, JSON.stringify({ type: "http-response", protocolVersion: version, requestId: relay.requestId,
+      status: 200, body: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { structuredContent: {} } }) }));
+    expect((await first).status).toBe(200);
+    await Promise.all(waited);
+    expect(await store.acquireReceiptAdmission(...args)).toBe(true);
+    expect(await errorText(await call())).toMatch(/^SOURCE_CONTROL_RECONCILIATION_REQUIRED:/u);
+    expect(socket.send).toHaveBeenCalledTimes(1);
+    expect(await store.cancelReceiptAdmission(...args)).toBe(true);
+    const controller = new AbortController();
+    const secondSent = new Promise<{ requestId: string }>(resolve => { sent = resolve; });
+    const second = call(controller.signal);
+    const cancelled = await secondSent;
+    controller.abort();
+    expect((await second).status).toBe(499);
+    const resumed = new EdgeAccountStore(storage);
+    const newArgs = [owner.id, repository.id, NEW_EPOCH, inventory.revision] as const;
+    expect(await resumed.acquireReceiptAdmission(...newArgs)).toBe(false);
+    const recovered = await createSession(storage);
+    (recovered as unknown as typeof internals).ctx.waitUntil = work => { waited.push(work); };
+    const otherSocket = { ...socket, deserializeAttachment: () => ({ ...attachment, receiptConnectionId: NEW_EPOCH }) };
+    const respond = (target: typeof socket, id: number, status = 200) => recovered.webSocketMessage(target as never,
+      JSON.stringify({ type: "http-response", protocolVersion: version, requestId: cancelled.requestId, status,
+        body: JSON.stringify({ jsonrpc: "2.0", id, result: { structuredContent: {} } }) }));
+    respond(otherSocket, 1);
+    respond(socket, 2);
+    respond(socket, 1, 504);
+    await Promise.all(waited);
+    await Promise.all(waited);
+    expect(await resumed.acquireReceiptAdmission(...newArgs)).toBe(false);
+    respond(socket, 1);
+    await Promise.all(waited);
+    await Promise.all(waited);
+    expect(await resumed.acquireReceiptAdmission(...newArgs)).toBe(true);
+    expect(socket.send.mock.calls.map(([raw]) => {
+      const message = JSON.parse(raw);
+      return [message.type, message.requestId];
+    })).toEqual([["http-request", relay.requestId], ["http-request", cancelled.requestId], ["http-cancel", cancelled.requestId]]);
+  });
+});
 
 describe("McpSession workspace governance catalog transition", () => {
   it("reads local governance only under the active build and refuses an in-flight rollback", async () => {

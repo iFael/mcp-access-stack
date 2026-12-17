@@ -22,6 +22,7 @@ import type { CredentialHandoff } from "@vs-code-gpt/local-agent";
 import { credentialHandoffHandler, requireCredentialInputPrincipal } from "./http/credential-handoff.js";
 import { CREDENTIAL_SERVICE_MAX_WIRE } from "@mcp-access-stack/edge-protocol";
 import { COMPANION_RECEIPT_ORIGIN_SCOPE, COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL } from "@mcp-access-stack/edge-protocol/receipt-origin";
+import { RECEIPT_FENCE_PROBE_SCOPE, INTERNAL_RECEIPT_FENCE_PROBE_TOOL, RECEIPT_SNAPSHOT_PAGE_SCOPE, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL } from "@mcp-access-stack/edge-protocol/receipt-fence";
 import type { CentralMemoryStore } from "./memory/central-memory.js";
 import { BrowserWorkerClient } from "./browser/client.js";
 import { createLogger } from "./logger.js";
@@ -294,6 +295,30 @@ export function createGatewayApplication(
       response.status(403).json({ error: "receipt_origin_scope_forbidden" });
       return;
     }
+    const hasReceiptFenceScope = request.auth?.scopes.includes(RECEIPT_FENCE_PROBE_SCOPE) === true;
+    const internalReceiptFence = hasReceiptFenceScope && typeof authenticatedUserId === "string" &&
+      request.auth?.token === "edge-trusted" &&
+      request.auth.extra?.ownerScope === "owner" &&
+      request.auth.extra.subject === "receipt-fence:" + authenticatedUserId &&
+      request.auth.scopes.length === 1;
+    if (hasReceiptFenceScope && (!internalReceiptFence || request.body?.method !== "tools/call" ||
+        request.body?.params?.name !== INTERNAL_RECEIPT_FENCE_PROBE_TOOL)) {
+      releasePendingRegistrations();
+      requestAbort.release();
+      response.status(403).json({ error: "receipt_fence_scope_forbidden" });
+      return;
+    }
+    const hasSnapshotScope = request.auth?.scopes.includes(RECEIPT_SNAPSHOT_PAGE_SCOPE) === true;
+    const internalReceiptSnapshot = hasSnapshotScope && typeof authenticatedUserId === "string" &&
+      request.auth?.token === "edge-trusted" && request.auth.extra?.ownerScope === "owner" &&
+      request.auth.extra.subject === "receipt-snapshot:" + authenticatedUserId && request.auth.scopes.length === 1;
+    if (hasSnapshotScope && (!internalReceiptSnapshot || request.body?.method !== "tools/call" ||
+        request.body?.params?.name !== INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL)) {
+      releasePendingRegistrations();
+      requestAbort.release();
+      response.status(403).json({ error: "receipt_snapshot_scope_forbidden" });
+      return;
+    }
     const operationContextFactory = createGatewayOperationContextFactory({
       registry: operationRegistry,
       principalKey,
@@ -335,6 +360,10 @@ export function createGatewayApplication(
       ...(typeof authenticatedUserId === "string" ? { memoryUserId:authenticatedUserId } : {}),
       ...(internalReceiptOrigin && typeof authenticatedUserId === "string"
         ? { internalReceiptOriginUserId: authenticatedUserId } : {}),
+      ...(internalReceiptFence && typeof authenticatedUserId === "string"
+        ? { internalReceiptFenceUserId: authenticatedUserId } : {}),
+      ...(internalReceiptSnapshot && typeof authenticatedUserId === "string"
+        ? { internalReceiptSnapshotUserId: authenticatedUserId } : {}),
       ...(dependencies.policyAdmin === undefined ? {} : { policyAdmin: dependencies.policyAdmin }),
       ...(dependencies.worktreePolicyAdmin === undefined ? {} : { worktreePolicyAdmin: dependencies.worktreePolicyAdmin }),
       ...(dependencies.dependencyInstallPolicyAdmin === undefined ? {} : { dependencyInstallPolicyAdmin: dependencies.dependencyInstallPolicyAdmin }),

@@ -236,6 +236,111 @@ describe("FileMutationReceiptStore", () => {
     expect(await store.legacyOriginProbe(repository)).toEqual({ state: "no_eligible_receipt" });
   });
 
+  it("reads the entire explicitly bound historical identity without rewriting any receipt", async () => {
+    initializeGitRepository(workspaceRoot);
+    const historicalId = "old-private-workspace";
+    const repository = "fixture-owner/fixture-repository";
+    const historical = storeFor(historicalId, undefined, false);
+    const reserved = identity({ workspaceId: historicalId, idempotencyKey: "old-reserved",
+      targetResource: "git:" + historicalId + ":." });
+    const uncertain = identity({ workspaceId: historicalId, idempotencyKey: "old-uncertain",
+      operation: "github_create_pull_request", targetResource: "github:" + repository + ":pulls:feature->main" });
+    const completed = identity({ ...reserved, idempotencyKey: "old-completed" });
+    await historical.reserve(reserved);
+    await historical.reserve(uncertain);
+    await historical.markExecuting(uncertain);
+    await historical.markReconciliationRequired(uncertain);
+    await historical.reserve(completed);
+    await historical.markExecuting(completed);
+    await historical.markCompleted(completed, { ok: true });
+    const before = await Promise.all((await readdir(legacyDirectory())).sort().map(async name => ({
+      name, content: await readFile(path.join(legacyDirectory(), name)),
+    })));
+    const approval = { workspaceDigest: createHash("sha256").update(JSON.stringify(["receipt-origin-workspace-v1", historicalId])).digest("hex"),
+      canonicalRepository: repository };
+    const current = storeFor();
+    expect(await current.inventory()).toMatchObject({ state: "blocked", diagnostic: "identity_mismatch" });
+    const inventory = await current.inspectHistoricalLegacyInventory(approval);
+    expect(inventory).toMatchObject({ state: "ready", layout: "legacy", count: 3,
+      counts: { reserved: 1, executing: 0, completed: 1, reconciliation_required: 1 } });
+    if (inventory.state !== "ready") throw new Error("Missing fixture inventory");
+    const snapshot = await current.snapshotForHistoricalLegacyRehearsal(approval, inventory.digest);
+    expect(snapshot.workspaceId).toBe(historicalId);
+    expect(snapshot.files).toEqual(before);
+    expect(snapshot.layout).toBe("legacy");
+    await expect(current.snapshotForMigration(inventory.digest)).rejects.toThrow();
+    await expect(current.fencedSnapshotForMigration(inventory.digest)).rejects.toThrow();
+    await expect(current.snapshotForHistoricalLegacyRehearsal(approval, "0".repeat(64))).rejects.toThrow();
+    expect(await current.inspectHistoricalLegacyInventory({ ...approval, workspaceDigest: "0".repeat(64) })).toMatchObject({ state: "blocked" });
+    expect(await current.inspectHistoricalLegacyInventory({ ...approval, canonicalRepository: "other/repo" })).toMatchObject({ state: "blocked" });
+    expect(await Promise.all((await readdir(legacyDirectory())).sort().map(async name => ({
+      name, content: await readFile(path.join(legacyDirectory(), name)),
+    })))).toEqual(before);
+    expect(await current.inventory()).toMatchObject({ state: "blocked", diagnostic: "identity_mismatch" });
+  });
+
+  it("refuses a mixed historical identity or bad filename even if an initial receipt matches", async () => {
+    initializeGitRepository(workspaceRoot);
+    const historicalId = "old-private-workspace";
+    const historical = storeFor(historicalId, undefined, false);
+    const prior = identity({ workspaceId: historicalId });
+    await historical.reserve(prior);
+    const approval = { workspaceDigest: createHash("sha256").update(JSON.stringify(["receipt-origin-workspace-v1", historicalId])).digest("hex"),
+      canonicalRepository: "fixture-owner/fixture-repository" };
+    const current = storeFor();
+    const before = await current.inspectHistoricalLegacyInventory(approval);
+    if (before.state !== "ready") throw new Error("Missing fixture inventory");
+    const otherKey = "other-identity";
+    const other = storeFor("another-old-id", undefined, false);
+    await other.reserve(identity({ workspaceId: "another-old-id", idempotencyKey: otherKey }));
+    expect(await current.inspectHistoricalLegacyInventory(approval)).toMatchObject({ state: "blocked", diagnostic: "identity_mismatch" });
+    await expect(current.snapshotForHistoricalLegacyRehearsal(approval, before.digest)).rejects.toThrow();
+    const segregated = await current.inspectUnattributedLegacyInventory();
+    if (segregated.state !== "unattributed") throw new Error("Missing segregated inventory");
+    expect(segregated.count).toBe(2);
+    const snapshot = await current.snapshotForUnattributedLegacyRehearsal(segregated.digest);
+    expect(snapshot.layout).toBe("unattributed-legacy");
+    expect(snapshot).not.toHaveProperty("workspaceId");
+    for (const file of snapshot.files) expect(file.content).toEqual(await readFile(path.join(legacyDirectory(), file.name)));
+    expect(await current.inventory()).toMatchObject({ state: "blocked", diagnostic: "identity_mismatch" });
+    await expect(current.snapshotForUnattributedLegacyRehearsal(before.digest)).rejects.toThrow();
+    const anotherName = createHash("sha256").update(otherKey).digest("hex") + ".json";
+    await rename(path.join(legacyDirectory(), anotherName), path.join(legacyDirectory(), "f".repeat(64) + ".json"));
+    expect(await current.inspectUnattributedLegacyInventory()).toMatchObject({ state: "blocked", diagnostic: "identity_mismatch" });
+    expect(await current.inspectHistoricalLegacyInventory(approval)).toMatchObject({ state: "blocked", diagnostic: "identity_mismatch" });
+  });
+
+  it("refuses an explicitly foreign Git workspace target under an otherwise approved historical identity", async () => {
+    initializeGitRepository(workspaceRoot);
+    const historicalId = "old-private-workspace";
+    await storeFor(historicalId, undefined, false).reserve(identity({ workspaceId: historicalId, targetResource: "git:foreign-workspace:." }));
+    const approval = { workspaceDigest: createHash("sha256").update(JSON.stringify(["receipt-origin-workspace-v1", historicalId])).digest("hex"),
+      canonicalRepository: "fixture-owner/fixture-repository" };
+    expect(await storeFor().inspectHistoricalLegacyInventory(approval)).toMatchObject({ state: "blocked", diagnostic: "identity_mismatch" });
+  });
+
+  it("keeps executing and changed historical receipts ineligible for rehearsal", async () => {
+    initializeGitRepository(workspaceRoot);
+    const historicalId = "old-private-workspace";
+    const historical = storeFor(historicalId, undefined, false);
+    const pending = identity({ workspaceId: historicalId });
+    await historical.reserve(pending);
+    const approval = { workspaceDigest: createHash("sha256").update(JSON.stringify(["receipt-origin-workspace-v1", historicalId])).digest("hex"),
+      canonicalRepository: "fixture-owner/fixture-repository" };
+    const current = storeFor();
+    const initial = await current.inspectHistoricalLegacyInventory(approval);
+    if (initial.state !== "ready") throw new Error("Missing fixture inventory");
+    await historical.markExecuting(pending);
+    const now = await current.inspectHistoricalLegacyInventory(approval);
+    if (now.state !== "ready") throw new Error("Missing fixture inventory");
+    expect(now.counts.executing).toBe(1);
+    await expect(current.snapshotForHistoricalLegacyRehearsal(approval, initial.digest)).rejects.toThrow();
+    await expect(current.snapshotForHistoricalLegacyRehearsal(approval, now.digest)).rejects.toThrow();
+    const segregated = await current.inspectUnattributedLegacyInventory();
+    if (segregated.state !== "unattributed") throw new Error("Missing segregated inventory");
+    await expect(current.snapshotForUnattributedLegacyRehearsal(segregated.digest)).rejects.toThrow();
+  });
+
   it("persists receipts outside the worktree and reloads completed replay", async () => {
     const store = storeFor();
     const expected = identity();

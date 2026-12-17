@@ -1,6 +1,7 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { MCP_FULL_TOOL_CATALOG_NAMES } from "@vs-code-gpt/shared";
 import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, COMPANION_RECEIPT_ORIGIN_SCOPE } from "@mcp-access-stack/edge-protocol/receipt-origin";
+import { INTERNAL_RECEIPT_FENCE_PROBE_TOOL, RECEIPT_FENCE_PROBE_SCOPE, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL, RECEIPT_SNAPSHOT_PAGE_SCOPE } from "@mcp-access-stack/edge-protocol/receipt-fence";
 import { createGatewayApplication } from "../../../src/app.js";
 import type { GatewayConfig } from "../../../src/config.js";
 import {
@@ -148,6 +149,72 @@ describe("embedded gateway HTTP surface", () => {
       await gateway.close();
       await http.close();
     }
+  });
+
+  it("restricts fence proofs to a single dedicated owner relay scope", async () => {
+    const deps = makeEdgeGatewayDependencies();
+    const input = { workspaceId: "fixture", materializationPath: "/fixture", canonicalRepository: "owner/repo", digest: "a".repeat(64) };
+    const proof = { state: "verified" as const, workspaceId: input.workspaceId, canonicalRepository: input.canonicalRepository, digest: input.digest, count: 3 };
+    const probe = jest.fn(async () => proof);
+    const gateway = createGatewayApplication(makeGatewayConfig(), {
+      ...deps,
+      workspaceExecutor: Object.assign(deps.workspaceExecutor!, { gitReceiptFenceProbe: probe }),
+    });
+    const http = await listen(gateway.app);
+    try {
+      const request = { jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: INTERNAL_RECEIPT_FENCE_PROBE_TOOL, arguments: input } };
+      const userId = "usr_11111111-1111-4111-8111-111111111111";
+      const principal = { subject: "receipt-fence:" + userId, scopes: [RECEIPT_FENCE_PROBE_SCOPE],
+        ownerScope: "owner" as const, userId };
+      const ordinary = await postMcp(http.url, request, edgeHeaders());
+      const body = await ordinary.json() as { result?: { isError?: boolean }; error?: unknown };
+      expect(Boolean(body.result?.isError || body.error)).toBe(true);
+      const wrongSubject = await postMcp(http.url, request, edgeHeaders({ ...principal, subject: userId }));
+      expect(wrongSubject.status).toBe(403);
+      const extraScope = await postMcp(http.url, request, edgeHeaders({ ...principal, scopes: [...principal.scopes, "workspaces:read"] }));
+      expect(extraScope.status).toBe(403);
+      const wrongOperation = await postMcp(http.url, toolsListRequest(), edgeHeaders(principal));
+      expect(wrongOperation.status).toBe(403);
+      expect(probe).not.toHaveBeenCalled();
+      const result = await postMcp(http.url, request, edgeHeaders(principal));
+      expect(await result.json()).toMatchObject({ result: { structuredContent: proof } });
+      expect(probe).toHaveBeenCalledWith(input, expect.objectContaining({ ownerScope: "user:" + userId }));
+      probe.mockResolvedValueOnce({ ...proof, digest: "b".repeat(64) });
+      const mismatch = await postMcp(http.url, request, edgeHeaders(principal));
+      expect(await mismatch.json()).toMatchObject({ result: { structuredContent: { state: "unavailable" } } });
+    } finally {
+      await gateway.close();
+      await http.close();
+    }
+  });
+
+  it("keeps encrypted snapshot reads out of ordinary and fence credentials", async () => {
+    const deps = makeEdgeGatewayDependencies();
+    const probe = jest.fn(async () => ({ state: "unavailable" as const }));
+    const gateway = createGatewayApplication(makeGatewayConfig(), { ...deps,
+      workspaceExecutor: Object.assign(deps.workspaceExecutor!, { receiptSnapshotPage: probe }) });
+    const http = await listen(gateway.app);
+    try {
+      const userId = "usr_11111111-1111-4111-8111-111111111111";
+      const principal = { subject: "receipt-snapshot:" + userId, scopes: [RECEIPT_SNAPSHOT_PAGE_SCOPE], ownerScope: "owner" as const, userId };
+      const args = { operationId: "11111111-1111-4111-8111-111111111111", repositoryId: "repo_fixture", materializationId: "mat_fixture",
+        inventoryRevision: "a".repeat(64), workspaceId: "fixture", materializationPath: "/fixture", canonicalRepository: "owner/repo",
+        digest: "b".repeat(64), layout: "external", offset: 0, recipientKey: "YWJj" };
+      const request = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL, arguments: args } };
+      const ordinary = await postMcp(http.url, request, edgeHeaders());
+      const body = await ordinary.json() as { result?: { isError?: boolean }; error?: unknown };
+      expect(Boolean(body.result?.isError || body.error)).toBe(true);
+      for (const actor of [{ ...principal, subject: userId }, { ...principal, scopes: [...principal.scopes, "workspaces:read"] },
+        { ...principal, subject: "receipt-fence:" + userId, scopes: [RECEIPT_FENCE_PROBE_SCOPE] }]) {
+        expect((await postMcp(http.url, request, edgeHeaders(actor))).status).toBe(403);
+      }
+      expect((await postMcp(http.url, toolsListRequest(), edgeHeaders(principal))).status).toBe(403);
+      expect(probe).not.toHaveBeenCalled();
+      const allowed = await postMcp(http.url, request, edgeHeaders(principal));
+      expect(await allowed.json()).toMatchObject({ result: { structuredContent: { state: "unavailable" } } });
+      expect(probe).toHaveBeenCalledTimes(1);
+    } finally { await gateway.close(); await http.close(); }
   });
 
   it("limits repeated MCP requests per ip", async () => {

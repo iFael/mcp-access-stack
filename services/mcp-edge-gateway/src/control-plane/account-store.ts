@@ -1,4 +1,6 @@
 import { receiptOriginRepositoryMatches } from "./cloud-audit-store.js";
+import { receiptDispatchReplyId, receiptDispatchRpcDigest } from "./receipt-fence-proof.js";
+import { MAX_EDGE_RESPONSE_BODY_BYTES } from "../protocol.js";
 
 export interface AccountStorage {
   get<T>(key: string): Promise<T | undefined>;
@@ -85,13 +87,263 @@ export type MaterializationUpsertInput = Omit<
   "version" | "id" | "userId" | "deviceId" | "runtimeId" | "updatedAt"
 > & { id?: string };
 
+/** A durable inventory admission hold, not a proof of host quiescence. */
+type ReceiptAdmissionHold = {
+  version: 1; ownerUserId: string; repositoryId: string; operationId: string;
+  inventoryRevision: string; phase: "held" | "activation_started";
+  bindings: { hostId: string; workspaceId: string; path: string; platform: StoredDevice["platform"] }[];
+};
+const RECEIPT_ADMISSION_SHA = /^[a-f0-9]{64}$/u;
+const RECEIPT_ADMISSION_OPERATION = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
+const receiptAdmissionKey = (userId: string) => "account:receipt-admission:v1:" + userId;
+const cancelledReceiptAdmissionKey = (userId: string, operationId: string) => "account:receipt-admission-cancelled:v1:" + userId + ":" + operationId;
+// A relay ticket survives Durable Object reconstruction and is never expired on
+// timeout/disconnect. Scope is resolved from the registered actual host, not
+// from a caller-supplied repository label.
+type ReceiptDispatchScope = { userId: string; repositoryId: string; hostId: string; workspaceId: string; path: string; platform: StoredDevice["platform"] };
+export type ReceiptDispatchBinding = { connectionId: string; rpcIdSha: string };
+type ReceiptDispatch = { requestId: string; scope: ReceiptDispatchScope | null; binding?: ReceiptDispatchBinding };
+function validReceiptDispatchBinding(value: unknown): value is ReceiptDispatchBinding {
+  return isRecord(value) && Object.keys(value).sort().join(",")==="connectionId,rpcIdSha" &&
+    typeof value.connectionId==="string" && RECEIPT_ADMISSION_OPERATION.test(value.connectionId) &&
+    typeof value.rpcIdSha==="string" && RECEIPT_ADMISSION_SHA.test(value.rpcIdSha);
+}
+const RECEIPT_DISPATCH_KEY = "account:receipt-dispatches:v1";
+const MAX_RECEIPT_DISPATCHES = 256;
+const MAX_RECEIPT_DISPATCH_BYTES = 96 * 1024;
 const USER_IDS_KEY = "account:user-ids:v1";
 const MAX_REPOSITORIES_PER_USER = 4096;
 const MAX_DEVICES_PER_USER = 256;
 const MAX_MATERIALIZATIONS_PER_REPOSITORY = 256;
 
 export class EdgeAccountStore {
-  constructor(private readonly storage: AccountStorage) {}
+  constructor(private readonly storage: AccountStorage, private readonly inTransaction = false) {}
+
+  private get transaction() {
+    return this.inTransaction ? null : storageTransaction(this.storage);
+  }
+
+  private async readAdmissionHold(userId: string): Promise<ReceiptAdmissionHold | undefined> {
+    const value = await this.storage.get<unknown>(receiptAdmissionKey(userId));
+    if (value === undefined) return undefined;
+    if (!isRecord(value) || value.version !== 1 || value.ownerUserId !== userId ||
+        typeof value.repositoryId !== "string" || typeof value.operationId !== "string" ||
+        !RECEIPT_ADMISSION_OPERATION.test(value.operationId) || typeof value.inventoryRevision !== "string" ||
+        !RECEIPT_ADMISSION_SHA.test(value.inventoryRevision) ||
+        (value.phase !== "held" && value.phase !== "activation_started") ||
+        !Array.isArray(value.bindings) || value.bindings.length === 0 || value.bindings.length > MAX_MATERIALIZATIONS_PER_REPOSITORY ||
+        value.bindings.some(binding => !isRecord(binding) || typeof binding.hostId !== "string" ||
+          typeof binding.workspaceId !== "string" || typeof binding.path !== "string" ||
+          !["windows", "linux", "macos"].includes(String(binding.platform)))) {
+      throw new Error("Receipt admission state is invalid.");
+    }
+    return value as ReceiptAdmissionHold;
+  }
+
+  private async assertAdmissionOpen(ownerUserId: string, repositoryId: string,
+    candidate?: { hostId: string; workspaceId: string; path: string; platform: StoredDevice["platform"] },
+  ): Promise<void> {
+    const hold = await this.readAdmissionHold(ownerUserId);
+    if (hold && (hold.repositoryId === repositoryId || (candidate &&
+        hold.bindings.some(binding => binding.hostId === candidate.hostId &&
+          (binding.workspaceId === candidate.workspaceId ||
+           materializationPathKey(binding.path, binding.platform) === materializationPathKey(candidate.path, binding.platform)))))) {
+      throw new Error("Receipt admission is held.");
+    }
+  }
+
+  private async receiptDispatches(): Promise<ReceiptDispatch[]> {
+    const value = await this.storage.get<unknown>(RECEIPT_DISPATCH_KEY);
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || value.length > MAX_RECEIPT_DISPATCHES ||
+        value.some(ticket => !isRecord(ticket) || typeof ticket.requestId !== "string" ||
+          !RECEIPT_ADMISSION_OPERATION.test(ticket.requestId) ||
+          (ticket.binding !== undefined && !validReceiptDispatchBinding(ticket.binding)) ||
+          (ticket.scope !== null && (!isRecord(ticket.scope) ||
+            ["userId","repositoryId","hostId","workspaceId","path"].some(key => !isRecord(ticket.scope) || typeof ticket.scope[key] !== "string" || !ticket.scope[key]) ||
+            !["windows","linux","macos"].includes(String(ticket.scope.platform))))) ||
+        new Set(value.map(ticket => ticket.requestId)).size !== value.length ||
+        new TextEncoder().encode(JSON.stringify(value)).byteLength > MAX_RECEIPT_DISPATCH_BYTES) throw new Error("Receipt dispatch state is invalid.");
+    return value as ReceiptDispatch[];
+  }
+
+  private async resolveReceiptDispatchScope(userId: string | undefined, hostId: string | undefined,
+    workspaceId: string | undefined): Promise<ReceiptDispatchScope | null> {
+    if (!userId || !hostId || !workspaceId) return null;
+    const ids = await this.storage.get<unknown>(userRepositoryIdsKey(userId));
+    if (!Array.isArray(ids) || ids.length > MAX_REPOSITORIES_PER_USER || new Set(ids).size !== ids.length) return null;
+    const matches: ReceiptDispatchScope[] = [];
+    for (const id of ids) {
+      if (typeof id !== "string") return null;
+      const repository = await this.storage.get<unknown>(repositoryKey(id));
+      if (!isRepository(repository) || repository.id !== id || !roleFor(repository, userId)) return null;
+      const materialIds = await this.storage.get<unknown>(repositoryMaterializationIdsKey(id));
+      if (materialIds === undefined) continue;
+      if (!Array.isArray(materialIds) || materialIds.length > MAX_MATERIALIZATIONS_PER_REPOSITORY ||
+          new Set(materialIds).size !== materialIds.length) return null;
+      for (const materialId of materialIds) {
+        if (typeof materialId !== "string") return null;
+        const item = await this.storage.get<unknown>(materializationKey(materialId));
+        if (!isMaterialization(item) || item.id !== materialId || item.repositoryId !== id) return null;
+        if ((item.deviceId ?? item.runtimeId) !== hostId || item.workspaceId !== workspaceId) continue;
+        if (item.userId !== userId || repository.ownerUserId !== userId || !item.path || item.path.length > 4096 ||
+            /[\u0000\r\n]/u.test(item.path) || !["windows","linux","macos"].includes(item.platform)) return null;
+        matches.push({ userId, repositoryId: id, hostId, workspaceId, path: item.path, platform: item.platform });
+      }
+    }
+    return matches.length === 1 ? matches[0]! : null;
+  }
+
+  /** The final relay must obtain a durable ticket before sending a receipt-
+   * writing request. Unknown/aggregate scope cannot bypass an existing hold.
+   * This drains tracked relays, not arbitrary commands or external effects. */
+  async beginReceiptDispatch(requestId: string, binding: ReceiptDispatchBinding, userId?: string, hostId?: string, workspaceId?: string): Promise<boolean> {
+    const transaction = this.transaction;
+    if (!transaction || !RECEIPT_ADMISSION_OPERATION.test(requestId) || !validReceiptDispatchBinding(binding)) return false;
+    const exactBinding={...binding};
+    return transaction(async storage => {
+      const accounts = new EdgeAccountStore(storage, true);
+      const tickets = await accounts.receiptDispatches();
+      if (tickets.length >= MAX_RECEIPT_DISPATCHES || tickets.some(ticket => ticket.requestId === requestId)) return false;
+      const scope = await accounts.resolveReceiptDispatchScope(userId, hostId, workspaceId);
+      const owners = await storage.get<unknown>(USER_IDS_KEY);
+      if (owners !== undefined && (!Array.isArray(owners) || owners.some(id => typeof id !== "string") ||
+          new Set(owners).size !== owners.length)) return false;
+      const knownOwners = new Set((owners ?? []) as string[]);
+      if (userId) knownOwners.add(userId);
+      for (const owner of knownOwners) {
+        const hold = await accounts.readAdmissionHold(owner);
+        if (hold && receiptDispatchOverlaps(scope, hold.repositoryId, hold.bindings)) return false;
+      }
+      const next = [...tickets, { requestId, scope, binding: exactBinding }];
+      if (new TextEncoder().encode(JSON.stringify(next)).byteLength > MAX_RECEIPT_DISPATCH_BYTES) return false;
+      await storage.put(RECEIPT_DISPATCH_KEY, next);
+      return true;
+    });
+  }
+
+  /** Only the relay before any send attempt can use this path. */
+  async finishUnsentReceiptDispatch(requestId: string, binding: ReceiptDispatchBinding): Promise<boolean> {
+    return this.finishBoundReceiptDispatch(requestId,binding);
+  }
+
+  /** Terminal relay response on the ORIGINAL authenticated socket, including a
+   * late response after timeout or DO reconstruction. This does not establish
+   * external effect quiescence. Legacy unbound tickets remain blocking. */
+  async reconcileReceiptDispatchReply(requestId: string, connectionId: string, status: number, body: string): Promise<boolean> {
+    if (!RECEIPT_ADMISSION_OPERATION.test(connectionId) ||
+        new TextEncoder().encode(body).byteLength > MAX_EDGE_RESPONSE_BODY_BYTES) return false;
+    const rpcId=receiptDispatchReplyId(status,body);
+    if (rpcId===undefined) return false;
+    return this.finishBoundReceiptDispatch(requestId,{connectionId,rpcIdSha:await receiptDispatchRpcDigest(rpcId)});
+  }
+
+  private async finishBoundReceiptDispatch(requestId: string, binding: ReceiptDispatchBinding): Promise<boolean> {
+    const transaction = this.transaction;
+    if (!transaction || !RECEIPT_ADMISSION_OPERATION.test(requestId) || !validReceiptDispatchBinding(binding)) return false;
+    const exactBinding={...binding};
+    return transaction(async storage => {
+      const tickets = await new EdgeAccountStore(storage, true).receiptDispatches();
+      const ticket=tickets.find(item=>item.requestId===requestId);
+      if (!ticket?.binding || ticket.binding.connectionId!==exactBinding.connectionId ||
+          ticket.binding.rpcIdSha!==exactBinding.rpcIdSha) return false;
+      await storage.put(RECEIPT_DISPATCH_KEY, tickets.filter(item => item.requestId !== requestId));
+      return true;
+    });
+  }
+
+  private async receiptDispatchesQuiescent(repositoryId: string, bindings: ReceiptAdmissionHold["bindings"]): Promise<boolean> {
+    for (const ticket of await this.receiptDispatches()) {
+      if (receiptDispatchOverlaps(ticket.scope, repositoryId, bindings)) return false;
+      // The disjoint registration must still be the same: relocation cannot
+      // erase an in-flight writer. Check again before proof and activation.
+      const scope = ticket.scope!;
+      const current = await this.resolveReceiptDispatchScope(scope.userId, scope.hostId, scope.workspaceId);
+      if (JSON.stringify(current) !== JSON.stringify(scope)) return false;
+    }
+    return true;
+  }
+
+  /** Compare and acquire in the same durable transaction as the strict inventory.
+   * Private authority only. A successful hold does not authorize migration. */
+  async acquireReceiptAdmission(userId: string, repositoryId: string, operationId: string, inventoryRevision: string): Promise<boolean> {
+    const transaction = this.transaction;
+    if (!transaction || !RECEIPT_ADMISSION_OPERATION.test(operationId) || !RECEIPT_ADMISSION_SHA.test(inventoryRevision)) return false;
+    return transaction(async storage => {
+      const accounts = new EdgeAccountStore(storage, true);
+      if (await storage.get<unknown>(cancelledReceiptAdmissionKey(userId, operationId)) !== undefined) return false;
+      const existing = await accounts.readAdmissionHold(userId);
+      if (existing && (existing.repositoryId !== repositoryId || existing.operationId !== operationId ||
+          existing.inventoryRevision !== inventoryRevision || existing.phase !== "held")) return false;
+      const inventory = await accounts.readReceiptFenceInventoryDirect(userId, repositoryId);
+      if (!inventory || inventory.revision !== inventoryRevision) return false;
+      const bindings = inventory.materializations.map(item => ({ hostId: (item.deviceId ?? item.runtimeId)!,
+        workspaceId: item.workspaceId, path: item.path, platform: item.platform }));
+      if (!await accounts.receiptDispatchesQuiescent(repositoryId, bindings)) return false;
+      if (!existing) await storage.put(receiptAdmissionKey(userId), {
+        version: 1, ownerUserId: userId, repositoryId, operationId, inventoryRevision, phase: "held",
+        bindings,
+      } satisfies ReceiptAdmissionHold);
+      return true;
+    });
+  }
+
+  /** Exact read for recovery and for every source observation. Invalidated
+   * inventory does not erase the durable activation phase. */
+  async inspectReceiptAdmission(userId: string, repositoryId: string, operationId: string, inventoryRevision: string): Promise<{
+    phase: ReceiptAdmissionHold["phase"] | "cancelled";
+    inventory: { revision: string; materializations: StoredMaterialization[] } | null;
+  } | null> {
+    const transaction = this.transaction;
+    if (!transaction || !RECEIPT_ADMISSION_OPERATION.test(operationId) || !RECEIPT_ADMISSION_SHA.test(inventoryRevision)) return null;
+    return transaction(async storage => {
+      const accounts = new EdgeAccountStore(storage, true);
+      const hold = await accounts.readAdmissionHold(userId);
+      if (!hold || hold.repositoryId !== repositoryId || hold.operationId !== operationId ||
+          hold.inventoryRevision !== inventoryRevision) {
+        const cancelled = await storage.get<unknown>(cancelledReceiptAdmissionKey(userId, operationId));
+        return isRecord(cancelled) && cancelled.repositoryId === repositoryId && cancelled.inventoryRevision === inventoryRevision
+          ? { phase: "cancelled", inventory: null } : null;
+      }
+      const inventory = await accounts.readReceiptFenceInventoryDirect(userId, repositoryId);
+      const drained = await accounts.receiptDispatchesQuiescent(repositoryId, hold.bindings);
+      return { phase: hold.phase, inventory: drained && inventory?.revision === inventoryRevision ? inventory : null };
+    });
+  }
+
+  /** Commit the intention BEFORE an external activation CAS; never unlock an
+   * unknown outcome. Security revocation remains possible and invalidates
+   * subsequent inventory verification. No public activation is wired here. */
+  async beginReceiptAdmissionActivation(userId: string, repositoryId: string, operationId: string, inventoryRevision: string): Promise<boolean> {
+    const transaction = this.transaction;
+    if (!transaction) return false;
+    return transaction(async storage => {
+      const accounts = new EdgeAccountStore(storage, true);
+      const hold = await accounts.readAdmissionHold(userId);
+      if (!hold || hold.repositoryId !== repositoryId || hold.operationId !== operationId ||
+          hold.inventoryRevision !== inventoryRevision || hold.phase !== "held") return false;
+      const inventory = await accounts.readReceiptFenceInventoryDirect(userId, repositoryId);
+      if (!inventory || inventory.revision !== inventoryRevision) return false;
+      if (!await accounts.receiptDispatchesQuiescent(repositoryId, hold.bindings)) return false;
+      await storage.put(receiptAdmissionKey(userId), { ...hold, phase: "activation_started" } satisfies ReceiptAdmissionHold);
+      return true;
+    });
+  }
+
+  /** Only a hold that has never started activation can be cancelled. No expiry,
+   * automatic unlock, or success/uncertainty reconciliation is implied. */
+  async cancelReceiptAdmission(userId: string, repositoryId: string, operationId: string, inventoryRevision: string): Promise<boolean> {
+    const transaction = this.transaction;
+    if (!transaction) return false;
+    return transaction(async storage => {
+      const accounts = new EdgeAccountStore(storage, true);
+      const hold = await accounts.readAdmissionHold(userId);
+      if (!hold || hold.repositoryId !== repositoryId || hold.operationId !== operationId ||
+          hold.inventoryRevision !== inventoryRevision || hold.phase !== "held") return false;
+      await storage.put(cancelledReceiptAdmissionKey(userId, operationId), { repositoryId, inventoryRevision });
+      return storage.delete(receiptAdmissionKey(userId));
+    });
+  }
 
   async countUsers(): Promise<number> {
     return (await this.storage.get<string[]>(USER_IDS_KEY))?.length ?? 0;
@@ -193,6 +445,7 @@ export class EdgeAccountStore {
       throw new Error("Target user name already belongs to another identity.");
     }
 
+    if (await this.readAdmissionHold(input.fromUserId)) throw new Error("Receipt admission is held.");
     const repositoryIds = (await this.storage.get<string[]>(userRepositoryIdsKey(input.fromUserId))) ?? [];
     const repositories: StoredRepository[] = [];
     const materializations: StoredMaterialization[] = [];
@@ -319,6 +572,10 @@ export class EdgeAccountStore {
   }
 
   async createRepository(userId: string, name: string, remoteUrls: string[] = []): Promise<StoredRepository> {
+    const transaction = this.transaction;
+    if (transaction) return transaction(storage => new EdgeAccountStore(storage, true).createRepository(userId, name, remoteUrls));
+    if (remoteUrls.some(url => receiptOriginRepositoryMatches([url], "ifael/mcp-access-stack")) &&
+        await this.readAdmissionHold(userId)) throw new Error("Receipt admission is held.");
     if (!(await this.getUser(userId))) throw new Error("User identity is unavailable.");
     const normalizedName = normalizeRepositoryName(name);
     if (!normalizedName) throw new Error("Repository name is invalid.");
@@ -374,7 +631,10 @@ export class EdgeAccountStore {
         throw new Error("A repository with this name already exists.");
       }
       const after = { ...before, name: targetName, normalizedName, updatedAt: new Date().toISOString() };
-      if (!dryRun && after.name !== before.name) await storage.put(repositoryKey(repositoryId), after);
+      if (!dryRun && after.name !== before.name) {
+        await store.assertAdmissionOpen(before.ownerUserId, repositoryId);
+        await storage.put(repositoryKey(repositoryId), after);
+      }
       return { before, after };
     };
     if (dryRun) return apply(this.storage);
@@ -409,8 +669,11 @@ export class EdgeAccountStore {
     userId: string,
     repositoryId: string,
   ): Promise<boolean> {
+    const transaction = this.transaction;
+    if (transaction) return transaction(storage => new EdgeAccountStore(storage, true).deleteOwnedRepositoryIfUnmaterialized(userId, repositoryId));
     const access = await this.getRepositoryForUser(userId, repositoryId);
     if (!access || access.role !== "owner" || access.repository.ownerUserId !== userId) return false;
+    await this.assertAdmissionOpen(userId, repositoryId);
 
     const materializationIds =
       (await this.storage.get<string[]>(repositoryMaterializationIdsKey(repositoryId))) ?? [];
@@ -428,6 +691,8 @@ export class EdgeAccountStore {
     userId: string,
     input: { deviceId?: string; displayName: string; platform: StoredDevice["platform"] },
   ): Promise<StoredDevice> {
+    const transaction = this.transaction;
+    if (transaction) return transaction(storage => new EdgeAccountStore(storage, true).registerDevice(userId, input));
     if (!(await this.getUser(userId))) throw new Error("User identity is unavailable.");
     const displayName = input.displayName.trim();
     if (!displayName || displayName.length > 200) throw new Error("Device name is invalid.");
@@ -435,6 +700,9 @@ export class EdgeAccountStore {
       const existing = await this.storage.get<StoredDevice>(deviceKey(input.deviceId));
       if (!isDevice(existing) || existing.userId !== userId || existing.revokedAt) {
         throw new Error("Device is not authorized.");
+      }
+      if (existing.platform !== input.platform && (await this.readAdmissionHold(userId))?.bindings.some(binding => binding.hostId === existing.id)) {
+        throw new Error("Receipt admission is held.");
       }
       const updated: StoredDevice = {
         ...existing,
@@ -463,6 +731,8 @@ export class EdgeAccountStore {
   }
 
   async touchDevice(userId: string, deviceId: string): Promise<StoredDevice | null> {
+    const transaction = this.transaction;
+    if (transaction) return transaction(storage => new EdgeAccountStore(storage, true).touchDevice(userId, deviceId));
     const device = await this.storage.get<StoredDevice>(deviceKey(deviceId));
     if (!isDevice(device) || device.userId !== userId || device.revokedAt) return null;
     const updated = { ...device, lastSeenAt: new Date().toISOString() };
@@ -491,6 +761,8 @@ export class EdgeAccountStore {
   }
 
   async revokeDevice(userId: string, deviceId: string): Promise<StoredDevice | null> {
+    const transaction = this.transaction;
+    if (transaction) return transaction(storage => new EdgeAccountStore(storage, true).revokeDevice(userId, deviceId));
     const device = await this.storage.get<StoredDevice>(deviceKey(deviceId));
     if (!isDevice(device) || device.userId !== userId) return null;
     const revoked: StoredDevice = { ...device, revokedAt: device.revokedAt ?? new Date().toISOString() };
@@ -503,8 +775,11 @@ export class EdgeAccountStore {
     deviceId: string,
     input: MaterializationUpsertInput,
   ): Promise<StoredMaterialization> {
+    const transaction = this.transaction;
+    if (transaction) return transaction(storage => new EdgeAccountStore(storage, true).upsertMaterialization(userId, deviceId, input));
     const repositoryAccess = await this.getRepositoryForUser(userId, input.repositoryId);
     if (!repositoryAccess) throw new Error("Repository is not authorized for this user.");
+    await this.assertAdmissionOpen(repositoryAccess.repository.ownerUserId, input.repositoryId, { ...input, hostId: deviceId });
     const device = await this.storage.get<StoredDevice>(deviceKey(deviceId));
     if (!isDevice(device) || device.userId !== userId || device.revokedAt) throw new Error("Device is not authorized.");
 
@@ -547,8 +822,11 @@ export class EdgeAccountStore {
     runtimeId: string,
     input: MaterializationUpsertInput,
   ): Promise<StoredMaterialization> {
+    const transaction = this.transaction;
+    if (transaction) return transaction(storage => new EdgeAccountStore(storage, true).upsertRuntimeMaterialization(userId, runtimeId, input));
     const repositoryAccess = await this.getRepositoryForUser(userId, input.repositoryId);
     if (!repositoryAccess) throw new Error("Repository is not authorized for this user.");
+    await this.assertAdmissionOpen(repositoryAccess.repository.ownerUserId, input.repositoryId, { ...input, hostId: runtimeId });
     if (!/^rt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(runtimeId)) {
       throw new Error("Runtime id is invalid.");
     }
@@ -603,6 +881,8 @@ export class EdgeAccountStore {
     repositoryId: string,
     path: string,
   ): Promise<StoredMaterialization> {
+    const transaction = this.transaction;
+    if (transaction) return transaction(storage => new EdgeAccountStore(storage, true).adoptPrimaryMaterialization(userId, runtimeId, repositoryId, path));
     const workspaceId = "mcp-access-stack";
     if (!await this.primaryAdoptionRepository(userId, repositoryId) ||
         !path.startsWith("/") || path.length > 4096 || /[\u0000\r\n]/u.test(path) ||
@@ -636,11 +916,87 @@ export class EdgeAccountStore {
     return values;
   }
 
+  /** Strict owner-scoped inventory for receipt admission. A missing or invalid
+   * entry is NOT an absent writer. The revision is an observation, not a lock. */
+  async readReceiptFenceInventory(userId: string, repositoryId: string): Promise<{
+    revision: string; materializations: StoredMaterialization[];
+  } | null> {
+    const transaction = this.transaction;
+    if (!transaction) return null;
+    return transaction(storage => new EdgeAccountStore(storage, true).readReceiptFenceInventoryDirect(userId, repositoryId));
+  }
+
+  private async readReceiptFenceInventoryDirect(userId: string, repositoryId: string): Promise<{
+    revision: string; materializations: StoredMaterialization[];
+  } | null> {
+      const storage = this.storage;
+      const repository = await this.primaryAdoptionRepository(userId, repositoryId);
+      if (!repository || repository.ownerUserId !== userId) return null;
+      const repositoryIds = await storage.get<unknown>(userRepositoryIdsKey(userId));
+      if (!Array.isArray(repositoryIds) || !repositoryIds.includes(repositoryId) ||
+          repositoryIds.length > MAX_REPOSITORIES_PER_USER || new Set(repositoryIds).size !== repositoryIds.length) return null;
+      for (const id of repositoryIds) {
+        if (typeof id !== "string") return null;
+        const other = await storage.get<unknown>(repositoryKey(id));
+        if (!isRepository(other) || other.id !== id || !roleFor(other, userId)) return null;
+        if (id !== repositoryId && other.remoteUrls?.some(url => receiptOriginRepositoryMatches([url], "ifael/mcp-access-stack"))) return null;
+      }
+      const ids = await storage.get<unknown>(repositoryMaterializationIdsKey(repositoryId));
+      if (!Array.isArray(ids) || ids.length === 0 || ids.length > MAX_MATERIALIZATIONS_PER_REPOSITORY ||
+          new Set(ids).size !== ids.length) return null;
+      const materials: StoredMaterialization[] = [];
+      const bindings = new Set<string>();
+      for (const id of ids) {
+        if (typeof id !== "string" || !/^mat_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(id)) return null;
+        const item = await storage.get<unknown>(materializationKey(id));
+        if (!isMaterialization(item) || item.id !== id || item.userId !== userId ||
+            item.repositoryId !== repositoryId || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/u.test(item.workspaceId) ||
+            !item.path || item.path.length > 4096 || /[\u0000\r\n]/u.test(item.path) ||
+            !["linux", "windows", "macos"].includes(item.platform)) return null;
+        if (item.deviceId) {
+          const device = await this.getActiveDeviceForUser(userId, item.deviceId);
+          if (!device || device.platform !== item.platform) return null;
+        } else if (!item.runtimeId || !/^rt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(item.runtimeId) || item.platform !== "linux") {
+          return null;
+        }
+        const binding = JSON.stringify([item.deviceId ?? item.runtimeId, item.workspaceId]);
+        if (bindings.has(binding)) return null;
+        bindings.add(binding);
+        materials.push(item);
+      }
+      // An existing registration under another repository cannot alias a held
+      // workspace or path on the same host, even if its remote label differs.
+      for (const id of repositoryIds) {
+        if (id === repositoryId) continue;
+        const otherIds = await storage.get<unknown>(repositoryMaterializationIdsKey(id));
+        if (otherIds === undefined) continue;
+        if (!Array.isArray(otherIds) || otherIds.length > MAX_MATERIALIZATIONS_PER_REPOSITORY ||
+            new Set(otherIds).size !== otherIds.length) return null;
+        for (const otherId of otherIds) {
+          if (typeof otherId !== "string") return null;
+          const other = await storage.get<unknown>(materializationKey(otherId));
+          if (!isMaterialization(other) || other.id !== otherId || other.repositoryId !== id) return null;
+          if (materials.some(item => (item.deviceId ?? item.runtimeId) === (other.deviceId ?? other.runtimeId) &&
+              (item.workspaceId === other.workspaceId ||
+               materializationPathKey(item.path, item.platform) === materializationPathKey(other.path, item.platform)))) return null;
+        }
+      }
+      materials.sort((a,b) => a.id.localeCompare(b.id));
+      const revisionBytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([
+        "receipt-fence-inventory-v1", userId, repositoryId, repository.remoteUrls,
+        materials.map(item => [item.id, item.deviceId, item.runtimeId, item.workspaceId, item.path, item.platform, item.updatedAt]),
+      ])));
+      const revision = Array.from(new Uint8Array(revisionBytes), byte => byte.toString(16).padStart(2,"0")).join("");
+      return { revision, materializations: materials };
+  }
+
   async reconcileDeviceMaterializations(
     userId: string,
     deviceId: string,
     desired: MaterializationUpsertInput[],
   ): Promise<StoredMaterialization[]> {
+    const transaction = this.transaction;
+    if (transaction) return transaction(storage => new EdgeAccountStore(storage, true).reconcileDeviceMaterializations(userId, deviceId, desired));
     const device = await this.storage.get<StoredDevice>(deviceKey(deviceId));
     if (!isDevice(device) || device.userId !== userId || device.revokedAt) {
       throw new Error("Device is not authorized.");
@@ -689,7 +1045,11 @@ export class EdgeAccountStore {
     repositoryId: string,
     materializationId: string,
   ): Promise<boolean> {
-    if (!(await this.getRepositoryForUser(userId, repositoryId))) return false;
+    const transaction = this.transaction;
+    if (transaction) return transaction(storage => new EdgeAccountStore(storage, true).deleteMaterialization(userId, repositoryId, materializationId));
+    const access = await this.getRepositoryForUser(userId, repositoryId);
+    if (!access) return false;
+    await this.assertAdmissionOpen(access.repository.ownerUserId, repositoryId);
     const value = await this.storage.get<StoredMaterialization>(
       materializationKey(materializationId),
     );
@@ -830,6 +1190,18 @@ function assertTimestamp(value: string, label: string): void {
       Number.isNaN(Date.parse(value))) {
     throw new Error(`${label} is invalid.`);
   }
+}
+
+function receiptDispatchOverlaps(scope: ReceiptDispatchScope | null, repositoryId: string,
+  bindings: ReceiptAdmissionHold["bindings"]): boolean {
+  if (!scope || scope.repositoryId === repositoryId) return true;
+  return bindings.some(binding => {
+    if (binding.hostId !== scope.hostId) return false;
+    if (binding.workspaceId === scope.workspaceId || binding.platform !== scope.platform) return true;
+    const left = materializationPathKey(binding.path, binding.platform).replace(/\/+$/u, "");
+    const right = materializationPathKey(scope.path, binding.platform).replace(/\/+$/u, "");
+    return left === right || left.startsWith(right + "/") || right.startsWith(left + "/");
+  });
 }
 
 function materializationPathKey(value: string, platform: StoredMaterialization["platform"]): string {

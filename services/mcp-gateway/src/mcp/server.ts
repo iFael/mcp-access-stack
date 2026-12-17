@@ -1,9 +1,14 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL } from "@mcp-access-stack/edge-protocol/receipt-origin";
+import { INTERNAL_RECEIPT_FENCE_PROBE_TOOL, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL } from "@mcp-access-stack/edge-protocol/receipt-fence";
 import {
   AppError,
   gitReceiptOriginProbeInputSchema,
   gitReceiptOriginProbeResultSchema,
+  gitReceiptFenceProbeInputSchema,
+  receiptSnapshotPageInputSchema,
+  receiptSnapshotPageResultSchema,
+  gitReceiptFenceProbeResultSchema,
   MCP_AGENT_INSTRUCTIONS,
   MCP_SERVER_BASE_VERSION,
   MCP_SERVER_NAME,
@@ -57,6 +62,9 @@ export interface McpServerOptions {
   authenticatedUserId?: string | undefined;
   /** Set only by the gateway for the dedicated authenticated internal relay principal. */
   internalReceiptOriginUserId?: string | undefined;
+  /** Dedicated authenticated relay scope only. */
+  internalReceiptFenceUserId?: string | undefined;
+  internalReceiptSnapshotUserId?: string | undefined;
   auth?: McpServerAuthOptions | undefined;
   operationContextFactory?: ToolOperationContextFactory | undefined;
   /** Each tool call with the ChatGPT conversation that made it (the companion's chat wake). */
@@ -150,6 +158,47 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         if (probe) structuredContent = gitReceiptOriginProbeResultSchema.parse(probe);
       } catch { /* Do not relay local errors, paths, or receipt contents. */ }
       return { content: [{ type: "text", text: "Internal receipt origin observation." }], structuredContent };
+    });
+  }
+  if (options.internalReceiptSnapshotUserId) {
+    const userId = options.internalReceiptSnapshotUserId;
+    server.registerTool(INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL, {
+      title: "Internal encrypted receipt snapshot page",
+      description: "Private read-only page encrypted for the admission reader.",
+      inputSchema: receiptSnapshotPageInputSchema,
+      outputSchema: receiptSnapshotPageResultSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, async (input, extra) => {
+      let structuredContent = receiptSnapshotPageResultSchema.parse({ state: "unavailable" });
+      try {
+        const result = await options.workspaceExecutor.receiptSnapshotPage?.(input, {
+          ownerScope: "user:" + userId, signal: extra.signal,
+        });
+        if (result) structuredContent = receiptSnapshotPageResultSchema.parse(result);
+      } catch { /* No local error or plaintext leaves the host. */ }
+      return { content: [{ type: "text", text: "Internal encrypted receipt snapshot page." }], structuredContent };
+    });
+  }
+  if (options.internalReceiptFenceUserId) {
+    const userId = options.internalReceiptFenceUserId;
+    server.registerTool(INTERNAL_RECEIPT_FENCE_PROBE_TOOL, {
+      title: "Internal receipt fence proof",
+      description: "Private read-only verification of an existing durable fence.",
+      inputSchema: gitReceiptFenceProbeInputSchema,
+      outputSchema: gitReceiptFenceProbeResultSchema,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, async (input, extra) => {
+      let structuredContent = gitReceiptFenceProbeResultSchema.parse({ state: "unavailable" });
+      try {
+        const probe = gitReceiptFenceProbeResultSchema.parse(await options.workspaceExecutor.gitReceiptFenceProbe?.(input, {
+          ownerScope: "user:" + userId, signal: extra.signal,
+        }));
+        if (probe.state === "verified" && probe.workspaceId === input.workspaceId &&
+            probe.canonicalRepository === input.canonicalRepository.toLowerCase() && probe.digest === input.digest) {
+          structuredContent = probe;
+        }
+      } catch { /* Never relay receipt contents or sensitive local errors. */ }
+      return { content: [{ type: "text", text: "Internal receipt fence observation." }], structuredContent };
     });
   }
   if (options.companionRepositoryBinder) {

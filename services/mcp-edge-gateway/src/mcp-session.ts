@@ -39,7 +39,9 @@ import {
   selectWorkspaceRuntime,
   isOfflineDeviceWorkspace,
 } from "./control-plane/companion-routing.js";
-import { EdgeAccountStore, type StoredMaterialization } from "./control-plane/account-store.js";
+import { EdgeAccountStore, type StoredMaterialization, type ReceiptDispatchBinding } from "./control-plane/account-store.js";
+import { handleReceiptReader, RECEIPT_READER_PATH, type ReceiptReaderEnv } from "./control-plane/receipt-reader.js";
+import { verifyRegisteredReceiptFence, verifyHeldReceiptSources, readRegisteredReceiptSnapshotPage, isReceiptWriterTool, receiptDispatchRpcDigest, type ReceiptAdmissionSources, type ReceiptSnapshotPageRequest } from "./control-plane/receipt-fence-proof.js";
 import {
   browserRuntimeAffinityKey,
   readBrowserRuntimeAffinity,
@@ -150,7 +152,7 @@ function validNativeCredentialKey(value: unknown): value is NativeCredentialKey 
     typeof value.wrappedKey === "string" && /^[A-Za-z0-9+/]{512}$/u.test(value.wrappedKey);
 }
 
-export type EdgeGatewayEnv = EdgeControlPlaneEnv & {
+export type EdgeGatewayEnv = EdgeControlPlaneEnv & ReceiptReaderEnv & {
   MCP_SESSION: DurableObjectNamespace<McpSession>;
   MCP_EDGE_ENABLED?: string;
   // Remains off until the isolated synthetic consumer is qualified.
@@ -164,11 +166,13 @@ export type EdgeGatewayEnv = EdgeControlPlaneEnv & {
   MCP_CONTRACT_PREPARE_TOKEN?: string;
 };
 
+const RECEIPT_CONNECTION_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
 type ConnectorAttachment = {
   role: "connector";
   ready: boolean;
   protocolVersion: number;
   connectionGeneration?: number;
+  receiptConnectionId?: string;
   contractCompatible?: boolean;
   disconnectRecorded?: boolean;
   runtime?: ConnectorRuntimeIdentity;
@@ -184,6 +188,7 @@ type CompanionAttachment = {
   ready: boolean;
   protocolVersion: typeof COMPANION_PROTOCOL_VERSION;
   userId: string;
+  receiptConnectionId?: string;
   deviceId?: string;
   displayName?: string;
   platform?: CompanionPlatform;
@@ -198,6 +203,7 @@ type PendingRelay = {
   timeout: ReturnType<typeof setTimeout>;
   releaseAbort: () => void;
   observeResponseBytes?: (bytes: number) => void;
+  receiptDispatch?: true;
   unavailableResponse?: (() => Response) | undefined;
   connector: WebSocket;
 };
@@ -843,6 +849,31 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     this.requestEntries.set(request, performance.now());
     const url = new URL(request.url);
 
+    if (url.pathname === RECEIPT_READER_PATH) {
+      if (this.edgeEnv.MCP_EDGE_ENABLED !== "true") return jsonResponse({error:"receipt_reader_unavailable"},503);
+      const principal = async (owner: string): Promise<AuthenticatedEdgePrincipal | null> => {
+        if (await this.accountStore.countUsers() !== 1 || (await this.accountStore.getUser(owner))?.id !== owner) return null;
+        return {subject:"receipt-reader:"+owner,userId:owner,ownerScope:"owner",scopes:["workspaces:read"]};
+      };
+      return handleReceiptReader(request,this.edgeEnv,{
+        inspect: async (owner,input) => {
+          if (!await principal(owner)) return null;
+          const state = await this.accountStore.inspectReceiptAdmission(owner,input.repositoryId,input.operationId,input.inventoryRevision);
+          if (!state?.inventory) return state;
+          const entries=state.inventory.materializations;
+          return entries.length===input.sources.length && entries.every(entry=>input.sources.some(source=>source.materializationId===entry.id))
+            ? state : null;
+        },
+        verify: async (owner,input) => {
+          const actor=await principal(owner);
+          return actor ? this.verifyReceiptAdmission(request,actor,input) : null;
+        },
+        page: async (owner,input) => {
+          const actor=await principal(owner);
+          return actor ? this.readReceiptSnapshotPage(request,actor,input) : null;
+        },
+      });
+    }
     if (url.pathname === "/connector") {
       return this.handleConnectorUpgrade(request);
     }
@@ -1337,6 +1368,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         role: "connector",
         ready: true,
         protocolVersion: attachment.protocolVersion,
+        receiptConnectionId: crypto.randomUUID(),
         disconnectRecorded: false,
         contractCompatible,
         ...(runtime === undefined ? {} : { connectionGeneration: runtime.connectionGeneration }),
@@ -1374,7 +1406,15 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
 
     const pending = this.pending.get(parsed.requestId);
-    if (!pending || pending.connector !== webSocket) return;
+    if (pending && pending.connector !== webSocket) return;
+    if ((!pending || pending.receiptDispatch) && attachment.ready && attachment.receiptConnectionId &&
+        utf8ByteLength(parsed.body) <= MAX_EDGE_RESPONSE_BODY_BYTES) {
+      // A late response may arrive after cancellation or DO reconstruction.
+      // Only the persisted Edge-generated socket nonce + typed RPC ID can drain it.
+      this.ctx.waitUntil(this.accountStore.reconcileReceiptDispatchReply(parsed.requestId,attachment.receiptConnectionId,parsed.status,parsed.body)
+        .then(() => undefined, () => undefined));
+    }
+    if (!pending) return;
 
     pending.observeResponseBytes?.(utf8ByteLength(parsed.body));
     this.pending.delete(parsed.requestId);
@@ -2003,6 +2043,69 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           currentRoute.candidate.deviceId !== binding.deviceId) return unresolved();
       return safe(result);
     } catch { return unavailable(); }
+  }
+
+  /** Private read port for a previously acquired, independently approved hold. */
+  private async verifyReceiptAdmission(request: Request, principal: AuthenticatedEdgePrincipal, input: ReceiptAdmissionSources) {
+    return verifyHeldReceiptSources(principal, input, {
+      signal: request.signal,
+      readHeldInventory: async (userId, expected) => {
+        const state = await this.accountStore.inspectReceiptAdmission(userId, expected.repositoryId, expected.operationId, expected.inventoryRevision);
+        return state?.phase === "held" ? state.inventory : null;
+      },
+      observe: (source, expected) => this.verifyReceiptFence(request, principal, {
+        repositoryId: expected.repositoryId, operationId: expected.operationId, inventoryRevision: expected.inventoryRevision, ...source,
+      }),
+    });
+  }
+
+  /** Not exposed through the public MCP dispatcher. The admission authority
+   * must invoke this with its authenticated principal and approved revision. */
+  private async verifyReceiptFence(
+    request: Request,
+    principal: AuthenticatedEdgePrincipal,
+    input: { repositoryId: string; operationId: string; materializationId: string; inventoryRevision: string; digest: string },
+  ) {
+    return verifyRegisteredReceiptFence<WebSocket>(principal, input, this.receiptReadPorts(request, principal, input));
+  }
+
+  private async readReceiptSnapshotPage(request: Request, principal: AuthenticatedEdgePrincipal, input: ReceiptSnapshotPageRequest) {
+    return readRegisteredReceiptSnapshotPage<WebSocket>(principal, input, this.receiptReadPorts(request, principal, input));
+  }
+
+  private receiptReadPorts(request: Request, principal: AuthenticatedEdgePrincipal,
+    input: { repositoryId: string; operationId: string; inventoryRevision: string }) {
+    return {
+      signal: request.signal,
+      readInventory: async (userId: string, repositoryId: string) => {
+        const state = await this.accountStore.inspectReceiptAdmission(userId, repositoryId, input.operationId, input.inventoryRevision);
+        return state?.phase === "held" ? state.inventory : null;
+      },
+      selectRoute: async (userId: string, item: StoredMaterialization) => {
+        const primaryIds = await this.ensurePrimaryWorkspaceIds(request, principal);
+        if (!primaryIds) return null;
+        const selected = selectWorkspaceRuntime(this.getCompanionRouteCandidates(userId), item.workspaceId, primaryIds);
+        if (item.deviceId) {
+          if (selected.kind !== "companion" || selected.candidate.deviceId !== item.deviceId) return null;
+          const { webSocket, attachment } = selected.candidate.target;
+          if (attachment.platform !== item.platform || !(attachment.workspaces ?? [])
+            .some(workspace => workspace.workspaceId === item.workspaceId && workspace.enabled && workspace.workspaceKind === "repository")) return null;
+          return { target: webSocket, hostId: item.deviceId, platform: item.platform };
+        }
+        if (selected.kind !== "primary" || item.platform !== "linux" || !item.runtimeId ||
+            await this.ctx.storage.get<string>(PRIMARY_RUNTIME_ID_STORAGE_KEY) !== item.runtimeId) return null;
+        const socket = this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
+        const attachment = socket && this.readConnectorAttachment(socket);
+        if (!socket || !attachment?.runtime || !attachment.connectionGeneration) return null;
+        return { target: socket, hostId: item.runtimeId, platform: item.platform, generation: attachment.connectionGeneration };
+      },
+      relay: (socket: WebSocket, scopedPrincipal: AuthenticatedEdgePrincipal, body: string) => {
+        const companion = this.readCompanionAttachment(socket);
+        if (!companion && !this.readConnectorAttachment(socket)) return Promise.resolve(new Response(null, { status: 503 }));
+        return this.relayAuthenticatedRequestTo(request, body, scopedPrincipal, socket,
+          companion ? COMPANION_PROTOCOL_VERSION : EDGE_PROTOCOL_VERSION);
+      },
+    };
   }
 
   private async tryRelayCompanionMcpRequest(
@@ -4028,6 +4131,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         role: "companion",
         ready: true,
         protocolVersion: COMPANION_PROTOCOL_VERSION,
+        receiptConnectionId: crypto.randomUUID(),
         userId: attachment.userId,
         deviceId: device.id,
         displayName: device.displayName,
@@ -4045,7 +4149,15 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
 
     const pending = this.pending.get(parsed.requestId);
-    if (!pending || pending.connector !== webSocket) return;
+    if (pending && pending.connector !== webSocket) return;
+    if ((!pending || pending.receiptDispatch) && attachment.ready && attachment.receiptConnectionId &&
+        utf8ByteLength(parsed.body) <= MAX_EDGE_RESPONSE_BODY_BYTES) {
+      // A late response may arrive after cancellation or DO reconstruction.
+      // Only the persisted Edge-generated socket nonce + typed RPC ID can drain it.
+      this.ctx.waitUntil(this.accountStore.reconcileReceiptDispatchReply(parsed.requestId,attachment.receiptConnectionId,parsed.status,parsed.body)
+        .then(() => undefined, () => undefined));
+    }
+    if (!pending) return;
     pending.observeResponseBytes?.(utf8ByteLength(parsed.body));
     this.pending.delete(parsed.requestId);
     clearTimeout(pending.timeout);
@@ -4072,6 +4184,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         !("ready" in attachment) || typeof attachment.ready !== "boolean" ||
         !("protocolVersion" in attachment) || attachment.protocolVersion !== COMPANION_PROTOCOL_VERSION ||
         !("userId" in attachment) || typeof attachment.userId !== "string") return null;
+    if ("receiptConnectionId" in attachment && attachment.receiptConnectionId !== undefined &&
+        (typeof attachment.receiptConnectionId !== "string" || !RECEIPT_CONNECTION_ID.test(attachment.receiptConnectionId))) return null;
     if ("deviceId" in attachment && attachment.deviceId !== undefined && typeof attachment.deviceId !== "string") return null;
     if ("displayName" in attachment && attachment.displayName !== undefined && typeof attachment.displayName !== "string") return null;
     if ("platform" in attachment && attachment.platform !== undefined &&
@@ -4146,6 +4260,43 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
 
     const requestId = crypto.randomUUID();
+    let receiptBinding: ReceiptDispatchBinding | undefined;
+    let parsedBody: unknown;
+    try { parsedBody = JSON.parse(body); } catch { /* Other protocol requests are unchanged. */ }
+    const invocation = readMcpToolInvocation(parsedBody);
+    if (Array.isArray(parsedBody) && parsedBody.some(entry => {
+      const call = readMcpToolInvocation(entry);
+      return call && isReceiptWriterTool(call.name, call.arguments);
+    })) return jsonResponse({ error: "receipt_writer_batch_not_supported" }, 400);
+    if (invocation && isReceiptWriterTool(invocation.name, invocation.arguments)) {
+      if (invocation.id === null) return mcpToolError(parsedBody, "INVALID_ARGUMENT", "Receipt writer calls require a correlated request ID.");
+      try {
+        const companion = this.readCompanionAttachment(connector);
+        const attachment = companion ?? this.readConnectorAttachment(connector);
+        if (!attachment?.ready) return mcpToolError(parsedBody,"SOURCE_CONTROL_RECONCILIATION_REQUIRED","Receipt writer socket is not ready.");
+        // Existing hibernating sockets may predate the ticket format. Assign
+        // a nonce once on the Edge; it never comes from a remote message.
+        const connectionId = attachment.receiptConnectionId ?? crypto.randomUUID();
+        if (!attachment.receiptConnectionId) connector.serializeAttachment({...attachment,receiptConnectionId:connectionId});
+        const binding={connectionId,rpcIdSha:await receiptDispatchRpcDigest(invocation.id)};
+        const host = companion?.deviceId ?? (companion ? undefined : await this.ctx.storage.get<string>(PRIMARY_RUNTIME_ID_STORAGE_KEY));
+        const workspace = typeof invocation.arguments.workspaceId === "string" ? invocation.arguments.workspaceId : undefined;
+        if (!await this.accountStore.beginReceiptDispatch(requestId, binding, principal.userId, host, workspace)) {
+          return mcpToolError(parsedBody, "SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Receipt writer admission is held or cannot be verified.");
+        }
+        receiptBinding = binding;
+      } catch {
+        return mcpToolError(parsedBody, "SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Receipt writer admission is unavailable.");
+      }
+      const current=this.readCompanionAttachment(connector) ?? this.readConnectorAttachment(connector);
+      if (request.signal.aborted || !current?.ready || current.receiptConnectionId!==receiptBinding!.connectionId) {
+        // No send was attempted, including if registration changed while the
+        // ticket was being persisted. A send exception is NOT this case.
+        await this.accountStore.finishUnsentReceiptDispatch(requestId,receiptBinding!).catch(() => false);
+        return request.signal.aborted ? new Response(null, { status:499 }) :
+          mcpToolError(parsedBody,"SOURCE_CONTROL_RECONCILIATION_REQUIRED","Receipt writer socket changed before dispatch.");
+      }
+    }
     const rootId = latencyId(request.headers.get(BROWSER_LATENCY_ID_HEADER)) ?? requestId;
     const measured = this.recordLatency({ requestId: rootId, relayRequestId: requestId }, browserLatencyOperation(body));
     const dispatchedAt = performance.now();
@@ -4193,6 +4344,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         timeout,
         releaseAbort,
         observeResponseBytes: bytes => { responseBytes = bytes; },
+        ...(receiptBinding === undefined ? {} : { receiptDispatch: true as const }),
         connector,
         ...(unavailableResponse === undefined ? {} : { unavailableResponse }),
       });
@@ -4333,9 +4485,13 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       typeof attachment.disconnectRecorded !== "boolean"
     ) return null;
 
+    if ("receiptConnectionId" in attachment && attachment.receiptConnectionId !== undefined &&
+        (typeof attachment.receiptConnectionId !== "string" || !RECEIPT_CONNECTION_ID.test(attachment.receiptConnectionId))) return null;
     return {
       role: "connector",
       ready: attachment.ready,
+      ...("receiptConnectionId" in attachment && attachment.receiptConnectionId !== undefined
+        ? { receiptConnectionId: attachment.receiptConnectionId as string } : {}),
       protocolVersion: attachment.protocolVersion,
       ...("connectionGeneration" in attachment && attachment.connectionGeneration !== undefined
         ? { connectionGeneration: attachment.connectionGeneration as number }

@@ -22,6 +22,10 @@ import {
   gitReceiptOriginProbeResultSchema,
   type GitReceiptOriginProbeInput,
   type GitReceiptOriginProbeResult,
+  gitReceiptFenceProbeInputSchema,
+  gitReceiptFenceProbeResultSchema,
+  type GitReceiptFenceProbeInput,
+  type GitReceiptFenceProbeResult,
   getWorkspaceContextInputSchema,
   listFilesInputSchema,
   listWorkspaceRootsInputSchema,
@@ -1316,6 +1320,67 @@ export class LocalAgent {
           return { state: "scope_unresolved" };
         }
         return gitReceiptOriginProbeResultSchema.parse(probe);
+      },
+    );
+  }
+
+  /** A private read-only page, encrypted for the admission reader. */
+  async receiptSnapshotPage(input: import("@vs-code-gpt/shared").ReceiptSnapshotPageInput,
+    context: OperationContext = {}): Promise<import("@vs-code-gpt/shared").ReceiptSnapshotPageResult> {
+    const { receiptSnapshotPageInputSchema, sealReceiptSnapshotPage } = await import("@vs-code-gpt/shared");
+    return this.runValidatedAudited("receiptSnapshotPage", "read", receiptSnapshotPageInputSchema, input, context,
+      () => ({}), async (workspace, parsed, activeContext) => {
+        const unavailable = { state: "unavailable" as const };
+        if (workspace.workspaceKind === "aggregate" || !activeContext.ownerScope?.startsWith("user:") ||
+            !path.isAbsolute(parsed.materializationPath) || path.relative(workspace.canonicalRootPath, parsed.materializationPath) !== "" ||
+            (parsed.layout === "unattributed-legacy" && process.platform !== "win32")) return unavailable;
+        const store = this.mutationReceiptStoreFor(workspace);
+        if (!(store instanceof FileMutationReceiptStore)) return unavailable;
+        const expected = parsed.canonicalRepository.toLowerCase();
+        try {
+          if ((await this.canonicalGitHubRepository(workspace.id, ".", activeContext.signal))?.toLowerCase() !== expected) return unavailable;
+          const snapshot = parsed.layout === "external"
+            ? await store.fencedSnapshotForMigration(parsed.digest)
+            : await store.snapshotForUnattributedLegacyRehearsal(parsed.digest);
+          if (snapshot.layout !== parsed.layout || snapshot.digest !== parsed.digest ||
+              ("workspaceId" in snapshot ? snapshot.workspaceId : snapshot.observedWorkspaceId) !== workspace.id ||
+              (await this.canonicalGitHubRepository(workspace.id, ".", activeContext.signal))?.toLowerCase() !== expected ||
+              activeContext.signal?.aborted) return unavailable;
+          return sealReceiptSnapshotPage(parsed, activeContext.ownerScope.slice("user:".length), { ...snapshot, layout: parsed.layout });
+        } catch { return unavailable; }
+      });
+  }
+
+  /** Verify an already durable fence; never create one or transfer receipt bytes. */
+  async gitReceiptFenceProbe(
+    input: GitReceiptFenceProbeInput,
+    context: OperationContext = {},
+  ): Promise<GitReceiptFenceProbeResult> {
+    return this.runValidatedAudited(
+      "gitReceiptFenceProbe", "read", gitReceiptFenceProbeInputSchema, input, context,
+      () => ({}),
+      async (workspace, parsed, activeContext) => {
+        const unavailable = { state: "unavailable" as const };
+        if (workspace.workspaceKind === "aggregate" || !activeContext.ownerScope?.startsWith("user:")) return unavailable;
+        // The registered path is an additional binding, not a path to open.
+        if (!path.isAbsolute(parsed.materializationPath) ||
+            path.relative(workspace.canonicalRootPath, parsed.materializationPath) !== "") return unavailable;
+        const store = this.mutationReceiptStoreFor(workspace);
+        if (!(store instanceof FileMutationReceiptStore)) return unavailable;
+        const expected = parsed.canonicalRepository.toLowerCase();
+        const repository = await this.canonicalGitHubRepository(workspace.id, ".", activeContext.signal);
+        if (repository?.toLowerCase() !== expected) return unavailable;
+        try {
+          const snapshot = await store.fencedSnapshotForMigration(parsed.digest);
+          if (snapshot.layout !== "external" || snapshot.workspaceId !== workspace.id ||
+              snapshot.digest !== parsed.digest ||
+              (await this.canonicalGitHubRepository(workspace.id, ".", activeContext.signal))?.toLowerCase() !== expected ||
+              activeContext.signal?.aborted) return unavailable;
+          return gitReceiptFenceProbeResultSchema.parse({ state: "verified", workspaceId: workspace.id,
+            canonicalRepository: expected, digest: snapshot.digest, count: snapshot.files.length });
+        } catch {
+          return unavailable;
+        }
       },
     );
   }
