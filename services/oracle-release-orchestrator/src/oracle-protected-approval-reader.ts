@@ -26,13 +26,13 @@ const filesystem:OracleApprovalFileIO={
 function trustedDirectory(s:FileStat):boolean{
   return s.isDirectory() && s.uid===0 && (s.mode&0o022)===0;
 }
-function trustedFile(s:FileStat):boolean{
+function trustedFile(s:FileStat,maxBytes:number):boolean{
   const mode=s.mode&0o7777;
-  return s.isFile() && s.uid===0 && s.nlink===1 && s.size>0 && s.size<=MAX_BYTES &&
+  return s.isFile() && s.uid===0 && s.nlink===1 && s.size>0 && s.size<=maxBytes &&
     (mode===0o400||mode===0o440||mode===0o600||mode===0o640);
 }
-function sameFile(a:FileStat,b:FileStat):boolean{
-  return trustedFile(b) && a.dev===b.dev && a.ino===b.ino && a.size===b.size &&
+function sameFile(a:FileStat,b:FileStat,maxBytes:number):boolean{
+  return trustedFile(b,maxBytes) && a.dev===b.dev && a.ino===b.ino && a.size===b.size &&
     a.mode===b.mode && a.mtimeMs===b.mtimeMs && a.ctimeMs===b.ctimeMs;
 }
 
@@ -41,7 +41,9 @@ function sameFile(a:FileStat,b:FileStat):boolean{
 export function createOracleProtectedApprovalReader(
   directory:string,
   io:OracleApprovalFileIO=filesystem,
+  maxBytes:number=MAX_BYTES,
 ):(operationId:string)=>Promise<unknown>{
+  if(!Number.isSafeInteger(maxBytes)||maxBytes<1||maxBytes>16*1024*1024)throw new Error("ORACLE_CONTROL_APPROVAL_SIZE_INVALID");
   if(!isAbsolute(directory) || resolve(directory)!==directory || dirname(directory)===directory)
     throw new Error("ORACLE_CONTROL_APPROVAL_DIRECTORY_INVALID");
   const directories:string[]=[];
@@ -55,14 +57,14 @@ export function createOracleProtectedApprovalReader(
       for(const ancestor of directories)if(!trustedDirectory(await io.lstat(ancestor)))return undefined;
       const path=join(directory,operationId+".json");
       const before=await io.lstat(path);
-      if(!trustedFile(before))return undefined;
+      if(!trustedFile(before,maxBytes))return undefined;
       const file=await io.open(path);
       try{
-        if(!sameFile(before,await file.stat()))return undefined;
+        if(!sameFile(before,await file.stat(),maxBytes))return undefined;
         const buffer=Buffer.alloc(before.size+1);
         const {bytesRead}=await file.read(buffer,0,buffer.length,0);
-        if(bytesRead!==before.size || !sameFile(before,await file.stat()) ||
-          !sameFile(before,await io.lstat(path)))return undefined;
+        if(bytesRead!==before.size || !sameFile(before,await file.stat(),maxBytes) ||
+          !sameFile(before,await io.lstat(path),maxBytes))return undefined;
         const json=new TextDecoder("utf-8",{fatal:true}).decode(buffer.subarray(0,bytesRead));
         return JSON.parse(json) as unknown;
       }finally{await file.close();}

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "@jest/globals";
 import { mkdir } from "node:fs/promises";
+import { generateKeyPairSync } from "node:crypto";
+import { openReceiptSnapshotPage } from "@vs-code-gpt/shared";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { InProcessWorkspaceExecutor } from "../../src/in-process-workspace-executor.js";
 import { LocalAgent } from "../../src/local-agent.js";
@@ -7,6 +10,47 @@ import { FileMutationReceiptStore } from "../../src/source-control/file-mutation
 import { createFixture } from "../support/helpers.js";
 
 describe("typed workspace receipt inventory", () => {
+  (process.platform === "linux" ? it : it.skip)("proves only an existing exact fence without returning private receipts", async () => {
+    const fixture = await createFixture({ profile: "full-repo-write" });
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: fixture.workspacePath });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/owner/repo.git"], { cwd: fixture.workspacePath });
+      const stateRoot = path.join(fixture.workspacePath, "..", "fence-proof");
+      const agent = await LocalAgent.create(fixture.policyPath, { mutationReceiptStateRoot: stateRoot });
+      const executor = new InProcessWorkspaceExecutor(agent);
+      const store = new FileMutationReceiptStore(fixture.workspacePath, { workspaceId: "test", stateRoot });
+      await store.reserve({ workspaceId: "test", operation: "git_commit", targetResource: "fixture-private-target",
+        canonicalArgumentsDigest: "a".repeat(64), idempotencyKey: "fixture-private-key" });
+      const inventory = await store.inventory();
+      if (inventory.state !== "ready") throw new Error("Fixture inventory not ready");
+      const input = { workspaceId: "test", materializationPath: fixture.workspacePath, canonicalRepository: "owner/repo", digest: inventory.digest };
+      const context = { ownerScope: "user:usr_11111111-1111-4111-8111-111111111111" };
+      expect(await executor.gitReceiptFenceProbe(input, context)).toEqual({ state: "unavailable" });
+      const {publicKey, privateKey} = generateKeyPairSync("rsa", { modulusLength: 3072 });
+      const page = { ...input, operationId: "11111111-1111-4111-8111-111111111111", repositoryId: "repo_fixture",
+        materializationId: "mat_fixture", inventoryRevision: "a".repeat(64), layout: "external" as const, offset: 0,
+        recipientKey: publicKey.export({ type: "spki", format: "der" }).toString("base64") };
+      expect(await executor.receiptSnapshotPage(page, context)).toEqual({ state: "unavailable" });
+      await store.fenceForMigration(inventory.digest);
+      expect(await executor.receiptSnapshotPage(page)).toEqual({ state: "unavailable" });
+      expect(await executor.receiptSnapshotPage({ ...page, materializationPath: "/other" }, context)).toEqual({ state: "unavailable" });
+      const sealed = await executor.receiptSnapshotPage(page, context);
+      expect(JSON.stringify(sealed)).not.toContain("fixture-private-key");
+      const opened = openReceiptSnapshotPage(page, context.ownerScope.slice(5), privateKey, sealed);
+      expect(opened.files).toEqual((await store.fencedSnapshotForMigration(inventory.digest)).files);
+      expect(await executor.gitReceiptFenceProbe(input)).toEqual({ state: "unavailable" });
+      expect(await executor.gitReceiptFenceProbe({ ...input, canonicalRepository: "other/repo" }, context))
+        .toEqual({ state: "unavailable" });
+      expect(await executor.gitReceiptFenceProbe({ ...input, digest: "b".repeat(64) }, context))
+        .toEqual({ state: "unavailable" });
+      expect(await executor.gitReceiptFenceProbe({ ...input, materializationPath: path.join(fixture.workspacePath, "other") }, context))
+        .toEqual({ state: "unavailable" });
+      expect(await executor.gitReceiptFenceProbe(input, context)).toEqual({ state: "verified", workspaceId: input.workspaceId,
+        canonicalRepository: input.canonicalRepository, digest: input.digest, count: 1 });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
   it("exposes identity details only when explicitly requested", async () => {
     const fixture = await createFixture({ profile: "full-repo-write" });
     try {

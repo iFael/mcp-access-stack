@@ -422,6 +422,11 @@ test("moves a genuinely fenced fixture to canonical ledger admission without rep
     withActivationGate: async (id,work) => { assert.equal(id,operationId); return work(); },
     readApproval: async () => ({...principal,operationId,inventoryRevision:"fixture-1",
       expiresAtMs:200,effectsQuiescent:true,sources:[{binding,digest:inventory.digest}]}),
+    readQuiescence: async request => ({
+      version:1,purpose:"receipt-writer-quiescence",operationId,scopeSha:receiptHash(JSON.stringify(["receipt-writer-quiescence-v1",request])),
+      externalEffectsEvidenceSha:receiptHash("fixture external effects"),retirementEvidenceSha:receiptHash("fixture retirement"),
+      observedAtMs:50,expiresAtMs:150,
+    }),
     readFencedSnapshot: async (source,digest) => {
       assert.deepEqual(source,binding);
       return legacy.fencedSnapshotForMigration(digest);

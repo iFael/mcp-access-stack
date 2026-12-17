@@ -38,6 +38,8 @@ import type {
   GitReceiptInventoryResult,
   GitReceiptOriginProbeInput,
   GitReceiptOriginProbeResult,
+  GitReceiptFenceProbeInput,
+  GitReceiptFenceProbeResult,
   InspectGitInput,
   InspectGitResult,
   ListFilesInput,
@@ -143,6 +145,9 @@ export interface WorkspaceExecutor {
   gitReceiptInventory?(input: GitReceiptInventoryInput, context?: OperationContext): Promise<GitReceiptInventoryResult>;
   /** Internal companion projection only; not an agent operation or public tool. */
   gitReceiptOriginProbe?(input: GitReceiptOriginProbeInput, context?: OperationContext): Promise<GitReceiptOriginProbeResult>;
+  /** Internal read-only fence proof, separate from origin evidence and activation. */
+  gitReceiptFenceProbe?(input: GitReceiptFenceProbeInput, context?: OperationContext): Promise<GitReceiptFenceProbeResult>;
+  receiptSnapshotPage?(input: import("./receipt-snapshot-transport.js").ReceiptSnapshotPageInput, context?: OperationContext): Promise<import("./receipt-snapshot-transport.js").ReceiptSnapshotPageResult>;
   inspectGit(input: InspectGitInput, context?: OperationContext): Promise<InspectGitResult>;
   getWorkspaceContext(
     input: GetWorkspaceContextInput,

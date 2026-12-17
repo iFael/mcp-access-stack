@@ -47,6 +47,24 @@ export class ReloadableLocalAgent {
               ? result : { state: "unavailable" as const };
           };
         }
+        if (property === "receiptSnapshotPage") {
+          return async (...args: Parameters<NonNullable<WorkspaceExecutor["receiptSnapshotPage"]>>) => {
+            const active = this.current, generation = this.generation;
+            if (!active) return { state: "unavailable" as const };
+            const result = await active.receiptSnapshotPage(...args);
+            return this.current === active && this.generation === generation
+              ? result : { state: "unavailable" as const };
+          };
+        }
+        if (property === "gitReceiptFenceProbe") {
+          return async (...args: Parameters<NonNullable<WorkspaceExecutor["gitReceiptFenceProbe"]>>) => {
+            const active = this.current, generation = this.generation;
+            if (!active) return { state: "unavailable" as const };
+            const result = await active.gitReceiptFenceProbe(...args);
+            return this.current === active && this.generation === generation
+              ? result : { state: "unavailable" as const };
+          };
+        }
         if (property === "resolveWorkspaceConcurrencyKey" && this.current === null) {
           return (workspaceId: string) => `unavailable:${workspaceId}`;
         }

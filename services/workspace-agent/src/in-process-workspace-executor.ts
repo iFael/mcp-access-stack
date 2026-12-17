@@ -227,6 +227,14 @@ export class InProcessWorkspaceExecutor implements WorkspaceExecutor, GitReposit
     return this.agent.gitReceiptOriginProbe(...args);
   }
 
+  receiptSnapshotPage(...args: Parameters<NonNullable<WorkspaceExecutor["receiptSnapshotPage"]>>) {
+    return this.agent.receiptSnapshotPage(...args);
+  }
+
+  gitReceiptFenceProbe(...args: Parameters<NonNullable<WorkspaceExecutor["gitReceiptFenceProbe"]>>) {
+    return this.agent.gitReceiptFenceProbe(...args);
+  }
+
   inspectGit(input: InspectGitInput, context?: OperationContext): Promise<InspectGitResult> {
     return this.agent.inspectGit(input, context);
   }

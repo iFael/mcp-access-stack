@@ -14,6 +14,10 @@
       "types": "./dist/companion-update-attempt.d.ts",
       "import": "./dist/companion-update-attempt.js"
     },
+    "./receipt-fence": {
+      "types": "./dist/receipt-fence.d.ts",
+      "import": "./dist/receipt-fence.js"
+    },
     "./receipt-origin": {
       "types": "./dist/receipt-origin.d.ts",
       "import": "./dist/receipt-origin.js"

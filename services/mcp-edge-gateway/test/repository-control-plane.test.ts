@@ -5,6 +5,10 @@ import {
 } from "../src/control-plane/account-store.js";
 import { EdgeRepositoryControlPlane } from "../src/control-plane/repository-control-plane.js";
 
+import { receiptDispatchRpcDigest } from "../src/control-plane/receipt-fence-proof.js";
+
+const dispatchBinding = { connectionId: "66666666-6666-4666-8666-666666666666", rpcIdSha: await receiptDispatchRpcDigest(1) };
+
 class MemoryStorage implements AccountStorage {
   readonly data = new Map<string, unknown>();
   async get<T>(key: string): Promise<T | undefined> { return this.data.get(key) as T | undefined; }
@@ -12,7 +16,271 @@ class MemoryStorage implements AccountStorage {
   async delete(key: string): Promise<boolean> { return this.data.delete(key); }
 }
 
+// Test-only transaction model: serializes all transactions, commits a staged map
+// only on success, and supplies a transaction view without nested transaction().
+class SerializedStorage extends MemoryStorage {
+  private tail: Promise<unknown> = Promise.resolve();
+  transaction<T>(run: (storage: AccountStorage) => Promise<T>): Promise<T> {
+    const next = this.tail.then(async () => {
+      const staged = new MemoryStorage();
+      for (const [key, value] of this.data) staged.data.set(key, structuredClone(value));
+      const result = await run(staged);
+      this.data.clear();
+      for (const [key, value] of staged.data) this.data.set(key, value);
+      return result;
+    });
+    this.tail = next.catch(() => undefined);
+    return next;
+  }
+}
+
+async function admissionFixture() {
+  const storage = new SerializedStorage();
+  await storage.put("account:receipt-admission-enrolled:v1", true);
+  const store = new EdgeAccountStore(storage);
+  const user = await store.createSingleUserIdentity("Fixture");
+  const repository = await store.createRepository(user.id, "mcp-access-stack", ["https://github.com/iFael/mcp-access-stack.git"]);
+  const runtime = "rt_508a65ec-10e1-4fe3-b038-0990e88b031c";
+  const primary = await store.adoptPrimaryMaterialization(user.id, runtime, repository.id, "/srv/mcp-access-stack");
+  const device = await store.registerDevice(user.id, { displayName: "Fixture Windows", platform: "windows" });
+  const companion = await store.upsertMaterialization(user.id, device.id, {
+    repositoryId: repository.id, workspaceId: "fixture-windows", path: "C:/fixture", platform: "windows",
+  });
+  const inventory = await store.readReceiptFenceInventory(user.id, repository.id);
+  if (!inventory) throw new Error("Fixture inventory missing");
+  const operation = "11111111-1111-4111-8111-111111111111";
+  const otherOperation = "22222222-2222-4222-8222-222222222222";
+  const args = [user.id, repository.id, operation, inventory.revision] as const;
+  return { storage, store, user, repository, runtime, primary, device, companion, inventory, operation, otherOperation, args };
+}
+
 describe("Repository identity and ACL control plane", () => {
+  it("does not enroll ordinary traffic or permit an untracked hold; missing enrollment cannot clear uncertainty", async () => {
+    const f = await admissionFixture();
+    const key = "account:receipt-admission-enrolled:v1";
+    await f.storage.delete(key);
+    expect(await f.store.receiptAdmissionTrackingMode(f.user.id)).toBe("untracked");
+    expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(false);
+    expect(await f.store.beginReceiptDispatch(f.otherOperation, dispatchBinding)).toBe(false);
+    await f.storage.put(key,true);
+    expect(await f.store.receiptAdmissionTrackingMode(f.user.id)).toBe("tracked");
+    expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(true);
+    await f.storage.delete(key);
+    expect(await f.store.receiptAdmissionTrackingMode(f.user.id)).toBe("blocked");
+    expect(await f.store.beginReceiptAdmissionActivation(...f.args)).toBe(false);
+    expect(await f.store.inspectReceiptAdmission(...f.args)).toEqual({phase:"held",inventory:null});
+    expect(await f.store.cancelReceiptAdmission(...f.args)).toBe(true);
+    await f.storage.put("account:receipt-dispatches:v1",[{requestId:f.otherOperation,scope:null}]);
+    expect(await f.store.receiptAdmissionTrackingMode(f.user.id)).toBe("blocked");
+  });
+  it("serializes competing admission holds and inventory mutations; persists across store reconstruction", async () => {
+    const f = await admissionFixture();
+    const [acquired, competing] = await Promise.all([
+      f.store.acquireReceiptAdmission(...f.args),
+      f.store.acquireReceiptAdmission(f.user.id, f.repository.id, f.otherOperation, f.inventory.revision),
+    ]);
+    expect([acquired, competing]).toEqual([true, false]);
+    const resumed = new EdgeAccountStore(f.storage);
+    expect(await resumed.acquireReceiptAdmission(...f.args)).toBe(true);
+    const input = { repositoryId: f.repository.id, workspaceId: "new-writer", path: "C:/new", platform: "windows" as const };
+    await expect(resumed.upsertMaterialization(f.user.id, f.device.id, input)).rejects.toThrow("Receipt admission is held");
+    await expect(resumed.upsertRuntimeMaterialization(f.user.id, f.runtime, { ...input, platform: "linux" })).rejects.toThrow("Receipt admission is held");
+    await expect(resumed.deleteMaterialization(f.user.id, f.repository.id, f.companion.id)).rejects.toThrow("Receipt admission is held");
+    await expect(resumed.reconcileDeviceMaterializations(f.user.id, f.device.id, [])).rejects.toThrow("Receipt admission is held");
+    await expect(resumed.renameOwnedRepository(f.user.id, f.repository.id, "mcp-access-stack", "renamed", false)).rejects.toThrow("Receipt admission is held");
+    await expect(resumed.registerDevice(f.user.id, { deviceId: f.device.id, displayName: "Fixture", platform: "linux" })).rejects.toThrow("Receipt admission is held");
+    await expect(resumed.createRepository(f.user.id, "alias", ["https://github.com/iFael/mcp-access-stack"])).rejects.toThrow("Receipt admission is held");
+    const unrelated = await resumed.createRepository(f.user.id, "unrelated", ["https://github.com/iFael/unrelated"]);
+    await expect(resumed.upsertMaterialization(f.user.id, f.device.id, { ...input, repositoryId: unrelated.id, path: "c:/FIXTURE" })).rejects.toThrow("Receipt admission is held");
+    await expect(resumed.upsertMaterialization(f.user.id, f.device.id, { ...input, repositoryId: unrelated.id, workspaceId: f.companion.workspaceId })).rejects.toThrow("Receipt admission is held");
+    expect(await resumed.upsertMaterialization(f.user.id, f.device.id, { ...input, repositoryId: unrelated.id })).toBeDefined();
+    expect(await resumed.readReceiptFenceInventory(f.user.id, f.repository.id)).toEqual(f.inventory);
+    expect(await resumed.cancelReceiptAdmission(f.user.id, f.repository.id, f.otherOperation, f.inventory.revision)).toBe(false);
+    expect(await resumed.cancelReceiptAdmission(...f.args)).toBe(true);
+    expect(await resumed.inspectReceiptAdmission(...f.args)).toEqual({ phase: "cancelled", inventory: null });
+    expect(await resumed.acquireReceiptAdmission(...f.args)).toBe(false);
+    expect(await resumed.upsertMaterialization(f.user.id, f.device.id, input)).toBeDefined();
+    expect(await resumed.acquireReceiptAdmission(...f.args)).toBe(false);
+  });
+
+  it("serializes outgoing receipt writers with the durable admission hold", async () => {
+    const f = await admissionFixture();
+    const ticket = "33333333-3333-4333-8333-333333333333";
+    const [admitted, hold] = await Promise.all([
+      f.store.beginReceiptDispatch(ticket, dispatchBinding, f.user.id, f.device.id, f.companion.workspaceId),
+      f.store.acquireReceiptAdmission(...f.args),
+    ]);
+    expect([admitted, hold]).toEqual([true, false]);
+    const resumed = new EdgeAccountStore(f.storage);
+    expect(await resumed.acquireReceiptAdmission(...f.args)).toBe(false);
+    expect(await resumed.beginReceiptDispatch(ticket, dispatchBinding, f.user.id, f.device.id, f.companion.workspaceId)).toBe(false);
+    expect(await resumed.finishUnsentReceiptDispatch(f.otherOperation, dispatchBinding)).toBe(false);
+    expect(await resumed.finishUnsentReceiptDispatch(ticket, dispatchBinding)).toBe(true);
+    expect(await resumed.acquireReceiptAdmission(...f.args)).toBe(true);
+    const next = "44444444-4444-4444-8444-444444444444";
+    expect(await resumed.beginReceiptDispatch(next, dispatchBinding, f.user.id, f.runtime, f.primary.workspaceId)).toBe(false);
+    expect(await resumed.beginReceiptDispatch(next, dispatchBinding, undefined, undefined, undefined)).toBe(false);
+    expect(await resumed.beginReceiptDispatch(next, dispatchBinding, f.user.id, f.device.id, "aggregate")).toBe(false);
+    expect(await resumed.beginReceiptAdmissionActivation(...f.args)).toBe(true);
+    expect(await resumed.beginReceiptDispatch(next, dispatchBinding, f.user.id, f.device.id, f.companion.workspaceId)).toBe(false);
+  });
+
+  it("reconciles only the original authenticated connection and RPC ID, without replay", async () => {
+    const f = await admissionFixture();
+    const ticket = "33333333-3333-4333-8333-333333333333";
+    const reply = (id: string | number) => JSON.stringify({ jsonrpc: "2.0", id, result: {} });
+    expect(await f.store.beginReceiptDispatch(ticket, dispatchBinding)).toBe(true);
+    const resumed = new EdgeAccountStore(f.storage);
+    expect(await resumed.reconcileReceiptDispatchReply(ticket, f.otherOperation, 200, reply(1))).toBe(false);
+    expect(await resumed.reconcileReceiptDispatchReply(ticket, dispatchBinding.connectionId, 200, reply("1"))).toBe(false);
+    expect(await resumed.reconcileReceiptDispatchReply(ticket, dispatchBinding.connectionId, 504, reply(1))).toBe(false);
+    expect(await resumed.reconcileReceiptDispatchReply(ticket, dispatchBinding.connectionId, 200, "{}")).toBe(false);
+    expect(await resumed.acquireReceiptAdmission(...f.args)).toBe(false);
+    expect(await resumed.reconcileReceiptDispatchReply(ticket, dispatchBinding.connectionId, 200, reply(1))).toBe(true);
+    expect(await resumed.reconcileReceiptDispatchReply(ticket, dispatchBinding.connectionId, 200, reply(1))).toBe(false);
+    expect(await resumed.acquireReceiptAdmission(...f.args)).toBe(true);
+  });
+
+  it("keeps legacy unbound tickets blocking without independent evidence", async () => {
+    const f = await admissionFixture();
+    const ticket = "33333333-3333-4333-8333-333333333333";
+    await f.storage.put("account:receipt-dispatches:v1", [{ requestId: ticket, scope: null }]);
+    const resumed = new EdgeAccountStore(f.storage);
+    expect(await resumed.reconcileReceiptDispatchReply(ticket, dispatchBinding.connectionId, 200,
+      JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }))).toBe(false);
+    expect(await resumed.finishUnsentReceiptDispatch(ticket, dispatchBinding)).toBe(false);
+    expect(await resumed.acquireReceiptAdmission(...f.args)).toBe(false);
+  });
+
+  it("permits an independently registered disjoint repository but blocks nested and unknown scopes", async () => {
+    const f = await admissionFixture();
+    const repo = await f.store.createRepository(f.user.id, "other", ["https://github.com/iFael/other"]);
+    const other = await f.store.upsertMaterialization(f.user.id, f.device.id, {
+      repositoryId: repo.id, workspaceId: "other", path: "C:/other", platform: "windows",
+    });
+    const nested = await f.store.upsertMaterialization(f.user.id, f.device.id, {
+      repositoryId: repo.id, workspaceId: "nested", path: "c:/FIXTURE/sub", platform: "windows",
+    });
+    const ticket = "33333333-3333-4333-8333-333333333333";
+    const next = "44444444-4444-4444-8444-444444444444";
+    expect(await f.store.beginReceiptDispatch(ticket, dispatchBinding, f.user.id, f.device.id, other.workspaceId)).toBe(true);
+    expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(true);
+    expect(await f.store.beginReceiptDispatch(next, dispatchBinding, f.user.id, f.device.id, nested.workspaceId)).toBe(false);
+    expect(await f.store.beginReceiptDispatch(next, dispatchBinding, f.user.id, f.device.id, "unregistered")).toBe(false);
+    expect(await f.store.beginReceiptDispatch(next, dispatchBinding, f.user.id, f.device.id, other.workspaceId)).toBe(true);
+    expect(await f.store.finishUnsentReceiptDispatch(ticket, dispatchBinding)).toBe(true);
+    expect(await f.store.finishUnsentReceiptDispatch(next, dispatchBinding)).toBe(true);
+  });
+
+  it("fails closed on an unresolved ticket or a changed materialization while a relay is outstanding", async () => {
+    const f = await admissionFixture();
+    const ticket = "33333333-3333-4333-8333-333333333333";
+    expect(await f.store.beginReceiptDispatch(ticket, dispatchBinding)).toBe(true);
+    expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(false);
+    expect(await f.store.finishUnsentReceiptDispatch(ticket, dispatchBinding)).toBe(true);
+    const repo = await f.store.createRepository(f.user.id, "other", ["https://github.com/iFael/other"]);
+    const other = await f.store.upsertMaterialization(f.user.id, f.device.id, {
+      repositoryId: repo.id, workspaceId: "other", path: "C:/other", platform: "windows",
+    });
+    expect(await f.store.beginReceiptDispatch(ticket, dispatchBinding, f.user.id, f.device.id, other.workspaceId)).toBe(true);
+    await f.store.deleteMaterialization(f.user.id, repo.id, other.id);
+    expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(false);
+    expect(await new EdgeAccountStore(new MemoryStorage()).beginReceiptDispatch(ticket, dispatchBinding)).toBe(false);
+  });
+
+  it("rechecks drain before returning an admission proof or recording activation", async () => {
+    const f = await admissionFixture();
+    const repo = await f.store.createRepository(f.user.id, "other", ["https://github.com/iFael/other"]);
+    const other = await f.store.upsertMaterialization(f.user.id, f.device.id, {
+      repositoryId: repo.id, workspaceId: "other", path: "C:/other", platform: "windows",
+    });
+    const ticket = "33333333-3333-4333-8333-333333333333";
+    expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(true);
+    expect(await f.store.beginReceiptDispatch(ticket, dispatchBinding, f.user.id, f.device.id, other.workspaceId)).toBe(true);
+    await f.store.deleteMaterialization(f.user.id, repo.id, other.id);
+    expect(await f.store.inspectReceiptAdmission(...f.args)).toEqual({ phase: "held", inventory: null });
+    expect(await f.store.beginReceiptAdmissionActivation(...f.args)).toBe(false);
+    expect(await f.store.finishUnsentReceiptDispatch(ticket, dispatchBinding)).toBe(true);
+    expect(await f.store.inspectReceiptAdmission(...f.args)).toEqual({ phase: "held", inventory: f.inventory });
+  });
+
+  it("refuses automatic unlock after activation intent and permits security revocation", async () => {
+    const f = await admissionFixture();
+    expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(true);
+    expect(await f.store.beginReceiptAdmissionActivation(...f.args)).toBe(true);
+    const resumed = new EdgeAccountStore(f.storage);
+    expect(await resumed.inspectReceiptAdmission(...f.args)).toEqual({ phase: "activation_started", inventory: f.inventory });
+    expect(await resumed.beginReceiptAdmissionActivation(...f.args)).toBe(false);
+    expect(await resumed.cancelReceiptAdmission(...f.args)).toBe(false);
+    expect(await resumed.acquireReceiptAdmission(...f.args)).toBe(false);
+    expect((await resumed.revokeDevice(f.user.id, f.device.id))?.revokedAt).toBeDefined();
+    expect(await resumed.touchDevice(f.user.id, f.device.id)).toBeNull();
+    expect(await resumed.readReceiptFenceInventory(f.user.id, f.repository.id)).toBeNull();
+    expect(await resumed.inspectReceiptAdmission(...f.args)).toEqual({ phase: "activation_started", inventory: null });
+    await expect(resumed.deleteMaterialization(f.user.id, f.repository.id, f.companion.id)).rejects.toThrow("Receipt admission is held");
+  });
+
+  it("rejects invalidated or incomplete inventory and stale revision before acquiring or starting activation", async () => {
+    const f = await admissionFixture();
+    const [updated, acquired] = await Promise.all([
+      f.store.upsertMaterialization(f.user.id, f.device.id, { repositoryId: f.repository.id, workspaceId: "extra", path: "C:/extra", platform: "windows" }),
+      f.store.acquireReceiptAdmission(...f.args),
+    ]);
+    expect(updated.workspaceId).toBe("extra");
+    expect(acquired).toBe(false);
+    const updatedInventory = await f.store.readReceiptFenceInventory(f.user.id, f.repository.id);
+    if (!updatedInventory) throw new Error("Fixture inventory missing");
+    const args = [f.user.id, f.repository.id, f.operation, updatedInventory.revision] as const;
+    expect(await f.store.acquireReceiptAdmission(...args)).toBe(true);
+    await f.store.revokeDevice(f.user.id, f.device.id);
+    expect(await f.store.beginReceiptAdmissionActivation(...args)).toBe(false);
+    expect(await f.store.cancelReceiptAdmission(...args)).toBe(true);
+    expect(await f.store.acquireReceiptAdmission(...args)).toBe(false);
+    expect(await new EdgeAccountStore(new MemoryStorage()).acquireReceiptAdmission(...args)).toBe(false);
+  });
+
+  it("rejects an existing alias of the canonical checkout under an unrelated repository", async () => {
+    const f = await admissionFixture();
+    const unrelated = await f.store.createRepository(f.user.id, "other", ["https://github.com/iFael/other"]);
+    await f.store.upsertMaterialization(f.user.id, f.device.id, { repositoryId: unrelated.id, workspaceId: "other", path: "c:/FIXTURE", platform: "windows" });
+    expect(await f.store.readReceiptFenceInventory(f.user.id, f.repository.id)).toBeNull();
+    expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(false);
+  });
+
+  it("rejects another registered origin alias even before an admission hold exists", async () => {
+    const f = await admissionFixture();
+    await f.store.createRepository(f.user.id, "alias", ["https://github.com/iFael/mcp-access-stack"]);
+    expect(await f.store.readReceiptFenceInventory(f.user.id, f.repository.id)).toBeNull();
+    expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(false);
+  });
+
+
+  it("requires a complete owner-owned materialization inventory in a storage transaction", async () => {
+    class TransactionStorage extends MemoryStorage {
+      async transaction<T>(read: (storage: AccountStorage) => Promise<T>): Promise<T> { return read(this); }
+    }
+    const storage = new TransactionStorage();
+    const store = new EdgeAccountStore(storage);
+    const user = await store.createSingleUserIdentity("Fixture");
+    const repository = await store.createRepository(user.id, "mcp-access-stack", ["https://github.com/iFael/mcp-access-stack.git"]);
+    const runtime = "rt_508a65ec-10e1-4fe3-b038-0990e88b031c";
+    const primary = await store.adoptPrimaryMaterialization(user.id, runtime, repository.id, "/srv/mcp-access-stack");
+    const device = await store.registerDevice(user.id, { displayName: "Fixture Windows", platform: "windows" });
+    const companion = await store.upsertMaterialization(user.id, device.id, { repositoryId: repository.id,
+      workspaceId: "fixture-windows", path: "C:/fixture", platform: "windows" });
+    const initial = await store.readReceiptFenceInventory(user.id, repository.id);
+    expect(initial?.materializations.map(item => item.id).sort()).toEqual([primary.id, companion.id].sort());
+    expect(initial?.revision).toMatch(/^[a-f0-9]{64}$/u);
+    expect(await store.readReceiptFenceInventory(user.id, repository.id)).toEqual(initial);
+    expect(await store.readReceiptFenceInventory("usr_11111111-1111-4111-8111-111111111111", repository.id)).toBeNull();
+    expect(await new EdgeAccountStore(new MemoryStorage()).readReceiptFenceInventory(user.id, repository.id)).toBeNull();
+    await store.upsertMaterialization(user.id, device.id, { id: companion.id, repositoryId: repository.id,
+      workspaceId: "fixture-windows", path: "C:/changed", platform: "windows" });
+    expect((await store.readReceiptFenceInventory(user.id, repository.id))?.revision).not.toBe(initial?.revision);
+    await storage.delete("account:materialization:" + companion.id);
+    expect(await store.listMaterializations(user.id, repository.id)).toEqual([primary]);
+    expect(await store.readReceiptFenceInventory(user.id, repository.id)).toBeNull();
+  });
   it("adopts the authenticated owner’s canonical primary checkout exactly once", async () => {
     const store = new EdgeAccountStore(new MemoryStorage());
     const user = await store.createSingleUserIdentity("Fixture");

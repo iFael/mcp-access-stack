@@ -1,4 +1,4 @@
-import { describe, expect, it, jest } from "@jest/globals";
+import { beforeAll, describe, expect, it, jest } from "@jest/globals";
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
   DurableObject: class {
@@ -48,14 +48,14 @@ class MemoryStorage {
   }
 }
 
-async function createSession(storage: MemoryStorage, connectors: object[] = []) {
+async function createSession(storage: MemoryStorage, connectors: object[] = [], env: object = {}) {
   const { McpSession } = await import("../src/mcp-session.js");
   const ctx = {
     storage,
     blockConcurrencyWhile: jest.fn((callback: () => Promise<void>) => callback()),
     getWebSockets: jest.fn(() => connectors),
   };
-  const session = new McpSession(ctx as never, {} as never);
+  const session = new McpSession(ctx as never, env as never);
   // Mirrors Cloudflare's blockConcurrencyWhile completion before request dispatch.
   await (ctx.blockConcurrencyWhile.mock.results[0]?.value ?? Promise.resolve());
   return session;
@@ -123,6 +123,176 @@ const DEVICE_ID = "dev_22222222-2222-4222-8222-222222222222";
 const RUNTIME_ID = "rt_33333333-3333-4333-8333-333333333333";
 const OLD_EPOCH = "44444444-4444-4444-8444-444444444444";
 const NEW_EPOCH = "55555555-5555-4555-8555-555555555555";
+
+describe("McpSession receipt writer retirement", () => {
+  beforeAll(async () => {
+    await import("../src/control-plane/account-store.js");
+    await import("../src/mcp-session.js");
+  }, 60_000);
+  it("relays private reader calls with a cold primary cache over MCP without forwarding the bearer", async () => {
+    const {EdgeAccountStore}=await import("../src/control-plane/account-store.js");
+    const {createHash,generateKeyPairSync}=await import("node:crypto");
+    const {EXPECTED_MCP_CONTRACT_REVISION}=await import("../src/contract-compatibility.js");
+    const {INTERNAL_RECEIPT_FENCE_PROBE_TOOL,INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL}=await import("@mcp-access-stack/edge-protocol/receipt-fence");
+    const storage=new MemoryStorage();
+    storage.set("account:receipt-admission-enrolled:v1",true);
+    storage.set("runtime:primary-id:v1",RUNTIME_ID);
+    const store=new EdgeAccountStore(storage);
+    const owner=await store.createSingleUserIdentity("Fixture",{id:USER_ID});
+    const repository=await store.createRepository(owner.id,"mcp-access-stack",["https://github.com/iFael/mcp-access-stack"]);
+    const material=await store.adoptPrimaryMaterialization(owner.id,RUNTIME_ID,repository.id,"/srv/mcp-access-stack");
+    const inventory=await store.readReceiptFenceInventory(owner.id,repository.id);
+    if(!inventory) throw Error("missing fixture inventory");
+    expect(await store.acquireReceiptAdmission(owner.id,repository.id,OLD_EPOCH,inventory.revision)).toBe(true);
+    const source={materializationId:material.id,digest:"a".repeat(64)};
+    const base={repositoryId:repository.id,operationId:OLD_EPOCH,inventoryRevision:inventory.revision};
+    const recipient=generateKeyPairSync("rsa",{modulusLength:3072}).publicKey.export({type:"spki",format:"der"});
+    const token=createHash("sha256").update("private-reader-fixture").digest("hex");
+    const env={MCP_EDGE_ENABLED:"true",MCP_RECEIPT_READER_TOKEN:token,MCP_RECEIPT_READER_BINDING:JSON.stringify({
+      ownerUserId:owner.id,...base,sources:[source],recipientKeySha256:createHash("sha256").update(recipient).digest("hex"),
+      expiresAtMs:Date.now()+60000,
+    })};
+    let session:Awaited<ReturnType<typeof createSession>>;
+    const attachment={role:"connector",ready:true,protocolVersion:3,connectionGeneration:7,contractCompatible:true,
+      runtime:{version:1,connectorInstanceId:OLD_EPOCH,connectionGeneration:7,processStartedAt:"2026-10-10T12:00:00.000Z",
+        catalogContractRevision:EXPECTED_MCP_CONTRACT_REVISION,toolSetRevision:"c".repeat(64),toolCount:93,
+        serverVersion:"1.1.0-test",nodePid:123,hostPid:456}};
+    const seen:string[]=[];
+    const socket={readyState:WebSocket.OPEN,deserializeAttachment:()=>attachment,send:jest.fn((raw:string)=>{
+      const envelope=JSON.parse(raw);
+      const rpc=JSON.parse(envelope.body);
+      seen.push(rpc.params.name);
+      expect(envelope.path).toBe("/mcp");
+      expect(envelope.headers.authorization).toBeUndefined();
+      expect(envelope.headers.accept).toBe("application/json, text/event-stream");
+      expect(envelope.headers["content-type"]).toBe("application/json");
+      const content=rpc.params.name==="list_workspaces" ? {workspaces:[{
+        id:material.workspaceId,name:"fixture",enabled:true,workspaceKind:"repository",permissionProfile:"read",
+        confirmationMode:"never",writesEnabled:false,shellsEnabled:false,allowedShells:[],
+      }]} : rpc.params.name===INTERNAL_RECEIPT_FENCE_PROBE_TOOL ? {
+        state:"verified",workspaceId:material.workspaceId,canonicalRepository:"ifael/mcp-access-stack",digest:source.digest,count:0,
+      } : {state:"encrypted",ciphertext:"YQ==",iv:"YQ==",tag:"YQ==",wrappedKey:"YQ=="};
+      queueMicrotask(()=>session.webSocketMessage(socket as never,JSON.stringify({
+        type:"http-response",protocolVersion:3,requestId:envelope.requestId,status:200,
+        body:JSON.stringify({jsonrpc:"2.0",id:rpc.id,result:{structuredContent:content}}),
+      })));
+    }),close:jest.fn()};
+    session=await createSession(storage,[socket],env);
+    const internals=session as unknown as {getExecutionReadyConnector():object;ctx:{waitUntil(work:Promise<unknown>):void}};
+    internals.getExecutionReadyConnector=()=>socket;
+    internals.ctx.waitUntil=()=>{};
+    const call=(body:unknown)=>session.fetch(new Request("https://edge.example/_internal/receipt-reader",{
+      method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify(body),
+    }));
+    expect((await call({...base,action:"verify",sources:[source]})).status).toBe(200);
+    expect((await call({...base,...source,action:"page",layout:"external",offset:0,recipientKey:recipient.toString("base64")})).status).toBe(200);
+    expect(seen).toEqual(["list_workspaces",INTERNAL_RECEIPT_FENCE_PROBE_TOOL,INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL]);
+  });
+  it("does not accumulate receipt tickets in unenrolled normal operation", async () => {
+    const storage = new MemoryStorage();
+    const session = await createSession(storage);
+    const internals = session as unknown as {
+      relayAuthenticatedRequestTo(request: Request,body:string,principal:unknown,socket:object,version:number):Promise<Response>;
+      ctx:{waitUntil(work:Promise<unknown>):void};
+    };
+    internals.ctx.waitUntil=()=>{};
+    const socket={
+      readyState:WebSocket.OPEN,
+      deserializeAttachment:()=>({role:"companion",ready:true,protocolVersion:1,userId:USER_ID,deviceId:DEVICE_ID,platform:"windows"}),
+      send:jest.fn((raw:string)=>{
+        const envelope=JSON.parse(raw);
+        if(envelope.type==="http-request") queueMicrotask(()=>session.webSocketMessage(socket as never,JSON.stringify({
+          type:"http-response",protocolVersion:1,requestId:envelope.requestId,status:503,body:"{}",
+        })));
+      }),
+    };
+    const principal={subject:"user:fixture",scopes:["workspaces:read"],ownerScope:"owner",userId:USER_ID};
+    for(let i=0;i<260;i++) expect((await internals.relayAuthenticatedRequestTo(
+      new Request("https://edge.example/mcp",{method:"POST"}),JSON.stringify(toolCall("git_commit_paths",{workspaceId:"fixture"})),
+      principal,socket,1)).status).toBe(503);
+    expect(socket.send).toHaveBeenCalledTimes(260);
+    expect(await storage.get("account:receipt-dispatches:v1")).toBeUndefined();
+  });
+  it.each([1, 3] as const)("protocol %i blocks before send and reconciles only the original late reply", async (version) => {
+    const { EdgeAccountStore } = await import("../src/control-plane/account-store.js");
+    const storage = new MemoryStorage();
+    storage.set("account:receipt-admission-enrolled:v1", true);
+    const store = new EdgeAccountStore(storage);
+    const owner = await store.createSingleUserIdentity("Fixture", { id: USER_ID });
+    const repository = await store.createRepository(owner.id, "mcp-access-stack", ["https://github.com/iFael/mcp-access-stack"]);
+    await store.adoptPrimaryMaterialization(owner.id, RUNTIME_ID, repository.id, "/srv/mcp-access-stack");
+    const device = await store.registerDevice(owner.id, { displayName: "Fixture", platform: "windows" });
+    const material = await store.upsertMaterialization(owner.id, device.id, {
+      repositoryId: repository.id, workspaceId: "fixture-windows", path: "C:/fixture", platform: "windows",
+    });
+    const inventory = await store.readReceiptFenceInventory(owner.id, repository.id);
+    if (!inventory) throw new Error("missing fixture inventory");
+    const session = await createSession(storage);
+    const internals = session as unknown as {
+      ctx: { waitUntil: (work: Promise<unknown>) => void };
+      relayAuthenticatedRequestTo(request: Request, body: string, principal: unknown, socket: object, version: number): Promise<Response>;
+    };
+    const waited: Promise<unknown>[] = [];
+    internals.ctx.waitUntil = work => { waited.push(work); };
+    let sent: (value: { requestId: string }) => void = () => {};
+    let attachment: Record<string, unknown> = version === 1
+      ? { role: "companion", ready: true, protocolVersion: version, userId: owner.id, deviceId: device.id, platform: "windows" }
+      : { role: "connector", ready: true, protocolVersion: version };
+    const socket = {
+      readyState: WebSocket.OPEN,
+      deserializeAttachment: () => attachment,
+      serializeAttachment: (next: Record<string, unknown>) => { attachment = next; },
+      send: jest.fn((raw: string) => { const message = JSON.parse(raw); if (message.type === "http-request") sent(message); }),
+      close: jest.fn(),
+    };
+    const principal = { subject: "user:fixture", scopes: ["workspaces:read"], ownerScope: "owner", userId: owner.id };
+    const args = [owner.id, repository.id, OLD_EPOCH, inventory.revision] as const;
+    const call = (signal?: AbortSignal) => internals.relayAuthenticatedRequestTo(
+      new Request("https://edge.example/mcp", { method: "POST", ...(signal ? { signal } : {}) }),
+      JSON.stringify(toolCall("git_commit_paths", { workspaceId: material.workspaceId })), principal, socket, version);
+    const firstSent = new Promise<{ requestId: string }>(resolve => { sent = resolve; });
+    const first = call();
+    const relay = await firstSent;
+    expect(await store.acquireReceiptAdmission(...args)).toBe(false);
+    session.webSocketMessage(socket as never, JSON.stringify({ type: "http-response", protocolVersion: version, requestId: relay.requestId,
+      status: 200, body: JSON.stringify({ jsonrpc: "2.0", id: 1, result: { structuredContent: {} } }) }));
+    expect((await first).status).toBe(200);
+    await Promise.all(waited);
+    expect(await store.acquireReceiptAdmission(...args)).toBe(true);
+    expect(await errorText(await call())).toMatch(/^SOURCE_CONTROL_RECONCILIATION_REQUIRED:/u);
+    expect(socket.send).toHaveBeenCalledTimes(1);
+    expect(await store.cancelReceiptAdmission(...args)).toBe(true);
+    const controller = new AbortController();
+    const secondSent = new Promise<{ requestId: string }>(resolve => { sent = resolve; });
+    const second = call(controller.signal);
+    const cancelled = await secondSent;
+    controller.abort();
+    expect((await second).status).toBe(499);
+    const resumed = new EdgeAccountStore(storage);
+    const newArgs = [owner.id, repository.id, NEW_EPOCH, inventory.revision] as const;
+    expect(await resumed.acquireReceiptAdmission(...newArgs)).toBe(false);
+    const recovered = await createSession(storage);
+    (recovered as unknown as typeof internals).ctx.waitUntil = work => { waited.push(work); };
+    const otherSocket = { ...socket, deserializeAttachment: () => ({ ...attachment, receiptConnectionId: NEW_EPOCH }) };
+    const respond = (target: typeof socket, id: number, status = 200) => recovered.webSocketMessage(target as never,
+      JSON.stringify({ type: "http-response", protocolVersion: version, requestId: cancelled.requestId, status,
+        body: JSON.stringify({ jsonrpc: "2.0", id, result: { structuredContent: {} } }) }));
+    respond(otherSocket, 1);
+    respond(socket, 2);
+    respond(socket, 1, 504);
+    await Promise.all(waited);
+    await Promise.all(waited);
+    expect(await resumed.acquireReceiptAdmission(...newArgs)).toBe(false);
+    respond(socket, 1);
+    await Promise.all(waited);
+    await Promise.all(waited);
+    expect(await resumed.acquireReceiptAdmission(...newArgs)).toBe(true);
+    expect(socket.send.mock.calls.map(([raw]) => {
+      const message = JSON.parse(raw);
+      return [message.type, message.requestId];
+    })).toEqual([["http-request", relay.requestId], ["http-request", cancelled.requestId], ["http-cancel", cancelled.requestId]]);
+  });
+});
 
 describe("McpSession workspace governance catalog transition", () => {
   it("reads local governance only under the active build and refuses an in-flight rollback", async () => {
@@ -511,6 +681,15 @@ describe("McpSession companion registration isolation", () => {
       expect.objectContaining({ type: "companion-registered" }),
     );
     expect(await accounts.listMaterializations(user.id, repo.id)).toHaveLength(1);
+    const nonce = currentAttachment.receiptConnectionId;
+    expect(typeof nonce).toBe("string");
+    const ready = JSON.parse(message);
+    ready.registration.deviceId = currentAttachment.deviceId;
+    await (session as unknown as {
+      handleCompanionMessage(socket: unknown, message: string, attachment: unknown): Promise<void>;
+    }).handleCompanionMessage(socket, JSON.stringify(ready), currentAttachment);
+    expect(socket.close).not.toHaveBeenCalled();
+    expect(currentAttachment.receiptConnectionId).toBe(nonce);
   });
 });
 
