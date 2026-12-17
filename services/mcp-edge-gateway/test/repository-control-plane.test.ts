@@ -36,6 +36,7 @@ class SerializedStorage extends MemoryStorage {
 
 async function admissionFixture() {
   const storage = new SerializedStorage();
+  await storage.put("account:receipt-admission-enrolled:v1", true);
   const store = new EdgeAccountStore(storage);
   const user = await store.createSingleUserIdentity("Fixture");
   const repository = await store.createRepository(user.id, "mcp-access-stack", ["https://github.com/iFael/mcp-access-stack.git"]);
@@ -54,6 +55,24 @@ async function admissionFixture() {
 }
 
 describe("Repository identity and ACL control plane", () => {
+  it("does not enroll ordinary traffic or permit an untracked hold; missing enrollment cannot clear uncertainty", async () => {
+    const f = await admissionFixture();
+    const key = "account:receipt-admission-enrolled:v1";
+    await f.storage.delete(key);
+    expect(await f.store.receiptAdmissionTrackingMode(f.user.id)).toBe("untracked");
+    expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(false);
+    expect(await f.store.beginReceiptDispatch(f.otherOperation, dispatchBinding)).toBe(false);
+    await f.storage.put(key,true);
+    expect(await f.store.receiptAdmissionTrackingMode(f.user.id)).toBe("tracked");
+    expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(true);
+    await f.storage.delete(key);
+    expect(await f.store.receiptAdmissionTrackingMode(f.user.id)).toBe("blocked");
+    expect(await f.store.beginReceiptAdmissionActivation(...f.args)).toBe(false);
+    expect(await f.store.inspectReceiptAdmission(...f.args)).toEqual({phase:"held",inventory:null});
+    expect(await f.store.cancelReceiptAdmission(...f.args)).toBe(true);
+    await f.storage.put("account:receipt-dispatches:v1",[{requestId:f.otherOperation,scope:null}]);
+    expect(await f.store.receiptAdmissionTrackingMode(f.user.id)).toBe("blocked");
+  });
   it("serializes competing admission holds and inventory mutations; persists across store reconstruction", async () => {
     const f = await admissionFixture();
     const [acquired, competing] = await Promise.all([

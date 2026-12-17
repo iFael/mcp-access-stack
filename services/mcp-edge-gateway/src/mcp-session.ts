@@ -855,6 +855,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         if (await this.accountStore.countUsers() !== 1 || (await this.accountStore.getUser(owner))?.id !== owner) return null;
         return {subject:"receipt-reader:"+owner,userId:owner,ownerScope:"owner",scopes:["workspaces:read"]};
       };
+      // Relay only the private, scoped MCP calls, never the reader URL or bearer.
+      const relayRequest = new Request(new URL("/mcp", request.url), {
+        method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, signal: request.signal,
+      });
       return handleReceiptReader(request,this.edgeEnv,{
         inspect: async (owner,input) => {
           if (!await principal(owner)) return null;
@@ -866,11 +870,11 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         },
         verify: async (owner,input) => {
           const actor=await principal(owner);
-          return actor ? this.verifyReceiptAdmission(request,actor,input) : null;
+          return actor ? this.verifyReceiptAdmission(relayRequest,actor,input) : null;
         },
         page: async (owner,input) => {
           const actor=await principal(owner);
-          return actor ? this.readReceiptSnapshotPage(request,actor,input) : null;
+          return actor ? this.readReceiptSnapshotPage(relayRequest,actor,input) : null;
         },
       });
     }
@@ -1368,7 +1372,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         role: "connector",
         ready: true,
         protocolVersion: attachment.protocolVersion,
-        receiptConnectionId: crypto.randomUUID(),
+        receiptConnectionId: attachment.receiptConnectionId ?? crypto.randomUUID(),
         disconnectRecorded: false,
         contractCompatible,
         ...(runtime === undefined ? {} : { connectionGeneration: runtime.connectionGeneration }),
@@ -4127,11 +4131,12 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         }
       }
 
+      const currentAttachment = this.readCompanionAttachment(webSocket);
       webSocket.serializeAttachment({
         role: "companion",
         ready: true,
         protocolVersion: COMPANION_PROTOCOL_VERSION,
-        receiptConnectionId: crypto.randomUUID(),
+        receiptConnectionId: currentAttachment?.deviceId === device.id ? currentAttachment.receiptConnectionId ?? crypto.randomUUID() : crypto.randomUUID(),
         userId: attachment.userId,
         deviceId: device.id,
         displayName: device.displayName,
@@ -4264,11 +4269,21 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     let parsedBody: unknown;
     try { parsedBody = JSON.parse(body); } catch { /* Other protocol requests are unchanged. */ }
     const invocation = readMcpToolInvocation(parsedBody);
-    if (Array.isArray(parsedBody) && parsedBody.some(entry => {
+    const writerBatch = Array.isArray(parsedBody) && parsedBody.some(entry => {
       const call = readMcpToolInvocation(entry);
       return call && isReceiptWriterTool(call.name, call.arguments);
-    })) return jsonResponse({ error: "receipt_writer_batch_not_supported" }, 400);
-    if (invocation && isReceiptWriterTool(invocation.name, invocation.arguments)) {
+    });
+    const writerCall = invocation && isReceiptWriterTool(invocation.name, invocation.arguments);
+    let tracking: "untracked" | "tracked" | "blocked" = "untracked";
+    if (writerBatch || writerCall) {
+      try { tracking = await this.accountStore.receiptAdmissionTrackingMode(principal.userId); }
+      catch { tracking = "blocked"; }
+      if (tracking === "blocked") return invocation
+        ? mcpToolError(parsedBody, "SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Receipt writer admission is unavailable.")
+        : jsonResponse({ error: "receipt_writer_admission_unavailable" }, 503);
+    }
+    if (tracking === "tracked" && writerBatch) return jsonResponse({ error: "receipt_writer_batch_not_supported" }, 400);
+    if (tracking === "tracked" && invocation && writerCall) {
       if (invocation.id === null) return mcpToolError(parsedBody, "INVALID_ARGUMENT", "Receipt writer calls require a correlated request ID.");
       try {
         const companion = this.readCompanionAttachment(connector);

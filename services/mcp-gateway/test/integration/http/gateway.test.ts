@@ -155,7 +155,7 @@ describe("embedded gateway HTTP surface", () => {
     const deps = makeEdgeGatewayDependencies();
     const input = { workspaceId: "fixture", materializationPath: "/fixture", canonicalRepository: "owner/repo", digest: "a".repeat(64) };
     const proof = { state: "verified" as const, workspaceId: input.workspaceId, canonicalRepository: input.canonicalRepository, digest: input.digest, count: 3 };
-    const probe = jest.fn(async () => proof);
+    const probe = jest.fn(async (_input: typeof input, _context: unknown) => proof);
     const gateway = createGatewayApplication(makeGatewayConfig(), {
       ...deps,
       workspaceExecutor: Object.assign(deps.workspaceExecutor!, { gitReceiptFenceProbe: probe }),

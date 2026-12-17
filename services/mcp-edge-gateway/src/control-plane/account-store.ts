@@ -109,6 +109,9 @@ function validReceiptDispatchBinding(value: unknown): value is ReceiptDispatchBi
     typeof value.rpcIdSha==="string" && RECEIPT_ADMISSION_SHA.test(value.rpcIdSha);
 }
 const RECEIPT_DISPATCH_KEY = "account:receipt-dispatches:v1";
+// Only a future separately authorized enrollment may set this durable marker,
+// after proving untracked writers drained. No public route sets or clears it.
+const RECEIPT_ADMISSION_ENROLLED_KEY = "account:receipt-admission-enrolled:v1";
 const MAX_RECEIPT_DISPATCHES = 256;
 const MAX_RECEIPT_DISPATCH_BYTES = 96 * 1024;
 const USER_IDS_KEY = "account:user-ids:v1";
@@ -194,6 +197,19 @@ export class EdgeAccountStore {
     return matches.length === 1 ? matches[0]! : null;
   }
 
+  async receiptAdmissionTrackingMode(userId?: string): Promise<"untracked" | "tracked" | "blocked"> {
+    const enrolled = await this.storage.get<unknown>(RECEIPT_ADMISSION_ENROLLED_KEY);
+    if (enrolled === true) return "tracked";
+    if (enrolled !== undefined || (await this.receiptDispatches()).length !== 0) return "blocked";
+    const owners = await this.storage.get<unknown>(USER_IDS_KEY);
+    if (owners !== undefined && (!Array.isArray(owners) || owners.some(id => typeof id !== "string") ||
+        new Set(owners).size !== owners.length)) return "blocked";
+    const knownOwners = new Set((owners ?? []) as string[]);
+    if (userId) knownOwners.add(userId);
+    for (const owner of knownOwners) if (await this.readAdmissionHold(owner)) return "blocked";
+    return "untracked";
+  }
+
   /** The final relay must obtain a durable ticket before sending a receipt-
    * writing request. Unknown/aggregate scope cannot bypass an existing hold.
    * This drains tracked relays, not arbitrary commands or external effects. */
@@ -203,6 +219,7 @@ export class EdgeAccountStore {
     const exactBinding={...binding};
     return transaction(async storage => {
       const accounts = new EdgeAccountStore(storage, true);
+      if (await storage.get<unknown>(RECEIPT_ADMISSION_ENROLLED_KEY) !== true) return false;
       const tickets = await accounts.receiptDispatches();
       if (tickets.length >= MAX_RECEIPT_DISPATCHES || tickets.some(ticket => ticket.requestId === requestId)) return false;
       const scope = await accounts.resolveReceiptDispatchScope(userId, hostId, workspaceId);
@@ -271,6 +288,7 @@ export class EdgeAccountStore {
     if (!transaction || !RECEIPT_ADMISSION_OPERATION.test(operationId) || !RECEIPT_ADMISSION_SHA.test(inventoryRevision)) return false;
     return transaction(async storage => {
       const accounts = new EdgeAccountStore(storage, true);
+      if (await storage.get<unknown>(RECEIPT_ADMISSION_ENROLLED_KEY) !== true) return false;
       if (await storage.get<unknown>(cancelledReceiptAdmissionKey(userId, operationId)) !== undefined) return false;
       const existing = await accounts.readAdmissionHold(userId);
       if (existing && (existing.repositoryId !== repositoryId || existing.operationId !== operationId ||
@@ -306,7 +324,8 @@ export class EdgeAccountStore {
           ? { phase: "cancelled", inventory: null } : null;
       }
       const inventory = await accounts.readReceiptFenceInventoryDirect(userId, repositoryId);
-      const drained = await accounts.receiptDispatchesQuiescent(repositoryId, hold.bindings);
+      const drained = await storage.get<unknown>(RECEIPT_ADMISSION_ENROLLED_KEY) === true &&
+        await accounts.receiptDispatchesQuiescent(repositoryId, hold.bindings);
       return { phase: hold.phase, inventory: drained && inventory?.revision === inventoryRevision ? inventory : null };
     });
   }
@@ -318,6 +337,7 @@ export class EdgeAccountStore {
     const transaction = this.transaction;
     if (!transaction) return false;
     return transaction(async storage => {
+      if (await storage.get<unknown>(RECEIPT_ADMISSION_ENROLLED_KEY) !== true) return false;
       const accounts = new EdgeAccountStore(storage, true);
       const hold = await accounts.readAdmissionHold(userId);
       if (!hold || hold.repositoryId !== repositoryId || hold.operationId !== operationId ||
