@@ -10,7 +10,7 @@ const CHANNEL = "mcp-v3-update-control-oracle-channel.service" as const;
 
 class FakeRunner implements ServiceControlCommandRunner {
   readonly calls: Array<{ executable: string; args: readonly string[] }> = [];
-  constructor(private readonly results: ServiceControlCommandResult[]) {}
+  constructor(private readonly results: Array<ServiceControlCommandResult | Error>) {}
 
   async run(
     executable: string,
@@ -19,6 +19,7 @@ class FakeRunner implements ServiceControlCommandRunner {
     this.calls.push({ executable, args });
     const next = this.results.shift();
     if (!next) throw new Error("Unexpected command.");
+    if (next instanceof Error) throw next;
     return next;
   }
 }
@@ -267,6 +268,82 @@ describe("LinuxServiceControlService", () => {
       details: { operation: "service_start", outcome: "unknown" },
     });
     expect(runner.calls).toHaveLength(3);
+  });
+
+  it("does not report a failed process as never started after systemctl accepted the job", async () => {
+    const failed = statusOutput("inactive", 0)
+      .replace("ActiveState=inactive", "ActiveState=failed")
+      .replace("SubState=dead", "SubState=failed")
+      .replace("Result=success", "Result=exit-code");
+    const runner = new FakeRunner([
+      commandResult(statusOutput("inactive", 0)),
+      commandResult(),
+      commandResult(failed),
+    ]);
+    const service = new LinuxServiceControlService({ platform: "linux", runner });
+
+    await expect(service.start(startInput())).rejects.toMatchObject({
+      code: "EXECUTION_OUTCOME_UNKNOWN",
+      details: { operation: "service_start", outcome: "unknown" },
+    });
+    expect(runner.calls).toHaveLength(3);
+  });
+
+  it("requires a running substate before reporting that a start succeeded", async () => {
+    const runner = new FakeRunner([
+      commandResult(statusOutput("inactive", 0)),
+      commandResult("", 1),
+      commandResult(statusOutput("active", 4242).replace("SubState=running", "SubState=exited")),
+    ]);
+    const service = new LinuxServiceControlService({ platform: "linux", runner });
+
+    await expect(service.start(startInput())).rejects.toMatchObject({
+      code: "EXECUTION_OUTCOME_UNKNOWN",
+      details: { operation: "service_start", outcome: "unknown" },
+    });
+    expect(runner.calls).toHaveLength(3);
+  });
+
+  it.each([0, 1])("preserves an unknown outcome when post-dispatch status cannot be read (exit %s)", async (exitCode) => {
+    const runner = new FakeRunner([
+      commandResult(statusOutput("inactive", 0)),
+      commandResult("", exitCode),
+      commandResult("", 1),
+    ]);
+    const service = new LinuxServiceControlService({ platform: "linux", runner });
+
+    await expect(service.start(startInput())).rejects.toMatchObject({
+      code: "EXECUTION_OUTCOME_UNKNOWN",
+      details: { operation: "service_start", outcome: "unknown" },
+    });
+    expect(runner.calls).toHaveLength(3);
+  });
+
+  it("reconciles after a dispatch exception rather than declaring it unapplied", async () => {
+    const runner = new FakeRunner([
+      commandResult(statusOutput("inactive", 0)),
+      new Error("transport disconnected"),
+    ]);
+    const service = new LinuxServiceControlService({ platform: "linux", runner });
+    await expect(service.start(startInput())).rejects.toMatchObject({
+      code: "EXECUTION_OUTCOME_UNKNOWN",
+      details: { operation: "service_start", outcome: "unknown" },
+    });
+    expect(runner.calls).toHaveLength(2);
+  });
+
+  it("waits for the running substate when the start command succeeds", async () => {
+    const runner = new FakeRunner([
+      commandResult(statusOutput("inactive", 0)),
+      commandResult(),
+      commandResult(statusOutput("active", 4242).replace("SubState=running", "SubState=exited")),
+      commandResult(statusOutput("active", 4242)),
+    ]);
+    const service = new LinuxServiceControlService({ platform: "linux", runner });
+    await expect(service.start(startInput())).resolves.toMatchObject({
+      status: "started", after: { subState: "running", mainPid: 4242 },
+    });
+    expect(runner.calls).toHaveLength(4);
   });
 
   it("rejects non-Linux runtimes and arbitrary unit names", async () => {

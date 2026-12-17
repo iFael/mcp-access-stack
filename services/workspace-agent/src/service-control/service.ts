@@ -215,12 +215,21 @@ export class LinuxServiceControlService {
       );
     }
 
-    const command = await this.runner.run(
-      SYSTEMCTL,
-      ["--no-ask-password", "start", serviceName],
-      COMMAND_TIMEOUT_MS,
-      signal,
-    );
+    let command: ServiceControlCommandResult;
+    try {
+      command = await this.runner.run(
+        SYSTEMCTL,
+        ["--no-ask-password", "start", serviceName],
+        COMMAND_TIMEOUT_MS,
+        signal,
+      );
+    } catch {
+      throw new AppError(
+        "EXECUTION_OUTCOME_UNKNOWN",
+        "Managed service start dispatch was interrupted; reconcile service state before any retry.",
+        { details: { operation: "service_start", outcome: "unknown" } },
+      );
+    }
 
     if (command.timedOut) {
       throw new AppError(
@@ -230,9 +239,20 @@ export class LinuxServiceControlService {
       );
     }
 
+    let after: ManagedServiceSnapshot;
+    try {
+      after = command.exitCode === 0
+        ? await this.waitForTerminalStartState(serviceName, signal)
+        : await this.getStatus(serviceName, signal);
+    } catch {
+      throw new AppError(
+        "EXECUTION_OUTCOME_UNKNOWN",
+        "Managed service state could not be verified after start dispatch; reconcile before any retry.",
+        { details: { operation: "service_start", outcome: "unknown" } },
+      );
+    }
     if (command.exitCode !== 0) {
-      const after = await this.getStatus(serviceName, signal);
-      if (after.activeState === "active" && after.mainPid > 0) {
+      if (isRunningService(after)) {
         return {
           status: "started",
           operationId: input.operationId,
@@ -269,8 +289,7 @@ export class LinuxServiceControlService {
       );
     }
 
-    const after = await this.waitForTerminalStartState(serviceName, signal);
-    if (after.activeState === "active" && after.mainPid > 0) {
+    if (isRunningService(after)) {
       return {
         status: "started",
         operationId: input.operationId,
@@ -278,19 +297,6 @@ export class LinuxServiceControlService {
         before,
         after,
       };
-    }
-
-    if (after.activeState === "failed") {
-      throw new AppError(
-        "EXECUTION_STATE_INVALID",
-        "Managed service entered failed state after start.",
-        {
-          details: {
-            operation: "service_start",
-            outcome: "not_started",
-          },
-        },
-      );
     }
 
     throw new AppError(
@@ -307,7 +313,7 @@ export class LinuxServiceControlService {
     let snapshot = await this.getStatus(serviceName, signal);
     for (let attempt = 0; attempt < STATUS_POLL_ATTEMPTS; attempt += 1) {
       if (
-        (snapshot.activeState === "active" && snapshot.mainPid > 0) ||
+        isRunningService(snapshot) ||
         snapshot.activeState === "failed"
       ) {
         return snapshot;
@@ -326,6 +332,10 @@ export class LinuxServiceControlService {
       );
     }
   }
+}
+
+function isRunningService(snapshot: ManagedServiceSnapshot): boolean {
+  return snapshot.activeState === "active" && snapshot.subState === "running" && snapshot.mainPid > 0;
 }
 
 export class SpawnServiceControlCommandRunner implements ServiceControlCommandRunner {
