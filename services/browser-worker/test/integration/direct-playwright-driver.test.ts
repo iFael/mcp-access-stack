@@ -1,7 +1,8 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "@jest/globals";
+import { afterEach, describe, expect, it, jest } from "@jest/globals";
+import { chromium } from "playwright";
 import type { BrowserWorkerConfig } from "../../config/browser-worker-config.js";
 import { DirectPlaywrightDriver } from "../../drivers/direct/direct-playwright-driver.js";
 import { BrowserLegacyAutomationService } from "../../services/browser-legacy-automation-service.js";
@@ -58,6 +59,68 @@ describe("DirectPlaywrightDriver", () => {
     await expect(driver.liveFrame(secondTab.id!, 0)).rejects.toMatchObject({
       code: "STALE_TAB_ID",
     });
+  }, 30_000);
+
+  it("qualifies decoded JPEG pixels from one already-open sandboxed Chromium page", async () => {
+    // The visual qualification must not inherit a weaker Chromium sandbox.
+    // Keep all other options and the real project fixture; never retry launch
+    // with the sandbox disabled if this local environment cannot provide it.
+    const realLaunch = chromium.launchPersistentContext.bind(chromium);
+    let launchesWithSandbox = 0;
+    const sandboxedLaunch = jest.spyOn(chromium, "launchPersistentContext")
+      .mockImplementation((profile, options) => {
+        launchesWithSandbox++;
+        return realLaunch(profile, { ...options, chromiumSandbox: true });
+      });
+    const driver = await createDriver().finally(() => sandboxedLaunch.mockRestore());
+    expect(launchesWithSandbox).toBe(1);
+    const page = driver.currentPage();
+    const context = page.context();
+    const tab = (await driver.listTabs()).find(candidate => candidate.current);
+    if (!tab?.id) throw new Error("expected exactly the pre-existing fixture tab");
+    const tabId = tab.id;
+    expect(context.pages()).toEqual([page]);
+    await page.setContent('<style>html,body{margin:0;width:100%;height:100%}</style><body style="background:#ef1522"></body>');
+
+    async function paintedFrame(afterSeq: number, dominant: 0 | 2) {
+      let seq = afterSeq;
+      const deadline = performance.now() + 6_000;
+      while (performance.now() < deadline) {
+        const frame = await driver.liveFrame(tabId, seq);
+        if (!frame) continue;
+        expect(frame.seq).toBeGreaterThan(seq);
+        seq = frame.seq;
+        expect(frame.data.startsWith("/9j/")).toBe(true);
+        // Decode entirely inside this synthetic Page, without adding an
+        // element, writing a screenshot, or requesting an external resource.
+        const rgb = await page.evaluate(async jpeg => {
+          const bytes = Uint8Array.from(atob(jpeg), char => char.charCodeAt(0));
+          const image = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
+          try {
+            const pixel = new OffscreenCanvas(1, 1).getContext("2d");
+            if (!pixel) throw new Error("fixture JPEG decoder unavailable");
+            pixel.drawImage(image, Math.floor(image.width / 2), Math.floor(image.height / 2), 1, 1, 0, 0, 1, 1);
+            return Array.from(pixel.getImageData(0, 0, 1, 1).data).slice(0, 3);
+          } finally {
+            image.close();
+          }
+        }, frame.data);
+        if (rgb.length === 3 && rgb.every((value, index) => index === dominant ? value > 180 : value < 80)) {
+          return frame;
+        }
+      }
+      throw new Error("the expected synthetic paint did not reach the same tab's JPEG frames");
+    }
+
+    const before = await paintedFrame(0, 0);
+    await page.evaluate(() => { document.body.style.backgroundColor = "#1122ee"; });
+    const after = await paintedFrame(before.seq, 2);
+    expect(after.data).not.toBe(before.data);
+    expect(driver.currentPage()).toBe(page);
+
+    await expect(driver.liveFrame("fixture-tab-that-does-not-exist", 0)).rejects.toMatchObject({ code: "STALE_TAB_ID" });
+    expect(context.pages()).toEqual([page]);
+    expect((await driver.listTabs()).map(candidate => candidate.id)).toEqual([tabId]);
   }, 30_000);
 
   it("accepts human input on a real Chromium login fixture without retaining its diagnostics", async () => {
