@@ -1,6 +1,8 @@
 const PROOF_TYPE = "mcp-browser-only-initial-proof-v2+jwt";
+const REQUEST_TYPE = "mcp-browser-only-challenge-request-v2+jwt";
 const ALGORITHM = "Ed25519";
 const MAX_AGE_MS = 60_000;
+const MAX_REQUEST_AGE_MS = 30_000;
 const MAX_PROOF_CHARS = 4096;
 const MAX_DATE_MS = 8_640_000_000_000_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -29,7 +31,7 @@ function uuid(value: unknown): value is string {
   return typeof value === "string" && value.length === 36 && UUID.test(value);
 }
 
-function prefixedUuid(value: unknown, prefix: "usr_" | "brg_" | "bca_" | "bcn_"): value is string {
+function prefixedUuid(value: unknown, prefix: "usr_" | "brg_" | "bca_" | "bcn_" | "bcr_"): value is string {
   return typeof value === "string" && value.length === prefix.length + 36 &&
     value.startsWith(prefix) && uuid(value.slice(prefix.length));
 }
@@ -59,17 +61,42 @@ function ownChallenge(value: unknown): Record<(typeof FIELDS)[number], unknown> 
   return result;
 }
 
+function isCanonicalBinding(binding: BrowserOnlySignerBinding): boolean {
+  const { ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision, keyVersion, keyFingerprint, grantExpiresAtMs } = binding;
+  return prefixedUuid(ownerUserId, "usr_") && prefixedUuid(registrationId, "brg_") &&
+    typeof runtimeId === "string" && runtimeId.length === 39 && RUNTIME_ID.test(runtimeId) &&
+    connectorAudience(audience) && purpose === "browser-only" && positiveInteger(slotRevision) && keyVersion === 1 &&
+    typeof keyFingerprint === "string" && /^[0-9a-f]{64}$/u.test(keyFingerprint) && time(grantExpiresAtMs);
+}
+
+/** The prior VM2 authorization, not an owner web session, limits this request. */
+export function prepareBrowserOnlyChallengeRequest(binding: BrowserOnlySignerBinding, requestId: string, nowMs: number) {
+  try {
+    if (!isCanonicalBinding(binding) || !prefixedUuid(requestId, "bcr_") || !time(nowMs)) return null;
+    const { ownerUserId, registrationId, runtimeId, audience, slotRevision, keyVersion, keyFingerprint, grantExpiresAtMs } = binding;
+    const iat = Math.floor(nowMs / 1000);
+    const exp = Math.floor(Math.min(grantExpiresAtMs, nowMs + MAX_REQUEST_AGE_MS) / 1000);
+    const expiresAtMs = exp * 1000;
+    if (exp <= iat || expiresAtMs <= nowMs) return null;
+    return {
+      payload: {
+        iss: registrationId, sub: runtimeId, aud: audience, jti: requestId, iat, exp,
+        ownerUserId, registrationId, runtimeId, purpose: "browser-only-challenge-request", slotRevision, keyVersion, keyFingerprint,
+      },
+      expiresAtMs,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Validate and copy the exact Edge v2 challenge into a closed signing profile. */
 export function prepareBrowserOnlyInitialProof(challenge: unknown, binding: BrowserOnlySignerBinding, nowMs: number) {
   try {
     const fields = ownChallenge(challenge);
-    if (!fields || fields.version !== 2 || fields.state !== "pending-proof") return null;
+    if (!fields || fields.version !== 2 || fields.state !== "pending-proof" || !isCanonicalBinding(binding)) return null;
     const { ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision, keyVersion, keyFingerprint, grantExpiresAtMs } = binding;
-    if (!prefixedUuid(ownerUserId, "usr_") || !prefixedUuid(registrationId, "brg_") ||
-        typeof runtimeId !== "string" || runtimeId.length !== 39 || !RUNTIME_ID.test(runtimeId) ||
-        !connectorAudience(audience) || purpose !== "browser-only" || !positiveInteger(slotRevision) || keyVersion !== 1 ||
-        typeof keyFingerprint !== "string" || !/^[0-9a-f]{64}$/u.test(keyFingerprint) ||
-        fields.ownerUserId !== ownerUserId || fields.registrationId !== registrationId || fields.runtimeId !== runtimeId ||
+    if (fields.ownerUserId !== ownerUserId || fields.registrationId !== registrationId || fields.runtimeId !== runtimeId ||
         fields.audience !== audience || fields.purpose !== purpose || fields.slotRevision !== slotRevision ||
         fields.keyVersion !== keyVersion || fields.keyFingerprint !== keyFingerprint) return null;
 
@@ -97,17 +124,43 @@ export function prepareBrowserOnlyInitialProof(challenge: unknown, binding: Brow
   }
 }
 
-/** Pure signer. Does not load credentials, obtain a challenge, open sockets, or admit a host. */
+/** Pure final signer. Does not load credentials, obtain a challenge, open sockets, or admit a host. */
 export async function signBrowserOnlyInitialProof(
   challenge: unknown, binding: BrowserOnlySignerBinding, key: CryptoKey, now: () => number = Date.now,
 ): Promise<string | null> {
   try {
     const startedAtMs = now();
     const plan = prepareBrowserOnlyInitialProof(challenge, binding, startedAtMs);
-    if (!plan || key.type !== "private" || key.extractable || key.algorithm.name !== ALGORITHM ||
+    return plan ? await signProofPlan(plan, key, PROOF_TYPE, startedAtMs, now) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Sign exactly one challenge request. This proof has no connector upgrade authority. */
+export async function signBrowserOnlyChallengeRequest(
+  binding: BrowserOnlySignerBinding, requestId: string, key: CryptoKey, now: () => number = Date.now,
+): Promise<{ proof: string; expiresAtMs: number } | null> {
+  try {
+    const startedAtMs = now();
+    const plan = prepareBrowserOnlyChallengeRequest(binding, requestId, startedAtMs);
+    if (!plan) return null;
+    const proof = await signProofPlan(plan, key, REQUEST_TYPE, startedAtMs, now);
+    return proof === null ? null : { proof, expiresAtMs: plan.expiresAtMs };
+  } catch {
+    return null;
+  }
+}
+
+async function signProofPlan(
+  plan: Readonly<{ payload: Record<string, unknown>; expiresAtMs: number }>, key: CryptoKey,
+  type: typeof PROOF_TYPE | typeof REQUEST_TYPE, startedAtMs: number, now: () => number,
+): Promise<string | null> {
+  try {
+    if (key.type !== "private" || key.extractable || key.algorithm.name !== ALGORITHM ||
         key.usages.length !== 1 || key.usages[0] !== "sign") return null;
     const { SignJWT } = await import("edge-browser-jose");
-    const proof = await new SignJWT(plan.payload).setProtectedHeader({ alg: ALGORITHM, typ: PROOF_TYPE }).sign(key);
+    const proof = await new SignJWT(plan.payload).setProtectedHeader({ alg: ALGORITHM, typ: type }).sign(key);
     const finishedAtMs = now();
     return time(finishedAtMs) && finishedAtMs >= startedAtMs && finishedAtMs < plan.expiresAtMs &&
       proof.length > 0 && proof.length <= MAX_PROOF_CHARS ? proof : null;
