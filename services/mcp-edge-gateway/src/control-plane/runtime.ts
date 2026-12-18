@@ -34,18 +34,68 @@ export interface EdgeControlPlaneEnv {
 }
 
 const AUXILIARY_SLOT_POLICY = Symbol("auxiliary-slot-policy");
+const AUXILIARY_SLOT_AUTHORITY_KEY = "account:browser-only-slot-authority:v1:auxiliary";
 
-export type BrowserOnlyEnrollmentSlotPolicy = Readonly<{
+type BrowserOnlySlotIdentity = {
+  ownerUserId: string;
+  registrationId: string;
+  runtimeId: string;
+};
+type BrowserOnlySlotBinding = BrowserOnlySlotIdentity & { audience: string };
+
+export type BrowserOnlyEnrollmentSlotPolicy = Readonly<BrowserOnlySlotBinding & {
   [AUXILIARY_SLOT_POLICY]: true;
   slotId: "auxiliary";
   purpose: "browser-only";
   revision: number;
-  ownerUserId: string;
-  registrationId: string;
-  runtimeId: string;
   origin: string;
-  audience: string;
 }>;
+
+type BrowserOnlySlotAuthority = Readonly<BrowserOnlySlotBinding & {
+  version: 1;
+  state: "approved" | "revoked";
+  slotId: "auxiliary";
+  purpose: "browser-only";
+  revision: number;
+}>;
+
+function exactSlotFields(value: unknown, fields: readonly string[]): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
+}
+
+function slotRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function readSlotIdentity({ ownerUserId, registrationId, runtimeId }: Record<string, unknown>): BrowserOnlySlotIdentity | null {
+  const ownerId = /^usr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+  const grantId = /^brg_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+  const browserRuntimeId = /^rt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+  if (typeof ownerUserId !== "string" || ownerUserId.length !== 40 || !ownerId.test(ownerUserId) ||
+      typeof registrationId !== "string" || registrationId.length !== 40 || !grantId.test(registrationId) ||
+      typeof runtimeId !== "string" || runtimeId.length !== 39 || !browserRuntimeId.test(runtimeId)) return null;
+  return { ownerUserId, registrationId, runtimeId };
+}
+
+function sameSlotBinding(a: BrowserOnlySlotBinding, b: BrowserOnlySlotBinding): boolean {
+  return a.ownerUserId === b.ownerUserId && a.registrationId === b.registrationId &&
+    a.runtimeId === b.runtimeId && a.audience === b.audience;
+}
+
+function readSlotAuthority(value: unknown): BrowserOnlySlotAuthority | null {
+  if (!exactSlotFields(value, ["version", "state", "slotId", "purpose", "revision", "ownerUserId",
+    "registrationId", "runtimeId", "audience"])) return null;
+  const { version, state, slotId, purpose, revision, audience } = value;
+  if (version !== 1 || (state !== "approved" && state !== "revoked") || slotId !== "auxiliary" ||
+      purpose !== "browser-only" || !slotRevision(revision) ||
+      (state === "approved" && revision === Number.MAX_SAFE_INTEGER) ||
+      typeof audience !== "string" || audience.length > 512) return null;
+  const url = new URL(audience);
+  if (url.protocol !== "https:" || audience !== url.origin + "/connector") return null;
+  const identity = readSlotIdentity(value);
+  return identity === null ? null : Object.freeze({ version, state, slotId, purpose, revision, ...identity, audience });
+}
 
 /** Takes only deployment-owned configuration. An unset/malformed policy is off. */
 export function readBrowserOnlyEnrollmentSlotPolicy(env: EdgeControlPlaneEnv): BrowserOnlyEnrollmentSlotPolicy | null {
@@ -53,28 +103,20 @@ export function readBrowserOnlyEnrollmentSlotPolicy(env: EdgeControlPlaneEnv): B
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 1024 || !env.MCP_PUBLIC_BASE_URL) return null;
   try {
     const value: unknown = JSON.parse(raw);
-    if (value === null || typeof value !== "object" || Array.isArray(value) ||
-        Object.keys(value).length !== 5) return null;
-    const { version, revision, ownerUserId, registrationId, runtimeId } = value as Record<string, unknown>;
-    const ownerId = /^usr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
-    const grantId = /^brg_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
-    const browserRuntimeId = /^rt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
-    if (version !== 1 || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1 ||
-        typeof ownerUserId !== "string" || ownerUserId.length !== 40 || !ownerId.test(ownerUserId) ||
-        typeof registrationId !== "string" || registrationId.length !== 40 || !grantId.test(registrationId) ||
-        typeof runtimeId !== "string" || runtimeId.length !== 39 || !browserRuntimeId.test(runtimeId)) return null;
+    if (!exactSlotFields(value, ["version", "revision", "ownerUserId", "registrationId", "runtimeId"]) ||
+        value.version !== 1 || !slotRevision(value.revision)) return null;
+    const identity = readSlotIdentity(value);
+    if (!identity) return null;
     const origin = parsePublicBaseUrl(env.MCP_PUBLIC_BASE_URL).origin;
     return Object.freeze({
       [AUXILIARY_SLOT_POLICY]: true as const,
-      slotId: "auxiliary", purpose: "browser-only", revision, ownerUserId, registrationId, runtimeId,
+      slotId: "auxiliary", purpose: "browser-only", revision: value.revision, ...identity,
       origin, audience: new URL("/connector", origin).href,
     });
   } catch {
     return null;
   }
 }
-
-const AUXILIARY_SLOT_AUTHORITY_KEY = "account:browser-only-slot-authority:v1:auxiliary";
 
 /** Read-only veto for the configured target; never creates or trusts a missing
  * record and does not confer any enrollment, key, transport, or host rights.
@@ -83,21 +125,55 @@ const AUXILIARY_SLOT_AUTHORITY_KEY = "account:browser-only-slot-authority:v1:aux
 export async function matchesDurableBrowserOnlySlotAuthority(
   storage: Pick<OwnerOAuthStorage, "get">, policy: BrowserOnlyEnrollmentSlotPolicy | null,
 ): Promise<boolean> {
-  if (policy === null) return false;
   try {
-    const value = await storage.get<unknown>(AUXILIARY_SLOT_AUTHORITY_KEY);
-    if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-    const row = value as Record<string, unknown>;
-    const expected = {
-      version: 1, state: "approved", slotId: "auxiliary", revision: policy.revision,
-      ownerUserId: policy.ownerUserId, registrationId: policy.registrationId, runtimeId: policy.runtimeId,
-      purpose: "browser-only", audience: policy.audience,
-    };
-    const fields = Object.entries(expected);
-    return Object.keys(row).length === fields.length &&
-      fields.every(([key, expectedValue]) => Object.hasOwn(row, key) && row[key] === expectedValue);
+    if (policy?.[AUXILIARY_SLOT_POLICY] !== true) return false;
+    const row = readSlotAuthority(await storage.get<unknown>(AUXILIARY_SLOT_AUTHORITY_KEY));
+    return row?.state === "approved" && row.revision === policy.revision && sameSlotBinding(row, policy);
   } catch {
     return false;
+  }
+}
+
+type BrowserOnlySlotAuthorityTransition = Readonly<{
+  expectedPrevious: Readonly<{ kind: "absent" } | { kind: "present"; record: unknown }>;
+  confirmedOwnerUserId: string;
+} & ({ action: "approve"; policy: BrowserOnlyEnrollmentSlotPolicy | null } | { action: "revoke" })>;
+type BrowserOnlySlotAuthorityPlan = Readonly<{ effect: "change" | "unchanged"; next: BrowserOnlySlotAuthority }>;
+
+/** Pure proposal only. A future caller must establish deliberate owner consent,
+ * read the previous row in its transaction and apply the exact result by CAS.
+ * Absence means a successful read of an uninitialized slot, never a read error.
+ * This function neither authorizes a pin nor activates any connection.
+ */
+export function planBrowserOnlySlotAuthorityTransition(
+  observed: unknown, input: BrowserOnlySlotAuthorityTransition,
+): BrowserOnlySlotAuthorityPlan | null {
+  try {
+    const { expectedPrevious, confirmedOwnerUserId } = input;
+    const prior = observed === undefined ? null : readSlotAuthority(observed);
+    if (expectedPrevious.kind === "absent") {
+      if (observed !== undefined || !exactSlotFields(expectedPrevious, ["kind"])) return null;
+    } else if (expectedPrevious.kind === "present" && exactSlotFields(expectedPrevious, ["kind", "record"])) {
+      const expected = readSlotAuthority(expectedPrevious.record);
+      if (!prior || !expected || prior.state !== expected.state || prior.revision !== expected.revision ||
+          !sameSlotBinding(prior, expected)) return null;
+    } else return null;
+    if (prior !== null && prior.ownerUserId !== confirmedOwnerUserId) return null;
+
+    if (input.action === "revoke") {
+      if (!prior) return null;
+      if (prior.state === "revoked") return { effect: "unchanged", next: prior };
+      return { effect: "change", next: Object.freeze({ ...prior, state: "revoked", revision: prior.revision + 1 }) };
+    }
+    if (input.action !== "approve" || input.policy?.[AUXILIARY_SLOT_POLICY] !== true ||
+        input.policy.ownerUserId !== confirmedOwnerUserId) return null;
+    const { slotId, purpose, revision, ownerUserId, registrationId, runtimeId, audience } = input.policy;
+    const next = readSlotAuthority({ version: 1, state: "approved", slotId, purpose, revision,
+      ownerUserId, registrationId, runtimeId, audience });
+    if (!next || (prior && (next.revision <= prior.revision || !sameSlotBinding(prior, next)))) return null;
+    return { effect: "change", next };
+  } catch {
+    return null;
   }
 }
 
