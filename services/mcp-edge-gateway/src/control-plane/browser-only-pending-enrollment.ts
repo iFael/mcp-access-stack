@@ -157,11 +157,12 @@ export type BrowserOnlyInitialProofContext = Readonly<{
   challenge: BrowserOnlyInitialProofChallenge;
 }>;
 
-/** Server-side snapshot only. Require live owner/slot before loading public key material. */
-export async function readCurrentBrowserOnlyInitialProofContext(
-  storage: AccountStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown,
-): Promise<BrowserOnlyInitialProofContext | null> {
-  if (!isBrowserOnlyInitialProofAttemptId(attemptId) || !isCurrentBrowserOnlyInitialEnrollmentPolicy(policy)) return null;
+/** Common recheck for proof and reservation transactions. The current canonical
+ * owner and exact approved slot are required before loading public key material. */
+export async function readCurrentObservedBrowserOnlyEnrollment(
+  storage: AccountStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null,
+): Promise<PendingBrowserOnlyEnrollment | null> {
+  if (!isCurrentBrowserOnlyInitialEnrollmentPolicy(policy)) return null;
   try {
     const { slot } = policy;
     if (!(await matchesDurableBrowserOnlySlotAuthority(storage, slot))) return null;
@@ -171,24 +172,41 @@ export async function readCurrentBrowserOnlyInitialProofContext(
     if (raw === null || typeof raw !== "object" ||
         (raw as Partial<PendingBrowserOnlyEnrollment>).commitObservation?.credentialVersion !== credentialVersion) return null;
     const enrollment = await readPendingBrowserOnlyEnrollment(raw, slot);
-    if (!enrollment?.commitObservation || enrollment.binding.slotRevision !== slot.revision ||
-        enrollment.grant.expiresAt !== policy.expiresAt) return null;
+    return enrollment?.commitObservation && enrollment.binding.slotRevision === slot.revision &&
+      enrollment.grant.expiresAt === policy.expiresAt ? enrollment : null;
+  } catch { return null; }
+}
+
+/** Server-side snapshot only. */
+export async function readCurrentBrowserOnlyInitialProofContext(
+  storage: AccountStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown,
+): Promise<BrowserOnlyInitialProofContext | null> {
+  if (!isBrowserOnlyInitialProofAttemptId(attemptId)) return null;
+  try {
+    const enrollment = await readCurrentObservedBrowserOnlyEnrollment(storage, policy);
+    if (!enrollment) return null;
     const challenge = readBrowserOnlyInitialProofChallenge(
-      await storage.get<unknown>(browserOnlyInitialProofChallengeKey(slot.registrationId)), enrollment);
+      await storage.get<unknown>(browserOnlyInitialProofChallengeKey(enrollment.binding.registrationId)), enrollment);
     const now = Date.now();
     return challenge?.attemptId === attemptId && positiveInteger(now) &&
       challenge.issuedAtMs <= now && now < challenge.expiresAtMs ? { enrollment, challenge } : null;
   } catch { return null; }
 }
 
+export function sameObservedBrowserOnlyEnrollment(
+  current: PendingBrowserOnlyEnrollment, expected: PendingBrowserOnlyEnrollment,
+): boolean {
+  const { commitObservation: currentObservation, ...currentUnobserved } = current;
+  const { commitObservation: expectedObservation, ...expectedUnobserved } = expected;
+  return currentObservation !== undefined && expectedObservation !== undefined &&
+    sameExact(currentObservation, expectedObservation) &&
+    sameUnobservedBrowserOnlyEnrollment(currentUnobserved, expectedUnobserved);
+}
+
 export function sameBrowserOnlyInitialProofContext(
   current: BrowserOnlyInitialProofContext, expected: BrowserOnlyInitialProofContext,
 ): boolean {
-  const { commitObservation: currentObservation, ...currentEnrollment } = current.enrollment;
-  const { commitObservation: expectedObservation, ...expectedEnrollment } = expected.enrollment;
-  return currentObservation !== undefined && expectedObservation !== undefined &&
-    sameExact(currentObservation, expectedObservation) &&
-    sameUnobservedBrowserOnlyEnrollment(currentEnrollment, expectedEnrollment) &&
+  return sameObservedBrowserOnlyEnrollment(current.enrollment, expected.enrollment) &&
     sameExact(current.challenge, expected.challenge);
 }
 
@@ -204,6 +222,22 @@ export function planBrowserOnlyUnattachedReservation(
   if (!positiveInteger(reservedUntilMs) || now >= reservedUntilMs) return null;
   return Object.freeze({ ...challenge, state: "reserved-unattached", reservationId: `blr_${crypto.randomUUID()}`,
     consumedAtMs: now, signedDeadlineMs, reservedUntilMs });
+}
+
+export type BrowserOnlyInitialProofInactiveBinding = Readonly<Omit<BrowserOnlyInitialProofReservation, "state"> & {
+  state: "bound-inactive";
+  boundAtMs: number;
+}>;
+
+/** CAS proposal only. The expected snapshot comes from the original one-use
+ * witness, not from persisted data or the peer. It has no operational reader. */
+export function planBrowserOnlyInactiveBinding(
+  current: unknown, expected: BrowserOnlyInitialProofReservation, takenAtMs: number, now: number,
+): BrowserOnlyInitialProofInactiveBinding | null {
+  if (expected.state !== "reserved-unattached" || !sameExact(current, expected) ||
+      !positiveInteger(takenAtMs) || !positiveInteger(now) || takenAtMs < expected.consumedAtMs ||
+      now < takenAtMs || now >= expected.reservedUntilMs) return null;
+  return Object.freeze({ ...expected, state: "bound-inactive", boundAtMs: now });
 }
 
 /** Issues only a new pending challenge. The caller must recheck current owner

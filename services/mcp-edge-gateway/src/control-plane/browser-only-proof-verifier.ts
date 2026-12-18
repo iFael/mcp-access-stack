@@ -2,8 +2,9 @@ import { jwtVerify } from "edge-browser-jose";
 import type { AccountStorage, EdgeAccountStore } from "./account-store.js";
 import {
   BROWSER_ONLY_PROOF_MAX_AGE_SECONDS as maximumProofAgeSeconds, browserOnlyInitialProofChallengeKey,
-  isBrowserOnlyInitialProofAttemptId, planBrowserOnlyUnattachedReservation, readCurrentBrowserOnlyInitialProofContext,
-  sameBrowserOnlyInitialProofContext, type BrowserOnlyInitialProofReservation,
+  isBrowserOnlyInitialProofAttemptId, planBrowserOnlyInactiveBinding, planBrowserOnlyUnattachedReservation,
+  readCurrentBrowserOnlyInitialProofContext, readCurrentObservedBrowserOnlyEnrollment, sameBrowserOnlyInitialProofContext,
+  sameObservedBrowserOnlyEnrollment, type BrowserOnlyInitialProofContext, type BrowserOnlyInitialProofReservation,
 } from "./browser-only-pending-enrollment.js";
 import type { BrowserOnlyInitialEnrollmentPolicy } from "./runtime.js";
 
@@ -161,23 +162,30 @@ type InitialProofStorage = AccountStorage & {
 
 const browserOnlyReservationWitness = Symbol("browser-only-unattached-reservation-witness");
 export type BrowserOnlyUnattachedReservationWitness = Readonly<{ [browserOnlyReservationWitness]: true }>;
-const observedReservations = new WeakMap<BrowserOnlyUnattachedReservationWitness, Readonly<{
+type ObservedReservation = Readonly<{
+  storage: InitialProofStorage;
+  expected: BrowserOnlyInitialProofContext;
   reservation: BrowserOnlyInitialProofReservation;
   acknowledgement: number;
-}>>();
+}>;
 
-/** Exercises only an in-process witness. The row, serialized data and lost ACK
- * never recreate it. Returning an inert reservation is not admission; a future
- * caller must still recheck live authority before attaching a socket. */
-export function takeBrowserOnlyUnattachedReservationWitness(candidate: unknown): BrowserOnlyInitialProofReservation | null {
+const observedReservations = new WeakMap<BrowserOnlyUnattachedReservationWitness, ObservedReservation>();
+
+function takeObservedReservation(candidate: unknown): (ObservedReservation & { takenAtMs: number }) | null {
   if (candidate === null || typeof candidate !== "object") return null;
   const witness = candidate as BrowserOnlyUnattachedReservationWitness;
   const observed = observedReservations.get(witness);
   if (!observed) return null;
   observedReservations.delete(witness);
-  const now = Date.now();
-  return isEpochMs(now) && now >= observed.acknowledgement && now < observed.reservation.reservedUntilMs
-    ? observed.reservation : null;
+  const takenAtMs = Date.now();
+  return isEpochMs(takenAtMs) && takenAtMs >= observed.acknowledgement && takenAtMs < observed.reservation.reservedUntilMs
+    ? { ...observed, takenAtMs } : null;
+}
+
+/** Read the same one-use in-process witness. This only returns the inert
+ * reservation; no row, serialized data or lost ACK can recreate the witness. */
+export function takeBrowserOnlyUnattachedReservationWitness(candidate: unknown): BrowserOnlyInitialProofReservation | null {
+  return takeObservedReservation(candidate)?.reservation ?? null;
 }
 
 type InitialProofResult = Readonly<
@@ -232,7 +240,57 @@ export async function verifyAndConsumeBrowserOnlyInitialProof(
     if (!isEpochMs(acknowledgement) || acknowledgement < decision.afterWrite ||
         acknowledgement >= decision.reservation.reservedUntilMs) return { kind: "unconfirmed", attemptId };
     const witness = Object.freeze({ [browserOnlyReservationWitness]: true as const });
-    observedReservations.set(witness, { reservation: decision.reservation, acknowledgement });
+    observedReservations.set(witness, { storage, expected, reservation: decision.reservation, acknowledgement });
     return { kind: "reserved-unattached", attemptId, slotRevision, reservationId: decision.reservation.reservationId, witness };
   } catch { return attempted ? { kind: "unconfirmed", attemptId } : { kind: "denied" }; }
+}
+
+type InitialProofBindingResult = Readonly<
+  { kind: "denied" } |
+  { kind: "bound-inactive"; attemptId: string; slotRevision: number; reservationId: string } |
+  { kind: "unconfirmed"; attemptId: string; phase: "reserve" | "bind" }
+>;
+
+/** Compose verify, reserve and bind in one call against the same storage. A
+ * handler must not supply a persisted reservation or a witness. The committed
+ * marker is inert: not a lease, socket attachment or dispatch authorization. */
+export async function verifyAndBindBrowserOnlyInitialProof(
+  storage: InitialProofStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown, proof: unknown,
+): Promise<InitialProofBindingResult> {
+  const reserved = await verifyAndConsumeBrowserOnlyInitialProof(storage, policy, attemptId, proof);
+  if (reserved.kind === "denied") return reserved;
+  if (reserved.kind === "unconfirmed") return { ...reserved, phase: "reserve" };
+
+  // Take the witness in this invocation, synchronously before any additional I/O.
+  const observed = takeObservedReservation(reserved.witness);
+  if (!observed || observed.storage !== storage) return { kind: "denied" };
+  const { reservation, expected, takenAtMs } = observed;
+  const rowKey = browserOnlyInitialProofChallengeKey(reservation.registrationId);
+  let attempted = false;
+  try {
+    const decision = await storage.transaction(async tx => {
+      const enrollment = await readCurrentObservedBrowserOnlyEnrollment(tx, policy);
+      if (!enrollment || !sameObservedBrowserOnlyEnrollment(enrollment, expected.enrollment)) return null;
+      const row = await tx.get<unknown>(rowKey);
+      const binding = planBrowserOnlyInactiveBinding(row, reservation, takenAtMs, Date.now());
+      if (!binding) return null;
+      attempted = true;
+      await tx.put(rowKey, binding);
+      const afterWrite = Date.now();
+      if (!isEpochMs(afterWrite) || afterWrite < binding.boundAtMs || afterWrite >= binding.reservedUntilMs) {
+        throw new Error("Initial browser binding expired before the transaction decision");
+      }
+      return { binding, afterWrite };
+    });
+    if (!decision) return { kind: "denied" };
+    const acknowledgement = Date.now();
+    if (!isEpochMs(acknowledgement) || acknowledgement < decision.afterWrite ||
+        acknowledgement >= decision.binding.reservedUntilMs) {
+      return { kind: "unconfirmed", attemptId: reserved.attemptId, phase: "bind" };
+    }
+    return { kind: "bound-inactive", attemptId: reserved.attemptId,
+      slotRevision: reservation.slotRevision, reservationId: reservation.reservationId };
+  } catch {
+    return attempted ? { kind: "unconfirmed", attemptId: reserved.attemptId, phase: "bind" } : { kind: "denied" };
+  }
 }

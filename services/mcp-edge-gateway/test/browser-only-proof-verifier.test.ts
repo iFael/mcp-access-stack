@@ -8,6 +8,7 @@ import { browserOnlyInitialProofChallengeKey, planBrowserOnlyInitialProofChallen
 import { EdgeAccountStore, type AccountStorage } from "../src/control-plane/account-store.js";
 import {
   takeBrowserOnlyUnattachedReservationWitness,
+  verifyAndBindBrowserOnlyInitialProof,
   verifyAndConsumeBrowserOnlyInitialProof,
   verifyAndConsumeBrowserOnlyProof,
   verifyBrowserOnlyProof,
@@ -242,8 +243,40 @@ describe("internal JOSE proof consumption (no admission or dispatch)", () => {
 
 const v2ProofType = "mcp-browser-only-initial-proof-v2+jwt";
 
+// Serialize the fixture's transactions and commit their staged rows only when
+// their callbacks resolve. This models callback rollback, not a real DO.
+function stagedV2Storage() {
+  let rows = new Map<string, unknown>();
+  let tail: Promise<unknown> = Promise.resolve();
+  let afterStagedPut: ((key: string, value: unknown) => void) | undefined;
+  const clone = <T>(value: T) => structuredClone(value);
+  return {
+    get: async <T>(key: string) => clone(rows.get(key)) as T | undefined,
+    put: async <T>(key: string, value: T) => { rows.set(key, clone(value)); },
+    delete: async (key: string) => rows.delete(key),
+    onStagedPut(hook: (key: string, value: unknown) => void) { afterStagedPut = hook; },
+    transaction<T>(apply: (transaction: AccountStorage) => Promise<T>): Promise<T> {
+      const pending = tail.then(async () => {
+        const staged = clone(rows);
+        const result = await apply({
+          get: async <T>(key: string) => clone(staged.get(key)) as T | undefined,
+          put: async <T>(key: string, value: T) => {
+            staged.set(key, clone(value));
+            afterStagedPut?.(key, clone(value));
+          },
+          delete: async (key: string) => staged.delete(key),
+        });
+        rows = staged;
+        return result;
+      });
+      tail = pending.then(() => undefined, () => undefined);
+      return pending;
+    },
+  };
+}
+
 async function initialV2Exchange() {
-  const storage = serialStorage();
+  const storage = stagedV2Storage();
   const accounts = new EdgeAccountStore(storage);
   const owner = await accounts.createSingleUserIdentity("Synthetic v2 proof owner");
   const origin = "https://edge.example.test";
@@ -290,7 +323,8 @@ async function initialV2Exchange() {
   const sign = (override: Record<string, unknown> = {}, typ = v2ProofType) =>
     new SignJWT({ ...claims, ...override }).setProtectedHeader({ typ, alg: "Ed25519" }).sign(fixtureKey);
   return { storage, slotRow, policy, challengeKey, initial, claims, sign, signedUntil,
-    consume: (proof: unknown) => verifyAndConsumeBrowserOnlyInitialProof(storage, policy, initial.attemptId, proof) };
+    consume: (proof: unknown) => verifyAndConsumeBrowserOnlyInitialProof(storage, policy, initial.attemptId, proof),
+    bind: (proof: unknown) => verifyAndBindBrowserOnlyInitialProof(storage, policy, initial.attemptId, proof) };
 }
 
 describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
@@ -315,6 +349,106 @@ describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
       });
       expect(takeBrowserOnlyUnattachedReservationWitness(result.witness)).toBeNull();
       await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("binds just one of the original concurrent calls without creating a lease", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const original = await f.sign();
+      const writes: string[] = [];
+      f.storage.onStagedPut((key, value) => {
+        if (key === f.challengeKey) writes.push((value as { state: string }).state);
+      });
+      const [first, second, third] = await Promise.all([f.bind(original), f.bind(original), f.bind(original)]);
+      const bound = [first, second, third].filter(result => result.kind === "bound-inactive");
+      expect(bound).toHaveLength(1);
+      expect([first, second, third].filter(result => result.kind === "denied")).toHaveLength(2);
+      const result = bound[0];
+      if (!result || result.kind !== "bound-inactive") throw new Error("expected in-call binding");
+      expect(result).toEqual({ kind: "bound-inactive", attemptId: f.initial.attemptId,
+        slotRevision: f.initial.slotRevision, reservationId: result.reservationId });
+      const stored = await f.storage.get(f.challengeKey);
+      expect(stored).toEqual({ ...f.initial, state: "bound-inactive", reservationId: result.reservationId,
+        consumedAtMs: observedAt, signedDeadlineMs: f.signedUntil, reservedUntilMs: f.signedUntil, boundAtMs: observedAt });
+      expect(writes).toEqual(["reserved-unattached", "bound-inactive"]);
+      expect(takeBrowserOnlyUnattachedReservationWitness(stored)).toBeNull();
+      await expect(f.bind(original)).resolves.toEqual({ kind: "denied" });
+      expect(writes).toHaveLength(2);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it.each(["revoked slot", "different reservation"] as const)(
+    "refuses binding after the first commit if the fresh read sees a %s", async fault => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const f = await initialV2Exchange();
+        const original = f.storage.transaction.bind(f.storage);
+        let transactions = 0;
+        const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+          if (++transactions === 3) {
+            const stored = await f.storage.get<Record<string, unknown>>(f.challengeKey);
+            expect(stored?.state).toBe("reserved-unattached");
+            if (fault === "revoked slot") {
+              await f.storage.put(AUXILIARY_SLOT_AUTHORITY_KEY, { ...f.slotRow, state: "revoked", revision: 5 });
+            } else {
+              await f.storage.put(f.challengeKey, { ...stored, browserEpoch: crypto.randomUUID() });
+            }
+          }
+          return original(apply);
+        });
+        await expect(f.bind(await f.sign())).resolves.toEqual({ kind: "denied" });
+        spy.mockRestore();
+        expect(transactions).toBe(3);
+        expect(await f.storage.get(f.challengeKey)).toMatchObject({ state: "reserved-unattached" });
+      } finally { jest.useRealTimers(); }
+    },
+  );
+
+  it.each(["reserve", "bind"] as const)("rolls back the %s when the deadline crosses after the staged put", async phase => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const writes: string[] = [];
+      const expiredState = phase === "reserve" ? "reserved-unattached" : "bound-inactive";
+      f.storage.onStagedPut((key, value) => {
+        if (key !== f.challengeKey) return;
+        const state = (value as { state: string }).state;
+        writes.push(state);
+        if (state === expiredState) jest.setSystemTime(f.signedUntil);
+      });
+      await expect(f.bind(await f.sign())).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId, phase });
+      if (phase === "reserve") {
+        expect(writes).toEqual(["reserved-unattached"]);
+        expect(await f.storage.get(f.challengeKey)).toEqual(f.initial);
+      } else {
+        expect(writes).toEqual(["reserved-unattached", "bound-inactive"]);
+        expect(await f.storage.get(f.challengeKey)).toMatchObject({ state: "reserved-unattached" });
+        expect(await f.storage.get(f.challengeKey)).not.toHaveProperty("boundAtMs");
+      }
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("never treats a lost binding acknowledgement or later readback as reusable authority", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const original = f.storage.transaction.bind(f.storage);
+      const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+        const value = await original(apply);
+        if ((await f.storage.get<{ state: string }>(f.challengeKey))?.state === "bound-inactive") {
+          throw new Error("fixture lost binding ACK");
+        }
+        return value;
+      });
+      const signed = await f.sign();
+      await expect(f.bind(signed)).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId, phase: "bind" });
+      spy.mockRestore();
+      const stored = await f.storage.get(f.challengeKey);
+      expect(stored).toMatchObject({ state: "bound-inactive" });
+      expect(takeBrowserOnlyUnattachedReservationWitness(stored)).toBeNull();
+      await expect(f.bind(signed)).resolves.toEqual({ kind: "denied" });
     } finally { jest.useRealTimers(); }
   });
 
@@ -378,11 +512,9 @@ describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
     try {
       const f = await initialV2Exchange();
       const signed = await f.sign();
-      const put = f.storage.put.bind(f.storage);
       const txn = f.storage.transaction.bind(f.storage);
       let wrote = false;
-      const putSpy = jest.spyOn(f.storage, "put").mockImplementation(async (key, value) => {
-        await put(key, value);
+      f.storage.onStagedPut((key, value) => {
         if (key === f.challengeKey && (value as { state?: string }).state === "reserved-unattached") {
           wrote = true;
           jest.setSystemTime(observedAt + 2_000);
@@ -394,7 +526,6 @@ describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
         return result;
       });
       await expect(f.consume(signed)).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId });
-      putSpy.mockRestore();
       txnSpy.mockRestore();
       expect(await f.storage.get(f.challengeKey)).toMatchObject({ state: "reserved-unattached" });
       await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });

@@ -1460,6 +1460,25 @@ describe("witnessed initial enrollment and the v2 preflight challenge", () => {
       expect(plan?.(current, start + 40_000, start + 100, start + 200)).toMatchObject({ reservedUntilMs: cap });
       expect(plan?.(current, start + 10_000, start + 500, start + 499)).toBeNull();
       expect(plan?.(current, start + 10_000, start + 100, start + 10_000)).toBeNull();
+      const bindingDomain = domain as typeof domain & {
+        planBrowserOnlyInactiveBinding?: (current: unknown, expected: import("../src/control-plane/browser-only-pending-enrollment.js").BrowserOnlyInitialProofReservation,
+          takenAtMs: number, now: number) => unknown;
+      };
+      const reservation = domain.planBrowserOnlyUnattachedReservation(current, start + 10_000, start + 100, start + 200);
+      if (!reservation) throw new Error("expected matched reservation");
+      const bind = bindingDomain.planBrowserOnlyInactiveBinding;
+      const fresh = start + 300;
+      expect(bind?.(structuredClone(reservation), reservation, fresh, fresh + 1)).toEqual({
+        ...reservation, state: "bound-inactive", boundAtMs: fresh + 1,
+      });
+      for (const unusable of [undefined, { ...reservation, state: "bound-inactive" },
+        { ...reservation, browserEpoch: crypto.randomUUID() }, { ...reservation, slotRevision: reservation.slotRevision + 1 },
+        { ...reservation, connectionGeneration: reservation.connectionGeneration + 1 }, { ...reservation, extra: true }]) {
+        expect(bind?.(unusable, reservation, fresh, fresh + 1)).toBeNull();
+      }
+      expect(bind?.(reservation, reservation, fresh, fresh - 1)).toBeNull();
+      expect(bind?.(reservation, reservation, fresh, reservation.reservedUntilMs)).toBeNull();
+      expect(reservation.state).toBe("reserved-unattached");
       expect(await f.storage.get(p.challengeKey)).toEqual(challenge);
     } finally { jest.useRealTimers(); }
   });
