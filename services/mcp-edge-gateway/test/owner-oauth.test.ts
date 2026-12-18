@@ -9,9 +9,141 @@ class MemoryStorage implements OwnerOAuthStorage {
   async delete(key: string): Promise<boolean> { return this.data.delete(key); }
 }
 
+// A transaction commits its staged map only on success; no network or real
+// owner credentials are involved.
+class TransactionalMemoryStorage extends MemoryStorage {
+  private tail: Promise<unknown> = Promise.resolve();
+  committedWrites = 0;
+  failRead = false;
+  failCommit = false;
+
+  transaction<T>(action: (storage: MemoryStorage) => Promise<T>): Promise<T> {
+    const pending = this.tail.then(async () => {
+      const transaction = new MemoryStorage();
+      for (const [key, value] of this.data) transaction.data.set(key, structuredClone(value));
+      if (this.failRead) transaction.get = async () => { throw new Error("Read not available"); };
+      const value = await action(transaction);
+      const key = browserRegistrationKey;
+      if (JSON.stringify(this.data.get(key)) !== JSON.stringify(transaction.data.get(key))) {
+        if (this.failCommit) throw new Error("Transaction did not commit");
+        this.committedWrites++;
+      }
+      this.data.clear();
+      for (const [key, row] of transaction.data) this.data.set(key, row);
+      return value;
+    });
+    this.tail = pending.catch(() => undefined);
+    return pending;
+  }
+}
+
+const browserRegistrationId = "brg_80fcbb77-44de-4bee-b1d0-78f77091ac9b";
+const otherBrowserRegistrationId = "brg_08dc7a4c-4fa6-4c0a-84e1-c5eed3569dee";
+const browserRegistrationKey = `account:browser-only-registration:v1:${browserRegistrationId}`;
+const farFuture = "2099-01-01T00:00:00.000Z";
+
+function seededBrowserRegistration(ownerUserId: string) {
+  return { version: 1, id: browserRegistrationId, ownerUserId, routeClass: "browser-only", expiresAt: farFuture };
+}
+
+function expectRegistrationStore(accounts: EdgeAccountStore) {
+  expect(typeof accounts.resolveActiveBrowserOnlyRegistration).toBe("function");
+  expect(typeof accounts.revokeBrowserOnlyRegistration).toBe("function");
+}
+
+async function registrationFixture() {
+  const storage = new TransactionalMemoryStorage();
+  const accounts = new EdgeAccountStore(storage);
+  expectRegistrationStore(accounts);
+  const owner = await accounts.createSingleUserIdentity("Test owner");
+  const principal = { userId: owner.id, ownerScope: "owner" } as const;
+  const grant = seededBrowserRegistration(owner.id);
+  await storage.put(browserRegistrationKey, grant);
+  return { storage, accounts, principal, grant };
+}
+
+describe("Browser-only registration store", () => {
+  it("serializes revocation with subsequent reads and persists a single tombstone across restarts", async () => {
+    const { accounts, storage, principal, grant } = await registrationFixture();
+    await expect(accounts.resolveActiveBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toEqual(grant);
+
+    const revoking = accounts.revokeBrowserOnlyRegistration(principal, browserRegistrationId);
+    const resumed = new EdgeAccountStore(storage);
+    const nextRead = resumed.resolveActiveBrowserOnlyRegistration(principal, browserRegistrationId);
+    await expect(revoking).resolves.toBe(true);
+    await expect(nextRead).resolves.toBeNull();
+    const tombstone = await storage.get<Record<string, unknown>>(browserRegistrationKey);
+    expect(tombstone).toEqual({ ...grant, revokedAt: expect.any(String) });
+    await expect(resumed.revokeBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toBe(true);
+    expect(await storage.get(browserRegistrationKey)).toEqual(tombstone);
+    expect(storage.committedWrites).toBe(1);
+  });
+
+  it("does not grant or change a registration for an unknown id, non-owner, or another owner", async () => {
+    const { accounts, storage, principal, grant } = await registrationFixture();
+    const otherOwner = { ...principal, userId: "usr_a96f1422-cf13-45b6-8c72-7c230194a329" };
+    await storage.put(`account:user:${otherOwner.userId}`, {
+      version: 2, id: otherOwner.userId, displayName: "Other test owner", normalizedName: "other test owner",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    for (const [actor, id] of [
+      [principal, otherBrowserRegistrationId],
+      [principal, browserRegistrationId + "\n"],
+      [otherOwner, browserRegistrationId],
+      [{ userId: principal.userId }, browserRegistrationId],
+    ] as const) {
+      await expect(accounts.resolveActiveBrowserOnlyRegistration(actor, id)).resolves.toBeNull();
+      await expect(accounts.revokeBrowserOnlyRegistration(actor, id)).resolves.toBe(false);
+    }
+    expect(await storage.get(browserRegistrationKey)).toEqual(grant);
+    expect(await storage.get(`account:browser-only-registration:v1:${otherBrowserRegistrationId}`)).toBeUndefined();
+    expect(storage.committedWrites).toBe(0);
+  });
+
+  it("does not reclassify, repair or overwrite incompatible, expired or malformed state", async () => {
+    const { accounts, storage, principal, grant } = await registrationFixture();
+    for (const invalid of [
+      { ...grant, version: 2 },
+      { ...grant, routeClass: "primary" },
+      { ...grant, id: otherBrowserRegistrationId },
+      { ...grant, ownerUserId: "not-an-owner-id" },
+      { ...grant, expiresAt: "2000-01-01T00:00:00.000Z" },
+      { ...grant, expiresAt: "2099-02-30T00:00:00.000Z" },
+      { ...grant, revokedAt: null },
+      { ...grant, revokedAt: "not-a-date" },
+      { ...grant, unexpectedField: true },
+    ]) {
+      await storage.put(browserRegistrationKey, invalid);
+      await expect(accounts.resolveActiveBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toBeNull();
+      await expect(accounts.revokeBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toBe(false);
+      expect(await storage.get(browserRegistrationKey)).toEqual(invalid);
+    }
+    expect(storage.committedWrites).toBe(0);
+  });
+
+  it("denies without transactional storage, denies a failed read, and does not report an uncommitted revocation", async () => {
+    const { accounts, storage, principal, grant } = await registrationFixture();
+    const nontransactional = new MemoryStorage();
+    for (const [key, value] of storage.data) await nontransactional.put(key, value);
+    const unprotected = new EdgeAccountStore(nontransactional);
+    await expect(unprotected.resolveActiveBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toBeNull();
+    await expect(unprotected.revokeBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toBe(false);
+    expect(await nontransactional.get(browserRegistrationKey)).toEqual(grant);
+
+    storage.failRead = true;
+    await expect(accounts.resolveActiveBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toBeNull();
+    await expect(accounts.revokeBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toBe(false);
+    storage.failRead = false;
+    storage.failCommit = true;
+    await expect(accounts.revokeBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toBe(false);
+    expect(await storage.get(browserRegistrationKey)).toEqual(grant);
+    expect(storage.committedWrites).toBe(0);
+  });
+});
+
 describe("Edge Owner OAuth durable state", () => {
   it("uses one-shot codes, revokes access and never persists raw secrets", async () => {
-    const storage = new MemoryStorage();
+    const storage = new TransactionalMemoryStorage();
     const ownerSecret = "x".repeat(32);
     const firstPassword = "4$Z!";
     const secondPassword = "§";
@@ -79,6 +211,10 @@ describe("Edge Owner OAuth durable state", () => {
     expect(authenticated).toMatchObject({ scopes: ["mcp:tools"], ownerScope: "owner" });
     expect(authenticated.userId).toBe(legacyUser.id);
     expect(authenticated.subject).toBe(`user:${legacyUser.id}`);
+    expectRegistrationStore(accounts);
+    const registration = seededBrowserRegistration(legacyUser.id);
+    await storage.put(browserRegistrationKey, registration);
+    await expect(accounts.resolveActiveBrowserOnlyRegistration(authenticated, browserRegistrationId)).resolves.toEqual(registration);
 
     await oauth.rotateOwnerPassword(secondPassword);
     await expect(oauth.authenticate(new Request("https://edge.example/mcp", {
