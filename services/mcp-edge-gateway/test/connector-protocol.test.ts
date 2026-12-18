@@ -102,6 +102,10 @@ describe("explicit connector ingress remains disabled", () => {
     const lane = new BrowserOnlyConnectorLane(storage as never, {}, { readProof, openPair });
     const authenticate = jest.fn(async () => null);
     await expect(lane.sendBrowserTabs(authenticate, boundAuxiliary.runtimeId)).resolves.toBe(false);
+    const checkSession = jest.fn(async () => true);
+    await expect(lane.requestBrowserTabs({ authenticate, checkSession }, boundAuxiliary.runtimeId))
+      .resolves.toEqual({ status: "unavailable" });
+    expect(checkSession).not.toHaveBeenCalled();
     expect(authenticate).not.toHaveBeenCalled();
     expect(readProof).not.toHaveBeenCalled();
     expect(openPair).not.toHaveBeenCalled();
@@ -127,6 +131,23 @@ describe("explicit connector ingress remains disabled", () => {
     expect(denied).toHaveBeenCalledTimes(1);
     expect(f.env.MCP_SESSION.get).not.toHaveBeenCalled();
     expect(f.fetch).not.toHaveBeenCalled();
+  });
+
+  it("accepts only bounded, unique opaque tab references and never rich browser data", async () => {
+    const { parseBrowserOnlyTabsReply } = await import("../src/control-plane/browser-only-tabs.js");
+    const requestId = "12345678-1234-4234-8234-123456789abc";
+    const marker = { type: "browser-only-tabs-result", version: 1, requestId };
+    const ok = { ...marker, status: "ok", tabRefs: ["tab_1", "tab-2"] };
+    expect(parseBrowserOnlyTabsReply(JSON.stringify(ok))).toEqual({ requestId, status: "ok", tabRefs: ["tab_1", "tab-2"] });
+    expect(parseBrowserOnlyTabsReply(JSON.stringify({ ...marker, status: "unavailable" })))
+      .toEqual({ requestId, status: "unavailable" });
+    for (const bad of [
+      { ...ok, url: "https://example.invalid" }, { ...ok, tabRefs: ["same", "same"] },
+      { ...ok, tabRefs: ["tab_1\n"] }, { ...ok, requestId: "foreign" },
+      { ...ok, tabRefs: ["x".repeat(129)] }, { ...ok, tabRefs: Array.from({ length: 101 }, (_, i) => String(i)) },
+      { ...ok, status: "unavailable" }, { ...marker, status: "unavailable", error: "raw detail" },
+    ]) expect(parseBrowserOnlyTabsReply(JSON.stringify(bad))).toBeNull();
+    expect(parseBrowserOnlyTabsReply(" ".repeat(16_385))).toBeNull();
   });
 
   it("recognizes exactly the auxiliary request shape without treating it as permission", () => {

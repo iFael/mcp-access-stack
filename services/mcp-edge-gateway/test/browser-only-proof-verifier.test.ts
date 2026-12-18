@@ -387,6 +387,108 @@ async function auxiliaryLaneFixture(
     send: () => lane.sendBrowserTabs(authenticate, f.initial.runtimeId) };
 }
 
+describe("private browser-only tab replies on the bound Durable Object socket", () => {
+  async function tabsFixture() {
+    const issuer = await authenticatedRequestFixture();
+    await issuer.storage.delete(issuer.challengeKey);
+    const issued = await issuer.issue(await issuer.proofFor());
+    if (issued.kind !== "issued") throw new Error("Expected a host challenge");
+    const f = await auxiliaryLaneFixture(issuer);
+    f.selectProof(await issuer.possession(issued.challenge), issued.challenge.attemptId);
+    expect((await f.attach()).status).toBe(204);
+
+    // Fixture session authority only. Not an OAuth scope, enrollment, or
+    // production tool caller. Its exact current row is part of the lease read.
+    const sessionKey = "fixture:tab-list-session";
+    const principal = await f.authenticate();
+    const actor = { sessionRef: "test-session-1", ownerUserId: principal.userId,
+      subject: principal.subject, capability: "browser_tabs" as const };
+    await f.storage.put(sessionKey, actor);
+    const authority = {
+      authenticate: async () => actor,
+      checkSession: jest.fn(async (tx: Pick<AccountStorage, "get">, expected: typeof actor) => {
+        const current = await tx.get<typeof actor>(sessionKey);
+        return current?.sessionRef === expected.sessionRef && current.ownerUserId === expected.ownerUserId &&
+          current.subject === expected.subject && current.capability === expected.capability;
+      }),
+    };
+    const launch = async () => {
+      let sent!: (frame: string) => void;
+      const dispatch = new Promise<string>(resolve => { sent = resolve; });
+      f.auxiliary.send.mockImplementationOnce(frame => { sent(frame); });
+      const response = f.lane.requestBrowserTabs(authority, f.initial.runtimeId);
+      const frame = await Promise.race([dispatch, response.then(() => { throw new Error("Tab request was not sent"); })]);
+      const request = JSON.parse(frame) as { requestId: string };
+      expect(request).toEqual({ type: "browser-only-tabs", version: 1, requestId: expect.any(String) });
+      return { response, reply: (requestId = request.requestId) => JSON.stringify({
+        type: "browser-only-tabs-result", version: 1, requestId, status: "ok", tabRefs: ["tab_fixture"],
+      }) };
+    };
+    const receive = async (frame: string) => {
+      f.session.webSocketMessage(f.auxiliary as unknown as WebSocket, frame);
+      await f.ctx.waitUntil.mock.calls.at(-1)?.[0];
+    };
+    return { ...f, actor, authority, sessionKey, launch, receive };
+  }
+
+  it("returns the exact owner's refs only through B, not a mismatched socket or request", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await tabsFixture();
+      await expect(f.lane.requestBrowserTabs(undefined, f.initial.runtimeId)).resolves.toEqual({ status: "unavailable" });
+      await expect(f.lane.requestBrowserTabs({ ...f.authority,
+        authenticate: async () => ({ ...f.actor, ownerUserId: "not the owner" }),
+      }, f.initial.runtimeId)).resolves.toEqual({ status: "unavailable" });
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      const { response, reply } = await f.launch();
+      await expect(f.lane.requestBrowserTabs(f.authority, f.initial.runtimeId)).resolves.toEqual({ status: "unavailable" });
+      await f.lane.receiveBrowserTabs(f.primary as unknown as WebSocket, reply());
+      await f.receive(reply(crypto.randomUUID()));
+      expect(f.authority.checkSession).toHaveBeenCalledTimes(1);
+      await f.receive(reply());
+      await expect(response).resolves.toEqual({ status: "ok", tabRefs: ["tab_fixture"] });
+      await f.receive(reply()); // Same wire ID cannot deliver again.
+      expect(f.authority.checkSession).toHaveBeenCalledTimes(2);
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+      expect(f.primary.serializeAttachment).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it.each(["session rotated", "expired", "slot revoked", "socket closed"] as const)(
+    "discards pending refs when %s without waiting under the slot guard", async outcome => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const f = await tabsFixture();
+        const { response, reply } = await f.launch();
+        switch (outcome) {
+          case "session rotated":
+            await f.storage.put(f.sessionKey, { ...f.actor, sessionRef: "test-session-2" });
+            await f.receive(reply());
+            break;
+          case "expired":
+            await jest.advanceTimersByTimeAsync(5_000);
+            break;
+          case "slot revoked":
+            await f.lane.runAuthorityMutation(() => f.storage.transaction(tx =>
+              tx.put(AUXILIARY_SLOT_AUTHORITY_KEY, { ...f.slotRow, state: "revoked", revision: f.slotRow.revision + 1 })));
+            expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+            break;
+          case "socket closed":
+            f.session.webSocketClose(f.auxiliary as unknown as WebSocket, 1000, "", true);
+            break;
+        }
+        await expect(response).resolves.toEqual({ status: "unavailable" });
+        await f.lane.receiveBrowserTabs(f.auxiliary as unknown as WebSocket, reply());
+        expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+        expect(f.primary.send).not.toHaveBeenCalled();
+        expect(f.primary.close).not.toHaveBeenCalled();
+      } finally { jest.useRealTimers(); }
+    },
+  );
+});
+
 describe("authenticated auxiliary attach and guarded browser_tabs in process only", () => {
   it("keeps the public Worker dark and admits one signed private invocation to B, never A", async () => {
     jest.useFakeTimers({ now: observedAt });
