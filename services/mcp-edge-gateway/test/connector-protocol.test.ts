@@ -2,7 +2,7 @@ import { describe, expect, it, jest } from "@jest/globals";
 import * as protocol from "../src/protocol.js";
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
-  DurableObject: class {},
+  DurableObject: class { constructor(protected readonly ctx: unknown) {} },
 }), { virtual: true });
 import { EDGE_PROTOCOL_VERSION, resolveConnectorProtocol } from "../src/protocol.js";
 
@@ -41,6 +41,121 @@ const verifiedAuxiliary = {
   ...boundAuxiliary, state: "verified", scope: "browser-only",
   expiresAtMs: Date.UTC(2099, 0, 1),
 } as const;
+
+async function connectorIngressFixture() {
+  const { default: worker, McpSession } = await import("../src/index.js");
+  const read = jest.fn(async (_key: string) => undefined);
+  const write = jest.fn(async (_key: string, _value: unknown) => {});
+  const acceptWebSocket = jest.fn();
+  const ctx = {
+    storage: { get: read, put: write },
+    blockConcurrencyWhile: jest.fn((callback: () => Promise<void>) => callback()),
+    acceptWebSocket,
+  };
+  const env = {
+    MCP_EDGE_ENABLED: "true",
+    MCP_CONNECTOR_TOKEN: fixtureConnectorToken,
+    MCP_SESSION: { idFromName: jest.fn((_name: string) => "fixture"), get: jest.fn() },
+  };
+  const session = new McpSession(ctx as never, env as never);
+  await ctx.blockConcurrencyWhile.mock.results[0]?.value;
+  read.mockClear();
+  const fetch = jest.fn((request: Request) => session.fetch(request));
+  env.MCP_SESSION.get.mockReturnValue({ fetch });
+  return { worker, session, env, fetch, read, write, acceptWebSocket };
+}
+
+describe("explicit connector ingress remains disabled", () => {
+  const roleHeader = "x-mcp-connector-role";
+  const authorization = `Bearer ${fixtureConnectorToken}`;
+
+  const auxiliaryRequests = () => {
+    const dup = new Headers({ upgrade: "websocket" });
+    dup.append(roleHeader, "browser-only");
+    dup.append(roleHeader, "browser-only");
+    return [
+      new Request(endpoint, { headers: { [roleHeader]: "browser-only", upgrade: "websocket" } }),
+      new Request(endpoint, { headers: { [roleHeader]: "browser-only", authorization, upgrade: "websocket" } }),
+      new Request(endpoint, { headers: { [roleHeader]: "", authorization, upgrade: "websocket" } }),
+      new Request(endpoint, { headers: { [roleHeader]: "primary", authorization, upgrade: "websocket" } }),
+      new Request(endpoint, { headers: dup }),
+      new Request(endpoint, { headers: { [roleHeader]: "browser-only" } }),
+      new Request(endpoint, { method: "POST", headers: { [roleHeader]: "browser-only", upgrade: "websocket" } }),
+      new Request(endpoint.replace("=3", "=2"), { headers: { [roleHeader]: "browser-only", upgrade: "websocket" } }),
+      new Request(endpoint + "&role=browser-only", { headers: { authorization, upgrade: "websocket" } }),
+      new Request(endpoint + "&r%6fle=primary", { headers: { authorization, upgrade: "websocket" } }),
+    ];
+  };
+
+  async function expectUnavailable(response: Response) {
+    expect(response.status).toBe(403);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("www-authenticate")).toBeNull();
+    expect(await response.json()).toEqual({ error: "connector_unavailable" });
+  }
+
+  it("recognizes exactly the auxiliary request shape without treating it as permission", () => {
+    const requests = auxiliaryRequests();
+    const classify = protocol.classifyConnectorIngress;
+    expect(classify(requests[0]!, new URL(requests[0]!.url))).toBe("browser-only");
+    for (const request of requests.slice(1)) {
+      expect(classify(request, new URL(request.url))).toBe("invalid");
+    }
+    const legacy = new Request(endpoint, { headers: { authorization, upgrade: "websocket" } });
+    expect(classify(legacy, new URL(legacy.url))).toBe("legacy-primary");
+  });
+
+  it("does not look up the DO or check or forward a primary credential on a marked or ambiguous request", async () => {
+    const f = await connectorIngressFixture();
+    const digest = jest.spyOn(crypto.subtle, "digest");
+    const importKey = jest.spyOn(crypto.subtle, "importKey");
+    try {
+      for (const request of auxiliaryRequests()) await expectUnavailable(await f.worker.fetch(request, f.env as never));
+      await expectUnavailable(await f.worker.fetch(auxiliaryRequests()[0]!, { ...f.env, MCP_CONNECTOR_TOKEN: undefined } as never));
+      expect(f.env.MCP_SESSION.idFromName).not.toHaveBeenCalled();
+      expect(f.env.MCP_SESSION.get).not.toHaveBeenCalled();
+      expect(f.fetch).not.toHaveBeenCalled();
+      expect(digest).not.toHaveBeenCalled();
+      expect(importKey).not.toHaveBeenCalled();
+      expect(f.read).not.toHaveBeenCalled();
+      expect(f.write).not.toHaveBeenCalled();
+      expect(f.acceptWebSocket).not.toHaveBeenCalled();
+    } finally { digest.mockRestore(); importKey.mockRestore(); }
+  });
+
+  it("rejects a marked or ambiguous request at McpSession before opening or selecting a socket", async () => {
+    const f = await connectorIngressFixture();
+    const open = jest.spyOn(f.session as unknown as { handleConnectorUpgrade(request: Request): Promise<Response> },
+      "handleConnectorUpgrade").mockImplementation(async () => new Response(null, { status: 204 }));
+    const importKey = jest.spyOn(crypto.subtle, "importKey");
+    try {
+      for (const request of auxiliaryRequests()) await expectUnavailable(await f.session.fetch(request));
+      expect(open).not.toHaveBeenCalled();
+      expect(importKey).not.toHaveBeenCalled();
+      expect(f.read).not.toHaveBeenCalled();
+      expect(f.write).not.toHaveBeenCalled();
+      expect(f.acceptWebSocket).not.toHaveBeenCalled();
+    } finally { open.mockRestore(); importKey.mockRestore(); }
+  });
+
+  it("passes the original legacy request through Worker to McpSession with unchanged responses", async () => {
+    const f = await connectorIngressFixture();
+    const noUpgrade = new Request(endpoint, { headers: { authorization } });
+    const wrongProtocol = new Request(endpoint.replace("=3", "=2"), { headers: { authorization, upgrade: "websocket" } });
+    const upgradeRequired = await f.worker.fetch(noUpgrade, f.env as never);
+    expect(upgradeRequired.status).toBe(426);
+    expect(upgradeRequired.headers.get("cache-control")).toBe("no-store");
+    expect(await upgradeRequired.json()).toEqual({ error: "websocket_required" });
+    const protocolDenied = await f.worker.fetch(wrongProtocol, f.env as never);
+    expect(protocolDenied.status).toBe(409);
+    expect(protocolDenied.headers.get("cache-control")).toBe("no-store");
+    expect(await protocolDenied.json()).toEqual({ error: "connector_protocol_not_allowed" });
+    expect(f.fetch).toHaveBeenCalledTimes(2);
+    expect(f.fetch.mock.calls[0]?.[0]).toBe(noUpgrade);
+    expect(f.fetch.mock.calls[1]?.[0]).toBe(wrongProtocol);
+    expect(f.acceptWebSocket).not.toHaveBeenCalled();
+  });
+});
 
 function loadAdmissionPolicy() {
   expect(typeof protocol.decideConnectorAdmission).toBe("function");

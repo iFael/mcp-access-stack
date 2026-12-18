@@ -121,6 +121,8 @@ import {
   jsonResponse,
   parseConnectorToEdgeMessage,
   resolveConnectorProtocol,
+  browserOnlyConnectorUnavailable,
+  classifyConnectorIngress,
   utf8ByteLength,
   type EdgeHttpCancelMessage,
   type EdgeHttpRequestMessage,
@@ -880,6 +882,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       });
     }
     if (url.pathname === "/connector") {
+      if (classifyConnectorIngress(request, url) !== "legacy-primary") return browserOnlyConnectorUnavailable();
       return this.handleConnectorUpgrade(request);
     }
     if (url.pathname === "/companion") {

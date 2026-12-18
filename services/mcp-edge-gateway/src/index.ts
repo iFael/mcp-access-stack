@@ -4,6 +4,8 @@ import { createEdgeHealthStatus } from "./health.js";
 import { authorizeReceiptReader, RECEIPT_READER_PATH } from "./control-plane/receipt-reader.js";
 import {
   EDGE_SESSION_NAME,
+  browserOnlyConnectorUnavailable,
+  classifyConnectorIngress,
   connectorTokenMatches,
   decideConnectorAdmission,
   isAllowedEdgeRequest,
@@ -69,6 +71,19 @@ export default {
         status: number; body: Record<string, unknown>;
       };
       return jsonResponse(result.body, result.status);
+    }
+
+    if (url.pathname === "/connector") {
+      // Never resolve the primary DO or verify the legacy bearer in an
+      // auxiliary or ambiguous request. The auxiliary lane remains disabled.
+      if (classifyConnectorIngress(request, url) !== "legacy-primary") return browserOnlyConnectorUnavailable();
+      const admission = await decideConnectorAdmission({
+        role: "primary",
+        authorization: request.headers.get("authorization"),
+        expectedToken: env.MCP_CONNECTOR_TOKEN,
+      });
+      if (admission.kind !== "primary") return admission.response;
+      return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
     }
 
     const sessionId = env.MCP_SESSION.idFromName(EDGE_SESSION_NAME);
@@ -243,17 +258,6 @@ export default {
         body: Record<string, unknown>;
       };
       return jsonResponse(result.body, result.status);
-    }
-
-    if (url.pathname === "/connector") {
-      // The deployed route supports only legacy primary admission; it does not
-      // derive a connector role or auxiliary proof from the request.
-      const admission = await decideConnectorAdmission({
-        role: "primary",
-        authorization: request.headers.get("authorization"),
-        expectedToken: env.MCP_CONNECTOR_TOKEN,
-      });
-      return admission.kind === "primary" ? session.fetch(request) : admission.response;
     }
 
     if (url.pathname === "/companion") {
