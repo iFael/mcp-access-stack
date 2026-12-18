@@ -74,6 +74,33 @@ export function readBrowserOnlyEnrollmentSlotPolicy(env: EdgeControlPlaneEnv): B
   }
 }
 
+const AUXILIARY_SLOT_AUTHORITY_KEY = "account:browser-only-slot-authority:v1:auxiliary";
+
+/** Read-only veto for the configured target; never creates or trusts a missing
+ * record and does not confer any enrollment, key, transport, or host rights.
+ * Call again on the caller's transaction storage before effects.
+ */
+export async function matchesDurableBrowserOnlySlotAuthority(
+  storage: Pick<OwnerOAuthStorage, "get">, policy: BrowserOnlyEnrollmentSlotPolicy | null,
+): Promise<boolean> {
+  if (policy === null) return false;
+  try {
+    const value = await storage.get<unknown>(AUXILIARY_SLOT_AUTHORITY_KEY);
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+    const row = value as Record<string, unknown>;
+    const expected = {
+      version: 1, state: "approved", slotId: "auxiliary", revision: policy.revision,
+      ownerUserId: policy.ownerUserId, registrationId: policy.registrationId, runtimeId: policy.runtimeId,
+      purpose: "browser-only", audience: policy.audience,
+    };
+    const fields = Object.entries(expected);
+    return Object.keys(row).length === fields.length &&
+      fields.every(([key, expectedValue]) => Object.hasOwn(row, key) && row[key] === expectedValue);
+  } catch {
+    return false;
+  }
+}
+
 export class EdgeControlPlaneConfigurationError extends Error {
   constructor(message: string) {
     super(message);

@@ -3,7 +3,7 @@
 import { readPinnedOwnerCredentialVersion, verifyPinnedOwnerPassword } from "@mcp-access-stack/mcp-owner-auth";
 import { EdgeAccountStore } from "./account-store.js";
 import type { prepareBrowserOnlyPublicPin } from "./browser-only-public-pin.js";
-import type { BrowserOnlyEnrollmentSlotPolicy } from "./runtime.js";
+import { matchesDurableBrowserOnlySlotAuthority, type BrowserOnlyEnrollmentSlotPolicy } from "./runtime.js";
 
 export type AdminDevice = {
   id: string;
@@ -223,7 +223,7 @@ export class DeviceAdminDashboard {
       const { sessionStorageKey, credentialVersion, display: { scope, expiresAtMs } } = snapshot;
       const budgetKey = `device-admin-browser-approval-budget:v1:${policy.slotId}:${scope.ownerUserId}`;
       const attemptReserved = await transact(async tx => {
-        if (!(await this.currentBrowserOnlyApprovalSession(tx, sessionStorageKey, scope.ownerUserId,
+        if (!(await this.currentBrowserOnlyApprovalSession(tx, sessionStorageKey, policy,
           credentialVersion, expiresAtMs))) return false;
         const now = Date.now();
         const existing = await tx.get<unknown>(BROWSER_ONLY_APPROVAL_KEY);
@@ -241,7 +241,7 @@ export class DeviceAdminDashboard {
       if (!attemptReserved || Date.now() >= expiresAtMs ||
           !(await verifyPinnedOwnerPassword(this.storage, scope.ownerUserId, credentialVersion, password))) return false;
       const stored = await transact(async tx => {
-        if (!(await this.currentBrowserOnlyApprovalSession(tx, sessionStorageKey, scope.ownerUserId,
+        if (!(await this.currentBrowserOnlyApprovalSession(tx, sessionStorageKey, policy,
           credentialVersion, expiresAtMs))) return false;
         const existing = await tx.get<unknown>(BROWSER_ONLY_APPROVAL_KEY);
         const approvedAtMs = Date.now();
@@ -271,7 +271,7 @@ export class DeviceAdminDashboard {
     const snapshot = await this.browserOnlyConsentSnapshot(request, policy.origin, intent);
     if (!snapshot) return null;
     const { sessionStorageKey, credentialVersion, display } = snapshot;
-    if (!(await this.currentBrowserOnlyApprovalSession(this.storage, sessionStorageKey, policy.ownerUserId,
+    if (!(await this.currentBrowserOnlyApprovalSession(this.storage, sessionStorageKey, policy,
       credentialVersion, display.expiresAtMs))) return null;
     const confirmationDigest = await hashHex(JSON.stringify([
       "browser-only-enrollment-approval:v1", policy.revision, display.confirmationDigest,
@@ -282,12 +282,15 @@ export class DeviceAdminDashboard {
   }
 
   private async currentBrowserOnlyApprovalSession(
-    tx: AdminStorage, sessionStorageKey: string, ownerUserId: string, credentialVersion: string, deadline: number,
+    tx: AdminStorage, sessionStorageKey: string, policy: BrowserOnlyEnrollmentSlotPolicy,
+    credentialVersion: string, deadline: number,
   ): Promise<boolean> {
+    const ownerUserId = policy.ownerUserId;
     const session = await tx.get<AdminSession>(sessionStorageKey);
     if (session?.userId !== ownerUserId || session.credentialVersion !== credentialVersion ||
         !Number.isSafeInteger(session.expiresAt) || deadline > session.expiresAt) return false;
-    if (await readPinnedOwnerCredentialVersion(tx, ownerUserId) !== credentialVersion ||
+    if (!(await matchesDurableBrowserOnlySlotAuthority(tx, policy)) ||
+        await readPinnedOwnerCredentialVersion(tx, ownerUserId) !== credentialVersion ||
         (await new EdgeAccountStore(tx).getUser(ownerUserId))?.id !== ownerUserId) return false;
     return Date.now() < deadline;
   }

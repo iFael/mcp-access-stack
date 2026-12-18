@@ -236,6 +236,7 @@ type ReceiptAPI = {
 };
 
 const approvalKey = "device-admin-browser-approval:v1:auxiliary";
+const slotAuthorityKey = "account:browser-only-slot-authority:v1:auxiliary";
 const ownerPassword = "fixture owner passphrase for dashboard";
 const replacementPassword = "fixture owner passphrase after rotation";
 const ownerPinKey = "owner:user-id:v1";
@@ -304,8 +305,13 @@ async function durableApprovalFixture(versioned = true) {
     readBrowserOnlyEnrollmentSlotPolicy?: (config: Record<string, string>) => ReceiptPolicy | null;
   }).readBrowserOnlyEnrollmentSlotPolicy;
   const policy = readPolicy?.(env) ?? null;
+  // Only this fixture establishes a durable record. Production never derives
+  // enablement from the policy parser or from an owner's approval.
+  const slotAuthority = { ...setting, state: "approved", slotId: "auxiliary", purpose: "browser-only",
+    audience: ownerOrigin + "/connector" };
+  await storage.put(slotAuthorityKey, slotAuthority);
   return {
-    storage, auth, dashboard, cookie, intent, setting, env, policy, readPolicy,
+    storage, auth, dashboard, cookie, intent, setting, env, policy, readPolicy, slotAuthority,
     count: () => checks,
     beforeFinalTransaction: (action: () => void | Promise<void>) => {
       const finalStart = storage.transactionsStarted + 2;
@@ -348,7 +354,8 @@ describe("permanent browser-only consent receipt, no enrollment or route", () =>
     });
     expect(JSON.stringify(saved)).not.toContain(ownerPassword);
     expect(JSON.stringify(saved)).not.toContain(f.cookie.split("=")[1]!);
-    expect([...f.storage.values.keys()].some(key => key.startsWith("account:browser-only-"))).toBe(false);
+    expect([...f.storage.values.keys()].filter(key => key.startsWith("account:browser-only-"))).toEqual([slotAuthorityKey]);
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(f.slotAuthority);
     expect((await f.dashboard.handle(ownerPost(f.cookie, ownerOrigin, "same-origin", url + "/browser-only"))).status).toBe(404);
   });
 
@@ -388,6 +395,57 @@ describe("permanent browser-only consent receipt, no enrollment or route", () =>
     expect((await f.dashboard.handle(new Request(url + "/data", { headers: { cookie: f.cookie } }))).status).toBe(401);
   });
 
+
+  it("does not treat configured policy alone, disagreement, disabled state, or unreadable slot as approval authority", async () => {
+    const f = await durableApprovalFixture();
+    const display = await f.display();
+    expect(display).not.toBeNull();
+    const digest = display!.confirmationDigest;
+    const budgetKey = "device-admin-browser-approval-budget:v1:auxiliary:" + f.setting.ownerUserId;
+    const afterSignIn = f.count();
+    for (const value of [
+      undefined, null, [], { ...f.slotAuthority, state: "disabled" },
+      { ...f.slotAuthority, revision: f.setting.revision + 1 },
+      { ...f.slotAuthority, ownerUserId: "usr_10000000-2000-4000-8000-100000000008" },
+      { ...f.slotAuthority, registrationId: "brg_10000000-2000-4000-8000-100000000008" },
+      { ...f.slotAuthority, runtimeId: "rt_10000000-2000-4000-8000-100000000008" },
+      { ...f.slotAuthority, purpose: "primary" },
+      { ...f.slotAuthority, audience: ownerOrigin + "/other-connector" },
+      { ...f.slotAuthority, extra: true },
+    ]) {
+      if (value === undefined) await f.storage.delete(slotAuthorityKey);
+      else await f.storage.put(slotAuthorityKey, value);
+      expect(await f.display()).toBeNull();
+      expect(await f.approve(digest)).toBe(false);
+      expect(await f.storage.get(approvalKey)).toBeUndefined();
+      expect(await f.storage.get(budgetKey)).toBeUndefined();
+      expect(await f.storage.get(slotAuthorityKey)).toEqual(value);
+    }
+
+    const read = f.storage.get.bind(f.storage);
+    f.storage.get = async <T>(key: string): Promise<T | undefined> => {
+      if (key === slotAuthorityKey) throw new Error("Test slot read unavailable");
+      return read<T>(key);
+    };
+    expect(await f.display()).toBeNull();
+    expect(await f.approve(digest)).toBe(false);
+    expect(await read(approvalKey)).toBeUndefined();
+    expect(await read(budgetKey)).toBeUndefined();
+    expect(f.count()).toBe(afterSignIn);
+  });
+
+  it("reselects the current authoritative slot inside the final approval transaction", async () => {
+    const f = await durableApprovalFixture();
+    const display = await f.display();
+    expect(display).not.toBeNull();
+    const replacement = { ...f.slotAuthority, revision: f.setting.revision + 1 };
+    f.beforeFinalTransaction(() => f.storage.put(slotAuthorityKey, replacement));
+    expect(await f.approve(display!.confirmationDigest)).toBe(false);
+    expect(await f.storage.get(approvalKey)).toBeUndefined();
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(replacement);
+    expect(await f.display()).toBeNull();
+  });
+
   it("allows only five failed-attempt reservations under parallel submissions and records no approval", async () => {
     const f = await durableApprovalFixture();
     const display = await f.display();
@@ -414,7 +472,8 @@ describe("permanent browser-only consent receipt, no enrollment or route", () =>
       expect(await f.approve(display!.confirmationDigest)).toBe(false);
       expect(await f.storage.get(approvalKey)).toMatchObject({ expiresAtMs: f.intent.expiresAtMs });
       expect(await f.display()).toBeNull();
-      expect([...f.storage.values.keys()].some(key => key.startsWith("account:browser-only-"))).toBe(false);
+      expect([...f.storage.values.keys()].filter(key => key.startsWith("account:browser-only-"))).toEqual([slotAuthorityKey]);
+      expect(await f.storage.get(slotAuthorityKey)).toEqual(f.slotAuthority);
     } finally {
       jest.useRealTimers();
     }
