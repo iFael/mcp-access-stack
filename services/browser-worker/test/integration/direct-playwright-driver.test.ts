@@ -94,10 +94,22 @@ describe("DirectPlaywrightDriver", () => {
         // Decode entirely inside this synthetic Page, without adding an
         // element, writing a screenshot, or requesting an external resource.
         const rgb = await page.evaluate(async jpeg => {
+          // These native APIs are available inside Page, not the Node test runner.
+          type Bitmap = { readonly width: number; readonly height: number; close(): void };
+          const browser = globalThis as typeof globalThis & {
+            createImageBitmap(blob: Blob): Promise<Bitmap>;
+            OffscreenCanvas: new (width: number, height: number) => {
+              getContext(kind: "2d"): {
+                drawImage(image: Bitmap, sx: number, sy: number, sw: number, sh: number,
+                  dx: number, dy: number, dw: number, dh: number): void;
+                getImageData(x: number, y: number, width: number, height: number): { data: Uint8ClampedArray };
+              } | null;
+            };
+          };
           const bytes = Uint8Array.from(atob(jpeg), char => char.charCodeAt(0));
-          const image = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
+          const image = await browser.createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
           try {
-            const pixel = new OffscreenCanvas(1, 1).getContext("2d");
+            const pixel = new browser.OffscreenCanvas(1, 1).getContext("2d");
             if (!pixel) throw new Error("fixture JPEG decoder unavailable");
             pixel.drawImage(image, Math.floor(image.width / 2), Math.floor(image.height / 2), 1, 1, 0, 0, 1, 1);
             return Array.from(pixel.getImageData(0, 0, 1, 1).data).slice(0, 3);
@@ -113,7 +125,12 @@ describe("DirectPlaywrightDriver", () => {
     }
 
     const before = await paintedFrame(0, 0);
-    await page.evaluate(() => { document.body.style.backgroundColor = "#1122ee"; });
+    await page.evaluate(() => {
+      const browser = globalThis as typeof globalThis & {
+        document: { body: { style: { backgroundColor: string } } };
+      };
+      browser.document.body.style.backgroundColor = "#1122ee";
+    });
     const after = await paintedFrame(before.seq, 2);
     expect(after.data).not.toBe(before.data);
     expect(driver.currentPage()).toBe(page);
