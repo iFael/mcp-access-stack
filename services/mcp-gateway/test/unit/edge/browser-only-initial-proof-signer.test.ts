@@ -93,11 +93,23 @@ describe("VM2 initial proof claim admission", () => {
   });
 });
 
+async function ed25519FixturePair(extractable = false) {
+  const pair = await crypto.subtle.generateKey("Ed25519", extractable, ["sign", "verify"]);
+  if (!("privateKey" in pair) || !("publicKey" in pair) ||
+      pair.privateKey.type !== "private" || pair.publicKey.type !== "public" ||
+      pair.privateKey.algorithm.name !== "Ed25519" || pair.publicKey.algorithm.name !== "Ed25519" ||
+      pair.privateKey.extractable !== extractable ||
+      !pair.privateKey.usages.includes("sign") || !pair.publicKey.usages.includes("verify")) {
+    throw new Error("Expected a usable Ed25519 fixture key pair");
+  }
+  return pair;
+}
+
 describe("VM2 initial proof with genuine JOSE", () => {
   it("emits a JWT only the enrolled public key verifies, with the exact configured context", async () => {
     const { jwtVerify } = await import("edge-browser-jose");
-    const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
-    const wrong = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+    const pair = await ed25519FixturePair();
+    const wrong = await ed25519FixturePair();
     const publicSpki = await crypto.subtle.exportKey("spki", pair.publicKey);
     const fingerprint = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", publicSpki)), byte =>
       byte.toString(16).padStart(2, "0")).join("");
@@ -115,8 +127,8 @@ describe("VM2 initial proof with genuine JOSE", () => {
   });
 
   it("does not return a signature for a non-signing key, a retreating clock or a late acknowledgement", async () => {
-    const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
-    const exportable = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+    const pair = await ed25519FixturePair();
+    const exportable = await ed25519FixturePair(true);
     for (const wrongKey of [pair.publicKey, exportable.privateKey]) {
       await expect(signBrowserOnlyInitialProof(challenge, binding, wrongKey, () => now)).resolves.toBeNull();
     }

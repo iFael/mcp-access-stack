@@ -53,6 +53,13 @@ describe("VM2 bootstrap request claims", () => {
 
 async function enrolled() {
   const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+  if (!("privateKey" in pair) || !("publicKey" in pair) ||
+      pair.privateKey.type !== "private" || pair.publicKey.type !== "public" ||
+      pair.privateKey.algorithm.name !== "Ed25519" || pair.publicKey.algorithm.name !== "Ed25519" ||
+      pair.privateKey.extractable !== false ||
+      !pair.privateKey.usages.includes("sign") || !pair.publicKey.usages.includes("verify")) {
+    throw new Error("Expected a usable Ed25519 fixture key pair");
+  }
   const spki = await crypto.subtle.exportKey("spki", pair.publicKey);
   const fingerprint = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", spki)), value =>
     value.toString(16).padStart(2, "0")).join("");
