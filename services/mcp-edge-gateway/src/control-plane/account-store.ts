@@ -770,6 +770,17 @@ export class EdgeAccountStore {
     );
   }
 
+  /** On first structural preparation, mere presence (even corrupt/expired)
+   * blocks bootstrap. This read must use the same transaction as the proposal.
+   * There is currently no durable v2 grant/pin writer.
+   */
+  async hasNoBrowserOnlyGrantOrPin(registrationId: string): Promise<boolean> {
+    if (registrationId.length !== 40 ||
+        !/^brg_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(registrationId)) return false;
+    return await this.storage.get<unknown>(browserOnlyRegistrationKey(registrationId)) === undefined &&
+      await this.storage.get<unknown>(browserOnlyPinKey(registrationId)) === undefined;
+  }
+
   /** Preserve the tombstone. There is intentionally no enrollment method. */
   async revokeBrowserOnlyRegistration(
     principal: BrowserOnlyRegistrationPrincipal,
@@ -862,7 +873,7 @@ export class EdgeAccountStore {
       return await transaction(async storage => {
         const user = await new EdgeAccountStore(storage, true).getUser(ownerId);
         if (user?.id !== ownerId) return denied;
-        const key = `account:browser-only-registration:v1:${registrationId}`;
+        const key = browserOnlyRegistrationKey(registrationId);
         const record = readBrowserOnlyRegistration(await storage.get<unknown>(key), registrationId, ownerId);
         return record ? check(storage, key, record, new Date().toISOString()) : denied;
       });
@@ -1321,6 +1332,10 @@ function readBrowserOnlyRegistration(
   return isCanonicalRegistrationDate(value.revokedAt) && value.revokedAt < record.expiresAt
     ? { ...record, revokedAt: value.revokedAt }
     : null;
+}
+
+function browserOnlyRegistrationKey(registrationId: string): string {
+  return `account:browser-only-registration:v1:${registrationId}`;
 }
 
 function browserOnlyPinKey(registrationId: string): string {

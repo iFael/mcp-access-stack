@@ -226,7 +226,11 @@ describe("DeviceAdminDashboard", () => {
 const ownerOrigin = "https://edge.example";
 
 type ReceiptPolicy = { readonly origin: string; readonly audience: string; readonly revision: number };
+type SlotPreparationDisplay = { operationId: string; confirmationDigest: string; expiresAtMs: number };
 type ReceiptAPI = {
+  beginBrowserOnlySlotAuthorityPreparation?: (request: Request, policy: ReceiptPolicy | null) => Promise<SlotPreparationDisplay | null>;
+  confirmBrowserOnlySlotAuthorityPreparation?: (request: Request, policy: ReceiptPolicy | null,
+    operationId: string, confirmationDigest: string, password: string) => Promise<boolean>;
   describeBrowserOnlyEnrollmentApproval?: (
     request: Request, policy: ReceiptPolicy | null, intent: BrowserOnlyConsentIntent,
   ) => Promise<{ confirmationDigest: string } | null>;
@@ -237,6 +241,7 @@ type ReceiptAPI = {
 
 const approvalKey = "device-admin-browser-approval:v1:auxiliary";
 const slotAuthorityKey = "account:browser-only-slot-authority:v1:auxiliary";
+const preparationKey = "device-admin-browser-slot-preparation:v1:auxiliary";
 const ownerPassword = "fixture owner passphrase for dashboard";
 const replacementPassword = "fixture owner passphrase after rotation";
 const ownerPinKey = "owner:user-id:v1";
@@ -247,6 +252,8 @@ class ReceiptMemoryStorage {
   transactionsStarted = 0;
   beforeTransaction: ((sequence: number) => void | Promise<void>) | undefined;
   beforeReceiptCommit: (() => void) | undefined;
+  beforePreparationCommit: (() => void) | undefined;
+  afterPreparationCommit: (() => void) | undefined;
   async get<T>(key: string): Promise<T | undefined> { return structuredClone(this.values.get(key)) as T | undefined; }
   async put<T>(key: string, value: T): Promise<void> { this.values.set(key, structuredClone(value)); }
   async delete(key: string): Promise<boolean> { return this.values.delete(key); }
@@ -259,8 +266,13 @@ class ReceiptMemoryStorage {
       if (JSON.stringify(staged.values.get(approvalKey)) !== JSON.stringify(this.values.get(approvalKey))) {
         this.beforeReceiptCommit?.();
       }
+      const next = staged.values.get(preparationKey) as { state?: string } | undefined;
+      const newlyPrepared = next?.state === "prepared" &&
+        JSON.stringify(next) !== JSON.stringify(this.values.get(preparationKey));
+      if (newlyPrepared) this.beforePreparationCommit?.();
       this.values.clear();
       for (const [key, value] of staged.values) this.values.set(key, value);
+      if (newlyPrepared) this.afterPreparationCommit?.();
       return result;
     });
     this.tail = pending.catch(() => undefined);
@@ -313,6 +325,11 @@ async function durableApprovalFixture(versioned = true) {
   return {
     storage, auth, dashboard, cookie, intent, setting, env, policy, readPolicy, slotAuthority,
     count: () => checks,
+    beginSlot: (request = ownerPost(cookie), binding = policy) =>
+      dashboard.beginBrowserOnlySlotAuthorityPreparation?.(request, binding) ?? Promise.resolve(null),
+    confirmSlot: (shown: SlotPreparationDisplay, supplied = shown, binding = policy) =>
+      dashboard.confirmBrowserOnlySlotAuthorityPreparation?.(ownerPost(cookie), binding, supplied.operationId,
+        supplied.confirmationDigest, ownerPassword) ?? Promise.resolve(false),
     beforeFinalTransaction: (action: () => void | Promise<void>) => {
       const finalStart = storage.transactionsStarted + 2;
       storage.beforeTransaction = sequence => { if (sequence === finalStart) return action(); };
@@ -503,6 +520,142 @@ async function browserConsentIntent(): Promise<BrowserOnlyConsentIntent> {
     },
   };
 }
+
+
+describe("explicit structural slot preparation, no authority or grant writes", () => {
+  it("prepares an unassigned slot once after exact owner confirmation without requiring enrollment approval", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    expect(await f.display()).toBeNull(); // separate enrollment action still requires authority
+    const consent = await f.beginSlot();
+    expect(consent).toMatchObject({
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/u),
+      confirmationDigest: expect.stringMatching(/^[0-9a-f]{64}$/u),
+      expiresAtMs: expect.any(Number),
+      scope: { ownerUserId: f.setting.ownerUserId, slotId: "auxiliary", purpose: "browser-only", revision: 7 },
+    });
+    expect(await f.beginSlot()).toBeNull(); // cannot replace an unexpired intent
+    expect(await f.confirmSlot(consent!, { ...consent!, confirmationDigest: "0".repeat(64) })).toBe(false);
+    const [first, second] = await Promise.all([f.confirmSlot(consent!), f.confirmSlot(consent!)]);
+    expect([first, second].filter(Boolean)).toHaveLength(1);
+    expect(await f.confirmSlot(consent!)).toBe(false);
+    const prepared = await f.storage.get(preparationKey);
+    expect(prepared).toMatchObject({ state: "prepared", operationId: consent!.operationId });
+    expect(JSON.stringify(prepared)).not.toContain(ownerPassword);
+    expect(JSON.stringify(prepared)).not.toContain(f.cookie.split("=")[1]!);
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+    expect(await f.storage.get(approvalKey)).toBeUndefined();
+    expect([...f.storage.values.keys()].some(key => key.startsWith("account:browser-only-"))).toBe(false);
+    expect((await f.dashboard.handle(ownerPost(f.cookie, ownerOrigin, "same-origin", url + "/browser-slot"))).status).toBe(404);
+  });
+
+  it("denies a different origin or unversioned session before creating any structural intent", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    expect(await f.beginSlot(ownerPost(f.cookie, "https://other.example"))).toBeNull();
+    expect(await f.storage.get(preparationKey)).toBeUndefined();
+    const legacy = await durableApprovalFixture(false);
+    await legacy.storage.delete(slotAuthorityKey);
+    expect(await legacy.beginSlot()).toBeNull();
+    expect(await legacy.storage.get(preparationKey)).toBeUndefined();
+  });
+
+  it("requires the exact displayed session and a fresh check of the actual owner password", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const consent = await f.beginSlot();
+    expect(consent).not.toBeNull();
+    const second = await f.dashboard.handle(new Request(url, {
+      method: "POST", headers: { origin: ownerOrigin, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ owner_password: ownerPassword }),
+    }));
+    expect(second.status).toBe(303);
+    const otherCookie = cookies(second);
+    expect(otherCookie).not.toBe(f.cookie);
+    const confirm = (auth: string, password: string) =>
+      f.dashboard.confirmBrowserOnlySlotAuthorityPreparation?.(ownerPost(auth), f.policy,
+        consent!.operationId, consent!.confirmationDigest, password);
+    expect(await confirm(otherCookie, ownerPassword)).toBe(false);
+    expect(await confirm(f.cookie, "wrong fixture password")).toBe(false);
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "pending" });
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+    expect(await confirm(f.cookie, ownerPassword)).toBe(true);
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+  });
+
+  it("requires raw grant/pin absence both when preparing the intent and inside the confirmation CAS", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const reg = f.setting.registrationId;
+    const grantKey = "account:browser-only-registration:v1:" + reg;
+    const pinKey = "account:browser-only-pin:v1:" + reg;
+    await f.storage.put(grantKey, { legacy: "uncertain" });
+    expect(await f.beginSlot()).toBeNull();
+    expect(await f.storage.get(grantKey)).toEqual({ legacy: "uncertain" });
+    await f.storage.delete(grantKey);
+    const consent = await f.beginSlot();
+    expect(consent).not.toBeNull();
+    f.beforeFinalTransaction(() => f.storage.put(pinKey, { legacy: "uncertain" }));
+    expect(await f.confirmSlot(consent!)).toBe(false);
+    expect(await f.storage.get(pinKey)).toEqual({ legacy: "uncertain" });
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "pending" });
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+  });
+
+  it("rejects old authority reapproval, a changed snapshot, or rotation of the confirmed owner credential", async () => {
+    const f = await durableApprovalFixture();
+    const tombstone = { ...f.slotAuthority, state: "revoked" };
+    await f.storage.put(slotAuthorityKey, tombstone);
+    expect(await f.beginSlot()).toBeNull();
+    const nextPolicy = f.readPolicy?.({ ...f.env, MCP_BROWSER_ONLY_AUX_SLOT:
+      JSON.stringify({ ...f.setting, revision: 8 }) }) ?? null;
+    const consent = await f.beginSlot(ownerPost(f.cookie), nextPolicy);
+    expect(consent).not.toBeNull();
+    await f.auth.rotateOwnerPassword(replacementPassword);
+    expect(await f.confirmSlot(consent!, undefined, nextPolicy)).toBe(false);
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(tombstone);
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "pending" });
+
+    const concurrent = await durableApprovalFixture();
+    await concurrent.storage.delete(slotAuthorityKey);
+    const initial = await concurrent.beginSlot();
+    expect(initial).not.toBeNull();
+    const revokedWhileConfirming = { ...concurrent.slotAuthority, state: "revoked" };
+    concurrent.beforeFinalTransaction(() => concurrent.storage.put(slotAuthorityKey, revokedWhileConfirming));
+    expect(await concurrent.confirmSlot(initial!)).toBe(false);
+    expect(await concurrent.storage.get(slotAuthorityKey)).toEqual(revokedWhileConfirming);
+    expect(await concurrent.storage.get(preparationKey)).toMatchObject({ state: "pending" });
+  });
+
+  it("does not confirm an intent whose commit is late or whose durable acknowledgement is lost", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const late = await durableApprovalFixture();
+      await late.storage.delete(slotAuthorityKey);
+      const overdue = await late.beginSlot();
+      expect(overdue).not.toBeNull();
+      late.storage.beforePreparationCommit = () => jest.setSystemTime(overdue!.expiresAtMs);
+      expect(await late.confirmSlot(overdue!)).toBe(false);
+      expect(await late.storage.get(preparationKey)).toMatchObject({ state: "prepared", expiresAtMs: overdue!.expiresAtMs });
+      expect(await late.storage.get(slotAuthorityKey)).toBeUndefined();
+
+      const lost = await durableApprovalFixture();
+      await lost.storage.delete(slotAuthorityKey);
+      const unresolved = await lost.beginSlot();
+      expect(unresolved).not.toBeNull();
+      lost.storage.afterPreparationCommit = () => { throw new Error("fixture acknowledgement lost"); };
+      expect(await lost.confirmSlot(unresolved!)).toBe(false);
+      lost.storage.afterPreparationCommit = undefined;
+      expect(await lost.confirmSlot(unresolved!)).toBe(false);
+      expect(await lost.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+      expect(await lost.storage.get(slotAuthorityKey)).toBeUndefined();
+      expect(await lost.display()).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
 
 function ownerView(cookie: string) {
   return new Request(url, { headers: { cookie } });

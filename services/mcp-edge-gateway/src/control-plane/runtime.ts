@@ -118,6 +118,11 @@ export function readBrowserOnlyEnrollmentSlotPolicy(env: EdgeControlPlaneEnv): B
   }
 }
 
+/** Raw observation for an explicit CAS; a failed read is not an absent row. */
+export function readBrowserOnlySlotAuthorityObservation(storage: Pick<OwnerOAuthStorage, "get">): Promise<unknown> {
+  return storage.get<unknown>(AUXILIARY_SLOT_AUTHORITY_KEY);
+}
+
 /** Read-only veto for the configured target; never creates or trusts a missing
  * record and does not confer any enrollment, key, transport, or host rights.
  * Call again on the caller's transaction storage before effects.
@@ -127,7 +132,7 @@ export async function matchesDurableBrowserOnlySlotAuthority(
 ): Promise<boolean> {
   try {
     if (policy?.[AUXILIARY_SLOT_POLICY] !== true) return false;
-    const row = readSlotAuthority(await storage.get<unknown>(AUXILIARY_SLOT_AUTHORITY_KEY));
+    const row = readSlotAuthority(await readBrowserOnlySlotAuthorityObservation(storage));
     return row?.state === "approved" && row.revision === policy.revision && sameSlotBinding(row, policy);
   } catch {
     return false;
