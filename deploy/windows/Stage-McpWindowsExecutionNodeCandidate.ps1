@@ -153,7 +153,7 @@ function Move-McpWindowsExecutionNodeDirectoryWithRetry {
             $failure = $_.Exception
             $isTransient = $false
             for ($cause = $failure; $null -ne $cause; $cause = $cause.InnerException) {
-                if ($cause -is [UnauthorizedAccessException] -or $cause.HResult -eq -2147024891) {
+                if ($cause -is [System.UnauthorizedAccessException] -or $cause.HResult -eq -2147024891) {
                     throw
                 }
                 if ($cause -is [IO.IOException] -and $cause.HResult -in @(-2147024864, -2147024863)) {
