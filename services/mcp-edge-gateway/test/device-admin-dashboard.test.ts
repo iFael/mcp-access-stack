@@ -1,20 +1,29 @@
-import { describe, expect, it } from "@jest/globals";
-import { DeviceAdminDashboard } from "../src/control-plane/device-admin-dashboard.js";
+import { describe, expect, it, jest } from "@jest/globals";
+import { EdgeAccountStore } from "../src/control-plane/account-store.js";
+import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
+import * as edgeRuntime from "../src/control-plane/runtime.js";
+import { DeviceAdminDashboard, type BrowserOnlyConsentIntent } from "../src/control-plane/device-admin-dashboard.js";
 
 const url = "https://edge.example/admin/devices";
 
 function fixture() {
   const values = new Map<string, unknown>();
   let credentialVersion = "v1";
+  let checks = 0;
+  let hook: (() => void) | undefined;
   const calls: string[] = [];
   const dashboard = new DeviceAdminDashboard({
     get: async <T>(key: string) => values.get(key) as T | undefined,
     put: async <T>(key: string, value: T) => { values.set(key, value); },
     delete: async (key: string) => values.delete(key),
   }, {
-    authenticate: async (password) => password === "correct-owner-password"
-      ? { userId: "owner-a", credentialVersion }
-      : null,
+    authenticate: async (password) => {
+      checks++;
+      if (password !== "correct-owner-password") return null;
+      const identity = { userId: "owner-a", credentialVersion };
+      hook?.();
+      return identity;
+    },
     credentialVersion: async () => credentialVersion,
     audit: async (userId) => {
       calls.push("audit:" + userId);
@@ -39,7 +48,10 @@ function fixture() {
       headers: { origin, "content-type": "application/x-www-form-urlencoded", "cf-connecting-ip": "203.0.113.42" },
       body: new URLSearchParams({ owner_password: password }),
     }));
-  return { dashboard, login, calls, values, rotate: () => { credentialVersion = "v2"; } };
+  return {
+    dashboard, login, calls, values, rotate: () => { credentialVersion = "v2"; },
+    afterAuthenticate: (next: () => void) => { hook = next; }, passwordChecks: () => checks,
+  };
 }
 function cookies(response: Response): string {
   return response.headers.getSetCookie().map((cookie) => cookie.split(";")[0]).join("; ");
@@ -208,5 +220,1460 @@ describe("DeviceAdminDashboard", () => {
     expect(logout.status).toBe(303);
     expect(logout.headers.get("set-cookie")).toContain("Max-Age=0");
     expect((await second.handle(new Request(url + "/data", { headers: { cookie: cookies(newer) } }))).status).toBe(401);
+  });
+});
+
+const ownerOrigin = "https://edge.example";
+
+type ReceiptPolicy = { readonly origin: string; readonly audience: string; readonly revision: number };
+type SlotPreparationDisplay = { operationId: string; confirmationDigest: string; expiresAtMs: number };
+type StructuralOutcome = "approved" | "revoked" | "denied" | "unconfirmed";
+type ReceiptAPI = {
+  readBrowserOnlySlotAuthorityDisposition?: (request: Request, origin: string, action: "approve" | "revoke",
+    operationId: string) => Promise<unknown>;
+  beginBrowserOnlySlotAuthorityRevocation?: (request: Request, origin: string) => Promise<SlotPreparationDisplay | null>;
+  confirmBrowserOnlySlotAuthority?: (request: Request, policy: ReceiptPolicy | null,
+    operationId: string, confirmationDigest: string, password: string) => Promise<StructuralOutcome>;
+  confirmBrowserOnlySlotAuthorityRevocation?: (request: Request, origin: string,
+    operationId: string, confirmationDigest: string, password: string) => Promise<StructuralOutcome>;
+  beginBrowserOnlySlotAuthorityPreparation?: (request: Request, policy: ReceiptPolicy | null) => Promise<SlotPreparationDisplay | null>;
+  confirmBrowserOnlySlotAuthorityPreparation?: (request: Request, policy: ReceiptPolicy | null,
+    operationId: string, confirmationDigest: string, password: string) => Promise<boolean>;
+  describeBrowserOnlyEnrollmentApproval?: (
+    request: Request, policy: ReceiptPolicy | null, intent: BrowserOnlyConsentIntent,
+  ) => Promise<{ confirmationDigest: string } | null>;
+  recordBrowserOnlyEnrollmentApproval?: (
+    request: Request, policy: ReceiptPolicy | null, intent: BrowserOnlyConsentIntent, digest: string, password: string,
+  ) => Promise<boolean>;
+};
+
+const approvalKey = "device-admin-browser-approval:v1:auxiliary";
+const slotAuthorityKey = "account:browser-only-slot-authority:v1:auxiliary";
+const preparationKey = "device-admin-browser-slot-preparation:v1:auxiliary";
+const ownerPassword = "fixture owner passphrase for dashboard";
+const replacementPassword = "fixture owner passphrase after rotation";
+const ownerPinKey = "owner:user-id:v1";
+
+class ReceiptMemoryStorage {
+  readonly values = new Map<string, unknown>();
+  private tail = Promise.resolve<unknown>(undefined);
+  transactionsStarted = 0;
+  beforeTransaction: ((sequence: number) => void | Promise<void>) | undefined;
+  beforeReceiptCommit: (() => void) | undefined;
+  beforePreparationCommit: (() => void) | undefined;
+  afterPreparationCommit: (() => void) | undefined;
+  sealCommits = 0;
+  beforeSealCommit: (() => void) | undefined;
+  afterSealCommit: (() => void) | undefined;
+  beforeAuthorityCommit: (() => void) | undefined;
+  afterAuthorityCommit: (() => void) | undefined;
+  afterStagedPut: ((key: string, value: unknown) => void) | undefined;
+  async get<T>(key: string): Promise<T | undefined> { return structuredClone(this.values.get(key)) as T | undefined; }
+  async put<T>(key: string, value: T): Promise<void> {
+    const copy = structuredClone(value);
+    this.values.set(key, copy);
+    this.afterStagedPut?.(key, copy);
+  }
+  async delete(key: string): Promise<boolean> { return this.values.delete(key); }
+  transaction<T>(action: (tx: ReceiptMemoryStorage) => Promise<T>): Promise<T> {
+    const pending = this.tail.then(async () => {
+      await this.beforeTransaction?.(++this.transactionsStarted);
+      const staged = new ReceiptMemoryStorage();
+      staged.afterStagedPut = this.afterStagedPut;
+      for (const [key, value] of this.values) staged.values.set(key, structuredClone(value));
+      const result = await action(staged);
+      if (JSON.stringify(staged.values.get(approvalKey)) !== JSON.stringify(this.values.get(approvalKey))) {
+        this.beforeReceiptCommit?.();
+      }
+      const next = staged.values.get(preparationKey) as { state?: string } | undefined;
+      const newlyPrepared = next?.state === "prepared" &&
+        JSON.stringify(next) !== JSON.stringify(this.values.get(preparationKey));
+      const newlySealed = next?.state === "sealed" &&
+        JSON.stringify(next) !== JSON.stringify(this.values.get(preparationKey));
+      const authorityChanged = JSON.stringify(staged.values.get(slotAuthorityKey)) !==
+        JSON.stringify(this.values.get(slotAuthorityKey));
+      if (newlyPrepared) this.beforePreparationCommit?.();
+      if (newlySealed) this.beforeSealCommit?.();
+      if (authorityChanged) this.beforeAuthorityCommit?.();
+      this.values.clear();
+      for (const [key, value] of staged.values) this.values.set(key, value);
+      if (newlyPrepared) this.afterPreparationCommit?.();
+      if (newlySealed) {
+        this.sealCommits++;
+        this.afterSealCommit?.();
+      }
+      if (authorityChanged) this.afterAuthorityCommit?.();
+      return result;
+    });
+    this.tail = pending.catch(() => undefined);
+    return pending;
+  }
+}
+
+async function durableApprovalFixture(versioned = true) {
+  const storage = new ReceiptMemoryStorage();
+  const accounts = new EdgeAccountStore(storage);
+  const owner = await accounts.createSingleUserIdentity("Closure test owner");
+  const auth = new EdgeOwnerOAuth(storage, {
+    ownerSecret: ownerPassword, publicBaseUrl: new URL(ownerOrigin), mcpPath: "/mcp",
+    scopes: ["workspaces:read"], accessTokenTtlSeconds: 60, refreshTokenTtlSeconds: 360, resourceName: "Test Edge",
+  });
+  if (versioned) await auth.activateSingleUser(owner.id);
+  let checks = 0;
+  const dashboard = new DeviceAdminDashboard(storage, {
+    authenticate: async password => {
+      checks++;
+      return auth.authenticateViewer(password);
+    },
+    credentialVersion: () => auth.viewerCredentialVersion(),
+    devices: async () => [],
+  }) as DeviceAdminDashboard & ReceiptAPI;
+  const response = await dashboard.handle(new Request(url, {
+    method: "POST", headers: { origin: ownerOrigin, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ owner_password: ownerPassword }),
+  }));
+  if (response.status !== 303) throw new Error("Actual dashboard owner sign-in is required");
+  const cookie = cookies(response);
+  const original = await browserConsentIntent();
+  const intent = { ...original, proposal: { ...original.proposal, next: {
+    ...original.proposal.next, ownerUserId: owner.id, auxiliaryInventoryId: "auxiliary",
+  } } };
+  const setting = {
+    version: 1, revision: 7, ownerUserId: owner.id, registrationId: intent.proposal.next.registrationId,
+    runtimeId: intent.proposal.next.runtimeId,
+  };
+  const env = { MCP_PUBLIC_BASE_URL: ownerOrigin + "/", MCP_BROWSER_ONLY_AUX_SLOT: JSON.stringify(setting) };
+  const readPolicy = (edgeRuntime as unknown as {
+    readBrowserOnlyEnrollmentSlotPolicy?: (config: Record<string, string>) => ReceiptPolicy | null;
+  }).readBrowserOnlyEnrollmentSlotPolicy;
+  const policy = readPolicy?.(env) ?? null;
+  // Only this fixture establishes a durable record. Production never derives
+  // enablement from the policy parser or from an owner's approval.
+  const slotAuthority = { ...setting, state: "approved", slotId: "auxiliary", purpose: "browser-only",
+    audience: ownerOrigin + "/connector" };
+  await storage.put(slotAuthorityKey, slotAuthority);
+  return {
+    storage, auth, dashboard, cookie, intent, setting, env, policy, readPolicy, slotAuthority,
+    count: () => checks,
+    beginSlot: (request = ownerPost(cookie), binding = policy) =>
+      dashboard.beginBrowserOnlySlotAuthorityPreparation?.(request, binding) ?? Promise.resolve(null),
+    confirmSlot: (shown: SlotPreparationDisplay, supplied = shown, binding = policy) =>
+      dashboard.confirmBrowserOnlySlotAuthorityPreparation?.(ownerPost(cookie), binding, supplied.operationId,
+        supplied.confirmationDigest, ownerPassword) ?? Promise.resolve(false),
+    beginRevocation: () => dashboard.beginBrowserOnlySlotAuthorityRevocation?.(ownerPost(cookie), ownerOrigin) ?? Promise.resolve(null),
+    commitSlot: (shown: SlotPreparationDisplay, binding = policy) =>
+      dashboard.confirmBrowserOnlySlotAuthority?.(ownerPost(cookie), binding, shown.operationId,
+        shown.confirmationDigest, ownerPassword) ?? Promise.resolve("denied"),
+    commitRevocation: (shown: SlotPreparationDisplay) =>
+      dashboard.confirmBrowserOnlySlotAuthorityRevocation?.(ownerPost(cookie), ownerOrigin,
+        shown.operationId, shown.confirmationDigest, ownerPassword) ?? Promise.resolve("denied"),
+    disposition: (operationId: string, action: "approve" | "revoke" = "approve") =>
+      dashboard.readBrowserOnlySlotAuthorityDisposition?.(new Request(url, {
+        headers: { cookie, "sec-fetch-site": "same-origin" },
+      }), ownerOrigin, action, operationId) ?? Promise.resolve(null),
+    beforeStructuralTransaction: (action: () => void | Promise<void>) => {
+      const finalStart = storage.transactionsStarted + 4;
+      storage.beforeTransaction = sequence => { if (sequence === finalStart) return action(); };
+    },
+    beforeFinalTransaction: (action: () => void | Promise<void>) => {
+      const finalStart = storage.transactionsStarted + 2;
+      storage.beforeTransaction = sequence => { if (sequence === finalStart) return action(); };
+    },
+    beforeSealTransaction: (action: () => void | Promise<void>) => {
+      const sealStart = storage.transactionsStarted + 3;
+      storage.beforeTransaction = sequence => { if (sequence === sealStart) return action(); };
+    },
+    display: (binding = policy, input = intent) =>
+      dashboard.describeBrowserOnlyEnrollmentApproval?.(ownerView(cookie), binding, input) ?? Promise.resolve(null),
+    approve: (digest: string, password = ownerPassword, binding = policy, input = intent) =>
+      dashboard.recordBrowserOnlyEnrollmentApproval?.(ownerPost(cookie), binding, input, digest, password) ?? Promise.resolve(false),
+  };
+}
+
+describe("permanent browser-only consent receipt, no enrollment or route", () => {
+  it("derives only one auxiliary policy from trusted configuration on the current origin", async () => {
+    const f = await durableApprovalFixture();
+    expect(f.policy).toMatchObject({ origin: ownerOrigin, audience: ownerOrigin + "/connector",
+      slotId: "auxiliary", purpose: "browser-only", revision: 7 });
+    expect(f.readPolicy?.({ MCP_PUBLIC_BASE_URL: ownerOrigin })).toBeNull();
+    for (const entry of [
+      { ...f.setting, slotId: "primary" }, { ...f.setting, audience: "https://other.example/connector" },
+      { ...f.setting, runtimeId: "rt_invalid" }, { ...f.setting, revision: 0 },
+    ]) {
+      expect(f.readPolicy?.({ ...f.env, MCP_BROWSER_ONLY_AUX_SLOT: JSON.stringify(entry) })).toBeNull();
+    }
+    expect(f.readPolicy?.({ ...f.env, MCP_PUBLIC_BASE_URL: ownerOrigin + "/mcp" })).toBeNull();
+  });
+
+  it("persists exactly one approval for the authenticated versioned owner even under duplicate concurrent confirmation", async () => {
+    const f = await durableApprovalFixture();
+    const display = await f.display();
+    expect(display?.confirmationDigest).toMatch(/^[a-f0-9]{64}$/u);
+    const digest = display!.confirmationDigest;
+    const answers = await Promise.all([f.approve(digest), f.approve(digest)]);
+    expect(answers.filter(Boolean)).toHaveLength(1);
+    const saved = await f.storage.get(approvalKey);
+    expect(saved).toMatchObject({
+      version: 1, slotId: "auxiliary", configurationRevision: 7, confirmationDigest: digest,
+      scope: { ownerUserId: f.setting.ownerUserId, operationId: f.intent.operationId, expectedKeyVersion: 2, keyVersion: 3 },
+      credentialVersion: await f.auth.viewerCredentialVersion(), expiresAtMs: f.intent.expiresAtMs,
+    });
+    expect(JSON.stringify(saved)).not.toContain(ownerPassword);
+    expect(JSON.stringify(saved)).not.toContain(f.cookie.split("=")[1]!);
+    expect([...f.storage.values.keys()].filter(key => key.startsWith("account:browser-only-"))).toEqual([slotAuthorityKey]);
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(f.slotAuthority);
+    expect((await f.dashboard.handle(ownerPost(f.cookie, ownerOrigin, "same-origin", url + "/browser-only"))).status).toBe(404);
+  });
+
+  it("rejects an unversioned legacy owner without disabling its existing login", async () => {
+    const f = await durableApprovalFixture(false);
+    expect(await f.auth.viewerCredentialVersion()).toBe("initial");
+    expect(await f.display()).toBeNull();
+    expect(await f.approve("0".repeat(64))).toBe(false);
+    expect(f.count()).toBe(1);
+    expect(await f.storage.get(approvalKey)).toBeUndefined();
+    expect((await f.dashboard.handle(new Request(url + "/data", { headers: { cookie: f.cookie } }))).status).toBe(200);
+  });
+
+  it("binds the config revision and rejects stale canonical owner at the transactional reselection", async () => {
+    const f = await durableApprovalFixture();
+    const display = await f.display();
+    expect(display).not.toBeNull();
+    const digest = display!.confirmationDigest;
+    const changed = f.readPolicy?.({ ...f.env, MCP_BROWSER_ONLY_AUX_SLOT:
+      JSON.stringify({ ...f.setting, revision: 8 }) }) ?? null;
+    expect(await f.approve(digest, ownerPassword, changed)).toBe(false);
+    expect(f.count()).toBe(1);
+    f.beforeFinalTransaction(() => { f.storage.values.delete(ownerPinKey); });
+    expect(await f.approve(digest)).toBe(false);
+    expect(f.count()).toBe(1);
+    expect(await f.storage.get(ownerPinKey)).toBeUndefined();
+    expect(await f.storage.get(approvalKey)).toBeUndefined();
+  });
+
+  it("does not record an approval if the actual owner credential rotated before the commit decision", async () => {
+    const f = await durableApprovalFixture();
+    const display = await f.display();
+    expect(display).not.toBeNull();
+    f.beforeFinalTransaction(() => f.auth.rotateOwnerPassword(replacementPassword));
+    expect(await f.approve(display!.confirmationDigest)).toBe(false);
+    expect(await f.storage.get(approvalKey)).toBeUndefined();
+    expect((await f.dashboard.handle(new Request(url + "/data", { headers: { cookie: f.cookie } }))).status).toBe(401);
+  });
+
+
+  it("does not treat configured policy alone, disagreement, disabled state, or unreadable slot as approval authority", async () => {
+    const f = await durableApprovalFixture();
+    const display = await f.display();
+    expect(display).not.toBeNull();
+    const digest = display!.confirmationDigest;
+    const budgetKey = "device-admin-browser-approval-budget:v1:auxiliary:" + f.setting.ownerUserId;
+    const afterSignIn = f.count();
+    for (const value of [
+      undefined, null, [], { ...f.slotAuthority, state: "disabled" },
+      { ...f.slotAuthority, revision: f.setting.revision + 1 },
+      { ...f.slotAuthority, ownerUserId: "usr_10000000-2000-4000-8000-100000000008" },
+      { ...f.slotAuthority, registrationId: "brg_10000000-2000-4000-8000-100000000008" },
+      { ...f.slotAuthority, runtimeId: "rt_10000000-2000-4000-8000-100000000008" },
+      { ...f.slotAuthority, purpose: "primary" },
+      { ...f.slotAuthority, audience: ownerOrigin + "/other-connector" },
+      { ...f.slotAuthority, extra: true },
+    ]) {
+      if (value === undefined) await f.storage.delete(slotAuthorityKey);
+      else await f.storage.put(slotAuthorityKey, value);
+      expect(await f.display()).toBeNull();
+      expect(await f.approve(digest)).toBe(false);
+      expect(await f.storage.get(approvalKey)).toBeUndefined();
+      expect(await f.storage.get(budgetKey)).toBeUndefined();
+      expect(await f.storage.get(slotAuthorityKey)).toEqual(value);
+    }
+
+    const read = f.storage.get.bind(f.storage);
+    f.storage.get = async <T>(key: string): Promise<T | undefined> => {
+      if (key === slotAuthorityKey) throw new Error("Test slot read unavailable");
+      return read<T>(key);
+    };
+    expect(await f.display()).toBeNull();
+    expect(await f.approve(digest)).toBe(false);
+    expect(await read(approvalKey)).toBeUndefined();
+    expect(await read(budgetKey)).toBeUndefined();
+    expect(f.count()).toBe(afterSignIn);
+  });
+
+  it("reselects the current authoritative slot inside the final approval transaction", async () => {
+    const f = await durableApprovalFixture();
+    const display = await f.display();
+    expect(display).not.toBeNull();
+    const replacement = { ...f.slotAuthority, revision: f.setting.revision + 1 };
+    f.beforeFinalTransaction(() => f.storage.put(slotAuthorityKey, replacement));
+    expect(await f.approve(display!.confirmationDigest)).toBe(false);
+    expect(await f.storage.get(approvalKey)).toBeUndefined();
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(replacement);
+    expect(await f.display()).toBeNull();
+  });
+
+  it("allows only five failed-attempt reservations under parallel submissions and records no approval", async () => {
+    const f = await durableApprovalFixture();
+    const display = await f.display();
+    expect(display).not.toBeNull();
+    const digest = display!.confirmationDigest;
+    expect(await Promise.all(Array.from({ length: 7 }, () => f.approve(digest, "wrong fixture password"))))
+      .toEqual(Array(7).fill(false));
+    const budgetKey = "device-admin-browser-approval-budget:v1:auxiliary:" + f.setting.ownerUserId;
+    const capped = await f.storage.get(budgetKey);
+    expect(capped).toMatchObject({ attempts: 5, resetAt: expect.any(Number) });
+    expect(await f.approve(digest)).toBe(false);
+    expect(await f.storage.get(budgetKey)).toEqual(capped);
+    expect(f.count()).toBe(1);
+    expect(await f.storage.get(approvalKey)).toBeUndefined();
+  });
+
+  it("does not report approval if commit or reobservation outlives the short display", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const f = await durableApprovalFixture();
+      const display = await f.display();
+      expect(display).not.toBeNull();
+      f.storage.beforeReceiptCommit = () => jest.setSystemTime(f.intent.expiresAtMs);
+      expect(await f.approve(display!.confirmationDigest)).toBe(false);
+      expect(await f.storage.get(approvalKey)).toMatchObject({ expiresAtMs: f.intent.expiresAtMs });
+      expect(await f.display()).toBeNull();
+      expect([...f.storage.values.keys()].filter(key => key.startsWith("account:browser-only-"))).toEqual([slotAuthorityKey]);
+      expect(await f.storage.get(slotAuthorityKey)).toEqual(f.slotAuthority);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+const publicSpki = Uint8Array.from(atob("MCowBQYDK2VwAyEAJrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs="),
+  byte => byte.charCodeAt(0));
+
+async function browserConsentIntent(): Promise<BrowserOnlyConsentIntent> {
+  const issuedAtMs = Date.now();
+  const fingerprint = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", publicSpki)),
+    byte => byte.toString(16).padStart(2, "0")).join("");
+  return {
+    operationId: "10000000-2000-4000-8000-100000000001",
+    issuedAtMs, expiresAtMs: issuedAtMs + 60_000,
+    proposal: {
+      expectedKeyVersion: 2,
+      next: {
+        version: 2, ownerUserId: "owner-a", purpose: "browser-only",
+        registrationId: "brg_10000000-2000-4000-8000-100000000002",
+        runtimeId: "rt_10000000-2000-4000-8000-100000000003",
+        auxiliaryInventoryId: "inventory:fixture-aux", audience: "https://edge.example/connector",
+        keyFingerprint: fingerprint, expiresAt: new Date(issuedAtMs + 600_000).toISOString(),
+        keyVersion: 3, publicKeySpkiDer: publicSpki.slice(),
+      },
+    },
+  };
+}
+
+
+describe("explicit structural slot preparation, no authority or grant writes", () => {
+  it("prepares an unassigned slot once after exact owner confirmation without requiring enrollment approval", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    expect(await f.display()).toBeNull(); // separate enrollment action still requires authority
+    const consent = await f.beginSlot();
+    expect(consent).toMatchObject({
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/u),
+      confirmationDigest: expect.stringMatching(/^[0-9a-f]{64}$/u),
+      expiresAtMs: expect.any(Number),
+      scope: { ownerUserId: f.setting.ownerUserId, slotId: "auxiliary", purpose: "browser-only", revision: 7 },
+    });
+    expect(await f.beginSlot()).toBeNull(); // cannot replace an unexpired intent
+    expect(await f.confirmSlot(consent!, { ...consent!, confirmationDigest: "0".repeat(64) })).toBe(false);
+    const [first, second] = await Promise.all([f.confirmSlot(consent!), f.confirmSlot(consent!)]);
+    expect([first, second].filter(Boolean)).toHaveLength(1);
+    expect(await f.confirmSlot(consent!)).toBe(false);
+    const sealed = await f.storage.get<{ state: string; preparedCommitObservedAtMs: number }>(preparationKey);
+    expect(sealed).toMatchObject({ state: "sealed", operationId: consent!.operationId });
+    expect(sealed!.preparedCommitObservedAtMs).toBeLessThan(consent!.expiresAtMs);
+    expect(f.storage.sealCommits).toBe(1);
+    expect(JSON.stringify(sealed)).not.toContain(ownerPassword);
+    expect(JSON.stringify(sealed)).not.toContain(f.cookie.split("=")[1]!);
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+    expect(await f.storage.get(approvalKey)).toBeUndefined();
+    expect([...f.storage.values.keys()].some(key => key.startsWith("account:browser-only-"))).toBe(false);
+    expect((await f.dashboard.handle(ownerPost(f.cookie, ownerOrigin, "same-origin", url + "/browser-slot"))).status).toBe(404);
+  });
+
+  it("denies a different origin or unversioned session before creating any structural intent", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    expect(await f.beginSlot(ownerPost(f.cookie, "https://other.example"))).toBeNull();
+    expect(await f.storage.get(preparationKey)).toBeUndefined();
+    const legacy = await durableApprovalFixture(false);
+    await legacy.storage.delete(slotAuthorityKey);
+    expect(await legacy.beginSlot()).toBeNull();
+    expect(await legacy.storage.get(preparationKey)).toBeUndefined();
+  });
+
+  it("requires the exact displayed session and a fresh check of the actual owner password", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const consent = await f.beginSlot();
+    expect(consent).not.toBeNull();
+    const second = await f.dashboard.handle(new Request(url, {
+      method: "POST", headers: { origin: ownerOrigin, "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ owner_password: ownerPassword }),
+    }));
+    expect(second.status).toBe(303);
+    const otherCookie = cookies(second);
+    expect(otherCookie).not.toBe(f.cookie);
+    const confirm = (auth: string, password: string) =>
+      f.dashboard.confirmBrowserOnlySlotAuthorityPreparation?.(ownerPost(auth), f.policy,
+        consent!.operationId, consent!.confirmationDigest, password);
+    expect(await confirm(otherCookie, ownerPassword)).toBe(false);
+    expect(await confirm(f.cookie, "wrong fixture password")).toBe(false);
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "pending" });
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+    expect(await confirm(f.cookie, ownerPassword)).toBe(true);
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "sealed" });
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+  });
+
+  it("requires raw grant/pin absence both when preparing the intent and inside the confirmation CAS", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const reg = f.setting.registrationId;
+    const grantKey = "account:browser-only-registration:v1:" + reg;
+    const pinKey = "account:browser-only-pin:v1:" + reg;
+    await f.storage.put(grantKey, { legacy: "uncertain" });
+    expect(await f.beginSlot()).toBeNull();
+    expect(await f.storage.get(grantKey)).toEqual({ legacy: "uncertain" });
+    await f.storage.delete(grantKey);
+    const consent = await f.beginSlot();
+    expect(consent).not.toBeNull();
+    f.beforeFinalTransaction(() => f.storage.put(pinKey, { legacy: "uncertain" }));
+    expect(await f.confirmSlot(consent!)).toBe(false);
+    expect(await f.storage.get(pinKey)).toEqual({ legacy: "uncertain" });
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "pending" });
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+  });
+
+  it("rejects old authority reapproval, a changed snapshot, or rotation of the confirmed owner credential", async () => {
+    const f = await durableApprovalFixture();
+    const tombstone = { ...f.slotAuthority, state: "revoked" };
+    await f.storage.put(slotAuthorityKey, tombstone);
+    expect(await f.beginSlot()).toBeNull();
+    const nextPolicy = f.readPolicy?.({ ...f.env, MCP_BROWSER_ONLY_AUX_SLOT:
+      JSON.stringify({ ...f.setting, revision: 8 }) }) ?? null;
+    const consent = await f.beginSlot(ownerPost(f.cookie), nextPolicy);
+    expect(consent).not.toBeNull();
+    await f.auth.rotateOwnerPassword(replacementPassword);
+    expect(await f.confirmSlot(consent!, undefined, nextPolicy)).toBe(false);
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(tombstone);
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "pending" });
+
+    const concurrent = await durableApprovalFixture();
+    await concurrent.storage.delete(slotAuthorityKey);
+    const initial = await concurrent.beginSlot();
+    expect(initial).not.toBeNull();
+    const revokedWhileConfirming = { ...concurrent.slotAuthority, state: "revoked" };
+    concurrent.beforeFinalTransaction(() => concurrent.storage.put(slotAuthorityKey, revokedWhileConfirming));
+    expect(await concurrent.confirmSlot(initial!)).toBe(false);
+    expect(await concurrent.storage.get(slotAuthorityKey)).toEqual(revokedWhileConfirming);
+    expect(await concurrent.storage.get(preparationKey)).toMatchObject({ state: "pending" });
+  });
+
+
+  it("reselects the exact prior slot and owner after the prepared acknowledgement, before writing a seal", async () => {
+    const changedSlot = await durableApprovalFixture();
+    await changedSlot.storage.delete(slotAuthorityKey);
+    const first = await changedSlot.beginSlot();
+    expect(first).not.toBeNull();
+    const revoked = { ...changedSlot.slotAuthority, state: "revoked", revision: 8 };
+    changedSlot.beforeSealTransaction(() => changedSlot.storage.put(slotAuthorityKey, revoked));
+    expect(await changedSlot.confirmSlot(first!)).toBe(false);
+    expect(await changedSlot.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+    expect(await changedSlot.storage.get(slotAuthorityKey)).toEqual(revoked);
+    expect(changedSlot.storage.sealCommits).toBe(0);
+    expect(await changedSlot.confirmSlot(first!)).toBe(false);
+
+    const changedOwner = await durableApprovalFixture();
+    await changedOwner.storage.delete(slotAuthorityKey);
+    const second = await changedOwner.beginSlot();
+    expect(second).not.toBeNull();
+    changedOwner.beforeSealTransaction(() => changedOwner.auth.rotateOwnerPassword(replacementPassword));
+    expect(await changedOwner.confirmSlot(second!)).toBe(false);
+    expect(await changedOwner.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+    expect(await changedOwner.storage.get(slotAuthorityKey)).toBeUndefined();
+    expect(changedOwner.storage.sealCommits).toBe(0);
+  });
+
+  it("refuses to seal if the clock moves backwards after observing the prepared commit", async () => {
+    const start = Date.parse("2030-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const f = await durableApprovalFixture();
+      await f.storage.delete(slotAuthorityKey);
+      const consent = await f.beginSlot();
+      expect(consent).not.toBeNull();
+      f.storage.beforePreparationCommit = () => jest.setSystemTime(start + 1_000);
+      f.beforeSealTransaction(() => jest.setSystemTime(start + 500));
+      expect(await f.confirmSlot(consent!)).toBe(false);
+      expect(await f.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+      expect(f.storage.sealCommits).toBe(0);
+      expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("does not claim success or allow replay when the seal acknowledgement is late or lost", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const late = await durableApprovalFixture();
+      await late.storage.delete(slotAuthorityKey);
+      const overdue = await late.beginSlot();
+      expect(overdue).not.toBeNull();
+      late.storage.beforeSealCommit = () => jest.setSystemTime(overdue!.expiresAtMs);
+      expect(await late.confirmSlot(overdue!)).toBe(false);
+      const recorded = await late.storage.get<{ state: string; preparedCommitObservedAtMs: number }>(preparationKey);
+      expect(recorded?.state).toBe("sealed");
+      expect(recorded!.preparedCommitObservedAtMs).toBeLessThan(overdue!.expiresAtMs);
+      expect(await late.storage.get(slotAuthorityKey)).toBeUndefined();
+      expect(await late.confirmSlot(overdue!)).toBe(false);
+      expect(late.storage.sealCommits).toBe(1);
+
+      const lost = await durableApprovalFixture();
+      await lost.storage.delete(slotAuthorityKey);
+      const unresolved = await lost.beginSlot();
+      expect(unresolved).not.toBeNull();
+      lost.storage.afterSealCommit = () => { throw new Error("fixture seal acknowledgement lost"); };
+      expect(await lost.confirmSlot(unresolved!)).toBe(false);
+      lost.storage.afterSealCommit = undefined;
+      expect(await lost.confirmSlot(unresolved!)).toBe(false);
+      expect(await lost.storage.get(preparationKey)).toMatchObject({
+        state: "sealed", operationId: unresolved!.operationId, preparedCommitObservedAtMs: expect.any(Number),
+      });
+      expect(await lost.storage.get(slotAuthorityKey)).toBeUndefined();
+      expect(lost.storage.sealCommits).toBe(1);
+      expect(await lost.display()).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("does not confirm an intent whose commit is late or whose durable acknowledgement is lost", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const late = await durableApprovalFixture();
+      await late.storage.delete(slotAuthorityKey);
+      const overdue = await late.beginSlot();
+      expect(overdue).not.toBeNull();
+      late.storage.beforePreparationCommit = () => jest.setSystemTime(overdue!.expiresAtMs);
+      expect(await late.confirmSlot(overdue!)).toBe(false);
+      expect(await late.storage.get(preparationKey)).toMatchObject({ state: "prepared", expiresAtMs: overdue!.expiresAtMs });
+      expect(late.storage.sealCommits).toBe(0);
+      expect(await late.storage.get(slotAuthorityKey)).toBeUndefined();
+
+      const lost = await durableApprovalFixture();
+      await lost.storage.delete(slotAuthorityKey);
+      const unresolved = await lost.beginSlot();
+      expect(unresolved).not.toBeNull();
+      lost.storage.afterPreparationCommit = () => { throw new Error("fixture acknowledgement lost"); };
+      expect(await lost.confirmSlot(unresolved!)).toBe(false);
+      lost.storage.afterPreparationCommit = undefined;
+      expect(await lost.confirmSlot(unresolved!)).toBe(false);
+      expect(await lost.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+      expect(lost.storage.sealCommits).toBe(0);
+      expect(await lost.storage.get(slotAuthorityKey)).toBeUndefined();
+      expect(await lost.display()).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe("internal structural authority only, no grant, pin, lease or route", () => {
+  it("writes only structural authority from the same live confirmation, not from a sealed readback", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const consent = await f.beginSlot();
+    expect(consent).toMatchObject({ action: "approve" });
+    expect(await f.commitSlot(consent!)).toBe("approved");
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(f.slotAuthority);
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "consumed" });
+    expect(await f.commitSlot(consent!)).toBe("denied");
+    expect([...f.storage.values.keys()].filter(key => key.startsWith("account:browser-only-")))
+      .toEqual([slotAuthorityKey]);
+    expect(await f.storage.get(approvalKey)).toBeUndefined();
+    expect((await f.dashboard.handle(ownerPost(f.cookie, ownerOrigin, "same-origin", url + "/browser-slot"))).status).toBe(404);
+
+    const readback = await durableApprovalFixture();
+    await readback.storage.delete(slotAuthorityKey);
+    const staged = await readback.beginSlot();
+    expect(staged).not.toBeNull();
+    expect(await readback.confirmSlot(staged!)).toBe(true);
+    expect(await readback.storage.get(preparationKey)).toMatchObject({ state: "sealed" });
+    expect(await readback.commitSlot(staged!)).toBe("denied");
+    expect(await readback.storage.get(slotAuthorityKey)).toBeUndefined();
+  });
+
+  it("revokes without current slot policy or VM, preserves existing grant state, and fences a stale approval", async () => {
+    const f = await durableApprovalFixture();
+    const higher = f.readPolicy?.({ ...f.env, MCP_BROWSER_ONLY_AUX_SLOT:
+      JSON.stringify({ ...f.setting, revision: 9 }) }) ?? null;
+    const approval = await f.beginSlot(ownerPost(f.cookie), higher);
+    expect(approval).toMatchObject({ action: "approve" });
+    const grantKey = "account:browser-only-registration:v1:" + f.setting.registrationId;
+    await f.storage.put(grantKey, { legacy: "intact" });
+    const revocation = await f.beginRevocation(); // no slot policy or runtime input
+    expect(revocation).toMatchObject({ action: "revoke", scope: { revision: 8 } });
+    expect(await f.commitRevocation(approval!)).toBe("denied"); // distinct action/digest
+    expect(await f.commitSlot(revocation!, higher)).toBe("denied");
+    expect(await f.commitRevocation(revocation!)).toBe("revoked");
+    const tombstone = { ...f.slotAuthority, revision: 8, state: "revoked" };
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(tombstone);
+    expect(await f.storage.get(grantKey)).toEqual({ legacy: "intact" });
+    await f.storage.delete(grantKey);
+    expect(await f.commitSlot(approval!, higher)).toBe("denied");
+    expect(await f.commitRevocation(revocation!)).toBe("denied");
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(tombstone);
+    expect(await f.display()).toBeNull();
+  });
+
+  it("does not retarget a stale revocation when a separately authorized revision wins the race", async () => {
+    const f = await durableApprovalFixture();
+    const oldRevocation = await f.beginRevocation();
+    expect(oldRevocation).toMatchObject({ action: "revoke", scope: { revision: 8 } });
+    const higher = f.readPolicy?.({ ...f.env, MCP_BROWSER_ONLY_AUX_SLOT:
+      JSON.stringify({ ...f.setting, revision: 9 }) }) ?? null;
+    const replacement = await f.beginSlot(ownerPost(f.cookie), higher);
+    expect(replacement).toMatchObject({ action: "approve", scope: { revision: 9 } });
+    expect(await f.commitSlot(replacement!, higher)).toBe("approved");
+    expect(await f.commitRevocation(oldRevocation!)).toBe("denied");
+    expect(await f.disposition(oldRevocation!.operationId, "revoke")).toBeNull();
+    expect(await f.storage.get(slotAuthorityKey)).toEqual({ ...f.slotAuthority, revision: 9 });
+  });
+
+  it("rechecks the exact structural snapshot inside the consuming transaction after the seal", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const consent = await f.beginSlot();
+    expect(consent).not.toBeNull();
+    const revoked = { ...f.slotAuthority, revision: 8, state: "revoked" };
+    f.beforeStructuralTransaction(() => f.storage.put(slotAuthorityKey, revoked));
+    expect(await f.commitSlot(consent!)).toBe("denied");
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(revoked);
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "sealed" });
+    expect(await f.commitSlot(consent!)).toBe("denied");
+  });
+
+  it("rolls back the structural authority and disposition together when the deadline crosses inside the transaction", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const f = await durableApprovalFixture();
+      await f.storage.delete(slotAuthorityKey);
+      const consent = await f.beginSlot();
+      if (!consent) throw new Error("Expected approval intent");
+      const stagedWrites: string[] = [];
+      f.storage.afterStagedPut = (key, value) => {
+        if (key === slotAuthorityKey) stagedWrites.push(key);
+        if (key === preparationKey && (value as { state?: string }).state === "consumed") {
+          stagedWrites.push(key);
+          jest.setSystemTime(consent.expiresAtMs);
+        }
+      };
+
+      expect(await f.commitSlot(consent)).toBe("unconfirmed");
+      expect(stagedWrites).toEqual([slotAuthorityKey, preparationKey]);
+      expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+      expect(await f.storage.get(preparationKey)).toMatchObject({ state: "sealed", operationId: consent.operationId });
+      expect(await f.disposition(consent.operationId)).toBeNull();
+      expect(await f.commitSlot(consent)).toBe("denied");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("declares the final acknowledgement uncertain without replay and never creates a grant or pin", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const late = await durableApprovalFixture();
+      await late.storage.delete(slotAuthorityKey);
+      const expires = await late.beginSlot();
+      expect(expires).not.toBeNull();
+      late.storage.beforeAuthorityCommit = () => jest.setSystemTime(expires!.expiresAtMs);
+      expect(await late.commitSlot(expires!)).toBe("unconfirmed");
+      expect(await late.storage.get(slotAuthorityKey)).toEqual(late.slotAuthority);
+      expect(await late.storage.get(preparationKey)).toMatchObject({ state: "consumed" });
+      expect(await late.commitSlot(expires!)).toBe("denied");
+
+      const lost = await durableApprovalFixture();
+      await lost.storage.delete(slotAuthorityKey);
+      const unknown = await lost.beginSlot();
+      expect(unknown).not.toBeNull();
+      lost.storage.afterAuthorityCommit = () => { throw new Error("fixture structural acknowledgement lost"); };
+      expect(await lost.commitSlot(unknown!)).toBe("unconfirmed");
+      lost.storage.afterAuthorityCommit = undefined;
+      expect(await lost.storage.get(slotAuthorityKey)).toEqual(lost.slotAuthority);
+      expect(await lost.commitSlot(unknown!)).toBe("denied");
+      expect([...lost.storage.values.keys()].filter(key => key.startsWith("account:browser-only-")))
+        .toEqual([slotAuthorityKey]);
+      expect(await lost.disposition(unknown!.operationId)).toEqual({
+        outcome: "approved", revision: 7, currentState: "approved", currentRevision: 7,
+      });
+      const revoked = await lost.beginRevocation();
+      expect(revoked).not.toBeNull();
+      expect(await lost.commitRevocation(revoked!)).toBe("revoked");
+      expect(await lost.disposition(unknown!.operationId)).toEqual({
+        outcome: "approved", revision: 7, currentState: "revoked", currentRevision: 8,
+      });
+      expect(await lost.disposition(unknown!.operationId, "revoke")).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("denies structural expiry before decision and a backwards clock within the first durable await", async () => {
+    const start = Date.parse("2030-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const expired = await durableApprovalFixture();
+      await expired.storage.delete(slotAuthorityKey);
+      const consent = await expired.beginSlot();
+      expect(consent).not.toBeNull();
+      expired.beforeStructuralTransaction(() => jest.setSystemTime(consent!.expiresAtMs));
+      expect(await expired.commitSlot(consent!)).toBe("denied");
+      expect(await expired.storage.get(slotAuthorityKey)).toBeUndefined();
+
+      jest.setSystemTime(start);
+      const backwards = await durableApprovalFixture();
+      await backwards.storage.delete(slotAuthorityKey);
+      const intent = await backwards.beginSlot();
+      expect(intent).not.toBeNull();
+      backwards.beforeFinalTransaction(() => jest.setSystemTime(start + 1_000));
+      backwards.storage.afterPreparationCommit = () => jest.setSystemTime(start + 500);
+      expect(await backwards.commitSlot(intent!)).toBe("denied");
+      expect(await backwards.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+      expect(await backwards.storage.get(slotAuthorityKey)).toBeUndefined();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+function ownerView(cookie: string) {
+  return new Request(url, { headers: { cookie } });
+}
+function ownerPost(cookie: string, origin = ownerOrigin, site = "same-origin", target = url) {
+  return new Request(target, { method: "POST", headers: { cookie, origin, "sec-fetch-site": site } });
+}
+
+
+jest.unstable_mockModule("cloudflare:workers", () => ({
+  DurableObject: class { constructor(protected ctx: unknown) {} },
+}), { virtual: true });
+
+const slotPath = "/admin/devices/browser-slot";
+
+async function slotPanelFixture(f: Awaited<ReturnType<typeof durableApprovalFixture>>, enabled = false, withPolicy = enabled) {
+  const { default: worker, McpSession } = await import("../src/index.js");
+  const { EXPECTED_MCP_CONTRACT_REVISION, MCP_CONTRACT_ROLLOUT_STORAGE_KEY } =
+    await import("../src/contract-compatibility.js");
+  await f.storage.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, {
+    version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION,
+  });
+  const pending: Promise<void>[] = [];
+  const ctx = {
+    storage: f.storage,
+    blockConcurrencyWhile(fn: () => Promise<void>) { pending.push(fn()); return pending.at(-1)!; },
+  };
+  const env = {
+    MCP_EDGE_ENABLED: "true",
+    MCP_PUBLIC_BASE_URL: ownerOrigin,
+    MCP_OWNER_OAUTH_SCOPES: "workspaces:read",
+    MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS: "60",
+    MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS: "360",
+    MCP_OWNER_RESOURCE_NAME: "Test Edge",
+    ...(enabled ? { MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED: "true" } : {}),
+    ...(withPolicy ? { MCP_BROWSER_ONLY_AUX_SLOT: f.env.MCP_BROWSER_ONLY_AUX_SLOT } : {}),
+    MCP_SESSION: { idFromName: () => "fixture", get: () => ({ fetch: (request: Request) => session.fetch(request) }) },
+  };
+  const session = new McpSession(ctx as never, env as never);
+  await Promise.all(pending);
+  const fetch = (request: Request) => worker.fetch(request, env as never);
+  const get = (path = "/admin/devices", includeCookie = true) => fetch(new Request(ownerOrigin + path, {
+    headers: { ...(includeCookie ? { cookie: f.cookie } : {}), "sec-fetch-site": "same-origin" },
+  }));
+  const post = (body: Record<string, string> | string, headers: Record<string, string> = {}, base = ownerOrigin) =>
+    fetch(new Request(base + slotPath, {
+      method: "POST",
+      headers: { cookie: f.cookie, origin: ownerOrigin, "sec-fetch-site": "same-origin",
+        "content-type": "application/x-www-form-urlencoded", ...headers },
+      body: typeof body === "string" ? body : new URLSearchParams(body),
+    }));
+  return { get, post, fetch };
+}
+
+function displayedSlot(html: string) {
+  const operation = /name="operation_id" value="([0-9a-f-]{36})"/u.exec(html)?.[1];
+  const digest = /name="confirmation_digest" value="([0-9a-f]{64})"/u.exec(html)?.[1];
+  if (!operation || !digest) throw new Error("Expected a bounded server-owned confirmation form");
+  return { operation_id: operation, confirmation_digest: digest };
+}
+
+describe("structural slot authority through the existing owner panel", () => {
+  it("is invisible and inert by default with no linked slot, even for the signed-in owner", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const panel = await slotPanelFixture(f);
+    const page = await panel.get();
+    expect(page.status).toBe(200);
+    expect(await page.text()).not.toContain(slotPath);
+    expect((await panel.post({ action: "begin_approve" })).status).toBe(404);
+    expect((await panel.post({ action: "begin_revoke" })).status).toBe(404);
+    expect(await f.storage.get(preparationKey)).toBeUndefined();
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+  });
+
+  it("shows exact structural scope, requires reauthentication, and reads the same ID without mutating twice", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const panel = await slotPanelFixture(f, true);
+    const page = await panel.get();
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain('value="begin_approve"');
+    expect(await (await panel.get("/admin/devices", false)).text()).not.toContain(slotPath);
+    const preview = await panel.post({ action: "begin_approve" });
+    expect(preview.status).toBe(200);
+    expect(preview.headers.get("cache-control")).toBe("no-store");
+    const html = await preview.text();
+    expect(html).toContain("Revisão 7");
+    expect(html).toContain(f.setting.runtimeId);
+    expect(html).toContain(ownerOrigin + "/connector");
+    const fields = displayedSlot(html);
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+
+    const denied = await panel.post({ action: "approve", ...fields, owner_password: "wrong fixture" });
+    expect(denied.status).toBe(403);
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+
+    // Configuration removed while an approval form is already displayed.
+    const stopped = await slotPanelFixture(f, false, true);
+    expect((await stopped.post({ action: "approve", ...fields, owner_password: ownerPassword })).status).toBe(404);
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+
+    const approved = await panel.post({ action: "approve", ...fields, owner_password: ownerPassword });
+    expect(approved.status).toBe(303);
+    const lookup = approved.headers.get("location")!;
+    expect(lookup).toBe(slotPath + "?action=approve&operation_id=" + fields.operation_id);
+    expect(approved.headers.get("cache-control")).toBe("no-store");
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(f.slotAuthority);
+    expect((await stopped.get(lookup, false)).status).toBe(404);
+    const snapshot = structuredClone(f.storage.values);
+    const returned = await stopped.get(lookup);
+    expect(returned.status).toBe(200);
+    expect(returned.headers.get("referrer-policy")).toBe("no-referrer");
+    const result = await returned.text();
+    expect(result).toContain("Revisão 7");
+    expect(result).not.toContain(fields.confirmation_digest);
+    expect(result).not.toContain(ownerPassword);
+    expect(f.storage.values).toEqual(snapshot);
+    expect([...f.storage.values.keys()].filter(key => key.startsWith("account:browser-only-"))).toEqual([slotAuthorityKey]);
+  });
+
+  it("keeps owner revocation usable without flag, policy or online runtime, including readback after row loss", async () => {
+    const f = await durableApprovalFixture();
+    const panel = await slotPanelFixture(f);
+    const html = await (await panel.get()).text();
+    expect(html).toContain('value="begin_revoke"');
+    expect(html).not.toContain('value="begin_approve"');
+    const preview = await panel.post({ action: "begin_revoke" });
+    expect(preview.status).toBe(200);
+    const form = displayedSlot(await preview.text());
+    f.storage.afterAuthorityCommit = () => { throw new Error("ack lost in fixture"); };
+    const committed = await panel.post({ action: "revoke", ...form, owner_password: ownerPassword });
+    expect(committed.status).toBe(303);
+    const lookup = committed.headers.get("location")!;
+    expect(lookup).toBe(slotPath + "?action=revoke&operation_id=" + form.operation_id);
+    f.storage.afterAuthorityCommit = undefined;
+    expect(await f.storage.get(slotAuthorityKey)).toEqual({ ...f.slotAuthority, state: "revoked", revision: 8 });
+    expect((await panel.post({ action: "revoke", ...form, owner_password: ownerPassword })).status).not.toBe(303);
+    await f.storage.delete(slotAuthorityKey);
+    const reconciled = await panel.get(lookup);
+    expect(reconciled.status).toBe(200);
+    const result = await reconciled.text();
+    expect(result).toContain("Revisão 8");
+    expect(result).toContain("sem registro atual");
+    await f.storage.put(slotAuthorityKey, { ...f.slotAuthority, audience: "invalid" });
+    const uncertain = await panel.get(lookup);
+    expect(uncertain.status).toBe(200);
+    const uncertainHtml = await uncertain.text();
+    expect(uncertainHtml).toContain("Revisão 8");
+    expect(uncertainHtml).toContain("Estado do slot indisponível");
+  });
+
+  it("rejects mismatched request origins and duplicate, unexpected, or oversized form input before writing", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const panel = await slotPanelFixture(f, true);
+    const initial = structuredClone(f.storage.values);
+    expect((await panel.post({ action: "begin_approve" }, { origin: "https://outside.example" })).status).toBe(404);
+    expect((await panel.post({ action: "begin_approve" }, { "sec-fetch-site": "cross-site" })).status).toBe(404);
+    expect((await panel.post({ action: "begin_approve" }, {}, "https://mirror.example")).status).toBe(404);
+    expect((await panel.fetch(new Request(ownerOrigin + slotPath, { method: "PUT" }))).status).toBe(404);
+    expect((await panel.fetch(new Request(ownerOrigin + slotPath, {
+      method: "PUT", headers: { cookie: f.cookie, "sec-fetch-site": "same-origin" },
+    }))).status).toBe(405);
+    expect((await panel.post("action=begin_approve&action=begin_revoke")).status).toBe(400);
+    expect((await panel.post({ action: "begin_approve", revision: "1" })).status).toBe(400);
+    expect((await panel.post("action=begin_approve&extra=" + "0".repeat(5000))).status).toBe(413);
+    expect(f.storage.values).toEqual(initial);
+  });
+
+  it("rejects invalid percent encoding before reserving a password attempt", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const panel = await slotPanelFixture(f, true);
+    const preview = await panel.post({ action: "begin_approve" });
+    expect(preview.status).toBe(200);
+    const fields = displayedSlot(await preview.text());
+    const body = new URLSearchParams({ action: "approve", ...fields }).toString();
+    const snapshot = structuredClone(f.storage.values);
+    for (const malformed of ["invalid%", "%C3%28"]) {
+      expect((await panel.post(body + "&owner_password=" + malformed)).status).toBe(400);
+    }
+    expect(f.storage.values).toEqual(snapshot);
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+  });
+
+  it("distinguishes a corrupt slot from absence for the owner without offering either state-changing action", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.put(slotAuthorityKey, { ...f.slotAuthority, audience: "invalid" });
+    const closed = await slotPanelFixture(f);
+    const html = await (await closed.get()).text();
+    expect(html).toContain("Estado do slot indisponível");
+    expect(html).not.toContain('value="begin_revoke"');
+    expect(html).not.toContain('value="begin_approve"');
+    expect((await closed.post({ action: "begin_revoke" })).status).not.toBe(200);
+  });
+});
+
+
+type InitialEnrollmentOutcome = "recorded" | "denied" | "unconfirmed";
+type InitialEnrollmentDisplay = { operationId: string; confirmationDigest: string; expiresAtMs: number; scope: unknown };
+type InitialEnrollmentAPI = {
+  beginBrowserOnlyInitialEnrollment?: (
+    request: Request, policy: unknown, publicKeySpkiDer: unknown, keyFingerprint: unknown,
+  ) => Promise<InitialEnrollmentDisplay | null>;
+  confirmBrowserOnlyInitialEnrollment?: (
+    request: Request, policy: unknown, operationId: string, digest: string, password: string,
+  ) => Promise<InitialEnrollmentOutcome>;
+};
+
+function initialEnrollmentFixture(f: Awaited<ReturnType<typeof durableApprovalFixture>>) {
+  const candidate = f.intent.proposal.next;
+  const expiresAt = new Date(Date.now() + 600_000).toISOString();
+  const config = { ...f.env, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: expiresAt };
+  const readPolicy = (edgeRuntime as unknown as {
+    readBrowserOnlyInitialEnrollmentPolicy?: (values: Record<string, string>) => unknown;
+  }).readBrowserOnlyInitialEnrollmentPolicy;
+  const policy = readPolicy?.(config) ?? null;
+  const enrollment = f.dashboard as unknown as InitialEnrollmentAPI;
+  const enrollmentKey = "account:browser-only-enrollment:v2:" + f.setting.registrationId;
+  const draftKey = "device-admin-browser-initial-enrollment:v1:auxiliary";
+  return {
+    config, readPolicy, policy, enrollmentKey, draftKey, candidate, expiresAt,
+    begin: (binding = policy, request = ownerPost(f.cookie), fingerprint = candidate.keyFingerprint, spki: unknown = candidate.publicKeySpkiDer) =>
+      enrollment.beginBrowserOnlyInitialEnrollment?.(request, binding, spki, fingerprint) ?? Promise.resolve(null),
+    commit: (shown: InitialEnrollmentDisplay, binding = policy, request = ownerPost(f.cookie), password = ownerPassword) =>
+      enrollment.confirmBrowserOnlyInitialEnrollment?.(request, binding, shown.operationId,
+        shown.confirmationDigest, password) ?? Promise.resolve("denied"),
+  };
+}
+
+describe("initial auxiliary enrollment, pending possession and no admission", () => {
+  it("pairs an exact grant and public pin only after fresh confirmation of the correct existing owner", async () => {
+    const f = await durableApprovalFixture();
+    const e = initialEnrollmentFixture(f);
+    expect(e.readPolicy?.(f.env)).toBeNull();
+    expect(e.readPolicy?.({ ...e.config, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: "9999" })).toBeNull();
+    expect(await e.begin(null)).toBeNull();
+    expect(await e.begin(e.policy, ownerPost(f.cookie, "https://elsewhere.example"))).toBeNull();
+
+    const candidate = e.candidate.publicKeySpkiDer.slice();
+    const shown = await e.begin(e.policy, ownerPost(f.cookie), e.candidate.keyFingerprint, candidate);
+    if (!shown) throw new Error("expected server-bound initial intent");
+    candidate.fill(0);
+    expect(shown.scope).toMatchObject({ ownerUserId: f.setting.ownerUserId, registrationId: f.setting.registrationId,
+      runtimeId: f.setting.runtimeId, slotRevision: 7, keyVersion: 1, purpose: "browser-only",
+      keyFingerprint: e.candidate.keyFingerprint, expiresAt: e.expiresAt });
+    expect(await f.storage.get(e.enrollmentKey)).toBeUndefined();
+    expect(await e.commit({ ...shown, confirmationDigest: "0".repeat(64) })).toBe("denied");
+    expect(await e.commit(shown, e.policy, ownerPost(f.cookie), "incorrect fixture password")).toBe("denied");
+    expect(await f.storage.get(e.enrollmentKey)).toBeUndefined();
+    expect(await e.commit(shown)).toBe("recorded");
+    expect(await f.storage.get(e.enrollmentKey)).toMatchObject({
+      version: 2, state: "pending-possession", operationId: shown.operationId,
+      binding: { ownerUserId: f.setting.ownerUserId, slotId: "auxiliary", slotRevision: 7,
+        registrationId: f.setting.registrationId, runtimeId: f.setting.runtimeId,
+        audience: ownerOrigin + "/connector", purpose: "browser-only" },
+      grant: { routeClass: "browser-only", expiresAt: e.expiresAt },
+      pin: { keyVersion: 1, keyFingerprint: e.candidate.keyFingerprint, publicKeySpkiDer: e.candidate.publicKeySpkiDer },
+    });
+    expect(await f.storage.get(e.draftKey)).toMatchObject({ state: "consumed" });
+    expect(await f.storage.get(approvalKey)).toMatchObject({ consumedAtMs: expect.any(Number) });
+    expect(await e.commit(shown)).toBe("denied");
+    expect(await new EdgeAccountStore(f.storage).resolveActiveBrowserOnlyRegistration({
+      ownerScope: "owner", userId: f.setting.ownerUserId,
+    }, f.setting.registrationId)).toBeNull();
+    expect((await f.dashboard.handle(ownerPost(f.cookie, ownerOrigin, "same-origin",
+      url + "/browser-enrollment"))).status).toBe(404);
+  });
+
+  it("never overwrites bytes under an occupied, revoked, or malformed registration or slot", async () => {
+    const f = await durableApprovalFixture();
+    const e = initialEnrollmentFixture(f);
+    const wrongSpki = e.candidate.publicKeySpkiDer.slice();
+    wrongSpki[5] = (wrongSpki[5] ?? 0) ^ 1;
+    expect(await e.begin(e.policy, ownerPost(f.cookie), e.candidate.keyFingerprint, wrongSpki)).toBeNull();
+    expect(await e.begin(e.policy, ownerPost(f.cookie), "0".repeat(64))).toBeNull();
+    for (const key of [
+      "account:browser-only-registration:v1:" + f.setting.registrationId,
+      "account:browser-only-pin:v1:" + f.setting.registrationId,
+      e.enrollmentKey,
+    ]) {
+      await f.storage.put(key, null);
+      expect(await e.begin()).toBeNull();
+      expect(await f.storage.get(key)).toBeNull();
+      await f.storage.delete(key);
+    }
+    await f.storage.put(slotAuthorityKey, { ...f.slotAuthority, state: "revoked", revision: 8 });
+    expect(await e.begin()).toBeNull();
+    expect(await f.storage.get(e.enrollmentKey)).toBeUndefined();
+  });
+
+  it("rechecks the current slot revision and raw absence after receipt persistence, and allows one concurrent winner", async () => {
+    const revoked = await durableApprovalFixture();
+    const r = initialEnrollmentFixture(revoked);
+    const first = await r.begin();
+    if (!first) throw new Error("expected bound enrollment draft");
+    const final = revoked.storage.transactionsStarted + 3;
+    revoked.storage.beforeTransaction = sequence => {
+      if (sequence === final) return revoked.storage.put(slotAuthorityKey, { ...revoked.slotAuthority, revision: 8, state: "revoked" });
+    };
+    expect(await r.commit(first)).toBe("denied");
+    expect(await revoked.storage.get(r.enrollmentKey)).toBeUndefined();
+    expect(await revoked.storage.get(approvalKey)).toMatchObject({ configurationRevision: 7 });
+
+    const f = await durableApprovalFixture();
+    const e = initialEnrollmentFixture(f);
+    const shown = await e.begin();
+    if (!shown) throw new Error("expected bound enrollment draft");
+    const [one, two] = await Promise.all([e.commit(shown), e.commit(shown)]);
+    expect([one, two].sort()).toEqual(["denied", "recorded"]);
+    expect(await f.storage.get(e.enrollmentKey)).toMatchObject({ state: "pending-possession" });
+  });
+
+  it("disallows reusing a receipt observed too late or minted outside the same invocation", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const f = await durableApprovalFixture();
+      const e = initialEnrollmentFixture(f);
+      const shown = await e.begin();
+      if (!shown) throw new Error("expected bound enrollment draft");
+      f.storage.beforeReceiptCommit = () => jest.setSystemTime(shown.expiresAtMs);
+      expect(await e.commit(shown)).toBe("denied");
+      expect(await f.storage.get(approvalKey)).toMatchObject({ configurationRevision: 7 });
+      expect(await f.storage.get(e.enrollmentKey)).toBeUndefined();
+      expect(await e.commit(shown)).toBe("denied");
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("keeps a lost final acknowledgement unconfirmed and does not replay or activate the pair", async () => {
+    const f = await durableApprovalFixture();
+    const e = initialEnrollmentFixture(f);
+    const shown = await e.begin();
+    if (!shown) throw new Error("expected bound enrollment draft");
+    const transact = f.storage.transaction.bind(f.storage);
+    jest.spyOn(f.storage, "transaction").mockImplementation(async action => {
+      const result = await transact(action);
+      if (await f.storage.get(e.enrollmentKey)) throw new Error("fixture lost final acknowledgement");
+      return result;
+    });
+    expect(await e.commit(shown)).toBe("unconfirmed");
+    expect(await f.storage.get(e.enrollmentKey)).toMatchObject({ state: "pending-possession" });
+    expect(await e.commit(shown)).toBe("denied");
+    await expect(new EdgeAccountStore(f.storage).resolveActiveBrowserOnlyPin({
+      ownerScope: "owner", userId: f.setting.ownerUserId,
+    }, f.setting.registrationId)).resolves.toBeNull();
+  });
+});
+
+
+type InitialProofChallenge = {
+  attemptId: string; registrationId: string; runtimeId: string; browserEpoch: string;
+  connectionGeneration: number; slotRevision: number; keyVersion: number; expiresAtMs: number;
+};
+type InitialProofPreparationAPI = {
+  readBrowserOnlyInitialEnrollmentDisposition?: (request: Request, policy: unknown, op: string) => Promise<unknown>;
+  issueBrowserOnlyInitialProofChallenge?: (request: Request, policy: unknown, op: string) => Promise<InitialProofChallenge | null>;
+};
+
+function initialProofFixture(f: Awaited<ReturnType<typeof durableApprovalFixture>>, e = initialEnrollmentFixture(f)) {
+  const actions = f.dashboard as unknown as InitialProofPreparationAPI;
+  const view = () => new Request(url, { headers: { cookie: f.cookie, "sec-fetch-site": "same-origin" } });
+  return {
+    ...e, challengeKey: "account:browser-only-initial-challenge:v2:" + f.setting.registrationId,
+    readback: (operation: string, request = view()) =>
+      actions.readBrowserOnlyInitialEnrollmentDisposition?.(request, f.policy, operation) ?? Promise.resolve(null),
+    issue: (operation: string, policy = e.policy, request = ownerPost(f.cookie)) =>
+      actions.issueBrowserOnlyInitialProofChallenge?.(request, policy, operation) ?? Promise.resolve(null),
+  };
+}
+
+describe("witnessed initial enrollment and the v2 preflight challenge", () => {
+  it("observes the original commit, reads back without mutation, and serializes one initial challenge", async () => {
+    jest.useFakeTimers({ now: new Date("2032-01-01T00:00:00.000Z") });
+    try {
+      const f = await durableApprovalFixture();
+      const p = initialProofFixture(f);
+      const shown = await p.begin();
+      if (!shown) throw new Error("expected live enrollment draft");
+      expect(await p.commit(shown)).toBe("recorded");
+      expect(await f.storage.get(p.enrollmentKey)).toMatchObject({
+        state: "pending-possession", commitObservation: { observedAtMs: expect.any(Number) },
+      });
+      const beforeReadback = structuredClone(f.storage.values);
+      expect(await p.readback(shown.operationId)).toEqual({ outcome: "observed", slotRevision: 7 });
+      expect(f.storage.values).toEqual(beforeReadback);
+      expect(await p.readback(shown.operationId, new Request(url))).toBeNull();
+      expect(await p.issue(shown.operationId, p.policy, ownerPost(f.cookie, "https://other.example"))).toBeNull();
+      expect(await p.issue(crypto.randomUUID())).toBeNull();
+      const results = await Promise.all([p.issue(shown.operationId), p.issue(shown.operationId)]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      const first = results.find(value => value !== null)!;
+      expect(first).toMatchObject({
+        attemptId: expect.stringMatching(/^bca_[0-9a-f-]{36}$/u),
+        registrationId: f.setting.registrationId, runtimeId: f.setting.runtimeId,
+        connectionGeneration: 1, slotRevision: 7, keyVersion: 1, expiresAtMs: Date.now() + 60_000,
+      });
+      expect(await f.storage.get(p.challengeKey)).toMatchObject({ state: "pending-proof", attemptId: first.attemptId });
+      expect(await p.issue(shown.operationId)).toBeNull();
+      jest.setSystemTime(first.expiresAtMs);
+      const second = await p.issue(shown.operationId);
+      expect(second).toMatchObject({ connectionGeneration: 2, slotRevision: 7 });
+      expect(second!.attemptId).not.toBe(first.attemptId);
+      expect(second!.browserEpoch).not.toBe(first.browserEpoch);
+      expect(await new EdgeAccountStore(f.storage).resolveActiveBrowserOnlyRegistration({
+        ownerScope: "owner", userId: f.setting.ownerUserId,
+      }, f.setting.registrationId)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("reports a lost enrollment ACK without retroactively witnessing or issuing from the raw row", async () => {
+    const f = await durableApprovalFixture();
+    const p = initialProofFixture(f);
+    const shown = await p.begin();
+    if (!shown) throw new Error("expected live enrollment draft");
+    const transact = f.storage.transaction.bind(f.storage);
+    const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async action => {
+      const result = await transact(action);
+      if (await f.storage.get(p.enrollmentKey)) throw new Error("fixture lost original enrollment ACK");
+      return result;
+    });
+    expect(await p.commit(shown)).toBe("unconfirmed");
+    spy.mockRestore();
+    const observed = await f.storage.get(p.enrollmentKey);
+    expect(observed).toMatchObject({ state: "pending-possession" });
+    expect(observed).not.toHaveProperty("commitObservation");
+    expect(await p.readback(shown.operationId)).toEqual({ outcome: "unconfirmed", slotRevision: 7 });
+    expect(await p.issue(shown.operationId)).toBeNull();
+    expect(await f.storage.get(p.enrollmentKey)).toEqual(observed);
+    expect(await f.storage.get(p.challengeKey)).toBeUndefined();
+  });
+
+  it("fences issuance on a changed slot and exposes no old pin or grant through readback", async () => {
+    const f = await durableApprovalFixture();
+    const p = initialProofFixture(f);
+    const shown = await p.begin();
+    if (!shown) throw new Error("expected live enrollment draft");
+    expect(await p.commit(shown)).toBe("recorded");
+    const next = f.storage.transactionsStarted + 1;
+    f.storage.beforeTransaction = sequence => {
+      if (sequence === next) return f.storage.put(slotAuthorityKey, { ...f.slotAuthority, revision: 8, state: "revoked" });
+    };
+    expect(await p.issue(shown.operationId)).toBeNull();
+    expect(await p.readback(shown.operationId)).toEqual({ outcome: "stale", slotRevision: 7 });
+    expect(await f.storage.get(p.challengeKey)).toBeUndefined();
+  });
+
+
+  it("separates attempt ID and fresh nonce, and checks stored authority before importing SPKI", async () => {
+    const f = await durableApprovalFixture();
+    const p = initialProofFixture(f);
+    const shown = await p.begin();
+    if (!shown) throw new Error("expected live enrollment draft");
+    expect(await p.commit(shown)).toBe("recorded");
+    const challenge = await p.issue(shown.operationId);
+    if (!challenge) throw new Error("expected unconsumed challenge");
+    expect(challenge).toMatchObject({ nonce: expect.stringMatching(/^bcn_[0-9a-f-]{36}$/u) });
+    const domain = await import("../src/control-plane/browser-only-pending-enrollment.js") as unknown as {
+      readCurrentBrowserOnlyInitialProofContext?: (storage: ReceiptMemoryStorage, policy: unknown, attemptId: string) =>
+        Promise<{ challenge: Record<string, unknown> } | null>;
+    };
+    const read = () => domain.readCurrentBrowserOnlyInitialProofContext?.(f.storage, p.policy, challenge.attemptId)
+      ?? Promise.resolve(null);
+    expect((await read())?.challenge).toEqual(challenge);
+    await f.storage.put(p.challengeKey, { ...challenge, nonce: challenge.attemptId });
+    expect(await read()).toBeNull();
+    await f.storage.put(p.challengeKey, challenge);
+    const imports = jest.spyOn(crypto.subtle, "importKey");
+    try {
+      await f.storage.put(ownerPinKey, "other-owner");
+      expect(await read()).toBeNull();
+      expect(await p.issue(shown.operationId)).toBeNull();
+      expect(imports).not.toHaveBeenCalled();
+    } finally { imports.mockRestore(); }
+  });
+
+
+  it("proposes only an inert reservation at the shortest authorized deadline, without changing the pending row", async () => {
+    const start = Date.parse("2032-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const f = await durableApprovalFixture();
+      const p = initialProofFixture(f);
+      const cap = start + 20_000;
+      const policy = p.readPolicy?.({ ...p.config, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: new Date(cap).toISOString() });
+      const shown = await p.begin(policy);
+      if (!shown) throw new Error("expected live enrollment draft");
+      expect(await p.commit(shown, policy)).toBe("recorded");
+      const challenge = await p.issue(shown.operationId, policy);
+      if (!challenge) throw new Error("expected pending challenge");
+      const domain = await import("../src/control-plane/browser-only-pending-enrollment.js");
+      const current = await domain.readCurrentBrowserOnlyInitialProofContext(f.storage, policy as never, challenge.attemptId);
+      if (!current) throw new Error("expected matched context");
+      const plan = (domain as typeof domain & {
+        planBrowserOnlyUnattachedReservation?: (context: typeof current, signedDeadline: number, floor: number, now: number) => unknown;
+      }).planBrowserOnlyUnattachedReservation;
+      expect(plan?.(current, start + 10_000, start + 100, start + 200)).toMatchObject({
+        state: "reserved-unattached", attemptId: challenge.attemptId, reservationId: expect.stringMatching(/^blr_[0-9a-f-]{36}$/u),
+        slotRevision: 7, consumedAtMs: start + 200, signedDeadlineMs: start + 10_000, reservedUntilMs: start + 10_000,
+      });
+      expect(plan?.(current, start + 40_000, start + 100, start + 200)).toMatchObject({ reservedUntilMs: cap });
+      expect(plan?.(current, start + 10_000, start + 500, start + 499)).toBeNull();
+      expect(plan?.(current, start + 10_000, start + 100, start + 10_000)).toBeNull();
+      const bindingDomain = domain as typeof domain & {
+        planBrowserOnlyInactiveBinding?: (current: unknown, expected: import("../src/control-plane/browser-only-pending-enrollment.js").BrowserOnlyInitialProofReservation,
+          takenAtMs: number, now: number) => unknown;
+      };
+      const reservation = domain.planBrowserOnlyUnattachedReservation(current, start + 10_000, start + 100, start + 200);
+      if (!reservation) throw new Error("expected matched reservation");
+      const bind = bindingDomain.planBrowserOnlyInactiveBinding;
+      const fresh = start + 300;
+      expect(bind?.(structuredClone(reservation), reservation, fresh, fresh + 1)).toEqual({
+        ...reservation, state: "bound-inactive", boundAtMs: fresh + 1,
+      });
+      for (const unusable of [undefined, { ...reservation, state: "bound-inactive" },
+        { ...reservation, browserEpoch: crypto.randomUUID() }, { ...reservation, slotRevision: reservation.slotRevision + 1 },
+        { ...reservation, connectionGeneration: reservation.connectionGeneration + 1 }, { ...reservation, extra: true }]) {
+        expect(bind?.(unusable, reservation, fresh, fresh + 1)).toBeNull();
+      }
+      expect(bind?.(reservation, reservation, fresh, fresh - 1)).toBeNull();
+      expect(bind?.(reservation, reservation, fresh, reservation.reservedUntilMs)).toBeNull();
+      expect(reservation.state).toBe("reserved-unattached");
+      expect(await f.storage.get(p.challengeKey)).toEqual(challenge);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("bounds attempted authenticated issuance before loading an enrollment and never exposes an anonymous nonce", async () => {
+    const start = Date.parse("2032-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const f = await durableApprovalFixture();
+      const p = initialProofFixture(f);
+      const policy = p.readPolicy?.({ ...p.config, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT:
+        new Date(start + 120_000).toISOString() });
+      if (!policy) throw new Error("expected trusted fixture policy");
+      const { issueBrowserOnlyChallengeFromRequest } = await import("../src/control-plane/browser-only-challenge-request.js");
+      const { browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey } =
+        await import("../src/control-plane/browser-only-pending-enrollment.js");
+      const registrationId = policy.slot.registrationId;
+      const transact = jest.spyOn(f.storage, "transaction");
+      try {
+        await expect(issueBrowserOnlyChallengeFromRequest(f.storage, policy, "not a compact JWS"))
+          .resolves.toEqual({ kind: "denied" });
+        expect(transact).toHaveBeenCalledTimes(0);
+        const compactShapeOnly = "eA.eA." + "a".repeat(86);
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          await expect(issueBrowserOnlyChallengeFromRequest(f.storage, policy, compactShapeOnly))
+            .resolves.toEqual({ kind: "denied" });
+        }
+        expect(transact).toHaveBeenCalledTimes(10); // budget and lookup, no cryptography or challenge CAS
+        await expect(issueBrowserOnlyChallengeFromRequest(f.storage, policy, compactShapeOnly))
+          .resolves.toEqual({ kind: "denied" });
+        expect(transact).toHaveBeenCalledTimes(11); // budget alone
+        expect(await f.storage.get(browserOnlyAuthenticatedProofChallengeKey(registrationId))).toBeUndefined();
+        expect(await f.storage.get(browserOnlyChallengeRequestLedgerKey(registrationId))).toBeUndefined();
+      } finally { transact.mockRestore(); }
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("reuses only the generation of a strictly valid expired challenge when reconnecting", async () => {
+    const start = Date.parse("2032-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const f = await durableApprovalFixture();
+      const p = initialProofFixture(f);
+      const cap = start + 120_000;
+      const policy = p.readPolicy?.({ ...p.config, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: new Date(cap).toISOString() });
+      const shown = await p.begin(policy);
+      if (!shown) throw new Error("expected live enrollment draft");
+      expect(await p.commit(shown, policy)).toBe("recorded");
+      const challenge = await p.issue(shown.operationId, policy);
+      if (!challenge) throw new Error("expected pending challenge");
+      const domain = await import("../src/control-plane/browser-only-pending-enrollment.js");
+      const current = await domain.readCurrentBrowserOnlyInitialProofContext(f.storage, policy as never, challenge.attemptId);
+      if (!current) throw new Error("expected current owner/pin context");
+      const reserved = domain.planBrowserOnlyUnattachedReservation(current, start + 10_000, start, start + 100);
+      if (!reserved) throw new Error("expected reserved proof");
+      const bound = domain.planBrowserOnlyInactiveBinding(reserved, reserved, start + 200, start + 300);
+      if (!bound) throw new Error("expected bound proof");
+      const planner = (domain as typeof domain & {
+        planBrowserOnlyAuthenticatedProofChallenge?: typeof domain.planBrowserOnlyInitialProofChallenge;
+      }).planBrowserOnlyAuthenticatedProofChallenge;
+      const expired = challenge.expiresAtMs;
+      for (const previous of [challenge, reserved, bound]) {
+        const newChallenge = planner?.(current.enrollment, previous, expired, cap);
+        expect(newChallenge).toMatchObject({ state: "pending-proof", slotRevision: current.challenge.slotRevision,
+          connectionGeneration: 2, issuedAtMs: expired, expiresAtMs: cap });
+        expect(newChallenge?.attemptId).not.toBe(challenge.attemptId);
+        expect(newChallenge?.nonce).not.toBe(challenge.nonce);
+        expect(newChallenge?.browserEpoch).not.toBe(challenge.browserEpoch);
+        expect(planner?.(current.enrollment, previous, expired - 1, cap)).toBeNull();
+      }
+      for (const corrupted of [{ ...bound, keyVersion: 2 }, { ...bound, reservationId: "invalid" },
+        { ...bound, boundAtMs: expired }, { ...bound, reservedUntilMs: expired }, { ...bound, extra: true }]) {
+        expect(planner?.(current.enrollment, corrupted, expired, cap)).toBeNull();
+      }
+      expect(domain.planBrowserOnlyInitialProofChallenge(current.enrollment, bound, expired, cap)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("caps the challenge at the explicit enrollment expiry, and never returns an ambiguously committed nonce", async () => {
+    const start = Date.parse("2032-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const f = await durableApprovalFixture();
+      const p = initialProofFixture(f);
+      const cap = start + 12_000;
+      const policy = p.readPolicy?.({ ...p.config, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: new Date(cap).toISOString() });
+      const shown = await p.begin(policy);
+      if (!shown) throw new Error("expected short enrollment draft");
+      expect(await p.commit(shown, policy)).toBe("recorded");
+      const transact = f.storage.transaction.bind(f.storage);
+      const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async action => {
+        const result = await transact(action);
+        if (await f.storage.get(p.challengeKey)) throw new Error("fixture lost issuance ACK");
+        return result;
+      });
+      expect(await p.issue(shown.operationId, policy)).toBeNull();
+      spy.mockRestore();
+      expect(await f.storage.get(p.challengeKey)).toMatchObject({ expiresAtMs: cap, state: "pending-proof" });
+      expect(await p.issue(shown.operationId, policy)).toBeNull();
+      jest.setSystemTime(cap);
+      expect(await p.issue(shown.operationId, policy)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+});
+
+describe("internal browser-only owner step-up, without a live route", () => {
+  it("shows the exact purpose and public pin scope, and checks the current password without writing a grant", async () => {
+    const { dashboard, login, passwordChecks, values } = fixture();
+    const cookie = cookies(await login());
+    const intent = await browserConsentIntent();
+    const stateBefore = [...values.entries()];
+    const display = await dashboard.describeBrowserOnlyConsent(ownerView(cookie), ownerOrigin, intent);
+    if (!display) throw new Error("Expected scope shown in the actual dashboard session");
+    const { publicKeySpkiDer: _notShown, version: _schemaVersion, ...scope } = intent.proposal.next;
+    expect(display).toEqual({
+      scope: { ...scope, operationId: intent.operationId, expectedKeyVersion: intent.proposal.expectedKeyVersion },
+      confirmationDigest: expect.stringMatching(/^[a-f0-9]{64}$/u), expiresAtMs: intent.expiresAtMs,
+    });
+    expect(JSON.stringify(display)).not.toContain(cookie);
+    expect(passwordChecks()).toBe(1);
+    await expect(dashboard.confirmBrowserOnlyConsent(ownerPost(cookie), ownerOrigin, intent,
+      display.confirmationDigest, "incorrect")).resolves.toBe(false);
+    await expect(dashboard.confirmBrowserOnlyConsent(ownerPost(cookie), ownerOrigin, intent,
+      display.confirmationDigest, "correct-owner-password")).resolves.toBe(true);
+    expect(passwordChecks()).toBe(3);
+    expect([...values.entries()]).toEqual(stateBefore);
+    expect((await dashboard.handle(ownerPost(cookie, ownerOrigin, "same-origin", url + "/browser-only"))).status).toBe(404);
+  });
+
+  it("does not step up from a cross-origin or ambiguous POST, wrong host, different session, bearer or missing cookie", async () => {
+    const { dashboard, login, passwordChecks } = fixture();
+    const cookie = cookies(await login());
+    const secondCookie = cookies(await login());
+    const intent = await browserConsentIntent();
+    const display = await dashboard.describeBrowserOnlyConsent(ownerView(cookie), ownerOrigin, intent);
+    if (!display) throw new Error("Expected consent display");
+    const denied = [
+      ownerPost(cookie, "https://other.example"), ownerPost(cookie, "null"), ownerPost(cookie, ownerOrigin, "same-site"),
+      ownerPost(cookie, ownerOrigin, "cross-site"), ownerPost(cookie, ownerOrigin, "same-origin", "https://other.example/admin/devices"),
+      ownerPost(secondCookie), ownerPost(""),
+      new Request(url, { method: "POST", headers: { authorization: "Bearer fixture", origin: ownerOrigin, "sec-fetch-site": "same-origin" } }),
+    ];
+    for (const request of denied) {
+      await expect(dashboard.confirmBrowserOnlyConsent(request, ownerOrigin, intent,
+        display.confirmationDigest, "correct-owner-password")).resolves.toBe(false);
+    }
+    expect(passwordChecks()).toBe(2);
+  });
+
+  it("rejects a changed binding, deadline or key version before checking the password", async () => {
+    const { dashboard, login, passwordChecks } = fixture();
+    const cookie = cookies(await login());
+    const intent = await browserConsentIntent();
+    const display = await dashboard.describeBrowserOnlyConsent(ownerView(cookie), ownerOrigin, intent);
+    if (!display) throw new Error("Expected consent display");
+    const next = intent.proposal.next;
+    for (const other of [
+      { ...intent, operationId: "10000000-2000-4000-8000-100000000099" },
+      { ...intent, expiresAtMs: intent.expiresAtMs + 1000 },
+      { ...intent, proposal: { ...intent.proposal, next: { ...next, auxiliaryInventoryId: "inventory:other" } } },
+      { ...intent, proposal: { ...intent.proposal, next: { ...next, runtimeId: "rt_10000000-2000-4000-8000-100000000098" } } },
+      { ...intent, proposal: { expectedKeyVersion: 3, next: { ...next, keyVersion: 4 } } },
+      { ...intent, proposal: { ...intent.proposal, next: { ...next, keyFingerprint: "0".repeat(64) } } },
+    ]) {
+      await expect(dashboard.confirmBrowserOnlyConsent(ownerPost(cookie), ownerOrigin, other,
+        display.confirmationDigest, "correct-owner-password")).resolves.toBe(false);
+    }
+    expect(passwordChecks()).toBe(1);
+  });
+
+  it("fails closed when the short display expires or the current credential changes during reauthentication", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const { dashboard, login, rotate, afterAuthenticate, passwordChecks, values } = fixture();
+      const cookie = cookies(await login());
+      const intent = await browserConsentIntent();
+      const before = await dashboard.describeBrowserOnlyConsent(ownerView(cookie), ownerOrigin, intent);
+      if (!before) throw new Error("Expected consent display");
+      afterAuthenticate(() => jest.setSystemTime(intent.expiresAtMs));
+      await expect(dashboard.confirmBrowserOnlyConsent(ownerPost(cookie), ownerOrigin, intent,
+        before.confirmationDigest, "correct-owner-password")).resolves.toBe(false);
+      expect(passwordChecks()).toBe(2);
+
+      const fresh = await browserConsentIntent();
+      const display = await dashboard.describeBrowserOnlyConsent(ownerView(cookie), ownerOrigin, fresh);
+      if (!display) throw new Error("Expected fresh consent display");
+      const stateBefore = [...values.entries()];
+      afterAuthenticate(rotate);
+      await expect(dashboard.confirmBrowserOnlyConsent(ownerPost(cookie), ownerOrigin, fresh,
+        display.confirmationDigest, "correct-owner-password")).resolves.toBe(false);
+      expect(passwordChecks()).toBe(3);
+      await expect(dashboard.describeBrowserOnlyConsent(ownerView(cookie), ownerOrigin, fresh)).resolves.toBeNull();
+      expect([...values.entries()]).toEqual(stateBefore);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

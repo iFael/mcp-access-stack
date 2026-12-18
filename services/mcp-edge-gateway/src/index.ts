@@ -4,16 +4,29 @@ import { createEdgeHealthStatus } from "./health.js";
 import { authorizeReceiptReader, RECEIPT_READER_PATH } from "./control-plane/receipt-reader.js";
 import {
   EDGE_SESSION_NAME,
+  browserOnlyConnectorUnavailable,
+  classifyConnectorIngress,
   connectorTokenMatches,
   decideConnectorAdmission,
   isAllowedEdgeRequest,
   jsonResponse,
 } from "./protocol.js";
 
+import { authorizeBrowserOnlyWire, classifyBrowserOnlyWire, type BrowserOnlyProtectedWireGate } from "./control-plane/browser-only-wire.js";
+
 export { McpSession };
 
-export default {
-  async fetch(request: Request, env: EdgeGatewayEnv): Promise<Response> {
+export function createEdgeWorker(browserOnlyGate?: BrowserOnlyProtectedWireGate) {
+  return {
+    fetch(request: Request, env: EdgeGatewayEnv): Promise<Response> {
+      return fetchEdgeRequest(request, env, browserOnlyGate);
+    },
+  } satisfies ExportedHandler<EdgeGatewayEnv>;
+}
+
+export default createEdgeWorker();
+
+async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOnlyGate?: BrowserOnlyProtectedWireGate): Promise<Response> {
     const latencyEntry = { monotonic: performance.now(), wall: Date.now() };
     const url = new URL(request.url);
     if (url.pathname === RECEIPT_READER_PATH) {
@@ -69,6 +82,26 @@ export default {
         status: number; body: Record<string, unknown>;
       };
       return jsonResponse(result.body, result.status);
+    }
+
+    if (url.pathname === "/connector") {
+      const intent = classifyBrowserOnlyWire(request, url);
+      if (intent.kind !== "unmarked") {
+        // A marked request never goes through legacy bearer verification.
+        if ((intent.kind !== "issue" && intent.kind !== "attach") ||
+            !await authorizeBrowserOnlyWire(browserOnlyGate, request, url, env, "worker", intent.kind)) {
+          return browserOnlyConnectorUnavailable();
+        }
+        return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
+      }
+      if (classifyConnectorIngress(request, url) !== "legacy-primary") return browserOnlyConnectorUnavailable();
+      const admission = await decideConnectorAdmission({
+        role: "primary",
+        authorization: request.headers.get("authorization"),
+        expectedToken: env.MCP_CONNECTOR_TOKEN,
+      });
+      if (admission.kind !== "primary") return admission.response;
+      return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
     }
 
     const sessionId = env.MCP_SESSION.idFromName(EDGE_SESSION_NAME);
@@ -245,17 +278,6 @@ export default {
       return jsonResponse(result.body, result.status);
     }
 
-    if (url.pathname === "/connector") {
-      // The deployed route supports only legacy primary admission; it does not
-      // derive a connector role or auxiliary proof from the request.
-      const admission = await decideConnectorAdmission({
-        role: "primary",
-        authorization: request.headers.get("authorization"),
-        expectedToken: env.MCP_CONNECTOR_TOKEN,
-      });
-      return admission.kind === "primary" ? session.fetch(request) : admission.response;
-    }
-
     if (url.pathname === "/companion") {
       if (env.MCP_EDGE_ENABLED !== "true") {
         return jsonResponse({ error: "edge_not_enabled" }, 503);
@@ -288,5 +310,4 @@ export default {
     }
 
     return jsonResponse({ error: "not_found" }, 404);
-  },
-} satisfies ExportedHandler<EdgeGatewayEnv>;
+}
