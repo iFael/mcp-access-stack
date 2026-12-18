@@ -29,7 +29,15 @@ import { BrowserUserControl } from "../services/browser-user-control.js";
 import { BrowserIdempotencyRegistry } from "../services/browser-idempotency-registry.js";
 import type { BrowserWorkerConfig } from "../config/browser-worker-config.js";
 import { isBrowserAdvancedOperation } from "../policies/browser-operation-policy.js";
-import type { BrowserRuntime } from "../services/browser-runtime.js";
+import type { BrowserOnlyPassiveTabBinding, BrowserRuntime } from "../services/browser-runtime.js";
+
+/** Only trusted same-process composition can supply this object identity.
+ * No HTTP request, legacy Worker bearer or header can create this capability. */
+type BrowserOnlyLocalPassiveTabs = Readonly<{
+  clientIdentity: object;
+  binding: BrowserOnlyPassiveTabBinding;
+  revocationSignal: AbortSignal;
+}>;
 
 export class BrowserWorkerApplication {
   private readonly audit: BrowserAuditLogger;
@@ -37,12 +45,28 @@ export class BrowserWorkerApplication {
   private readonly idempotency: BrowserIdempotencyRegistry;
   private readonly telemetry: BrowserOperationTelemetry;
   private readonly userControl = new BrowserUserControl();
+  readonly #localPassiveTabs?: Readonly<{
+    clientIdentity: object;
+    revocationSignal: AbortSignal;
+    read: (signal: AbortSignal) => readonly string[] | null;
+  }>;
 
   constructor(
     private readonly config: BrowserWorkerConfig,
     private readonly runtime: BrowserRuntime,
     telemetry?: BrowserOperationTelemetry,
+    localPassiveTabs?: BrowserOnlyLocalPassiveTabs,
   ) {
+    if (config.host === "127.0.0.1" && localPassiveTabs &&
+        typeof localPassiveTabs.clientIdentity === "object" && localPassiveTabs.clientIdentity !== null &&
+        localPassiveTabs.revocationSignal instanceof AbortSignal && !localPassiveTabs.revocationSignal.aborted) {
+      const read = runtime.createBrowserOnlyPassiveTabReader(localPassiveTabs.binding);
+      if (read) this.#localPassiveTabs = Object.freeze({
+        clientIdentity: localPassiveTabs.clientIdentity,
+        revocationSignal: localPassiveTabs.revocationSignal,
+        read,
+      });
+    }
     this.audit = new BrowserAuditLogger(config.runtimeDirectory);
     this.telemetry = telemetry ?? new BrowserOperationTelemetry(config.runtimeDirectory);
     this.operations = new BrowserOperationQueue(config.maxConcurrentTabs ?? 4);
@@ -60,6 +84,18 @@ export class BrowserWorkerApplication {
         });
       },
     });
+  }
+
+  /** In-process only; deliberately not dispatched by handle or by /operations. */
+  readBrowserOnlyLocalTabRefs(clientIdentity: object, signal: AbortSignal): readonly string[] | null {
+    const port = this.#localPassiveTabs;
+    if (!port || this.config.host !== "127.0.0.1" || port.clientIdentity !== clientIdentity ||
+        !(signal instanceof AbortSignal) || signal.aborted || port.revocationSignal.aborted) return null;
+    const cancellation = AbortSignal.any([port.revocationSignal, signal]);
+    try {
+      const result = port.read(cancellation);
+      return cancellation.aborted ? null : result;
+    } catch { return null; }
   }
 
   handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
