@@ -6,6 +6,7 @@ import { readBrowserOnlyInitialEnrollmentPolicy, type BrowserOnlyInitialEnrollme
 const roleHeader = "x-mcp-connector-role";
 const attemptHeader = "x-mcp-browser-only-attempt";
 const proofHeader = "x-mcp-browser-only-proof";
+const ingressHeader = "x-mcp-browser-only-ingress";
 
 export type BrowserOnlyWirePossession = Readonly<{ attemptId: string; proof: string }>;
 type BrowserOnlyWireMode = "issue" | "attach";
@@ -20,10 +21,14 @@ export function classifyBrowserOnlyWire(request: Request, url: URL): BrowserOnly
   const headers = request.headers;
   const media = (headers.get("content-type") ?? "").toLowerCase();
   const carriesProof = headers.has(attemptHeader) || headers.has(proofHeader);
+  const ingress = headers.get(ingressHeader);
   const mediaHint = media.split(/[,;]/u).some(part => part.trim() === "application/jwt");
-  if (!headers.has(roleHeader) && !carriesProof && !url.searchParams.has("role") && !mediaHint) return { kind: "unmarked" };
+  if (!headers.has(roleHeader) && ingress === null && !carriesProof && !url.searchParams.has("role") && !mediaHint) {
+    return { kind: "unmarked" };
+  }
   if (url.pathname !== "/connector" || url.search !== `?protocol=${EDGE_PROTOCOL_VERSION}` ||
       url.hash || headers.get(roleHeader) !== "browser-only" ||
+      (ingress !== null && !isCanonicalIngressToken(ingress)) ||
       ["authorization", "cookie", "sec-websocket-protocol", "content-encoding"].some(name => headers.has(name))) {
     return { kind: "invalid" };
   }
@@ -49,6 +54,31 @@ export function classifyBrowserOnlyWire(request: Request, url: URL): BrowserOnly
 export type BrowserOnlyProtectedWireGate = (
   request: Request, stage: "worker" | "durable-object", mode: BrowserOnlyWireMode,
 ) => boolean | Promise<boolean>;
+
+/** Constructed only with an explicitly supplied digest of the canonical token
+ * text. The existing Worker and DO seams do not construct a gate by default.
+ * This is a request guard only; it does not authenticate a peer or its proof. */
+export function createBrowserOnlyIngressGate(expectedDigest?: Uint8Array): BrowserOnlyProtectedWireGate {
+  const expected = expectedDigest?.byteLength === 32 ? new Uint8Array(expectedDigest) : null;
+  return async (request, _stage, mode) => {
+    if (!expected || request.signal.aborted) return false;
+    const token = request.headers.get(ingressHeader);
+    if (token === null || !isCanonicalIngressToken(token) ||
+        classifyBrowserOnlyWire(request, new URL(request.url)).kind !== mode) return false;
+    try {
+      const supplied = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
+      let difference = 0;
+      for (let i = 0; i < 32; i += 1) difference |= supplied[i]! ^ expected[i]!;
+      return difference === 0 && !request.signal.aborted;
+    } catch { return false; }
+  };
+}
+
+function isCanonicalIngressToken(token: string): boolean {
+  // 32 bytes have exactly 43 base64url characters. The final two unused bits
+  // must be zero; the restricted final alphabet forbids alternative encodings.
+  return token.length === 43 && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u.test(token);
+}
 
 export async function authorizeBrowserOnlyWire(
   gate: BrowserOnlyProtectedWireGate | undefined,

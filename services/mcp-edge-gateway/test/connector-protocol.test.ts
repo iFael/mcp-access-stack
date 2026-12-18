@@ -42,8 +42,11 @@ const verifiedAuxiliary = {
   expiresAtMs: Date.UTC(2099, 0, 1),
 } as const;
 
-async function connectorIngressFixture() {
+async function connectorIngressFixture(
+  gate?: import("../src/control-plane/browser-only-wire.js").BrowserOnlyProtectedWireGate,
+) {
   const { default: worker, McpSession } = await import("../src/index.js");
+  const { BrowserOnlyConnectorLane } = await import("../src/control-plane/browser-only-connector.js");
   const read = jest.fn(async (_key: string) => undefined);
   const write = jest.fn(async (_key: string, _value: unknown) => {});
   const acceptWebSocket = jest.fn();
@@ -57,7 +60,19 @@ async function connectorIngressFixture() {
     MCP_CONNECTOR_TOKEN: fixtureConnectorToken,
     MCP_SESSION: { idFromName: jest.fn((_name: string) => "fixture"), get: jest.fn() },
   };
-  const session = new McpSession(ctx as never, env as never);
+  const configured = gate ? Object.assign(env, {
+    MCP_PUBLIC_BASE_URL: "https://edge.example/",
+    MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: "2099-01-01T00:00:00.000Z",
+    MCP_BROWSER_ONLY_AUX_SLOT: JSON.stringify({
+      version: 1, revision: 1, ownerUserId: boundAuxiliary.ownerId,
+      registrationId: boundAuxiliary.registrationId, runtimeId: boundAuxiliary.runtimeId,
+    }),
+  }) : env;
+  const lane = gate ? new BrowserOnlyConnectorLane(ctx.storage as never, configured, {
+    readProof: () => null,
+    openPair: () => { throw new Error("No browser socket in this fixture"); },
+  }) : undefined;
+  const session = new McpSession(ctx as never, configured as never, lane, gate);
   await ctx.blockConcurrencyWhile.mock.results[0]?.value;
   read.mockClear();
   const fetch = jest.fn((request: Request) => session.fetch(request));
@@ -131,6 +146,123 @@ describe("explicit connector ingress remains disabled", () => {
     expect(denied).toHaveBeenCalledTimes(1);
     expect(f.env.MCP_SESSION.get).not.toHaveBeenCalled();
     expect(f.fetch).not.toHaveBeenCalled();
+  });
+
+  const browserIngressHeader = "x-mcp-browser-only-ingress";
+  const browserIngressFixture = "A".repeat(43); // 32 zero bytes, never a live credential.
+  const otherIngressFixture = "E".repeat(43);
+  const issueRequest = (value?: string, signal?: AbortSignal) => new Request(endpoint, {
+    method: "POST",
+    headers: {
+      [roleHeader]: "browser-only", "content-type": "application/jwt",
+      ...(value === undefined ? {} : { [browserIngressHeader]: value }),
+    },
+    ...(signal === undefined ? {} : { signal }),
+    body: "not-a-signed-proof",
+  });
+
+  async function loadIngressGate() {
+    const signature = await import("../src/control-plane/browser-only-wire.js");
+    const factory = (signature as unknown as {
+      createBrowserOnlyIngressGate?: (digest?: Uint8Array) =>
+        import("../src/control-plane/browser-only-wire.js").BrowserOnlyProtectedWireGate;
+    }).createBrowserOnlyIngressGate;
+    expect(typeof factory).toBe("function");
+    if (!factory) throw new Error("Missing browser-only ingress guard");
+    return factory;
+  }
+
+  it("reserves the browser credential header even if its role or value is absent or invalid", async () => {
+    const { classifyBrowserOnlyWire } = await import("../src/control-plane/browser-only-wire.js");
+    const { createEdgeWorker } = await import("../src/index.js");
+    const f = await connectorIngressFixture();
+    const mustNotLoadPrimary = jest.fn(() => { throw new Error("Unexpected primary token read"); });
+    Object.defineProperty(f.env, "MCP_CONNECTOR_TOKEN", { get: mustNotLoadPrimary });
+    const passed = jest.fn(() => true);
+    const simulatedWorker = createEdgeWorker(passed);
+    for (const value of [browserIngressFixture, "", otherIngressFixture + "="]) {
+      const request = new Request(endpoint, { headers: {
+        upgrade: "websocket", authorization, [browserIngressHeader]: value,
+      } });
+      expect(classifyBrowserOnlyWire(request, new URL(request.url))).toEqual({ kind: "invalid" });
+      await expectUnavailable(await simulatedWorker.fetch(request, f.env as never));
+      await expectUnavailable(await f.session.fetch(request));
+    }
+    for (const invalid of ["", browserIngressFixture + "=", "A".repeat(42) + "B", browserIngressFixture + ", " + otherIngressFixture]) {
+      const request = issueRequest(invalid);
+      expect(classifyBrowserOnlyWire(request, new URL(request.url))).toEqual({ kind: "invalid" });
+      await expectUnavailable(await simulatedWorker.fetch(request, f.env as never));
+      expect(request.bodyUsed).toBe(false);
+    }
+    expect(passed).not.toHaveBeenCalled();
+    expect(mustNotLoadPrimary).not.toHaveBeenCalled();
+    expect(f.env.MCP_SESSION.idFromName).not.toHaveBeenCalled();
+    expect(f.fetch).not.toHaveBeenCalled();
+    expect(f.acceptWebSocket).not.toHaveBeenCalled();
+  });
+
+  it("fails closed without a canonical 32-byte token, a 32-byte expected digest, or a live request", async () => {
+    const createIngressGate = await loadIngressGate();
+    const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(browserIngressFixture)));
+    const aborted = new AbortController();
+    aborted.abort();
+    const digest = jest.spyOn(crypto.subtle, "digest");
+    try {
+      for (const request of [
+        issueRequest(), issueRequest("A".repeat(42) + "B"), issueRequest(browserIngressFixture + "="),
+        issueRequest(browserIngressFixture, aborted.signal),
+      ]) {
+        await expect(createIngressGate(bytes)(request, "worker", "issue")).resolves.toBe(false);
+        expect(request.bodyUsed).toBe(false);
+      }
+      await expect(createIngressGate()(issueRequest(browserIngressFixture), "worker", "issue")).resolves.toBe(false);
+      await expect(createIngressGate(new Uint8Array(31))(issueRequest(browserIngressFixture), "worker", "issue")).resolves.toBe(false);
+      expect(digest).not.toHaveBeenCalled();
+
+      const accepted = createIngressGate(bytes);
+      bytes.fill(0); // An explicitly injected configuration snapshot cannot drift by mutation.
+      await expect(accepted(issueRequest(browserIngressFixture), "durable-object", "issue")).resolves.toBe(true);
+      await expect(accepted(issueRequest(otherIngressFixture), "worker", "issue")).resolves.toBe(false);
+      expect(digest).toHaveBeenCalledTimes(2);
+    } finally { digest.mockRestore(); }
+  });
+
+  it("does not forward denied requests, and still requires the proof after the real B guard passes at both boundaries", async () => {
+    const { createEdgeWorker } = await import("../src/index.js");
+    const createIngressGate = await loadIngressGate();
+    const expected = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(browserIngressFixture)));
+    const gate = jest.fn(createIngressGate(expected));
+    const f = await connectorIngressFixture(gate);
+    const protectedWorker = createEdgeWorker(gate);
+    const mustNotLoadPrimary = jest.fn(() => { throw new Error("Unexpected primary token read"); });
+    Object.defineProperty(f.env, "MCP_CONNECTOR_TOKEN", { get: mustNotLoadPrimary });
+    const importKey = jest.spyOn(crypto.subtle, "importKey");
+    try {
+      for (const request of [issueRequest(), issueRequest(otherIngressFixture)]) {
+        await expectUnavailable(await protectedWorker.fetch(request, f.env as never));
+        await expectUnavailable(await f.session.fetch(request));
+        expect(request.bodyUsed).toBe(false);
+      }
+      expect(f.env.MCP_SESSION.get).not.toHaveBeenCalled();
+      expect(f.fetch).not.toHaveBeenCalled();
+      expect(importKey).not.toHaveBeenCalled();
+      expect(f.read).not.toHaveBeenCalled();
+      expect(f.write).not.toHaveBeenCalled();
+      expect(f.acceptWebSocket).not.toHaveBeenCalled();
+      // An explicitly configured digest is not activated in the default Worker.
+      const goodToken = issueRequest(browserIngressFixture);
+      await expectUnavailable(await f.worker.fetch(goodToken, f.env as never));
+      expect(goodToken.bodyUsed).toBe(false);
+      gate.mockClear();
+      await expectUnavailable(await protectedWorker.fetch(goodToken, f.env as never));
+      expect(gate.mock.calls.map(([, stage, mode]) => [stage, mode]))
+        .toEqual([["worker", "issue"], ["durable-object", "issue"]]);
+      expect(f.fetch).toHaveBeenCalledTimes(1);
+      expect(goodToken.bodyUsed).toBe(true);
+      expect(f.write).not.toHaveBeenCalled();
+      expect(f.acceptWebSocket).not.toHaveBeenCalled();
+      expect(mustNotLoadPrimary).not.toHaveBeenCalled();
+    } finally { importKey.mockRestore(); }
   });
 
   it("accepts only bounded, unique opaque tab references and never rich browser data", async () => {
