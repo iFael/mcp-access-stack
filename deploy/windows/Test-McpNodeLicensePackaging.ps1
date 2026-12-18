@@ -40,7 +40,24 @@ if ($actionsVersion -cnotmatch '^v?26\.[0-9]+\.[0-9]+$' -or [string]::IsNullOrWh
 $version = 'v' + $actionsVersion.TrimStart('v')
 $resolve = Get-ReleaseFixtureHelper 'New-McpRelease.ps1' 'Get-McpActionsNodeLicense'
 $verify = Get-ReleaseFixtureHelper 'New-McpPublicDistribution.ps1' 'Assert-McpPackedNodeLicense'
-$node = (Get-Command node.exe -CommandType Application -ErrorAction Stop).Source
+# Mirror New-McpRelease.ps1's single command lookup; a CommandType filter can return multiple matches.
+$nodeCommand = Get-Command node.exe -ErrorAction Stop
+if ($nodeCommand.CommandType -ne [System.Management.Automation.CommandTypes]::Application) {
+    throw 'The active Node command is not a native application.'
+}
+$node = [IO.Path]::GetFullPath([string]$nodeCommand.Source)
+$expectedFileExists = $false
+$pathMatches = $false
+if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TOOL_CACHE)) {
+    $expectedNode = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TOOL_CACHE "node\$($version.Substring(1))\x64\node.exe"))
+    $expectedFileExists = Test-Path -LiteralPath $expectedNode -PathType Leaf
+    $pathMatches = [string]::Equals($node, $expectedNode, [StringComparison]::OrdinalIgnoreCase)
+}
+Write-Output ('MCP_NODE_LOOKUP_CI ' + ([ordered]@{
+    filteredCandidateCount = @(Get-Command node.exe -CommandType Application -ErrorAction Stop).Count
+    expectedFileExists = $expectedFileExists
+    pathMatches = $pathMatches
+} | ConvertTo-Json -Compress))
 $notice = & $resolve -NodeExecutable $node -NodeVersion $version -ActionsVersion $actionsVersion -ToolCache $env:RUNNER_TOOL_CACHE
 $unknownVersion = 'v0.0.0'
 Assert-FixtureRejected {
