@@ -293,6 +293,129 @@ describe("Browser-only challenge consumption (transaction contract, no dispatch)
   });
 });
 
+describe("Fixed RFC 9421 fixture: signed server challenge before offline consumption", () => {
+  // This fixture serializes one fixed profile of a synthetic HTTP message, not
+  // a reusable parser, wire format, or Cloudflare/connector integration.
+  // RFC 9421 §§2.3, 2.5, 3.3.6; RFC 9530 §2 (Content-Digest).
+  type Message = Readonly<{
+    method: string; uri: string; body: string; digest: string;
+    nonce: string; created: number; expires: number; purpose: string;
+  }>;
+  type SignedMessage = Readonly<{ message: Message; signature: ArrayBuffer }>;
+  const algorithm = { name: "Ed25519" };
+  const encoder = new TextEncoder();
+
+  function fixtureBase(message: Message) {
+    return encoder.encode([
+      `"@method": ${message.method}`,
+      `"@target-uri": ${message.uri}`,
+      `"content-digest": ${message.digest}`,
+      `"@signature-params": ("@method" "@target-uri" "content-digest");created=${message.created};expires=${message.expires};nonce="${message.nonce}";alg="ed25519";keyid="ephemeral-fixture";tag="${message.purpose}"`,
+    ].join("\n"));
+  }
+
+  async function contentDigest(body: string) {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(body)));
+    return `sha-256=:${btoa(String.fromCharCode(...digest))}:`;
+  }
+
+  async function signedChallengeFixture() {
+    const { accounts, storage, principal, attested, challenge } = await browserChallengeFixture();
+    const keys = await crypto.subtle.generateKey(algorithm, false, ["sign", "verify"]);
+    if (!("privateKey" in keys) || keys.privateKey.extractable) throw new Error("Expected a nonextractable in-process fixture key");
+    // Only public SPKI bytes are exported. The signing key stays in this test
+    // closure; no private bytes are read, shared, logged, or persisted.
+    const publicSpki = await crypto.subtle.exportKey("spki", keys.publicKey);
+    const keyFingerprint = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", publicSpki)),
+      byte => byte.toString(16).padStart(2, "0")).join("");
+    const created = Math.floor(Date.now() / 1000);
+    const expires = created + 60;
+    const expected = Object.freeze({
+      ...challenge,
+      audience: "https://edge.example/synthetic-challenge", keyFingerprint,
+      issuedAt: new Date(created * 1000).toISOString(), expiresAt: new Date(expires * 1000).toISOString(),
+    });
+    await storage.put(fixtureChallengeKey, expected);
+    const body = JSON.stringify({ ...expected, subject: `user:${principal.userId}` });
+    const expectedMessage = Object.freeze({
+      method: "POST", uri: expected.audience, body, digest: await contentDigest(body),
+      nonce: expected.attemptId, created, expires, purpose: expected.purpose,
+    });
+    const sign = async (message: Message): Promise<SignedMessage> => ({
+      message, signature: await crypto.subtle.sign(algorithm, keys.privateKey, fixtureBase(message)),
+    });
+    const verifyCryptographically = ({ message, signature }: SignedMessage) =>
+      crypto.subtle.verify(algorithm, keys.publicKey, signature, fixtureBase(message));
+
+    // This test-only adapter emits a verified observation only after both the
+    // signature check against the pinned key and an exact server challenge
+    // comparison. No request value selects the key or overrides the record.
+    const consume = jest.spyOn(accounts, "consumeVerifiedBrowserOnlyChallenge");
+    const verifyAndConsume = async (signed: SignedMessage): Promise<boolean> => {
+      const m = signed.message;
+      if (m.digest !== await contentDigest(m.body) || !await verifyCryptographically(signed) ||
+          m.method !== expectedMessage.method || m.uri !== expectedMessage.uri ||
+          m.nonce !== expectedMessage.nonce || m.purpose !== expectedMessage.purpose ||
+          m.created !== expectedMessage.created || m.expires !== expectedMessage.expires ||
+          m.body !== expectedMessage.body) return false;
+      return accounts.consumeVerifiedBrowserOnlyChallenge(principal, {
+        ...attested, keyFingerprint: expected.keyFingerprint, audience: expected.audience,
+      });
+    };
+
+    return {
+      storage, expected, consume, signed: await sign(expectedMessage), sign, verifyAndConsume, verifyCryptographically,
+    };
+  }
+
+  it("rejects nonce, authority, identity and digest alterations before any consume call", async () => {
+    const { signed, consume, expected, storage, verifyAndConsume, verifyCryptographically } = await signedChallengeFixture();
+    await expect(verifyCryptographically(signed)).resolves.toBe(true);
+    const original = signed.message;
+    const differentIdentity = original.body.replace(`user:${expected.ownerUserId}`, "user:other-fixture-owner");
+    expect(differentIdentity).not.toBe(original.body);
+    const signatureMismatches: Message[] = [
+      { ...original, nonce: "bca_fd110920-d0c9-453e-8be5-f366bd8b1da2" },
+      { ...original, uri: "https://other.example/synthetic-challenge" },
+      { ...original, body: differentIdentity, digest: await contentDigest(differentIdentity) },
+    ];
+    for (const message of signatureMismatches) {
+      const mutated = { ...signed, message };
+      await expect(verifyCryptographically(mutated)).resolves.toBe(false);
+      await expect(verifyAndConsume(mutated)).resolves.toBe(false);
+    }
+    const falseDigest = { ...signed, message: { ...original, digest: await contentDigest("different body") } };
+    await expect(verifyAndConsume(falseDigest)).resolves.toBe(false);
+    // Verify-bytes alone would accept this signature: only the exact-body
+    // digest check detects a changed body with an otherwise unchanged base.
+    const bodyOnly = { ...signed, message: { ...original, body: differentIdentity } };
+    await expect(verifyCryptographically(bodyOnly)).resolves.toBe(true);
+    await expect(verifyAndConsume(bodyOnly)).resolves.toBe(false);
+    expect(consume).not.toHaveBeenCalled();
+    expect(await storage.get(fixtureChallengeKey)).toEqual(expected);
+  });
+
+  it("rejects a valid signature over different context even with the pinned key", async () => {
+    const { signed, sign, consume, expected, storage, verifyAndConsume, verifyCryptographically } = await signedChallengeFixture();
+    const otherBody = signed.message.body.replace(expected.browserEpoch, differentEpoch);
+    expect(otherBody).not.toBe(signed.message.body);
+    const wrongContext = await sign({ ...signed.message, body: otherBody, digest: await contentDigest(otherBody) });
+    await expect(verifyCryptographically(wrongContext)).resolves.toBe(true);
+    await expect(verifyAndConsume(wrongContext)).resolves.toBe(false);
+    expect(consume).not.toHaveBeenCalled();
+    expect(await storage.get(fixtureChallengeKey)).toEqual(expected);
+  });
+
+  it("consumes the exact signed challenge once across concurrent and sequential verification", async () => {
+    const { signed, expected, storage, verifyAndConsume } = await signedChallengeFixture();
+    const outcomes = await Promise.all([verifyAndConsume(signed), verifyAndConsume(signed), verifyAndConsume(signed)]);
+    expect(outcomes.filter(Boolean)).toEqual([true]);
+    await expect(verifyAndConsume(signed)).resolves.toBe(false);
+    expect(storage.committedWrites).toBe(1);
+    expect(await storage.get(fixtureChallengeKey)).toEqual({ ...expected, consumedAt: expect.any(String) });
+  });
+});
+
 describe("Browser-only route composition (no dispatch)", () => {
   it("defaults to denial without a managed host verifier even when a valid record exists", async () => {
     const prepare = prepareBrowserOnlyRoute();
