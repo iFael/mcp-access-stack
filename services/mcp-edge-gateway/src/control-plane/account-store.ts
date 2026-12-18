@@ -1,3 +1,4 @@
+import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
 import { receiptOriginRepositoryMatches } from "./cloud-audit-store.js";
 import { receiptDispatchReplyId, receiptDispatchRpcDigest } from "./receipt-fence-proof.js";
 import { MAX_EDGE_RESPONSE_BODY_BYTES } from "../protocol.js";
@@ -57,6 +58,17 @@ export type StoredRepository = {
   createdAt: string;
   updatedAt: string;
 };
+
+type BrowserOnlyRegistrationPrincipal = Readonly<Pick<AuthenticatedEdgePrincipal, "userId" | "ownerScope">>;
+
+type BrowserOnlyRegistration = Readonly<{
+  version: 1;
+  id: string;
+  ownerUserId: string;
+  routeClass: "browser-only";
+  expiresAt: string;
+  revokedAt?: string;
+}>;
 
 export type StoredDevice = {
   version: 1;
@@ -700,6 +712,60 @@ export class EdgeAccountStore {
     return this.storage.delete(repositoryKey(repositoryId));
   }
 
+  /**
+   * Internal lookup of a previously authorized record. A caller must supply
+   * the principal from server authentication, never wire claims. This record
+   * does not establish a live runtime binding or authorize dispatch.
+   */
+  async resolveActiveBrowserOnlyRegistration(
+    principal: BrowserOnlyRegistrationPrincipal,
+    registrationId: string,
+  ): Promise<BrowserOnlyRegistration | null> {
+    return this.withOwnedBrowserOnlyRegistration<BrowserOnlyRegistration | null>(
+      principal, registrationId, null,
+      (_storage, _key, record, now) => record.revokedAt === undefined && record.expiresAt > now ? record : null,
+    );
+  }
+
+  /** Preserve the tombstone. There is intentionally no enrollment method. */
+  async revokeBrowserOnlyRegistration(
+    principal: BrowserOnlyRegistrationPrincipal,
+    registrationId: string,
+  ): Promise<boolean> {
+    return this.withOwnedBrowserOnlyRegistration(principal, registrationId, false, async (storage, key, record, now) => {
+      if (record.revokedAt !== undefined) return record.revokedAt <= now;
+      if (record.expiresAt <= now) return false;
+      await storage.put(key, { ...record, revokedAt: now } satisfies BrowserOnlyRegistration);
+      return true;
+    });
+  }
+
+  private async withOwnedBrowserOnlyRegistration<T>(
+    principal: BrowserOnlyRegistrationPrincipal,
+    registrationId: string,
+    denied: T,
+    check: (storage: AccountStorage, key: string, record: BrowserOnlyRegistration, now: string) => T | Promise<T>,
+  ): Promise<T> {
+    try {
+      const ownerId = principal?.userId;
+      if (principal?.ownerScope !== "owner" || typeof ownerId !== "string" || ownerId.length !== 40 ||
+          typeof registrationId !== "string" || registrationId.length !== 40 ||
+          !/^brg_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(registrationId)) return denied;
+      assertUserId(ownerId);
+      const transaction = this.transaction;
+      if (!transaction) return denied;
+      return await transaction(async storage => {
+        const user = await new EdgeAccountStore(storage, true).getUser(ownerId);
+        if (user?.id !== ownerId) return denied;
+        const key = `account:browser-only-registration:v1:${registrationId}`;
+        const record = readBrowserOnlyRegistration(await storage.get<unknown>(key), registrationId, ownerId);
+        return record ? check(storage, key, record, new Date().toISOString()) : denied;
+      });
+    } catch {
+      return denied;
+    }
+  }
+
   async registerDevice(
     userId: string,
     input: { deviceId?: string; displayName: string; platform: StoredDevice["platform"] },
@@ -1126,6 +1192,30 @@ function storageTransaction(
   if (typeof transaction !== "function") return null;
   return transaction.bind(storage) as
     <T>(closure: (transaction: AccountStorage) => Promise<T>) => Promise<T>;
+}
+
+function isCanonicalRegistrationDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(value)) return false;
+  const date = new Date(value);
+  return Number.isFinite(date.valueOf()) && date.toISOString() === value;
+}
+
+function readBrowserOnlyRegistration(
+  value: unknown,
+  registrationId: string,
+  ownerId: string,
+): BrowserOnlyRegistration | null {
+  if (!isRecord(value) || value.version !== 1 || value.id !== registrationId ||
+      value.ownerUserId !== ownerId || value.routeClass !== "browser-only" ||
+      !isCanonicalRegistrationDate(value.expiresAt) ||
+      Object.keys(value).some(key => !["version", "id", "ownerUserId", "routeClass", "expiresAt", "revokedAt"].includes(key))) {
+    return null;
+  }
+  const record = { version: 1, id: registrationId, ownerUserId: ownerId, routeClass: "browser-only", expiresAt: value.expiresAt } as const;
+  if (!Object.hasOwn(value, "revokedAt")) return record;
+  return isCanonicalRegistrationDate(value.revokedAt) && value.revokedAt < record.expiresAt
+    ? { ...record, revokedAt: value.revokedAt }
+    : null;
 }
 
 function normalizeName(value: string): string {
