@@ -15,10 +15,10 @@ import {
   type ReleaseInstallPort,
 } from "./release-install.js";
 
-// Publishes MAIN to the execution node by itself: the Edge catalog when the
-// contract changes, the connector tag and signed release, then prepare and
-// promote of that release here, then the Windows companion's release, which
-// the user's companion installs when the node asks it through the Edge. Each
+// Publishes MAIN to the execution node: the Edge rollout when required,
+// the tag and distribution for the admitted release topology, then Oracle
+// prepare and promote. Only legacy Connector topology publishes and installs
+// the Windows companion via the Edge. Each
 // step is the same typed operation an agent would call, in a fixed order,
 // with the same one-shot rules: a POST is never repeated for an uncertain
 // receipt; interrupted dispatch admission is reconciled with the same identity,
@@ -96,7 +96,9 @@ export interface McpUpdateRecord {
   };
   data: ReleaseInstallData & {
     connectorInstanceBefore?: string;
-    catalog?: { origin: string; previousRevision: string; targetRevision: string; targetToolCount: number };
+    catalog?: EdgeRolloutTarget;
+    /** Successful push CI pinned before an Oracle-only release is dispatched. */
+    oracleCiRunId?: number;
     stage?: McpUpdateWorkflowRun;
     activate?: McpUpdateWorkflowRun;
     /** The failed activation is preserved; recovery never deploys a Worker. */
@@ -120,6 +122,7 @@ export type McpUpdateWorkflow =
   | "edge-catalog-recover-prepare.yml"
   | "release-tag-bootstrap.yml"
   | "release.yml"
+  | "oracle-linux-only-distribution.yml"
   | "companion-only-distribution.yml";
 
 export interface McpUpdateWorkflowCall {
@@ -139,13 +142,21 @@ export type McpUpdateWorkflowObservation =
 
 export type McpUpdateConfirmation = ReleaseConfirmation;
 
+export interface EdgeRolloutTarget {
+  origin: string;
+  previousRevision: string;
+  targetRevision: string;
+  targetToolCount: number;
+  mode?: "catalog" | "code-only";
+}
+
 export interface McpUpdatePort extends ReleaseInstallPort {
   mainHead(): Promise<string>;
   checks(sha: string): Promise<"passed" | "pending" | "failed">;
   /** Exact immutable GitHub tag ref, or null when absent. Read failures must reject. */
   tagCommit(tag: string): Promise<string | null>;
   /** tooling/release/edge-catalog-rollout.json at that commit. */
-  rolloutTarget(sha: string): Promise<{ origin: string; previousRevision: string; targetRevision: string; targetToolCount: number }>;
+  rolloutTarget(sha: string): Promise<EdgeRolloutTarget>;
   health(origin: string): Promise<{
     activeContractRevision: string;
     candidateContractRevision: string | null;
@@ -194,6 +205,14 @@ const SHA = /^[0-9a-f]{40}$/u;
 const PLAN_ID = /^plan_[0-9a-f-]{36}$/u;
 const UPDATE_FILE = /^upd_[0-9a-f-]{36}\.json$/u;
 const CONNECTOR_RELEASE = /^(\d+)\.(\d+)\.(\d+)-beta\.(\d+)-connector\.(\d+)$/u;
+const ORACLE_RELEASE = /^(\d+)\.(\d+)\.(\d+)-oracle\.(\d+)$/u;
+const WINDOWS_STEPS = ["companion_release", "windows_prepare", "windows_promote"] as const;
+
+function topology(release: string | null | undefined): "oracle" | "connector" {
+  if (release && ORACLE_RELEASE.test(release)) return "oracle";
+  if (release && CONNECTOR_RELEASE.test(release)) return "connector";
+  throw new StopUpdate("UNEXPECTED_ACTIVE_RELEASE", `The active release ${release ?? "(none)"} has an unsupported topology.`);
+}
 
 export class McpUpdateRunner {
   private readonly now: () => Date;
@@ -442,7 +461,8 @@ export class McpUpdateRunner {
     const { confirmation: _confirmation, ...current } = record;
     const next = await this.runStep(current, record.confirmation?.step === record.step ? record.confirmation.confirmationId : undefined);
     const index = MCP_UPDATE_STEPS.indexOf(next.step);
-    const done = index === MCP_UPDATE_STEPS.length - 1;
+    const done = index === MCP_UPDATE_STEPS.length - 1 ||
+      (next.step === "oracle_verify" && topology(next.data.activeBefore) === "oracle");
     const advanced: McpUpdateRecord = done
       ? { ...next, status: "succeeded" }
       : { ...next, step: MCP_UPDATE_STEPS[index + 1]! };
@@ -452,6 +472,15 @@ export class McpUpdateRunner {
 
   private async runStep(record: McpUpdateRecord, confirmationId: string | undefined): Promise<McpUpdateRecord> {
     const port = this.options.port;
+    // The original active release is persisted before any effect; never reselect
+    // the pipeline using the live release after a restart or promotion.
+    if (record.step !== "precheck") {
+      const selected = topology(record.data.activeBefore);
+      if (!record.data.tag?.startsWith("v") || topology(record.data.tag.slice(1)) !== selected ||
+          (selected === "oracle" && WINDOWS_STEPS.some(step => step === record.step))) {
+        throw new StopUpdate("UPDATE_TOPOLOGY_MISMATCH", "The recorded tag or step does not match the admitted topology.");
+      }
+    }
     switch (record.step) {
       case "precheck": {
         if ((await port.mainHead()) !== record.mainSha) throw new StopUpdate("MAIN_MOVED", "main is no longer the MAIN this update was asked for.");
@@ -463,8 +492,11 @@ export class McpUpdateRunner {
         });
         const release = await port.releaseState();
         if (release.candidate !== null) throw new StopUpdate("CANDIDATE_PENDING", `The execution node already has candidate ${release.candidate}.`);
-        if (release.active === null || !CONNECTOR_RELEASE.test(release.active)) {
-          throw new StopUpdate("UNEXPECTED_ACTIVE_RELEASE", `The active release ${release.active ?? "(none)"} is not a connector release.`);
+        const selected = topology(release.active);
+        const active = release.active!;
+        const oracleCiRunId = selected === "oracle" ? await port.ciRun(record.mainSha) : undefined;
+        if (selected === "oracle" && (!Number.isSafeInteger(oracleCiRunId) || oracleCiRunId! <= 0)) {
+          throw new StopUpdate("CI_RUN_MISSING", "MAIN has no successful push CI run to publish Oracle from.");
         }
         const catalog = await port.rolloutTarget(record.mainSha);
         const health = await port.health(catalog.origin);
@@ -472,19 +504,28 @@ export class McpUpdateRunner {
           throw new StopUpdate("EDGE_CANDIDATE_PENDING", `The Edge already has candidate ${health.candidateContractRevision}.`);
         }
         const unchanged = health.activeContractRevision === catalog.targetRevision;
+        if (catalog.mode === "code-only" && (!unchanged || catalog.previousRevision !== catalog.targetRevision)) {
+          throw new StopUpdate("EDGE_CONTRACT_MISMATCH", "A code-only rollout must preserve the live contract.");
+        }
         if (!unchanged && health.activeContractRevision !== catalog.previousRevision) {
           throw new StopUpdate("EDGE_CONTRACT_MISMATCH",
             `The Edge runs ${health.activeContractRevision}; MAIN's rollout expects ${catalog.previousRevision} before ${catalog.targetRevision}.`);
         }
         // Do not derive a release tag exclusively from the active installation:
         // an unsuccessful previous update may already own that immutable tag.
-        const tag = await nextFreeConnectorTag(release.active, record.mainSha, port.tagCommit);
+        const tag = selected === "oracle"
+          ? await nextFreeOracleTag(active, record.mainSha, port.tagCommit)
+          : await nextFreeConnectorTag(active, record.mainSha, port.tagCommit);
         return {
           ...record,
-          skipped: unchanged ? ["edge_stage", "edge_activate"] : [],
+          skipped: [
+            ...(unchanged && catalog.mode !== "code-only" ? ["edge_stage", "edge_activate"] as const : []),
+            ...(selected === "oracle" ? WINDOWS_STEPS : []),
+          ],
           data: {
             ...record.data,
-            activeBefore: release.active,
+            activeBefore: active,
+            ...(typeof oracleCiRunId === "number" ? { oracleCiRunId } : {}),
             ...(health.connectorInstanceId === null ? {} : { connectorInstanceBefore: health.connectorInstanceId }),
             catalog,
             tag,
@@ -498,7 +539,12 @@ export class McpUpdateRunner {
       }
       case "edge_activate": {
         if (record.skipped.includes("edge_activate")) return record;
-        if (record.data.edgeActivationFailed) return this.recoverEdgeActivation(record);
+        if (record.data.edgeActivationFailed) {
+          if (record.data.catalog?.mode === "code-only") {
+            throw new StopUpdate("EDGE_ACTIVATION_RECONCILIATION_REQUIRED", "Reconcile the original code-only deployment; do not dispatch or prepare a candidate.");
+          }
+          return this.recoverEdgeActivation(record);
+        }
         let activate: McpUpdateWorkflowRun;
         try {
           activate = await this.workflow(record, "activate", {
@@ -510,11 +556,23 @@ export class McpUpdateRunner {
           const latest = await this.require(record.updateId);
           const failed = { ...latest, data: { ...latest.data, edgeActivationFailed: true } };
           await this.save(failed);
+          if (failed.data.catalog?.mode === "code-only") {
+            throw new StopUpdate("EDGE_ACTIVATION_RECONCILIATION_REQUIRED", "Reconcile the original code-only deployment; do not dispatch or prepare a candidate.");
+          }
           return this.recoverEdgeActivation(failed);
         }
         const catalog = record.data.catalog!;
-        await this.until(record, "EDGE_CANDIDATE_MISSING", "the Edge candidate", async () =>
-          (await port.health(catalog.origin)).candidateContractRevision === catalog.targetRevision);
+        if (catalog.mode === "code-only") {
+          await this.until(record, "EDGE_HEALTH_MISMATCH", "the preserved Edge contract", async () => {
+            const health = await port.health(catalog.origin);
+            return health.ready === true && health.activeContractRevision === catalog.targetRevision &&
+              health.expectedContractRevision === catalog.targetRevision && health.runtimeContractRevision === catalog.targetRevision &&
+              health.candidateContractRevision === null && health.toolCount === catalog.targetToolCount;
+          });
+        } else {
+          await this.until(record, "EDGE_CANDIDATE_MISSING", "the Edge candidate", async () =>
+            (await port.health(catalog.origin)).candidateContractRevision === catalog.targetRevision);
+        }
         return { ...record, data: { ...record.data, activate } };
       }
       case "connector_tag": {
@@ -522,10 +580,16 @@ export class McpUpdateRunner {
         return { ...record, data: { ...record.data, bootstrap } };
       }
       case "connector_release": {
+        const oracle = topology(record.data.activeBefore) === "oracle";
+        const ciRunId = record.data.oracleCiRunId;
+        if (oracle && (!Number.isSafeInteger(ciRunId) || ciRunId! <= 0)) {
+          throw new StopUpdate("CI_RUN_MISSING", "The admitted Oracle push CI run is missing.");
+        }
         const release = await this.workflow(record, "release", {
-          workflow: "release.yml",
+          workflow: oracle ? "oracle-linux-only-distribution.yml" : "release.yml",
           tag: record.data.tag!,
           bootstrapOperationId: record.data.bootstrap!.operationId,
+          ...(oracle ? { ciRunId: ciRunId! } : {}),
         });
         return { ...record, data: { ...record.data, release } };
       }
@@ -795,11 +859,14 @@ export class McpUpdateRunner {
         (waiting?.step === step ? waiting.runId : undefined);
       const detail = state === "failed" ? record.error?.message.slice(0, 160)
         : state === "doing" && waiting?.step === step ? waiting.detail
-          : record.status === "succeeded" && step === "edge_activate" && state === "done"
+          : record.status === "succeeded" && step === "edge_activate" && state === "done" && record.data.catalog?.mode !== "code-only"
             ? "Catálogo alterado. Atualize as ferramentas no ChatGPT e verifique a descoberta real."
             : undefined;
       return {
-        text: STEP_TEXT[step],
+        text: record.data.activeBefore && ORACLE_RELEASE.test(record.data.activeBefore)
+          ? step === "connector_tag" ? "Tag Oracle-only"
+            : step === "connector_release" ? "Build e release Oracle-only" : STEP_TEXT[step]
+          : STEP_TEXT[step],
         state,
         ...(detail === undefined ? {} : { detail }),
         ...(runId === undefined ? {} : { link: `${RUN_URL}${runId}` }),
@@ -902,6 +969,27 @@ export async function nextFreeConnectorTag(
     }
   }
   throw new StopUpdate("RELEASE_TAG_EXHAUSTED", "No free release tag in the bounded version range.");
+}
+
+/** Allocate a new immutable Oracle-only tag without touching the Connector series. */
+export async function nextFreeOracleTag(
+  active: string, mainSha: string, tagCommit: (tag: string) => Promise<string | null>,
+): Promise<string> {
+  const match = ORACLE_RELEASE.exec(active);
+  if (!match || !SHA.test(mainSha)) throw new StopUpdate("TAG_INPUT_INVALID", "Invalid Oracle release identity.");
+  const activeCommit = await tagCommit(`v${active}`);
+  if (activeCommit !== null && !SHA.test(activeCommit)) throw new StopUpdate("TAG_REF_INVALID", "GitHub returned an unverified tag ref.");
+  if (activeCommit === mainSha) throw new StopUpdate("MAIN_ALREADY_TAGGED", "This MAIN is already the active Oracle release.");
+  for (let attempt = 1; attempt <= 32; attempt += 1) {
+    const number = Number(match[4]) + attempt;
+    if (!Number.isSafeInteger(number)) break;
+    const tag = `v${match[1]}.${match[2]}.${match[3]}-oracle.${number}`;
+    const commit = await tagCommit(tag);
+    if (commit === null) return tag;
+    if (!SHA.test(commit)) throw new StopUpdate("TAG_REF_INVALID", "GitHub returned an unverified tag ref.");
+    if (commit === mainSha) throw new StopUpdate("MAIN_ALREADY_TAGGED", "This MAIN already owns an Oracle release tag.");
+  }
+  throw new StopUpdate("RELEASE_TAG_EXHAUSTED", "No free Oracle release tag in the bounded version range.");
 }
 
 export { StopUpdate as McpUpdateError };
