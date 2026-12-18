@@ -35,6 +35,8 @@ export type BrowserLiveViewerDependencies = {
   credentialVersion(): Promise<string>;
   registerViewerDevice(userId: string, existingDeviceId?: string): Promise<string>;
   viewerDeviceAuthorized(userId: string, viewerDeviceId: string): Promise<boolean>;
+  // Server-side isolation veto, never authority to view a frame or log in.
+  blockLegacyRuntime?(scope: Extract<BrowserViewerScope, { kind: "runtime" }>): Promise<boolean>;
   authorizeSource(userId: string, scope: BrowserViewerScope): Promise<boolean>;
   frame(
     request: Request,
@@ -67,6 +69,12 @@ export class BrowserLiveViewer {
     const parsed = parseViewerPath(url.pathname);
     if (!parsed) return new Response(null, { status: 404 });
     const { scope, isFrame, isControl, pagePath } = parsed;
+    const blockLegacyRuntime = this.dependencies.blockLegacyRuntime;
+    if (scope.kind === "runtime" && blockLegacyRuntime) {
+      let blocked = true;
+      try { blocked = await blockLegacyRuntime(scope); } catch { /* Unknown is not legacy authority. */ }
+      if (blocked) return withPrivateHeaders(new Response(null, { status: 404 }));
+    }
     const session = await this.readSession(request, scope);
 
     if (isControl) {

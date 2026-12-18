@@ -98,6 +98,46 @@ jobs:
           npm run build --workspace @mcp-access-stack/edge-protocol
           npm run build --workspace @mcp-access-stack/mcp-owner-auth
 
+      - name: Require the VM2 POSIX profile case without skips
+        if: needs.impact.outputs.browserWorker == 'true'
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$(uname -s)" != Linux || "$(id -u)" -eq 0 ]]; then
+            echo "VM2 POSIX profile proof requires non-root Linux." >&2
+            exit 1
+          fi
+          head_sha="$(git rev-parse HEAD)"
+          test "$head_sha" = "$EXPECTED_HEAD_SHA"
+          printf 'VM2 POSIX profile checkout: %s (UID %s)\n' "$head_sha" "$(id -u)"
+          report="$(mktemp "$RUNNER_TEMP/vm2-profile-slot.XXXXXX")"
+          trap 'rm -f -- "$report"' EXIT
+          npm run test:unit --workspace @vs-code-gpt/browser-worker -- \
+            --runInBand --runTestsByPath test/unit/vm2-profile-slot.test.ts \
+            --verbose --json --outputFile "$report"
+          node --input-type=module - "$report" <<'NODE'
+          import { readFileSync } from "node:fs";
+          let result;
+          try {
+            result = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          } catch {
+            throw new Error("Missing or invalid VM2 profile test report.");
+          }
+          const suite = result?.testResults?.[0];
+          const assertions = suite?.assertionResults;
+          const expected = "VM2 provisioned POSIX profile directories only describes an existing private layout; repeat checks do not claim a lease";
+          if (result?.success !== true || result.testResults?.length !== 1 ||
+              !Array.isArray(assertions) || assertions.length < 7 ||
+              assertions.length !== result.numTotalTests ||
+              assertions.some(({ status }) => status !== "passed") ||
+              assertions.filter(({ fullName }) => fullName === expected).length !== 1) {
+            throw new Error("The VM2 profile suite must pass the named POSIX case without skips.");
+          }
+          console.log("PASS: " + expected + " (" + assertions.length + "/" + assertions.length + ", zero skipped)");
+          NODE
+
       - name: Validate stage preconditions and frozen bundle (no Cloudflare)
         shell: bash
         run: |
