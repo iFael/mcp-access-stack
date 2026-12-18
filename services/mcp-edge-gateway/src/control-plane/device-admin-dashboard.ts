@@ -1,6 +1,9 @@
 // Private account-scoped device dashboard; reuses the owner's existing credential.
 // No new admin password, public device list, or browser-side OAuth tokens.
+import { readPinnedOwnerCredentialVersion, verifyPinnedOwnerPassword } from "@mcp-access-stack/mcp-owner-auth";
+import { EdgeAccountStore } from "./account-store.js";
 import type { prepareBrowserOnlyPublicPin } from "./browser-only-public-pin.js";
+import type { BrowserOnlyEnrollmentSlotPolicy } from "./runtime.js";
 
 export type AdminDevice = {
   id: string;
@@ -47,6 +50,22 @@ type BrowserOnlyConsentDisplay = Readonly<{
   confirmationDigest: string;
   expiresAtMs: number;
 }>;
+
+type BrowserOnlyEnrollmentReceipt = Readonly<{
+  version: 1;
+  slotId: "auxiliary";
+  configurationRevision: number;
+  scope: BrowserOnlyConsentDisplay["scope"];
+  confirmationDigest: string;
+  sessionStorageKey: string;
+  credentialVersion: string;
+  approvedAtMs: number;
+  expiresAtMs: number;
+}>;
+
+const BROWSER_ONLY_APPROVAL_KEY = "device-admin-browser-approval:v1:auxiliary";
+const BROWSER_ONLY_ATTEMPT_LIMIT = 5;
+const BROWSER_ONLY_ATTEMPT_WINDOW_MS = 60_000;
 
 const COOKIE = "__Host-mcpv3-admin";
 const SESSION_MS = 60 * 60 * 1000;
@@ -168,9 +187,114 @@ export class DeviceAdminDashboard {
     }
   }
 
+  /** Internal projection for a configured, pinned slot. Never changes storage. */
+  async describeBrowserOnlyEnrollmentApproval(
+    request: Request, policy: BrowserOnlyEnrollmentSlotPolicy | null, intent: BrowserOnlyConsentIntent,
+  ): Promise<BrowserOnlyConsentDisplay | null> {
+    if (request.method !== "GET") return null;
+    try {
+      return (await this.browserOnlyEnrollmentSnapshot(request, policy, intent))?.display ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Records a short, non-activating owner decision only. No request handler
+   * calls this method. A future consumer must independently compare the
+   * receipt against its live proposal and consume it in the same transaction
+   * as the enrollment CAS; this method neither issues nor assigns a pin.
+   */
+  async recordBrowserOnlyEnrollmentApproval(
+    request: Request, policy: BrowserOnlyEnrollmentSlotPolicy | null, intent: BrowserOnlyConsentIntent,
+    confirmationDigest: unknown, password: unknown,
+  ): Promise<boolean> {
+    if (policy === null || request.method !== "POST" || request.headers.get("origin") !== policy.origin ||
+        request.headers.get("sec-fetch-site") !== "same-origin" || typeof password !== "string" ||
+        password.length === 0 || password.length > 2048 || typeof confirmationDigest !== "string" ||
+        confirmationDigest.length !== 64 || !/^[0-9a-f]{64}$/u.test(confirmationDigest)) return false;
+    try {
+      const transaction = (this.storage as { transaction?: unknown }).transaction;
+      if (typeof transaction !== "function") return false;
+      const transact = transaction.bind(this.storage) as
+        <T>(action: (storage: AdminStorage) => Promise<T>) => Promise<T>;
+      const snapshot = await this.browserOnlyEnrollmentSnapshot(request, policy, intent);
+      if (!snapshot || snapshot.display.confirmationDigest !== confirmationDigest) return false;
+      const { sessionStorageKey, credentialVersion, display: { scope, expiresAtMs } } = snapshot;
+      const budgetKey = `device-admin-browser-approval-budget:v1:${policy.slotId}:${scope.ownerUserId}`;
+      const attemptReserved = await transact(async tx => {
+        if (!(await this.currentBrowserOnlyApprovalSession(tx, sessionStorageKey, scope.ownerUserId,
+          credentialVersion, expiresAtMs))) return false;
+        const now = Date.now();
+        const existing = await tx.get<unknown>(BROWSER_ONLY_APPROVAL_KEY);
+        if (!mayReplaceExpiredBrowserOnlyApproval(existing, scope, now)) return false;
+        const budget = await tx.get<{ attempts: number; resetAt: number }>(budgetKey);
+        if (budget !== undefined && (budget === null || !Number.isSafeInteger(budget.resetAt) ||
+            !Number.isSafeInteger(budget.attempts) || budget.attempts < 1 ||
+            budget.attempts > BROWSER_ONLY_ATTEMPT_LIMIT)) return false;
+        const fresh = budget !== undefined && budget.resetAt > now;
+        if (now >= expiresAtMs || (fresh && budget.attempts >= BROWSER_ONLY_ATTEMPT_LIMIT)) return false;
+        await tx.put(budgetKey, { attempts: fresh ? budget.attempts + 1 : 1,
+          resetAt: fresh ? budget.resetAt : now + BROWSER_ONLY_ATTEMPT_WINDOW_MS });
+        return true;
+      });
+      if (!attemptReserved || Date.now() >= expiresAtMs ||
+          !(await verifyPinnedOwnerPassword(this.storage, scope.ownerUserId, credentialVersion, password))) return false;
+      const stored = await transact(async tx => {
+        if (!(await this.currentBrowserOnlyApprovalSession(tx, sessionStorageKey, scope.ownerUserId,
+          credentialVersion, expiresAtMs))) return false;
+        const existing = await tx.get<unknown>(BROWSER_ONLY_APPROVAL_KEY);
+        const approvedAtMs = Date.now();
+        if (approvedAtMs >= expiresAtMs || !mayReplaceExpiredBrowserOnlyApproval(existing, scope, approvedAtMs)) return false;
+        await tx.put(BROWSER_ONLY_APPROVAL_KEY, {
+          version: 1, slotId: policy.slotId, configurationRevision: policy.revision, scope,
+          confirmationDigest, sessionStorageKey, credentialVersion, approvedAtMs, expiresAtMs,
+        } satisfies BrowserOnlyEnrollmentReceipt);
+        return true;
+      });
+      // Late commits cannot report a usable approval; a consumer must also
+      // enforce expiresAtMs when atomically consuming the receipt.
+      return stored && Date.now() < expiresAtMs;
+    } catch {
+      return false;
+    }
+  }
+
+  private async browserOnlyEnrollmentSnapshot(
+    request: Request, policy: BrowserOnlyEnrollmentSlotPolicy | null, intent: BrowserOnlyConsentIntent,
+  ): Promise<{ display: BrowserOnlyConsentDisplay; credentialVersion: string; sessionStorageKey: string } | null> {
+    const next = intent?.proposal?.next;
+    if (!policy || !next || next.ownerUserId !== policy.ownerUserId ||
+        next.registrationId !== policy.registrationId || next.runtimeId !== policy.runtimeId ||
+        next.auxiliaryInventoryId !== policy.slotId || next.purpose !== policy.purpose ||
+        next.audience !== policy.audience) return null;
+    const snapshot = await this.browserOnlyConsentSnapshot(request, policy.origin, intent);
+    if (!snapshot) return null;
+    const { sessionStorageKey, credentialVersion, display } = snapshot;
+    if (!(await this.currentBrowserOnlyApprovalSession(this.storage, sessionStorageKey, policy.ownerUserId,
+      credentialVersion, display.expiresAtMs))) return null;
+    const confirmationDigest = await hashHex(JSON.stringify([
+      "browser-only-enrollment-approval:v1", policy.revision, display.confirmationDigest,
+    ]));
+    return Date.now() < display.expiresAtMs ? {
+      sessionStorageKey, credentialVersion, display: Object.freeze({ ...display, confirmationDigest }),
+    } : null;
+  }
+
+  private async currentBrowserOnlyApprovalSession(
+    tx: AdminStorage, sessionStorageKey: string, ownerUserId: string, credentialVersion: string, deadline: number,
+  ): Promise<boolean> {
+    const session = await tx.get<AdminSession>(sessionStorageKey);
+    if (session?.userId !== ownerUserId || session.credentialVersion !== credentialVersion ||
+        !Number.isSafeInteger(session.expiresAt) || deadline > session.expiresAt) return false;
+    if (await readPinnedOwnerCredentialVersion(tx, ownerUserId) !== credentialVersion ||
+        (await new EdgeAccountStore(tx).getUser(ownerUserId))?.id !== ownerUserId) return false;
+    return Date.now() < deadline;
+  }
+
   private async browserOnlyConsentSnapshot(
     request: Request, trustedOrigin: string, intent: BrowserOnlyConsentIntent | null,
-  ): Promise<{ display: BrowserOnlyConsentDisplay; credentialVersion: string } | null> {
+  ): Promise<{ display: BrowserOnlyConsentDisplay; credentialVersion: string; sessionStorageKey: string } | null> {
     const origin = new URL(trustedOrigin);
     if (!intent || origin.protocol !== "https:" || origin.origin !== trustedOrigin ||
         new URL(request.url).origin !== trustedOrigin) return null;
@@ -212,13 +336,14 @@ export class DeviceAdminDashboard {
       operationId, ownerUserId, registrationId, runtimeId, auxiliaryInventoryId,
       purpose, audience, keyFingerprint, expectedKeyVersion, keyVersion, expiresAt,
     });
+    const sessionStorageKey = await sessionKey(token);
     const confirmationDigest = await hashHex(JSON.stringify([
-      "browser-only-owner-consent:v1", trustedOrigin, await sessionKey(token),
+      "browser-only-owner-consent:v1", trustedOrigin, sessionStorageKey,
       session.credentialVersion, issuedAtMs, expiresAtMs, scope,
     ]));
     const finished = Date.now();
     return finished < now || finished >= expiresAtMs ? null :
-      { display: Object.freeze({ scope, confirmationDigest, expiresAtMs }), credentialVersion: session.credentialVersion };
+      { display: Object.freeze({ scope, confirmationDigest, expiresAtMs }), credentialVersion: session.credentialVersion, sessionStorageKey };
   }
 
   private async readSession(request: Request, clearInvalid = true): Promise<AdminSession | null> {
@@ -234,6 +359,20 @@ export class DeviceAdminDashboard {
     }
     return value;
   }
+}
+
+function mayReplaceExpiredBrowserOnlyApproval(
+  value: unknown, scope: BrowserOnlyConsentDisplay["scope"], now: number,
+): boolean {
+  if (value === undefined) return true;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const prior = value as Partial<BrowserOnlyEnrollmentReceipt>;
+  return prior.version === 1 && prior.slotId === "auxiliary" &&
+    prior.scope?.ownerUserId === scope.ownerUserId && prior.scope.registrationId === scope.registrationId &&
+    prior.scope.runtimeId === scope.runtimeId && prior.scope.auxiliaryInventoryId === scope.auxiliaryInventoryId &&
+    prior.scope.purpose === scope.purpose && prior.scope.audience === scope.audience &&
+    typeof prior.scope.operationId === "string" && prior.scope.operationId !== scope.operationId &&
+    typeof prior.expiresAtMs === "number" && Number.isSafeInteger(prior.expiresAtMs) && prior.expiresAtMs <= now;
 }
 
 function sameOrigin(request: Request, url: URL): boolean {

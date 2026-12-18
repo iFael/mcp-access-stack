@@ -25,11 +25,53 @@ import {
 
 export interface EdgeControlPlaneEnv {
   MCP_PUBLIC_BASE_URL?: string;
+  MCP_BROWSER_ONLY_AUX_SLOT?: string;
   MCP_OWNER_TOKEN?: string;
   MCP_OWNER_OAUTH_SCOPES?: string;
   MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS?: string;
   MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS?: string;
   MCP_OWNER_RESOURCE_NAME?: string;
+}
+
+const AUXILIARY_SLOT_POLICY = Symbol("auxiliary-slot-policy");
+
+export type BrowserOnlyEnrollmentSlotPolicy = Readonly<{
+  [AUXILIARY_SLOT_POLICY]: true;
+  slotId: "auxiliary";
+  purpose: "browser-only";
+  revision: number;
+  ownerUserId: string;
+  registrationId: string;
+  runtimeId: string;
+  origin: string;
+  audience: string;
+}>;
+
+/** Takes only deployment-owned configuration. An unset/malformed policy is off. */
+export function readBrowserOnlyEnrollmentSlotPolicy(env: EdgeControlPlaneEnv): BrowserOnlyEnrollmentSlotPolicy | null {
+  const raw = env.MCP_BROWSER_ONLY_AUX_SLOT;
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 1024 || !env.MCP_PUBLIC_BASE_URL) return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (value === null || typeof value !== "object" || Array.isArray(value) ||
+        Object.keys(value).length !== 5) return null;
+    const { version, revision, ownerUserId, registrationId, runtimeId } = value as Record<string, unknown>;
+    const ownerId = /^usr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+    const grantId = /^brg_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+    const browserRuntimeId = /^rt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+    if (version !== 1 || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1 ||
+        typeof ownerUserId !== "string" || ownerUserId.length !== 40 || !ownerId.test(ownerUserId) ||
+        typeof registrationId !== "string" || registrationId.length !== 40 || !grantId.test(registrationId) ||
+        typeof runtimeId !== "string" || runtimeId.length !== 39 || !browserRuntimeId.test(runtimeId)) return null;
+    const origin = parsePublicBaseUrl(env.MCP_PUBLIC_BASE_URL).origin;
+    return Object.freeze({
+      [AUXILIARY_SLOT_POLICY]: true as const,
+      slotId: "auxiliary", purpose: "browser-only", revision, ownerUserId, registrationId, runtimeId,
+      origin, audience: new URL("/connector", origin).href,
+    });
+  } catch {
+    return null;
+  }
 }
 
 export class EdgeControlPlaneConfigurationError extends Error {

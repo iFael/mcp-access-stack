@@ -87,7 +87,7 @@ export async function prepareBrowserOnlyPublicPin(
     const { registrationId, runtimeId, auxiliaryInventoryId, audience, keyFingerprint, expiresAt } = trustedScope;
     const candidateExpiryMs = utcInstant(expiresAt);
     const candidateSpki = copySpki(publicKeySpkiDer);
-    if (ownerScope !== "owner" || !candidateSpki || candidateExpiryMs === null ||
+    if (ownerScope !== "owner" || typeof ownerUserId !== "string" || !candidateSpki || candidateExpiryMs === null ||
         typeof runtimeId !== "string" || runtimeId.length !== 39 ||
         !/^rt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(runtimeId) ||
         typeof auxiliaryInventoryId !== "string" || auxiliaryInventoryId.trim() !== auxiliaryInventoryId ||
