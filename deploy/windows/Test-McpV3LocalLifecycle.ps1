@@ -1,10 +1,116 @@
 [CmdletBinding()]
-param()
+param([switch]$RollbackPolicyOnly)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+
+& {
+    $tokens = $null
+    $parseErrors = $null
+    $switchPath = Join-Path (Join-Path (Join-Path $root 'deploy') 'windows') 'Invoke-McpV3LocalReleaseSwitch.ps1'
+    $switchAst = [Management.Automation.Language.Parser]::ParseFile($switchPath, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -ne 0) { throw 'Cannot parse the candidate release switch.' }
+    $taskHandler = $switchAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -in @('Restore-McpV3LocalTask', 'Get-McpV3LocalRollbackDisposition')
+    }, $true)
+    $failureHandler = $switchAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.CatchClauseAst] -and
+            $node.Body.Extent.Text.Contains('$switchError = $_')
+    }, $true)
+    if ($null -eq $taskHandler -or $null -eq $failureHandler) {
+        throw 'Cannot locate the production rollback handler.'
+    }
+    . ([scriptblock]::Create($taskHandler.Extent.Text))
+    $handleFailure = [scriptblock]::Create("try { throw 'fixture-cutover-failed' } catch " + $failureHandler.Body.Extent.Text)
+
+    $TaskName = 'fixture-companion'
+    $installation = 'fixture-installation'
+    $statePath = 'fixture-release-state'
+    $stateBefore = [pscustomobject]@{ active = [pscustomobject]@{ releaseId = 'fixture-previous' } }
+    $oldTask = [pscustomobject]@{
+        xml = '<previous-task/>'
+        enabled = $true
+        running = $true
+        state = 'Running'
+    }
+    $disabledTask = [pscustomobject]@{
+        xml = '<previous-task-disabled/>'
+        enabled = $false
+        running = $false
+        state = 'Disabled'
+    }
+    $fixture = [pscustomobject]@{
+        Current = $null
+        ReadFails = $false
+        Effects = [Collections.Generic.List[string]]::new()
+    }
+    function Get-ScheduledTask {
+        param($TaskName, $ErrorAction)
+        if ($TaskName -ne 'fixture-companion') { throw 'Not a fixture task.' }
+        if ($fixture.ReadFails) { throw [UnauthorizedAccessException]::new('fixture-read-denied') }
+        return $fixture.Current
+    }
+    function Export-ScheduledTask {
+        param($TaskName, $ErrorAction)
+        if ($TaskName -ne 'fixture-companion' -or $null -eq $fixture.Current) { throw 'Not a fixture task.' }
+        return $fixture.Current.Xml
+    }
+    function Register-ScheduledTask { param($TaskName, $Xml, [switch]$Force) $fixture.Effects.Add('register') }
+    function Enable-ScheduledTask { param($TaskName) $fixture.Effects.Add('enable') }
+    function Disable-ScheduledTask { param($TaskName) $fixture.Effects.Add('disable') }
+    function Start-ScheduledTask { param($TaskName) $fixture.Effects.Add('start') }
+    function Stop-McpV3LocalTask { param($Name) $fixture.Effects.Add('stop') }
+    function Stop-McpV3LocalCompanionLaunchers { param($InstallationRoot) $fixture.Effects.Add('stop-launchers') }
+    function Unregister-ScheduledTask { param($TaskName, [switch]$Confirm) $fixture.Effects.Add('unregister') }
+    function Enter-McpWindowsExecutionNodeOperationMutex { param($InstallationRoot) return 'fixture-mutex' }
+    function Exit-McpWindowsExecutionNodeOperationMutex { param($Mutex) }
+    function Write-McpWindowsExecutionNodeState { param($Path, $Value) $fixture.Effects.Add('rewrite-state') }
+    function Read-McpWindowsExecutionNodeState { param($Path) return $stateBefore }
+
+    $runningOld = [pscustomobject]@{ Xml = $oldTask.xml; Settings = [pscustomobject]@{ Enabled = $true }; State = 'Running' }
+    $stoppedOld = [pscustomobject]@{ Xml = $oldTask.xml; Settings = [pscustomobject]@{ Enabled = $true }; State = 'Ready' }
+    $unknown = [pscustomobject]@{ Xml = '<unknown-task/>'; Settings = [pscustomobject]@{ Enabled = $true }; State = 'Running' }
+    $requiresVerification = 'LOCAL_TASK_ROLLBACK_REQUIRES_VERIFICATION'
+    $cases = @(
+        @{ name = 'missing previous task is not registered'; prior = $oldTask; current = $null; promoted = $true; error = $requiresVerification },
+        @{ name = 'disabled snapshot is not restored'; prior = $disabledTask; current = $null; promoted = $true; error = $requiresVerification },
+        @{ name = 'unknown ownership is not modified'; prior = $oldTask; current = $unknown; promoted = $true; error = $requiresVerification },
+        @{ name = 'availability unknown on denied read'; prior = $oldTask; current = $null; readFails = $true; promoted = $false; error = $requiresVerification },
+        @{ name = 'unchanged running task is left alone'; prior = $oldTask; current = $runningOld; promoted = $false; error = 'fixture-cutover-failed' },
+        @{ name = 'stopped previous task is not restarted'; prior = $oldTask; current = $stoppedOld; promoted = $false; error = $requiresVerification },
+        @{ name = 'promoted pointer is not reverted without proof'; prior = $oldTask; current = $runningOld; promoted = $true; error = $requiresVerification },
+        @{ name = 'attempted promotion with unknown result is not intact'; prior = $oldTask; current = $runningOld; promoted = $false; promotionAttempted = $true; error = $requiresVerification },
+        @{ name = 'new task without a prior snapshot is not modified'; prior = $null; current = $unknown; promoted = $true; error = $requiresVerification }
+    )
+    foreach ($case in $cases) {
+        $taskSnapshot = $case.prior
+        $fixture.Current = $case.current
+        $fixture.ReadFails = $case.ContainsKey('readFails') -and $case.readFails
+        $fixture.Effects.Clear()
+        $promoted = $case.promoted
+        $promotionAttempted = $promoted -or ($case.ContainsKey('promotionAttempted') -and $case.promotionAttempted)
+        $failure = $null
+        try { & $handleFailure }
+        catch { $failure = $_.Exception }
+        if ($fixture.Effects.Count -ne 0) {
+            throw ("Rollback fixture '{0}' performed forbidden effects: {1}." -f $case.name, ($fixture.Effects -join ', '))
+        }
+        if ($null -eq $failure -or $failure.Message -cne $case.error) {
+            throw ("Rollback fixture '{0}' did not report the expected terminal reason." -f $case.name)
+        }
+        if ($case.error -eq $requiresVerification -and $failure.InnerException.Message -cne 'fixture-cutover-failed') {
+            throw 'The bounded rollback status must preserve the original switch failure as its cause.'
+        }
+    }
+    Write-Output "Local rollback policy: $($cases.Count) fixture cases passed."
+}
+
+if ($RollbackPolicyOnly) { return }
 
 function Read-ProjectFile {
     param([Parameter(Mandatory = $true)][string]$RelativePath)
@@ -89,7 +195,7 @@ Assert-ContainsAll -Label 'MCP V3 local release switch' -Source $switch -Tokens 
     'Export-ScheduledTask',
     'Invoke-McpWindowsExecutionNodeCutover.ps1',
     'Install-McpV3LocalTask.ps1',
-    'Restore-McpV3LocalTask',
+    'Get-McpV3LocalRollbackDisposition',
     'Stop-McpV3LocalCompanionLaunchers',
     'Wait-McpV3LocalHandover',
     '[int]$HandoverWaitSeconds = 90',
@@ -108,7 +214,7 @@ Assert-ContainsAll -Label 'MCP V3 local release switch' -Source $switch -Tokens 
     'McpNodeHostLauncher.exe',
     'companion-cli.js',
     'taskkill.exe',
-    'Write-McpWindowsExecutionNodeState -Path $statePath -Value $stateBefore',
+    'LOCAL_TASK_ROLLBACK_REQUIRES_VERIFICATION',
     'Start-ScheduledTask -TaskName $TaskName'
 )
 
