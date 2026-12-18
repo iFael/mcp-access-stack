@@ -5,6 +5,7 @@ import { authorizeReceiptReader, RECEIPT_READER_PATH } from "./control-plane/rec
 import {
   EDGE_SESSION_NAME,
   connectorTokenMatches,
+  decideConnectorAdmission,
   isAllowedEdgeRequest,
   jsonResponse,
 } from "./protocol.js";
@@ -245,26 +246,14 @@ export default {
     }
 
     if (url.pathname === "/connector") {
-      const expectedToken = env.MCP_CONNECTOR_TOKEN;
-      if (!expectedToken) {
-        return jsonResponse({ error: "connector_auth_not_configured" }, 503);
-      }
-
-      const authorized = await connectorTokenMatches(
-        request.headers.get("authorization"),
-        expectedToken,
-      );
-      if (!authorized) {
-        return new Response(null, {
-          status: 401,
-          headers: {
-            "www-authenticate": "Bearer",
-            "cache-control": "no-store",
-          },
-        });
-      }
-
-      return session.fetch(request);
+      // The deployed route supports only legacy primary admission; it does not
+      // derive a connector role or auxiliary proof from the request.
+      const admission = await decideConnectorAdmission({
+        role: "primary",
+        authorization: request.headers.get("authorization"),
+        expectedToken: env.MCP_CONNECTOR_TOKEN,
+      });
+      return admission.kind === "primary" ? session.fetch(request) : admission.response;
     }
 
     if (url.pathname === "/companion") {
