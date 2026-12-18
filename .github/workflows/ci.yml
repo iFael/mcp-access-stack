@@ -291,9 +291,9 @@ jobs:
         if: github.event_name == 'pull_request' && (needs.impact.outputs.edgeGateway == 'true')
         run: npm run check:edge
 
-      - name: Validate Edge manifest parity
+      - name: Test Edge Gateway
         if: github.event_name == 'pull_request' && (needs.impact.outputs.edgeGateway == 'true')
-        run: npm run test:mcp-edge-manifest
+        run: npm run test:mcp-edge-gateway
 
       - name: Check independent Update Control Worker
         if: github.event_name == 'pull_request' && (needs.impact.outputs.updateControl == 'true')
