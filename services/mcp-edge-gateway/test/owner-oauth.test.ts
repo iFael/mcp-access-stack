@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@jest/globals";
+import { describe, expect, it, jest } from "@jest/globals";
 import { EdgeAccountStore } from "../src/control-plane/account-store.js";
 import { EdgeOwnerOAuth, type OwnerOAuthStorage } from "../src/control-plane/owner-oauth.js";
 import * as browserOnlyRoutePolicy from "../src/control-plane/browser-only-route-policy.js";
@@ -187,6 +187,97 @@ describe("Browser-only route composition (no dispatch)", () => {
     await expect(accounts.revokeBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toBe(true);
     await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
     expect(proofCount).toBe(3);
+  });
+
+  it("does not reuse an earlier preflight for another active registration of the same owner and runtime", async () => {
+    const prepare = prepareBrowserOnlyRoute();
+    const { accounts, principal, storage, grant } = await registrationFixture();
+    await storage.put(`account:browser-only-registration:v1:${otherBrowserRegistrationId}`, {
+      ...grant, id: otherBrowserRegistrationId,
+    });
+    let registrationId: string = browserRegistrationId;
+    const authorities = {
+      accounts,
+      authenticate: async () => ({ ...principal, subject: "fixture-owner", scopes: ["mcp:tools"] }),
+      verifyHost: async () => ({ ...fixtureHostProof(principal.userId), registrationId }),
+    };
+    const prepared = await prepare(authorities, tabsRequest);
+    if (prepared.kind !== "prepared") throw new Error("Initial registration was not available");
+    await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "browser-only" });
+
+    registrationId = otherBrowserRegistrationId;
+    // The replacement is itself authorized. The old preflight cannot transfer
+    // to it even though the owner, runtime, epoch and connection match.
+    await expect(prepare(authorities, tabsRequest)).resolves.toMatchObject({ kind: "prepared" });
+    await expect(prepared.checkBeforeDispatch()).resolves.toEqual({
+      kind: "error", code: "RUNTIME_UNAVAILABLE", message: "No such browser runtime is available to this owner.",
+    });
+  });
+
+  it("rejects a prepared route at the expiration boundary even after recreating the store", async () => {
+    const now = "2030-01-01T00:00:00.000Z";
+    const expiresAt = "2030-01-01T00:00:01.000Z";
+    jest.useFakeTimers({ now: new Date(now) });
+    try {
+      const prepare = prepareBrowserOnlyRoute();
+      const { accounts, principal, storage, grant } = await registrationFixture();
+      await storage.put(browserRegistrationKey, { ...grant, expiresAt });
+      const authorities = {
+        accounts,
+        authenticate: async () => ({ ...principal, subject: "fixture-owner", scopes: ["mcp:tools"] }),
+        verifyHost: async () => fixtureHostProof(principal.userId),
+      };
+      const prepared = await prepare(authorities, tabsRequest);
+      if (prepared.kind !== "prepared") throw new Error("Unexpired registration was not available");
+      await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "browser-only" });
+
+      jest.setSystemTime(new Date(expiresAt));
+      await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+      await expect(prepare({ ...authorities, accounts: new EdgeAccountStore(storage) }, tabsRequest))
+        .resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+      expect(await storage.get(browserRegistrationKey)).toEqual({ ...grant, expiresAt });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("does not reuse unchanged host evidence after revocation committed during verification", async () => {
+    const prepare = prepareBrowserOnlyRoute();
+    const { accounts, principal, storage } = await registrationFixture();
+    const evidence = Object.freeze(fixtureHostProof(principal.userId));
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let holdVerification = false;
+    const authorities = {
+      accounts,
+      authenticate: async () => ({ ...principal, subject: "fixture-owner", scopes: ["mcp:tools"] }),
+      verifyHost: async () => {
+        if (holdVerification) {
+          started.resolve();
+          await release.promise;
+        }
+        return evidence;
+      },
+    };
+    const prepared = await prepare(authorities, tabsRequest);
+    if (prepared.kind !== "prepared") throw new Error("Active registration was not available");
+    await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "browser-only" });
+
+    holdVerification = true;
+    const pending = prepared.checkBeforeDispatch();
+    try {
+      await expect(Promise.race([
+        started.promise.then(() => "verifying"),
+        pending.then(() => "completed"),
+      ])).resolves.toBe("verifying");
+      await expect(accounts.revokeBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toBe(true);
+    } finally {
+      holdVerification = false;
+      release.resolve();
+    }
+    await expect(pending).resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+    await expect(prepare({ ...authorities, accounts: new EdgeAccountStore(storage) }, tabsRequest))
+      .resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
   });
 
   it("requires a server-held snapshot affinity and rejects stale epochs or replaced connections", async () => {
