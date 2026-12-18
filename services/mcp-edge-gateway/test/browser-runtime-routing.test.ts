@@ -129,65 +129,147 @@ describe("McpSession receipt writer retirement", () => {
     await import("../src/control-plane/account-store.js");
     await import("../src/mcp-session.js");
   }, 60_000);
-  it("relays private reader calls with a cold primary cache over MCP without forwarding the bearer", async () => {
-    const {EdgeAccountStore}=await import("../src/control-plane/account-store.js");
-    const {createHash,generateKeyPairSync}=await import("node:crypto");
-    const {EXPECTED_MCP_CONTRACT_REVISION}=await import("../src/contract-compatibility.js");
-    const {INTERNAL_RECEIPT_FENCE_PROBE_TOOL,INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL}=await import("@mcp-access-stack/edge-protocol/receipt-fence");
-    const storage=new MemoryStorage();
-    storage.set("account:receipt-admission-enrolled:v1",true);
-    storage.set("runtime:primary-id:v1",RUNTIME_ID);
-    const store=new EdgeAccountStore(storage);
-    const owner=await store.createSingleUserIdentity("Fixture",{id:USER_ID});
-    const repository=await store.createRepository(owner.id,"mcp-access-stack",["https://github.com/iFael/mcp-access-stack"]);
-    const material=await store.adoptPrimaryMaterialization(owner.id,RUNTIME_ID,repository.id,"/srv/mcp-access-stack");
-    const inventory=await store.readReceiptFenceInventory(owner.id,repository.id);
-    if(!inventory) throw Error("missing fixture inventory");
-    expect(await store.acquireReceiptAdmission(owner.id,repository.id,OLD_EPOCH,inventory.revision)).toBe(true);
-    const source={materializationId:material.id,digest:"a".repeat(64)};
-    const base={repositoryId:repository.id,operationId:OLD_EPOCH,inventoryRevision:inventory.revision};
-    const recipient=generateKeyPairSync("rsa",{modulusLength:3072}).publicKey.export({type:"spki",format:"der"});
-    const token=createHash("sha256").update("private-reader-fixture").digest("hex");
-    const env={MCP_EDGE_ENABLED:"true",MCP_RECEIPT_READER_TOKEN:token,MCP_RECEIPT_READER_BINDING:JSON.stringify({
-      ownerUserId:owner.id,...base,sources:[source],recipientKeySha256:createHash("sha256").update(recipient).digest("hex"),
-      expiresAtMs:Date.now()+60000,
-    })};
-    let session:Awaited<ReturnType<typeof createSession>>;
-    const attachment={role:"connector",ready:true,protocolVersion:3,connectionGeneration:7,contractCompatible:true,
-      runtime:{version:1,connectorInstanceId:OLD_EPOCH,connectionGeneration:7,processStartedAt:"2026-10-10T12:00:00.000Z",
-        catalogContractRevision:EXPECTED_MCP_CONTRACT_REVISION,toolSetRevision:"c".repeat(64),toolCount:93,
-        serverVersion:"1.1.0-test",nodePid:123,hostPid:456}};
-    const seen:string[]=[];
-    const socket={readyState:WebSocket.OPEN,deserializeAttachment:()=>attachment,send:jest.fn((raw:string)=>{
-      const envelope=JSON.parse(raw);
-      const rpc=JSON.parse(envelope.body);
+  it("reads an encrypted Oracle fixture through the Worker and cold primary session without forwarding the bearer", async () => {
+    const { EdgeAccountStore } = await import("../src/control-plane/account-store.js");
+    const { createHash, generateKeyPairSync } = await import("node:crypto");
+    const { formatWithOptions } = await import("node:util");
+    const { InMemoryMutationReceiptStore, receiveReceiptSnapshot, sealReceiptSnapshotPage } = await import("@vs-code-gpt/shared");
+    const { createOraclePrivateReceiptReader } = await import("../../oracle-release-orchestrator/src/oracle-private-receipt-reader.js");
+    const { default: worker } = await import("../src/index.js");
+    const { RECEIPT_READER_PATH } = await import("../src/control-plane/receipt-reader.js");
+    const { EXPECTED_MCP_CONTRACT_REVISION } = await import("../src/contract-compatibility.js");
+    const { INTERNAL_RECEIPT_FENCE_PROBE_TOOL, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL } = await import("@mcp-access-stack/edge-protocol/receipt-fence");
+    const storage = new MemoryStorage();
+    // Seed an existing hold only in this in-memory fixture.
+    storage.set("account:receipt-admission-enrolled:v1", true);
+    storage.set("runtime:primary-id:v1", RUNTIME_ID);
+    const store = new EdgeAccountStore(storage);
+    const owner = await store.createSingleUserIdentity("Fixture", { id: USER_ID });
+    const canonicalRepository = "ifael/mcp-access-stack";
+    const repository = await store.createRepository(owner.id, "mcp-access-stack", ["https://github.com/" + canonicalRepository]);
+    const material = await store.adoptPrimaryMaterialization(owner.id, RUNTIME_ID, repository.id, "/srv/fixture");
+    const inventory = await store.readReceiptFenceInventory(owner.id, repository.id);
+    if (!inventory) throw Error("missing fixture inventory");
+    expect(inventory.materializations).toEqual([material]);
+    expect(await store.acquireReceiptAdmission(owner.id, repository.id, OLD_EPOCH, inventory.revision)).toBe(true);
+    const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+    const syntheticReceipts = new InMemoryMutationReceiptStore();
+    const privateFixtureMarker = "fixture-only target";
+    const files: Array<{ name: string; content: Buffer }> = [];
+    // The page limit is 1,000 entries; the last receipt forces a nonempty second page.
+    for (let i = 0; i < 1001; i++) {
+      const idempotencyKey = "fixture-key-" + i;
+      const { receipt } = await syntheticReceipts.reserve({ workspaceId: material.workspaceId, operation: "git_commit",
+        idempotencyKey, canonicalArgumentsDigest: hash("fixture arguments"), targetResource: privateFixtureMarker });
+      files.push({ name: hash(idempotencyKey) + ".json", content: Buffer.from(JSON.stringify(receipt)) });
+    }
+    files.sort((a, b) => a.name.localeCompare(b.name));
+    const namespace = hash("fixture namespace");
+    const digest = hash(JSON.stringify([namespace, files.map(file => file.name + ":" + hash(file.content))]));
+    const fixtureSnapshot = { layout: "external" as const, namespace, digest, files };
+    const source = { materializationId: material.id, digest };
+    const base = { repositoryId: repository.id, operationId: OLD_EPOCH, inventoryRevision: inventory.revision };
+    const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
+    const recipient = publicKey.export({ type: "spki", format: "der" });
+    const recipientKey = recipient.toString("base64");
+    const token = hash("private-reader-fixture");
+    const includesPrivateFixtureData = (message: string) => message.includes(token) || message.includes(privateFixtureMarker);
+    const env = { MCP_EDGE_ENABLED: "true", MCP_RECEIPT_READER_TOKEN: token, MCP_RECEIPT_READER_BINDING: JSON.stringify({
+      ownerUserId: owner.id, ...base, sources: [source], recipientKeySha256: hash(recipient),
+      expiresAtMs: Date.now() + 60_000,
+    }) };
+    let session: Awaited<ReturnType<typeof createSession>>;
+    const attachment = { role: "connector", ready: true, protocolVersion: 3, connectionGeneration: 7, contractCompatible: true,
+      runtime: { version: 1, connectorInstanceId: OLD_EPOCH, connectionGeneration: 7, processStartedAt: "2026-10-10T12:00:00.000Z",
+        catalogContractRevision: EXPECTED_MCP_CONTRACT_REVISION, toolSetRevision: "c".repeat(64), toolCount: 93,
+        serverVersion: "1.1.0-test", nodePid: 123, hostPid: 456 } };
+    const seen: string[] = [];
+    const offsets: number[] = [];
+    const socket = { readyState: WebSocket.OPEN, deserializeAttachment: () => attachment, send: jest.fn((raw: string) => {
+      const envelope = JSON.parse(raw);
+      const rpc = JSON.parse(envelope.body);
       seen.push(rpc.params.name);
       expect(envelope.path).toBe("/mcp");
       expect(envelope.headers.authorization).toBeUndefined();
       expect(envelope.headers.accept).toBe("application/json, text/event-stream");
       expect(envelope.headers["content-type"]).toBe("application/json");
-      const content=rpc.params.name==="list_workspaces" ? {workspaces:[{
-        id:material.workspaceId,name:"fixture",enabled:true,workspaceKind:"repository",permissionProfile:"read",
-        confirmationMode:"never",writesEnabled:false,shellsEnabled:false,allowedShells:[],
-      }]} : rpc.params.name===INTERNAL_RECEIPT_FENCE_PROBE_TOOL ? {
-        state:"verified",workspaceId:material.workspaceId,canonicalRepository:"ifael/mcp-access-stack",digest:source.digest,count:0,
-      } : {state:"encrypted",ciphertext:"YQ==",iv:"YQ==",tag:"YQ==",wrappedKey:"YQ=="};
-      queueMicrotask(()=>session.webSocketMessage(socket as never,JSON.stringify({
-        type:"http-response",protocolVersion:3,requestId:envelope.requestId,status:200,
-        body:JSON.stringify({jsonrpc:"2.0",id:rpc.id,result:{structuredContent:content}}),
+      expect(raw.includes(token)).toBe(false);
+      let content: unknown;
+      switch (rpc.params.name) {
+        case "list_workspaces":
+          content = { workspaces: [{ id: material.workspaceId, name: "fixture", enabled: true, workspaceKind: "repository",
+            permissionProfile: "read", confirmationMode: "never", writesEnabled: false, shellsEnabled: false, allowedShells: [] }] };
+          break;
+        case INTERNAL_RECEIPT_FENCE_PROBE_TOOL:
+          content = { state: "verified", workspaceId: material.workspaceId, canonicalRepository, digest, count: files.length };
+          break;
+        case INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL: {
+          const args = rpc.params.arguments as Parameters<typeof sealReceiptSnapshotPage>[0];
+          offsets.push(args.offset);
+          content = sealReceiptSnapshotPage(args, owner.id, fixtureSnapshot);
+          break;
+        }
+        default:
+          throw Error("unexpected tool in the read-only relay fixture");
+      }
+      queueMicrotask(() => session.webSocketMessage(socket as never, JSON.stringify({
+        type: "http-response", protocolVersion: 3, requestId: envelope.requestId, status: 200,
+        body: JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { structuredContent: content } }),
       })));
-    }),close:jest.fn()};
-    session=await createSession(storage,[socket],env);
-    const internals=session as unknown as {getExecutionReadyConnector():object;ctx:{waitUntil(work:Promise<unknown>):void}};
-    internals.getExecutionReadyConnector=()=>socket;
-    internals.ctx.waitUntil=()=>{};
-    const call=(body:unknown)=>session.fetch(new Request("https://edge.example/_internal/receipt-reader",{
-      method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify(body),
-    }));
-    expect((await call({...base,action:"verify",sources:[source]})).status).toBe(200);
-    expect((await call({...base,...source,action:"page",layout:"external",offset:0,recipientKey:recipient.toString("base64")})).status).toBe(200);
-    expect(seen).toEqual(["list_workspaces",INTERNAL_RECEIPT_FENCE_PROBE_TOOL,INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL]);
-  });
+    }), close: jest.fn() };
+    session = await createSession(storage, [socket], env);
+    const internals = session as unknown as { getExecutionReadyConnector(): object; ctx: { waitUntil(work: Promise<unknown>): void } };
+    internals.getExecutionReadyConnector = () => socket;
+    internals.ctx.waitUntil = () => {};
+    const deletes = jest.spyOn(storage, "delete");
+    const writesBefore = storage.writes.length;
+    const endpoint = "https://fixture.workers.dev" + RECEIPT_READER_PATH;
+    const isolatedEnv = { ...env, MCP_SESSION: { idFromName: () => ({}), get: () => session } };
+    const fetchImpl = jest.fn<typeof fetch>(async (input, init) => {
+      const request = new Request(input, init);
+      expect(request.url).toBe(endpoint);
+      expect(request.headers.get("authorization") === "Bearer " + token).toBe(true);
+      expect(init?.redirect).toBe("error");
+      expect(init?.cache).toBe("no-store");
+      const response = await worker.fetch(request, isolatedEnv as never);
+      const decodedBody = await response.clone().json();
+      expect(includesPrivateFixtureData(JSON.stringify(decodedBody))).toBe(false);
+      return response;
+    });
+    const network = jest.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network disabled in receipt reader fixture"));
+    let leakedInConsole = false;
+    // Observe only local console calls made by this request path; logging is not required for success.
+    const localLogs = (["debug", "info", "log", "warn", "error"] as const).map(level =>
+      jest.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        leakedInConsole ||= includesPrivateFixtureData(formatWithOptions({ depth: null }, args[0], ...args.slice(1)));
+      }));
+    try {
+      const reader = createOraclePrivateReceiptReader({ endpoint, token: async () => token, fetchImpl });
+      expect(await reader.inspectHold({ ...base, sources: [source] })).toMatchObject({ phase: "held", inventory });
+      expect(await reader.verifySources({ ...base, sources: [source] })).toEqual([{ ...source, inventoryRevision: inventory.revision, count: 1001 }]);
+      const snapshot = await receiveReceiptSnapshot({ ...base, ...source, layout: "external", recipientKey,
+        workspaceId: material.workspaceId, materializationPath: material.path, canonicalRepository }, owner.id, privateKey,
+        ({ workspaceId: _w, materializationPath: _p, canonicalRepository: _c, ...input }) => reader.readPage(input));
+      expect(snapshot).toMatchObject({ layout: "external", workspaceId: material.workspaceId, namespace, digest });
+      expect(snapshot.files).toHaveLength(1001);
+      expect(snapshot.files.map(file => file.name)).toEqual(files.map(file => file.name));
+      expect(snapshot.files.every((file, i) => file.content.equals(files[i]!.content))).toBe(true);
+      expect(offsets).toEqual([0, 1000]);
+      expect(seen).toEqual(["list_workspaces", INTERNAL_RECEIPT_FENCE_PROBE_TOOL,
+        INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL]);
+      expect(fetchImpl).toHaveBeenCalledTimes(4);
+      expect(network).not.toHaveBeenCalled();
+      const sensitive = (key: string) => /^account:(receipt-|materialization:|repository(?:-materializations)?:)/u.test(key);
+      expect(storage.writes.slice(writesBefore).filter(sensitive)).toEqual([]);
+      expect(deletes.mock.calls.map(([key]) => key).filter(sensitive)).toEqual([]);
+      expect(await store.inspectReceiptAdmission(owner.id, repository.id, OLD_EPOCH, inventory.revision)).toEqual({ phase: "held", inventory });
+      expect(leakedInConsole).toBe(false);
+    } finally {
+      for (const spy of localLogs) spy.mockRestore();
+      network.mockRestore();
+      deletes.mockRestore();
+    }
+  }, 30_000);
   it("does not accumulate receipt tickets in unenrolled normal operation", async () => {
     const storage = new MemoryStorage();
     const session = await createSession(storage);
