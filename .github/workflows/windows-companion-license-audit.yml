@@ -1,0 +1,271 @@
+name: Windows Companion static license audit
+
+on:
+  push:
+    branches: [chore/windows-companion-license-audit]
+    paths: [.github/workflows/windows-companion-license-audit.yml]
+
+permissions: {}
+
+jobs:
+  inspect:
+    if: github.repository == 'iFael/mcp-access-stack' && github.ref == 'refs/heads/chore/windows-companion-license-audit' && github.run_attempt == '1'
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Inspect only the pinned public archive inventory and notices
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $release = '1.1.0-companion.48867094483'
+          $asset = "v$($release)-windows-x64.zip"
+          $zipSha256 = 'a31cd40eb8a129d484cf64dd5ddca9248c778aa5ff490ca1dde095ed18ea53a8'
+          function Copy-PublishedReleaseZip([uri]$uri, [string]$outPath, [long]$expectedBytes) {
+            $handler = [Net.Http.SocketsHttpHandler]::new()
+            $handler.AllowAutoRedirect = $false
+            $handler.UseCookies = $false
+            $handler.MaxResponseDrainSize = 0
+            $handler.AutomaticDecompression = [Net.DecompressionMethods]::None
+            $client = [Net.Http.HttpClient]::new($handler)
+            $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(150))
+            try {
+              for ($hop = 0; $hop -le 2; $hop++) {
+                if ($uri.Scheme -cne 'https' -or -not $uri.IsDefaultPort -or $uri.UserInfo -or $uri.Fragment -or
+                    $uri.IdnHost -cnotin @('github.com', 'release-assets.githubusercontent.com')) {
+                  throw 'Unapproved release-download redirect.'
+                }
+                $response = $client.GetAsync($uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token).GetAwaiter().GetResult()
+                try {
+                  $status = [int]$response.StatusCode
+                  if ($status -in @(301, 302, 303, 307, 308)) {
+                    if ($hop -eq 2) { throw 'Release download redirect limit reached.' }
+                    $location = @($response.Headers.GetValues('Location'))
+                    if ($location.Count -ne 1) { throw 'Ambiguous release-download redirect.' }
+                    $uri = [uri]::new($uri, $location[0])
+                    continue
+                  }
+                  if ($status -ne 200 -or $response.Content.Headers.ContentLength -ne $expectedBytes -or
+                      $response.Content.Headers.ContentEncoding.Count -ne 0) {
+                    throw 'Unexpected published ZIP response.'
+                  }
+                  $stream = $response.Content.ReadAsStreamAsync($deadline.Token).GetAwaiter().GetResult()
+                  $file = [IO.File]::Open($outPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                  try {
+                    $buffer = [byte[]]::new(65536)
+                    $remaining = $expectedBytes
+                    while ($remaining -gt 0) {
+                      $limit = [int][Math]::Min([long]$buffer.Length, $remaining)
+                      $read = $stream.ReadAsync($buffer, 0, $limit, $deadline.Token).GetAwaiter().GetResult()
+                      if ($read -le 0 -or $read -gt $limit) { throw 'Invalid published ZIP body length.' }
+                      $file.Write($buffer, 0, $read)
+                      $remaining -= $read
+                    }
+                  }
+                  finally { $file.Dispose() }
+                  return
+                }
+                finally { $response.Dispose() }
+              }
+            }
+            catch {
+              # Do not propagate a signed CDN Location or request URI to the job log.
+              throw 'Published ZIP transfer rejected or incomplete (HTTPS origin, redirect, status, length or deadline).'
+            }
+            finally {
+              $deadline.Dispose()
+              $client.Dispose()
+            }
+          }
+          function Read-BoundedPublicText($entry, [int]$maxBytes, [ref]$budget) {
+            if ($entry.Length -lt 0 -or $entry.Length -gt $maxBytes -or $entry.Length -gt $budget.Value -or
+                (($entry.ExternalAttributes -shr 16) -band 0xf000) -eq 0xa000 -or
+                ($entry.ExternalAttributes -band 0x400) -ne 0) {
+              throw 'Selected entry breaks the text size, total budget or non-link policy.'
+            }
+            $budget.Value -= $entry.Length
+            $bytes = [byte[]]::new([int]$entry.Length)
+            $stream = $entry.Open()
+            try {
+              $offset = 0
+              while ($offset -lt $bytes.Length) {
+                $count = $bytes.Length - $offset
+                $read = $stream.Read($bytes, $offset, $count)
+                if ($read -le 0 -or $read -gt $count) { throw 'Selected text entry is truncated.' }
+                $offset += $read
+              }
+              if ($stream.ReadByte() -ne -1) { throw 'Selected text entry exceeds its recorded length.' }
+            }
+            finally { $stream.Dispose() }
+            $text = $null
+            try {
+              $decoded = [Text.UTF8Encoding]::new($false, $true).GetString($bytes).TrimStart([char]0xfeff)
+              if ($decoded -notmatch '[\x00-\x08\x0B-\x0C\x0E-\x1F]') { $text = $decoded }
+            }
+            catch [Text.DecoderFallbackException] { $text = $null }
+            return @{
+              text = $text
+              sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+            }
+          }
+
+          $noticeNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          foreach ($name in @(
+            'LICENSE', 'LICENSE.txt', 'LICENSE.md', 'LICENSE.rst', 'LICENCE', 'LICENCE.txt', 'LICENCE.md',
+            'LICENSE-MIT', 'LICENSE-MIT.txt', 'LICENSE-APACHE', 'LICENSE-APACHE.txt', 'LICENSE-APACHE-2.0',
+            'LICENSE.BSD', 'COPYING', 'COPYING.txt', 'COPYING.md', 'COPYING.LIB', 'COPYRIGHT', 'COPYRIGHT.txt',
+            'NOTICE', 'NOTICE.txt', 'NOTICE.md', 'THIRD-PARTY-NOTICES', 'THIRD-PARTY-NOTICES.txt',
+            'THIRD-PARTY-NOTICES.md', 'THIRDPARTYNOTICES.txt', 'THIRD_PARTY_LICENSES', 'THIRD_PARTY_LICENSES.txt',
+            'ATTRIBUTION.txt', 'SBOM.json', 'SBOM.spdx.json', 'SBOM.cdx.json', 'bom.cdx.json'
+          )) { [void]$noticeNames.Add($name) }
+          $npmPrefixPattern = '^(?:node_modules/(?:@[a-zA-Z0-9_.-]+/)?[a-zA-Z0-9_.-]+/)+$'
+          $workspacePackages = @(
+            'services/browser-worker/package.json', 'services/workspace-agent/package.json',
+            'services/mcp-gateway/package.json', 'packages/mcp-core/package.json',
+            'packages/edge-protocol/package.json', 'packages/update-control-contract/package.json'
+          )
+          $releasePrefix = "releases/$release/"
+          $scratch = Join-Path $env:RUNNER_TEMP ('companion-licenses-' + [guid]::NewGuid().ToString('N'))
+          $archive = $null
+          $phase = 'transfer'
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          try {
+            $zipPath = Join-Path $scratch $asset
+            Copy-PublishedReleaseZip "https://github.com/iFael/mcp-access-stack/releases/download/v$release/$asset" $zipPath 112908872
+            if ((Get-Item -LiteralPath $zipPath).Length -ne 112908872 -or
+                (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $zipSha256) {
+              throw 'Published ZIP size or SHA-256 mismatch; no entries inspected.'
+            }
+            Write-Output "MCP_LICENSE_INPUT $asset $zipSha256"
+            $phase = 'central-directory'
+            $archive = [IO.Compression.ZipFile]::OpenRead($zipPath)
+            if ($archive.Entries.Count -gt 20000) { throw 'Central directory count exceeds the audit limit.' }
+            $known = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
+            $fileCount = 0
+            $fileBytes = [long]0
+            foreach ($entry in $archive.Entries) {
+              $path = $entry.FullName.Replace('\', '/').Normalize([Text.NormalizationForm]::FormC)
+              $key = $path.TrimEnd('/')
+              if ($path.Length -gt 1024 -or $key -match '[\x00-\x1F:"<>|?*]|(^|/)(\.{1,2}|[^/]*[. ])(/|$)' -or
+                  $path.StartsWith('/') -or $path.Contains('//') -or -not $key -or $known.ContainsKey($key)) {
+                throw 'Central directory contains a non-canonical or aliased name.'
+              }
+              $known.Add($key, $entry)
+              if (-not $path.EndsWith('/')) {
+                $fileCount++
+                if ($entry.Length -lt 0 -or $entry.Length -gt 512MB -or $fileBytes + $entry.Length -gt 1GB) {
+                  throw 'Central directory uncompressed size exceeds audit bounds.'
+                }
+                $fileBytes += $entry.Length
+              }
+            }
+
+            $phase = 'allowlisted-text'
+            $groups = [ordered]@{}
+            foreach ($group in @('node', 'mingit', 'gitleaks', 'npm', 'distribution')) {
+              $groups[$group] = [Collections.Generic.List[object]]::new()
+            }
+            $budget = 24MB
+            $publicJson = [ordered]@{}
+            $packages = [Collections.Generic.List[object]]::new()
+            $noticeRoots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $skippedNoticeLike = 0
+            foreach ($item in ($known.GetEnumerator() | Sort-Object -Property Key)) {
+              $path = [string]$item.Key
+              $entry = $item.Value
+              if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) { continue }
+              $insideRelease = $path.StartsWith($releasePrefix, [StringComparison]::Ordinal)
+              $relative = if ($insideRelease) { $path.Substring($releasePrefix.Length) } else { $path }
+              $separator = $relative.LastIndexOf('/')
+              $parent = if ($separator -ge 0) { $relative.Substring(0, $separator + 1) } else { '' }
+              $base = $relative.Substring($separator + 1)
+              $isNpm = $insideRelease -and $parent -cmatch $npmPrefixPattern
+              if ($insideRelease -and $relative -cin @('manifest.json','execution-node-manifest.json','package-lock.json')) {
+                $max = if ($relative -ceq 'manifest.json') { 4MB } elseif ($relative -ceq 'package-lock.json') { 2MB } else { 512KB }
+                $blob = Read-BoundedPublicText $entry $max ([ref]$budget)
+                if ($null -eq $blob.text) { throw 'Expected JSON metadata is not UTF-8 text.' }
+                $meta = ConvertFrom-Json -InputObject $blob.text -AsHashtable -Depth 64 -ErrorAction Stop
+                $publicJson[$relative] = [ordered]@{ bytes = $entry.Length; sha256 = $blob.sha256 }
+                if ($relative -ceq 'manifest.json') {
+                  $version = [string]$meta['nodeVersion']
+                  if ($version -cne 'v26.15.0') { throw 'Release manifest Node version does not match the verified build.' }
+                  $publicJson[$relative]['nodeVersion'] = $version
+                }
+                elseif ($relative -ceq 'package-lock.json') {
+                  if ($meta['lockfileVersion'] -ne 3) { throw 'Unsupported npm lockfile metadata.' }
+                  $publicJson[$relative]['lockfileVersion'] = 3
+                }
+                continue
+              }
+              if ($insideRelease -and ($relative -cin $workspacePackages -or ($isNpm -and $base -ceq 'package.json'))) {
+                if ($packages.Count -ge 1000) { throw 'Package metadata count exceeds the audit limit.' }
+                $blob = Read-BoundedPublicText $entry 64KB ([ref]$budget)
+                if ($null -eq $blob.text) { throw 'Expected JSON metadata is not UTF-8 text.' }
+                $meta = ConvertFrom-Json -InputObject $blob.text -AsHashtable -Depth 64 -ErrorAction Stop
+                $name = [string]$meta['name']
+                $version = [string]$meta['version']
+                $declaredLicense = $meta['license']
+                $license = if ($declaredLicense -is [string] -and $declaredLicense -cin @(
+                  'MIT','ISC','Apache-2.0','BSD-2-Clause','BSD-3-Clause','0BSD','CC0-1.0','MPL-2.0',
+                  'GPL-2.0-only','GPL-2.0-or-later','GPL-3.0-only','GPL-3.0-or-later',
+                  'LGPL-2.1-only','LGPL-2.1-or-later','Unlicense','UNLICENSED'
+                )) { $declaredLicense } else { $null }
+                $licenseState = if ($license) { 'declared' } elseif ($null -eq $declaredLicense) { 'missing' } else { 'needs-review' }
+                if ($name -cnotmatch '^(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]{1,160}$' -or
+                    $version -cnotmatch '^[0-9A-Za-z][0-9A-Za-z.+_-]{0,79}$') { throw 'Unexpected package name or version metadata.' }
+                $packages.Add([ordered]@{ parent = $parent; name = $name; version = $version; license = $license; licenseState = $licenseState; path = $path })
+                continue
+              }
+              $group = if ($insideRelease -and $relative.StartsWith('runtime/node/', [StringComparison]::Ordinal)) { 'node' }
+                elseif ($insideRelease -and $relative.StartsWith('runtime/git/', [StringComparison]::Ordinal)) { 'mingit' }
+                elseif ($insideRelease -and $relative.StartsWith('.runtime-tools/gitleaks/8.30.1/', [StringComparison]::Ordinal)) { 'gitleaks' }
+                elseif ($isNpm -or ($insideRelease -and ($parent + 'package.json') -cin $workspacePackages)) { 'npm' }
+                elseif (-not $parent -or $parent -imatch '^(?:licenses|notices)/$') { 'distribution' }
+                else { $null }
+              if ($null -eq $group -or -not $noticeNames.Contains($base)) {
+                if ($base -imatch 'licen[sc]e|notice|copying|copyright|third.party|sbom' -or
+                    $relative -imatch '(?:^|/)(?:licenses|notices)/') { $skippedNoticeLike++ }
+                continue
+              }
+              if ($groups[$group].Count -ge 512) { throw 'Notice file count exceeds the audit limit.' }
+              $blob = Read-BoundedPublicText $entry 512KB ([ref]$budget)
+              [void]$noticeRoots.Add($parent)
+              $groups[$group].Add([ordered]@{ path = $path; bytes = $entry.Length; sha256 = $blob.sha256; utf8Text = ($null -ne $blob.text) })
+            }
+            if (-not $publicJson.Contains('manifest.json') -or -not $publicJson.Contains('package-lock.json') -or $packages.Count -eq 0) {
+              throw 'Expected release or npm inventory inputs are absent.'
+            }
+            $summary = [ordered]@{
+              entries = $archive.Entries.Count; files = $fileCount; recordedUncompressedBytes = $fileBytes
+              json = $publicJson
+              nodeExecutableListed = $known.ContainsKey($releasePrefix + 'runtime/node/node.exe')
+              mingitExecutableListed = $known.ContainsKey($releasePrefix + 'runtime/git/cmd/git.exe')
+              gitleaksExecutableListed = $known.ContainsKey($releasePrefix + '.runtime-tools/gitleaks/8.30.1/gitleaks.exe')
+              noticeLikeNamesNotOpened = $skippedNoticeLike
+              packageManifests = $packages.Count
+              packageMetadataLicenseMissing = @($packages | Where-Object { $_.licenseState -ceq 'missing' }).Count
+              packageMetadataLicenseNeedsReview = @($packages | Where-Object { $_.licenseState -ceq 'needs-review' }).Count
+              packageNoticeNotFoundAtRoot = @($packages | Where-Object { -not $noticeRoots.Contains($_.parent) }).Count
+              focusedNpm = @($packages | Where-Object { $_.name -cin @('playwright','playwright-core','@modelcontextprotocol/sdk','express','ws','zod','@ast-grep/cli-win32-x64-msvc') } | Select-Object -First 20)
+              packagesSample = @($packages | Select-Object -First 12)
+            }
+            foreach ($group in $groups.Keys) {
+              $totalNoticeBytes = [long]0
+              foreach ($notice in $groups[$group]) { $totalNoticeBytes += $notice.bytes }
+              $summary[$group] = [ordered]@{
+                count = $groups[$group].Count
+                bytes = $totalNoticeBytes
+                emptyOrUnverifiedText = @($groups[$group] | Where-Object { -not $_.utf8Text -or $_.bytes -eq 0 }).Count
+                sample = @($groups[$group] | Select-Object -First 12)
+              }
+            }
+            Write-Output ('MCP_LICENSE_INVENTORY ' + ($summary | ConvertTo-Json -Depth 16 -Compress))
+          }
+          catch {
+            Write-Output "MCP_LICENSE_INCONCLUSIVE $phase; do not infer absence."
+            throw 'Static license inventory did not finish; no compliance result.'
+          }
+          finally {
+            if ($null -ne $archive) { $archive.Dispose() }
+            Remove-Item -LiteralPath $scratch -Recurse -Force
+          }
