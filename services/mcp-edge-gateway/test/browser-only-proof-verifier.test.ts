@@ -338,8 +338,8 @@ async function initialV2Exchange() {
 
 const panelPassword = "fixture password for canonical v2 proof owner";
 
-async function auxiliaryLaneFixture() {
-  const f = await initialV2Exchange();
+async function auxiliaryLaneFixture(existing?: Awaited<ReturnType<typeof initialV2Exchange>>) {
+  const f = existing ?? await initialV2Exchange();
   const { BrowserOnlyConnectorLane, BROWSER_ONLY_CONNECTOR_TAG } =
     await import("../src/control-plane/browser-only-connector.js");
   const { default: worker, McpSession } = await import("../src/index.js");
@@ -355,7 +355,8 @@ async function auxiliaryLaneFixture() {
   const auxiliary = mockSocket(null);
   let fixtureSocket = auxiliary;
   let proof: unknown = await f.sign();
-  const readProof = jest.fn(() => ({ attemptId: f.initial.attemptId, proof }));
+  let attemptId = f.initial.attemptId;
+  const readProof = jest.fn(() => ({ attemptId, proof }));
   const openPair = jest.fn(() => ({ socket: fixtureSocket as unknown as WebSocket, response: new Response(null, { status: 204 }) }));
   const ctx = {
     storage: f.storage,
@@ -377,7 +378,8 @@ async function auxiliaryLaneFixture() {
   });
   return { ...f, BROWSER_ONLY_CONNECTOR_TAG, worker, env, ctx, lane, session, primary, auxiliary, request,
     authenticate, readProof, openPair, selectSocket: (socket: typeof auxiliary) => { fixtureSocket = socket; },
-    selectProof: (value: unknown) => { proof = value; },
+    makeAuxiliarySocket: () => mockSocket(null),
+    selectProof: (value: unknown, nextAttemptId = f.initial.attemptId) => { proof = value; attemptId = nextAttemptId; },
     send: () => lane.sendBrowserTabs(authenticate, f.initial.runtimeId) };
 }
 
@@ -566,6 +568,74 @@ async function authenticatedRequestFixture() {
 }
 
 describe("authenticated browser challenge issue / reconnect, no transport", () => {
+  it("moves an expired B1 to one authenticated B2 without letting a stale B1 or duplicate affect B2 or A", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const issuer = await authenticatedRequestFixture();
+      await issuer.storage.delete(issuer.challengeKey);
+      const f = await auxiliaryLaneFixture(issuer);
+      const first = await issuer.issue(await issuer.proofFor());
+      if (first.kind !== "issued") throw new Error("expected authenticated B1 challenge");
+      const firstProof = await issuer.possession(first.challenge);
+      f.selectProof(firstProof, first.challenge.attemptId);
+      expect((await f.session.fetch(f.request())).status).toBe(204);
+      expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[0]).toBe(f.auxiliary);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[1]).toEqual([f.BROWSER_ONLY_CONNECTOR_TAG]);
+      expect(await issuer.storage.get(issuer.hostKey)).toMatchObject({ state: "bound-inactive", connectionGeneration: 1 });
+      const b1Binding = await issuer.storage.get(issuer.hostKey);
+      await expect(issuer.issue(await issuer.proofFor())).resolves.toEqual({ kind: "denied" });
+      expect(await issuer.storage.get(issuer.hostKey)).toEqual(b1Binding);
+      expect(await f.send()).toBe(true);
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+      expect(f.auxiliary.close).not.toHaveBeenCalled();
+
+      // Advance past the original deadline without a close callback or send:
+      // B1 is still the in-process incumbent, but no longer eligible.
+      jest.setSystemTime(first.challenge.expiresAtMs);
+      const second = await issuer.issue(await issuer.proofFor());
+      if (second.kind !== "issued") throw new Error("expected authenticated B2 challenge");
+      expect(second.challenge.connectionGeneration).toBe(first.challenge.connectionGeneration + 1);
+      expect(second.challenge.attemptId).not.toBe(first.challenge.attemptId);
+      expect(second.challenge.nonce).not.toBe(first.challenge.nonce);
+      expect(second.challenge.browserEpoch).not.toBe(first.challenge.browserEpoch);
+      expect(f.auxiliary.close).not.toHaveBeenCalled();
+
+      const replacement = f.makeAuxiliarySocket();
+      const secondProof = await issuer.possession(second.challenge);
+      f.selectSocket(replacement);
+      f.selectProof(secondProof, second.challenge.attemptId);
+      const replies = await Promise.all([f.session.fetch(f.request()), f.session.fetch(f.request())]);
+      expect(replies.map(response => response.status).sort()).toEqual([204, 403]);
+      expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(2);
+      expect(f.ctx.acceptWebSocket.mock.calls[1]?.[0]).toBe(replacement);
+      expect(f.ctx.acceptWebSocket.mock.calls[1]?.[1]).toEqual([f.BROWSER_ONLY_CONNECTOR_TAG]);
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(replacement.close).not.toHaveBeenCalled();
+
+      // The old socket's delayed event and both attempts' replays must not
+      // remove the new lease or create another pair.
+      f.session.webSocketClose(f.auxiliary as unknown as WebSocket, 1000, "fixture delayed close", true);
+      f.selectProof(firstProof, first.challenge.attemptId);
+      expect((await f.session.fetch(f.request())).status).toBe(403);
+      f.selectProof(secondProof, second.challenge.attemptId);
+      expect((await f.session.fetch(f.request())).status).toBe(403);
+      expect(f.openPair).toHaveBeenCalledTimes(2);
+      expect(await f.send()).toBe(true);
+      expect(replacement.send).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(replacement.send.mock.calls[0]?.[0] ?? "")).toMatchObject({ type: "browser-only-tabs", version: 1 });
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(replacement.close).not.toHaveBeenCalled();
+      expect(await issuer.storage.get(issuer.hostKey)).toMatchObject({
+        state: "bound-inactive", attemptId: second.challenge.attemptId, connectionGeneration: 2,
+      });
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+      expect(f.primary.serializeAttachment).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
   it("does not issue a nonce without the canonical short request proof and enforces a cheap pre-key budget", async () => {
     jest.useFakeTimers({ now: observedAt });
     try {
