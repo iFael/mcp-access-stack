@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "@jest/globals";
+import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import type { Frame } from "playwright";
 import type { BrowserTab } from "@vs-code-gpt/shared";
 import { BrowserRuntime } from "../../services/browser-runtime.js";
@@ -18,7 +18,7 @@ import type {
   BrowserDriverTab,
 } from "../../drivers/browser-driver.js";
 import { BrowserSessionRegistry } from "../../domain/session-registry.js";
-import { hashOwnerScope } from "../../domain/browser-task-registry.js";
+import { BrowserTaskRegistry, hashOwnerScope } from "../../domain/browser-task-registry.js";
 import { CredentialSecret } from "../../services/windows-credential-broker-client.js";
 
 const temporaryDirectories: string[] = [];
@@ -29,6 +29,166 @@ afterEach(async () => {
       rm(directory, { recursive: true, force: true }),
     ),
   );
+});
+
+describe("BrowserRuntime passive VM2 tabs", () => {
+  const ownerScope = "vm2-fixture-owner";
+  const foreignOwner = "different-fixture-owner";
+  const exactTaskId = "task-12000000-2000-4000-8000-000000000001";
+  const sameOwnerOtherTaskId = "task-12000000-2000-4000-8000-000000000002";
+  const foreignTaskId = "task-12000000-2000-4000-8000-000000000003";
+  const otherProfileTaskId = "task-12000000-2000-4000-8000-000000000004";
+  const tabId = "12000000-2000-4000-8000-000000000021";
+
+  async function prepare(options: {
+    bound?: boolean;
+    wrongSession?: boolean;
+    state?: "active" | "suspended" | "finished";
+    scope?: string;
+    taskId?: string;
+  } = {}) {
+    const directory = await makeTemporaryDirectory();
+    const config = makeConfig(directory);
+    config.profileMode = "persistent";
+    config.taskIdleTtlMs = 120_000;
+    const store = new BrowserSessionRegistry(directory);
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const session = createBrowserSession("direct", now);
+    const otherSession = createBrowserSession("direct", new Date(nowMs - 60_000).toISOString());
+    const scope = options.scope ?? ownerScope;
+    const ids = [tabId, "12000000-2000-4000-8000-000000000022", "12000000-2000-4000-8000-000000000023",
+      "12000000-2000-4000-8000-000000000024"];
+    const assignments = [
+      { taskId: exactTaskId, owner: scope, state: options.state ?? "active" },
+      { taskId: sameOwnerOtherTaskId, owner: scope, state: "active" },
+      { taskId: foreignTaskId, owner: foreignOwner, state: "active" },
+      { taskId: otherProfileTaskId, owner: scope, state: "active" },
+    ] as const;
+    const tasks = assignments.map((task, index) => ({
+      taskId: task.taskId, ownerScopeHash: hashOwnerScope(task.owner), state: task.state,
+      tabIds: task.state === "finished" ? [] : [ids[index]!],
+      createdAt: now, lastActivityAt: now,
+      expiresAt: new Date(nowMs + config.taskIdleTtlMs!).toISOString(),
+      lifecycleVersion: 2 as const,
+    }));
+    const tabs = assignments.flatMap((task, index) => task.state === "finished" ? [] : [{
+      tabId: ids[index]!, taskId: task.taskId, lifecycle: "persistent" as const,
+      sessionId: index === 3 ? otherSession.sessionId : session.sessionId, driver: "direct" as const,
+      remoteTabId: "fixture-page-" + index, remoteIndex: index, ownership: "mcp" as const,
+      purpose: "fixture-private-purpose", reusable: false, protected: true, sticky: true,
+      createdAt: now, lastUsedAt: now,
+      url: "https://fixture-private.example.test/path", title: "fixture private title",
+    }]);
+    const bindings = tabs.map(({ tabId, sessionId, driver, remoteTabId, remoteIndex, url, title }) => ({
+      tabId, sessionId, driver, remoteTabId, remoteIndex, url, title,
+    }));
+    await store.save([session, otherSession], tabs, bindings, tasks);
+    const binding = { ownerScope: scope, sessionId: options.wrongSession ? otherSession.sessionId : session.sessionId,
+      taskId: options.taskId ?? exactTaskId };
+    const fake = new FakeBrowserDriver();
+    const runtime = await BrowserRuntime.create(config, () => fake,
+      options.bound === false ? {} : { browserOnlyPassiveTabs: binding });
+    if (options.state === undefined || options.state === "active") {
+      // Recovery suspends all restorable tasks, including interrupted
+      // finalization. Simulate explicit owner activation via the existing
+      // method, before instrumentation and with a disconnected fake driver.
+      for (const task of assignments) await runtime.tabs({ taskId: task.taskId }, { ownerScope: task.owner });
+    }
+    return { store, runtime, fake, binding, context: { ownerScope: scope, signal: new AbortController().signal } };
+  }
+
+  it("reads only native refs of the exact already registered owner/profile/task with no driver, recovery or checkpoint", async () => {
+    const fixture = await prepare();
+    const { runtime, store, fake, context } = fixture;
+    const before = await readFile(store.filePath, "utf8");
+    const save = jest.spyOn(BrowserSessionRegistry.prototype, "save");
+    const resolve = jest.spyOn(BrowserTaskRegistry.prototype, "resolveScoped");
+    const connection = jest.spyOn(fake, "isConnected");
+    try {
+      expect(runtime.readPassiveBrowserOnlyTabRefs(context)).toEqual([tabId]);
+      // An apparently connected driver with no usable page would let the
+      // ordinary tabs path enter ensureConnection. Passive must not inspect it.
+      fake.dropAllPages();
+      connection.mockReturnValue(true);
+      expect(runtime.readPassiveBrowserOnlyTabRefs(context)).toEqual([tabId]);
+      expect(connection).not.toHaveBeenCalled();
+      expect(resolve).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      expect([fake.connectCount, fake.newTabCount, fake.listTabsCount, fake.closeCount]).toEqual([0, 0, 0, 0]);
+      expect(await readFile(store.filePath, "utf8")).toBe(before);
+    } finally {
+      connection.mockRestore();
+      resolve.mockRestore();
+      save.mockRestore();
+      await runtime.shutdown();
+    }
+  });
+
+  it("requires bound authority, exact profile, canonical owner and non-revoked context without fallback", async () => {
+    const denied = [
+      { bound: false }, { wrongSession: true }, { taskId: foreignTaskId }, { taskId: otherProfileTaskId },
+      { taskId: "task-12000000-2000-4000-8000-000000000009" }, { scope: "legacy-local" },
+    ];
+    for (const options of denied) {
+      const { runtime, context } = await prepare(options);
+      try { expect(runtime.readPassiveBrowserOnlyTabRefs(context)).toBeNull(); }
+      finally { await runtime.shutdown(); }
+    }
+    const { runtime, binding, context } = await prepare();
+    try {
+      const revoked = new AbortController();
+      revoked.abort();
+      expect(runtime.readPassiveBrowserOnlyTabRefs({ ownerScope })).toBeNull();
+      expect(runtime.readPassiveBrowserOnlyTabRefs({ ownerScope: foreignOwner, signal: context.signal })).toBeNull();
+      expect(runtime.readPassiveBrowserOnlyTabRefs({ ownerScope, signal: revoked.signal })).toBeNull();
+      binding.ownerScope = foreignOwner;
+      binding.taskId = foreignTaskId;
+      expect(runtime.readPassiveBrowserOnlyTabRefs(context)).toEqual([tabId]);
+      expect(runtime.readPassiveBrowserOnlyTabRefs({ ownerScope: foreignOwner, signal: context.signal })).toBeNull();
+    } finally { await runtime.shutdown(); }
+  });
+
+  it("never resumes a suspended task or lists a terminal task after recovery", async () => {
+    for (const options of [{ state: "suspended" }, { state: "finished" }] as const) {
+      const { runtime, context, store, fake } = await prepare(options);
+      const before = await readFile(store.filePath, "utf8");
+      const resolve = jest.spyOn(BrowserTaskRegistry.prototype, "resolveScoped");
+      try {
+        expect(runtime.readPassiveBrowserOnlyTabRefs(context)).toBeNull();
+        expect(resolve).not.toHaveBeenCalled();
+        expect(fake.connectCount).toBe(0);
+        expect(await readFile(store.filePath, "utf8")).toBe(before);
+      } finally {
+        resolve.mockRestore();
+        await runtime.shutdown();
+      }
+    }
+  });
+
+  it("stops listing at active task expiry even while no reaper has run", async () => {
+    const { runtime, context, fake } = await prepare();
+    const expiresAt = Date.now() + 121_000;
+    expect(runtime.readPassiveBrowserOnlyTabRefs(context)).toEqual([tabId]);
+    const clock = jest.spyOn(Date, "now").mockReturnValue(expiresAt);
+    try {
+      expect(runtime.readPassiveBrowserOnlyTabRefs(context)).toBeNull();
+      expect(fake.connectCount).toBe(0);
+    } finally {
+      clock.mockRestore();
+      await runtime.shutdown();
+    }
+  });
+
+  it("leaves the original tabs method usable when passive inventory is closed by default", async () => {
+    const { runtime, context } = await prepare({ bound: false });
+    try {
+      expect(runtime.readPassiveBrowserOnlyTabRefs(context)).toBeNull();
+      await expect(runtime.tabs({ taskId: exactTaskId }, context)).resolves.toEqual({
+        tabs: [expect.objectContaining({ tabId, taskId: exactTaskId, title: "fixture private title" })],
+      });
+    } finally { await runtime.shutdown(); }
+  });
 });
 
 describe("BrowserSessionRegistry", () => {
