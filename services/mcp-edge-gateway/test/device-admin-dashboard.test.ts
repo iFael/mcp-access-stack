@@ -254,6 +254,9 @@ class ReceiptMemoryStorage {
   beforeReceiptCommit: (() => void) | undefined;
   beforePreparationCommit: (() => void) | undefined;
   afterPreparationCommit: (() => void) | undefined;
+  sealCommits = 0;
+  beforeSealCommit: (() => void) | undefined;
+  afterSealCommit: (() => void) | undefined;
   async get<T>(key: string): Promise<T | undefined> { return structuredClone(this.values.get(key)) as T | undefined; }
   async put<T>(key: string, value: T): Promise<void> { this.values.set(key, structuredClone(value)); }
   async delete(key: string): Promise<boolean> { return this.values.delete(key); }
@@ -269,10 +272,17 @@ class ReceiptMemoryStorage {
       const next = staged.values.get(preparationKey) as { state?: string } | undefined;
       const newlyPrepared = next?.state === "prepared" &&
         JSON.stringify(next) !== JSON.stringify(this.values.get(preparationKey));
+      const newlySealed = next?.state === "sealed" &&
+        JSON.stringify(next) !== JSON.stringify(this.values.get(preparationKey));
       if (newlyPrepared) this.beforePreparationCommit?.();
+      if (newlySealed) this.beforeSealCommit?.();
       this.values.clear();
       for (const [key, value] of staged.values) this.values.set(key, value);
       if (newlyPrepared) this.afterPreparationCommit?.();
+      if (newlySealed) {
+        this.sealCommits++;
+        this.afterSealCommit?.();
+      }
       return result;
     });
     this.tail = pending.catch(() => undefined);
@@ -333,6 +343,10 @@ async function durableApprovalFixture(versioned = true) {
     beforeFinalTransaction: (action: () => void | Promise<void>) => {
       const finalStart = storage.transactionsStarted + 2;
       storage.beforeTransaction = sequence => { if (sequence === finalStart) return action(); };
+    },
+    beforeSealTransaction: (action: () => void | Promise<void>) => {
+      const sealStart = storage.transactionsStarted + 3;
+      storage.beforeTransaction = sequence => { if (sequence === sealStart) return action(); };
     },
     display: (binding = policy, input = intent) =>
       dashboard.describeBrowserOnlyEnrollmentApproval?.(ownerView(cookie), binding, input) ?? Promise.resolve(null),
@@ -539,10 +553,12 @@ describe("explicit structural slot preparation, no authority or grant writes", (
     const [first, second] = await Promise.all([f.confirmSlot(consent!), f.confirmSlot(consent!)]);
     expect([first, second].filter(Boolean)).toHaveLength(1);
     expect(await f.confirmSlot(consent!)).toBe(false);
-    const prepared = await f.storage.get(preparationKey);
-    expect(prepared).toMatchObject({ state: "prepared", operationId: consent!.operationId });
-    expect(JSON.stringify(prepared)).not.toContain(ownerPassword);
-    expect(JSON.stringify(prepared)).not.toContain(f.cookie.split("=")[1]!);
+    const sealed = await f.storage.get<{ state: string; preparedCommitObservedAtMs: number }>(preparationKey);
+    expect(sealed).toMatchObject({ state: "sealed", operationId: consent!.operationId });
+    expect(sealed!.preparedCommitObservedAtMs).toBeLessThan(consent!.expiresAtMs);
+    expect(f.storage.sealCommits).toBe(1);
+    expect(JSON.stringify(sealed)).not.toContain(ownerPassword);
+    expect(JSON.stringify(sealed)).not.toContain(f.cookie.split("=")[1]!);
     expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
     expect(await f.storage.get(approvalKey)).toBeUndefined();
     expect([...f.storage.values.keys()].some(key => key.startsWith("account:browser-only-"))).toBe(false);
@@ -580,7 +596,7 @@ describe("explicit structural slot preparation, no authority or grant writes", (
     expect(await f.storage.get(preparationKey)).toMatchObject({ state: "pending" });
     expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
     expect(await confirm(f.cookie, ownerPassword)).toBe(true);
-    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "sealed" });
     expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
   });
 
@@ -628,6 +644,85 @@ describe("explicit structural slot preparation, no authority or grant writes", (
     expect(await concurrent.storage.get(preparationKey)).toMatchObject({ state: "pending" });
   });
 
+
+  it("reselects the exact prior slot and owner after the prepared acknowledgement, before writing a seal", async () => {
+    const changedSlot = await durableApprovalFixture();
+    await changedSlot.storage.delete(slotAuthorityKey);
+    const first = await changedSlot.beginSlot();
+    expect(first).not.toBeNull();
+    const revoked = { ...changedSlot.slotAuthority, state: "revoked", revision: 8 };
+    changedSlot.beforeSealTransaction(() => changedSlot.storage.put(slotAuthorityKey, revoked));
+    expect(await changedSlot.confirmSlot(first!)).toBe(false);
+    expect(await changedSlot.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+    expect(await changedSlot.storage.get(slotAuthorityKey)).toEqual(revoked);
+    expect(changedSlot.storage.sealCommits).toBe(0);
+    expect(await changedSlot.confirmSlot(first!)).toBe(false);
+
+    const changedOwner = await durableApprovalFixture();
+    await changedOwner.storage.delete(slotAuthorityKey);
+    const second = await changedOwner.beginSlot();
+    expect(second).not.toBeNull();
+    changedOwner.beforeSealTransaction(() => changedOwner.auth.rotateOwnerPassword(replacementPassword));
+    expect(await changedOwner.confirmSlot(second!)).toBe(false);
+    expect(await changedOwner.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+    expect(await changedOwner.storage.get(slotAuthorityKey)).toBeUndefined();
+    expect(changedOwner.storage.sealCommits).toBe(0);
+  });
+
+  it("refuses to seal if the clock moves backwards after observing the prepared commit", async () => {
+    const start = Date.parse("2030-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const f = await durableApprovalFixture();
+      await f.storage.delete(slotAuthorityKey);
+      const consent = await f.beginSlot();
+      expect(consent).not.toBeNull();
+      f.storage.beforePreparationCommit = () => jest.setSystemTime(start + 1_000);
+      f.beforeSealTransaction(() => jest.setSystemTime(start + 500));
+      expect(await f.confirmSlot(consent!)).toBe(false);
+      expect(await f.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+      expect(f.storage.sealCommits).toBe(0);
+      expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("does not claim success or allow replay when the seal acknowledgement is late or lost", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const late = await durableApprovalFixture();
+      await late.storage.delete(slotAuthorityKey);
+      const overdue = await late.beginSlot();
+      expect(overdue).not.toBeNull();
+      late.storage.beforeSealCommit = () => jest.setSystemTime(overdue!.expiresAtMs);
+      expect(await late.confirmSlot(overdue!)).toBe(false);
+      const recorded = await late.storage.get<{ state: string; preparedCommitObservedAtMs: number }>(preparationKey);
+      expect(recorded?.state).toBe("sealed");
+      expect(recorded!.preparedCommitObservedAtMs).toBeLessThan(overdue!.expiresAtMs);
+      expect(await late.storage.get(slotAuthorityKey)).toBeUndefined();
+      expect(await late.confirmSlot(overdue!)).toBe(false);
+      expect(late.storage.sealCommits).toBe(1);
+
+      const lost = await durableApprovalFixture();
+      await lost.storage.delete(slotAuthorityKey);
+      const unresolved = await lost.beginSlot();
+      expect(unresolved).not.toBeNull();
+      lost.storage.afterSealCommit = () => { throw new Error("fixture seal acknowledgement lost"); };
+      expect(await lost.confirmSlot(unresolved!)).toBe(false);
+      lost.storage.afterSealCommit = undefined;
+      expect(await lost.confirmSlot(unresolved!)).toBe(false);
+      expect(await lost.storage.get(preparationKey)).toMatchObject({
+        state: "sealed", operationId: unresolved!.operationId, preparedCommitObservedAtMs: expect.any(Number),
+      });
+      expect(await lost.storage.get(slotAuthorityKey)).toBeUndefined();
+      expect(lost.storage.sealCommits).toBe(1);
+      expect(await lost.display()).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("does not confirm an intent whose commit is late or whose durable acknowledgement is lost", async () => {
     jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
     try {
@@ -638,6 +733,7 @@ describe("explicit structural slot preparation, no authority or grant writes", (
       late.storage.beforePreparationCommit = () => jest.setSystemTime(overdue!.expiresAtMs);
       expect(await late.confirmSlot(overdue!)).toBe(false);
       expect(await late.storage.get(preparationKey)).toMatchObject({ state: "prepared", expiresAtMs: overdue!.expiresAtMs });
+      expect(late.storage.sealCommits).toBe(0);
       expect(await late.storage.get(slotAuthorityKey)).toBeUndefined();
 
       const lost = await durableApprovalFixture();
@@ -649,6 +745,7 @@ describe("explicit structural slot preparation, no authority or grant writes", (
       lost.storage.afterPreparationCommit = undefined;
       expect(await lost.confirmSlot(unresolved!)).toBe(false);
       expect(await lost.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+      expect(lost.storage.sealCommits).toBe(0);
       expect(await lost.storage.get(slotAuthorityKey)).toBeUndefined();
       expect(await lost.display()).toBeNull();
     } finally {

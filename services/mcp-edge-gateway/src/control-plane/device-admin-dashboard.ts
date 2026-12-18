@@ -78,16 +78,19 @@ type SlotPreparationDisplay = Readonly<{
   scope: SlotPreparationScope;
 }>;
 
-// Separate from both slot authority and enrollment approval. A prepared row
-// is a consumed intent, never enough to issue a grant, pin, or connection.
-type SlotPreparation = SlotPreparationDisplay & Readonly<{
+// Neither preparation nor its seal is slot authority or enrollment approval.
+// A seal records an observation in this invocation, never a reusable capability.
+type SlotPreparationContent = SlotPreparationDisplay & Readonly<{
   version: 1;
-  state: "pending" | "prepared";
   issuedAtMs: number;
   expectedPrevious: SlotPreparationExpectation;
   sessionStorageKey: string;
   credentialVersion: string;
 }>;
+type SlotPreparation = SlotPreparationContent & Readonly<
+  { state: "pending" | "prepared"; preparedCommitObservedAtMs?: never } |
+  { state: "sealed"; preparedCommitObservedAtMs: number }
+>;
 
 const BROWSER_ONLY_SLOT_PREPARATION_KEY = "device-admin-browser-slot-preparation:v1:auxiliary";
 const BROWSER_ONLY_SLOT_PREPARATION_MS = 120_000;
@@ -258,7 +261,7 @@ export class DeviceAdminDashboard {
     }
   }
 
-  /** Consumes only its own versioned owner intent and saves an inert plan. */
+  /** Consumes only its own versioned owner intent and seals a timely observation. */
   async confirmBrowserOnlySlotAuthorityPreparation(
     request: Request, policy: BrowserOnlyEnrollmentSlotPolicy | null,
     operationId: unknown, confirmationDigest: unknown, password: unknown,
@@ -280,17 +283,42 @@ export class DeviceAdminDashboard {
       });
       if (!pending || Date.now() >= pending.expiresAtMs ||
           !(await verifyPinnedOwnerPassword(this.storage, policy.ownerUserId, pending.credentialVersion, password))) return false;
-      const stored = await transact(async tx => {
+      const prepared = await transact(async tx => {
         const current = await this.slotPreparationForConfirmation(tx, policy, sessionStorageKey,
           operationId, confirmationDigest);
-        if (!current || current.credentialVersion !== pending.credentialVersion ||
-            Date.now() >= current.expiresAtMs) return false;
-        await tx.put(BROWSER_ONLY_SLOT_PREPARATION_KEY, { ...current, state: "prepared" } satisfies SlotPreparation);
+        if (current?.state !== "pending" || current.credentialVersion !== pending.credentialVersion ||
+            Date.now() >= current.expiresAtMs) return null;
+        const draft = Object.freeze({ ...current, state: "prepared" as const });
+        await tx.put(BROWSER_ONLY_SLOT_PREPARATION_KEY, draft satisfies SlotPreparation);
+        return draft;
+      });
+      const preparedCommitObservedAtMs = Date.now();
+      // Only this successful original await yields a witness. Readback after
+      // a crash or lost acknowledgement cannot establish timely observation.
+      if (!prepared || !Number.isSafeInteger(preparedCommitObservedAtMs) ||
+          preparedCommitObservedAtMs < prepared.issuedAtMs || preparedCommitObservedAtMs >= prepared.expiresAtMs) {
+        return false;
+      }
+      const sealed = await transact(async tx => {
+        const current = await this.slotPreparationForConfirmation(tx, policy, sessionStorageKey,
+          prepared.operationId, prepared.confirmationDigest, "seal");
+        const now = Date.now();
+        if (!current || current.credentialVersion !== prepared.credentialVersion ||
+            current.issuedAtMs !== prepared.issuedAtMs || current.expiresAtMs !== prepared.expiresAtMs ||
+            !Number.isSafeInteger(now) || now < preparedCommitObservedAtMs || now >= current.expiresAtMs) return false;
+        // A transaction retry carrying this exact witness needs no second write.
+        if (current.state === "sealed") return current.preparedCommitObservedAtMs === preparedCommitObservedAtMs;
+        if (current.state !== "prepared") return false;
+        await tx.put(BROWSER_ONLY_SLOT_PREPARATION_KEY, {
+          ...current, state: "sealed", preparedCommitObservedAtMs,
+        } satisfies SlotPreparation);
         return true;
       });
-      // A late/uncertain commit can only leave an inert prepared intent; it
-      // cannot create a slot authority, grant, pin or usable runtime.
-      return stored && Date.now() < pending.expiresAtMs;
+      const finishedAtMs = Date.now();
+      // The seal attests only timely observation of the first commit. A late
+      // or uncertain second acknowledgement never reports success or grants access.
+      return sealed && Number.isSafeInteger(finishedAtMs) &&
+        finishedAtMs >= preparedCommitObservedAtMs && finishedAtMs < prepared.expiresAtMs;
     } catch {
       return false;
     }
@@ -312,10 +340,11 @@ export class DeviceAdminDashboard {
 
   private async slotPreparationForConfirmation(
     tx: AdminStorage, policy: BrowserOnlyEnrollmentSlotPolicy, sessionStorageKey: string,
-    operationId: string, confirmationDigest: string,
+    operationId: string, confirmationDigest: string, phase: "pending" | "seal" = "pending",
   ): Promise<SlotPreparation | null> {
     const pending = readSlotPreparation(await tx.get<unknown>(BROWSER_ONLY_SLOT_PREPARATION_KEY));
-    if (!pending || pending.state !== "pending" || pending.operationId !== operationId ||
+    if (!pending || (phase === "pending" ? pending.state !== "pending" : pending.state === "pending") ||
+        pending.operationId !== operationId ||
         pending.confirmationDigest !== confirmationDigest || pending.sessionStorageKey !== sessionStorageKey ||
         !(await this.currentVersionedBrowserOnlyOwnerSession(tx, sessionStorageKey, policy.ownerUserId,
           pending.credentialVersion, pending.expiresAtMs))) return null;
@@ -529,9 +558,10 @@ function readSlotPreparation(value: unknown): SlotPreparation | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const fields = ["version", "state", "operationId", "confirmationDigest", "expiresAtMs", "scope",
     "issuedAtMs", "expectedPrevious", "sessionStorageKey", "credentialVersion"];
-  if (Object.keys(value).length !== fields.length || !fields.every(key => Object.hasOwn(value, key))) return null;
   const row = value as SlotPreparation;
-  if (row.version !== 1 || (row.state !== "pending" && row.state !== "prepared") ||
+  if (row.state === "sealed") fields.push("preparedCommitObservedAtMs");
+  if (Object.keys(value).length !== fields.length || !fields.every(key => Object.hasOwn(value, key))) return null;
+  if (row.version !== 1 || (row.state !== "pending" && row.state !== "prepared" && row.state !== "sealed") ||
       typeof row.operationId !== "string" || row.operationId.length !== 36 ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(row.operationId) ||
       typeof row.confirmationDigest !== "string" || row.confirmationDigest.length !== 64 ||
@@ -541,10 +571,13 @@ function readSlotPreparation(value: unknown): SlotPreparation | null {
       typeof row.sessionStorageKey !== "string" || typeof row.credentialVersion !== "string" ||
       row.credentialVersion.length !== 36 || row.scope === null || typeof row.scope !== "object" ||
       row.expectedPrevious === null || typeof row.expectedPrevious !== "object") return null;
+  if (row.state === "sealed" && (!Number.isSafeInteger(row.preparedCommitObservedAtMs) ||
+      row.preparedCommitObservedAtMs < row.issuedAtMs || row.preparedCommitObservedAtMs >= row.expiresAtMs ||
+      row.preparedCommitObservedAtMs > Date.now())) return null;
   return row;
 }
 
-function slotPreparationDigest(origin: string, intent: Omit<SlotPreparation, "confirmationDigest">): Promise<string> {
+function slotPreparationDigest(origin: string, intent: Omit<SlotPreparationContent, "confirmationDigest">): Promise<string> {
   return hashHex(JSON.stringify(["browser-only-slot-authority-preparation:v1", origin,
     intent.operationId, intent.sessionStorageKey, intent.credentialVersion,
     intent.issuedAtMs, intent.expiresAtMs, intent.expectedPrevious, intent.scope,
