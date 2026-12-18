@@ -84,6 +84,14 @@ describe("Repository identity and ACL control plane", () => {
     expect(await resumed.acquireReceiptAdmission(...f.args)).toBe(true);
     const input = { repositoryId: f.repository.id, workspaceId: "new-writer", path: "C:/new", platform: "windows" as const };
     await expect(resumed.upsertMaterialization(f.user.id, f.device.id, input)).rejects.toThrow("Receipt admission is held");
+    const currentBinding = {
+      repositoryId: f.repository.id, workspaceId: f.companion.workspaceId,
+      path: f.companion.path, platform: "windows" as const,
+    };
+    await expect(resumed.upsertMaterialization(f.user.id, f.device.id, currentBinding)).rejects.toThrow("Receipt admission is held");
+    await expect(resumed.reannounceMaterialization(f.user.id, f.device.id, {
+      ...currentBinding, path: "C:/fixture-updated",
+    })).rejects.toThrow("Receipt admission is held");
     await expect(resumed.upsertRuntimeMaterialization(f.user.id, f.runtime, { ...input, platform: "linux" })).rejects.toThrow("Receipt admission is held");
     await expect(resumed.deleteMaterialization(f.user.id, f.repository.id, f.companion.id)).rejects.toThrow("Receipt admission is held");
     await expect(resumed.reconcileDeviceMaterializations(f.user.id, f.device.id, [])).rejects.toThrow("Receipt admission is held");
@@ -121,7 +129,7 @@ describe("Repository identity and ACL control plane", () => {
     expect(await resumed.beginReceiptDispatch(next, dispatchBinding, f.user.id, f.runtime, f.primary.workspaceId)).toBe(false);
     expect(await resumed.beginReceiptDispatch(next, dispatchBinding, undefined, undefined, undefined)).toBe(false);
     expect(await resumed.beginReceiptDispatch(next, dispatchBinding, f.user.id, f.device.id, "aggregate")).toBe(false);
-    expect(await resumed.beginReceiptAdmissionActivation(...f.args)).toBe(true);
+    expect(await resumed.inspectReceiptAdmission(...f.args)).toEqual({ phase: "held", inventory: f.inventory });
     expect(await resumed.beginReceiptDispatch(next, dispatchBinding, f.user.id, f.device.id, f.companion.workspaceId)).toBe(false);
   });
 
@@ -207,7 +215,11 @@ describe("Repository identity and ACL control plane", () => {
   it("refuses automatic unlock after activation intent and permits security revocation", async () => {
     const f = await admissionFixture();
     expect(await f.store.acquireReceiptAdmission(...f.args)).toBe(true);
-    expect(await f.store.beginReceiptAdmissionActivation(...f.args)).toBe(true);
+    const key = "account:receipt-admission:v1:" + f.user.id;
+    const hold = await f.storage.get<Record<string, unknown>>(key);
+    expect(hold).toMatchObject({ phase: "held" });
+    // Restore an already-persisted intent without exercising new activation.
+    await f.storage.put(key, { ...hold, phase: "activation_started" });
     const resumed = new EdgeAccountStore(f.storage);
     expect(await resumed.inspectReceiptAdmission(...f.args)).toEqual({ phase: "activation_started", inventory: f.inventory });
     expect(await resumed.beginReceiptAdmissionActivation(...f.args)).toBe(false);
