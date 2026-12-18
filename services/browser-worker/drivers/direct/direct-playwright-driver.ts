@@ -219,6 +219,8 @@ async function inspectSemanticPoint(page: Page, x: number, y: number): Promise<{
   }, { x, y });
 }
 
+export type BrowserOnlyJpeg = Readonly<Pick<BrowserLiveFrame, "data" | "width" | "height">>;
+
 export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
   readonly kind = "direct" as const;
   private readonly pageIds = new WeakMap<Page, string>();
@@ -980,7 +982,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
     return { tab, tabCount: tabs.length };
   }
 
-  beginViewerControl(remoteTabId: string): BrowserUserControlHandle {
+  beginViewerControl(remoteTabId: string, beforeTake?: () => void): BrowserUserControlHandle {
     const id = remoteTabId.includes(":page:") ? remoteTabId.slice(remoteTabId.indexOf(":page:") + 6) : remoteTabId;
     const page = this.pagesById.get(id);
     if (!page || page.isClosed() || this.crashedPages.has(page) || this.manualControlActive ||
@@ -995,6 +997,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
       }
     };
     assertPublicPage();
+    beforeTake?.();
     this.manualControlActive = true;
     const clearObservations = () => {
       for (const candidate of this.pagesById.values()) {
@@ -1043,6 +1046,56 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
         this.manualControlActive = false;
       },
     };
+  }
+
+  /** Fresh JPEG from one already established document. No screencast
+   * mailbox, cached image, page selection, or browser recovery. */
+  createBrowserOnlyJpegReader(
+    remoteTabId: string,
+    lifetime: AbortSignal,
+  ): Readonly<{ isCurrent(): boolean; read(signal: AbortSignal): Promise<BrowserOnlyJpeg | null> }> | null {
+    const id = remoteTabId.includes(":page:") ? remoteTabId.slice(remoteTabId.indexOf(":page:") + 6) : remoteTabId;
+    const page = this.pagesById.get(id);
+    const context = this.context;
+    if (!page || !context || page.isClosed() || this.crashedPages.has(page) || this.manualControlActive ||
+        lifetime.aborted || page.frames().length !== 1) return null;
+    let valid = true;
+    const retire = () => {
+      valid = false;
+      page.off("close", retire).off("crash", retire).off("frameattached", retire)
+        .off("framedetached", retire).off("framenavigated", retire);
+      lifetime.removeEventListener("abort", retire);
+    };
+    page.on("close", retire).on("crash", retire).on("frameattached", retire)
+      .on("framedetached", retire).on("framenavigated", retire);
+    lifetime.addEventListener("abort", retire, { once: true });
+    const isCurrent = () => valid && !lifetime.aborted && this.context === context &&
+      this.pagesById.get(id) === page && !page.isClosed() && !this.crashedPages.has(page) && !this.manualControlActive;
+    const read = async (signal: AbortSignal) => {
+      const active = () => isCurrent() && !signal.aborted;
+      if (!active()) return null;
+      let cdp: CDPSession | undefined;
+      let result: BrowserOnlyJpeg | null = null;
+      try {
+        cdp = await context.newCDPSession(page);
+        if (!active()) return null;
+        const viewport = page.viewportSize();
+        if (!viewport || viewport.width <= 0 || viewport.height <= 0) return null;
+        const scale = Math.min(1, 1280 / viewport.width, 720 / viewport.height);
+        const { data } = await cdp.send("Page.captureScreenshot", {
+          format: "jpeg", quality: 55, fromSurface: true,
+          clip: { x: 0, y: 0, width: viewport.width, height: viewport.height, scale },
+        });
+        if (!active() || typeof data !== "string" || data.length > 512 * 1024) return null;
+        const dimensions = jpegFrameDimensions(data);
+        if (dimensions && dimensions.width <= 1280 && dimensions.height <= 720) {
+          result = { data, ...dimensions };
+        }
+      } catch { return null; }
+      finally { await cdp?.detach().catch(() => undefined); }
+      return active() ? result : null;
+    };
+    return Object.freeze({ isCurrent, read });
   }
 
   async liveFrame(

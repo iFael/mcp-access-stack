@@ -29,7 +29,9 @@ import { BrowserUserControl } from "../services/browser-user-control.js";
 import { BrowserIdempotencyRegistry } from "../services/browser-idempotency-registry.js";
 import type { BrowserWorkerConfig } from "../config/browser-worker-config.js";
 import { isBrowserAdvancedOperation } from "../policies/browser-operation-policy.js";
-import type { BrowserOnlyPassiveTabBinding, BrowserRuntime } from "../services/browser-runtime.js";
+import type {
+  BrowserOnlyFrameDelivery, BrowserOnlyFrameEmit, BrowserOnlyFrameGrant, BrowserOnlyPassiveTabBinding, BrowserRuntime,
+} from "../services/browser-runtime.js";
 
 /** Only trusted same-process composition can supply this object identity.
  * No HTTP request, legacy Worker bearer or header can create this capability. */
@@ -39,7 +41,13 @@ type BrowserOnlyLocalPassiveTabs = Readonly<{
   revocationSignal: AbortSignal;
 }>;
 
+type BrowserOnlyLocalFrame = BrowserOnlyFrameGrant & Readonly<{ clientIdentity: object }>;
+
 export class BrowserWorkerApplication {
+  readonly #localBrowserOnlyFrame?: Readonly<{
+    clientIdentity: object;
+    read(signal: AbortSignal): Promise<BrowserOnlyFrameDelivery | null>;
+  }>;
   private readonly audit: BrowserAuditLogger;
   private readonly operations: BrowserOperationQueue;
   private readonly idempotency: BrowserIdempotencyRegistry;
@@ -56,6 +64,7 @@ export class BrowserWorkerApplication {
     private readonly runtime: BrowserRuntime,
     telemetry?: BrowserOperationTelemetry,
     localPassiveTabs?: BrowserOnlyLocalPassiveTabs,
+    localFrame?: BrowserOnlyLocalFrame,
   ) {
     if (config.host === "127.0.0.1" && localPassiveTabs &&
         typeof localPassiveTabs.clientIdentity === "object" && localPassiveTabs.clientIdentity !== null &&
@@ -66,6 +75,14 @@ export class BrowserWorkerApplication {
         revocationSignal: localPassiveTabs.revocationSignal,
         read,
       });
+    }
+    if (localFrame && this.config.host === "127.0.0.1" && this.config.headless === true &&
+        typeof localFrame.clientIdentity === "object" && localFrame.clientIdentity !== null &&
+        localFrame.clientIdentity !== localPassiveTabs?.clientIdentity) {
+      try {
+        const read = runtime.createBrowserOnlyFrameReader(localFrame);
+        if (read) this.#localBrowserOnlyFrame = Object.freeze({ clientIdentity: localFrame.clientIdentity, read });
+      } catch { /* No grant in an unqualified phase. */ }
     }
     this.audit = new BrowserAuditLogger(config.runtimeDirectory);
     this.telemetry = telemetry ?? new BrowserOperationTelemetry(config.runtimeDirectory);
@@ -96,6 +113,19 @@ export class BrowserWorkerApplication {
       const result = port.read(cancellation);
       return cancellation.aborted ? null : result;
     } catch { return null; }
+  }
+
+  /** B-only in-process delivery. No JPEG can escape in a resolved Promise. */
+  async readBrowserOnlyLocalJpeg(
+    clientIdentity: object, signal: AbortSignal, emit: BrowserOnlyFrameEmit,
+  ): Promise<boolean> {
+    const port = this.#localBrowserOnlyFrame;
+    const allowed = () => this.#localBrowserOnlyFrame === port && !signal.aborted &&
+      this.config.host === "127.0.0.1" && this.config.headless === true;
+    if (!port || port.clientIdentity !== clientIdentity || !(signal instanceof AbortSignal) ||
+        typeof emit !== "function" || !allowed()) return false;
+    const deliver = await port.read(signal);
+    return deliver !== null && allowed() && deliver(emit);
   }
 
   handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
