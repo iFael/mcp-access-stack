@@ -27,6 +27,7 @@ export interface EdgeControlPlaneEnv {
   MCP_PUBLIC_BASE_URL?: string;
   MCP_BROWSER_ONLY_AUX_SLOT?: string;
   MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED?: string;
+  MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT?: string;
   MCP_OWNER_TOKEN?: string;
   MCP_OWNER_OAUTH_SCOPES?: string;
   MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS?: string;
@@ -117,6 +118,30 @@ export function readBrowserOnlyEnrollmentSlotPolicy(env: EdgeControlPlaneEnv): B
   } catch {
     return null;
   }
+}
+
+const BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY = Symbol("browser-only-initial-enrollment-policy");
+
+export type BrowserOnlyInitialEnrollmentPolicy = Readonly<{
+  [BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY]: true;
+  slot: BrowserOnlyEnrollmentSlotPolicy;
+  expiresAt: string;
+}>;
+
+/** The absolute enrollment deadline is explicit deployment-owned policy, never a request field. */
+export function readBrowserOnlyInitialEnrollmentPolicy(env: EdgeControlPlaneEnv): BrowserOnlyInitialEnrollmentPolicy | null {
+  const slot = readBrowserOnlyEnrollmentSlotPolicy(env);
+  const expiresAt = env.MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT;
+  if (!slot || typeof expiresAt !== "string" || expiresAt.length !== 24) return null;
+  const expiry = Date.parse(expiresAt);
+  if (!Number.isSafeInteger(expiry) || expiry <= Date.now() || new Date(expiry).toISOString() !== expiresAt) return null;
+  return Object.freeze({ [BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY]: true as const, slot, expiresAt });
+}
+
+export function isCurrentBrowserOnlyInitialEnrollmentPolicy(
+  policy: BrowserOnlyInitialEnrollmentPolicy | null,
+): policy is BrowserOnlyInitialEnrollmentPolicy {
+  return policy?.[BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY] === true && Date.now() < Date.parse(policy.expiresAt);
 }
 
 export type BrowserOnlySlotAdminSettings = Readonly<{

@@ -1,12 +1,12 @@
 // Private account-scoped device dashboard; reuses the owner's existing credential.
 // No new admin password, public device list, or browser-side OAuth tokens.
 import { readPinnedOwnerCredentialVersion, verifyPinnedOwnerPassword } from "@mcp-access-stack/mcp-owner-auth";
-import { EdgeAccountStore } from "./account-store.js";
-import type { prepareBrowserOnlyPublicPin } from "./browser-only-public-pin.js";
+import { EdgeAccountStore, pendingBrowserOnlyEnrollmentKey } from "./account-store.js";
+import { validateCanonicalBrowserOnlyPublicKey, type prepareBrowserOnlyPublicPin } from "./browser-only-public-pin.js";
 import {
   AUXILIARY_SLOT_AUTHORITY_KEY, matchesDurableBrowserOnlySlotAuthority, planBrowserOnlySlotAuthorityTransition,
   readBrowserOnlySlotAuthorityObservation, readBrowserOnlySlotAuthorityRecord, type BrowserOnlyEnrollmentSlotPolicy,
-  type BrowserOnlySlotAdminSettings,
+  isCurrentBrowserOnlyInitialEnrollmentPolicy, type BrowserOnlyInitialEnrollmentPolicy, type BrowserOnlySlotAdminSettings,
 } from "./runtime.js";
 
 export type AdminDevice = {
@@ -68,6 +68,39 @@ type BrowserOnlyEnrollmentReceipt = Readonly<{
   expiresAtMs: number;
 }>;
 
+type InitialEnrollmentDraft = Readonly<{
+  version: 1;
+  state: "pending" | "consumed";
+  purpose: "browser-only-initial-enrollment";
+  operationId: string;
+  issuedAtMs: number;
+  expiresAtMs: number;
+  sessionStorageKey: string;
+  credentialVersion: string;
+  ownerUserId: string;
+  slotRevision: number;
+  keyFingerprint: string;
+  publicKeySpkiDer: Uint8Array<ArrayBuffer>;
+  pinExpiresAt: string;
+}>;
+
+type InitialEnrollmentDisplay = Readonly<{
+  operationId: string;
+  confirmationDigest: string;
+  expiresAtMs: number;
+  scope: BrowserOnlyConsentDisplay["scope"] & { slotRevision: number };
+}>;
+
+type PendingBrowserOnlyEnrollment = Readonly<{
+  version: 2;
+  state: "pending-possession";
+  operationId: string;
+  recordedAtMs: number;
+  binding: Omit<SlotPreparationScope, "revision"> & { slotRevision: number };
+  grant: Readonly<{ routeClass: "browser-only"; expiresAt: string }>;
+  pin: Readonly<{ keyVersion: 1; keyFingerprint: string; publicKeySpkiDer: Uint8Array<ArrayBuffer> }>;
+}>;
+
 type SlotPreparationExpectation =
   Parameters<typeof planBrowserOnlySlotAuthorityTransition>[1]["expectedPrevious"];
 type SlotAuthorityRecord = NonNullable<ReturnType<typeof planBrowserOnlySlotAuthorityTransition>>["next"];
@@ -114,6 +147,7 @@ const BROWSER_ONLY_SLOT_PREPARATION_KEY = "device-admin-browser-slot-preparation
 const BROWSER_ONLY_SLOT_PREPARATION_MS = 120_000;
 
 const BROWSER_ONLY_APPROVAL_KEY = "device-admin-browser-approval:v1:auxiliary";
+const BROWSER_ONLY_INITIAL_ENROLLMENT_DRAFT_KEY = "device-admin-browser-initial-enrollment:v1:auxiliary";
 const BROWSER_ONLY_ATTEMPT_LIMIT = 5;
 const BROWSER_ONLY_ATTEMPT_WINDOW_MS = 60_000;
 
@@ -563,6 +597,129 @@ export class DeviceAdminDashboard {
   }
 
   /**
+   * Records the exact candidate displayed to the owner. Neither this internal
+   * action nor its pending draft asserts that the VM possesses the key.
+   */
+  async beginBrowserOnlyInitialEnrollment(
+    request: Request, policy: BrowserOnlyInitialEnrollmentPolicy | null,
+    publicKeySpkiDer: unknown, keyFingerprint: unknown,
+  ): Promise<InitialEnrollmentDisplay | null> {
+    if (!isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) || typeof keyFingerprint !== "string") return null;
+    try {
+      const transact = dashboardTransaction(this.storage);
+      const sessionStorageKey = await readSlotPreparationSessionKey(request, policy.slot.origin);
+      const session = sessionStorageKey && await this.readSession(request, false);
+      if (!transact || !sessionStorageKey || !session || session.userId !== policy.slot.ownerUserId) return null;
+      const spki = await validateCanonicalBrowserOnlyPublicKey(publicKeySpkiDer, keyFingerprint);
+      if (!spki) return null;
+      const issuedAtMs = Date.now();
+      const draft: InitialEnrollmentDraft = {
+        version: 1, state: "pending", purpose: "browser-only-initial-enrollment",
+        operationId: crypto.randomUUID(), issuedAtMs,
+        expiresAtMs: Math.min(issuedAtMs + BROWSER_ONLY_SLOT_PREPARATION_MS, session.expiresAt, Date.parse(policy.expiresAt)),
+        sessionStorageKey, credentialVersion: session.credentialVersion, ownerUserId: session.userId,
+        slotRevision: policy.slot.revision, keyFingerprint, publicKeySpkiDer: spki, pinExpiresAt: policy.expiresAt,
+      };
+      const snapshot = await this.initialEnrollmentSnapshot(request, policy, draft);
+      if (!snapshot) return null;
+      const stored = await transact(async tx => {
+        if (!(await this.currentInitialEnrollmentAuthority(tx, policy, draft))) return false;
+        const previous = await tx.get<unknown>(BROWSER_ONLY_INITIAL_ENROLLMENT_DRAFT_KEY);
+        if (previous !== undefined) {
+          const old = readInitialEnrollmentDraft(previous);
+          if (!old || old.state !== "pending" || old.ownerUserId !== draft.ownerUserId || old.expiresAtMs > issuedAtMs) return false;
+        }
+        if (!withinSlotWindow(Date.now(), issuedAtMs, draft.expiresAtMs)) return false;
+        await tx.put(BROWSER_ONLY_INITIAL_ENROLLMENT_DRAFT_KEY, draft);
+        return true;
+      });
+      return stored && withinSlotWindow(Date.now(), issuedAtMs, draft.expiresAtMs) ? {
+        operationId: draft.operationId, confirmationDigest: snapshot.initialDigest, expiresAtMs: draft.expiresAtMs,
+        scope: Object.freeze({ ...snapshot.display.scope, slotRevision: draft.slotRevision }),
+      } : null;
+    } catch { return null; }
+  }
+
+  /** Uses only a receipt freshly acknowledged in this call. No route calls this method. */
+  async confirmBrowserOnlyInitialEnrollment(
+    request: Request, policy: BrowserOnlyInitialEnrollmentPolicy | null,
+    operationId: unknown, confirmationDigest: unknown, password: unknown,
+  ): Promise<"recorded" | "denied" | "unconfirmed"> {
+    if (!isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ||
+        !isSlotOperationId(operationId) || typeof confirmationDigest !== "string" ||
+        !/^[0-9a-f]{64}$/u.test(confirmationDigest)) return "denied";
+    let attempted = false;
+    try {
+      const transact = dashboardTransaction(this.storage);
+      if (!transact || !(await readSlotPreparationSessionKey(request, policy.slot.origin))) return "denied";
+      const draft = readInitialEnrollmentDraft(await this.storage.get<unknown>(BROWSER_ONLY_INITIAL_ENROLLMENT_DRAFT_KEY));
+      if (!draft || draft.state !== "pending" || draft.operationId !== operationId) return "denied";
+      const snapshot = await this.initialEnrollmentSnapshot(request, policy, draft);
+      if (!snapshot || snapshot.initialDigest !== confirmationDigest ||
+          !(await new EdgeAccountStore(this.storage).hasNoBrowserOnlyGrantOrPin(policy.slot.registrationId))) return "denied";
+
+      if (!(await this.recordBrowserOnlyEnrollmentApproval(request, policy.slot, snapshot.intent,
+        snapshot.display.confirmationDigest, password))) return "denied";
+      const receiptObservedAtMs = Date.now();
+      if (!withinSlotWindow(receiptObservedAtMs, draft.issuedAtMs, draft.expiresAtMs)) return "denied";
+
+      const recordedAtMs = await transact(async tx => {
+        const live = readInitialEnrollmentDraft(await tx.get<unknown>(BROWSER_ONLY_INITIAL_ENROLLMENT_DRAFT_KEY));
+        if (!live || !sameInitialEnrollmentDraft(live, draft) || !(await this.currentInitialEnrollmentAuthority(tx, policy, live))) return null;
+        const receipt = await tx.get<unknown>(BROWSER_ONLY_APPROVAL_KEY);
+        if (!matchesInitialEnrollmentReceipt(receipt, live, snapshot.display, receiptObservedAtMs)) return null;
+        const now = Date.now();
+        if (!withinSlotWindow(now, receiptObservedAtMs, live.expiresAtMs)) return null;
+        const { ownerUserId, slotId, revision, registrationId, runtimeId, audience, purpose } = policy.slot;
+        const record: PendingBrowserOnlyEnrollment = {
+          version: 2, state: "pending-possession", operationId, recordedAtMs: now,
+          binding: { ownerUserId, slotId, slotRevision: revision, registrationId, runtimeId, audience, purpose },
+          grant: { routeClass: "browser-only", expiresAt: policy.expiresAt },
+          pin: { keyVersion: 1, keyFingerprint: live.keyFingerprint, publicKeySpkiDer: live.publicKeySpkiDer },
+        };
+        attempted = true;
+        await tx.put(pendingBrowserOnlyEnrollmentKey(registrationId), record);
+        await tx.put(BROWSER_ONLY_INITIAL_ENROLLMENT_DRAFT_KEY, { ...live, state: "consumed" } satisfies InitialEnrollmentDraft);
+        await tx.put(BROWSER_ONLY_APPROVAL_KEY, { ...receipt, consumedAtMs: now });
+        if (!withinSlotWindow(Date.now(), now, live.expiresAtMs)) throw new Error("Initial enrollment decision window ended");
+        return now;
+      });
+      if (recordedAtMs === null) return "denied";
+      return withinSlotWindow(Date.now(), recordedAtMs, draft.expiresAtMs) ? "recorded" : "unconfirmed";
+    } catch { return attempted ? "unconfirmed" : "denied"; }
+  }
+
+  private async currentInitialEnrollmentAuthority(
+    tx: AdminStorage, policy: BrowserOnlyInitialEnrollmentPolicy, draft: InitialEnrollmentDraft,
+  ): Promise<boolean> {
+    return isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) && draft.ownerUserId === policy.slot.ownerUserId &&
+      draft.slotRevision === policy.slot.revision && draft.pinExpiresAt === policy.expiresAt &&
+      await this.currentBrowserOnlyApprovalSession(tx, draft.sessionStorageKey, policy.slot,
+        draft.credentialVersion, draft.expiresAtMs) &&
+      await new EdgeAccountStore(tx).hasNoBrowserOnlyGrantOrPin(policy.slot.registrationId);
+  }
+
+  private async initialEnrollmentSnapshot(
+    request: Request, policy: BrowserOnlyInitialEnrollmentPolicy, draft: InitialEnrollmentDraft,
+  ): Promise<{ intent: BrowserOnlyConsentIntent; display: BrowserOnlyConsentDisplay; initialDigest: string } | null> {
+    if (draft.state !== "pending" || draft.ownerUserId !== policy.slot.ownerUserId ||
+        draft.slotRevision !== policy.slot.revision || draft.pinExpiresAt !== policy.expiresAt ||
+        !(await validateCanonicalBrowserOnlyPublicKey(draft.publicKeySpkiDer, draft.keyFingerprint))) return null;
+    const { ownerUserId, registrationId, runtimeId, slotId, purpose, audience } = policy.slot;
+    const intent: BrowserOnlyConsentIntent = {
+      operationId: draft.operationId, issuedAtMs: draft.issuedAtMs, expiresAtMs: draft.expiresAtMs,
+      proposal: { expectedKeyVersion: null, next: { version: 2, ownerUserId, registrationId, runtimeId,
+        auxiliaryInventoryId: slotId, purpose, audience, keyVersion: 1, keyFingerprint: draft.keyFingerprint,
+        expiresAt: draft.pinExpiresAt, publicKeySpkiDer: draft.publicKeySpkiDer } },
+    };
+    const snapshot = await this.browserOnlyEnrollmentSnapshot(request, policy.slot, intent);
+    if (!snapshot || snapshot.sessionStorageKey !== draft.sessionStorageKey ||
+        snapshot.credentialVersion !== draft.credentialVersion) return null;
+    const initialDigest = await hashHex(JSON.stringify([draft.purpose, snapshot.display.confirmationDigest]));
+    return { intent, display: snapshot.display, initialDigest };
+  }
+
+  /**
    * Records a short, non-activating owner decision only. No request handler
    * calls this method. A future consumer must independently compare the
    * receipt against its live proposal and consume it in the same transaction
@@ -739,6 +896,49 @@ async function reserveBrowserOnlyPasswordAttempt(tx: AdminStorage, key: string, 
   await tx.put(key, { attempts: fresh ? budget.attempts + 1 : 1,
     resetAt: fresh ? budget.resetAt : now + BROWSER_ONLY_ATTEMPT_WINDOW_MS });
   return true;
+}
+
+function exactInitialFields(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function readInitialEnrollmentDraft(value: unknown): InitialEnrollmentDraft | null {
+  if (!exactInitialFields(value, ["version", "state", "purpose", "operationId", "issuedAtMs", "expiresAtMs",
+    "sessionStorageKey", "credentialVersion", "ownerUserId", "slotRevision", "keyFingerprint", "publicKeySpkiDer", "pinExpiresAt"])) return null;
+  const draft = value as InitialEnrollmentDraft;
+  if (draft.version !== 1 || (draft.state !== "pending" && draft.state !== "consumed") ||
+      draft.purpose !== "browser-only-initial-enrollment" || !isSlotOperationId(draft.operationId) ||
+      !Number.isSafeInteger(draft.issuedAtMs) || draft.issuedAtMs > Date.now() ||
+      !Number.isSafeInteger(draft.expiresAtMs) || draft.expiresAtMs <= draft.issuedAtMs ||
+      draft.expiresAtMs - draft.issuedAtMs > BROWSER_ONLY_SLOT_PREPARATION_MS ||
+      typeof draft.sessionStorageKey !== "string" || typeof draft.credentialVersion !== "string" ||
+      typeof draft.ownerUserId !== "string" || !Number.isSafeInteger(draft.slotRevision) || draft.slotRevision < 1 ||
+      typeof draft.keyFingerprint !== "string" || !/^[0-9a-f]{64}$/u.test(draft.keyFingerprint) ||
+      !(draft.publicKeySpkiDer instanceof Uint8Array) || draft.publicKeySpkiDer.byteLength !== 44 ||
+      typeof draft.pinExpiresAt !== "string") return null;
+  return draft;
+}
+
+function sameExactInitialFields(value: unknown, expected: Record<string, unknown>): boolean {
+  return exactInitialFields(value, Object.keys(expected)) && Object.keys(expected).every(key => value[key] === expected[key]);
+}
+
+function sameInitialEnrollmentDraft(live: InitialEnrollmentDraft, previous: InitialEnrollmentDraft): boolean {
+  return sameExactInitialFields(live, { ...previous, publicKeySpkiDer: live.publicKeySpkiDer }) &&
+    live.publicKeySpkiDer.every((byte, index) => previous.publicKeySpkiDer[index] === byte);
+}
+
+function matchesInitialEnrollmentReceipt(
+  value: unknown, draft: InitialEnrollmentDraft, display: BrowserOnlyConsentDisplay, observedAtMs: number,
+): value is BrowserOnlyEnrollmentReceipt {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const { scope, approvedAtMs } = value as BrowserOnlyEnrollmentReceipt;
+  return withinSlotWindow(approvedAtMs, draft.issuedAtMs, draft.expiresAtMs) && approvedAtMs <= observedAtMs &&
+    sameExactInitialFields(scope, display.scope) &&
+    sameExactInitialFields(value, { version: 1, slotId: "auxiliary", configurationRevision: draft.slotRevision,
+      scope, confirmationDigest: display.confirmationDigest, sessionStorageKey: draft.sessionStorageKey,
+      credentialVersion: draft.credentialVersion, approvedAtMs, expiresAtMs: draft.expiresAtMs });
 }
 
 function slotPreparationKey(action: SlotAuthorityAction): string {

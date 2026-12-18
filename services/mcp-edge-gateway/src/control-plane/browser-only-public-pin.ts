@@ -68,6 +68,16 @@ async function canonicalEd25519Key(
   return observed === fingerprint ? canonical : null;
 }
 
+/** Shared validation only; the returned bytes confer no approval or grant. */
+export async function validateCanonicalBrowserOnlyPublicKey(
+  candidate: unknown, fingerprint: unknown,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const spki = copySpki(candidate);
+  if (!spki || !validFingerprint(fingerprint)) return null;
+  try { return await canonicalEd25519Key(spki, fingerprint); }
+  catch { return null; }
+}
+
 /**
  * Prepares canonical bytes and a comparison contract for permanent enrollment.
  * No approval, durable reservation, persistence or rotation is performed here.

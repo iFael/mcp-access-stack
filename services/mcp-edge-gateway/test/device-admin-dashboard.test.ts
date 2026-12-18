@@ -1155,6 +1155,157 @@ describe("structural slot authority through the existing owner panel", () => {
   });
 });
 
+
+type InitialEnrollmentOutcome = "recorded" | "denied" | "unconfirmed";
+type InitialEnrollmentDisplay = { operationId: string; confirmationDigest: string; expiresAtMs: number; scope: unknown };
+type InitialEnrollmentAPI = {
+  beginBrowserOnlyInitialEnrollment?: (
+    request: Request, policy: unknown, publicKeySpkiDer: unknown, keyFingerprint: unknown,
+  ) => Promise<InitialEnrollmentDisplay | null>;
+  confirmBrowserOnlyInitialEnrollment?: (
+    request: Request, policy: unknown, operationId: string, digest: string, password: string,
+  ) => Promise<InitialEnrollmentOutcome>;
+};
+
+function initialEnrollmentFixture(f: Awaited<ReturnType<typeof durableApprovalFixture>>) {
+  const candidate = f.intent.proposal.next;
+  const expiresAt = new Date(Date.now() + 600_000).toISOString();
+  const config = { ...f.env, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: expiresAt };
+  const readPolicy = (edgeRuntime as unknown as {
+    readBrowserOnlyInitialEnrollmentPolicy?: (values: Record<string, string>) => unknown;
+  }).readBrowserOnlyInitialEnrollmentPolicy;
+  const policy = readPolicy?.(config) ?? null;
+  const enrollment = f.dashboard as unknown as InitialEnrollmentAPI;
+  const enrollmentKey = "account:browser-only-enrollment:v2:" + f.setting.registrationId;
+  const draftKey = "device-admin-browser-initial-enrollment:v1:auxiliary";
+  return {
+    config, readPolicy, policy, enrollmentKey, draftKey, candidate, expiresAt,
+    begin: (binding = policy, request = ownerPost(f.cookie), fingerprint = candidate.keyFingerprint, spki: unknown = candidate.publicKeySpkiDer) =>
+      enrollment.beginBrowserOnlyInitialEnrollment?.(request, binding, spki, fingerprint) ?? Promise.resolve(null),
+    commit: (shown: InitialEnrollmentDisplay, binding = policy, request = ownerPost(f.cookie), password = ownerPassword) =>
+      enrollment.confirmBrowserOnlyInitialEnrollment?.(request, binding, shown.operationId,
+        shown.confirmationDigest, password) ?? Promise.resolve("denied"),
+  };
+}
+
+describe("initial auxiliary enrollment, pending possession and no admission", () => {
+  it("pairs an exact grant and public pin only after fresh confirmation of the correct existing owner", async () => {
+    const f = await durableApprovalFixture();
+    const e = initialEnrollmentFixture(f);
+    expect(e.readPolicy?.(f.env)).toBeNull();
+    expect(e.readPolicy?.({ ...e.config, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: "9999" })).toBeNull();
+    expect(await e.begin(null)).toBeNull();
+    expect(await e.begin(e.policy, ownerPost(f.cookie, "https://elsewhere.example"))).toBeNull();
+
+    const candidate = e.candidate.publicKeySpkiDer.slice();
+    const shown = await e.begin(e.policy, ownerPost(f.cookie), e.candidate.keyFingerprint, candidate);
+    if (!shown) throw new Error("expected server-bound initial intent");
+    candidate.fill(0);
+    expect(shown.scope).toMatchObject({ ownerUserId: f.setting.ownerUserId, registrationId: f.setting.registrationId,
+      runtimeId: f.setting.runtimeId, slotRevision: 7, keyVersion: 1, purpose: "browser-only",
+      keyFingerprint: e.candidate.keyFingerprint, expiresAt: e.expiresAt });
+    expect(await f.storage.get(e.enrollmentKey)).toBeUndefined();
+    expect(await e.commit({ ...shown, confirmationDigest: "0".repeat(64) })).toBe("denied");
+    expect(await e.commit(shown, e.policy, ownerPost(f.cookie), "incorrect fixture password")).toBe("denied");
+    expect(await f.storage.get(e.enrollmentKey)).toBeUndefined();
+    expect(await e.commit(shown)).toBe("recorded");
+    expect(await f.storage.get(e.enrollmentKey)).toMatchObject({
+      version: 2, state: "pending-possession", operationId: shown.operationId,
+      binding: { ownerUserId: f.setting.ownerUserId, slotId: "auxiliary", slotRevision: 7,
+        registrationId: f.setting.registrationId, runtimeId: f.setting.runtimeId,
+        audience: ownerOrigin + "/connector", purpose: "browser-only" },
+      grant: { routeClass: "browser-only", expiresAt: e.expiresAt },
+      pin: { keyVersion: 1, keyFingerprint: e.candidate.keyFingerprint, publicKeySpkiDer: e.candidate.publicKeySpkiDer },
+    });
+    expect(await f.storage.get(e.draftKey)).toMatchObject({ state: "consumed" });
+    expect(await f.storage.get(approvalKey)).toMatchObject({ consumedAtMs: expect.any(Number) });
+    expect(await e.commit(shown)).toBe("denied");
+    expect(await new EdgeAccountStore(f.storage).resolveActiveBrowserOnlyRegistration({
+      ownerScope: "owner", userId: f.setting.ownerUserId,
+    }, f.setting.registrationId)).toBeNull();
+    expect((await f.dashboard.handle(ownerPost(f.cookie, ownerOrigin, "same-origin",
+      url + "/browser-enrollment"))).status).toBe(404);
+  });
+
+  it("never overwrites bytes under an occupied, revoked, or malformed registration or slot", async () => {
+    const f = await durableApprovalFixture();
+    const e = initialEnrollmentFixture(f);
+    const wrongSpki = e.candidate.publicKeySpkiDer.slice();
+    wrongSpki[5] = (wrongSpki[5] ?? 0) ^ 1;
+    expect(await e.begin(e.policy, ownerPost(f.cookie), e.candidate.keyFingerprint, wrongSpki)).toBeNull();
+    expect(await e.begin(e.policy, ownerPost(f.cookie), "0".repeat(64))).toBeNull();
+    for (const key of [
+      "account:browser-only-registration:v1:" + f.setting.registrationId,
+      "account:browser-only-pin:v1:" + f.setting.registrationId,
+      e.enrollmentKey,
+    ]) {
+      await f.storage.put(key, null);
+      expect(await e.begin()).toBeNull();
+      expect(await f.storage.get(key)).toBeNull();
+      await f.storage.delete(key);
+    }
+    await f.storage.put(slotAuthorityKey, { ...f.slotAuthority, state: "revoked", revision: 8 });
+    expect(await e.begin()).toBeNull();
+    expect(await f.storage.get(e.enrollmentKey)).toBeUndefined();
+  });
+
+  it("rechecks the current slot revision and raw absence after receipt persistence, and allows one concurrent winner", async () => {
+    const revoked = await durableApprovalFixture();
+    const r = initialEnrollmentFixture(revoked);
+    const first = await r.begin();
+    if (!first) throw new Error("expected bound enrollment draft");
+    const final = revoked.storage.transactionsStarted + 3;
+    revoked.storage.beforeTransaction = sequence => {
+      if (sequence === final) return revoked.storage.put(slotAuthorityKey, { ...revoked.slotAuthority, revision: 8, state: "revoked" });
+    };
+    expect(await r.commit(first)).toBe("denied");
+    expect(await revoked.storage.get(r.enrollmentKey)).toBeUndefined();
+    expect(await revoked.storage.get(approvalKey)).toMatchObject({ configurationRevision: 7 });
+
+    const f = await durableApprovalFixture();
+    const e = initialEnrollmentFixture(f);
+    const shown = await e.begin();
+    if (!shown) throw new Error("expected bound enrollment draft");
+    const [one, two] = await Promise.all([e.commit(shown), e.commit(shown)]);
+    expect([one, two].sort()).toEqual(["denied", "recorded"]);
+    expect(await f.storage.get(e.enrollmentKey)).toMatchObject({ state: "pending-possession" });
+  });
+
+  it("disallows reusing a receipt observed too late or minted outside the same invocation", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const f = await durableApprovalFixture();
+      const e = initialEnrollmentFixture(f);
+      const shown = await e.begin();
+      if (!shown) throw new Error("expected bound enrollment draft");
+      f.storage.beforeReceiptCommit = () => jest.setSystemTime(shown.expiresAtMs);
+      expect(await e.commit(shown)).toBe("denied");
+      expect(await f.storage.get(approvalKey)).toMatchObject({ configurationRevision: 7 });
+      expect(await f.storage.get(e.enrollmentKey)).toBeUndefined();
+      expect(await e.commit(shown)).toBe("denied");
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("keeps a lost final acknowledgement unconfirmed and does not replay or activate the pair", async () => {
+    const f = await durableApprovalFixture();
+    const e = initialEnrollmentFixture(f);
+    const shown = await e.begin();
+    if (!shown) throw new Error("expected bound enrollment draft");
+    const transact = f.storage.transaction.bind(f.storage);
+    jest.spyOn(f.storage, "transaction").mockImplementation(async action => {
+      const result = await transact(action);
+      if (await f.storage.get(e.enrollmentKey)) throw new Error("fixture lost final acknowledgement");
+      return result;
+    });
+    expect(await e.commit(shown)).toBe("unconfirmed");
+    expect(await f.storage.get(e.enrollmentKey)).toMatchObject({ state: "pending-possession" });
+    expect(await e.commit(shown)).toBe("denied");
+    await expect(new EdgeAccountStore(f.storage).resolveActiveBrowserOnlyPin({
+      ownerScope: "owner", userId: f.setting.ownerUserId,
+    }, f.setting.registrationId)).resolves.toBeNull();
+  });
+});
+
 describe("internal browser-only owner step-up, without a live route", () => {
   it("shows the exact purpose and public pin scope, and checks the current password without writing a grant", async () => {
     const { dashboard, login, passwordChecks, values } = fixture();

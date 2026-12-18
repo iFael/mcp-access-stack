@@ -772,13 +772,14 @@ export class EdgeAccountStore {
 
   /** On first structural preparation, mere presence (even corrupt/expired)
    * blocks bootstrap. This read must use the same transaction as the proposal.
-   * There is currently no durable v2 grant/pin writer.
+   * Presence of the paired v2 envelope also blocks initial enrollment.
    */
   async hasNoBrowserOnlyGrantOrPin(registrationId: string): Promise<boolean> {
     if (registrationId.length !== 40 ||
         !/^brg_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(registrationId)) return false;
     return await this.storage.get<unknown>(browserOnlyRegistrationKey(registrationId)) === undefined &&
-      await this.storage.get<unknown>(browserOnlyPinKey(registrationId)) === undefined;
+      await this.storage.get<unknown>(browserOnlyPinKey(registrationId)) === undefined &&
+      await this.storage.get<unknown>(pendingBrowserOnlyEnrollmentKey(registrationId)) === undefined;
   }
 
   /** Preserve the tombstone. There is intentionally no enrollment method. */
@@ -1336,6 +1337,11 @@ function readBrowserOnlyRegistration(
 
 function browserOnlyRegistrationKey(registrationId: string): string {
   return `account:browser-only-registration:v1:${registrationId}`;
+}
+
+/** This versioned key stores only a pending pair, never v1 runtime authority. */
+export function pendingBrowserOnlyEnrollmentKey(registrationId: string): string {
+  return `account:browser-only-enrollment:v2:${registrationId}`;
 }
 
 function browserOnlyPinKey(registrationId: string): string {
