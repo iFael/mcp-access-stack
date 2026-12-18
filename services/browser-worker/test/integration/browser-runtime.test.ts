@@ -1,10 +1,13 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import type { Frame } from "playwright";
 import type { BrowserTab } from "@vs-code-gpt/shared";
 import { BrowserRuntime } from "../../services/browser-runtime.js";
+import { BrowserWorkerApplication } from "../../controllers/browser-worker-application.js";
 import { BrowserOperationTelemetry } from "../../infrastructure/browser-operation-telemetry.js";
 import { DirectPlaywrightDriver } from "../../drivers/direct/direct-playwright-driver.js";
 import { createBrowserSession } from "../../domain/browser-session-model.js";
@@ -95,7 +98,7 @@ describe("BrowserRuntime passive VM2 tabs", () => {
       // method, before instrumentation and with a disconnected fake driver.
       for (const task of assignments) await runtime.tabs({ taskId: task.taskId }, { ownerScope: task.owner });
     }
-    return { store, runtime, fake, binding, context: { ownerScope: scope, signal: new AbortController().signal } };
+    return { config, store, runtime, fake, binding, context: { ownerScope: scope, signal: new AbortController().signal } };
   }
 
   it("reads only native refs of the exact already registered owner/profile/task with no driver, recovery or checkpoint", async () => {
@@ -176,6 +179,99 @@ describe("BrowserRuntime passive VM2 tabs", () => {
       expect(fake.connectCount).toBe(0);
     } finally {
       clock.mockRestore();
+      await runtime.shutdown();
+    }
+  });
+
+  it("binds a private passive client in the Worker application only to its local capability and exact runtime scope", async () => {
+    const { config, runtime, binding } = await prepare();
+    const read = jest.spyOn(runtime, "readPassiveBrowserOnlyTabRefs");
+    const ordinaryTabs = jest.spyOn(runtime, "tabs");
+    try {
+      const clientIdentity = Object.freeze({});
+      const otherIdentity = Object.freeze({});
+      const revocation = new AbortController();
+      const call = new AbortController();
+      const option = { clientIdentity, binding: { ...binding }, revocationSignal: revocation.signal };
+      const application = new BrowserWorkerApplication(config, runtime, undefined, option);
+      const defaultOff = new BrowserWorkerApplication(config, runtime);
+      const notLoopback = new BrowserWorkerApplication({ ...config, host: "0.0.0.0" }, runtime, undefined, option);
+      const invalidScope = new BrowserWorkerApplication(config, runtime, undefined, {
+        ...option, binding: { ...binding, ownerScope: "legacy-local" },
+      });
+      const localClient = { listTabs: (signal: AbortSignal) => application.readBrowserOnlyLocalTabRefs(clientIdentity, signal) };
+      expect(defaultOff.readBrowserOnlyLocalTabRefs(clientIdentity, call.signal)).toBeNull();
+      expect(notLoopback.readBrowserOnlyLocalTabRefs(clientIdentity, call.signal)).toBeNull();
+      expect(invalidScope.readBrowserOnlyLocalTabRefs(clientIdentity, call.signal)).toBeNull();
+      expect(application.readBrowserOnlyLocalTabRefs(otherIdentity, call.signal)).toBeNull();
+      expect(read).not.toHaveBeenCalled();
+
+      // An object initially supplied by the trusted composer must not rewrite
+      // the authority captured by a Worker application that was already made.
+      option.binding.ownerScope = foreignOwner;
+      option.binding.sessionId = "12000000-2000-4000-8000-000000000099";
+      option.binding.taskId = foreignTaskId;
+      expect(localClient.listTabs(call.signal)).toEqual([tabId]);
+      expect(read).toHaveBeenCalledTimes(1);
+
+      const wrongTask = new BrowserWorkerApplication(config, runtime, undefined, {
+        clientIdentity, revocationSignal: revocation.signal, binding: { ...binding, taskId: sameOwnerOtherTaskId },
+      });
+      const wrongSession = new BrowserWorkerApplication(config, runtime, undefined, {
+        clientIdentity, revocationSignal: revocation.signal, binding: { ...binding, sessionId: option.binding.sessionId },
+      });
+      expect(wrongTask.readBrowserOnlyLocalTabRefs(clientIdentity, call.signal)).toBeNull();
+      expect(wrongSession.readBrowserOnlyLocalTabRefs(clientIdentity, call.signal)).toBeNull();
+      expect(read).toHaveBeenCalledTimes(1);
+      call.abort();
+      expect(localClient.listTabs(call.signal)).toBeNull();
+      const newCall = new AbortController();
+      expect(localClient.listTabs(newCall.signal)).toEqual([tabId]);
+      revocation.abort();
+      expect(localClient.listTabs(newCall.signal)).toBeNull();
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(ordinaryTabs).not.toHaveBeenCalled();
+    } finally {
+      ordinaryTabs.mockRestore();
+      read.mockRestore();
+      await runtime.shutdown();
+    }
+  });
+
+  it("keeps the passive action unreachable through HTTP, including with the existing Worker bearer", async () => {
+    const { config, runtime, binding } = await prepare();
+    const identity = Object.freeze({});
+    const revocationSignal = new AbortController().signal;
+    const application = new BrowserWorkerApplication(config, runtime, undefined, {
+      clientIdentity: identity, binding, revocationSignal,
+    });
+    const read = jest.spyOn(runtime, "readPassiveBrowserOnlyTabRefs");
+    const ordinaryTabs = jest.spyOn(runtime, "tabs");
+    try {
+      for (const [filename, status] of [["/internal/browser-only/tabs", 404], ["/operations", 400]] as const) {
+        // These HTTP objects exist only in-process; the socket never binds or connects.
+        const peer = new Socket();
+        try {
+          const request = new IncomingMessage(peer);
+          request.method = "POST";
+          request.url = filename;
+          request.headers.authorization = "Bearer " + config.token;
+          request.headers["x-mcp-owner-scope"] = ownerScope;
+          request.push(Buffer.from(JSON.stringify({ operation: "browserOnlyPassiveTabs", input: {
+            ownerScope, taskId: exactTaskId, sessionId: binding.sessionId,
+          } })));
+          request.push(null);
+          const response = new ServerResponse(request);
+          jest.spyOn(response, "end").mockImplementation(() => response);
+          await application.handle(request, response);
+          expect(response.statusCode).toBe(status);
+        } finally { peer.destroy(); }
+      }
+      expect(read).not.toHaveBeenCalled();
+      expect(ordinaryTabs).not.toHaveBeenCalled();
+    } finally {
+      ordinaryTabs.mockRestore();
+      read.mockRestore();
       await runtime.shutdown();
     }
   });

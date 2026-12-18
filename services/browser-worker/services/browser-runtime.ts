@@ -194,7 +194,7 @@ interface BrowserEngineSelection {
   policyReason: string;
 }
 
-type BrowserOnlyPassiveTabBinding = Readonly<{ ownerScope: string; sessionId: string; taskId: string }>;
+export type BrowserOnlyPassiveTabBinding = Readonly<{ ownerScope: string; sessionId: string; taskId: string }>;
 const BROWSER_ONLY_OPAQUE_REF = /^[A-Za-z0-9_-]{1,128}(?![\s\S])/u;
 const BROWSER_ONLY_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
@@ -617,6 +617,20 @@ export class BrowserRuntime implements BrowserExecutor {
     const result = await this.driver.viewport(input);
     await this.checkpoint();
     return result;
+  }
+
+  /** Local composition only: do not produce a reader for any other bound
+   * owner, persistent browser session or task. The read still revalidates it. */
+  createBrowserOnlyPassiveTabReader(
+    expected: BrowserOnlyPassiveTabBinding,
+  ): ((signal: AbortSignal) => readonly string[] | null) | null {
+    const binding = this.browserOnlyPassiveTabs;
+    const canonical = copyBrowserOnlyPassiveTabBinding(expected);
+    if (!binding || !canonical || this.shutdownRequested || this.session.sessionId !== binding.sessionId ||
+        this.session.mode !== "interactive" || this.config.profileMode !== "persistent" ||
+        canonical.ownerScope !== binding.ownerScope || canonical.sessionId !== binding.sessionId ||
+        canonical.taskId !== binding.taskId) return null;
+    return signal => this.readPassiveBrowserOnlyTabRefs({ ownerScope: binding.ownerScope, signal });
   }
 
   /** Internal, discovery-only snapshot of registered refs. This authorizes
