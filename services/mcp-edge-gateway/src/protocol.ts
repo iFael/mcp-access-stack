@@ -86,6 +86,24 @@ export function resolveConnectorProtocol(url: URL): typeof EDGE_PROTOCOL_VERSION
     : null;
 }
 
+/** Classifies only the requested ingress, never an authenticated peer role.
+ * The auxiliary shape deliberately has no path into legacy bearer auth. */
+export function classifyConnectorIngress(request: Request, url: URL): "legacy-primary" | "browser-only" | "invalid" {
+  const requestedRole = request.headers.get("x-mcp-connector-role");
+  if (url.searchParams.has("role")) return "invalid"; // The role is never a query parameter.
+  if (requestedRole === null) return "legacy-primary";
+  return requestedRole === "browser-only" && request.method === "GET" &&
+    request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
+    !request.headers.has("authorization") && resolveConnectorProtocol(url) !== null
+    ? "browser-only" : "invalid";
+}
+
+/** Until auxiliary admission exists, both valid and invalid auxiliary ingress
+ * fail closed without verification, credential reads or socket creation. */
+export function browserOnlyConnectorUnavailable(): Response {
+  return jsonResponse({ error: "connector_unavailable" }, 403);
+}
+
 export function collectAllowedResponseHeaders(
   headers: Record<string, string> | undefined,
 ): Headers {
@@ -158,7 +176,7 @@ export async function decideConnectorAdmission(input: ConnectorAdmissionInput): 
   return {
     kind: "denied",
     reason: verifiedScope ? "browser-only-disabled" : "browser-only-proof-unavailable",
-    response: jsonResponse({ error: "connector_unavailable" }, 403),
+    response: browserOnlyConnectorUnavailable(),
   };
 }
 

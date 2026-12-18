@@ -1564,6 +1564,80 @@ describe("McpSession local workspace diagnostics", () => {
     await expect(call(primaryWorkspaceId)).resolves.toBeNull();
     expect(relay).not.toHaveBeenCalled();
   });
+
+  it("sends only a new read to the recovered companion, without replaying the stale workspace requests", async () => {
+    const { EdgeAccountStore } = await import("../src/control-plane/account-store.js");
+    const storage = new MemoryStorage();
+    const accounts = new EdgeAccountStore(storage);
+    const user = await accounts.createSingleUserIdentity("Recovery fixture", { id: USER_ID });
+    const device = await accounts.registerDevice(user.id, { displayName: "Recovery fixture", platform: "windows" });
+    const repository = await accounts.createRepository(user.id, "recovery-fixture", ["https://github.com/qa-fixture/recovery-fixture.git"]);
+    const workspaceId = "fixture-recovery-workspace";
+    await accounts.upsertMaterialization(user.id, device.id, {
+      repositoryId: repository.id, workspaceId, path: "C:/recovery-fixture", platform: "windows",
+    });
+
+    const owner = { subject: "user:fixture", scopes: ["workspaces:read"], ownerScope: "owner", userId: user.id };
+    const companion = { role: "companion", protocolVersion: 1, userId: user.id,
+      deviceId: device.id, platform: "windows", workspaces: [{ workspaceId }] };
+    const fakeSocket = (attachment: object) => ({
+      readyState: WebSocket.OPEN, deserializeAttachment: () => attachment, send: jest.fn((_raw: string): void => undefined),
+    });
+    const stale = fakeSocket({ ...companion, ready: false });
+    const foreign = fakeSocket({ ...companion, ready: true, userId: "usr_" + NEW_EPOCH, deviceId: DEVICE_ID });
+    const primary = fakeSocket({ role: "connector", protocolVersion: 3, ready: true });
+    const auxiliary = fakeSocket({ role: "browser-only", protocolVersion: 3, ready: true });
+    const sockets = [stale, foreign, primary, auxiliary];
+    const session = await createSession(storage, sockets);
+    const router = session as unknown as {
+      ctx: { waitUntil(task: Promise<unknown>): void };
+      primaryWorkspaceIds: Set<string>;
+      tryRelayCompanionMcpRequest(request: Request, body: unknown, principal: unknown): Promise<Response | null>;
+      relayAuthenticatedRequestTo(...args: unknown[]): Promise<Response>;
+    };
+    const deferred: Promise<unknown>[] = [];
+    router.ctx.waitUntil = (task) => { deferred.push(task); };
+    router.primaryWorkspaceIds = new Set(["fixture-primary-workspace"]);
+    const relay = jest.spyOn(router, "relayAuthenticatedRequestTo");
+    const sentinelPath = "recovery-sentinel.txt";
+    const marker = "fixture-only recovery read";
+    const call = (tool: string, argument: object, id: number) => router.tryRelayCompanionMcpRequest(
+      new Request("https://edge.example/mcp", { method: "POST" }), toolCall(tool, { workspaceId, ...argument }, id), owner,
+    );
+
+    for (const denied of [
+      await call("read_file", { path: sentinelPath }, 51),
+      await call("run_command", { command: "fixture-never-executed" }, 52),
+    ]) {
+      expect(await errorText(denied)).toMatch(/^AGENT_UNAVAILABLE:.*was not dispatched\.$/u);
+    }
+    expect(relay).not.toHaveBeenCalled();
+
+    const recovered = fakeSocket({ ...companion, ready: true });
+    recovered.send.mockImplementation((raw) => {
+      const frame = JSON.parse(raw);
+      if (frame.type !== "http-request") return;
+      const rpc = JSON.parse(frame.body);
+      queueMicrotask(() => session.webSocketMessage(recovered as never, JSON.stringify({
+        type: "http-response", protocolVersion: 1, requestId: frame.requestId, status: 200,
+        body: JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: marker }] } }),
+      })));
+    });
+    sockets.push(recovered);
+    const read = await call("read_file", { path: sentinelPath }, 53);
+    expect(await read?.json()).toMatchObject({ id: 53, result: { content: [{ type: "text", text: marker }] } });
+    await Promise.all(deferred);
+
+    expect(relay).toHaveBeenCalledTimes(1);
+    expect(relay.mock.calls[0]?.[3]).toBe(recovered);
+    expect(recovered.send).toHaveBeenCalledTimes(1);
+    const sent = JSON.parse(recovered.send.mock.calls[0]![0]);
+    expect(sent).toMatchObject({ type: "http-request", protocolVersion: 1 });
+    expect(JSON.parse(sent.body)).toMatchObject({
+      id: 53, params: { name: "read_file", arguments: { workspaceId, path: sentinelPath } },
+    });
+    for (const other of [stale, foreign, primary, auxiliary]) expect(other.send).not.toHaveBeenCalled();
+  });
 });
 
 describe("McpSession Browser runtime routing", () => {

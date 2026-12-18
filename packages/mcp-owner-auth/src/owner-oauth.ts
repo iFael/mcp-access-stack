@@ -65,6 +65,40 @@ type OwnerCredentialMaterial = {
 const OWNER_CREDENTIAL_MATERIAL_KEY = "owner:credential-material:v1";
 const OWNER_USER_ID_KEY = "owner:user-id:v1";
 
+// The browser-only approval transaction must not inherit locate-or-repin
+// behavior, the environment-secret fallback, or the legacy "initial" epoch.
+async function readPinnedVersionedOwnerCredential(
+  storage: Pick<OwnerOAuthStorage, "get">, userId: string,
+): Promise<VersionedOwnerCredential | null> {
+  if (userId.length !== 40 ||
+      !/^usr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(userId) ||
+      await storage.get<unknown>(OWNER_USER_ID_KEY) !== userId) return null;
+  const material = await storage.get<unknown>(OWNER_CREDENTIAL_MATERIAL_KEY);
+  if (!isOwnerCredentialMaterial(material) || typeof material.credentialVersion !== "string" ||
+      material.credentialVersion.length !== 36 ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(material.credentialVersion)) return null;
+  return { ...material, credentialVersion: material.credentialVersion };
+}
+
+type VersionedOwnerCredential = OwnerCredentialMaterial & { credentialVersion: string };
+
+/** Internal, get-only lookup. Nothing beyond the public credential epoch is returned. */
+export async function readPinnedOwnerCredentialVersion(
+  storage: Pick<OwnerOAuthStorage, "get">, userId: string,
+): Promise<string | null> {
+  return (await readPinnedVersionedOwnerCredential(storage, userId))?.credentialVersion ?? null;
+}
+
+/** Verifies against exactly the versioned material already pinned in storage. */
+export async function verifyPinnedOwnerPassword(
+  storage: Pick<OwnerOAuthStorage, "get">, userId: string, version: string, password: string,
+): Promise<boolean> {
+  if (password.length === 0 || password.length > 2048) return false;
+  const material = await readPinnedVersionedOwnerCredential(storage, userId);
+  return material !== null && material.credentialVersion === version &&
+    constantTimeBase64UrlEquals(await sha256Base64Url(password), material.ownerVerifierHash);
+}
+
 type OwnerAccessClaims = {
   iss: string;
   aud: string;
