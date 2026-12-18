@@ -241,6 +241,29 @@ describe("the autonomous MCP update on the execution node", () => {
     expect(env.progress.at(-1)!.steps.slice(-3).every(step => step.state === "skipped")).toBe(true);
   });
 
+  it("preserves the prerelease prefix of a valid Oracle-only tag", async () => {
+    const env = world();
+    env.state.active = "1.1.0-beta.7-oracle.8";
+    const updates = runner(env.port);
+    const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(done).toMatchObject({ status: "succeeded", data: { tag: "v1.1.0-beta.7-oracle.9" } });
+    expect(env.dispatched.find(call => call.workflow === "oracle-linux-only-distribution.yml"))
+      .toMatchObject({ tag: "v1.1.0-beta.7-oracle.9", ciRunId: 4242 });
+    expect(env.requests).toHaveLength(0);
+  });
+
+  it("rejects Oracle tags outside the shared release contract before any effect", async () => {
+    for (const active of ["1.1.0-oracle.0", "1.1.0-companion.1-oracle.8", "1.1.0-oracle.1-oracle.8",
+      `1.1.0-${"a".repeat(64)}-oracle.8`]) {
+      const env = world();
+      env.state.active = active;
+      const updates = runner(env.port);
+      const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+      expect(done).toMatchObject({ status: "failed", step: "precheck", error: { code: "UNEXPECTED_ACTIVE_RELEASE" } });
+      expect(env.dispatched).toHaveLength(0);
+    }
+  });
+
   it("fails closed before dispatch if Oracle's source CI is missing or MAIN is already active", async () => {
     for (const overrides of [{ ciRun: async () => null }, { tagCommit: async () => MAIN }]) {
       const env = world(overrides);

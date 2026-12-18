@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { AppError } from "@vs-code-gpt/shared";
+import { AppError, isOracleOnlyReleaseTag } from "@vs-code-gpt/shared";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import type { CompanionUpdateRequest, CompanionUpdateStatus } from "./companion-update-runner.js";
@@ -205,11 +205,10 @@ const SHA = /^[0-9a-f]{40}$/u;
 const PLAN_ID = /^plan_[0-9a-f-]{36}$/u;
 const UPDATE_FILE = /^upd_[0-9a-f-]{36}\.json$/u;
 const CONNECTOR_RELEASE = /^(\d+)\.(\d+)\.(\d+)-beta\.(\d+)-connector\.(\d+)$/u;
-const ORACLE_RELEASE = /^(\d+)\.(\d+)\.(\d+)-oracle\.(\d+)$/u;
 const WINDOWS_STEPS = ["companion_release", "windows_prepare", "windows_promote"] as const;
 
 function topology(release: string | null | undefined): "oracle" | "connector" {
-  if (release && ORACLE_RELEASE.test(release)) return "oracle";
+  if (release && isOracleOnlyReleaseTag(`v${release}`)) return "oracle";
   if (release && CONNECTOR_RELEASE.test(release)) return "connector";
   throw new StopUpdate("UNEXPECTED_ACTIVE_RELEASE", `The active release ${release ?? "(none)"} has an unsupported topology.`);
 }
@@ -863,7 +862,7 @@ export class McpUpdateRunner {
             ? "Catálogo alterado. Atualize as ferramentas no ChatGPT e verifique a descoberta real."
             : undefined;
       return {
-        text: record.data.activeBefore && ORACLE_RELEASE.test(record.data.activeBefore)
+        text: record.data.activeBefore && isOracleOnlyReleaseTag(`v${record.data.activeBefore}`)
           ? step === "connector_tag" ? "Tag Oracle-only"
             : step === "connector_release" ? "Build e release Oracle-only" : STEP_TEXT[step]
           : STEP_TEXT[step],
@@ -975,15 +974,20 @@ export async function nextFreeConnectorTag(
 export async function nextFreeOracleTag(
   active: string, mainSha: string, tagCommit: (tag: string) => Promise<string | null>,
 ): Promise<string> {
-  const match = ORACLE_RELEASE.exec(active);
-  if (!match || !SHA.test(mainSha)) throw new StopUpdate("TAG_INPUT_INVALID", "Invalid Oracle release identity.");
+  if (!isOracleOnlyReleaseTag(`v${active}`) || !SHA.test(mainSha)) {
+    throw new StopUpdate("TAG_INPUT_INVALID", "Invalid Oracle release identity.");
+  }
+  const suffix = active.lastIndexOf("-oracle.") + "-oracle.".length;
+  const prefix = active.slice(0, suffix);
+  const baseNumber = Number(active.slice(suffix));
   const activeCommit = await tagCommit(`v${active}`);
   if (activeCommit !== null && !SHA.test(activeCommit)) throw new StopUpdate("TAG_REF_INVALID", "GitHub returned an unverified tag ref.");
   if (activeCommit === mainSha) throw new StopUpdate("MAIN_ALREADY_TAGGED", "This MAIN is already the active Oracle release.");
   for (let attempt = 1; attempt <= 32; attempt += 1) {
-    const number = Number(match[4]) + attempt;
+    const number = baseNumber + attempt;
     if (!Number.isSafeInteger(number)) break;
-    const tag = `v${match[1]}.${match[2]}.${match[3]}-oracle.${number}`;
+    const tag = `v${prefix}${number}`;
+    if (!isOracleOnlyReleaseTag(tag)) break;
     const commit = await tagCommit(tag);
     if (commit === null) return tag;
     if (!SHA.test(commit)) throw new StopUpdate("TAG_REF_INVALID", "GitHub returned an unverified tag ref.");
