@@ -227,7 +227,15 @@ const ownerOrigin = "https://edge.example";
 
 type ReceiptPolicy = { readonly origin: string; readonly audience: string; readonly revision: number };
 type SlotPreparationDisplay = { operationId: string; confirmationDigest: string; expiresAtMs: number };
+type StructuralOutcome = "approved" | "revoked" | "denied" | "unconfirmed";
 type ReceiptAPI = {
+  readBrowserOnlySlotAuthorityDisposition?: (request: Request, origin: string, action: "approve" | "revoke",
+    operationId: string) => Promise<unknown>;
+  beginBrowserOnlySlotAuthorityRevocation?: (request: Request, origin: string) => Promise<SlotPreparationDisplay | null>;
+  confirmBrowserOnlySlotAuthority?: (request: Request, policy: ReceiptPolicy | null,
+    operationId: string, confirmationDigest: string, password: string) => Promise<StructuralOutcome>;
+  confirmBrowserOnlySlotAuthorityRevocation?: (request: Request, origin: string,
+    operationId: string, confirmationDigest: string, password: string) => Promise<StructuralOutcome>;
   beginBrowserOnlySlotAuthorityPreparation?: (request: Request, policy: ReceiptPolicy | null) => Promise<SlotPreparationDisplay | null>;
   confirmBrowserOnlySlotAuthorityPreparation?: (request: Request, policy: ReceiptPolicy | null,
     operationId: string, confirmationDigest: string, password: string) => Promise<boolean>;
@@ -257,13 +265,21 @@ class ReceiptMemoryStorage {
   sealCommits = 0;
   beforeSealCommit: (() => void) | undefined;
   afterSealCommit: (() => void) | undefined;
+  beforeAuthorityCommit: (() => void) | undefined;
+  afterAuthorityCommit: (() => void) | undefined;
+  afterStagedPut: ((key: string, value: unknown) => void) | undefined;
   async get<T>(key: string): Promise<T | undefined> { return structuredClone(this.values.get(key)) as T | undefined; }
-  async put<T>(key: string, value: T): Promise<void> { this.values.set(key, structuredClone(value)); }
+  async put<T>(key: string, value: T): Promise<void> {
+    const copy = structuredClone(value);
+    this.values.set(key, copy);
+    this.afterStagedPut?.(key, copy);
+  }
   async delete(key: string): Promise<boolean> { return this.values.delete(key); }
   transaction<T>(action: (tx: ReceiptMemoryStorage) => Promise<T>): Promise<T> {
     const pending = this.tail.then(async () => {
       await this.beforeTransaction?.(++this.transactionsStarted);
       const staged = new ReceiptMemoryStorage();
+      staged.afterStagedPut = this.afterStagedPut;
       for (const [key, value] of this.values) staged.values.set(key, structuredClone(value));
       const result = await action(staged);
       if (JSON.stringify(staged.values.get(approvalKey)) !== JSON.stringify(this.values.get(approvalKey))) {
@@ -274,8 +290,11 @@ class ReceiptMemoryStorage {
         JSON.stringify(next) !== JSON.stringify(this.values.get(preparationKey));
       const newlySealed = next?.state === "sealed" &&
         JSON.stringify(next) !== JSON.stringify(this.values.get(preparationKey));
+      const authorityChanged = JSON.stringify(staged.values.get(slotAuthorityKey)) !==
+        JSON.stringify(this.values.get(slotAuthorityKey));
       if (newlyPrepared) this.beforePreparationCommit?.();
       if (newlySealed) this.beforeSealCommit?.();
+      if (authorityChanged) this.beforeAuthorityCommit?.();
       this.values.clear();
       for (const [key, value] of staged.values) this.values.set(key, value);
       if (newlyPrepared) this.afterPreparationCommit?.();
@@ -283,6 +302,7 @@ class ReceiptMemoryStorage {
         this.sealCommits++;
         this.afterSealCommit?.();
       }
+      if (authorityChanged) this.afterAuthorityCommit?.();
       return result;
     });
     this.tail = pending.catch(() => undefined);
@@ -340,6 +360,21 @@ async function durableApprovalFixture(versioned = true) {
     confirmSlot: (shown: SlotPreparationDisplay, supplied = shown, binding = policy) =>
       dashboard.confirmBrowserOnlySlotAuthorityPreparation?.(ownerPost(cookie), binding, supplied.operationId,
         supplied.confirmationDigest, ownerPassword) ?? Promise.resolve(false),
+    beginRevocation: () => dashboard.beginBrowserOnlySlotAuthorityRevocation?.(ownerPost(cookie), ownerOrigin) ?? Promise.resolve(null),
+    commitSlot: (shown: SlotPreparationDisplay, binding = policy) =>
+      dashboard.confirmBrowserOnlySlotAuthority?.(ownerPost(cookie), binding, shown.operationId,
+        shown.confirmationDigest, ownerPassword) ?? Promise.resolve("denied"),
+    commitRevocation: (shown: SlotPreparationDisplay) =>
+      dashboard.confirmBrowserOnlySlotAuthorityRevocation?.(ownerPost(cookie), ownerOrigin,
+        shown.operationId, shown.confirmationDigest, ownerPassword) ?? Promise.resolve("denied"),
+    disposition: (operationId: string, action: "approve" | "revoke" = "approve") =>
+      dashboard.readBrowserOnlySlotAuthorityDisposition?.(new Request(url, {
+        headers: { cookie, "sec-fetch-site": "same-origin" },
+      }), ownerOrigin, action, operationId) ?? Promise.resolve(null),
+    beforeStructuralTransaction: (action: () => void | Promise<void>) => {
+      const finalStart = storage.transactionsStarted + 4;
+      storage.beforeTransaction = sequence => { if (sequence === finalStart) return action(); };
+    },
     beforeFinalTransaction: (action: () => void | Promise<void>) => {
       const finalStart = storage.transactionsStarted + 2;
       storage.beforeTransaction = sequence => { if (sequence === finalStart) return action(); };
@@ -748,6 +783,175 @@ describe("explicit structural slot preparation, no authority or grant writes", (
       expect(lost.storage.sealCommits).toBe(0);
       expect(await lost.storage.get(slotAuthorityKey)).toBeUndefined();
       expect(await lost.display()).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe("internal structural authority only, no grant, pin, lease or route", () => {
+  it("writes only structural authority from the same live confirmation, not from a sealed readback", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const consent = await f.beginSlot();
+    expect(consent).toMatchObject({ action: "approve" });
+    expect(await f.commitSlot(consent!)).toBe("approved");
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(f.slotAuthority);
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "consumed" });
+    expect(await f.commitSlot(consent!)).toBe("denied");
+    expect([...f.storage.values.keys()].filter(key => key.startsWith("account:browser-only-")))
+      .toEqual([slotAuthorityKey]);
+    expect(await f.storage.get(approvalKey)).toBeUndefined();
+    expect((await f.dashboard.handle(ownerPost(f.cookie, ownerOrigin, "same-origin", url + "/browser-slot"))).status).toBe(404);
+
+    const readback = await durableApprovalFixture();
+    await readback.storage.delete(slotAuthorityKey);
+    const staged = await readback.beginSlot();
+    expect(staged).not.toBeNull();
+    expect(await readback.confirmSlot(staged!)).toBe(true);
+    expect(await readback.storage.get(preparationKey)).toMatchObject({ state: "sealed" });
+    expect(await readback.commitSlot(staged!)).toBe("denied");
+    expect(await readback.storage.get(slotAuthorityKey)).toBeUndefined();
+  });
+
+  it("revokes without current slot policy or VM, preserves existing grant state, and fences a stale approval", async () => {
+    const f = await durableApprovalFixture();
+    const higher = f.readPolicy?.({ ...f.env, MCP_BROWSER_ONLY_AUX_SLOT:
+      JSON.stringify({ ...f.setting, revision: 9 }) }) ?? null;
+    const approval = await f.beginSlot(ownerPost(f.cookie), higher);
+    expect(approval).toMatchObject({ action: "approve" });
+    const grantKey = "account:browser-only-registration:v1:" + f.setting.registrationId;
+    await f.storage.put(grantKey, { legacy: "intact" });
+    const revocation = await f.beginRevocation(); // no slot policy or runtime input
+    expect(revocation).toMatchObject({ action: "revoke", scope: { revision: 8 } });
+    expect(await f.commitRevocation(approval!)).toBe("denied"); // distinct action/digest
+    expect(await f.commitSlot(revocation!, higher)).toBe("denied");
+    expect(await f.commitRevocation(revocation!)).toBe("revoked");
+    const tombstone = { ...f.slotAuthority, revision: 8, state: "revoked" };
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(tombstone);
+    expect(await f.storage.get(grantKey)).toEqual({ legacy: "intact" });
+    await f.storage.delete(grantKey);
+    expect(await f.commitSlot(approval!, higher)).toBe("denied");
+    expect(await f.commitRevocation(revocation!)).toBe("denied");
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(tombstone);
+    expect(await f.display()).toBeNull();
+  });
+
+  it("does not retarget a stale revocation when a separately authorized revision wins the race", async () => {
+    const f = await durableApprovalFixture();
+    const oldRevocation = await f.beginRevocation();
+    expect(oldRevocation).toMatchObject({ action: "revoke", scope: { revision: 8 } });
+    const higher = f.readPolicy?.({ ...f.env, MCP_BROWSER_ONLY_AUX_SLOT:
+      JSON.stringify({ ...f.setting, revision: 9 }) }) ?? null;
+    const replacement = await f.beginSlot(ownerPost(f.cookie), higher);
+    expect(replacement).toMatchObject({ action: "approve", scope: { revision: 9 } });
+    expect(await f.commitSlot(replacement!, higher)).toBe("approved");
+    expect(await f.commitRevocation(oldRevocation!)).toBe("denied");
+    expect(await f.disposition(oldRevocation!.operationId, "revoke")).toBeNull();
+    expect(await f.storage.get(slotAuthorityKey)).toEqual({ ...f.slotAuthority, revision: 9 });
+  });
+
+  it("rechecks the exact structural snapshot inside the consuming transaction after the seal", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const consent = await f.beginSlot();
+    expect(consent).not.toBeNull();
+    const revoked = { ...f.slotAuthority, revision: 8, state: "revoked" };
+    f.beforeStructuralTransaction(() => f.storage.put(slotAuthorityKey, revoked));
+    expect(await f.commitSlot(consent!)).toBe("denied");
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(revoked);
+    expect(await f.storage.get(preparationKey)).toMatchObject({ state: "sealed" });
+    expect(await f.commitSlot(consent!)).toBe("denied");
+  });
+
+  it("rolls back the structural authority and disposition together when the deadline crosses inside the transaction", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const f = await durableApprovalFixture();
+      await f.storage.delete(slotAuthorityKey);
+      const consent = await f.beginSlot();
+      if (!consent) throw new Error("Expected approval intent");
+      const stagedWrites: string[] = [];
+      f.storage.afterStagedPut = (key, value) => {
+        if (key === slotAuthorityKey) stagedWrites.push(key);
+        if (key === preparationKey && (value as { state?: string }).state === "consumed") {
+          stagedWrites.push(key);
+          jest.setSystemTime(consent.expiresAtMs);
+        }
+      };
+
+      expect(await f.commitSlot(consent)).toBe("unconfirmed");
+      expect(stagedWrites).toEqual([slotAuthorityKey, preparationKey]);
+      expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+      expect(await f.storage.get(preparationKey)).toMatchObject({ state: "sealed", operationId: consent.operationId });
+      expect(await f.disposition(consent.operationId)).toBeNull();
+      expect(await f.commitSlot(consent)).toBe("denied");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("declares the final acknowledgement uncertain without replay and never creates a grant or pin", async () => {
+    jest.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      const late = await durableApprovalFixture();
+      await late.storage.delete(slotAuthorityKey);
+      const expires = await late.beginSlot();
+      expect(expires).not.toBeNull();
+      late.storage.beforeAuthorityCommit = () => jest.setSystemTime(expires!.expiresAtMs);
+      expect(await late.commitSlot(expires!)).toBe("unconfirmed");
+      expect(await late.storage.get(slotAuthorityKey)).toEqual(late.slotAuthority);
+      expect(await late.storage.get(preparationKey)).toMatchObject({ state: "consumed" });
+      expect(await late.commitSlot(expires!)).toBe("denied");
+
+      const lost = await durableApprovalFixture();
+      await lost.storage.delete(slotAuthorityKey);
+      const unknown = await lost.beginSlot();
+      expect(unknown).not.toBeNull();
+      lost.storage.afterAuthorityCommit = () => { throw new Error("fixture structural acknowledgement lost"); };
+      expect(await lost.commitSlot(unknown!)).toBe("unconfirmed");
+      lost.storage.afterAuthorityCommit = undefined;
+      expect(await lost.storage.get(slotAuthorityKey)).toEqual(lost.slotAuthority);
+      expect(await lost.commitSlot(unknown!)).toBe("denied");
+      expect([...lost.storage.values.keys()].filter(key => key.startsWith("account:browser-only-")))
+        .toEqual([slotAuthorityKey]);
+      expect(await lost.disposition(unknown!.operationId)).toEqual({
+        outcome: "approved", revision: 7, currentState: "approved", currentRevision: 7,
+      });
+      const revoked = await lost.beginRevocation();
+      expect(revoked).not.toBeNull();
+      expect(await lost.commitRevocation(revoked!)).toBe("revoked");
+      expect(await lost.disposition(unknown!.operationId)).toEqual({
+        outcome: "approved", revision: 7, currentState: "revoked", currentRevision: 8,
+      });
+      expect(await lost.disposition(unknown!.operationId, "revoke")).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("denies structural expiry before decision and a backwards clock within the first durable await", async () => {
+    const start = Date.parse("2030-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const expired = await durableApprovalFixture();
+      await expired.storage.delete(slotAuthorityKey);
+      const consent = await expired.beginSlot();
+      expect(consent).not.toBeNull();
+      expired.beforeStructuralTransaction(() => jest.setSystemTime(consent!.expiresAtMs));
+      expect(await expired.commitSlot(consent!)).toBe("denied");
+      expect(await expired.storage.get(slotAuthorityKey)).toBeUndefined();
+
+      jest.setSystemTime(start);
+      const backwards = await durableApprovalFixture();
+      await backwards.storage.delete(slotAuthorityKey);
+      const intent = await backwards.beginSlot();
+      expect(intent).not.toBeNull();
+      backwards.beforeFinalTransaction(() => jest.setSystemTime(start + 1_000));
+      backwards.storage.afterPreparationCommit = () => jest.setSystemTime(start + 500);
+      expect(await backwards.commitSlot(intent!)).toBe("denied");
+      expect(await backwards.storage.get(preparationKey)).toMatchObject({ state: "prepared" });
+      expect(await backwards.storage.get(slotAuthorityKey)).toBeUndefined();
     } finally {
       jest.useRealTimers();
     }

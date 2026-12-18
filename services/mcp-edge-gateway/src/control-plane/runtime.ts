@@ -34,7 +34,7 @@ export interface EdgeControlPlaneEnv {
 }
 
 const AUXILIARY_SLOT_POLICY = Symbol("auxiliary-slot-policy");
-const AUXILIARY_SLOT_AUTHORITY_KEY = "account:browser-only-slot-authority:v1:auxiliary";
+export const AUXILIARY_SLOT_AUTHORITY_KEY = "account:browser-only-slot-authority:v1:auxiliary";
 
 type BrowserOnlySlotIdentity = {
   ownerUserId: string;
@@ -83,7 +83,7 @@ function sameSlotBinding(a: BrowserOnlySlotBinding, b: BrowserOnlySlotBinding): 
     a.runtimeId === b.runtimeId && a.audience === b.audience;
 }
 
-function readSlotAuthority(value: unknown): BrowserOnlySlotAuthority | null {
+export function readBrowserOnlySlotAuthorityRecord(value: unknown): BrowserOnlySlotAuthority | null {
   if (!exactSlotFields(value, ["version", "state", "slotId", "purpose", "revision", "ownerUserId",
     "registrationId", "runtimeId", "audience"])) return null;
   const { version, state, slotId, purpose, revision, audience } = value;
@@ -132,7 +132,7 @@ export async function matchesDurableBrowserOnlySlotAuthority(
 ): Promise<boolean> {
   try {
     if (policy?.[AUXILIARY_SLOT_POLICY] !== true) return false;
-    const row = readSlotAuthority(await readBrowserOnlySlotAuthorityObservation(storage));
+    const row = readBrowserOnlySlotAuthorityRecord(await readBrowserOnlySlotAuthorityObservation(storage));
     return row?.state === "approved" && row.revision === policy.revision && sameSlotBinding(row, policy);
   } catch {
     return false;
@@ -155,11 +155,11 @@ export function planBrowserOnlySlotAuthorityTransition(
 ): BrowserOnlySlotAuthorityPlan | null {
   try {
     const { expectedPrevious, confirmedOwnerUserId } = input;
-    const prior = observed === undefined ? null : readSlotAuthority(observed);
+    const prior = observed === undefined ? null : readBrowserOnlySlotAuthorityRecord(observed);
     if (expectedPrevious.kind === "absent") {
       if (observed !== undefined || !exactSlotFields(expectedPrevious, ["kind"])) return null;
     } else if (expectedPrevious.kind === "present" && exactSlotFields(expectedPrevious, ["kind", "record"])) {
-      const expected = readSlotAuthority(expectedPrevious.record);
+      const expected = readBrowserOnlySlotAuthorityRecord(expectedPrevious.record);
       if (!prior || !expected || prior.state !== expected.state || prior.revision !== expected.revision ||
           !sameSlotBinding(prior, expected)) return null;
     } else return null;
@@ -173,7 +173,7 @@ export function planBrowserOnlySlotAuthorityTransition(
     if (input.action !== "approve" || input.policy?.[AUXILIARY_SLOT_POLICY] !== true ||
         input.policy.ownerUserId !== confirmedOwnerUserId) return null;
     const { slotId, purpose, revision, ownerUserId, registrationId, runtimeId, audience } = input.policy;
-    const next = readSlotAuthority({ version: 1, state: "approved", slotId, purpose, revision,
+    const next = readBrowserOnlySlotAuthorityRecord({ version: 1, state: "approved", slotId, purpose, revision,
       ownerUserId, registrationId, runtimeId, audience });
     if (!next || (prior && (next.revision <= prior.revision || !sameSlotBinding(prior, next)))) return null;
     return { effect: "change", next };
