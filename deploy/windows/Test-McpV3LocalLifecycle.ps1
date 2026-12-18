@@ -600,6 +600,74 @@ if ($script:mockStarts -ne 0) {
         if ((Ensure-McpV3LocalCompanionRunning @argsForProof -VerifyOnly) -ne 'unverified') {
             throw 'Recovery proof accepted a different executable.'
         }
+        # Scheduler metadata may still say Running after either the task entry
+        # or its launcher becomes unavailable. Never use that as recovery proof.
+        $script:mockProofPath = Join-Path $script:mockReleaseRoot 'runtime\node\node.exe'
+        $proofProbe = @{ Fault = ''; Tasks = 0; Files = 0; Processes = 0; Effects = 0 }
+        function Get-ScheduledTask {
+            param($TaskName, $TaskPath, $ErrorAction)
+            $proofProbe.Tasks++
+            if ($TaskName -ne 'MCP V3 local companion' -or $TaskPath -ne '\') { throw 'Unexpected fixture task.' }
+            if ($proofProbe.Fault -eq 'task-absent') { return }
+            return $script:mockTask
+        }
+        function Assert-McpPublicFile {
+            param($Path, [switch]$AllowUnsignedDevelopment)
+            $proofProbe.Files++
+            if ($Path -cne $script:mockLauncher) { throw 'Unexpected fixture launcher.' }
+            if ($proofProbe.Fault -eq 'launcher-absent') { throw 'fixture launcher missing' }
+            if ($proofProbe.Fault -eq 'launcher-denied') {
+                throw [UnauthorizedAccessException]::new('fixture launcher access denied')
+            }
+        }
+        function Get-Process {
+            param($Id, $ErrorAction)
+            $proofProbe.Processes++
+            if ($Id -ne 42) { throw 'Unexpected fixture process.' }
+            return [pscustomobject]@{ Path = $script:mockProofPath }
+        }
+        function Deny-FixtureRecoveryEffect {
+            $proofProbe.Effects++
+            throw 'VerifyOnly attempted a recovery effect.'
+        }
+        function Start-ScheduledTask { Deny-FixtureRecoveryEffect }
+        function Stop-ScheduledTask { Deny-FixtureRecoveryEffect }
+        function Enable-ScheduledTask { Deny-FixtureRecoveryEffect }
+        function Disable-ScheduledTask { Deny-FixtureRecoveryEffect }
+        function Register-ScheduledTask { Deny-FixtureRecoveryEffect }
+        function Unregister-ScheduledTask { Deny-FixtureRecoveryEffect }
+        function Set-ScheduledTask { Deny-FixtureRecoveryEffect }
+        function Import-Clixml { Deny-FixtureRecoveryEffect }
+        function Start-Process { Deny-FixtureRecoveryEffect }
+
+        $originalLock = [IO.File]::ReadAllText($lockPath)
+        $originalTask = $script:mockTask | ConvertTo-Json -Depth 6 -Compress
+        foreach ($failure in @(
+            @{ Fault = 'task-absent'; Files = 0; Error = 'MCP V3 local companion task is missing or ambiguous.' }
+            @{ Fault = 'launcher-absent'; Files = 1; Error = 'fixture launcher missing' }
+            @{ Fault = 'launcher-denied'; Files = 1; Error = 'fixture launcher access denied' }
+        )) {
+            $proofProbe.Fault = $failure.Fault
+            $proofProbe.Tasks = $proofProbe.Files = $proofProbe.Processes = 0
+            $denial = $null
+            try { $null = Ensure-McpV3LocalCompanionRunning @argsForProof -VerifyOnly }
+            catch { $denial = $_.Exception }
+            if ($null -eq $denial -or $denial.Message -cne $failure.Error -or
+                ($failure.Fault -eq 'launcher-denied' -and $denial -isnot [UnauthorizedAccessException]) -or
+                $proofProbe.Tasks -ne 1 -or $proofProbe.Files -ne $failure.Files -or $proofProbe.Processes -ne 0) {
+                throw "VerifyOnly did not fail closed at the expected inspection for $($failure.Fault)."
+            }
+        }
+        $proofProbe.Fault = ''
+        $proofProbe.Tasks = $proofProbe.Files = $proofProbe.Processes = 0
+        if ((Ensure-McpV3LocalCompanionRunning @argsForProof -VerifyOnly) -ne 'running' -or
+            $proofProbe.Tasks -ne 1 -or $proofProbe.Files -ne 1 -or $proofProbe.Processes -ne 1) {
+            throw 'Healthy proof failed the negative fixture control.'
+        }
+        if ($proofProbe.Effects -ne 0 -or [IO.File]::ReadAllText($lockPath) -cne $originalLock -or
+            ($script:mockTask | ConvertTo-Json -Depth 6 -Compress) -cne $originalTask) {
+            throw 'Recovery verification attempted an effect or changed proof state.'
+        }
         if ($script:mockStarts -ne 0) { throw 'Recovery verification changed task state.' }
     }
     finally {
