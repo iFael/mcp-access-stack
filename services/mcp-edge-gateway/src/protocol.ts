@@ -101,6 +101,67 @@ export function collectAllowedResponseHeaders(
   return result;
 }
 
+type AuxiliaryConnectorBinding = Readonly<{
+  registrationId: string;
+  ownerId: string;
+  runtimeId: string;
+}>;
+
+type ManagedAuxiliaryProof = Readonly<
+  | { state: "unknown" | "revoked" }
+  | (AuxiliaryConnectorBinding & { state: "verified"; scope: string; expiresAtMs: number })
+>;
+
+type ConnectorAdmissionInput =
+  | { readonly role: "primary"; readonly authorization: string | null; readonly expectedToken: string | undefined }
+  | { readonly role: "browser-only"; readonly binding: AuxiliaryConnectorBinding; readonly proof?: ManagedAuxiliaryProof };
+
+type ConnectorAdmissionDecision =
+  | { kind: "primary" }
+  | {
+    kind: "denied";
+    reason: "primary-not-configured" | "primary-unauthorized" | "browser-only-proof-unavailable" | "browser-only-disabled";
+    response: Response;
+  };
+
+/**
+ * "role", auxiliary binding and proof are server decisions, not claims in a
+ * request, URL or connector announcement. No non-primary outcome can bind a
+ * socket. The auxiliary branch is intentionally disabled even with a match.
+ */
+export async function decideConnectorAdmission(input: ConnectorAdmissionInput): Promise<ConnectorAdmissionDecision> {
+  if (input.role === "primary") {
+    if (!input.expectedToken) {
+      return {
+        kind: "denied", reason: "primary-not-configured",
+        response: jsonResponse({ error: "connector_auth_not_configured" }, 503),
+      };
+    }
+    if (!await connectorTokenMatches(input.authorization, input.expectedToken)) {
+      return {
+        kind: "denied", reason: "primary-unauthorized",
+        response: new Response(null, {
+          status: 401,
+          headers: { "www-authenticate": "Bearer", "cache-control": "no-store" },
+        }),
+      };
+    }
+    return { kind: "primary" };
+  }
+
+  const { binding, proof } = input;
+  const verifiedScope = input.role === "browser-only" && proof?.state === "verified" && proof.scope === "browser-only" &&
+    !!binding?.registrationId && proof.registrationId === binding.registrationId &&
+    !!binding.ownerId && proof.ownerId === binding.ownerId &&
+    !!binding.runtimeId && proof.runtimeId === binding.runtimeId &&
+    Number.isSafeInteger(proof.expiresAtMs) && proof.expiresAtMs > Date.now();
+  return {
+    kind: "denied",
+    reason: verifiedScope ? "browser-only-disabled" : "browser-only-proof-unavailable",
+    response: jsonResponse({ error: "connector_unavailable" }, 403),
+  };
+}
+
 export async function connectorTokenMatches(
   authorizationHeader: string | null,
   expectedToken: string,
