@@ -1,6 +1,8 @@
-import { beforeAll, describe, expect, it } from "@jest/globals";
+import { beforeAll, describe, expect, it, jest } from "@jest/globals";
 import { SignJWT } from "edge-browser-jose";
+import { EdgeAccountStore, type AccountStorage } from "../src/control-plane/account-store.js";
 import {
+  verifyAndConsumeBrowserOnlyProof,
   verifyBrowserOnlyProof,
   type BrowserOnlyProofExpectation,
 } from "../src/control-plane/browser-only-proof-verifier.js";
@@ -136,6 +138,97 @@ describe("isolated browser-only JOSE proof", () => {
   it("denies oversized, malformed, and non-string proof input", async () => {
     for (const input of ["x".repeat(4097), "not-a-jwt", undefined]) {
       await expect(verifyBrowserOnlyProof(input, expectation, () => observedAt)).resolves.toBeNull();
+    }
+  });
+});
+
+// Serial test storage for integration with the real EdgeAccountStore. The
+// separate store suite covers failed commits and deadline crossings.
+function serialStorage() {
+  const rows = new Map<string, unknown>();
+  let tail: Promise<unknown> = Promise.resolve();
+  const storage = {
+    async get<T>(key: string) { return rows.get(key) as T | undefined; },
+    async put<T>(key: string, value: T) { rows.set(key, structuredClone(value)); },
+    async delete(key: string) { return rows.delete(key); },
+    transaction<T>(apply: (transaction: AccountStorage) => Promise<T>): Promise<T> {
+      const pending = tail.then(() => apply(storage));
+      tail = pending.then(() => undefined, () => undefined);
+      return pending;
+    },
+  };
+  return storage;
+}
+
+async function consumptionFixture() {
+  const storage = serialStorage();
+  const accounts = new EdgeAccountStore(storage);
+  const owner = await accounts.createSingleUserIdentity("Synthetic browser proof owner");
+  const principal = { userId: owner.id, ownerScope: "owner" } as const;
+  const binding = { ...expectation.binding, ownerUserId: principal.userId };
+  const trusted = { ...expectation, binding };
+  const expiry = new Date(trusted.windowExpiresAtMs).toISOString();
+  const issuedAt = new Date(trusted.windowStartsAtMs).toISOString();
+  const pending = { version: 1, ...binding, issuedAt, expiresAt: expiry };
+  const pin = {
+    version: 1, registrationId: binding.registrationId, ownerUserId: binding.ownerUserId,
+    purpose: binding.purpose, keyFingerprint: binding.keyFingerprint, keyVersion: binding.keyVersion,
+    audience: binding.audience, expiresAt: expiry,
+  };
+  const challengeKey = `account:browser-only-challenge:v1:${binding.attemptId}`;
+  const pinKey = `account:browser-only-pin:v1:${binding.registrationId}`;
+  await storage.put(`account:browser-only-registration:v1:${binding.registrationId}`, {
+    version: 1, id: binding.registrationId, ownerUserId: binding.ownerUserId, routeClass: "browser-only", expiresAt: expiry,
+  });
+  await storage.put(challengeKey, pending);
+  await storage.put(pinKey, pin);
+  const proof = await signProof({ ownerUserId: principal.userId });
+  return { storage, accounts, principal, trusted, challengeKey, pinKey, pin, pending, proof };
+}
+
+describe("internal JOSE proof consumption (no admission or dispatch)", () => {
+  it("passes the signed deadline and consumes one of several concurrent valid proofs", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const { accounts, storage, principal, trusted, proof, challengeKey, pending } = await consumptionFixture();
+      const consume = jest.spyOn(accounts, "consumeVerifiedBrowserOnlyChallenge");
+      const useProof = () => verifyAndConsumeBrowserOnlyProof(accounts, principal, proof, trusted);
+      const outcomes = await Promise.all([useProof(), useProof(), useProof()]);
+      expect(outcomes.filter(Boolean)).toEqual([true]);
+      expect(consume).toHaveBeenCalledTimes(3);
+      expect(consume).toHaveBeenCalledWith(principal, { ...trusted.binding, state: "verified" }, expires * 1000);
+      expect(await storage.get(challengeKey)).toEqual({ ...pending, consumedAt: new Date(observedAt).toISOString() });
+      await expect(useProof()).resolves.toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("denies a different signed owner or a non-owner before consuming", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const { accounts, storage, principal, trusted, proof, challengeKey, pending } = await consumptionFixture();
+      const consume = jest.spyOn(accounts, "consumeVerifiedBrowserOnlyChallenge");
+      await expect(verifyAndConsumeBrowserOnlyProof(accounts, principal, await signProof(), trusted)).resolves.toBe(false);
+      await expect(verifyAndConsumeBrowserOnlyProof(accounts, { userId: principal.userId }, proof, trusted)).resolves.toBe(false);
+      expect(consume).not.toHaveBeenCalled();
+      expect(await storage.get(challengeKey)).toEqual(pending);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("denies a valid signature under a pin version no longer current in the transaction", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const { accounts, storage, principal, trusted, proof, pin, pinKey, challengeKey, pending } = await consumptionFixture();
+      await storage.put(pinKey, { ...pin, keyVersion: pin.keyVersion + 1 });
+      const consume = jest.spyOn(accounts, "consumeVerifiedBrowserOnlyChallenge");
+      await expect(verifyAndConsumeBrowserOnlyProof(accounts, principal, proof, trusted)).resolves.toBe(false);
+      expect(consume).toHaveBeenCalledTimes(1);
+      expect(await storage.get(challengeKey)).toEqual(pending);
+    } finally {
+      jest.useRealTimers();
     }
   });
 });
