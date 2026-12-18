@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { IncomingMessage, ServerResponse } from "node:http";
-import { Socket } from "node:net";
+import { once } from "node:events";
+import { createConnection, createServer, Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
@@ -183,6 +184,123 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     }
   });
 
+  // Only this synthetic fixture binds a local filesystem socket. This is not
+  // a test of which OS user or systemd unit may connect to a real installation.
+  const linuxIpc = process.platform === "linux" ? it : it.skip;
+  const wireRequest = Buffer.from("list-tabs-v1\n", "ascii");
+
+  async function withPassiveIpc(
+    options: { suspended?: boolean; timeoutMs?: number;
+      afterRead?: (authority: AbortController, advance: (ms: number) => void) => void;
+      invalidOutput?: readonly string[] },
+    verify: (fixture: {
+      connect(allowEmptyReset?: boolean): Promise<{ peer: Socket; reply: Promise<string> }>;
+      exchange(data: Buffer): Promise<string>;
+      read: ReturnType<typeof jest.fn<(signal: AbortSignal) => readonly string[] | null>>;
+      authority: AbortController;
+      advance(ms: number): void;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const { serveBrowserOnlyPassiveTabs } = await import("../../infrastructure/browser-only-passive-tabs-ipc.js");
+    const { config, store, fake, binding, runtime } = await prepare(options.suspended ? { state: "suspended" } : {});
+    const before = await readFile(store.filePath, "utf8");
+    const tabs = jest.spyOn(runtime, "tabs");
+    const resolveTask = jest.spyOn(BrowserTaskRegistry.prototype, "resolveScoped");
+    const save = jest.spyOn(BrowserSessionRegistry.prototype, "save");
+    const isConnected = jest.spyOn(fake, "isConnected").mockReturnValue(true);
+    fake.dropAllPages();
+    const identity = Object.freeze({});
+    const authority = new AbortController();
+    const app = new BrowserWorkerApplication(config, runtime, undefined, {
+      clientIdentity: identity, binding, revocationSignal: authority.signal,
+    });
+    let clock = 10;
+    const advance = (ms: number) => { clock += ms; };
+    const read = jest.fn((signal: AbortSignal) => {
+      const result = app.readBrowserOnlyLocalTabRefs(identity, signal);
+      options.afterRead?.(authority, advance);
+      return options.invalidOutput ?? result;
+    });
+    const peers = new Set<Socket>();
+    function track(peer: Socket): void {
+      peers.add(peer);
+      peer.once("close", () => peers.delete(peer));
+    }
+    const server = createServer({ allowHalfOpen: true }, peer => {
+      track(peer);
+      serveBrowserOnlyPassiveTabs(peer, {
+        read, revoked: authority.signal, now: () => clock, timeoutMs: options.timeoutMs ?? 1_000,
+      });
+    });
+    try {
+      const directory = await makeTemporaryDirectory();
+      const socketPath = path.join(directory, "t.sock");
+      server.listen(socketPath);
+      await once(server, "listening", { signal: AbortSignal.timeout(3_000) });
+      expect(server.address()).toBe(socketPath);
+
+      async function connect(allowEmptyReset = false) {
+        const watchdog = AbortSignal.timeout(3_000);
+        const accepted = once(server, "connection", { signal: watchdog });
+        const peer = createConnection({ path: socketPath });
+        track(peer);
+        const reply = new Promise<string>((resolve, reject) => {
+          const chunks: Buffer[] = [];
+          let bytes = 0;
+          const onTimeout = () => peer.destroy(new Error("fixture peer timed out"));
+          watchdog.addEventListener("abort", onTimeout, { once: true });
+          peer.on("data", (chunk: Buffer) => {
+            bytes += chunk.length;
+            if (bytes > 16_384) peer.destroy(new Error("fixture response exceeded bound"));
+            else chunks.push(chunk);
+          });
+          peer.once("error", (error: NodeJS.ErrnoException) => {
+            // Aborting with unread request bytes may reset a Unix stream.
+            // A reset with any returned data, timeout, or unrelated I/O error still fails.
+            if (!allowEmptyReset || error.code !== "ECONNRESET" || bytes !== 0) reject(error);
+          });
+          peer.once("close", () => {
+            watchdog.removeEventListener("abort", onTimeout);
+            resolve(Buffer.concat(chunks).toString("utf8"));
+          });
+        });
+        // Keep OS failures visible even if the fixture fails before awaiting reply.
+        void reply.catch(() => undefined);
+        await Promise.all([accepted, once(peer, "connect", { signal: watchdog })]);
+        return { peer, reply };
+      }
+
+      await verify({
+        connect,
+        exchange: async data => {
+          const { peer, reply } = await connect();
+          peer.end(data);
+          return reply;
+        },
+        read,
+        authority,
+        advance,
+      });
+      expect(tabs).not.toHaveBeenCalled();
+      expect(resolveTask).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      expect(isConnected).not.toHaveBeenCalled();
+      expect([fake.connectCount, fake.newTabCount, fake.listTabsCount, fake.closeCount]).toEqual([0, 0, 0, 0]);
+      expect(await readFile(store.filePath, "utf8")).toBe(before);
+    } finally {
+      authority.abort();
+      for (const peer of peers) peer.destroy();
+      if (server.listening) await new Promise<void>((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve());
+      });
+      isConnected.mockRestore();
+      save.mockRestore();
+      resolveTask.mockRestore();
+      tabs.mockRestore();
+      await runtime.shutdown();
+    }
+  }
+
   it("binds a private passive client in the Worker application only to its local capability and exact runtime scope", async () => {
     const { config, runtime, binding } = await prepare();
     const read = jest.spyOn(runtime, "readPassiveBrowserOnlyTabRefs");
@@ -238,6 +356,47 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     }
   });
 
+  linuxIpc("AF_UNIX lists only already-owned opaque refs once after the complete fixed request", async () => {
+    await withPassiveIpc({}, async ({ connect, read }) => {
+      const { peer, reply } = await connect();
+      await new Promise<void>((resolve, reject) => {
+        peer.write(wireRequest.subarray(0, 4), error => error ? reject(error) : resolve());
+      });
+      expect(read).not.toHaveBeenCalled();
+      peer.end(wireRequest.subarray(4));
+      expect(JSON.parse(await reply)).toEqual({ tabRefs: [tabId] });
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  linuxIpc("AF_UNIX rejects incomplete, extra, and duplicate requests without reading", async () => {
+    await withPassiveIpc({}, async ({ exchange, read }) => {
+      for (const bytes of [wireRequest.subarray(0, -1), Buffer.concat([wireRequest, Buffer.from("x")]),
+        Buffer.concat([wireRequest, wireRequest])]) {
+        await expect(exchange(bytes)).resolves.toBe("");
+      }
+      expect(read).not.toHaveBeenCalled();
+    });
+  });
+
+  linuxIpc("AF_UNIX rejects an expired accept deadline even before the idle timer runs", async () => {
+    await withPassiveIpc({}, async ({ connect, advance, read }) => {
+      const { peer, reply } = await connect();
+      advance(1_000);
+      peer.end(wireRequest);
+      await expect(reply).resolves.toBe("");
+      expect(read).not.toHaveBeenCalled();
+    });
+  });
+
+  linuxIpc("AF_UNIX closes an idle connection without EOF", async () => {
+    await withPassiveIpc({ timeoutMs: 40 }, async ({ connect, read }) => {
+      const { reply } = await connect();
+      await expect(reply).resolves.toBe("");
+      expect(read).not.toHaveBeenCalled();
+    });
+  });
+
   it("keeps the passive action unreachable through HTTP, including with the existing Worker bearer", async () => {
     const { config, runtime, binding } = await prepare();
     const identity = Object.freeze({});
@@ -273,6 +432,49 @@ describe("BrowserRuntime passive VM2 tabs", () => {
       ordinaryTabs.mockRestore();
       read.mockRestore();
       await runtime.shutdown();
+    }
+  });
+
+  linuxIpc("AF_UNIX will not finish a partial request after client abort or Worker revocation", async () => {
+    await withPassiveIpc({}, async ({ connect, authority, read }) => {
+      const aborted = await connect();
+      aborted.peer.write(wireRequest.subarray(0, 4));
+      aborted.peer.destroy();
+      await expect(aborted.reply).resolves.toBe("");
+      const revoked = await connect(true);
+      revoked.peer.write(wireRequest.subarray(0, 4));
+      authority.abort();
+      await expect(revoked.reply).resolves.toBe("");
+      expect(read).not.toHaveBeenCalled();
+    });
+  });
+
+  linuxIpc("AF_UNIX suppresses genuine refs if Worker authority is revoked before the reply", async () => {
+    await withPassiveIpc({ afterRead: authority => authority.abort() }, async ({ exchange, read }) => {
+      await expect(exchange(wireRequest)).resolves.toBe("");
+      expect(read.mock.results[0]?.value).toEqual([tabId]);
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  linuxIpc("AF_UNIX suppresses genuine refs when the deadline crosses during the consultative read", async () => {
+    await withPassiveIpc({ afterRead: (_authority, advance) => advance(1_000) }, async ({ exchange, read }) => {
+      await expect(exchange(wireRequest)).resolves.toBe("");
+      expect(read.mock.results[0]?.value).toEqual([tabId]);
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  linuxIpc("AF_UNIX neither resumes suspended tasks nor returns a malformed ref array", async () => {
+    await withPassiveIpc({ suspended: true }, async ({ exchange, read }) => {
+      await expect(exchange(wireRequest)).resolves.toBe("");
+      expect(read.mock.results[0]?.value).toBeNull();
+    });
+    for (const invalidOutput of [["not a ref"], ["ref\n"], [tabId, tabId], Array.from({ length: 101 }, (_, i) => "tab_" + i)]) {
+      await withPassiveIpc({ invalidOutput }, async ({ exchange, read }) => {
+        await expect(exchange(wireRequest)).resolves.toBe("");
+        expect(read).toHaveBeenCalledTimes(1);
+      });
     }
   });
 
