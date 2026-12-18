@@ -1,10 +1,93 @@
 [CmdletBinding()]
-param()
+param([switch]$RetryPolicyOnly)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $stager = Join-Path $PSScriptRoot 'Stage-McpWindowsExecutionNodeCandidate.ps1'
+
+& {
+    # Exercise the production retry loop with only the filesystem and waits replaced.
+    $tokens = $null
+    $parseErrors = $null
+    $stagerAst = [Management.Automation.Language.Parser]::ParseFile($stager, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -ne 0) { throw 'Cannot parse the candidate stager.' }
+    $moveFunction = $stagerAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Move-McpWindowsExecutionNodeDirectoryWithRetry'
+    }, $true)
+    if ($null -eq $moveFunction) { throw 'Candidate movement function is missing.' }
+    $moveCalls = @($moveFunction.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Extent.Text -eq '[IO.Directory]::Move($Source, $Destination)'
+    }, $true))
+    if ($moveCalls.Count -ne 1) { throw 'Expected exactly one filesystem movement to mock.' }
+    $moveExtent = $moveCalls[0].Extent
+    $offset = $moveExtent.StartOffset - $moveFunction.Extent.StartOffset
+    $length = $moveExtent.EndOffset - $moveExtent.StartOffset
+    $body = $moveFunction.Extent.Text.Remove($offset, $length).Insert(
+        $offset, 'Invoke-TestCandidateMove -Source $Source -Destination $Destination'
+    )
+    . ([scriptblock]::Create($body))
+
+    $state = [pscustomobject]@{ Attempts = 0; Sleeps = 0; Failures = @() }
+    function Test-Path {
+        param([string]$LiteralPath)
+        if ($LiteralPath -ne 'fixture-candidate') { throw 'Unexpected path check in retry fixture.' }
+        return $false
+    }
+    function Invoke-TestCandidateMove {
+        param([string]$Source, [string]$Destination)
+        if ($Source -ne 'fixture-source' -or $Destination -ne 'fixture-candidate') {
+            throw 'Unexpected movement in retry fixture.'
+        }
+        $state.Attempts++
+        if ($state.Attempts -le $state.Failures.Count) { throw $state.Failures[$state.Attempts - 1] }
+    }
+    function Start-Sleep {
+        param([int]$Milliseconds)
+        if ($Milliseconds -le 0) { throw 'Expected a positive delay.' }
+        $state.Sleeps++
+    }
+
+    $sharing = [IO.IOException]::new('Fixture sharing conflict.', -2147024864)
+    $locking = [IO.IOException]::new('Fixture lock conflict.', -2147024863)
+    $denial = [UnauthorizedAccessException]::new('Fixture permission denied.')
+    $mixed = [IO.IOException]::new('Fixture sharing conflict with a nested denial.', $denial)
+    $mixed.HResult = -2147024864
+    $cases = @(
+        @{ name = 'access denial stops'; errors = @($denial); attempts = 1; sleeps = 0; failed = $true },
+        @{ name = 'access-denied HRESULT stops'; errors = @([IO.IOException]::new('Fixture permission denied.', -2147024891)); attempts = 1; sleeps = 0; failed = $true },
+        @{ name = 'nested denial prevails'; errors = @([IO.IOException]::new('Fixture wrapper.', $denial)); attempts = 1; sleeps = 0; failed = $true },
+        @{ name = 'nested denial overrides a positive sharing classification'; errors = @($mixed); attempts = 1; sleeps = 0; failed = $true },
+        @{ name = 'unknown I/O failure stops'; errors = @([IO.IOException]::new('Fixture unspecified error.')); attempts = 1; sleeps = 0; failed = $true },
+        @{ name = 'sharing conflict can clear'; errors = @($sharing); attempts = 2; sleeps = 1; failed = $false },
+        @{ name = 'lock conflict can clear'; errors = @($locking); attempts = 2; sleeps = 1; failed = $false },
+        @{ name = 'transient retry stays bounded'; errors = @($sharing, $sharing, $sharing); attempts = 3; sleeps = 2; failed = $true },
+        @{ name = 'healthy movement needs no retry'; errors = @(); attempts = 1; sleeps = 0; failed = $false }
+    )
+    foreach ($case in $cases) {
+        $state.Attempts = 0
+        $state.Sleeps = 0
+        $state.Failures = $case.errors
+        $failed = $false
+        try {
+            Move-McpWindowsExecutionNodeDirectoryWithRetry -Source fixture-source -Destination fixture-candidate -MaxAttempts 3
+        }
+        catch {
+            $failed = $true
+        }
+        if ($state.Attempts -ne $case.attempts -or $state.Sleeps -ne $case.sleeps -or $failed -ne $case.failed) {
+            throw ("Candidate movement: {0}; attempts={1}, waits={2}, failed={3}." -f
+                $case.name, $state.Attempts, $state.Sleeps, $failed)
+        }
+    }
+    Write-Output "Candidate movement retry policy: $($cases.Count) fixture cases passed."
+}
+
+if ($RetryPolicyOnly) { return }
 
 function Get-TestRelativePath {
     param(
@@ -282,17 +365,7 @@ try {
     $updaterDownload = Join-Path ([IO.Path]::GetTempPath()) ('mcp-public-update-' + [guid]::NewGuid().ToString('N'))
     try {
         Copy-Item -LiteralPath $distribution -Destination $updaterDownload -Recurse
-        # Endpoint protection holds a fresh file open for a while (reads allowed,
-        # rename denied); the move waits for it instead of failing.
-        Add-Type -TypeDefinition @'
-public static class McpStageTestLock {
-    public static void HoldFor(string path, int milliseconds) {
-        var stream = System.IO.File.Open(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read);
-        System.Threading.Tasks.Task.Delay(milliseconds).ContinueWith(_ => stream.Dispose());
-    }
-}
-'@
-        [McpStageTestLock]::HoldFor((Join-Path $updaterDownload "releases\$releaseId\manifest.json"), 3000)
+        # Retry classifications are tested above with deterministic errors; this fixture verifies the real move.
         $movedInstallation = Join-Path $testRoot 'moved-install'
         $moved = Invoke-TestStage -DistributionRoot $updaterDownload -InstallationRoot $movedInstallation -ExpectedReleaseId $releaseId
         if (

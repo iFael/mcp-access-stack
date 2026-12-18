@@ -2331,7 +2331,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (!routeCandidates.some((candidate) => candidate.workspaceIds.includes(workspaceId))) {
       return await this.isOfflineDeviceWorkspace(principal.userId, workspaceId)
         ? mcpToolError(body, "AGENT_UNAVAILABLE",
-          `The MCP V3 device that holds workspace ${workspaceId} is not connected; it reconnects on its own, for example after an update.`)
+          "No ready MCP V3 device can serve this registered workspace. The workspace operation was not dispatched.")
         : null;
     }
 

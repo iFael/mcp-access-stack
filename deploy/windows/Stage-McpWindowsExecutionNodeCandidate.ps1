@@ -127,9 +127,7 @@ function Move-McpWindowsExecutionNodeDirectoryWithRetry {
     param(
         [Parameter(Mandatory = $true)][string]$Source,
         [Parameter(Mandatory = $true)][string]$Destination,
-        # Endpoint protection scans the freshly copied executables and holds
-        # them open for longer than a few seconds, which denies the rename:
-        # wait up to about two minutes before giving up.
+        # A confirmed transient filesystem conflict can clear within the existing budget.
         [int]$MaxAttempts = 24,
         [int]$BaseDelayMilliseconds = 500
     )
@@ -147,14 +145,25 @@ function Move-McpWindowsExecutionNodeDirectoryWithRetry {
             return
         }
         catch {
-            # PowerShell wraps what a .NET method throws: the denial is inside.
+            # Fail closed on permission denials, even if wrapped. Only the positively
+            # identified Windows sharing/lock violations can use the bounded retry.
+            if ($_.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::PermissionDenied) {
+                throw
+            }
             $failure = $_.Exception
+            $isTransient = $false
+            for ($cause = $failure; $null -ne $cause; $cause = $cause.InnerException) {
+                if ($cause -is [System.UnauthorizedAccessException] -or $cause.HResult -eq -2147024891) {
+                    throw
+                }
+                if ($cause -is [IO.IOException] -and $cause.HResult -in @(-2147024864, -2147024863)) {
+                    $isTransient = $true
+                }
+            }
+            if (-not $isTransient) { throw }
             if ($failure -is [System.Management.Automation.MethodInvocationException] -and $failure.InnerException) {
                 $failure = $failure.InnerException
             }
-            $isTransient = $failure -is [IO.IOException] -or
-                $failure -is [System.UnauthorizedAccessException]
-            if (-not $isTransient) { throw }
             if ($attempt -ge $MaxAttempts) {
                 throw ("Execution-node candidate directory move failed after {0} attempts. source={1} destination={2} lastError={3}" -f `
                     $MaxAttempts, $Source, $Destination, $failure.Message)
