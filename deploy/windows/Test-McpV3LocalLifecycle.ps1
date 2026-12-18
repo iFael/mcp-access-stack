@@ -423,13 +423,14 @@ Assert-ContainsNone -Label 'MCP V3 companion runtime' -Source $companion -Tokens
 # never touch a real Windows Scheduled Task from this test.
 Assert-ContainsAll -Label 'MCP V3 companion recovery' -Source $updateRunner -Tokens @(
     'Ensure-McpV3LocalCompanionRunning',
-    'Start-ScheduledTask -TaskName $TaskName',
+    'restart-proof-unavailable',
     'Test-McpWindowsAccountIdentityEquivalent',
     'companionRecovery = $companionRecovery',
     "if ([string]`$task.State -eq 'Running')",
     "if (-not [bool]`$task.Settings.Enabled"
 )
 Assert-ContainsNone -Label 'MCP V3 recovery task changes' -Source $updateRunner -Tokens @(
+    'Start-ScheduledTask',
     'Register-ScheduledTask',
     'Enable-ScheduledTask',
     'Disable-ScheduledTask',
@@ -465,7 +466,6 @@ $script:mockLauncher = [IO.Path]::GetFullPath((Join-Path $script:mockReleaseRoot
 $script:mockUser = 'CPX\recovery-test'
 $script:mockStarts = 0
 $script:mockVerifications = 0
-$script:mockFailStart = $false
 $script:mockTask = [pscustomobject]@{
     TaskPath = '\'
     State = 'Ready'
@@ -485,14 +485,13 @@ function Get-ScheduledTask {
 function Start-ScheduledTask {
     param($TaskName, $TaskPath, $ErrorAction)
     $script:mockStarts++
-    if ($script:mockFailStart) { throw 'Simulated recovery refusal.' }
     $script:mockTask.State = 'Running'
 }
 function Test-McpWindowsAccountIdentityEquivalent { param($Left, $Right) return $Left -eq $Right }
 function Get-McpWindowsExecutionNodeStatePath { param($InstallationRoot) return 'mock-release-state' }
 function Read-McpWindowsExecutionNodeState {
     param($Path)
-    return [pscustomobject]@{ active = [pscustomobject]@{ releaseId = $script:mockReleaseId } }
+    return [pscustomobject]@{ active = [pscustomobject]@{ releaseId = $script:mockReleaseId; manifestSha256 = ('a' * 64) } }
 }
 function Assert-McpPublicFile { param($Path, [switch]$AllowUnsignedDevelopment) $script:mockVerifications++ }
 
@@ -502,16 +501,44 @@ $recoveryArgs = @{
     TaskName = 'MCP V3 local companion'
     CurrentUser = $script:mockUser
 }
-if ((Ensure-McpV3LocalCompanionRunning @recoveryArgs) -ne 'restarted' -or
-    $script:mockStarts -ne 1 -or $script:mockVerifications -ne 1) {
-    throw 'Stopped trusted companion was not recovered exactly once.'
+$companionRecovery = Ensure-McpV3LocalCompanionRunning @recoveryArgs
+if ($companionRecovery -cne 'restart-proof-unavailable' -or
+    $script:mockStarts -ne 0 -or $script:mockVerifications -ne 0) {
+    throw 'Ready task accepted without fresh release proof.'
 }
-if ((Ensure-McpV3LocalCompanionRunning @recoveryArgs) -ne 'running' -or $script:mockStarts -ne 1) {
+
+# The automatic caller must not use version-selection/update as a second path
+# after Ready recovery was declined. Execute its actual early-return statement.
+$periodicGate = $runnerAst.Find({
+    param($node)
+    $node -is [Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses[0].Item1.Extent.Text -eq "`$companionRecovery -eq 'restart-proof-unavailable'"
+}, $true)
+$settingsOffset = $updateRunner.IndexOf("`$settingsPath = Join-Path", $recoveryBeforeDaily)
+if ($null -eq $periodicGate -or $settingsOffset -lt 0 -or
+    $periodicGate.Extent.StartOffset -le $recoveryBeforeDaily -or $periodicGate.Extent.EndOffset -ge $settingsOffset) {
+    throw 'Periodic recovery refusal must precede updater selection.'
+}
+$periodicGateFixture = [scriptblock]::Create($periodicGate.Extent.Text + "`nthrow 'Unverified recovery fell through to version selection.'")
+$periodicResult = & $periodicGateFixture | ConvertFrom-Json
+if ($periodicResult.status -cne 'idle' -or $periodicResult.reason -cne 'companion-restart-proof-unavailable' -or
+    $periodicResult.companionRecovery -cne 'restart-proof-unavailable') {
+    throw 'Periodic task did not report the deferred recovery state.'
+}
+$ordinaryGateFixture = [scriptblock]::Create($periodicGate.Extent.Text + "`n'continued'")
+foreach ($observed in @('running', 'disabled')) {
+    $companionRecovery = $observed
+    if ((& $ordinaryGateFixture) -cne 'continued') {
+        throw 'The Ready-only guard interrupted ordinary updater control flow.'
+    }
+}
+$script:mockTask.State = 'Running'
+if ((Ensure-McpV3LocalCompanionRunning @recoveryArgs) -ne 'running' -or $script:mockStarts -ne 0) {
     throw 'Running companion must not be restarted.'
 }
 $script:mockTask.State = 'Disabled'
 $script:mockTask.Settings.Enabled = $false
-if ((Ensure-McpV3LocalCompanionRunning @recoveryArgs) -ne 'disabled' -or $script:mockStarts -ne 1) {
+if ((Ensure-McpV3LocalCompanionRunning @recoveryArgs) -ne 'disabled' -or $script:mockStarts -ne 0) {
     throw 'Intentionally disabled companion must not be started.'
 }
 $script:mockTask.State = 'Ready'
@@ -543,16 +570,8 @@ catch {
     if ($_.Exception.Message -notmatch 'differs from the active release') { throw }
 }
 $script:mockTask.TaskPath = '\'
-$script:mockFailStart = $true
-try {
-    $null = Ensure-McpV3LocalCompanionRunning @recoveryArgs
-    throw 'Companion recovery suppressed a failed task start.'
-}
-catch {
-    if ($_.Exception.Message -notmatch 'Simulated recovery refusal') { throw }
-}
-if ($script:mockStarts -ne 2) {
-    throw 'Companion recovery started a task on an unsafe path.'
+if ($script:mockStarts -ne 0) {
+    throw 'Companion recovery started a task without proof.'
 }
 
 # Verification for a retry must observe, not restart, the old companion.
@@ -565,7 +584,7 @@ if ($script:mockStarts -ne 2) {
         $argsForProof.StateRoot = $fixture
         $script:mockTask.Actions[0].Arguments = "MCP_V3_RELEASE_ROOT=$($script:mockReleaseRoot) MCP_V3_STATE_ROOT=$fixture companion-cli.js"
         $script:mockTask.State = 'Ready'
-        if ((Ensure-McpV3LocalCompanionRunning @argsForProof -VerifyOnly) -ne 'unverified' -or $script:mockStarts -ne 2) {
+        if ((Ensure-McpV3LocalCompanionRunning @argsForProof -VerifyOnly) -ne 'unverified' -or $script:mockStarts -ne 0) {
             throw 'Read-only proof attempted to restart the companion.'
         }
         $script:mockTask.State = 'Running'
@@ -581,7 +600,7 @@ if ($script:mockStarts -ne 2) {
         if ((Ensure-McpV3LocalCompanionRunning @argsForProof -VerifyOnly) -ne 'unverified') {
             throw 'Recovery proof accepted a different executable.'
         }
-        if ($script:mockStarts -ne 2) { throw 'Recovery verification changed task state.' }
+        if ($script:mockStarts -ne 0) { throw 'Recovery verification changed task state.' }
     }
     finally {
         $script:mockTask.Actions[0].Arguments = $originalArguments
