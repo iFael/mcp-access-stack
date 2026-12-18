@@ -194,9 +194,28 @@ interface BrowserEngineSelection {
   policyReason: string;
 }
 
+export type BrowserOnlyPassiveTabBinding = Readonly<{ ownerScope: string; sessionId: string; taskId: string }>;
+const BROWSER_ONLY_OPAQUE_REF = /^[A-Za-z0-9_-]{1,128}(?![\s\S])/u;
+const BROWSER_ONLY_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+function copyBrowserOnlyPassiveTabBinding(
+  binding: BrowserOnlyPassiveTabBinding | undefined,
+): BrowserOnlyPassiveTabBinding | undefined {
+  if (!binding) return undefined;
+  const { ownerScope, sessionId, taskId } = binding;
+  if (typeof ownerScope !== "string" || ownerScope === "legacy-local" || ownerScope.length > 256 ||
+      !/^[A-Za-z0-9:_-]+(?![\s\S])/u.test(ownerScope) ||
+      typeof sessionId !== "string" || sessionId.length !== 36 || !BROWSER_ONLY_SESSION_ID.test(sessionId) ||
+      typeof taskId !== "string" || taskId.length !== 41 || !taskId.startsWith("task-") ||
+      !BROWSER_ONLY_SESSION_ID.test(taskId.slice(5))) return undefined;
+  return Object.freeze({ ownerScope, sessionId, taskId });
+}
+
 export interface BrowserRuntimeDependencies {
   credentialBroker?: BrowserCredentialBroker;
   telemetry?: BrowserOperationTelemetry;
+  // Internal VM2 composition only. No config/env/HTTP-input mapping.
+  browserOnlyPassiveTabs?: BrowserOnlyPassiveTabBinding;
 }
 
 export class BrowserRuntime implements BrowserExecutor {
@@ -259,6 +278,7 @@ export class BrowserRuntime implements BrowserExecutor {
     persistedTabs: readonly UnifiedBrowserTab[],
     persistedTasks: readonly BrowserTask[],
     credentialBroker: BrowserCredentialBroker,
+    private readonly browserOnlyPassiveTabs: BrowserOnlyPassiveTabBinding | undefined,
   ) {
     this.taskRegistry = new BrowserTaskRegistry(
       persistedTasks,
@@ -371,6 +391,7 @@ export class BrowserRuntime implements BrowserExecutor {
     driverFactory?: BrowserDriverFactory,
     dependencies: BrowserRuntimeDependencies = {},
   ): Promise<BrowserRuntime> {
+    const passiveTabs = copyBrowserOnlyPassiveTabBinding(dependencies.browserOnlyPassiveTabs);
     const sessionRegistry = new BrowserSessionRegistry(config.runtimeDirectory);
     const [persisted, navigationCache] = await Promise.all([
       sessionRegistry.load(),
@@ -432,6 +453,7 @@ export class BrowserRuntime implements BrowserExecutor {
       persisted.tabs,
       persisted.tasks,
       credentialBroker,
+      passiveTabs,
     );
     for (const binding of persisted.bindings) {
       runtime.bindings.set(binding.tabId, binding);
@@ -595,6 +617,52 @@ export class BrowserRuntime implements BrowserExecutor {
     const result = await this.driver.viewport(input);
     await this.checkpoint();
     return result;
+  }
+
+  /** Local composition only: do not produce a reader for any other bound
+   * owner, persistent browser session or task. The read still revalidates it. */
+  createBrowserOnlyPassiveTabReader(
+    expected: BrowserOnlyPassiveTabBinding,
+  ): ((signal: AbortSignal) => readonly string[] | null) | null {
+    const binding = this.browserOnlyPassiveTabs;
+    const canonical = copyBrowserOnlyPassiveTabBinding(expected);
+    if (!binding || !canonical || this.shutdownRequested || this.session.sessionId !== binding.sessionId ||
+        this.session.mode !== "interactive" || this.config.profileMode !== "persistent" ||
+        canonical.ownerScope !== binding.ownerScope || canonical.sessionId !== binding.sessionId ||
+        canonical.taskId !== binding.taskId) return null;
+    return signal => this.readPassiveBrowserOnlyTabRefs({ ownerScope: binding.ownerScope, signal });
+  }
+
+  /** Internal, discovery-only snapshot of registered refs. This authorizes
+   * neither a browser connection nor later use of these refs. The caller must
+   * already hold the owner/session lease and its revocation signal. */
+  readPassiveBrowserOnlyTabRefs(context: OperationContext): readonly string[] | null {
+    const binding = this.browserOnlyPassiveTabs;
+    const { signal } = context;
+    if (!binding || !signal || signal.aborted || this.shutdownRequested ||
+        context.ownerScope !== binding.ownerScope || this.session.sessionId !== binding.sessionId ||
+        this.session.mode !== "interactive" || this.config.profileMode !== "persistent") return null;
+
+    const matching = this.taskRegistry.accessibleTasks(context).filter(task => task.taskId === binding.taskId);
+    const task = matching.length === 1 ? matching[0] : undefined;
+    if (!task || task.state !== "active" || task.tabIds.length > 100) return null;
+    const expiresAtMs = Date.parse(task.expiresAt);
+    if (!(Date.now() < expiresAtMs)) return null;
+
+    const refs = new Set<string>();
+    for (const tabId of task.tabIds) {
+      if (refs.has(tabId) || tabId.length > 128 || !BROWSER_ONLY_OPAQUE_REF.test(tabId) ||
+          this.taskRegistry.taskIdForTab(tabId) !== binding.taskId) return null;
+      const logical = this.unifiedTabs.get(tabId);
+      if (!logical || logical.sessionId !== binding.sessionId || logical.taskId !== binding.taskId ||
+          logical.ownership !== "mcp" || logical.lifecycle === "external") return null;
+      try {
+        // This is only an in-memory lookup; do not call resolveScoped or tabs.
+        if (this.tabsRegistry.assertMcpOwned(tabId).taskId !== binding.taskId) return null;
+      } catch { return null; }
+      refs.add(tabId);
+    }
+    return !signal.aborted && !this.shutdownRequested && Date.now() < expiresAtMs ? [...refs] : null;
   }
 
   async tabs(

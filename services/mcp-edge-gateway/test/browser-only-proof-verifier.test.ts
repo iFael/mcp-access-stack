@@ -1,11 +1,27 @@
 import { beforeAll, describe, expect, it, jest } from "@jest/globals";
 import { SignJWT } from "edge-browser-jose";
+import { pendingBrowserOnlyEnrollmentKey } from "../src/control-plane/account-store.js";
+import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
+import { readBrowserOnlyInitialEnrollmentPolicy, AUXILIARY_SLOT_AUTHORITY_KEY } from "../src/control-plane/runtime.js";
+import {
+  browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, browserOnlyInitialProofChallengeKey,
+  planBrowserOnlyInitialProofChallenge, readCurrentBrowserOnlyInitialProofContext,
+  type BrowserOnlyInitialProofChallenge, type PendingBrowserOnlyEnrollment,
+} from "../src/control-plane/browser-only-pending-enrollment.js";
+import { issueBrowserOnlyChallengeFromRequest } from "../src/control-plane/browser-only-challenge-request.js";
 import { EdgeAccountStore, type AccountStorage } from "../src/control-plane/account-store.js";
 import {
+  takeBrowserOnlyUnattachedReservationWitness,
+  verifyAndBindBrowserOnlyInitialProof,
+  verifyAndConsumeBrowserOnlyInitialProof,
   verifyAndConsumeBrowserOnlyProof,
   verifyBrowserOnlyProof,
   type BrowserOnlyProofExpectation,
 } from "../src/control-plane/browser-only-proof-verifier.js";
+
+jest.unstable_mockModule("cloudflare:workers", () => ({
+  DurableObject: class { constructor(protected readonly ctx: unknown) {} },
+}), { virtual: true });
 
 const proofType = "mcp-browser-only-proof+jwt";
 const issuedAt = 1_750_000_000;
@@ -230,5 +246,1035 @@ describe("internal JOSE proof consumption (no admission or dispatch)", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+const v2ProofType = "mcp-browser-only-initial-proof-v2+jwt";
+
+// Serialize the fixture's transactions and commit their staged rows only when
+// their callbacks resolve. This models callback rollback, not a real DO.
+function stagedV2Storage() {
+  let rows = new Map<string, unknown>();
+  let tail: Promise<unknown> = Promise.resolve();
+  let afterStagedPut: ((key: string, value: unknown) => void) | undefined;
+  const clone = <T>(value: T) => structuredClone(value);
+  return {
+    get: async <T>(key: string) => clone(rows.get(key)) as T | undefined,
+    put: async <T>(key: string, value: T) => { rows.set(key, clone(value)); },
+    delete: async (key: string) => rows.delete(key),
+    onStagedPut(hook: (key: string, value: unknown) => void) { afterStagedPut = hook; },
+    transaction<T>(apply: (transaction: AccountStorage) => Promise<T>): Promise<T> {
+      const pending = tail.then(async () => {
+        const staged = clone(rows);
+        const result = await apply({
+          get: async <T>(key: string) => clone(staged.get(key)) as T | undefined,
+          put: async <T>(key: string, value: T) => {
+            staged.set(key, clone(value));
+            afterStagedPut?.(key, clone(value));
+          },
+          delete: async (key: string) => staged.delete(key),
+        });
+        rows = staged;
+        return result;
+      });
+      tail = pending.then(() => undefined, () => undefined);
+      return pending;
+    },
+  };
+}
+
+async function initialV2Exchange() {
+  const storage = stagedV2Storage();
+  const accounts = new EdgeAccountStore(storage);
+  const owner = await accounts.createSingleUserIdentity("Synthetic v2 proof owner");
+  const origin = "https://edge.example.test";
+  const oauth = new EdgeOwnerOAuth(storage, {
+    ownerSecret: "fixture password for canonical v2 proof owner", publicBaseUrl: new URL(origin), mcpPath: "/mcp",
+    scopes: ["workspaces:read"], accessTokenTtlSeconds: 60, refreshTokenTtlSeconds: 600, resourceName: "V2 fixture",
+  });
+  await oauth.activateSingleUser(owner.id);
+  const deadline = new Date(observedAt + 120_000).toISOString();
+  const settings = { version: 1, revision: 4, ownerUserId: owner.id,
+    registrationId: "brg_10000000-2000-4000-8000-100000000002",
+    runtimeId: "rt_10000000-2000-4000-8000-100000000003" };
+  const config = {
+    MCP_PUBLIC_BASE_URL: origin, MCP_BROWSER_ONLY_AUX_SLOT: JSON.stringify(settings),
+    MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: deadline,
+  };
+  const policy = readBrowserOnlyInitialEnrollmentPolicy(config);
+  if (!policy) throw new Error("expected trusted enrollment test policy");
+  const { slot } = policy;
+  const slotRow = { ...settings, state: "approved", slotId: slot.slotId, purpose: slot.purpose, audience: slot.audience };
+  await storage.put(AUXILIARY_SLOT_AUTHORITY_KEY, slotRow);
+  const pending: PendingBrowserOnlyEnrollment = {
+    version: 2, state: "pending-possession", operationId: crypto.randomUUID(), recordedAtMs: observedAt - 25,
+    confirmationExpiresAtMs: observedAt + 1000,
+    binding: { ownerUserId: owner.id, slotId: slot.slotId, slotRevision: slot.revision, registrationId: slot.registrationId,
+      runtimeId: slot.runtimeId, audience: slot.audience, purpose: slot.purpose },
+    grant: { routeClass: "browser-only", expiresAt: deadline },
+    pin: { keyVersion: 1, keyFingerprint: expectation.binding.keyFingerprint, publicKeySpkiDer: expectation.publicKeySpkiDer },
+    commitObservation: { observedAtMs: observedAt - 10, credentialVersion: await oauth.viewerCredentialVersion() },
+  };
+  const initial = planBrowserOnlyInitialProofChallenge(pending, undefined, observedAt, Date.parse(deadline));
+  if (!initial) throw new Error("expected server-derived v2 challenge");
+  const pendingKey = pendingBrowserOnlyEnrollmentKey(slot.registrationId);
+  const challengeKey = browserOnlyInitialProofChallengeKey(slot.registrationId);
+  await storage.put(pendingKey, pending);
+  await storage.put(challengeKey, initial);
+  const signedUntil = observedAt + 30_000;
+  const claims = {
+    iss: slot.registrationId, sub: slot.runtimeId, aud: slot.audience, jti: initial.attemptId, nonce: initial.nonce,
+    iat: observedAt / 1000, exp: signedUntil / 1000, ownerUserId: owner.id, registrationId: slot.registrationId,
+    runtimeId: slot.runtimeId, browserEpoch: initial.browserEpoch, connectionGeneration: initial.connectionGeneration,
+    purpose: slot.purpose, keyFingerprint: pending.pin.keyFingerprint, keyVersion: pending.pin.keyVersion,
+    slotRevision: slot.revision,
+  };
+  const sign = (override: Record<string, unknown> = {}, typ = v2ProofType) =>
+    new SignJWT({ ...claims, ...override }).setProtectedHeader({ typ, alg: "Ed25519" }).sign(fixtureKey);
+  return { storage, slotRow, config, policy, challengeKey, initial, claims, sign, signedUntil,
+    consume: (proof: unknown) => verifyAndConsumeBrowserOnlyInitialProof(storage, policy, initial.attemptId, proof),
+    bind: (proof: unknown) => verifyAndBindBrowserOnlyInitialProof(storage, policy, initial.attemptId, proof) };
+}
+
+const panelPassword = "fixture password for canonical v2 proof owner";
+
+async function auxiliaryLaneFixture(
+  existing?: Awaited<ReturnType<typeof initialV2Exchange>>,
+  gate?: import("../src/control-plane/browser-only-wire.js").BrowserOnlyProtectedWireGate,
+) {
+  const f = existing ?? await initialV2Exchange();
+  const { BrowserOnlyConnectorLane, BROWSER_ONLY_CONNECTOR_TAG } =
+    await import("../src/control-plane/browser-only-connector.js");
+  const { default: worker, createEdgeWorker, McpSession } = await import("../src/index.js");
+  const mockSocket = (initial: unknown) => {
+    let value = initial;
+    return {
+      readyState: 1, send: jest.fn((_frame: string) => {}), close: jest.fn(),
+      deserializeAttachment: jest.fn(() => value),
+      serializeAttachment: jest.fn((attachment: unknown) => { value = attachment; }),
+    };
+  };
+  const primary = mockSocket({ role: "connector", ready: true, protocolVersion: 3 });
+  const auxiliary = mockSocket(null);
+  let fixtureSocket = auxiliary;
+  let proof: unknown = await f.sign();
+  let attemptId = f.initial.attemptId;
+  const readProof = jest.fn(() => ({ attemptId, proof }));
+  const openPair = jest.fn(() => ({ socket: fixtureSocket as unknown as WebSocket, response: new Response(null, { status: 204 }) }));
+  const ctx = {
+    storage: f.storage,
+    blockConcurrencyWhile: jest.fn((callback: () => Promise<void>) => callback()),
+    getWebSockets: jest.fn((tag: string) => tag === "connector" ? [primary] : []),
+    acceptWebSocket: jest.fn(), waitUntil: jest.fn(),
+  };
+  const env = { ...f.config, MCP_EDGE_ENABLED: "true", MCP_OWNER_TOKEN: panelPassword, MCP_OWNER_OAUTH_SCOPES: "workspaces:read",
+    MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS: "60", MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS: "600", MCP_OWNER_RESOURCE_NAME: "V2 fixture",
+    MCP_SESSION: { idFromName: jest.fn(() => "fixture"), get: jest.fn(() => session) } };
+  const lane = new BrowserOnlyConnectorLane(f.storage, env, { readProof, openPair });
+  const session = new McpSession(ctx as never, env as never, lane, gate);
+  await ctx.blockConcurrencyWhile.mock.results[0]?.value;
+  const request = () => new Request(f.initial.audience + "?protocol=3", {
+    headers: { upgrade: "websocket", "x-mcp-connector-role": "browser-only" },
+  });
+  const authenticate = async () => ({
+    ownerScope: "owner" as const, userId: f.initial.ownerUserId, subject: "fixture-principal", scopes: ["workspaces:read"],
+  });
+  return { ...f, BROWSER_ONLY_CONNECTOR_TAG, worker, wireWorker: createEdgeWorker(gate), env, ctx, lane, session, primary, auxiliary, request,
+    attach: () => lane.accept(request(), (socket, tags) => { ctx.acceptWebSocket(socket, tags); }),
+    authenticate, readProof, openPair, selectSocket: (socket: typeof auxiliary) => { fixtureSocket = socket; },
+    makeAuxiliarySocket: () => mockSocket(null),
+    selectProof: (value: unknown, nextAttemptId = f.initial.attemptId) => { proof = value; attemptId = nextAttemptId; },
+    send: () => lane.sendBrowserTabs(authenticate, f.initial.runtimeId) };
+}
+
+describe("private browser-only tab replies on the bound Durable Object socket", () => {
+  async function tabsFixture() {
+    const issuer = await authenticatedRequestFixture();
+    await issuer.storage.delete(issuer.challengeKey);
+    const issued = await issuer.issue(await issuer.proofFor());
+    if (issued.kind !== "issued") throw new Error("Expected a host challenge");
+    const f = await auxiliaryLaneFixture(issuer);
+    f.selectProof(await issuer.possession(issued.challenge), issued.challenge.attemptId);
+    expect((await f.attach()).status).toBe(204);
+
+    // Fixture session authority only. Not an OAuth scope, enrollment, or
+    // production tool caller. Its exact current row is part of the lease read.
+    const sessionKey = "fixture:tab-list-session";
+    const principal = await f.authenticate();
+    const actor = { sessionRef: "test-session-1", ownerUserId: principal.userId,
+      subject: principal.subject, capability: "browser_tabs" as const };
+    await f.storage.put(sessionKey, actor);
+    const authority = {
+      authenticate: async () => actor,
+      checkSession: jest.fn(async (tx: Pick<AccountStorage, "get">, expected: typeof actor) => {
+        const current = await tx.get<typeof actor>(sessionKey);
+        return current?.sessionRef === expected.sessionRef && current.ownerUserId === expected.ownerUserId &&
+          current.subject === expected.subject && current.capability === expected.capability;
+      }),
+    };
+    const launch = async () => {
+      let sent!: (frame: string) => void;
+      const dispatch = new Promise<string>(resolve => { sent = resolve; });
+      f.auxiliary.send.mockImplementationOnce(frame => { sent(frame); });
+      const response = f.lane.requestBrowserTabs(authority, f.initial.runtimeId);
+      const frame = await Promise.race([dispatch, response.then(() => { throw new Error("Tab request was not sent"); })]);
+      const request = JSON.parse(frame) as { requestId: string };
+      expect(request).toEqual({ type: "browser-only-tabs", version: 1, requestId: expect.any(String) });
+      return { response, reply: (requestId = request.requestId) => JSON.stringify({
+        type: "browser-only-tabs-result", version: 1, requestId, status: "ok", tabRefs: ["tab_fixture"],
+      }) };
+    };
+    const receive = async (frame: string) => {
+      f.session.webSocketMessage(f.auxiliary as unknown as WebSocket, frame);
+      await f.ctx.waitUntil.mock.calls.at(-1)?.[0];
+    };
+    return { ...f, actor, authority, sessionKey, launch, receive };
+  }
+
+  it("returns the exact owner's refs only through B, not a mismatched socket or request", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await tabsFixture();
+      await expect(f.lane.requestBrowserTabs(undefined, f.initial.runtimeId)).resolves.toEqual({ status: "unavailable" });
+      await expect(f.lane.requestBrowserTabs({ ...f.authority,
+        authenticate: async () => ({ ...f.actor, ownerUserId: "not the owner" }),
+      }, f.initial.runtimeId)).resolves.toEqual({ status: "unavailable" });
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      const { response, reply } = await f.launch();
+      await expect(f.lane.requestBrowserTabs(f.authority, f.initial.runtimeId)).resolves.toEqual({ status: "unavailable" });
+      await f.lane.receiveBrowserTabs(f.primary as unknown as WebSocket, reply());
+      await f.receive(reply(crypto.randomUUID()));
+      expect(f.authority.checkSession).toHaveBeenCalledTimes(1);
+      await f.receive(reply());
+      await expect(response).resolves.toEqual({ status: "ok", tabRefs: ["tab_fixture"] });
+      await f.receive(reply()); // Same wire ID cannot deliver again.
+      expect(f.authority.checkSession).toHaveBeenCalledTimes(2);
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+      expect(f.primary.serializeAttachment).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it.each(["session rotated", "expired", "slot revoked", "socket closed"] as const)(
+    "discards pending refs when %s without waiting under the slot guard", async outcome => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const f = await tabsFixture();
+        const { response, reply } = await f.launch();
+        switch (outcome) {
+          case "session rotated":
+            await f.storage.put(f.sessionKey, { ...f.actor, sessionRef: "test-session-2" });
+            await f.receive(reply());
+            break;
+          case "expired":
+            await jest.advanceTimersByTimeAsync(5_000);
+            break;
+          case "slot revoked":
+            await f.lane.runAuthorityMutation(() => f.storage.transaction(tx =>
+              tx.put(AUXILIARY_SLOT_AUTHORITY_KEY, { ...f.slotRow, state: "revoked", revision: f.slotRow.revision + 1 })));
+            expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+            break;
+          case "socket closed":
+            f.session.webSocketClose(f.auxiliary as unknown as WebSocket, 1000, "", true);
+            break;
+        }
+        await expect(response).resolves.toEqual({ status: "unavailable" });
+        await f.lane.receiveBrowserTabs(f.auxiliary as unknown as WebSocket, reply());
+        expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+        expect(f.primary.send).not.toHaveBeenCalled();
+        expect(f.primary.close).not.toHaveBeenCalled();
+      } finally { jest.useRealTimers(); }
+    },
+  );
+});
+
+describe("authenticated auxiliary attach and guarded browser_tabs in process only", () => {
+  it("keeps the public Worker dark and admits one signed private invocation to B, never A", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await auxiliaryLaneFixture();
+      expect(await f.send()).toBe(false);
+      expect((await f.worker.fetch(f.request(), f.env as never)).status).toBe(403);
+      expect(f.env.MCP_SESSION.get).not.toHaveBeenCalled();
+      expect(f.readProof).not.toHaveBeenCalled();
+      const replies = await Promise.all([f.attach(), f.attach()]);
+      // Fake transport response, not a claim that a real WSS was upgraded.
+      expect(replies.map(result => result.status).sort()).toEqual([204, 403]);
+      expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[0]).toBe(f.auxiliary);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[1]).toEqual([f.BROWSER_ONLY_CONNECTOR_TAG]);
+      expect(f.auxiliary.deserializeAttachment()).toEqual({ role: f.BROWSER_ONLY_CONNECTOR_TAG, version: 1 });
+      expect(await f.lane.sendBrowserTabs(f.authenticate, "different runtime")).toBe(false);
+      expect(await f.lane.sendBrowserTabs(async () => ({ ...await f.authenticate(), userId: "different owner" }),
+        f.initial.runtimeId)).toBe(false);
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      expect(await f.send()).toBe(true);
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(f.auxiliary.send.mock.calls[0]?.[0] ?? "")).toEqual({
+        type: "browser-only-tabs", version: 1, requestId: expect.stringMatching(/^[0-9a-f-]{36}$/u),
+      });
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+      expect(f.ctx.getWebSockets).not.toHaveBeenCalled();
+      jest.setSystemTime(f.signedUntil);
+      expect(await f.send()).toBe(false);
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("holds browser dispatch across the actual owner revocation CAS and closes only B", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const exchange = await initialV2Exchange();
+      const { EXPECTED_MCP_CONTRACT_REVISION, MCP_CONTRACT_ROLLOUT_STORAGE_KEY } = await import("../src/contract-compatibility.js");
+      const { persistMcpCatalogSnapshot } = await import("../src/control-plane/active-catalog.js");
+      const { EDGE_BUILD_MCP_CATALOG } = await import("../src/control-plane/runtime.js");
+      // Mirror a configured DO before its cold-start reads. The real admin
+      // handler must still reject a missing rollout and verify the owner.
+      await persistMcpCatalogSnapshot(exchange.storage, EDGE_BUILD_MCP_CATALOG);
+      await exchange.storage.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, {
+        version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION,
+      });
+      const f = await auxiliaryLaneFixture(exchange);
+      expect((await f.attach()).status).toBe(204);
+      let signalAuthStarted!: () => void;
+      let resumeAuth!: (principal: Awaited<ReturnType<typeof f.authenticate>>) => void;
+      const authStarted = new Promise<void>(resolve => { signalAuthStarted = resolve; });
+      const blockedAuth = new Promise<Awaited<ReturnType<typeof f.authenticate>>>(resolve => { resumeAuth = resolve; });
+      const waitingDispatch = f.lane.sendBrowserTabs(() => {
+        signalAuthStarted();
+        return blockedAuth;
+      }, f.initial.runtimeId);
+      await authStarted;
+      const origin = f.config.MCP_PUBLIC_BASE_URL;
+      const post = (path: string, body: Record<string, string>, cookie?: string) =>
+        f.session.fetch(new Request(origin + path, { method: "POST",
+          headers: { origin, "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded",
+            ...(cookie ? { cookie } : {}) },
+          body: new URLSearchParams(body) }));
+      const login = await post("/admin/devices", { owner_password: panelPassword });
+      expect(login.status).toBe(303);
+      const cookie = login.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+      const path = "/admin/devices/browser-slot";
+      const preview = await post(path, { action: "begin_revoke" }, cookie);
+      expect(preview.status).toBe(200);
+      const html = await preview.text();
+      const operationId = /name="operation_id" value="([0-9a-f-]{36})"/u.exec(html)?.[1];
+      const digest = /name="confirmation_digest" value="([0-9a-f]{64})"/u.exec(html)?.[1];
+      if (!operationId || !digest) throw new Error("expected owner-confirmed revocation form");
+      let competingDispatch: Promise<boolean> | undefined;
+      f.storage.onStagedPut((key, value) => {
+        if (key === AUXILIARY_SLOT_AUTHORITY_KEY && (value as { state?: string }).state === "revoked") competingDispatch = f.send();
+      });
+      const revoked = await post(path, { action: "revoke", operation_id: operationId,
+        confirmation_digest: digest, owner_password: panelPassword }, cookie);
+      expect(revoked.status).toBe(303);
+      expect(await f.storage.get(AUXILIARY_SLOT_AUTHORITY_KEY)).toMatchObject({ state: "revoked", revision: 5 });
+      expect(await competingDispatch).toBe(false);
+      resumeAuth(await f.authenticate());
+      expect(await waitingDispatch).toBe(false);
+      expect(await f.send()).toBe(false);
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("does not accept a socket if its proof deadline passes during candidate construction", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await auxiliaryLaneFixture();
+      const create = f.openPair.getMockImplementation()!;
+      f.openPair.mockImplementation(() => {
+        const pair = create();
+        jest.setSystemTime(f.signedUntil);
+        return pair;
+      });
+      expect((await f.attach()).status).toBe(403);
+      expect(f.openPair).toHaveBeenCalledTimes(1);
+      expect(f.ctx.acceptWebSocket).not.toHaveBeenCalled();
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("rechecks the deadline just before send after passing the asynchronous authority readback", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await auxiliaryLaneFixture();
+      expect((await f.attach()).status).toBe(204);
+      let readyReads = 0;
+      Object.defineProperty(f.auxiliary, "readyState", { get() {
+        if (++readyReads === 2) jest.setSystemTime(f.signedUntil);
+        return 1;
+      } });
+      expect(await f.send()).toBe(false);
+      expect(readyReads).toBe(2);
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it.each(["unverified proof", "lost bind ACK", "existing primary socket"] as const)(
+    "does not attach or dispatch after %s", async reason => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const f = await auxiliaryLaneFixture();
+        if (reason === "unverified proof") f.selectProof("synthetic-unverified");
+        if (reason === "existing primary socket") f.selectSocket(f.primary);
+        if (reason === "lost bind ACK") {
+          const original = f.storage.transaction.bind(f.storage);
+          jest.spyOn(f.storage, "transaction").mockImplementation(async work => {
+            const result = await original(work);
+            if ((await f.storage.get<{ state: string }>(f.challengeKey))?.state === "bound-inactive") {
+              throw new Error("fixture lost bind decision");
+            }
+            return result;
+          });
+        }
+        expect((await f.attach()).status).toBe(403);
+        expect(await f.send()).toBe(false);
+        if (reason === "existing primary socket") expect(f.openPair).toHaveBeenCalledTimes(1);
+        else expect(f.openPair).not.toHaveBeenCalled();
+        expect(f.ctx.acceptWebSocket).not.toHaveBeenCalled();
+        expect(f.primary.serializeAttachment).not.toHaveBeenCalled();
+        expect(f.primary.close).not.toHaveBeenCalled();
+        expect(f.primary.send).not.toHaveBeenCalled();
+        expect(f.auxiliary.send).not.toHaveBeenCalled();
+      } finally { jest.useRealTimers(); }
+    },
+  );
+});
+
+const requestProofType = "mcp-browser-only-challenge-request-v2+jwt";
+
+async function authenticatedRequestFixture() {
+  const f = await initialV2Exchange();
+  const hostKey = browserOnlyAuthenticatedProofChallengeKey(f.initial.registrationId);
+  const ledgerKey = browserOnlyChallengeRequestLedgerKey(f.initial.registrationId);
+  const proofFor = (overrides: Record<string, unknown> = {}, key: CryptoKey = fixtureKey, typ = requestProofType) => {
+    const iat = Math.floor(Date.now() / 1000);
+    return new SignJWT({
+      iss: f.initial.registrationId, sub: f.initial.runtimeId, aud: f.initial.audience,
+      jti: "bcr_" + crypto.randomUUID(), iat, exp: iat + 20,
+      ownerUserId: f.initial.ownerUserId, registrationId: f.initial.registrationId, runtimeId: f.initial.runtimeId,
+      purpose: "browser-only-challenge-request", slotRevision: f.initial.slotRevision, keyVersion: f.initial.keyVersion,
+      keyFingerprint: f.initial.keyFingerprint, ...overrides,
+    }).setProtectedHeader({ typ, alg: "Ed25519" }).sign(key);
+  };
+  const issue = (proof: unknown) => issueBrowserOnlyChallengeFromRequest(f.storage, f.policy, proof);
+  const possession = (challenge: BrowserOnlyInitialProofChallenge) => f.sign({
+    jti: challenge.attemptId, nonce: challenge.nonce, browserEpoch: challenge.browserEpoch,
+    connectionGeneration: challenge.connectionGeneration, iat: Math.floor(Date.now() / 1000),
+    exp: Math.floor(Math.min(Date.now() + 20_000, challenge.expiresAtMs) / 1000),
+  });
+  return { ...f, hostKey, ledgerKey, proofFor, issue, possession,
+    read: (challenge: BrowserOnlyInitialProofChallenge) =>
+      readCurrentBrowserOnlyInitialProofContext(f.storage, f.policy, challenge.attemptId),
+    bindHost: async (challenge: BrowserOnlyInitialProofChallenge) => verifyAndBindBrowserOnlyInitialProof(
+      f.storage, f.policy, challenge.attemptId, await possession(challenge),
+    ),
+  };
+}
+
+describe("authenticated browser challenge issue / reconnect with in-process transport", () => {
+  it("routes a permitted signed POST then possession upgrade through Worker and DO without a legacy or public bypass", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const issuer = await authenticatedRequestFixture();
+      // In-process only, both sides receive the exact Request from this
+      // fixture. A real ingress gate cannot use this object-identity trick.
+      const authorizedRequests = new WeakSet<Request>();
+      const gate = jest.fn((request: Request, _stage: "worker" | "durable-object", _mode: "issue" | "attach") =>
+        authorizedRequests.has(request));
+      const f = await auxiliaryLaneFixture(issuer, gate);
+      const url = issuer.initial.audience + "?protocol=3";
+      const role = { "x-mcp-connector-role": "browser-only" };
+      const post = (proof: string) => new Request(url, { method: "POST",
+        headers: { ...role, "content-type": "application/jwt" }, body: proof });
+      const get = (attempt: string, proof: string) => new Request(url, {
+        headers: { ...role, upgrade: "websocket", "x-mcp-browser-only-attempt": attempt,
+          "x-mcp-browser-only-proof": proof },
+      });
+      const noTrust = post(await issuer.proofFor());
+      expect((await f.worker.fetch(noTrust, f.env as never)).status).toBe(403); // default Worker is dark
+      expect((await f.wireWorker.fetch(noTrust, f.env as never)).status).toBe(403);
+      expect(noTrust.bodyUsed).toBe(false);
+      expect(f.env.MCP_SESSION.get).not.toHaveBeenCalled();
+      expect((await f.session.fetch(noTrust)).status).toBe(403); // DO repeats the guard
+      expect(noTrust.bodyUsed).toBe(false);
+
+      const legacyOwnerProof = get(issuer.initial.attemptId, await issuer.sign());
+      authorizedRequests.add(legacyOwnerProof);
+      expect((await f.wireWorker.fetch(legacyOwnerProof, f.env as never)).status).toBe(403);
+      expect(await issuer.storage.get(issuer.challengeKey)).toEqual(issuer.initial); // never consumed by wire
+      expect(f.openPair).not.toHaveBeenCalled();
+
+      jest.setSystemTime(issuer.initial.expiresAtMs);
+      const oversized = post("x".repeat(4097));
+      authorizedRequests.add(oversized);
+      expect(oversized.headers.get("content-length")).toBeNull();
+      expect((await f.wireWorker.fetch(oversized, f.env as never)).status).toBe(403);
+      expect(await issuer.storage.get(issuer.hostKey)).toBeUndefined();
+      expect(await issuer.storage.get(issuer.ledgerKey)).toBeUndefined();
+
+      const signedRequest = await issuer.proofFor();
+      const request = post(signedRequest);
+      authorizedRequests.add(request);
+      const issued = await f.wireWorker.fetch(request, f.env as never);
+      expect(issued.status).toBe(200);
+      expect(issued.headers.get("cache-control")).toBe("no-store");
+      const issuedBody = await issued.text();
+      expect(issuedBody).not.toContain(signedRequest);
+      const reply = JSON.parse(issuedBody) as { kind: string; challenge: BrowserOnlyInitialProofChallenge };
+      expect(reply.kind).toBe("issued");
+      expect(reply.challenge.connectionGeneration).toBe(2);
+      expect(f.openPair).not.toHaveBeenCalled();
+      const possession = await issuer.possession(reply.challenge);
+      const upgrade = get(reply.challenge.attemptId, possession);
+      expect((await f.wireWorker.fetch(upgrade, f.env as never)).status).toBe(403);
+      authorizedRequests.add(upgrade);
+      const attached = await f.wireWorker.fetch(upgrade, f.env as never);
+      // The transport's fake 204 is a sentinel for attach success, not a real
+      // 101 or handshake test. No ack or tabs are emitted on a provisional socket.
+      expect(attached.status).toBe(204);
+      expect(attached.headers.get("sec-websocket-protocol")).toBeNull();
+      expect(f.readProof).not.toHaveBeenCalled(); // use only the strict carrier proof
+      expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[0]).toBe(f.auxiliary);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[1]).toEqual([f.BROWSER_ONLY_CONNECTOR_TAG]);
+      const duplicate = get(reply.challenge.attemptId, possession);
+      authorizedRequests.add(duplicate);
+      expect((await f.wireWorker.fetch(duplicate, f.env as never)).status).toBe(403);
+      expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+      expect(f.primary.serializeAttachment).not.toHaveBeenCalled();
+      expect(gate.mock.calls.filter(([candidate]) => candidate === request).map(([, stage]) => stage))
+        .toEqual(["worker", "durable-object"]);
+      expect(gate.mock.calls.filter(([candidate]) => candidate === upgrade).map(([, stage]) => stage))
+        .toEqual(["worker", "worker", "durable-object"]);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it.each(["lost bind ACK", "uncertain socket accept"] as const)(
+    "reports %s on the wire without a live lease or a second acceptance", async outcome => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const issuer = await authenticatedRequestFixture();
+        await issuer.storage.delete(issuer.challengeKey);
+        const signed = await issuer.issue(await issuer.proofFor());
+        if (signed.kind !== "issued") throw new Error("expected authenticated fixture challenge");
+        const f = await auxiliaryLaneFixture(issuer, () => true); // test-only protected ingress
+        let dropped = false;
+        if (outcome === "lost bind ACK") {
+          const original = issuer.storage.transaction.bind(issuer.storage);
+          jest.spyOn(issuer.storage, "transaction").mockImplementation(async work => {
+            const result = await original(work);
+            if (!dropped && (await issuer.storage.get<{ state: string }>(issuer.hostKey))?.state === "bound-inactive") {
+              dropped = true;
+              throw new Error("fixture lost the acknowledgement after commit");
+            }
+            return result;
+          });
+        } else {
+          f.ctx.acceptWebSocket.mockImplementation(() => { throw new Error("fixture acceptance became unobservable"); });
+        }
+        const possession = await issuer.possession(signed.challenge);
+        const request = () => new Request(issuer.initial.audience + "?protocol=3", {
+          headers: { upgrade: "websocket", "x-mcp-connector-role": "browser-only",
+            "x-mcp-browser-only-attempt": signed.challenge.attemptId, "x-mcp-browser-only-proof": possession },
+        });
+        const ambiguous = await f.wireWorker.fetch(request(), f.env as never);
+        expect(ambiguous.status).toBe(503);
+        expect(ambiguous.headers.get("cache-control")).toBe("no-store");
+        expect(await ambiguous.json()).toEqual({ error: "connector_unavailable" });
+        const expectedAttempts = outcome === "lost bind ACK" ? 0 : 1;
+        expect(f.openPair).toHaveBeenCalledTimes(expectedAttempts);
+        expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(expectedAttempts);
+        expect(f.auxiliary.close).toHaveBeenCalledTimes(expectedAttempts);
+        expect(await issuer.storage.get(issuer.hostKey)).toMatchObject({ state: "bound-inactive" });
+        expect((await f.wireWorker.fetch(request(), f.env as never)).status).toBe(403);
+        expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(expectedAttempts);
+        expect(await f.send()).toBe(false);
+        expect(f.primary.close).not.toHaveBeenCalled();
+        expect(f.primary.send).not.toHaveBeenCalled();
+      } finally { jest.useRealTimers(); }
+    },
+  );
+
+  it("moves an expired B1 to one authenticated B2 without letting a stale B1 or duplicate affect B2 or A", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const issuer = await authenticatedRequestFixture();
+      await issuer.storage.delete(issuer.challengeKey);
+      const f = await auxiliaryLaneFixture(issuer);
+      const first = await issuer.issue(await issuer.proofFor());
+      if (first.kind !== "issued") throw new Error("expected authenticated B1 challenge");
+      const firstProof = await issuer.possession(first.challenge);
+      f.selectProof(firstProof, first.challenge.attemptId);
+      expect((await f.attach()).status).toBe(204);
+      expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[0]).toBe(f.auxiliary);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[1]).toEqual([f.BROWSER_ONLY_CONNECTOR_TAG]);
+      expect(await issuer.storage.get(issuer.hostKey)).toMatchObject({ state: "bound-inactive", connectionGeneration: 1 });
+      const b1Binding = await issuer.storage.get(issuer.hostKey);
+      await expect(issuer.issue(await issuer.proofFor())).resolves.toEqual({ kind: "denied" });
+      expect(await issuer.storage.get(issuer.hostKey)).toEqual(b1Binding);
+      expect(await f.send()).toBe(true);
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+      expect(f.auxiliary.close).not.toHaveBeenCalled();
+
+      // Advance past the original deadline without a close callback or send:
+      // B1 is still the in-process incumbent, but no longer eligible.
+      jest.setSystemTime(first.challenge.expiresAtMs);
+      const second = await issuer.issue(await issuer.proofFor());
+      if (second.kind !== "issued") throw new Error("expected authenticated B2 challenge");
+      expect(second.challenge.connectionGeneration).toBe(first.challenge.connectionGeneration + 1);
+      expect(second.challenge.attemptId).not.toBe(first.challenge.attemptId);
+      expect(second.challenge.nonce).not.toBe(first.challenge.nonce);
+      expect(second.challenge.browserEpoch).not.toBe(first.challenge.browserEpoch);
+      expect(f.auxiliary.close).not.toHaveBeenCalled();
+
+      const replacement = f.makeAuxiliarySocket();
+      const secondProof = await issuer.possession(second.challenge);
+      f.selectSocket(replacement);
+      f.selectProof(secondProof, second.challenge.attemptId);
+      const replies = await Promise.all([f.attach(), f.attach()]);
+      expect(replies.map(response => response.status).sort()).toEqual([204, 403]);
+      expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(2);
+      expect(f.ctx.acceptWebSocket.mock.calls[1]?.[0]).toBe(replacement);
+      expect(f.ctx.acceptWebSocket.mock.calls[1]?.[1]).toEqual([f.BROWSER_ONLY_CONNECTOR_TAG]);
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(replacement.close).not.toHaveBeenCalled();
+
+      // The old socket's delayed event and both attempts' replays must not
+      // remove the new lease or create another pair.
+      f.session.webSocketClose(f.auxiliary as unknown as WebSocket, 1000, "fixture delayed close", true);
+      f.selectProof(firstProof, first.challenge.attemptId);
+      expect((await f.attach()).status).toBe(403);
+      f.selectProof(secondProof, second.challenge.attemptId);
+      expect((await f.attach()).status).toBe(403);
+      expect(f.openPair).toHaveBeenCalledTimes(2);
+      expect(await f.send()).toBe(true);
+      expect(replacement.send).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(replacement.send.mock.calls[0]?.[0] ?? "")).toMatchObject({ type: "browser-only-tabs", version: 1 });
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(replacement.close).not.toHaveBeenCalled();
+      expect(await issuer.storage.get(issuer.hostKey)).toMatchObject({
+        state: "bound-inactive", attemptId: second.challenge.attemptId, connectionGeneration: 2,
+      });
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+      expect(f.primary.serializeAttachment).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("does not issue a nonce without the canonical short request proof and enforces a cheap pre-key budget", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await authenticatedRequestFixture();
+      await f.storage.delete(f.challengeKey);
+      await expect(f.issue(undefined)).resolves.toEqual({ kind: "denied" });
+      await expect(f.issue("x".repeat(4097))).resolves.toEqual({ kind: "denied" });
+      const foreign = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]) as CryptoKeyPair;
+      const attacks = [
+        await f.proofFor({}, foreign.privateKey),
+        await f.proofFor({ purpose: "browser-only" }),
+        await f.proofFor({ nonce: f.initial.nonce }),
+        await f.proofFor({ aud: [f.initial.audience] }),
+        await f.proofFor({}, fixtureKey, v2ProofType),
+      ];
+      for (const signed of attacks) await expect(f.issue(signed)).resolves.toEqual({ kind: "denied" });
+      const valid = await f.proofFor();
+      const imports = jest.spyOn(crypto.subtle, "importKey");
+      try {
+        await expect(f.issue(valid)).resolves.toEqual({ kind: "denied" });
+        expect(imports).not.toHaveBeenCalled();
+      } finally { imports.mockRestore(); }
+      expect(await f.storage.get(f.hostKey)).toBeUndefined();
+      expect(await f.storage.get(f.ledgerKey)).toBeUndefined();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("issues one fresh challenge for concurrent signed requests and never replays it without its durable cursor", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await authenticatedRequestFixture();
+      await f.storage.delete(f.challengeKey);
+      const proof = await f.proofFor();
+      const results = await Promise.all([f.issue(proof), f.issue(proof), f.issue(await f.proofFor())]);
+      const successes = results.filter(result => result.kind === "issued");
+      expect(successes).toHaveLength(1);
+      const accepted = successes[0];
+      if (!accepted || accepted.kind !== "issued") throw new Error("expected one authorized challenge");
+      const { challenge } = accepted;
+      expect(challenge).toMatchObject({ version: 2, state: "pending-proof", connectionGeneration: 1,
+        attemptId: expect.stringMatching(/^bca_[0-9a-f-]{36}$/u), nonce: expect.stringMatching(/^bcn_[0-9a-f-]{36}$/u),
+        issuedAtMs: observedAt, expiresAtMs: observedAt + 60_000 });
+      expect(await f.read(challenge)).toMatchObject({ challenge, challengeStorageKey: f.hostKey });
+      expect(await f.storage.get(f.ledgerKey)).toMatchObject({ currentGeneration: 1, currentAttemptId: challenge.attemptId });
+      await f.storage.put(f.challengeKey, f.initial);
+      await f.storage.delete(f.ledgerKey); // corrupt fixture: host marker is still present
+      expect(await f.read(challenge)).toBeNull();
+      expect(await f.read(f.initial)).toBeNull();
+      await expect(f.bindHost(challenge)).resolves.toEqual({ kind: "denied" });
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("reconnects after expiry with a higher generation without rewriting the prior owner-issued row", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await authenticatedRequestFixture();
+      await expect(f.issue(await f.proofFor())).resolves.toEqual({ kind: "denied" });
+      const originalAt = f.initial.expiresAtMs;
+      jest.setSystemTime(originalAt);
+      const first = await f.issue(await f.proofFor());
+      if (first.kind !== "issued") throw new Error("expected host takeover after the old challenge window");
+      expect(first.challenge.connectionGeneration).toBe(2);
+      expect(await f.storage.get(f.challengeKey)).toEqual(f.initial);
+      expect((await f.bindHost(first.challenge)).kind).toBe("bound-inactive");
+      const prior = await f.storage.get(f.hostKey);
+      expect(prior).toMatchObject({ state: "bound-inactive", connectionGeneration: 2 });
+      await expect(f.issue(await f.proofFor())).resolves.toEqual({ kind: "denied" });
+      expect(await f.storage.get(f.hostKey)).toEqual(prior);
+      // This synthetic enrollment configuration expires with the second
+      // challenge, so its reissue is deliberately blocked once the grant ends.
+      expect(first.challenge.expiresAtMs).toBe(Date.parse(f.policy.expiresAt));
+      jest.setSystemTime(first.challenge.expiresAtMs);
+      await expect(f.issue(await f.proofFor())).resolves.toEqual({ kind: "denied" });
+      expect(await f.storage.get(f.hostKey)).toEqual(prior);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("issues a new generation after a consumed host challenge ends while the approved enrollment is still valid", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await authenticatedRequestFixture();
+      await f.storage.delete(f.challengeKey);
+      const first = await f.issue(await f.proofFor());
+      if (first.kind !== "issued") throw new Error("expected first authenticated challenge");
+      expect((await f.bindHost(first.challenge)).kind).toBe("bound-inactive");
+      await expect(f.issue(await f.proofFor())).resolves.toEqual({ kind: "denied" });
+      jest.setSystemTime(first.challenge.expiresAtMs);
+      const second = await f.issue(await f.proofFor({ exp: Math.floor((Date.now() + 15_000) / 1000) }));
+      if (second.kind !== "issued") throw new Error("expected reconnect from the current pin");
+      expect(second.challenge).toMatchObject({ state: "pending-proof", connectionGeneration: 2, issuedAtMs: first.challenge.expiresAtMs });
+      expect(second.challenge.attemptId).not.toBe(first.challenge.attemptId);
+      expect(second.challenge.nonce).not.toBe(first.challenge.nonce);
+      expect(second.challenge.browserEpoch).not.toBe(first.challenge.browserEpoch);
+      await f.storage.put(f.hostKey, first.challenge); // stale image must not bypass the monotonic cursor
+      jest.setSystemTime(first.challenge.issuedAtMs);
+      expect(await f.read(first.challenge)).toBeNull();
+      expect(await f.read(second.challenge)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it.each(["revoked", "late in transaction", "lost ACK"] as const)(
+    "fails closed when the request decision is %s", async reason => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const f = await authenticatedRequestFixture();
+        await f.storage.delete(f.challengeKey);
+        const signed = await f.proofFor();
+        if (reason === "late in transaction") {
+          f.storage.onStagedPut(key => {
+            if (key === f.hostKey) jest.setSystemTime(observedAt + 20_000);
+          });
+        } else {
+          const run = f.storage.transaction.bind(f.storage);
+          let transactions = 0;
+          jest.spyOn(f.storage, "transaction").mockImplementation(async work => {
+            if (++transactions === 3 && reason === "revoked") {
+              await f.storage.put(AUXILIARY_SLOT_AUTHORITY_KEY, { ...f.slotRow, state: "revoked", revision: 5 });
+            }
+            const result = await run(work);
+            if (reason === "lost ACK" && await f.storage.get(f.hostKey)) throw new Error("fixture lost decision ACK");
+            return result;
+          });
+        }
+        await expect(f.issue(signed)).resolves.toEqual({ kind: reason === "revoked" ? "denied" : "unconfirmed" });
+        if (reason === "lost ACK") {
+          jest.restoreAllMocks();
+          expect(await f.storage.get(f.hostKey)).toMatchObject({ state: "pending-proof" });
+          expect(await f.storage.get(f.ledgerKey)).toMatchObject({ currentGeneration: 1 });
+          await expect(f.issue(signed)).resolves.toEqual({ kind: "denied" });
+        } else {
+          expect(await f.storage.get(f.hostKey)).toBeUndefined();
+          expect(await f.storage.get(f.ledgerKey)).toBeUndefined();
+        }
+      } finally { jest.restoreAllMocks(); jest.useRealTimers(); }
+    },
+  );
+});
+
+describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
+  it("reserves at most once and only the timely caller receives an opaque one-use witness", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const signed = await f.sign();
+      const outcomes = await Promise.all([f.consume(signed), f.consume(signed), f.consume(signed)]);
+      const good = outcomes.filter(x => x.kind === "reserved-unattached");
+      expect(good).toHaveLength(1);
+      expect(outcomes.filter(x => x.kind === "denied")).toHaveLength(2);
+      const result = good[0];
+      if (!result || result.kind !== "reserved-unattached") throw new Error("expected witnessed reservation");
+      const stored = await f.storage.get(f.challengeKey);
+      expect(stored).toEqual({ ...f.initial, state: "reserved-unattached", reservationId: result.reservationId,
+        consumedAtMs: observedAt, signedDeadlineMs: f.signedUntil, reservedUntilMs: f.signedUntil });
+      expect(takeBrowserOnlyUnattachedReservationWitness(stored)).toBeNull();
+      expect(takeBrowserOnlyUnattachedReservationWitness(JSON.parse(JSON.stringify(result.witness)))).toBeNull();
+      expect(takeBrowserOnlyUnattachedReservationWitness(result.witness)).toMatchObject({
+        state: "reserved-unattached", reservationId: result.reservationId, slotRevision: f.initial.slotRevision,
+      });
+      expect(takeBrowserOnlyUnattachedReservationWitness(result.witness)).toBeNull();
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("binds just one of the original concurrent calls without creating a lease", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const original = await f.sign();
+      const writes: string[] = [];
+      f.storage.onStagedPut((key, value) => {
+        if (key === f.challengeKey) writes.push((value as { state: string }).state);
+      });
+      const [first, second, third] = await Promise.all([f.bind(original), f.bind(original), f.bind(original)]);
+      const bound = [first, second, third].filter(result => result.kind === "bound-inactive");
+      expect(bound).toHaveLength(1);
+      expect([first, second, third].filter(result => result.kind === "denied")).toHaveLength(2);
+      const result = bound[0];
+      if (!result || result.kind !== "bound-inactive") throw new Error("expected in-call binding");
+      expect(result).toEqual({ kind: "bound-inactive", attemptId: f.initial.attemptId,
+        slotRevision: f.initial.slotRevision, reservationId: result.reservationId });
+      const stored = await f.storage.get(f.challengeKey);
+      expect(stored).toEqual({ ...f.initial, state: "bound-inactive", reservationId: result.reservationId,
+        consumedAtMs: observedAt, signedDeadlineMs: f.signedUntil, reservedUntilMs: f.signedUntil, boundAtMs: observedAt });
+      expect(writes).toEqual(["reserved-unattached", "bound-inactive"]);
+      expect(takeBrowserOnlyUnattachedReservationWitness(stored)).toBeNull();
+      await expect(f.bind(original)).resolves.toEqual({ kind: "denied" });
+      expect(writes).toHaveLength(2);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it.each(["revoked slot", "different reservation"] as const)(
+    "refuses binding after the first commit if the fresh read sees a %s", async fault => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const f = await initialV2Exchange();
+        const original = f.storage.transaction.bind(f.storage);
+        let transactions = 0;
+        const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+          if (++transactions === 3) {
+            const stored = await f.storage.get<Record<string, unknown>>(f.challengeKey);
+            expect(stored?.state).toBe("reserved-unattached");
+            if (fault === "revoked slot") {
+              await f.storage.put(AUXILIARY_SLOT_AUTHORITY_KEY, { ...f.slotRow, state: "revoked", revision: 5 });
+            } else {
+              await f.storage.put(f.challengeKey, { ...stored, browserEpoch: crypto.randomUUID() });
+            }
+          }
+          return original(apply);
+        });
+        await expect(f.bind(await f.sign())).resolves.toEqual({ kind: "denied" });
+        spy.mockRestore();
+        expect(transactions).toBe(3);
+        expect(await f.storage.get(f.challengeKey)).toMatchObject({ state: "reserved-unattached" });
+      } finally { jest.useRealTimers(); }
+    },
+  );
+
+  it.each(["reserve", "bind"] as const)("rolls back the %s when the deadline crosses after the staged put", async phase => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const writes: string[] = [];
+      const expiredState = phase === "reserve" ? "reserved-unattached" : "bound-inactive";
+      f.storage.onStagedPut((key, value) => {
+        if (key !== f.challengeKey) return;
+        const state = (value as { state: string }).state;
+        writes.push(state);
+        if (state === expiredState) jest.setSystemTime(f.signedUntil);
+      });
+      await expect(f.bind(await f.sign())).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId, phase });
+      if (phase === "reserve") {
+        expect(writes).toEqual(["reserved-unattached"]);
+        expect(await f.storage.get(f.challengeKey)).toEqual(f.initial);
+      } else {
+        expect(writes).toEqual(["reserved-unattached", "bound-inactive"]);
+        expect(await f.storage.get(f.challengeKey)).toMatchObject({ state: "reserved-unattached" });
+        expect(await f.storage.get(f.challengeKey)).not.toHaveProperty("boundAtMs");
+      }
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("never treats a lost binding acknowledgement or later readback as reusable authority", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const original = f.storage.transaction.bind(f.storage);
+      const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+        const value = await original(apply);
+        if ((await f.storage.get<{ state: string }>(f.challengeKey))?.state === "bound-inactive") {
+          throw new Error("fixture lost binding ACK");
+        }
+        return value;
+      });
+      const signed = await f.sign();
+      await expect(f.bind(signed)).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId, phase: "bind" });
+      spy.mockRestore();
+      const stored = await f.storage.get(f.challengeKey);
+      expect(stored).toMatchObject({ state: "bound-inactive" });
+      expect(takeBrowserOnlyUnattachedReservationWitness(stored)).toBeNull();
+      await expect(f.bind(signed)).resolves.toEqual({ kind: "denied" });
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("rejects a validly signed wrong nonce, revision, epoch, jti, audience, issuer, purpose or legacy type", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      for (const wrong of [
+        { nonce: f.initial.attemptId }, { slotRevision: f.initial.slotRevision + 1 }, { browserEpoch: crypto.randomUUID() },
+        { jti: "bca_" + crypto.randomUUID() }, { aud: [f.claims.aud] }, { iss: "other" }, { sub: "other" },
+        { purpose: "primary" }, { registrationId: "other" }, { connectionGeneration: 2 },
+      ]) await expect(f.consume(await f.sign(wrong))).resolves.toEqual({ kind: "denied" });
+      await expect(f.consume(await f.sign({}, proofType))).resolves.toEqual({ kind: "denied" });
+      expect(await f.storage.get(f.challengeKey)).toEqual(f.initial);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("rechecks slot revocation and signed expiry in the consumption transaction", async () => {
+    for (const fault of ["revoke", "expire"] as const) {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const f = await initialV2Exchange();
+        const original = f.storage.transaction.bind(f.storage);
+        let transactions = 0;
+        const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+          if (++transactions === 2) {
+            if (fault === "revoke") {
+              await f.storage.put(AUXILIARY_SLOT_AUTHORITY_KEY, { ...f.slotRow, state: "revoked", revision: 5 });
+            } else jest.setSystemTime(f.signedUntil);
+          }
+          return original(apply);
+        });
+        const signed = await f.sign();
+        await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+        spy.mockRestore();
+        expect(await f.storage.get(f.challengeKey)).toEqual(f.initial);
+      } finally { jest.useRealTimers(); }
+    }
+  });
+
+  it("rejects a clock that retreats below the post-verification sample but stays after issuance", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const signed = await f.sign();
+      const original = f.storage.transaction.bind(f.storage);
+      let transactions = 0;
+      const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+        if (++transactions === 2) jest.setSystemTime(observedAt + 4_000);
+        return original(apply);
+      });
+      jest.setSystemTime(observedAt + 5_000);
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+      spy.mockRestore();
+      expect(await f.storage.get(f.challengeKey)).toEqual(f.initial);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("does not authorize a result observed on a clock earlier than the completed write", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const signed = await f.sign();
+      const txn = f.storage.transaction.bind(f.storage);
+      let wrote = false;
+      f.storage.onStagedPut((key, value) => {
+        if (key === f.challengeKey && (value as { state?: string }).state === "reserved-unattached") {
+          wrote = true;
+          jest.setSystemTime(observedAt + 2_000);
+        }
+      });
+      const txnSpy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+        const result = await txn(apply);
+        if (wrote) jest.setSystemTime(observedAt + 1_000);
+        return result;
+      });
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId });
+      txnSpy.mockRestore();
+      expect(await f.storage.get(f.challengeKey)).toMatchObject({ state: "reserved-unattached" });
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+    } finally { jest.useRealTimers(); }
+  });
+
+
+  it("does not produce a witness when the durable acknowledgement crosses the signed deadline", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const original = f.storage.transaction.bind(f.storage);
+      const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+        const value = await original(apply);
+        if ((await f.storage.get<{ state: string }>(f.challengeKey))?.state === "reserved-unattached") {
+          jest.setSystemTime(f.signedUntil);
+        }
+        return value;
+      });
+      await expect(f.consume(await f.sign())).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId });
+      spy.mockRestore();
+      const stored = await f.storage.get(f.challengeKey);
+      expect(stored).toMatchObject({ state: "reserved-unattached", reservedUntilMs: f.signedUntil });
+      expect(takeBrowserOnlyUnattachedReservationWitness(stored)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("burns a real in-memory witness that the caller checks at expiry", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const result = await f.consume(await f.sign());
+      if (result.kind !== "reserved-unattached") throw new Error("expected witnessed reservation");
+      jest.setSystemTime(f.signedUntil);
+      expect(takeBrowserOnlyUnattachedReservationWitness(result.witness)).toBeNull();
+      jest.setSystemTime(observedAt);
+      expect(takeBrowserOnlyUnattachedReservationWitness(result.witness)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("does not return trusted proof consumption on a lost final acknowledgement and cannot replay it", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const original = f.storage.transaction.bind(f.storage);
+      const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+        const value = await original(apply);
+        if ((await f.storage.get<{ state: string }>(f.challengeKey))?.state === "reserved-unattached") {
+          throw new Error("fixture lost consume ACK");
+        }
+        return value;
+      });
+      const signed = await f.sign();
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId });
+      spy.mockRestore();
+      const stored = await f.storage.get(f.challengeKey);
+      expect(stored).toMatchObject({ state: "reserved-unattached" });
+      expect(stored).not.toHaveProperty("witness");
+      expect(takeBrowserOnlyUnattachedReservationWitness(stored)).toBeNull();
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+    } finally { jest.useRealTimers(); }
   });
 });
