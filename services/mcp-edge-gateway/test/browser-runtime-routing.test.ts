@@ -634,13 +634,13 @@ describe("McpSession companion registration isolation", () => {
   });
 
 
-  it("keeps the device ready when individual repository bindings are stale or unauthorized", async () => {
+  it.each([false, true])("keeps an already registered device ready with stale or unauthorized bindings (hold=%s)", async (held) => {
     const { EdgeAccountStore } = await import("../src/control-plane/account-store.js");
     const { COMPANION_PROTOCOL_VERSION } = await import("@mcp-access-stack/edge-protocol");
     const storage = new MemoryStorage();
     const accounts = new EdgeAccountStore(storage);
     const user = await accounts.createSingleUserIdentity("Device owner");
-    const repo = await accounts.createRepository(user.id, "good");
+    const repo = await accounts.createRepository(user.id, "mcp-access-stack", ["https://github.com/iFael/mcp-access-stack"]);
     let currentAttachment: Record<string, unknown> = {
       role: "companion", ready: false, protocolVersion: COMPANION_PROTOCOL_VERSION, userId: user.id,
     };
@@ -680,9 +680,22 @@ describe("McpSession companion registration isolation", () => {
     expect(sent.map((value) => JSON.parse(value) as { type: string })).toContainEqual(
       expect.objectContaining({ type: "companion-registered" }),
     );
-    expect(await accounts.listMaterializations(user.id, repo.id)).toHaveLength(1);
+    const [binding] = await accounts.listMaterializations(user.id, repo.id);
+    expect(binding).toBeDefined();
     const nonce = currentAttachment.receiptConnectionId;
     expect(typeof nonce).toBe("string");
+    if (held) {
+      storage.set("account:receipt-admission-enrolled:v1", true);
+      await accounts.adoptPrimaryMaterialization(user.id, RUNTIME_ID, repo.id, "/srv/mcp-access-stack");
+    }
+    const inventory = await accounts.readReceiptFenceInventory(user.id, repo.id);
+    if (held) {
+      if (!inventory) throw new Error("missing fixture inventory");
+      expect(await accounts.acquireReceiptAdmission(user.id, repo.id, OLD_EPOCH, inventory.revision)).toBe(true);
+    }
+    const bindingsBefore = await accounts.listMaterializations(user.id, repo.id);
+    const materializationWritesBefore = storage.writes.filter(key => key.includes(binding!.id));
+    expect(materializationWritesBefore).not.toHaveLength(0);
     const ready = JSON.parse(message);
     ready.registration.deviceId = currentAttachment.deviceId;
     await (session as unknown as {
@@ -690,6 +703,12 @@ describe("McpSession companion registration isolation", () => {
     }).handleCompanionMessage(socket, JSON.stringify(ready), currentAttachment);
     expect(socket.close).not.toHaveBeenCalled();
     expect(currentAttachment.receiptConnectionId).toBe(nonce);
+    expect(sent.map(value => JSON.parse(value) as { type: string }).filter(value => value.type === "companion-registered")).toHaveLength(2);
+    if (held) {
+      expect(storage.writes.filter(key => key.includes(binding!.id))).toEqual(materializationWritesBefore);
+      expect(await accounts.listMaterializations(user.id, repo.id)).toEqual(bindingsBefore);
+      expect(await accounts.inspectReceiptAdmission(user.id, repo.id, OLD_EPOCH, inventory!.revision)).toEqual({ phase: "held", inventory });
+    }
   });
 });
 

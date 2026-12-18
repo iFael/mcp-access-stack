@@ -45,6 +45,12 @@ interface ExpectedSource {
   readonly binding: ReceiptSourceBinding;
   readonly digest: string;
 }
+interface TimedActivationOperation {
+  readonly operationId: string;
+  readonly approvalSha: string;
+  readonly expiresAtMs: number;
+  readonly now: () => number;
+}
 interface Snapshot extends Omit<MutationReceiptSnapshotManifest, "count"> {
   readonly layout: "legacy" | "external";
   readonly files: readonly MutationReceiptSnapshotFile[];
@@ -193,9 +199,15 @@ export class SqliteMutationReceiptStore implements MutationReceiptStore {
    * from independently authenticated, fenced materializations. An incomplete
    * or changed set (including a missing Windows source) cannot activate.
    */
-  activateVerifiedSources(expected: readonly ExpectedSource[], operation?: { operationId: string; approvalSha: string }) {
+  activateVerifiedSources(expected: readonly ExpectedSource[], operation?: TimedActivationOperation) {
     if (operation && (!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(operation.operationId) ||
-        !SHA.test(operation.approvalSha))) blocked();
+        !SHA.test(operation.approvalSha) || !Number.isSafeInteger(operation.expiresAtMs) ||
+        typeof operation.now !== "function")) blocked();
+    function assertFresh() {
+      if (!operation) return;
+      const time = operation.now();
+      if (!Number.isSafeInteger(time) || time < 0 || time >= operation.expiresAtMs) blocked();
+    }
     return this.ledger.transaction(() => {
       const sources = this.sources();
       if (!Array.isArray(expected) || expected.length === 0 || expected.length !== sources.length ||
@@ -224,9 +236,12 @@ export class SqliteMutationReceiptStore implements MutationReceiptStore {
         return { activated: false, sourceSetSha };
       }
       if (this.activationOperation()) blocked();
+      assertFresh();
       this.ledger.run("INSERT INTO mutation_receipt_authorities VALUES (?, ?, ?)", [...this.repository(), sourceSetSha]);
       if (operation) this.ledger.run("INSERT INTO mutation_receipt_activation_operations VALUES (?, ?, ?, ?, ?)",
         [...this.repository(), operation.operationId, operation.approvalSha, sourceSetSha]);
+      // A deadline crossed by the writes must roll back both rows before commit.
+      assertFresh();
       return { activated: true, sourceSetSha };
     });
   }

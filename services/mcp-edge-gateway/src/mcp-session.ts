@@ -4104,12 +4104,17 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
             continue;
           }
           try {
-            await this.accountStore.upsertMaterialization(attachment.userId, device.id, {
+            const binding = {
               repositoryId: materialization.repositoryId,
               workspaceId: materialization.workspaceId,
               path: materialization.path,
               platform: parsed.registration.platform,
-            });
+            };
+            if (attachment.ready && attachment.deviceId === device.id) {
+              await this.accountStore.reannounceMaterialization(attachment.userId, device.id, binding);
+            } else {
+              await this.accountStore.upsertMaterialization(attachment.userId, device.id, binding);
+            }
           } catch (error) {
             // A full repository quota affects this binding, not device presence.
             // Unexpected storage or identity errors must still fail closed.

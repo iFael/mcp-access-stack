@@ -152,13 +152,18 @@ export async function activateAuthenticatedReceiptSources(
   return authority.withActivationGate(operationId, async () => {
     await recheck();
 
-    // No await between the final authority check and synchronous SQLite writes.
+    // Imports remain inert; the activation transaction must still check time after this synchronous work.
     for (const {source,snapshot,count} of verified) {
       new SqliteMutationReceiptStore(ledger,native,source.binding)
         .importSnapshot(snapshot,{count,digest:source.digest});
     }
     return new SqliteMutationReceiptStore(ledger,native,approval.sources[0]!.binding)
-      .activateVerifiedSources(approval.sources, { operationId, approvalSha: createHash("sha256").update(JSON.stringify([approval,proof])).digest("hex") });
+      .activateVerifiedSources(approval.sources, {
+        operationId,
+        approvalSha: createHash("sha256").update(JSON.stringify([approval,proof])).digest("hex"),
+        expiresAtMs: Math.min(approval.expiresAtMs, proof.expiresAtMs),
+        now,
+      });
   }, recheck);
 }
 

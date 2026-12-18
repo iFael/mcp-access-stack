@@ -330,24 +330,17 @@ export class EdgeAccountStore {
     });
   }
 
-  /** Commit the intention BEFORE an external activation CAS; never unlock an
-   * unknown outcome. Security revocation remains possible and invalidates
-   * subsequent inventory verification. No public activation is wired here. */
-  async beginReceiptAdmissionActivation(userId: string, repositoryId: string, operationId: string, inventoryRevision: string): Promise<boolean> {
-    const transaction = this.transaction;
-    if (!transaction) return false;
-    return transaction(async storage => {
-      if (await storage.get<unknown>(RECEIPT_ADMISSION_ENROLLED_KEY) !== true) return false;
-      const accounts = new EdgeAccountStore(storage, true);
-      const hold = await accounts.readAdmissionHold(userId);
-      if (!hold || hold.repositoryId !== repositoryId || hold.operationId !== operationId ||
-          hold.inventoryRevision !== inventoryRevision || hold.phase !== "held") return false;
-      const inventory = await accounts.readReceiptFenceInventoryDirect(userId, repositoryId);
-      if (!inventory || inventory.revision !== inventoryRevision) return false;
-      if (!await accounts.receiptDispatchesQuiescent(repositoryId, hold.bindings)) return false;
-      await storage.put(receiptAdmissionKey(userId), { ...hold, phase: "activation_started" } satisfies ReceiptAdmissionHold);
-      return true;
-    });
+  /** Keep new activation closed until an independent authority can prove
+   * that pre-enrollment operations and their external effects have drained.
+   * Empty tracked tickets and a hold do not establish this. Existing durable
+   * activation state is still read for recovery and is never unlocked here. */
+  async beginReceiptAdmissionActivation(
+    _userId: string,
+    _repositoryId: string,
+    _operationId: string,
+    _inventoryRevision: string,
+  ): Promise<boolean> {
+    return false;
   }
 
   /** Only a hold that has never started activation can be cancelled. No expiry,
@@ -795,13 +788,39 @@ export class EdgeAccountStore {
     deviceId: string,
     input: MaterializationUpsertInput,
   ): Promise<StoredMaterialization> {
+    return this.saveDeviceMaterialization(userId, deviceId, input, false);
+  }
+
+  /** Only for an already registered socket reannouncing the same device. */
+  async reannounceMaterialization(
+    userId: string,
+    deviceId: string,
+    input: Omit<MaterializationUpsertInput, "id">,
+  ): Promise<StoredMaterialization> {
+    return this.saveDeviceMaterialization(userId, deviceId, input, true);
+  }
+
+  private async saveDeviceMaterialization(
+    userId: string,
+    deviceId: string,
+    input: MaterializationUpsertInput,
+    reannouncing: boolean,
+  ): Promise<StoredMaterialization> {
     const transaction = this.transaction;
-    if (transaction) return transaction(storage => new EdgeAccountStore(storage, true).upsertMaterialization(userId, deviceId, input));
+    if (transaction) {
+      return transaction(storage =>
+        new EdgeAccountStore(storage, true).saveDeviceMaterialization(userId, deviceId, input, reannouncing));
+    }
+    if (reannouncing && !this.inTransaction) throw new Error("Materialization reannouncement requires transactional storage.");
     const repositoryAccess = await this.getRepositoryForUser(userId, input.repositoryId);
     if (!repositoryAccess) throw new Error("Repository is not authorized for this user.");
-    await this.assertAdmissionOpen(repositoryAccess.repository.ownerUserId, input.repositoryId, { ...input, hostId: deviceId });
+    const ownerUserId = repositoryAccess.repository.ownerUserId;
+    const candidate = { ...input, hostId: deviceId };
+    if (!reannouncing) await this.assertAdmissionOpen(ownerUserId, input.repositoryId, candidate);
     const device = await this.storage.get<StoredDevice>(deviceKey(deviceId));
-    if (!isDevice(device) || device.userId !== userId || device.revokedAt) throw new Error("Device is not authorized.");
+    if (!isDevice(device) || device.id !== deviceId || device.userId !== userId || device.revokedAt) {
+      throw new Error("Device is not authorized.");
+    }
 
     const ids = (await this.storage.get<string[]>(repositoryMaterializationIdsKey(input.repositoryId))) ?? [];
     let existing: StoredMaterialization | undefined;
@@ -817,6 +836,14 @@ export class EdgeAccountStore {
         existing.repositoryId !== input.repositoryId || existing.deviceId !== deviceId ||
         existing.runtimeId !== undefined)) {
       throw new Error("Materialization identity does not match the requested binding.");
+    }
+    if (reannouncing) {
+      // An exact announcement is a read, not an inventory mutation. Explicit
+      // upserts may precede a host-side write and never take this return path.
+      if (existing && existing.workspaceId === input.workspaceId &&
+          existing.path === input.path && existing.platform === input.platform) return existing;
+      if (existing) await this.assertAdmissionOpen(ownerUserId, input.repositoryId, { ...existing, hostId: deviceId });
+      await this.assertAdmissionOpen(ownerUserId, input.repositoryId, candidate);
     }
     if (!existing && ids.length >= MAX_MATERIALIZATIONS_PER_REPOSITORY) throw new Error("Materialization limit reached.");
     const materialization: StoredMaterialization = {
@@ -1251,7 +1278,10 @@ async function findMaterialization(
 ): Promise<StoredMaterialization | undefined> {
   for (const id of ids) {
     const value = await storage.get<StoredMaterialization>(materializationKey(id));
-    if (isMaterialization(value) && value.deviceId === deviceId && value.workspaceId === workspaceId) return value;
+    if (isMaterialization(value) && value.deviceId === deviceId && value.workspaceId === workspaceId) {
+      if (value.id !== id) throw new Error("Materialization identity does not match the requested binding.");
+      return value;
+    }
   }
   return undefined;
 }
