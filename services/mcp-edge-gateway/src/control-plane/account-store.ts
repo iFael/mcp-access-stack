@@ -2,6 +2,7 @@ import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol
 import { receiptOriginRepositoryMatches } from "./cloud-audit-store.js";
 import { receiptDispatchReplyId, receiptDispatchRpcDigest } from "./receipt-fence-proof.js";
 import { MAX_EDGE_RESPONSE_BODY_BYTES } from "../protocol.js";
+import { readBrowserRuntimeAffinity } from "./browser-routing.js";
 
 export interface AccountStorage {
   get<T>(key: string): Promise<T | undefined>;
@@ -69,6 +70,33 @@ type BrowserOnlyRegistration = Readonly<{
   expiresAt: string;
   revokedAt?: string;
 }>;
+
+type BrowserOnlyChallengeBinding = Readonly<{
+  attemptId: string;
+  ownerUserId: string;
+  registrationId: string;
+  keyFingerprint: string;
+  keyVersion: number;
+  audience: string;
+  purpose: "browser-only";
+  runtimeId: string;
+  browserEpoch: string;
+  connectionGeneration: number;
+}>;
+
+// Internal output of a managed verifier, never parsed from a request here.
+type VerifiedBrowserOnlyChallenge = BrowserOnlyChallengeBinding & { readonly state: "verified" };
+type PendingBrowserOnlyChallenge = BrowserOnlyChallengeBinding & Readonly<{
+  version: 1;
+  issuedAt: string;
+  expiresAt: string;
+}>;
+
+const BROWSER_CHALLENGE_BINDING_FIELDS = [
+  "attemptId", "ownerUserId", "registrationId", "keyFingerprint", "keyVersion",
+  "audience", "purpose", "runtimeId", "browserEpoch", "connectionGeneration",
+] as const;
+const BROWSER_CHALLENGE_FIELDS = new Set<string>([...BROWSER_CHALLENGE_BINDING_FIELDS, "version", "issuedAt", "expiresAt"]);
 
 export type StoredDevice = {
   version: 1;
@@ -740,6 +768,45 @@ export class EdgeAccountStore {
     });
   }
 
+  /**
+   * Consumes an already recorded attempt after managed verification. The
+   * server owns the binding and time window; no credential, issuance path,
+   * network action or authority to dispatch is provided here.
+   */
+  async consumeVerifiedBrowserOnlyChallenge(
+    principal: BrowserOnlyRegistrationPrincipal,
+    attested: VerifiedBrowserOnlyChallenge | null,
+  ): Promise<boolean> {
+    if (!attested || attested.state !== "verified" || attested.purpose !== "browser-only" ||
+        typeof attested.attemptId !== "string" || attested.attemptId.length !== 40 ||
+        !/^bca_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(attested.attemptId) ||
+        typeof attested.keyFingerprint !== "string" || !/^[0-9a-f]{64}$/u.test(attested.keyFingerprint) ||
+        !Number.isSafeInteger(attested.keyVersion) || attested.keyVersion <= 0 ||
+        typeof attested.audience !== "string" || !attested.audience || attested.audience.length > 512 ||
+        !readBrowserRuntimeAffinity({ version: 3, runtimeId: attested.runtimeId, browserEpoch: attested.browserEpoch }) ||
+        !Number.isSafeInteger(attested.connectionGeneration) || attested.connectionGeneration <= 0) return false;
+
+    const observed = { ...attested };
+    const validUntil = await this.withOwnedBrowserOnlyRegistration<string | null>(
+      principal, observed.registrationId, null, async (storage, _registrationKey, registration) => {
+        if (registration.revokedAt !== undefined || registration.ownerUserId !== observed.ownerUserId) return null;
+        const key = `account:browser-only-challenge:v1:${observed.attemptId}`;
+        const pending = readPendingBrowserOnlyChallenge(await storage.get<unknown>(key), observed);
+        if (!pending) return null;
+        const now = new Date().toISOString();
+        const deadline = pending.expiresAt < registration.expiresAt ? pending.expiresAt : registration.expiresAt;
+        if (pending.issuedAt > now || deadline <= now) return null;
+        // Reading the active grant and marking the same pending attempt happen
+        // in this one transaction. No external work occurs in the callback.
+        await storage.put(key, { ...pending, consumedAt: now });
+        return deadline;
+      },
+    );
+    // A commit that outlives its deadline may consume the attempt but cannot
+    // report a usable result. External dispatch would require its own fence.
+    return validUntil !== null && new Date().toISOString() < validUntil;
+  }
+
   private async withOwnedBrowserOnlyRegistration<T>(
     principal: BrowserOnlyRegistrationPrincipal,
     registrationId: string,
@@ -1216,6 +1283,19 @@ function readBrowserOnlyRegistration(
   return isCanonicalRegistrationDate(value.revokedAt) && value.revokedAt < record.expiresAt
     ? { ...record, revokedAt: value.revokedAt }
     : null;
+}
+
+function readPendingBrowserOnlyChallenge(
+  value: unknown,
+  attested: VerifiedBrowserOnlyChallenge,
+): PendingBrowserOnlyChallenge | null {
+  if (!isRecord(value) || value.version !== 1 ||
+      Object.hasOwn(value, "consumedAt") ||
+      Object.keys(value).some(key => !BROWSER_CHALLENGE_FIELDS.has(key)) ||
+      !isCanonicalRegistrationDate(value.issuedAt) || !isCanonicalRegistrationDate(value.expiresAt) ||
+      value.issuedAt >= value.expiresAt ||
+      BROWSER_CHALLENGE_BINDING_FIELDS.some(key => value[key] !== attested[key])) return null;
+  return value as PendingBrowserOnlyChallenge;
 }
 
 function normalizeName(value: string): string {

@@ -17,6 +17,7 @@ class TransactionalMemoryStorage extends MemoryStorage {
   committedWrites = 0;
   failRead = false;
   failCommit = false;
+  beforeCommit: (() => void) | null = null;
 
   transaction<T>(action: (storage: MemoryStorage) => Promise<T>): Promise<T> {
     const pending = this.tail.then(async () => {
@@ -24,9 +25,10 @@ class TransactionalMemoryStorage extends MemoryStorage {
       for (const [key, value] of this.data) transaction.data.set(key, structuredClone(value));
       if (this.failRead) transaction.get = async () => { throw new Error("Read not available"); };
       const value = await action(transaction);
-      const key = browserRegistrationKey;
-      if (JSON.stringify(this.data.get(key)) !== JSON.stringify(transaction.data.get(key))) {
+      if (this.data.size !== transaction.data.size || [...transaction.data].some(([key, row]) =>
+        JSON.stringify(this.data.get(key)) !== JSON.stringify(row))) {
         if (this.failCommit) throw new Error("Transaction did not commit");
+        this.beforeCommit?.();
         this.committedWrites++;
       }
       this.data.clear();
@@ -156,6 +158,140 @@ function fixtureHostProof(ownerId: string) {
   return { registrationId: browserRegistrationId, ownerId, runtimeId: guardRuntime, browserEpoch: guardEpoch,
     connectionGeneration: 1, routeClass: "browser-only" } as const;
 }
+
+const fixtureAttemptId = "bca_d8c9fcc1-c29f-4a39-9a80-038a028a3db5";
+const fixtureChallengeKey = `account:browser-only-challenge:v1:${fixtureAttemptId}`;
+
+async function browserChallengeFixture() {
+  const fixture = await registrationFixture();
+  expect(typeof fixture.accounts.consumeVerifiedBrowserOnlyChallenge).toBe("function");
+  // This object stands for normalized, independently verified claims. It is
+  // deliberately not an HTTP signature, a key, or an enrollment operation.
+  const attested = Object.freeze({
+    state: "verified", attemptId: fixtureAttemptId, ownerUserId: fixture.principal.userId,
+    registrationId: browserRegistrationId, keyFingerprint: "a".repeat(64), keyVersion: 1,
+    audience: "https://edge.example/connector", purpose: "browser-only",
+    runtimeId: guardRuntime, browserEpoch: guardEpoch, connectionGeneration: 1,
+  } as const);
+  const { state: _verified, ...binding } = attested;
+  const challenge = {
+    version: 1, ...binding, issuedAt: "2025-01-01T00:00:00.000Z", expiresAt: farFuture,
+  };
+  await fixture.storage.put(fixtureChallengeKey, challenge);
+  return { ...fixture, attested, challenge };
+}
+
+describe("Browser-only challenge consumption (transaction contract, no dispatch)", () => {
+  it("consumes a matching active challenge exactly once, even in a new store instance", async () => {
+    const { accounts, principal, storage, attested, challenge } = await browserChallengeFixture();
+    await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(true);
+    const spent = await storage.get(fixtureChallengeKey);
+    expect(spent).toEqual({ ...challenge, consumedAt: expect.any(String) });
+    const resumed = new EdgeAccountStore(storage);
+    await expect(resumed.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(false);
+    expect(await storage.get(fixtureChallengeKey)).toEqual(spent);
+    expect(storage.committedWrites).toBe(1);
+  });
+
+  it("declines every mismatched binding without consuming the legitimate attempt", async () => {
+    const { accounts, principal, storage, attested, challenge } = await browserChallengeFixture();
+    for (const evidence of [
+      null,
+      { ...attested, attemptId: "bca_fd110920-d0c9-453e-8be5-f366bd8b1da2" },
+      { ...attested, ownerUserId: "usr_a96f1422-cf13-45b6-8c72-7c230194a329" },
+      { ...attested, registrationId: otherBrowserRegistrationId },
+      { ...attested, keyFingerprint: "b".repeat(64) },
+      { ...attested, keyVersion: 2 },
+      { ...attested, audience: "https://different.example/connector" },
+      { ...attested, purpose: "primary" },
+      { ...attested, runtimeId: "rt_9a69c45b-a2e3-42bc-9a3d-43dc735870aa" },
+      { ...attested, browserEpoch: differentEpoch },
+      { ...attested, connectionGeneration: 2 },
+    ]) {
+      await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, evidence as never)).resolves.toBe(false);
+      expect(await storage.get(fixtureChallengeKey)).toEqual(challenge);
+    }
+    expect(storage.committedWrites).toBe(0);
+    await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(true);
+  });
+
+  it("does not consume before the stored window or at its expiration boundary", async () => {
+    const issuedAt = "2030-01-01T00:00:00.000Z";
+    const expiresAt = "2030-01-01T00:00:01.000Z";
+    jest.useFakeTimers({ now: new Date("2029-12-31T23:59:59.999Z") });
+    try {
+      const { accounts, principal, storage, attested, challenge } = await browserChallengeFixture();
+      const timed = { ...challenge, issuedAt, expiresAt };
+      await storage.put(fixtureChallengeKey, timed);
+      await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(false);
+      jest.setSystemTime(new Date(expiresAt));
+      await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(false);
+      expect(await storage.get(fixtureChallengeKey)).toEqual(timed);
+      expect(storage.committedWrites).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("does not report acceptance if a successful commit crosses the challenge deadline", async () => {
+    const startedAt = "2030-01-01T00:00:00.000Z";
+    const expiresAt = "2030-01-01T00:00:01.000Z";
+    jest.useFakeTimers({ now: new Date(startedAt) });
+    try {
+      const { accounts, principal, storage, attested, challenge } = await browserChallengeFixture();
+      const pending = { ...challenge, expiresAt };
+      await storage.put(fixtureChallengeKey, pending);
+      storage.beforeCommit = () => jest.setSystemTime(new Date(expiresAt));
+      await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(false);
+      expect(storage.committedWrites).toBe(1);
+      // The pre-deadline write committed; it cannot be reused after the caller
+      // was denied when the commit finished at the deadline.
+      expect(await storage.get(fixtureChallengeKey)).toEqual({ ...pending, consumedAt: startedAt });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("declines an otherwise matching attempt after the same store's registration revocation", async () => {
+    const { accounts, principal, storage, attested, challenge } = await browserChallengeFixture();
+    const revoking = accounts.revokeBrowserOnlyRegistration(principal, browserRegistrationId);
+    const consuming = new EdgeAccountStore(storage).consumeVerifiedBrowserOnlyChallenge(principal, attested);
+    await expect(revoking).resolves.toBe(true);
+    await expect(consuming).resolves.toBe(false);
+    expect(await storage.get(fixtureChallengeKey)).toEqual(challenge);
+    expect(storage.committedWrites).toBe(1); // Only the registration tombstone.
+  });
+
+  it("commits only one result for concurrent attempts through the same transaction authority", async () => {
+    const { accounts, principal, storage, attested } = await browserChallengeFixture();
+    const secondStore = new EdgeAccountStore(storage);
+    const outcomes = await Promise.all([
+      accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested),
+      secondStore.consumeVerifiedBrowserOnlyChallenge(principal, attested),
+      accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested),
+    ]);
+    expect(outcomes.filter(Boolean)).toEqual([true]);
+    expect(storage.committedWrites).toBe(1);
+  });
+
+  it("does not report acceptance without a working transaction or before its commit", async () => {
+    const { accounts, principal, storage, attested, challenge } = await browserChallengeFixture();
+    const bareStorage = new MemoryStorage();
+    for (const [key, value] of storage.data) await bareStorage.put(key, value);
+    await expect(new EdgeAccountStore(bareStorage).consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(false);
+    expect(await bareStorage.get(fixtureChallengeKey)).toEqual(challenge);
+
+    storage.failRead = true;
+    await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(false);
+    storage.failRead = false;
+    storage.failCommit = true;
+    await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(false);
+    expect(await storage.get(fixtureChallengeKey)).toEqual(challenge);
+    expect(storage.committedWrites).toBe(0);
+    storage.failCommit = false; // The fixture explicitly rolled the write back.
+    await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(true);
+  });
+});
 
 describe("Browser-only route composition (no dispatch)", () => {
   it("defaults to denial without a managed host verifier even when a valid record exists", async () => {
