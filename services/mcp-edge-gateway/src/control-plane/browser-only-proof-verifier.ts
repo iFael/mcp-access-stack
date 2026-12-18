@@ -4,7 +4,8 @@ import {
   BROWSER_ONLY_PROOF_MAX_AGE_SECONDS as maximumProofAgeSeconds, browserOnlyInitialProofChallengeKey,
   isBrowserOnlyInitialProofAttemptId, planBrowserOnlyInactiveBinding, planBrowserOnlyUnattachedReservation,
   readCurrentBrowserOnlyInitialProofContext, readCurrentObservedBrowserOnlyEnrollment, sameBrowserOnlyInitialProofContext,
-  sameObservedBrowserOnlyEnrollment, type BrowserOnlyInitialProofContext, type BrowserOnlyInitialProofReservation,
+  sameObservedBrowserOnlyEnrollment, type BrowserOnlyInitialProofContext, type BrowserOnlyInitialProofInactiveBinding,
+  type BrowserOnlyInitialProofReservation, type PendingBrowserOnlyEnrollment,
 } from "./browser-only-pending-enrollment.js";
 import type { BrowserOnlyInitialEnrollmentPolicy } from "./runtime.js";
 
@@ -251,11 +252,19 @@ type InitialProofBindingResult = Readonly<
   { kind: "unconfirmed"; attemptId: string; phase: "reserve" | "bind" }
 >;
 
+export type TimelyBrowserOnlyBinding = Readonly<{
+  binding: BrowserOnlyInitialProofInactiveBinding;
+  enrollment: PendingBrowserOnlyEnrollment;
+  acknowledgedAtMs: number;
+}>;
+
 /** Compose verify, reserve and bind in one call against the same storage. A
  * handler must not supply a persisted reservation or a witness. The committed
  * marker is inert: not a lease, socket attachment or dispatch authorization. */
 export async function verifyAndBindBrowserOnlyInitialProof(
   storage: InitialProofStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown, proof: unknown,
+  // Optional internal continuation of this invocation, never a readback or RPC.
+  onBound?: (observation: TimelyBrowserOnlyBinding) => Promise<void>,
 ): Promise<InitialProofBindingResult> {
   const reserved = await verifyAndConsumeBrowserOnlyInitialProof(storage, policy, attemptId, proof);
   if (reserved.kind === "denied") return reserved;
@@ -288,6 +297,7 @@ export async function verifyAndBindBrowserOnlyInitialProof(
         acknowledgement >= decision.binding.reservedUntilMs) {
       return { kind: "unconfirmed", attemptId: reserved.attemptId, phase: "bind" };
     }
+    if (onBound) await onBound({ binding: decision.binding, enrollment: expected.enrollment, acknowledgedAtMs: acknowledgement });
     return { kind: "bound-inactive", attemptId: reserved.attemptId,
       slotRevision: reservation.slotRevision, reservationId: reservation.reservationId };
   } catch {

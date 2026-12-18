@@ -15,6 +15,10 @@ import {
   type BrowserOnlyProofExpectation,
 } from "../src/control-plane/browser-only-proof-verifier.js";
 
+jest.unstable_mockModule("cloudflare:workers", () => ({
+  DurableObject: class { constructor(protected readonly ctx: unknown) {} },
+}), { virtual: true });
+
 const proofType = "mcp-browser-only-proof+jwt";
 const issuedAt = 1_750_000_000;
 const observedAt = (issuedAt + 5) * 1000;
@@ -289,10 +293,11 @@ async function initialV2Exchange() {
   const settings = { version: 1, revision: 4, ownerUserId: owner.id,
     registrationId: "brg_10000000-2000-4000-8000-100000000002",
     runtimeId: "rt_10000000-2000-4000-8000-100000000003" };
-  const policy = readBrowserOnlyInitialEnrollmentPolicy({
+  const config = {
     MCP_PUBLIC_BASE_URL: origin, MCP_BROWSER_ONLY_AUX_SLOT: JSON.stringify(settings),
     MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: deadline,
-  });
+  };
+  const policy = readBrowserOnlyInitialEnrollmentPolicy(config);
   if (!policy) throw new Error("expected trusted enrollment test policy");
   const { slot } = policy;
   const slotRow = { ...settings, state: "approved", slotId: slot.slotId, purpose: slot.purpose, audience: slot.audience };
@@ -322,10 +327,208 @@ async function initialV2Exchange() {
   };
   const sign = (override: Record<string, unknown> = {}, typ = v2ProofType) =>
     new SignJWT({ ...claims, ...override }).setProtectedHeader({ typ, alg: "Ed25519" }).sign(fixtureKey);
-  return { storage, slotRow, policy, challengeKey, initial, claims, sign, signedUntil,
+  return { storage, slotRow, config, policy, challengeKey, initial, claims, sign, signedUntil,
     consume: (proof: unknown) => verifyAndConsumeBrowserOnlyInitialProof(storage, policy, initial.attemptId, proof),
     bind: (proof: unknown) => verifyAndBindBrowserOnlyInitialProof(storage, policy, initial.attemptId, proof) };
 }
+
+const panelPassword = "fixture password for canonical v2 proof owner";
+
+async function auxiliaryLaneFixture() {
+  const f = await initialV2Exchange();
+  const { BrowserOnlyConnectorLane, BROWSER_ONLY_CONNECTOR_TAG } =
+    await import("../src/control-plane/browser-only-connector.js");
+  const { default: worker, McpSession } = await import("../src/index.js");
+  const mockSocket = (initial: unknown) => {
+    let value = initial;
+    return {
+      readyState: 1, send: jest.fn((_frame: string) => {}), close: jest.fn(),
+      deserializeAttachment: jest.fn(() => value),
+      serializeAttachment: jest.fn((attachment: unknown) => { value = attachment; }),
+    };
+  };
+  const primary = mockSocket({ role: "connector", ready: true, protocolVersion: 3 });
+  const auxiliary = mockSocket(null);
+  let fixtureSocket = auxiliary;
+  let proof: unknown = await f.sign();
+  const readProof = jest.fn(() => ({ attemptId: f.initial.attemptId, proof }));
+  const openPair = jest.fn(() => ({ socket: fixtureSocket as unknown as WebSocket, response: new Response(null, { status: 204 }) }));
+  const ctx = {
+    storage: f.storage,
+    blockConcurrencyWhile: jest.fn((callback: () => Promise<void>) => callback()),
+    getWebSockets: jest.fn((tag: string) => tag === "connector" ? [primary] : []),
+    acceptWebSocket: jest.fn(), waitUntil: jest.fn(),
+  };
+  const env = { ...f.config, MCP_EDGE_ENABLED: "true", MCP_OWNER_TOKEN: panelPassword, MCP_OWNER_OAUTH_SCOPES: "workspaces:read",
+    MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS: "60", MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS: "600", MCP_OWNER_RESOURCE_NAME: "V2 fixture",
+    MCP_SESSION: { idFromName: jest.fn(() => "fixture"), get: jest.fn(() => session) } };
+  const lane = new BrowserOnlyConnectorLane(f.storage, env, { readProof, openPair });
+  const session = new McpSession(ctx as never, env as never, lane);
+  await ctx.blockConcurrencyWhile.mock.results[0]?.value;
+  const request = () => new Request(f.initial.audience + "?protocol=3", {
+    headers: { upgrade: "websocket", "x-mcp-connector-role": "browser-only" },
+  });
+  const authenticate = async () => ({
+    ownerScope: "owner" as const, userId: f.initial.ownerUserId, subject: "fixture-principal", scopes: ["workspaces:read"],
+  });
+  return { ...f, BROWSER_ONLY_CONNECTOR_TAG, worker, env, ctx, lane, session, primary, auxiliary, request,
+    authenticate, readProof, openPair, selectSocket: (socket: typeof auxiliary) => { fixtureSocket = socket; },
+    selectProof: (value: unknown) => { proof = value; },
+    send: () => lane.sendBrowserTabs(authenticate, f.initial.runtimeId) };
+}
+
+describe("authenticated auxiliary attach and guarded browser_tabs in process only", () => {
+  it("keeps the public Worker dark and admits one signed private invocation to B, never A", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await auxiliaryLaneFixture();
+      expect(await f.send()).toBe(false);
+      expect((await f.worker.fetch(f.request(), f.env as never)).status).toBe(403);
+      expect(f.env.MCP_SESSION.get).not.toHaveBeenCalled();
+      expect(f.readProof).not.toHaveBeenCalled();
+      const replies = await Promise.all([f.session.fetch(f.request()), f.session.fetch(f.request())]);
+      // Fake transport response, not a claim that a real WSS was upgraded.
+      expect(replies.map(result => result.status).sort()).toEqual([204, 403]);
+      expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[0]).toBe(f.auxiliary);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[1]).toEqual([f.BROWSER_ONLY_CONNECTOR_TAG]);
+      expect(f.auxiliary.deserializeAttachment()).toEqual({ role: f.BROWSER_ONLY_CONNECTOR_TAG, version: 1 });
+      expect(await f.lane.sendBrowserTabs(f.authenticate, "different runtime")).toBe(false);
+      expect(await f.lane.sendBrowserTabs(async () => ({ ...await f.authenticate(), userId: "different owner" }),
+        f.initial.runtimeId)).toBe(false);
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      expect(await f.send()).toBe(true);
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(f.auxiliary.send.mock.calls[0]?.[0] ?? "")).toEqual({
+        type: "browser-only-tabs", version: 1, requestId: expect.stringMatching(/^[0-9a-f-]{36}$/u),
+      });
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+      expect(f.ctx.getWebSockets).not.toHaveBeenCalled();
+      jest.setSystemTime(f.signedUntil);
+      expect(await f.send()).toBe(false);
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("holds browser dispatch across the actual owner revocation CAS and closes only B", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await auxiliaryLaneFixture();
+      expect((await f.session.fetch(f.request())).status).toBe(204);
+      let signalAuthStarted!: () => void;
+      let resumeAuth!: (principal: Awaited<ReturnType<typeof f.authenticate>>) => void;
+      const authStarted = new Promise<void>(resolve => { signalAuthStarted = resolve; });
+      const blockedAuth = new Promise<Awaited<ReturnType<typeof f.authenticate>>>(resolve => { resumeAuth = resolve; });
+      const waitingDispatch = f.lane.sendBrowserTabs(() => {
+        signalAuthStarted();
+        return blockedAuth;
+      }, f.initial.runtimeId);
+      await authStarted;
+      const origin = f.config.MCP_PUBLIC_BASE_URL;
+      const post = (path: string, body: Record<string, string>, cookie?: string) =>
+        f.session.fetch(new Request(origin + path, { method: "POST",
+          headers: { origin, "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded",
+            ...(cookie ? { cookie } : {}) },
+          body: new URLSearchParams(body) }));
+      const login = await post("/admin/devices", { owner_password: panelPassword });
+      expect(login.status).toBe(303);
+      const cookie = login.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+      const path = "/admin/devices/browser-slot";
+      const preview = await post(path, { action: "begin_revoke" }, cookie);
+      expect(preview.status).toBe(200);
+      const html = await preview.text();
+      const operationId = /name="operation_id" value="([0-9a-f-]{36})"/u.exec(html)?.[1];
+      const digest = /name="confirmation_digest" value="([0-9a-f]{64})"/u.exec(html)?.[1];
+      if (!operationId || !digest) throw new Error("expected owner-confirmed revocation form");
+      let competingDispatch: Promise<boolean> | undefined;
+      f.storage.onStagedPut((key, value) => {
+        if (key === AUXILIARY_SLOT_AUTHORITY_KEY && (value as { state?: string }).state === "revoked") competingDispatch = f.send();
+      });
+      const revoked = await post(path, { action: "revoke", operation_id: operationId,
+        confirmation_digest: digest, owner_password: panelPassword }, cookie);
+      expect(revoked.status).toBe(303);
+      expect(await f.storage.get(AUXILIARY_SLOT_AUTHORITY_KEY)).toMatchObject({ state: "revoked", revision: 5 });
+      expect(await competingDispatch).toBe(false);
+      resumeAuth(await f.authenticate());
+      expect(await waitingDispatch).toBe(false);
+      expect(await f.send()).toBe(false);
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("does not accept a socket if its proof deadline passes during candidate construction", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await auxiliaryLaneFixture();
+      const create = f.openPair.getMockImplementation()!;
+      f.openPair.mockImplementation(() => {
+        const pair = create();
+        jest.setSystemTime(f.signedUntil);
+        return pair;
+      });
+      expect((await f.session.fetch(f.request())).status).toBe(403);
+      expect(f.openPair).toHaveBeenCalledTimes(1);
+      expect(f.ctx.acceptWebSocket).not.toHaveBeenCalled();
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("rechecks the deadline just before send after passing the asynchronous authority readback", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await auxiliaryLaneFixture();
+      expect((await f.session.fetch(f.request())).status).toBe(204);
+      let readyReads = 0;
+      Object.defineProperty(f.auxiliary, "readyState", { get() {
+        if (++readyReads === 2) jest.setSystemTime(f.signedUntil);
+        return 1;
+      } });
+      expect(await f.send()).toBe(false);
+      expect(readyReads).toBe(2);
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it.each(["unverified proof", "lost bind ACK", "existing primary socket"] as const)(
+    "does not attach or dispatch after %s", async reason => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const f = await auxiliaryLaneFixture();
+        if (reason === "unverified proof") f.selectProof("synthetic-unverified");
+        if (reason === "existing primary socket") f.selectSocket(f.primary);
+        if (reason === "lost bind ACK") {
+          const original = f.storage.transaction.bind(f.storage);
+          jest.spyOn(f.storage, "transaction").mockImplementation(async work => {
+            const result = await original(work);
+            if ((await f.storage.get<{ state: string }>(f.challengeKey))?.state === "bound-inactive") {
+              throw new Error("fixture lost bind decision");
+            }
+            return result;
+          });
+        }
+        expect((await f.session.fetch(f.request())).status).toBe(403);
+        expect(await f.send()).toBe(false);
+        if (reason === "existing primary socket") expect(f.openPair).toHaveBeenCalledTimes(1);
+        else expect(f.openPair).not.toHaveBeenCalled();
+        expect(f.ctx.acceptWebSocket).not.toHaveBeenCalled();
+        expect(f.primary.serializeAttachment).not.toHaveBeenCalled();
+        expect(f.primary.close).not.toHaveBeenCalled();
+        expect(f.primary.send).not.toHaveBeenCalled();
+        expect(f.auxiliary.send).not.toHaveBeenCalled();
+      } finally { jest.useRealTimers(); }
+    },
+  );
+});
 
 describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
   it("reserves at most once and only the timely caller receives an opaque one-use witness", async () => {

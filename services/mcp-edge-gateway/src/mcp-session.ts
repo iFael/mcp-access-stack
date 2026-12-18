@@ -128,6 +128,8 @@ import {
   type EdgeHttpRequestMessage,
 } from "./protocol.js";
 
+import type { BrowserOnlyConnectorLane } from "./control-plane/browser-only-connector.js";
+
 const EDGE_CONNECTOR_RECONNECT_GRACE_MS = 3_000;
 const EDGE_CONNECTOR_RECONNECT_POLL_MS = 50;
 const PRIMARY_RUNTIME_ID_STORAGE_KEY = "runtime:primary-id:v1";
@@ -212,6 +214,7 @@ type PendingRelay = {
 };
 
 export class McpSession extends DurableObject<EdgeGatewayEnv> {
+  readonly #browserOnlyLane: BrowserOnlyConnectorLane | undefined;
   private readonly requestEntries = new WeakMap<Request, number>();
   private readonly recordLatency = createBrowserLatencyRecorder(e => console.log(JSON.stringify(e)), "relay");
   private readonly pending = new Map<string, PendingRelay>();
@@ -228,8 +231,11 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   private controlRuntime: EdgeControlPlaneRuntime | undefined;
   private primaryWorkspaceIds: Set<string> | null = null;
 
-  constructor(ctx: DurableObjectState, private readonly edgeEnv: EdgeGatewayEnv) {
+  constructor(ctx: DurableObjectState, private readonly edgeEnv: EdgeGatewayEnv, browserOnlyLane?: BrowserOnlyConnectorLane) {
     super(ctx, edgeEnv);
+    // Cloudflare constructs the DO without this private transport. Env values
+    // and request metadata alone never enable the auxiliary lane.
+    this.#browserOnlyLane = browserOnlyLane?.ownsAuthority(this.ctx.storage, edgeEnv) ? browserOnlyLane : undefined;
     this.connectorTelemetry = new ConnectorTelemetryStore(this.ctx.storage);
     this.accountStore = new EdgeAccountStore(this.ctx.storage);
     this.progressPlans = new ProgressPlans(this.ctx.storage);
@@ -882,8 +888,11 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       });
     }
     if (url.pathname === "/connector") {
-      if (classifyConnectorIngress(request, url) !== "legacy-primary") return browserOnlyConnectorUnavailable();
-      return this.handleConnectorUpgrade(request);
+      const ingress = classifyConnectorIngress(request, url);
+      if (ingress === "legacy-primary") return this.handleConnectorUpgrade(request);
+      const lane = this.#browserOnlyLane;
+      if (ingress !== "browser-only" || !lane) return browserOnlyConnectorUnavailable();
+      return lane.accept(request, (socket, tags) => this.ctx.acceptWebSocket(socket, tags));
     }
     if (url.pathname === "/companion") {
       return this.handleCompanionUpgrade(request);
@@ -921,8 +930,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (!(ownerOAuth instanceof EdgeOwnerOAuth)) {
       return jsonResponse({ error: "admin_requires_owner_accounts" }, 503);
     }
+    const lane = this.#browserOnlyLane;
     const dashboard = new DeviceAdminDashboard(this.ctx.storage, {
       browserOnlySlot: readBrowserOnlySlotAdminSettings(this.edgeEnv),
+      ...(lane ? { runBrowserOnlyAuthorityMutation: <T>(commit: () => Promise<T>) => lane.runAuthorityMutation(commit) } : {}),
       audit: (userId) => new CloudAuditStore(this.ctx.storage).latest(userId),
       authenticate: (password) => ownerOAuth.authenticateViewer(password),
       credentialVersion: () => ownerOAuth.viewerCredentialVersion(),
@@ -1458,11 +1469,13 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   override webSocketClose(webSocket: WebSocket, code: number, _reason: string, wasClean: boolean): void {
+    if (this.#browserOnlyLane?.forget(webSocket)) return;
     this.recordConnectorDisconnect(webSocket, { source: "close", closeCode: code, wasClean });
     this.failPendingRequestsForConnector(webSocket, "connector_disconnected");
   }
 
   override webSocketError(webSocket: WebSocket, _error: unknown): void {
+    if (this.#browserOnlyLane?.forget(webSocket)) return;
     this.recordConnectorDisconnect(webSocket, { source: "error" });
     this.failPendingRequestsForConnector(webSocket, "connector_error");
   }

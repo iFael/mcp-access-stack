@@ -40,6 +40,7 @@ export type AdminDependencies = {
   devices(userId: string): Promise<AdminDevice[]>;
   audit?(userId: string): Promise<unknown[]>;
   browserOnlySlot?: BrowserOnlySlotAdminSettings | null;
+  runBrowserOnlyAuthorityMutation?<T>(commit: () => Promise<T>): Promise<T>;
 };
 
 type BrowserOnlyPinProposal = NonNullable<Awaited<ReturnType<typeof prepareBrowserOnlyPublicPin>>>;
@@ -520,26 +521,29 @@ export class DeviceAdminDashboard {
     let attempted = false;
     try {
       const { sealed, sealCommitObservedAtMs } = witness;
-      const decision = await transact(async tx => {
-        const read = await this.currentSlotAuthorityIntent(tx, flow, sealed.sessionStorageKey, sealed.operationId,
-          sealed.confirmationDigest, "sealed");
-        const decisionAtMs = Date.now();
-        if (read?.row.state !== "sealed" || read.row.credentialVersion !== sealed.credentialVersion ||
-            read.row.issuedAtMs !== sealed.issuedAtMs || read.row.expiresAtMs !== sealed.expiresAtMs ||
-            read.row.preparedCommitObservedAtMs !== sealed.preparedCommitObservedAtMs ||
-            !withinSlotWindow(decisionAtMs, sealCommitObservedAtMs, sealed.expiresAtMs)) return null;
-        attempted = true;
-        await tx.put(AUXILIARY_SLOT_AUTHORITY_KEY, read.next);
-        await tx.put(slotPreparationKey(flow.action), { ...read.row, state: "consumed" } satisfies SlotPreparation);
-        if (!withinSlotWindow(Date.now(), decisionAtMs, sealed.expiresAtMs)) {
-          throw new Error("Structural authority window ended before transaction decision");
-        }
-        return { decisionAtMs, outcome: read.next.state };
-      });
-      if (!decision) return "denied";
-      // The structural decision is atomic; observing its acknowledgement is
-      // separate. Never retry a possibly committed action or infer admission.
-      return withinSlotWindow(Date.now(), decision.decisionAtMs, sealed.expiresAtMs) ? decision.outcome : "unconfirmed";
+      const commit = async (): Promise<SlotStructuralOutcome> => {
+        const decision = await transact(async tx => {
+          const read = await this.currentSlotAuthorityIntent(tx, flow, sealed.sessionStorageKey, sealed.operationId,
+            sealed.confirmationDigest, "sealed");
+          const decisionAtMs = Date.now();
+          if (read?.row.state !== "sealed" || read.row.credentialVersion !== sealed.credentialVersion ||
+              read.row.issuedAtMs !== sealed.issuedAtMs || read.row.expiresAtMs !== sealed.expiresAtMs ||
+              read.row.preparedCommitObservedAtMs !== sealed.preparedCommitObservedAtMs ||
+              !withinSlotWindow(decisionAtMs, sealCommitObservedAtMs, sealed.expiresAtMs)) return null;
+          attempted = true;
+          await tx.put(AUXILIARY_SLOT_AUTHORITY_KEY, read.next);
+          await tx.put(slotPreparationKey(flow.action), { ...read.row, state: "consumed" } satisfies SlotPreparation);
+          if (!withinSlotWindow(Date.now(), decisionAtMs, sealed.expiresAtMs)) {
+            throw new Error("Structural authority window ended before transaction decision");
+          }
+          return { decisionAtMs, outcome: read.next.state };
+        });
+        if (!decision) return "denied";
+        // The structural decision is atomic; observing its acknowledgement is
+        // separate. Never retry a possibly committed action or infer admission.
+        return withinSlotWindow(Date.now(), decision.decisionAtMs, sealed.expiresAtMs) ? decision.outcome : "unconfirmed";
+      };
+      return await (this.deps.runBrowserOnlyAuthorityMutation?.(commit) ?? commit());
     } catch {
       return attempted ? "unconfirmed" : "denied";
     }

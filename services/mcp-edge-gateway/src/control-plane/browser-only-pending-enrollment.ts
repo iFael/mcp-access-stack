@@ -229,6 +229,10 @@ export type BrowserOnlyInitialProofInactiveBinding = Readonly<Omit<BrowserOnlyIn
   boundAtMs: number;
 }>;
 
+export function matchesBrowserOnlyInactiveBinding(current: unknown, expected: BrowserOnlyInitialProofInactiveBinding): boolean {
+  return sameExact(current, expected);
+}
+
 /** CAS proposal only. The expected snapshot comes from the original one-use
  * witness, not from persisted data or the peer. It has no operational reader. */
 export function planBrowserOnlyInactiveBinding(

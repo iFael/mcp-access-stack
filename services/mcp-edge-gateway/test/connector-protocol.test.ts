@@ -94,6 +94,20 @@ describe("explicit connector ingress remains disabled", () => {
     expect(await response.json()).toEqual({ error: "connector_unavailable" });
   }
 
+  it("does not authenticate or send anything when the private browser-only lane has no lease", async () => {
+    const { BrowserOnlyConnectorLane } = await import("../src/control-plane/browser-only-connector.js");
+    const storage = { get: jest.fn(), put: jest.fn(), delete: jest.fn(), transaction: jest.fn() };
+    const readProof = jest.fn(() => null);
+    const openPair = jest.fn(() => { throw new Error("No socket expected"); });
+    const lane = new BrowserOnlyConnectorLane(storage as never, {}, { readProof, openPair });
+    const authenticate = jest.fn(async () => null);
+    await expect(lane.sendBrowserTabs(authenticate, boundAuxiliary.runtimeId)).resolves.toBe(false);
+    expect(authenticate).not.toHaveBeenCalled();
+    expect(readProof).not.toHaveBeenCalled();
+    expect(openPair).not.toHaveBeenCalled();
+    expect(storage.transaction).not.toHaveBeenCalled();
+  });
+
   it("recognizes exactly the auxiliary request shape without treating it as permission", () => {
     const requests = auxiliaryRequests();
     const classify = protocol.classifyConnectorIngress;
