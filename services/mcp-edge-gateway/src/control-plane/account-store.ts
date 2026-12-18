@@ -800,14 +800,16 @@ export class EdgeAccountStore {
 
   /**
    * Consumes an already recorded attempt after managed verification. The
-   * server owns the binding and time window; no credential, issuance path,
-   * network action or authority to dispatch is provided here.
+   * server owns the binding and time window, including the verified proof's
+   * signed expiry. Consumption grants no authority to admit or dispatch.
    */
   async consumeVerifiedBrowserOnlyChallenge(
     principal: BrowserOnlyRegistrationPrincipal,
     attested: VerifiedBrowserOnlyChallenge | null,
+    signedDeadlineMs: number,
   ): Promise<boolean> {
-    if (!attested || attested.state !== "verified" || attested.purpose !== "browser-only" ||
+    if (!Number.isSafeInteger(signedDeadlineMs) || signedDeadlineMs <= 0 || signedDeadlineMs > 8_640_000_000_000_000 ||
+        !attested || attested.state !== "verified" || attested.purpose !== "browser-only" ||
         typeof attested.attemptId !== "string" || attested.attemptId.length !== 40 ||
         !/^bca_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(attested.attemptId) ||
         typeof attested.keyFingerprint !== "string" || !/^[0-9a-f]{64}$/u.test(attested.keyFingerprint) ||
@@ -817,7 +819,7 @@ export class EdgeAccountStore {
         !Number.isSafeInteger(attested.connectionGeneration) || attested.connectionGeneration <= 0) return false;
 
     const observed = { ...attested };
-    const validUntil = await this.withOwnedBrowserOnlyRegistration<string | null>(
+    const validUntil = await this.withOwnedBrowserOnlyRegistration<number | null>(
       principal, observed.registrationId, null, async (storage, _registrationKey, registration) => {
         if (registration.revokedAt !== undefined || registration.ownerUserId !== observed.ownerUserId) return null;
         const key = `account:browser-only-challenge:v1:${observed.attemptId}`;
@@ -826,18 +828,21 @@ export class EdgeAccountStore {
         const pin = readBrowserOnlyPin(await storage.get<unknown>(browserOnlyPinKey(registration.id)), registration);
         if (!pin || pin.keyFingerprint !== observed.keyFingerprint || pin.keyVersion !== observed.keyVersion ||
             pin.audience !== observed.audience) return null;
-        const now = new Date().toISOString();
-        const deadline = [pending.expiresAt, registration.expiresAt, pin.expiresAt].reduce((a, b) => a < b ? a : b);
-        if (pending.issuedAt > now || deadline <= now) return null;
-        // Grant, pending challenge and current pin are checked in the same
-        // transaction as the one-use marker. No external work occurs here.
-        await storage.put(key, { ...pending, consumedAt: now });
-        return deadline;
+        const now = new Date();
+        const consumedAt = now.toISOString();
+        const deadlineMs = Math.min(
+          signedDeadlineMs, Date.parse(pending.expiresAt), Date.parse(registration.expiresAt), Date.parse(pin.expiresAt),
+        );
+        if (pending.issuedAt > consumedAt || !Number.isFinite(deadlineMs) || now.getTime() >= deadlineMs) return null;
+        // The verified signed deadline, grant, challenge and current pin share
+        // the same transaction as the one-use marker. No external work occurs here.
+        await storage.put(key, { ...pending, consumedAt });
+        return deadlineMs;
       },
     );
     // A commit that outlives its deadline may consume the attempt but cannot
     // report a usable result. External dispatch would require its own fence.
-    return validUntil !== null && new Date().toISOString() < validUntil;
+    return validUntil !== null && Date.now() < validUntil;
   }
 
   private async withOwnedBrowserOnlyRegistration<T>(

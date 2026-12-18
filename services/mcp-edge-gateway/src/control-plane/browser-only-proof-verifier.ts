@@ -117,3 +117,27 @@ export async function verifyBrowserOnlyProof(
     return null;
   }
 }
+
+/**
+ * Internal composition only. The principal, pinned public key and challenge
+ * expectation are server-owned. The store rechecks the current grant and pin
+ * together with the signed deadline. True records consumption, never admission.
+ */
+export async function verifyAndConsumeBrowserOnlyProof(
+  accounts: EdgeAccountStore,
+  principal: Parameters<EdgeAccountStore["consumeVerifiedBrowserOnlyChallenge"]>[0],
+  proof: unknown,
+  expected: BrowserOnlyProofExpectation,
+): Promise<boolean> {
+  try {
+    const { userId, ownerScope } = principal;
+    if (ownerScope !== "owner" || userId !== expected.binding.ownerUserId) return false;
+    const verification = await verifyBrowserOnlyProof(proof, expected);
+    if (!verification || verification.attestation.ownerUserId !== userId) return false;
+    return await accounts.consumeVerifiedBrowserOnlyChallenge(
+      { userId, ownerScope }, verification.attestation, verification.validUntilMs,
+    );
+  } catch {
+    return false;
+  }
+}
