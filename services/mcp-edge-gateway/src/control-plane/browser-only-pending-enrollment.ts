@@ -48,6 +48,14 @@ export type BrowserOnlyInitialProofChallenge = Readonly<{
   expiresAtMs: number;
 }>;
 
+export type BrowserOnlyInitialProofReservation = Readonly<Omit<BrowserOnlyInitialProofChallenge, "state"> & {
+  state: "reserved-unattached";
+  reservationId: string;
+  consumedAtMs: number;
+  signedDeadlineMs: number;
+  reservedUntilMs: number;
+}>;
+
 export function browserOnlyInitialProofChallengeKey(registrationId: string): string {
   return `account:browser-only-initial-challenge:v2:${registrationId}`;
 }
@@ -182,6 +190,20 @@ export function sameBrowserOnlyInitialProofContext(
     sameExact(currentObservation, expectedObservation) &&
     sameUnobservedBrowserOnlyEnrollment(currentEnrollment, expectedEnrollment) &&
     sameExact(current.challenge, expected.challenge);
+}
+
+/** Proposes one inert replacement after verification and the caller's current
+ * transactional recheck. This record cannot be used to recreate a witness. */
+export function planBrowserOnlyUnattachedReservation(
+  context: BrowserOnlyInitialProofContext, signedDeadlineMs: number, lastVerifierSampleMs: number, now: number,
+): BrowserOnlyInitialProofReservation | null {
+  const challenge = readBrowserOnlyInitialProofChallenge(context.challenge, context.enrollment);
+  if (!challenge || !positiveInteger(signedDeadlineMs) || !positiveInteger(lastVerifierSampleMs) ||
+      !positiveInteger(now) || now < lastVerifierSampleMs || now < challenge.issuedAtMs) return null;
+  const reservedUntilMs = Math.min(signedDeadlineMs, challenge.expiresAtMs, Date.parse(context.enrollment.grant.expiresAt));
+  if (!positiveInteger(reservedUntilMs) || now >= reservedUntilMs) return null;
+  return Object.freeze({ ...challenge, state: "reserved-unattached", reservationId: `blr_${crypto.randomUUID()}`,
+    consumedAtMs: now, signedDeadlineMs, reservedUntilMs });
 }
 
 /** Issues only a new pending challenge. The caller must recheck current owner

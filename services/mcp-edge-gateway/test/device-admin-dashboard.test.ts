@@ -1433,6 +1433,37 @@ describe("witnessed initial enrollment and the v2 preflight challenge", () => {
     } finally { imports.mockRestore(); }
   });
 
+
+  it("proposes only an inert reservation at the shortest authorized deadline, without changing the pending row", async () => {
+    const start = Date.parse("2032-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const f = await durableApprovalFixture();
+      const p = initialProofFixture(f);
+      const cap = start + 20_000;
+      const policy = p.readPolicy?.({ ...p.config, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: new Date(cap).toISOString() });
+      const shown = await p.begin(policy);
+      if (!shown) throw new Error("expected live enrollment draft");
+      expect(await p.commit(shown, policy)).toBe("recorded");
+      const challenge = await p.issue(shown.operationId, policy);
+      if (!challenge) throw new Error("expected pending challenge");
+      const domain = await import("../src/control-plane/browser-only-pending-enrollment.js");
+      const current = await domain.readCurrentBrowserOnlyInitialProofContext(f.storage, policy as never, challenge.attemptId);
+      if (!current) throw new Error("expected matched context");
+      const plan = (domain as typeof domain & {
+        planBrowserOnlyUnattachedReservation?: (context: typeof current, signedDeadline: number, floor: number, now: number) => unknown;
+      }).planBrowserOnlyUnattachedReservation;
+      expect(plan?.(current, start + 10_000, start + 100, start + 200)).toMatchObject({
+        state: "reserved-unattached", attemptId: challenge.attemptId, reservationId: expect.stringMatching(/^blr_[0-9a-f-]{36}$/u),
+        slotRevision: 7, consumedAtMs: start + 200, signedDeadlineMs: start + 10_000, reservedUntilMs: start + 10_000,
+      });
+      expect(plan?.(current, start + 40_000, start + 100, start + 200)).toMatchObject({ reservedUntilMs: cap });
+      expect(plan?.(current, start + 10_000, start + 500, start + 499)).toBeNull();
+      expect(plan?.(current, start + 10_000, start + 100, start + 10_000)).toBeNull();
+      expect(await f.storage.get(p.challengeKey)).toEqual(challenge);
+    } finally { jest.useRealTimers(); }
+  });
+
   it("caps the challenge at the explicit enrollment expiry, and never returns an ambiguously committed nonce", async () => {
     const start = Date.parse("2032-01-01T00:00:00.000Z");
     jest.useFakeTimers({ now: start });

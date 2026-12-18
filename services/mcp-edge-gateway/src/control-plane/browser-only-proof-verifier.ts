@@ -2,7 +2,8 @@ import { jwtVerify } from "edge-browser-jose";
 import type { AccountStorage, EdgeAccountStore } from "./account-store.js";
 import {
   BROWSER_ONLY_PROOF_MAX_AGE_SECONDS as maximumProofAgeSeconds, browserOnlyInitialProofChallengeKey,
-  isBrowserOnlyInitialProofAttemptId, readCurrentBrowserOnlyInitialProofContext, sameBrowserOnlyInitialProofContext,
+  isBrowserOnlyInitialProofAttemptId, planBrowserOnlyUnattachedReservation, readCurrentBrowserOnlyInitialProofContext,
+  sameBrowserOnlyInitialProofContext, type BrowserOnlyInitialProofReservation,
 } from "./browser-only-pending-enrollment.js";
 import type { BrowserOnlyInitialEnrollmentPolicy } from "./runtime.js";
 
@@ -158,14 +159,37 @@ type InitialProofStorage = AccountStorage & {
   transaction<T>(action: (tx: AccountStorage) => Promise<T>): Promise<T>;
 };
 
+const browserOnlyReservationWitness = Symbol("browser-only-unattached-reservation-witness");
+export type BrowserOnlyUnattachedReservationWitness = Readonly<{ [browserOnlyReservationWitness]: true }>;
+const observedReservations = new WeakMap<BrowserOnlyUnattachedReservationWitness, Readonly<{
+  reservation: BrowserOnlyInitialProofReservation;
+  acknowledgement: number;
+}>>();
+
+/** Exercises only an in-process witness. The row, serialized data and lost ACK
+ * never recreate it. Returning an inert reservation is not admission; a future
+ * caller must still recheck live authority before attaching a socket. */
+export function takeBrowserOnlyUnattachedReservationWitness(candidate: unknown): BrowserOnlyInitialProofReservation | null {
+  if (candidate === null || typeof candidate !== "object") return null;
+  const witness = candidate as BrowserOnlyUnattachedReservationWitness;
+  const observed = observedReservations.get(witness);
+  if (!observed) return null;
+  observedReservations.delete(witness);
+  const now = Date.now();
+  return isEpochMs(now) && now >= observed.acknowledgement && now < observed.reservation.reservedUntilMs
+    ? observed.reservation : null;
+}
+
 type InitialProofResult = Readonly<
   { kind: "denied" } |
-  { kind: "proof-consumed"; attemptId: string; slotRevision: number } |
+  { kind: "reserved-unattached"; attemptId: string; slotRevision: number; reservationId: string;
+    witness: BrowserOnlyUnattachedReservationWitness } |
   { kind: "unconfirmed"; attemptId: string }
 >;
 
 /** Internal only: the peer's attempt ID and JWT are selectors, never authority.
- * No route, lease, socket, signer, fallback or browser effect is produced here. */
+ * Only an inert reservation is recorded. No route, active lease, socket,
+ * signer, fallback or browser effect is produced here. */
 export async function verifyAndConsumeBrowserOnlyInitialProof(
   storage: InitialProofStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown, proof: unknown,
 ): Promise<InitialProofResult> {
@@ -193,24 +217,22 @@ export async function verifyAndConsumeBrowserOnlyInitialProof(
     const decision = await storage.transaction(async tx => {
       const current = await readCurrentBrowserOnlyInitialProofContext(tx, policy, attemptId);
       if (!current || !sameBrowserOnlyInitialProofContext(current, expected)) return null;
-      const consumedAtMs = Date.now();
-      const deadline = Math.min(verified.validUntilMs, current.challenge.expiresAtMs,
-        Date.parse(current.enrollment.grant.expiresAt));
-      if (!isEpochMs(consumedAtMs) || consumedAtMs < lastVerifierSampleMs ||
-          consumedAtMs < current.challenge.issuedAtMs || consumedAtMs >= deadline) return null;
+      const reservation = planBrowserOnlyUnattachedReservation(current, verified.validUntilMs, lastVerifierSampleMs, Date.now());
+      if (!reservation) return null;
       attempted = true;
-      await tx.put(browserOnlyInitialProofChallengeKey(registrationId), {
-        ...current.challenge, state: "consumed-proof", consumedAtMs, signedDeadlineMs: verified.validUntilMs,
-      });
+      await tx.put(browserOnlyInitialProofChallengeKey(registrationId), reservation);
       const afterWrite = Date.now();
-      if (!isEpochMs(afterWrite) || afterWrite < consumedAtMs || afterWrite >= deadline) {
-        throw new Error("Initial browser proof expired before the transaction decision");
+      if (!isEpochMs(afterWrite) || afterWrite < reservation.consumedAtMs || afterWrite >= reservation.reservedUntilMs) {
+        throw new Error("Initial browser reservation expired before the transaction decision");
       }
-      return { afterWrite, deadline };
+      return { afterWrite, reservation };
     });
     if (!decision) return { kind: "denied" };
     const acknowledgement = Date.now();
-    return isEpochMs(acknowledgement) && acknowledgement >= decision.afterWrite && acknowledgement < decision.deadline
-      ? { kind: "proof-consumed", attemptId, slotRevision } : { kind: "unconfirmed", attemptId };
+    if (!isEpochMs(acknowledgement) || acknowledgement < decision.afterWrite ||
+        acknowledgement >= decision.reservation.reservedUntilMs) return { kind: "unconfirmed", attemptId };
+    const witness = Object.freeze({ [browserOnlyReservationWitness]: true as const });
+    observedReservations.set(witness, { reservation: decision.reservation, acknowledgement });
+    return { kind: "reserved-unattached", attemptId, slotRevision, reservationId: decision.reservation.reservationId, witness };
   } catch { return attempted ? { kind: "unconfirmed", attemptId } : { kind: "denied" }; }
 }

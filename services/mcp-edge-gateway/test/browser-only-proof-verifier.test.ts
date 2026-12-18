@@ -7,6 +7,7 @@ import { browserOnlyInitialProofChallengeKey, planBrowserOnlyInitialProofChallen
   type PendingBrowserOnlyEnrollment } from "../src/control-plane/browser-only-pending-enrollment.js";
 import { EdgeAccountStore, type AccountStorage } from "../src/control-plane/account-store.js";
 import {
+  takeBrowserOnlyUnattachedReservationWitness,
   verifyAndConsumeBrowserOnlyInitialProof,
   verifyAndConsumeBrowserOnlyProof,
   verifyBrowserOnlyProof,
@@ -293,17 +294,26 @@ async function initialV2Exchange() {
 }
 
 describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
-  it("accepts at most one valid concurrent proof and records only a typed consumption", async () => {
+  it("reserves at most once and only the timely caller receives an opaque one-use witness", async () => {
     jest.useFakeTimers({ now: observedAt });
     try {
       const f = await initialV2Exchange();
       const signed = await f.sign();
       const outcomes = await Promise.all([f.consume(signed), f.consume(signed), f.consume(signed)]);
-      expect(outcomes.filter(x => x.kind === "proof-consumed")).toEqual([{
-        kind: "proof-consumed", attemptId: f.initial.attemptId, slotRevision: f.initial.slotRevision,
-      }]);
-      expect(await f.storage.get(f.challengeKey)).toEqual({ ...f.initial, state: "consumed-proof",
-        consumedAtMs: observedAt, signedDeadlineMs: f.signedUntil });
+      const good = outcomes.filter(x => x.kind === "reserved-unattached");
+      expect(good).toHaveLength(1);
+      expect(outcomes.filter(x => x.kind === "denied")).toHaveLength(2);
+      const result = good[0];
+      if (!result || result.kind !== "reserved-unattached") throw new Error("expected witnessed reservation");
+      const stored = await f.storage.get(f.challengeKey);
+      expect(stored).toEqual({ ...f.initial, state: "reserved-unattached", reservationId: result.reservationId,
+        consumedAtMs: observedAt, signedDeadlineMs: f.signedUntil, reservedUntilMs: f.signedUntil });
+      expect(takeBrowserOnlyUnattachedReservationWitness(stored)).toBeNull();
+      expect(takeBrowserOnlyUnattachedReservationWitness(JSON.parse(JSON.stringify(result.witness)))).toBeNull();
+      expect(takeBrowserOnlyUnattachedReservationWitness(result.witness)).toMatchObject({
+        state: "reserved-unattached", reservationId: result.reservationId, slotRevision: f.initial.slotRevision,
+      });
+      expect(takeBrowserOnlyUnattachedReservationWitness(result.witness)).toBeNull();
       await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
     } finally { jest.useRealTimers(); }
   });
@@ -373,7 +383,7 @@ describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
       let wrote = false;
       const putSpy = jest.spyOn(f.storage, "put").mockImplementation(async (key, value) => {
         await put(key, value);
-        if (key === f.challengeKey && (value as { state?: string }).state === "consumed-proof") {
+        if (key === f.challengeKey && (value as { state?: string }).state === "reserved-unattached") {
           wrote = true;
           jest.setSystemTime(observedAt + 2_000);
         }
@@ -386,8 +396,42 @@ describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
       await expect(f.consume(signed)).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId });
       putSpy.mockRestore();
       txnSpy.mockRestore();
-      expect(await f.storage.get(f.challengeKey)).toMatchObject({ state: "consumed-proof" });
+      expect(await f.storage.get(f.challengeKey)).toMatchObject({ state: "reserved-unattached" });
       await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+    } finally { jest.useRealTimers(); }
+  });
+
+
+  it("does not produce a witness when the durable acknowledgement crosses the signed deadline", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const original = f.storage.transaction.bind(f.storage);
+      const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+        const value = await original(apply);
+        if ((await f.storage.get<{ state: string }>(f.challengeKey))?.state === "reserved-unattached") {
+          jest.setSystemTime(f.signedUntil);
+        }
+        return value;
+      });
+      await expect(f.consume(await f.sign())).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId });
+      spy.mockRestore();
+      const stored = await f.storage.get(f.challengeKey);
+      expect(stored).toMatchObject({ state: "reserved-unattached", reservedUntilMs: f.signedUntil });
+      expect(takeBrowserOnlyUnattachedReservationWitness(stored)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("burns a real in-memory witness that the caller checks at expiry", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const result = await f.consume(await f.sign());
+      if (result.kind !== "reserved-unattached") throw new Error("expected witnessed reservation");
+      jest.setSystemTime(f.signedUntil);
+      expect(takeBrowserOnlyUnattachedReservationWitness(result.witness)).toBeNull();
+      jest.setSystemTime(observedAt);
+      expect(takeBrowserOnlyUnattachedReservationWitness(result.witness)).toBeNull();
     } finally { jest.useRealTimers(); }
   });
 
@@ -398,7 +442,7 @@ describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
       const original = f.storage.transaction.bind(f.storage);
       const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
         const value = await original(apply);
-        if ((await f.storage.get<{ state: string }>(f.challengeKey))?.state === "consumed-proof") {
+        if ((await f.storage.get<{ state: string }>(f.challengeKey))?.state === "reserved-unattached") {
           throw new Error("fixture lost consume ACK");
         }
         return value;
@@ -406,6 +450,10 @@ describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
       const signed = await f.sign();
       await expect(f.consume(signed)).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId });
       spy.mockRestore();
+      const stored = await f.storage.get(f.challengeKey);
+      expect(stored).toMatchObject({ state: "reserved-unattached" });
+      expect(stored).not.toHaveProperty("witness");
+      expect(takeBrowserOnlyUnattachedReservationWitness(stored)).toBeNull();
       await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
     } finally { jest.useRealTimers(); }
   });
