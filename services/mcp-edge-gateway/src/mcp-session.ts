@@ -129,6 +129,10 @@ import {
 } from "./protocol.js";
 
 import type { BrowserOnlyConnectorLane } from "./control-plane/browser-only-connector.js";
+import { issueBrowserOnlyChallengeFromRequest } from "./control-plane/browser-only-challenge-request.js";
+import {
+  authorizeBrowserOnlyWire, classifyBrowserOnlyWire, readBrowserOnlyChallengeWireProof, type BrowserOnlyProtectedWireGate,
+} from "./control-plane/browser-only-wire.js";
 
 const EDGE_CONNECTOR_RECONNECT_GRACE_MS = 3_000;
 const EDGE_CONNECTOR_RECONNECT_POLL_MS = 50;
@@ -215,6 +219,7 @@ type PendingRelay = {
 
 export class McpSession extends DurableObject<EdgeGatewayEnv> {
   readonly #browserOnlyLane: BrowserOnlyConnectorLane | undefined;
+  readonly #browserOnlyWireGate: BrowserOnlyProtectedWireGate | undefined;
   private readonly requestEntries = new WeakMap<Request, number>();
   private readonly recordLatency = createBrowserLatencyRecorder(e => console.log(JSON.stringify(e)), "relay");
   private readonly pending = new Map<string, PendingRelay>();
@@ -231,11 +236,15 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   private controlRuntime: EdgeControlPlaneRuntime | undefined;
   private primaryWorkspaceIds: Set<string> | null = null;
 
-  constructor(ctx: DurableObjectState, private readonly edgeEnv: EdgeGatewayEnv, browserOnlyLane?: BrowserOnlyConnectorLane) {
+  constructor(
+    ctx: DurableObjectState, private readonly edgeEnv: EdgeGatewayEnv,
+    browserOnlyLane?: BrowserOnlyConnectorLane, browserOnlyWireGate?: BrowserOnlyProtectedWireGate,
+  ) {
     super(ctx, edgeEnv);
     // Cloudflare constructs the DO without this private transport. Env values
     // and request metadata alone never enable the auxiliary lane.
     this.#browserOnlyLane = browserOnlyLane?.ownsAuthority(this.ctx.storage, edgeEnv) ? browserOnlyLane : undefined;
+    this.#browserOnlyWireGate = this.#browserOnlyLane ? browserOnlyWireGate : undefined;
     this.connectorTelemetry = new ConnectorTelemetryStore(this.ctx.storage);
     this.accountStore = new EdgeAccountStore(this.ctx.storage);
     this.progressPlans = new ProgressPlans(this.ctx.storage);
@@ -888,11 +897,22 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       });
     }
     if (url.pathname === "/connector") {
-      const ingress = classifyConnectorIngress(request, url);
-      if (ingress === "legacy-primary") return this.handleConnectorUpgrade(request);
+      const intent = classifyBrowserOnlyWire(request, url);
+      if (intent.kind === "unmarked") return classifyConnectorIngress(request, url) === "legacy-primary"
+        ? this.handleConnectorUpgrade(request) : browserOnlyConnectorUnavailable();
       const lane = this.#browserOnlyLane;
-      if (ingress !== "browser-only" || !lane) return browserOnlyConnectorUnavailable();
-      return lane.accept(request, (socket, tags) => this.ctx.acceptWebSocket(socket, tags));
+      if (!lane || (intent.kind !== "issue" && intent.kind !== "attach")) return browserOnlyConnectorUnavailable();
+      const policy = await authorizeBrowserOnlyWire(this.#browserOnlyWireGate, request, url, this.edgeEnv, "durable-object", intent.kind);
+      if (!policy) return browserOnlyConnectorUnavailable();
+      if (intent.kind === "attach") {
+        return lane.accept(request, (socket, tags) => this.ctx.acceptWebSocket(socket, tags), intent.possession);
+      }
+      const proof = await readBrowserOnlyChallengeWireProof(request);
+      if (proof === null || request.signal.aborted) return browserOnlyConnectorUnavailable();
+      const result = await issueBrowserOnlyChallengeFromRequest(this.ctx.storage, policy, proof);
+      if (result.kind === "issued") return jsonResponse(result);
+      return result.kind === "unconfirmed"
+        ? jsonResponse({ error: "connector_unavailable" }, 503) : browserOnlyConnectorUnavailable();
     }
     if (url.pathname === "/companion") {
       return this.handleCompanionUpgrade(request);

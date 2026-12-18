@@ -11,7 +11,7 @@ import { isCurrentBrowserOnlyInitialEnrollmentPolicy, type BrowserOnlyInitialEnr
 const REQUEST_TYPE = "mcp-browser-only-challenge-request-v2+jwt";
 const REQUEST_PURPOSE = "browser-only-challenge-request";
 const REQUEST_TTL_SECONDS = 30;
-const MAX_JWS_CHARS = 4096;
+export const MAX_BROWSER_ONLY_WIRE_PROOF_CHARS = 4096;
 const MAX_DATE_MS = 8_640_000_000_000_000;
 const ALGORITHM = "Ed25519";
 const REQUEST_FIELDS = [
@@ -47,8 +47,8 @@ function timely(now: number, after: number, expires: number): boolean {
   return epoch(now) && after <= now && now < expires;
 }
 
-function compactJws(proof: unknown): proof is string {
-  return typeof proof === "string" && proof.length <= MAX_JWS_CHARS &&
+export function isBoundedBrowserOnlyJws(proof: unknown): proof is string {
+  return typeof proof === "string" && proof.length <= MAX_BROWSER_ONLY_WIRE_PROOF_CHARS &&
     /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{86}$/u.test(proof);
 }
 
@@ -113,7 +113,7 @@ async function verifyChallengeRequest(proof: string, enrollment: PendingBrowserO
 export async function issueBrowserOnlyChallengeFromRequest(
   storage: Storage, policy: BrowserOnlyInitialEnrollmentPolicy | null, proof: unknown,
 ): Promise<RequestOutcome> {
-  if (!compactJws(proof) || !isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ||
+  if (!isBoundedBrowserOnlyJws(proof) || !isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ||
       typeof storage?.transaction !== "function") return { kind: "denied" };
   let attempted = false;
   try {

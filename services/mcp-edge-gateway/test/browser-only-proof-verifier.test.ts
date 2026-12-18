@@ -338,11 +338,14 @@ async function initialV2Exchange() {
 
 const panelPassword = "fixture password for canonical v2 proof owner";
 
-async function auxiliaryLaneFixture(existing?: Awaited<ReturnType<typeof initialV2Exchange>>) {
+async function auxiliaryLaneFixture(
+  existing?: Awaited<ReturnType<typeof initialV2Exchange>>,
+  gate?: import("../src/control-plane/browser-only-wire.js").BrowserOnlyProtectedWireGate,
+) {
   const f = existing ?? await initialV2Exchange();
   const { BrowserOnlyConnectorLane, BROWSER_ONLY_CONNECTOR_TAG } =
     await import("../src/control-plane/browser-only-connector.js");
-  const { default: worker, McpSession } = await import("../src/index.js");
+  const { default: worker, createEdgeWorker, McpSession } = await import("../src/index.js");
   const mockSocket = (initial: unknown) => {
     let value = initial;
     return {
@@ -368,7 +371,7 @@ async function auxiliaryLaneFixture(existing?: Awaited<ReturnType<typeof initial
     MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS: "60", MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS: "600", MCP_OWNER_RESOURCE_NAME: "V2 fixture",
     MCP_SESSION: { idFromName: jest.fn(() => "fixture"), get: jest.fn(() => session) } };
   const lane = new BrowserOnlyConnectorLane(f.storage, env, { readProof, openPair });
-  const session = new McpSession(ctx as never, env as never, lane);
+  const session = new McpSession(ctx as never, env as never, lane, gate);
   await ctx.blockConcurrencyWhile.mock.results[0]?.value;
   const request = () => new Request(f.initial.audience + "?protocol=3", {
     headers: { upgrade: "websocket", "x-mcp-connector-role": "browser-only" },
@@ -376,7 +379,8 @@ async function auxiliaryLaneFixture(existing?: Awaited<ReturnType<typeof initial
   const authenticate = async () => ({
     ownerScope: "owner" as const, userId: f.initial.ownerUserId, subject: "fixture-principal", scopes: ["workspaces:read"],
   });
-  return { ...f, BROWSER_ONLY_CONNECTOR_TAG, worker, env, ctx, lane, session, primary, auxiliary, request,
+  return { ...f, BROWSER_ONLY_CONNECTOR_TAG, worker, wireWorker: createEdgeWorker(gate), env, ctx, lane, session, primary, auxiliary, request,
+    attach: () => lane.accept(request(), (socket, tags) => { ctx.acceptWebSocket(socket, tags); }),
     authenticate, readProof, openPair, selectSocket: (socket: typeof auxiliary) => { fixtureSocket = socket; },
     makeAuxiliarySocket: () => mockSocket(null),
     selectProof: (value: unknown, nextAttemptId = f.initial.attemptId) => { proof = value; attemptId = nextAttemptId; },
@@ -392,7 +396,7 @@ describe("authenticated auxiliary attach and guarded browser_tabs in process onl
       expect((await f.worker.fetch(f.request(), f.env as never)).status).toBe(403);
       expect(f.env.MCP_SESSION.get).not.toHaveBeenCalled();
       expect(f.readProof).not.toHaveBeenCalled();
-      const replies = await Promise.all([f.session.fetch(f.request()), f.session.fetch(f.request())]);
+      const replies = await Promise.all([f.attach(), f.attach()]);
       // Fake transport response, not a claim that a real WSS was upgraded.
       expect(replies.map(result => result.status).sort()).toEqual([204, 403]);
       expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
@@ -421,8 +425,18 @@ describe("authenticated auxiliary attach and guarded browser_tabs in process onl
   it("holds browser dispatch across the actual owner revocation CAS and closes only B", async () => {
     jest.useFakeTimers({ now: observedAt });
     try {
-      const f = await auxiliaryLaneFixture();
-      expect((await f.session.fetch(f.request())).status).toBe(204);
+      const exchange = await initialV2Exchange();
+      const { EXPECTED_MCP_CONTRACT_REVISION, MCP_CONTRACT_ROLLOUT_STORAGE_KEY } = await import("../src/contract-compatibility.js");
+      const { persistMcpCatalogSnapshot } = await import("../src/control-plane/active-catalog.js");
+      const { EDGE_BUILD_MCP_CATALOG } = await import("../src/control-plane/runtime.js");
+      // Mirror a configured DO before its cold-start reads. The real admin
+      // handler must still reject a missing rollout and verify the owner.
+      await persistMcpCatalogSnapshot(exchange.storage, EDGE_BUILD_MCP_CATALOG);
+      await exchange.storage.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, {
+        version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION,
+      });
+      const f = await auxiliaryLaneFixture(exchange);
+      expect((await f.attach()).status).toBe(204);
       let signalAuthStarted!: () => void;
       let resumeAuth!: (principal: Awaited<ReturnType<typeof f.authenticate>>) => void;
       const authStarted = new Promise<void>(resolve => { signalAuthStarted = resolve; });
@@ -477,7 +491,7 @@ describe("authenticated auxiliary attach and guarded browser_tabs in process onl
         jest.setSystemTime(f.signedUntil);
         return pair;
       });
-      expect((await f.session.fetch(f.request())).status).toBe(403);
+      expect((await f.attach()).status).toBe(403);
       expect(f.openPair).toHaveBeenCalledTimes(1);
       expect(f.ctx.acceptWebSocket).not.toHaveBeenCalled();
       expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
@@ -490,7 +504,7 @@ describe("authenticated auxiliary attach and guarded browser_tabs in process onl
     jest.useFakeTimers({ now: observedAt });
     try {
       const f = await auxiliaryLaneFixture();
-      expect((await f.session.fetch(f.request())).status).toBe(204);
+      expect((await f.attach()).status).toBe(204);
       let readyReads = 0;
       Object.defineProperty(f.auxiliary, "readyState", { get() {
         if (++readyReads === 2) jest.setSystemTime(f.signedUntil);
@@ -522,7 +536,7 @@ describe("authenticated auxiliary attach and guarded browser_tabs in process onl
             return result;
           });
         }
-        expect((await f.session.fetch(f.request())).status).toBe(403);
+        expect((await f.attach()).status).toBe(403);
         expect(await f.send()).toBe(false);
         if (reason === "existing primary socket") expect(f.openPair).toHaveBeenCalledTimes(1);
         else expect(f.openPair).not.toHaveBeenCalled();
@@ -567,7 +581,133 @@ async function authenticatedRequestFixture() {
   };
 }
 
-describe("authenticated browser challenge issue / reconnect, no transport", () => {
+describe("authenticated browser challenge issue / reconnect with in-process transport", () => {
+  it("routes a permitted signed POST then possession upgrade through Worker and DO without a legacy or public bypass", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const issuer = await authenticatedRequestFixture();
+      // In-process only, both sides receive the exact Request from this
+      // fixture. A real ingress gate cannot use this object-identity trick.
+      const authorizedRequests = new WeakSet<Request>();
+      const gate = jest.fn((request: Request, _stage: "worker" | "durable-object", _mode: "issue" | "attach") =>
+        authorizedRequests.has(request));
+      const f = await auxiliaryLaneFixture(issuer, gate);
+      const url = issuer.initial.audience + "?protocol=3";
+      const role = { "x-mcp-connector-role": "browser-only" };
+      const post = (proof: string) => new Request(url, { method: "POST",
+        headers: { ...role, "content-type": "application/jwt" }, body: proof });
+      const get = (attempt: string, proof: string) => new Request(url, {
+        headers: { ...role, upgrade: "websocket", "x-mcp-browser-only-attempt": attempt,
+          "x-mcp-browser-only-proof": proof },
+      });
+      const noTrust = post(await issuer.proofFor());
+      expect((await f.worker.fetch(noTrust, f.env as never)).status).toBe(403); // default Worker is dark
+      expect((await f.wireWorker.fetch(noTrust, f.env as never)).status).toBe(403);
+      expect(noTrust.bodyUsed).toBe(false);
+      expect(f.env.MCP_SESSION.get).not.toHaveBeenCalled();
+      expect((await f.session.fetch(noTrust)).status).toBe(403); // DO repeats the guard
+      expect(noTrust.bodyUsed).toBe(false);
+
+      const legacyOwnerProof = get(issuer.initial.attemptId, await issuer.sign());
+      authorizedRequests.add(legacyOwnerProof);
+      expect((await f.wireWorker.fetch(legacyOwnerProof, f.env as never)).status).toBe(403);
+      expect(await issuer.storage.get(issuer.challengeKey)).toEqual(issuer.initial); // never consumed by wire
+      expect(f.openPair).not.toHaveBeenCalled();
+
+      jest.setSystemTime(issuer.initial.expiresAtMs);
+      const oversized = post("x".repeat(4097));
+      authorizedRequests.add(oversized);
+      expect(oversized.headers.get("content-length")).toBeNull();
+      expect((await f.wireWorker.fetch(oversized, f.env as never)).status).toBe(403);
+      expect(await issuer.storage.get(issuer.hostKey)).toBeUndefined();
+      expect(await issuer.storage.get(issuer.ledgerKey)).toBeUndefined();
+
+      const signedRequest = await issuer.proofFor();
+      const request = post(signedRequest);
+      authorizedRequests.add(request);
+      const issued = await f.wireWorker.fetch(request, f.env as never);
+      expect(issued.status).toBe(200);
+      expect(issued.headers.get("cache-control")).toBe("no-store");
+      const issuedBody = await issued.text();
+      expect(issuedBody).not.toContain(signedRequest);
+      const reply = JSON.parse(issuedBody) as { kind: string; challenge: BrowserOnlyInitialProofChallenge };
+      expect(reply.kind).toBe("issued");
+      expect(reply.challenge.connectionGeneration).toBe(2);
+      expect(f.openPair).not.toHaveBeenCalled();
+      const possession = await issuer.possession(reply.challenge);
+      const upgrade = get(reply.challenge.attemptId, possession);
+      expect((await f.wireWorker.fetch(upgrade, f.env as never)).status).toBe(403);
+      authorizedRequests.add(upgrade);
+      const attached = await f.wireWorker.fetch(upgrade, f.env as never);
+      // The transport's fake 204 is a sentinel for attach success, not a real
+      // 101 or handshake test. No ack or tabs are emitted on a provisional socket.
+      expect(attached.status).toBe(204);
+      expect(attached.headers.get("sec-websocket-protocol")).toBeNull();
+      expect(f.readProof).not.toHaveBeenCalled(); // use only the strict carrier proof
+      expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[0]).toBe(f.auxiliary);
+      expect(f.ctx.acceptWebSocket.mock.calls[0]?.[1]).toEqual([f.BROWSER_ONLY_CONNECTOR_TAG]);
+      const duplicate = get(reply.challenge.attemptId, possession);
+      authorizedRequests.add(duplicate);
+      expect((await f.wireWorker.fetch(duplicate, f.env as never)).status).toBe(403);
+      expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
+      expect(f.auxiliary.send).not.toHaveBeenCalled();
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+      expect(f.primary.serializeAttachment).not.toHaveBeenCalled();
+      expect(gate.mock.calls.filter(([candidate]) => candidate === request).map(([, stage]) => stage))
+        .toEqual(["worker", "durable-object"]);
+      expect(gate.mock.calls.filter(([candidate]) => candidate === upgrade).map(([, stage]) => stage))
+        .toEqual(["worker", "worker", "durable-object"]);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it.each(["lost bind ACK", "uncertain socket accept"] as const)(
+    "reports %s on the wire without a live lease or a second acceptance", async outcome => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const issuer = await authenticatedRequestFixture();
+        await issuer.storage.delete(issuer.challengeKey);
+        const signed = await issuer.issue(await issuer.proofFor());
+        if (signed.kind !== "issued") throw new Error("expected authenticated fixture challenge");
+        const f = await auxiliaryLaneFixture(issuer, () => true); // test-only protected ingress
+        let dropped = false;
+        if (outcome === "lost bind ACK") {
+          const original = issuer.storage.transaction.bind(issuer.storage);
+          jest.spyOn(issuer.storage, "transaction").mockImplementation(async work => {
+            const result = await original(work);
+            if (!dropped && (await issuer.storage.get<{ state: string }>(issuer.hostKey))?.state === "bound-inactive") {
+              dropped = true;
+              throw new Error("fixture lost the acknowledgement after commit");
+            }
+            return result;
+          });
+        } else {
+          f.ctx.acceptWebSocket.mockImplementation(() => { throw new Error("fixture acceptance became unobservable"); });
+        }
+        const possession = await issuer.possession(signed.challenge);
+        const request = () => new Request(issuer.initial.audience + "?protocol=3", {
+          headers: { upgrade: "websocket", "x-mcp-connector-role": "browser-only",
+            "x-mcp-browser-only-attempt": signed.challenge.attemptId, "x-mcp-browser-only-proof": possession },
+        });
+        const ambiguous = await f.wireWorker.fetch(request(), f.env as never);
+        expect(ambiguous.status).toBe(503);
+        expect(ambiguous.headers.get("cache-control")).toBe("no-store");
+        expect(await ambiguous.json()).toEqual({ error: "connector_unavailable" });
+        const expectedAttempts = outcome === "lost bind ACK" ? 0 : 1;
+        expect(f.openPair).toHaveBeenCalledTimes(expectedAttempts);
+        expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(expectedAttempts);
+        expect(f.auxiliary.close).toHaveBeenCalledTimes(expectedAttempts);
+        expect(await issuer.storage.get(issuer.hostKey)).toMatchObject({ state: "bound-inactive" });
+        expect((await f.wireWorker.fetch(request(), f.env as never)).status).toBe(403);
+        expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(expectedAttempts);
+        expect(await f.send()).toBe(false);
+        expect(f.primary.close).not.toHaveBeenCalled();
+        expect(f.primary.send).not.toHaveBeenCalled();
+      } finally { jest.useRealTimers(); }
+    },
+  );
+
   it("moves an expired B1 to one authenticated B2 without letting a stale B1 or duplicate affect B2 or A", async () => {
     jest.useFakeTimers({ now: observedAt });
     try {
@@ -578,7 +718,7 @@ describe("authenticated browser challenge issue / reconnect, no transport", () =
       if (first.kind !== "issued") throw new Error("expected authenticated B1 challenge");
       const firstProof = await issuer.possession(first.challenge);
       f.selectProof(firstProof, first.challenge.attemptId);
-      expect((await f.session.fetch(f.request())).status).toBe(204);
+      expect((await f.attach()).status).toBe(204);
       expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
       expect(f.ctx.acceptWebSocket.mock.calls[0]?.[0]).toBe(f.auxiliary);
       expect(f.ctx.acceptWebSocket.mock.calls[0]?.[1]).toEqual([f.BROWSER_ONLY_CONNECTOR_TAG]);
@@ -605,7 +745,7 @@ describe("authenticated browser challenge issue / reconnect, no transport", () =
       const secondProof = await issuer.possession(second.challenge);
       f.selectSocket(replacement);
       f.selectProof(secondProof, second.challenge.attemptId);
-      const replies = await Promise.all([f.session.fetch(f.request()), f.session.fetch(f.request())]);
+      const replies = await Promise.all([f.attach(), f.attach()]);
       expect(replies.map(response => response.status).sort()).toEqual([204, 403]);
       expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(2);
       expect(f.ctx.acceptWebSocket.mock.calls[1]?.[0]).toBe(replacement);
@@ -617,9 +757,9 @@ describe("authenticated browser challenge issue / reconnect, no transport", () =
       // remove the new lease or create another pair.
       f.session.webSocketClose(f.auxiliary as unknown as WebSocket, 1000, "fixture delayed close", true);
       f.selectProof(firstProof, first.challenge.attemptId);
-      expect((await f.session.fetch(f.request())).status).toBe(403);
+      expect((await f.attach()).status).toBe(403);
       f.selectProof(secondProof, second.challenge.attemptId);
-      expect((await f.session.fetch(f.request())).status).toBe(403);
+      expect((await f.attach()).status).toBe(403);
       expect(f.openPair).toHaveBeenCalledTimes(2);
       expect(await f.send()).toBe(true);
       expect(replacement.send).toHaveBeenCalledTimes(1);

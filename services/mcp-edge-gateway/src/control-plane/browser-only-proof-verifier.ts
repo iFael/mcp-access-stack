@@ -202,13 +202,17 @@ type InitialProofResult = Readonly<
  * signer, fallback or browser effect is produced here. */
 export async function verifyAndConsumeBrowserOnlyInitialProof(
   storage: InitialProofStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown, proof: unknown,
+  requireAuthenticatedHost = false,
 ): Promise<InitialProofResult> {
   if (!isBrowserOnlyInitialProofAttemptId(attemptId) || typeof proof !== "string" ||
       !proof.length || proof.length > maximumProofLength || typeof storage?.transaction !== "function") return { kind: "denied" };
   let attempted = false;
   try {
     const expected = await storage.transaction(tx => readCurrentBrowserOnlyInitialProofContext(tx, policy, attemptId));
-    if (!expected) return { kind: "denied" };
+    if (!expected || (requireAuthenticatedHost &&
+        expected.challengeStorageKey !== browserOnlyAuthenticatedProofChallengeKey(expected.challenge.registrationId))) {
+      return { kind: "denied" };
+    }
     const { enrollment, challenge } = expected;
     const {
       ownerUserId, registrationId, runtimeId, audience, purpose, keyFingerprint, keyVersion, browserEpoch,
@@ -267,8 +271,9 @@ export async function verifyAndBindBrowserOnlyInitialProof(
   storage: InitialProofStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown, proof: unknown,
   // Optional internal continuation of this invocation, never a readback or RPC.
   onBound?: (observation: TimelyBrowserOnlyBinding) => Promise<void>,
+  requireAuthenticatedHost = false,
 ): Promise<InitialProofBindingResult> {
-  const reserved = await verifyAndConsumeBrowserOnlyInitialProof(storage, policy, attemptId, proof);
+  const reserved = await verifyAndConsumeBrowserOnlyInitialProof(storage, policy, attemptId, proof, requireAuthenticatedHost);
   if (reserved.kind === "denied") return reserved;
   if (reserved.kind === "unconfirmed") return { ...reserved, phase: "reserve" };
 

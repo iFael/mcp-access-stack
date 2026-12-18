@@ -1,6 +1,7 @@
 import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
-import { browserOnlyConnectorUnavailable, classifyConnectorIngress } from "../protocol.js";
+import { browserOnlyConnectorUnavailable, classifyConnectorIngress, jsonResponse } from "../protocol.js";
 import type { AccountStorage } from "./account-store.js";
+import type { BrowserOnlyWirePossession } from "./browser-only-wire.js";
 import {
   browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, matchesBrowserOnlyChallengeRequestCursor,
   matchesBrowserOnlyInactiveBinding, readBrowserOnlyChallengeRequestLedger,
@@ -45,7 +46,9 @@ export class BrowserOnlyConnectorLane {
     return storage === this.storage && config === this.config;
   }
 
-  async accept(request: Request, acceptSocket: (socket: WebSocket, tags: string[]) => void): Promise<Response> {
+  async accept(
+    request: Request, acceptSocket: (socket: WebSocket, tags: string[]) => void, wireProof?: BrowserOnlyWirePossession,
+  ): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname !== "/connector" || classifyConnectorIngress(request, url) !== "browser-only") {
       return browserOnlyConnectorUnavailable();
@@ -53,11 +56,12 @@ export class BrowserOnlyConnectorLane {
     try {
       const policy = readBrowserOnlyInitialEnrollmentPolicy(this.config);
       if (!policy || url.origin !== policy.slot.origin || request.signal.aborted) return browserOnlyConnectorUnavailable();
-      const presentation = this.transport.readProof(request);
+      const presentation = wireProof ?? this.transport.readProof(request);
       if (!presentation) return browserOnlyConnectorUnavailable();
       const { verifyAndBindBrowserOnlyInitialProof } = await import("./browser-only-proof-verifier.js");
       let accepted: Response | undefined;
-      await verifyAndBindBrowserOnlyInitialProof(this.storage, policy, presentation.attemptId, presentation.proof,
+      let acceptanceAttempted = false;
+      const binding = await verifyAndBindBrowserOnlyInitialProof(this.storage, policy, presentation.attemptId, presentation.proof,
         observed => this.#run(async () => {
           const incumbent = this.#lease;
           if (incumbent) {
@@ -78,15 +82,21 @@ export class BrowserOnlyConnectorLane {
               this.#close(socket);
               return;
             }
+            const response = pair.response;
+            acceptanceAttempted = true;
             acceptSocket(socket, [BROWSER_ONLY_CONNECTOR_TAG]);
             this.#lease = { observed, socket };
-            accepted = pair.response;
+            accepted = response;
           } catch {
             // No lease or fallback if attachment/acceptance is uncertain.
             if (socket) this.#close(socket);
           }
-        }));
-      return accepted ?? browserOnlyConnectorUnavailable();
+        }), wireProof !== undefined);
+      if (accepted) return accepted;
+      // On the wire an uncertain committed proof or attempted acceptance is
+      // not a definitive denial. Never disclose the attempt or proof.
+      return wireProof && (binding.kind === "unconfirmed" || acceptanceAttempted)
+        ? jsonResponse({ error: "connector_unavailable" }, 503) : browserOnlyConnectorUnavailable();
     } catch {
       return browserOnlyConnectorUnavailable();
     }

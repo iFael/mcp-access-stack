@@ -108,6 +108,27 @@ describe("explicit connector ingress remains disabled", () => {
     expect(storage.transaction).not.toHaveBeenCalled();
   });
 
+  it("checks a private pre-auth gate before any bootstrap body, cryptography or Durable Object access", async () => {
+    const { createEdgeWorker } = await import("../src/index.js");
+    const f = await connectorIngressFixture();
+    const env = { ...f.env, MCP_PUBLIC_BASE_URL: "https://edge.example/", MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: "2099-01-01T00:00:00.000Z",
+      MCP_BROWSER_ONLY_AUX_SLOT: JSON.stringify({ version: 1, revision: 1,
+        ownerUserId: boundAuxiliary.ownerId, registrationId: boundAuxiliary.registrationId, runtimeId: boundAuxiliary.runtimeId }) };
+    const denied = jest.fn(async (_request: Request) => false);
+    const simulatedWorker = createEdgeWorker(denied);
+    const request = new Request(endpoint, { method: "POST",
+      headers: { [roleHeader]: "browser-only", "content-type": "application/jwt" }, body: "synthetic.not.a.proof" });
+    await expectUnavailable(await simulatedWorker.fetch(request, env as never));
+    expect(denied).toHaveBeenCalledTimes(1);
+    expect(request.bodyUsed).toBe(false);
+    const ambiguous = new Request(endpoint, { headers: { upgrade: "websocket",
+      authorization, "x-mcp-browser-only-proof": "synthetic.not.a.proof" } });
+    await expectUnavailable(await simulatedWorker.fetch(ambiguous, env as never));
+    expect(denied).toHaveBeenCalledTimes(1);
+    expect(f.env.MCP_SESSION.get).not.toHaveBeenCalled();
+    expect(f.fetch).not.toHaveBeenCalled();
+  });
+
   it("recognizes exactly the auxiliary request shape without treating it as permission", () => {
     const requests = auxiliaryRequests();
     const classify = protocol.classifyConnectorIngress;
