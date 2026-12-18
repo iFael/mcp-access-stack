@@ -34,6 +34,7 @@ jobs:
       rootBroad: ${{ steps.impact.outputs.rootBroad }}
       docsOnly: ${{ steps.impact.outputs.docsOnly }}
       resolverFailed: ${{ steps.impact.outputs.resolverFailed }}
+      changedPathsJson: ${{ steps.impact.outputs.changedPathsJson }}
     steps:
       - name: Checkout exact source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -192,11 +193,26 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
+        id: node_license_ci
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 26
           cache: npm
           cache-dependency-path: package-lock.json
+
+      - name: Verify Windows Companion Node license (text-only fixture)
+        if: >-
+          github.event_name == 'pull_request' &&
+          needs.impact.outputs.resolverFailed != 'true' &&
+          (contains(fromJSON(needs.impact.outputs.changedPathsJson || '[]'), 'deploy/windows/New-McpRelease.ps1') ||
+           contains(fromJSON(needs.impact.outputs.changedPathsJson || '[]'), 'deploy/windows/New-McpPublicDistribution.ps1') ||
+           contains(fromJSON(needs.impact.outputs.changedPathsJson || '[]'), 'deploy/windows/Test-McpNodeLicensePackaging.ps1') ||
+           contains(fromJSON(needs.impact.outputs.changedPathsJson || '[]'), '.github/workflows/companion-only-distribution.yml') ||
+           contains(fromJSON(needs.impact.outputs.changedPathsJson || '[]'), '.github/workflows/release.yml'))
+        timeout-minutes: 2
+        env:
+          ACTIONS_NODE_VERSION: ${{ steps.node_license_ci.outputs.node-version }}
+        run: ./deploy/windows/Test-McpNodeLicensePackaging.ps1
 
       - name: Validate impact resolver
         run: node tooling/ci/resolve-impact.test.mjs
