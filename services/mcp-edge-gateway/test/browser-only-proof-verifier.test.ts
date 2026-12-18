@@ -387,9 +387,42 @@ async function auxiliaryLaneFixture(
     send: () => lane.sendBrowserTabs(authenticate, f.initial.runtimeId) };
 }
 
+async function seedPanelContract(storage: Awaited<ReturnType<typeof initialV2Exchange>>["storage"]): Promise<void> {
+  const { EXPECTED_MCP_CONTRACT_REVISION, MCP_CONTRACT_ROLLOUT_STORAGE_KEY } = await import("../src/contract-compatibility.js");
+  const { persistMcpCatalogSnapshot } = await import("../src/control-plane/active-catalog.js");
+  const { EDGE_BUILD_MCP_CATALOG } = await import("../src/control-plane/runtime.js");
+  // The real admin handler requires the catalog and rollout before DO startup.
+  await persistMcpCatalogSnapshot(storage, EDGE_BUILD_MCP_CATALOG);
+  await storage.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, {
+    version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION,
+  });
+}
+
+async function prepareOwnerPanelRevocation(f: Awaited<ReturnType<typeof auxiliaryLaneFixture>>): Promise<() => Promise<Response>> {
+  const origin = f.config.MCP_PUBLIC_BASE_URL;
+  const post = (path: string, body: Record<string, string>, cookie?: string) =>
+    f.session.fetch(new Request(origin + path, { method: "POST",
+      headers: { origin, "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded",
+        ...(cookie ? { cookie } : {}) },
+      body: new URLSearchParams(body) }));
+  const login = await post("/admin/devices", { owner_password: panelPassword });
+  expect(login.status).toBe(303);
+  const cookie = login.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+  const path = "/admin/devices/browser-slot";
+  const preview = await post(path, { action: "begin_revoke" }, cookie);
+  expect(preview.status).toBe(200);
+  const html = await preview.text();
+  const operationId = /name="operation_id" value="([0-9a-f-]{36})"/u.exec(html)?.[1];
+  const digest = /name="confirmation_digest" value="([0-9a-f]{64})"/u.exec(html)?.[1];
+  if (!operationId || !digest) throw new Error("expected owner-confirmed revocation form");
+  return () => post(path, { action: "revoke", operation_id: operationId,
+    confirmation_digest: digest, owner_password: panelPassword }, cookie);
+}
+
 describe("private browser-only tab replies on the bound Durable Object socket", () => {
-  async function tabsFixture() {
+  async function tabsFixture({ ownerPanel = false }: { ownerPanel?: boolean } = {}) {
     const issuer = await authenticatedRequestFixture();
+    if (ownerPanel) await seedPanelContract(issuer.storage);
     await issuer.storage.delete(issuer.challengeKey);
     const issued = await issuer.issue(await issuer.proofFor());
     if (issued.kind !== "issued") throw new Error("Expected a host challenge");
@@ -450,6 +483,46 @@ describe("private browser-only tab replies on the bound Durable Object socket", 
       await f.receive(reply()); // Same wire ID cannot deliver again.
       expect(f.authority.checkSession).toHaveBeenCalledTimes(2);
       expect(f.auxiliary.send).toHaveBeenCalledTimes(1);
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+      expect(f.primary.serializeAttachment).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("discards a late tab reply through McpSession after the owner panel commits revocation", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await tabsFixture({ ownerPanel: true });
+      const healthy = await f.launch();
+      await f.receive(healthy.reply());
+      await expect(healthy.response).resolves.toEqual({ status: "ok", tabRefs: ["tab_fixture"] });
+
+      const delayed = await f.launch();
+      const observed = jest.fn();
+      const outcome = delayed.response.then(result => { observed(result); return result; });
+      const lateFrame = delayed.reply();
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(2);
+      expect(observed).not.toHaveBeenCalled();
+
+      const confirm = await prepareOwnerPanelRevocation(f);
+      expect(observed).not.toHaveBeenCalled();
+      expect((await confirm()).status).toBe(303);
+      expect(await f.storage.get(AUXILIARY_SLOT_AUTHORITY_KEY)).toMatchObject({
+        state: "revoked", revision: f.slotRow.revision + 1,
+      });
+      // The revocation must finish and settle the caller before the peer's
+      // withheld reply arrives. Feed it through the real DO receiver anyway.
+      expect(observed.mock.calls).toEqual([[{ status: "unavailable" }]]);
+      expect(f.auxiliary.close).toHaveBeenCalledTimes(1);
+      const waitCount = f.ctx.waitUntil.mock.calls.length;
+      const seekCount = f.ctx.getWebSockets.mock.calls.length;
+      f.session.webSocketMessage(f.auxiliary as unknown as WebSocket, lateFrame);
+      await Promise.all(f.ctx.waitUntil.mock.calls.slice(waitCount).map(([work]) => work));
+      await expect(outcome).resolves.toEqual({ status: "unavailable" });
+      expect(observed.mock.calls).toEqual([[{ status: "unavailable" }]]);
+      expect(f.ctx.getWebSockets).toHaveBeenCalledTimes(seekCount);
+      expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(2);
       expect(f.primary.send).not.toHaveBeenCalled();
       expect(f.primary.close).not.toHaveBeenCalled();
       expect(f.primary.serializeAttachment).not.toHaveBeenCalled();
@@ -528,15 +601,7 @@ describe("authenticated auxiliary attach and guarded browser_tabs in process onl
     jest.useFakeTimers({ now: observedAt });
     try {
       const exchange = await initialV2Exchange();
-      const { EXPECTED_MCP_CONTRACT_REVISION, MCP_CONTRACT_ROLLOUT_STORAGE_KEY } = await import("../src/contract-compatibility.js");
-      const { persistMcpCatalogSnapshot } = await import("../src/control-plane/active-catalog.js");
-      const { EDGE_BUILD_MCP_CATALOG } = await import("../src/control-plane/runtime.js");
-      // Mirror a configured DO before its cold-start reads. The real admin
-      // handler must still reject a missing rollout and verify the owner.
-      await persistMcpCatalogSnapshot(exchange.storage, EDGE_BUILD_MCP_CATALOG);
-      await exchange.storage.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, {
-        version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION,
-      });
+      await seedPanelContract(exchange.storage);
       const f = await auxiliaryLaneFixture(exchange);
       expect((await f.attach()).status).toBe(204);
       let signalAuthStarted!: () => void;
@@ -548,29 +613,12 @@ describe("authenticated auxiliary attach and guarded browser_tabs in process onl
         return blockedAuth;
       }, f.initial.runtimeId);
       await authStarted;
-      const origin = f.config.MCP_PUBLIC_BASE_URL;
-      const post = (path: string, body: Record<string, string>, cookie?: string) =>
-        f.session.fetch(new Request(origin + path, { method: "POST",
-          headers: { origin, "sec-fetch-site": "same-origin", "content-type": "application/x-www-form-urlencoded",
-            ...(cookie ? { cookie } : {}) },
-          body: new URLSearchParams(body) }));
-      const login = await post("/admin/devices", { owner_password: panelPassword });
-      expect(login.status).toBe(303);
-      const cookie = login.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
-      const path = "/admin/devices/browser-slot";
-      const preview = await post(path, { action: "begin_revoke" }, cookie);
-      expect(preview.status).toBe(200);
-      const html = await preview.text();
-      const operationId = /name="operation_id" value="([0-9a-f-]{36})"/u.exec(html)?.[1];
-      const digest = /name="confirmation_digest" value="([0-9a-f]{64})"/u.exec(html)?.[1];
-      if (!operationId || !digest) throw new Error("expected owner-confirmed revocation form");
+      const confirm = await prepareOwnerPanelRevocation(f);
       let competingDispatch: Promise<boolean> | undefined;
       f.storage.onStagedPut((key, value) => {
         if (key === AUXILIARY_SLOT_AUTHORITY_KEY && (value as { state?: string }).state === "revoked") competingDispatch = f.send();
       });
-      const revoked = await post(path, { action: "revoke", operation_id: operationId,
-        confirmation_digest: digest, owner_password: panelPassword }, cookie);
-      expect(revoked.status).toBe(303);
+      expect((await confirm()).status).toBe(303);
       expect(await f.storage.get(AUXILIARY_SLOT_AUTHORITY_KEY)).toMatchObject({ state: "revoked", revision: 5 });
       expect(await competingDispatch).toBe(false);
       resumeAuth(await f.authenticate());
