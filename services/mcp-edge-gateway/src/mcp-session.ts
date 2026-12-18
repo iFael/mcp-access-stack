@@ -106,7 +106,10 @@ import {
   EDGE_BUILD_MCP_CATALOG,
   EdgeControlPlaneConfigurationError,
   createEdgeControlPlaneRuntime,
+  readBrowserOnlyEnrollmentSlotPolicy,
   readBrowserOnlySlotAdminSettings,
+  readBrowserOnlySlotAuthorityObservation,
+  readBrowserOnlySlotAuthorityRecord,
   type EdgeControlPlaneEnv,
   type EdgeControlPlaneRuntime,
 } from "./control-plane/runtime.js";
@@ -1246,6 +1249,22 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
 
     const viewer = new BrowserLiveViewer(this.ctx.storage, {
+      blockLegacyRuntime: async (scope) => {
+        const id = scope.runtimeId.toLowerCase();
+        if (readBrowserOnlyEnrollmentSlotPolicy(this.edgeEnv)?.runtimeId === id) return true;
+        try {
+          const observed = await readBrowserOnlySlotAuthorityObservation(this.ctx.storage);
+          if (observed === undefined) return false;
+          const slot = readBrowserOnlySlotAuthorityRecord(observed);
+          // Revocation retains the slot's reserved identity.
+          if (slot) return slot.runtimeId === id;
+        } catch { /* No classification from an unreadable auxiliary slot. */ }
+        // Preserve a positively identified primary, not a fall back to it.
+        // Do not use getOrCreatePrimaryRuntimeId: this fence makes no writes.
+        if (await this.ctx.storage.get<string>(PRIMARY_RUNTIME_ID_STORAGE_KEY) !== scope.runtimeId) return true;
+        const primary = this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
+        return primary === null || this.readConnectorAttachment(primary)?.runtime?.browserEpoch !== scope.browserEpoch;
+      },
       authenticate: (accountPassword) =>
         ownerOAuth.authenticateViewer(accountPassword),
       credentialVersion: () => ownerOAuth.viewerCredentialVersion(),
