@@ -1,5 +1,6 @@
 // Private account-scoped device dashboard; reuses the owner's existing credential.
 // No new admin password, public device list, or browser-side OAuth tokens.
+import type { prepareBrowserOnlyPublicPin } from "./browser-only-public-pin.js";
 
 export type AdminDevice = {
   id: string;
@@ -28,6 +29,24 @@ export type AdminDependencies = {
   devices(userId: string): Promise<AdminDevice[]>;
   audit?(userId: string): Promise<unknown[]>;
 };
+
+type BrowserOnlyPinProposal = NonNullable<Awaited<ReturnType<typeof prepareBrowserOnlyPublicPin>>>;
+
+export type BrowserOnlyConsentIntent = Readonly<{
+  operationId: string;
+  issuedAtMs: number;
+  expiresAtMs: number;
+  proposal: BrowserOnlyPinProposal;
+}>;
+
+type BrowserOnlyConsentDisplay = Readonly<{
+  scope: Readonly<Omit<BrowserOnlyPinProposal["next"], "version" | "publicKeySpkiDer"> & {
+    operationId: string;
+    expectedKeyVersion: number | null;
+  }>;
+  confirmationDigest: string;
+  expiresAtMs: number;
+}>;
 
 const COOKIE = "__Host-mcpv3-admin";
 const SESSION_MS = 60 * 60 * 1000;
@@ -106,7 +125,103 @@ export class DeviceAdminDashboard {
     return new Response(null, { status: 303, headers });
   }
 
-  private async readSession(request: Request): Promise<AdminSession | null> {
+  /**
+   * Prepares the exact scope for a future permanent owner confirmation. The
+   * proposal and origin must come from trusted server state, not request fields.
+   * No route exposes this method and no approval or pin is persisted here.
+   */
+  async describeBrowserOnlyConsent(
+    request: Request, trustedOrigin: string, intent: BrowserOnlyConsentIntent | null,
+  ): Promise<BrowserOnlyConsentDisplay | null> {
+    if (request.method !== "GET") return null;
+    try {
+      return (await this.browserOnlyConsentSnapshot(request, trustedOrigin, intent))?.display ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Checks deliberate reauthentication for one exact displayed intent. A future
+   * live caller must enforce a failed-attempt budget before password checks and
+   * consume a session-bound reservation transactionally; true is not a grant.
+   */
+  async confirmBrowserOnlyConsent(
+    request: Request, trustedOrigin: string, intent: BrowserOnlyConsentIntent | null,
+    confirmationDigest: unknown, password: unknown,
+  ): Promise<boolean> {
+    if (request.method !== "POST" || request.headers.get("origin") !== trustedOrigin ||
+        request.headers.get("sec-fetch-site") !== "same-origin" || typeof password !== "string" ||
+        password.length === 0 || password.length > 2048 || typeof confirmationDigest !== "string" ||
+        confirmationDigest.length !== 64 || !/^[0-9a-f]{64}$/u.test(confirmationDigest)) return false;
+    try {
+      const before = await this.browserOnlyConsentSnapshot(request, trustedOrigin, intent);
+      if (!before || before.display.confirmationDigest !== confirmationDigest) return false;
+      const identity = await this.deps.authenticate(password);
+      if (!identity || identity.userId !== before.display.scope.ownerUserId ||
+          identity.credentialVersion !== before.credentialVersion) return false;
+      const after = await this.browserOnlyConsentSnapshot(request, trustedOrigin, intent);
+      return after !== null && after.display.confirmationDigest === confirmationDigest &&
+        after.credentialVersion === identity.credentialVersion;
+    } catch {
+      return false;
+    }
+  }
+
+  private async browserOnlyConsentSnapshot(
+    request: Request, trustedOrigin: string, intent: BrowserOnlyConsentIntent | null,
+  ): Promise<{ display: BrowserOnlyConsentDisplay; credentialVersion: string } | null> {
+    const origin = new URL(trustedOrigin);
+    if (!intent || origin.protocol !== "https:" || origin.origin !== trustedOrigin ||
+        new URL(request.url).origin !== trustedOrigin) return null;
+
+    const { operationId, issuedAtMs, expiresAtMs, proposal } = intent;
+    const { expectedKeyVersion, next } = proposal;
+    const {
+      version, ownerUserId, registrationId, runtimeId, auxiliaryInventoryId, purpose, audience,
+      keyFingerprint, keyVersion, expiresAt, publicKeySpkiDer,
+    } = next;
+    const audienceUrl = new URL(audience);
+    const pinExpiryMs = Date.parse(expiresAt);
+    const now = Date.now();
+    if (typeof operationId !== "string" || operationId.length !== 36 ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(operationId) ||
+        !Number.isSafeInteger(issuedAtMs) || !Number.isSafeInteger(expiresAtMs) ||
+        issuedAtMs > now || expiresAtMs <= now || expiresAtMs - issuedAtMs > 120_000 ||
+        version !== 2 || purpose !== "browser-only" || audienceUrl.origin !== trustedOrigin ||
+        audienceUrl.origin + audienceUrl.pathname !== audience || !Number.isFinite(pinExpiryMs) ||
+        new Date(pinExpiryMs).toISOString() !== expiresAt || expiresAtMs > pinExpiryMs ||
+        ![ownerUserId, registrationId, runtimeId, auxiliaryInventoryId].every(value =>
+          typeof value === "string" && value.length > 0 && value.length <= 128) ||
+        !Number.isSafeInteger(keyVersion) || (expectedKeyVersion === null ? keyVersion !== 1 :
+          !Number.isSafeInteger(expectedKeyVersion) || expectedKeyVersion < 1 || keyVersion !== expectedKeyVersion + 1) ||
+        typeof keyFingerprint !== "string" || keyFingerprint.length !== 64 || !/^[0-9a-f]{64}$/u.test(keyFingerprint) ||
+        !(publicKeySpkiDer instanceof Uint8Array) || publicKeySpkiDer.byteLength !== 44) return null;
+
+    const publicBytes = new Uint8Array(publicKeySpkiDer);
+    const token = cookie(request);
+    if (!token || token.length !== 64 || !/^[0-9a-f]{64}$/u.test(token)) return null;
+    const session = await this.readSession(request, false);
+    if (!session || session.userId !== ownerUserId || !Number.isSafeInteger(session.expiresAt) ||
+        expiresAtMs > session.expiresAt || typeof session.credentialVersion !== "string" ||
+        session.credentialVersion.length === 0 || session.credentialVersion.length > 128) return null;
+
+    const keyDigest = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", publicBytes)));
+    if (keyDigest !== keyFingerprint) return null;
+    const scope = Object.freeze({
+      operationId, ownerUserId, registrationId, runtimeId, auxiliaryInventoryId,
+      purpose, audience, keyFingerprint, expectedKeyVersion, keyVersion, expiresAt,
+    });
+    const confirmationDigest = await hashHex(JSON.stringify([
+      "browser-only-owner-consent:v1", trustedOrigin, await sessionKey(token),
+      session.credentialVersion, issuedAtMs, expiresAtMs, scope,
+    ]));
+    const finished = Date.now();
+    return finished < now || finished >= expiresAtMs ? null :
+      { display: Object.freeze({ scope, confirmationDigest, expiresAtMs }), credentialVersion: session.credentialVersion };
+  }
+
+  private async readSession(request: Request, clearInvalid = true): Promise<AdminSession | null> {
     const token = cookie(request);
     if (!token || !/^[0-9a-f]{64}$/u.test(token)) return null;
     const key = await sessionKey(token);
@@ -114,7 +229,7 @@ export class DeviceAdminDashboard {
     if (!value) return null;
     if (value.expiresAt <= Date.now() ||
         value.credentialVersion !== await this.deps.credentialVersion()) {
-      await this.storage.delete(key);
+      if (clearInvalid) await this.storage.delete(key);
       return null;
     }
     return value;
@@ -140,9 +255,11 @@ function randomToken(): string {
   return [...crypto.getRandomValues(new Uint8Array(32))]
     .map((value) => value.toString(16).padStart(2, "0")).join("");
 }
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+}
 async function hashHex(value: string): Promise<string> {
-  const buffer = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return [...new Uint8Array(buffer)].map((v) => v.toString(16).padStart(2, "0")).join("");
+  return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
 }
 async function sessionKey(token: string): Promise<string> {
   return "device-admin-session:v1:" + await hashHex(token);
