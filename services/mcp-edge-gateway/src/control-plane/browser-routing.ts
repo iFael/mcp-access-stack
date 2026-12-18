@@ -64,7 +64,7 @@ export function selectBrowserExecutionRoute(
     if (!input.remote.browserEpoch) {
       return error(
         "BROWSER_WORKER_UNAVAILABLE",
-        "The MCP V3 remote Browser runtime is unavailable.",
+        "The MCP V3 remote runtime owning this browser context has not advertised Browser capability. The browser operation was not dispatched.",
       );
     }
     if (input.remote.runtimeId !== input.affinityRuntime.runtimeId ||
@@ -95,7 +95,7 @@ export function selectBrowserExecutionRoute(
       ? { kind: "companion", deviceId: input.affinityDeviceId }
       : error(
           "AGENT_UNAVAILABLE",
-          "The MCP V3 device owning this browser context is not online.",
+          "No ready MCP V3 device can serve this bound browser context. The browser operation was not dispatched.",
         );
   }
 
@@ -115,7 +115,7 @@ export function selectBrowserExecutionRoute(
     if (!input.remote.browserEpoch) {
       return error(
         "BROWSER_WORKER_UNAVAILABLE",
-        "The requested MCP V3 remote runtime does not currently expose Browser capability.",
+        "The requested MCP V3 remote runtime has not advertised Browser capability. The browser operation was not dispatched.",
       );
     }
     return { kind: "remote" };
@@ -126,7 +126,7 @@ export function selectBrowserExecutionRoute(
       ? { kind: "companion", deviceId: input.requestedDeviceId }
       : error(
           "AGENT_UNAVAILABLE",
-          "The MCP V3 device selected for this browser operation is not online.",
+          "The selected MCP V3 device is not available for this browser operation. The browser operation was not dispatched.",
         );
   }
 

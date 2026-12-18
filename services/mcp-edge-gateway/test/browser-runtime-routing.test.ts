@@ -1394,6 +1394,42 @@ describe("McpSession explicit contract preparation persistence", () => {
   });
 });
 
+describe("McpSession local workspace diagnostics", () => {
+  it.each(["read_file", "run_command"])("reports that %s was not dispatched to an unavailable device", async (tool) => {
+    const localWorkspaceId = "fixture-local-workspace";
+    const primaryWorkspaceId = "fixture-primary-workspace";
+    const repositoryId = "repo_" + OLD_EPOCH;
+    const owner = { subject: "user:fixture", scopes: ["workspaces:read"], ownerScope: "owner", userId: USER_ID };
+    const relay = jest.fn(async () => Response.json({}));
+    const session = await createSession(new MemoryStorage());
+    Object.assign(session, {
+      accountStore: {
+        listRepositories: async (userId: string) => userId === USER_ID ? [{ repository: { id: repositoryId } }] : [],
+        listMaterializations: async (userId: string, id: string) => userId === USER_ID && id === repositoryId
+          ? [{ deviceId: DEVICE_ID, workspaceId: localWorkspaceId }]
+          : [],
+      },
+      getCompanionRouteCandidates: () => [],
+      primaryWorkspaceIds: new Set([primaryWorkspaceId]),
+      relayAuthenticatedRequestTo: relay,
+    });
+    const router = session as unknown as {
+      tryRelayCompanionMcpRequest(request: Request, body: unknown, principal: unknown): Promise<Response | null>;
+    };
+    const call = (workspaceId: string) => router.tryRelayCompanionMcpRequest(
+      new Request("https://edge.example/mcp", { method: "POST" }),
+      toolCall(tool, { workspaceId }),
+      owner,
+    );
+
+    await expect(errorText(await call(localWorkspaceId))).resolves.toBe(
+      "AGENT_UNAVAILABLE: No ready MCP V3 device can serve this registered workspace. The workspace operation was not dispatched.",
+    );
+    await expect(call(primaryWorkspaceId)).resolves.toBeNull();
+    expect(relay).not.toHaveBeenCalled();
+  });
+});
+
 describe("McpSession Browser runtime routing", () => {
   it("reuses the default personal task within a session without joining another session or explicit task", async () => {
     const storage = new MemoryStorage();
@@ -1434,7 +1470,7 @@ describe("McpSession Browser runtime routing", () => {
     expect(relayed[4]).not.toHaveProperty("taskId");
     expect(relayed[5]?.taskId).toBe(relayed[0]?.taskId);
   });
-  it("does not fall back to the remote runtime when a companion-owned task is offline", async () => {
+  it.each([false, true])("does not dispatch a bound browser task without its device capability (connected: %s)", async (connected) => {
     const storage = new MemoryStorage();
     storage.set(
       `browser-affinity:v1:${USER_ID}:task:task-local`,
@@ -1443,12 +1479,20 @@ describe("McpSession Browser runtime routing", () => {
     const session = await createSession(storage);
     const internals = session as unknown as {
       getReadyCompanionsForUser(userId: string): unknown[];
-      getExecutionReadyConnector(): object | null;
+      getExecutionReadyConnector(): object;
       getOrCreatePrimaryRuntimeId(): Promise<string>;
+      readConnectorAttachment(webSocket: object): { runtime: { browserEpoch: string } };
+      relayAuthenticatedRequestTo(...args: unknown[]): Promise<Response>;
     };
-    internals.getReadyCompanionsForUser = jest.fn(() => []);
-    internals.getExecutionReadyConnector = jest.fn(() => null);
+    internals.getReadyCompanionsForUser = jest.fn(() => [
+      { webSocket: {}, attachment: { deviceId: "other-device", capabilities: ["browser"] } },
+      ...(connected ? [{ webSocket: {}, attachment: { deviceId: DEVICE_ID, capabilities: [] } }] : []),
+    ]);
+    internals.getExecutionReadyConnector = jest.fn(() => ({}));
     internals.getOrCreatePrimaryRuntimeId = jest.fn(async () => RUNTIME_ID);
+    internals.readConnectorAttachment = jest.fn(() => ({ runtime: { browserEpoch: NEW_EPOCH } }));
+    const relay = jest.fn(async () => Response.json({}));
+    internals.relayAuthenticatedRequestTo = relay;
 
     const args = { taskId: "task-local" };
     const response = await callBrowserRouter(
@@ -1458,7 +1502,58 @@ describe("McpSession Browser runtime routing", () => {
       args,
     );
 
-    await expect(errorText(response)).resolves.toMatch(/^AGENT_UNAVAILABLE:/u);
+    await expect(errorText(response)).resolves.toBe(
+      "AGENT_UNAVAILABLE: No ready MCP V3 device can serve this bound browser context. The browser operation was not dispatched.",
+    );
+    expect(relay).not.toHaveBeenCalled();
+    expect(await storage.get(`browser-affinity:v1:${USER_ID}:task:task-local`)).toBe(DEVICE_ID);
+  });
+
+  it("distinguishes a connected remote runtime that has not advertised Browser capability", async () => {
+    const storage = new MemoryStorage();
+    const session = await createSession(storage);
+    const internals = session as unknown as {
+      getReadyCompanionsForUser(userId: string): unknown[];
+      getExecutionReadyConnector(): object;
+      getOrCreatePrimaryRuntimeId(): Promise<string>;
+      readConnectorAttachment(webSocket: object): { runtime: Record<string, never> };
+      relayAuthenticatedRequestTo(...args: unknown[]): Promise<Response>;
+    };
+    internals.getReadyCompanionsForUser = jest.fn(() => [
+      { webSocket: {}, attachment: { deviceId: DEVICE_ID, capabilities: ["browser"] } },
+    ]);
+    internals.getExecutionReadyConnector = jest.fn(() => ({}));
+    internals.getOrCreatePrimaryRuntimeId = jest.fn(async () => RUNTIME_ID);
+    internals.readConnectorAttachment = jest.fn(() => ({ runtime: {} }));
+    const relay = jest.fn(async () => Response.json({}));
+    internals.relayAuthenticatedRequestTo = relay;
+
+    const args = { runtimeId: RUNTIME_ID };
+    const response = await callBrowserRouter(session, toolCall("browser_tabs", args), "browser_tabs", args);
+
+    await expect(errorText(response)).resolves.toBe(
+      "BROWSER_WORKER_UNAVAILABLE: The requested MCP V3 remote runtime has not advertised Browser capability. The browser operation was not dispatched.",
+    );
+    expect(relay).not.toHaveBeenCalled();
+  });
+
+  it("does not reroute an explicitly requested remote runtime with a different identity", async () => {
+    const session = await createSession(new MemoryStorage());
+    const relay = jest.fn(async () => Response.json({}));
+    Object.assign(session, {
+      getReadyCompanionsForUser: () => [
+        { webSocket: {}, attachment: { deviceId: DEVICE_ID, capabilities: ["browser"] } },
+      ],
+      getExecutionReadyConnector: () => ({}),
+      getOrCreatePrimaryRuntimeId: async () => RUNTIME_ID,
+      readConnectorAttachment: () => ({ runtime: { browserEpoch: NEW_EPOCH } }),
+      relayAuthenticatedRequestTo: relay,
+    });
+    const args = { runtimeId: "rt_66666666-6666-4666-8666-666666666666" };
+    const response = await callBrowserRouter(session, toolCall("browser_tabs", args), "browser_tabs", args);
+
+    await expect(errorText(response)).resolves.toMatch(/^RUNTIME_UNAVAILABLE:/u);
+    expect(relay).not.toHaveBeenCalled();
   });
 
   it("marks remote task references stale when browserEpoch changes without treating transport reconnect as a new runtime", async () => {
