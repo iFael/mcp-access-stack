@@ -965,6 +965,196 @@ function ownerPost(cookie: string, origin = ownerOrigin, site = "same-origin", t
   return new Request(target, { method: "POST", headers: { cookie, origin, "sec-fetch-site": site } });
 }
 
+
+jest.unstable_mockModule("cloudflare:workers", () => ({
+  DurableObject: class { constructor(protected ctx: unknown) {} },
+}), { virtual: true });
+
+const slotPath = "/admin/devices/browser-slot";
+
+async function slotPanelFixture(f: Awaited<ReturnType<typeof durableApprovalFixture>>, enabled = false, withPolicy = enabled) {
+  const { default: worker, McpSession } = await import("../src/index.js");
+  const { EXPECTED_MCP_CONTRACT_REVISION, MCP_CONTRACT_ROLLOUT_STORAGE_KEY } =
+    await import("../src/contract-compatibility.js");
+  await f.storage.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, {
+    version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION,
+  });
+  const pending: Promise<void>[] = [];
+  const ctx = {
+    storage: f.storage,
+    blockConcurrencyWhile(fn: () => Promise<void>) { pending.push(fn()); return pending.at(-1)!; },
+  };
+  const env = {
+    MCP_EDGE_ENABLED: "true",
+    MCP_PUBLIC_BASE_URL: ownerOrigin,
+    MCP_OWNER_OAUTH_SCOPES: "workspaces:read",
+    MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS: "60",
+    MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS: "360",
+    MCP_OWNER_RESOURCE_NAME: "Test Edge",
+    ...(enabled ? { MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED: "true" } : {}),
+    ...(withPolicy ? { MCP_BROWSER_ONLY_AUX_SLOT: f.env.MCP_BROWSER_ONLY_AUX_SLOT } : {}),
+    MCP_SESSION: { idFromName: () => "fixture", get: () => ({ fetch: (request: Request) => session.fetch(request) }) },
+  };
+  const session = new McpSession(ctx as never, env as never);
+  await Promise.all(pending);
+  const fetch = (request: Request) => worker.fetch(request, env as never);
+  const get = (path = "/admin/devices", includeCookie = true) => fetch(new Request(ownerOrigin + path, {
+    headers: { ...(includeCookie ? { cookie: f.cookie } : {}), "sec-fetch-site": "same-origin" },
+  }));
+  const post = (body: Record<string, string> | string, headers: Record<string, string> = {}, base = ownerOrigin) =>
+    fetch(new Request(base + slotPath, {
+      method: "POST",
+      headers: { cookie: f.cookie, origin: ownerOrigin, "sec-fetch-site": "same-origin",
+        "content-type": "application/x-www-form-urlencoded", ...headers },
+      body: typeof body === "string" ? body : new URLSearchParams(body),
+    }));
+  return { get, post, fetch };
+}
+
+function displayedSlot(html: string) {
+  const operation = /name="operation_id" value="([0-9a-f-]{36})"/u.exec(html)?.[1];
+  const digest = /name="confirmation_digest" value="([0-9a-f]{64})"/u.exec(html)?.[1];
+  if (!operation || !digest) throw new Error("Expected a bounded server-owned confirmation form");
+  return { operation_id: operation, confirmation_digest: digest };
+}
+
+describe("structural slot authority through the existing owner panel", () => {
+  it("is invisible and inert by default with no linked slot, even for the signed-in owner", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const panel = await slotPanelFixture(f);
+    const page = await panel.get();
+    expect(page.status).toBe(200);
+    expect(await page.text()).not.toContain(slotPath);
+    expect((await panel.post({ action: "begin_approve" })).status).toBe(404);
+    expect((await panel.post({ action: "begin_revoke" })).status).toBe(404);
+    expect(await f.storage.get(preparationKey)).toBeUndefined();
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+  });
+
+  it("shows exact structural scope, requires reauthentication, and reads the same ID without mutating twice", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const panel = await slotPanelFixture(f, true);
+    const page = await panel.get();
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain('value="begin_approve"');
+    expect(await (await panel.get("/admin/devices", false)).text()).not.toContain(slotPath);
+    const preview = await panel.post({ action: "begin_approve" });
+    expect(preview.status).toBe(200);
+    expect(preview.headers.get("cache-control")).toBe("no-store");
+    const html = await preview.text();
+    expect(html).toContain("Revisão 7");
+    expect(html).toContain(f.setting.runtimeId);
+    expect(html).toContain(ownerOrigin + "/connector");
+    const fields = displayedSlot(html);
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+
+    const denied = await panel.post({ action: "approve", ...fields, owner_password: "wrong fixture" });
+    expect(denied.status).toBe(403);
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+
+    // Configuration removed while an approval form is already displayed.
+    const stopped = await slotPanelFixture(f, false, true);
+    expect((await stopped.post({ action: "approve", ...fields, owner_password: ownerPassword })).status).toBe(404);
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+
+    const approved = await panel.post({ action: "approve", ...fields, owner_password: ownerPassword });
+    expect(approved.status).toBe(303);
+    const lookup = approved.headers.get("location")!;
+    expect(lookup).toBe(slotPath + "?action=approve&operation_id=" + fields.operation_id);
+    expect(approved.headers.get("cache-control")).toBe("no-store");
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(f.slotAuthority);
+    expect((await stopped.get(lookup, false)).status).toBe(404);
+    const snapshot = structuredClone(f.storage.values);
+    const returned = await stopped.get(lookup);
+    expect(returned.status).toBe(200);
+    expect(returned.headers.get("referrer-policy")).toBe("no-referrer");
+    const result = await returned.text();
+    expect(result).toContain("Revisão 7");
+    expect(result).not.toContain(fields.confirmation_digest);
+    expect(result).not.toContain(ownerPassword);
+    expect(f.storage.values).toEqual(snapshot);
+    expect([...f.storage.values.keys()].filter(key => key.startsWith("account:browser-only-"))).toEqual([slotAuthorityKey]);
+  });
+
+  it("keeps owner revocation usable without flag, policy or online runtime, including readback after row loss", async () => {
+    const f = await durableApprovalFixture();
+    const panel = await slotPanelFixture(f);
+    const html = await (await panel.get()).text();
+    expect(html).toContain('value="begin_revoke"');
+    expect(html).not.toContain('value="begin_approve"');
+    const preview = await panel.post({ action: "begin_revoke" });
+    expect(preview.status).toBe(200);
+    const form = displayedSlot(await preview.text());
+    f.storage.afterAuthorityCommit = () => { throw new Error("ack lost in fixture"); };
+    const committed = await panel.post({ action: "revoke", ...form, owner_password: ownerPassword });
+    expect(committed.status).toBe(303);
+    const lookup = committed.headers.get("location")!;
+    expect(lookup).toBe(slotPath + "?action=revoke&operation_id=" + form.operation_id);
+    f.storage.afterAuthorityCommit = undefined;
+    expect(await f.storage.get(slotAuthorityKey)).toEqual({ ...f.slotAuthority, state: "revoked", revision: 8 });
+    expect((await panel.post({ action: "revoke", ...form, owner_password: ownerPassword })).status).not.toBe(303);
+    await f.storage.delete(slotAuthorityKey);
+    const reconciled = await panel.get(lookup);
+    expect(reconciled.status).toBe(200);
+    const result = await reconciled.text();
+    expect(result).toContain("Revisão 8");
+    expect(result).toContain("sem registro atual");
+    await f.storage.put(slotAuthorityKey, { ...f.slotAuthority, audience: "invalid" });
+    const uncertain = await panel.get(lookup);
+    expect(uncertain.status).toBe(200);
+    const uncertainHtml = await uncertain.text();
+    expect(uncertainHtml).toContain("Revisão 8");
+    expect(uncertainHtml).toContain("Estado do slot indisponível");
+  });
+
+  it("rejects mismatched request origins and duplicate, unexpected, or oversized form input before writing", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const panel = await slotPanelFixture(f, true);
+    const initial = structuredClone(f.storage.values);
+    expect((await panel.post({ action: "begin_approve" }, { origin: "https://outside.example" })).status).toBe(404);
+    expect((await panel.post({ action: "begin_approve" }, { "sec-fetch-site": "cross-site" })).status).toBe(404);
+    expect((await panel.post({ action: "begin_approve" }, {}, "https://mirror.example")).status).toBe(404);
+    expect((await panel.fetch(new Request(ownerOrigin + slotPath, { method: "PUT" }))).status).toBe(404);
+    expect((await panel.fetch(new Request(ownerOrigin + slotPath, {
+      method: "PUT", headers: { cookie: f.cookie, "sec-fetch-site": "same-origin" },
+    }))).status).toBe(405);
+    expect((await panel.post("action=begin_approve&action=begin_revoke")).status).toBe(400);
+    expect((await panel.post({ action: "begin_approve", revision: "1" })).status).toBe(400);
+    expect((await panel.post("action=begin_approve&extra=" + "0".repeat(5000))).status).toBe(413);
+    expect(f.storage.values).toEqual(initial);
+  });
+
+  it("rejects invalid percent encoding before reserving a password attempt", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.delete(slotAuthorityKey);
+    const panel = await slotPanelFixture(f, true);
+    const preview = await panel.post({ action: "begin_approve" });
+    expect(preview.status).toBe(200);
+    const fields = displayedSlot(await preview.text());
+    const body = new URLSearchParams({ action: "approve", ...fields }).toString();
+    const snapshot = structuredClone(f.storage.values);
+    for (const malformed of ["invalid%", "%C3%28"]) {
+      expect((await panel.post(body + "&owner_password=" + malformed)).status).toBe(400);
+    }
+    expect(f.storage.values).toEqual(snapshot);
+    expect(await f.storage.get(slotAuthorityKey)).toBeUndefined();
+  });
+
+  it("distinguishes a corrupt slot from absence for the owner without offering either state-changing action", async () => {
+    const f = await durableApprovalFixture();
+    await f.storage.put(slotAuthorityKey, { ...f.slotAuthority, audience: "invalid" });
+    const closed = await slotPanelFixture(f);
+    const html = await (await closed.get()).text();
+    expect(html).toContain("Estado do slot indisponível");
+    expect(html).not.toContain('value="begin_revoke"');
+    expect(html).not.toContain('value="begin_approve"');
+    expect((await closed.post({ action: "begin_revoke" })).status).not.toBe(200);
+  });
+});
+
 describe("internal browser-only owner step-up, without a live route", () => {
   it("shows the exact purpose and public pin scope, and checks the current password without writing a grant", async () => {
     const { dashboard, login, passwordChecks, values } = fixture();

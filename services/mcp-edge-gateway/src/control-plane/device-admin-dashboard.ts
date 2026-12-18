@@ -6,6 +6,7 @@ import type { prepareBrowserOnlyPublicPin } from "./browser-only-public-pin.js";
 import {
   AUXILIARY_SLOT_AUTHORITY_KEY, matchesDurableBrowserOnlySlotAuthority, planBrowserOnlySlotAuthorityTransition,
   readBrowserOnlySlotAuthorityObservation, readBrowserOnlySlotAuthorityRecord, type BrowserOnlyEnrollmentSlotPolicy,
+  type BrowserOnlySlotAdminSettings,
 } from "./runtime.js";
 
 export type AdminDevice = {
@@ -34,6 +35,7 @@ export type AdminDependencies = {
   credentialVersion(): Promise<string>;
   devices(userId: string): Promise<AdminDevice[]>;
   audit?(userId: string): Promise<unknown[]>;
+  browserOnlySlot?: BrowserOnlySlotAdminSettings | null;
 };
 
 type BrowserOnlyPinProposal = NonNullable<Awaited<ReturnType<typeof prepareBrowserOnlyPublicPin>>>;
@@ -121,6 +123,7 @@ const PAGE = "/admin/devices";
 const JSON_PATH = "/admin/devices/data";
 const AUDIT_PATH = "/admin/devices/audit";
 const LOGOUT = "/admin/devices/logout";
+const SLOT_AUTHORITY_PATH = "/admin/devices/browser-slot";
 
 export class DeviceAdminDashboard {
   constructor(private readonly storage: AdminStorage, private readonly deps: AdminDependencies) {}
@@ -130,6 +133,7 @@ export class DeviceAdminDashboard {
     if (url.pathname === "/admin") {
       return new Response(null, { status: 303, headers: { location: PAGE, "cache-control": "no-store" } });
     }
+    if (url.pathname === SLOT_AUTHORITY_PATH) return this.handleSlotAuthority(request, url);
     if (![PAGE, JSON_PATH, AUDIT_PATH, LOGOUT].includes(url.pathname)) return new Response(null, { status: 404 });
     const session = await this.readSession(request);
     if (url.pathname === JSON_PATH) {
@@ -153,7 +157,7 @@ export class DeviceAdminDashboard {
       return new Response(null, { status: 303, headers });
     }
     if (request.method === "GET") {
-      return page(session ? dashboardPage() : loginPage(), 200);
+      return page(session ? dashboardPage(await this.slotPanelCard(request)) : loginPage(), 200);
     }
     if (request.method !== "POST") return empty(405);
     if (!sameOrigin(request, url) ||
@@ -190,6 +194,85 @@ export class DeviceAdminDashboard {
     const headers = new Headers({ location: PAGE, "cache-control": "no-store" });
     headers.set("set-cookie", `${COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=3600`);
     return new Response(null, { status: 303, headers });
+  }
+
+  private async currentSlotPanelOwner(request: Request, origin: string): Promise<AdminSession | null> {
+    try {
+      if (new URL(request.url).origin !== origin) return null;
+      const token = cookie(request);
+      if (!token || !/^[0-9a-f]{64}$/u.test(token)) return null;
+      const session = await this.readSession(request, false);
+      return session && await this.currentVersionedBrowserOnlyOwnerSession(this.storage, await sessionKey(token),
+        session.userId, session.credentialVersion, session.expiresAt) ? session : null;
+    } catch { return null; }
+  }
+
+  private async slotPanelCard(request: Request): Promise<string> {
+    const settings = this.deps.browserOnlySlot;
+    if (!settings) return "";
+    const owner = await this.currentSlotPanelOwner(request, settings.origin);
+    if (!owner) return "";
+    try {
+      const observed = await readBrowserOnlySlotAuthorityObservation(this.storage);
+      const current = readBrowserOnlySlotAuthorityRecord(observed);
+      if (observed !== undefined && current?.ownerUserId !== owner.userId) return slotCard("Estado do slot indisponível.", false, false);
+      const canRevoke = current?.state === "approved";
+      const policy = settings.approvalPolicy;
+      const canApprove = policy?.ownerUserId === owner.userId && Boolean(await this.planSlotAuthorityChange(
+        this.storage, { action: "approve", origin: settings.origin, policy }, owner.userId, observed,
+        observed === undefined ? { kind: "absent" } : { kind: "present", record: observed },
+      ));
+      if (!current && !canApprove) return "";
+      const state = current ? "Revisão " + current.revision + (canRevoke ? " autorizada." : " revogada.") : "Nenhuma revisão autorizada.";
+      return slotCard(state, canApprove, canRevoke);
+    } catch { return slotCard("Estado do slot indisponível.", false, false); }
+  }
+
+  private async handleSlotAuthority(request: Request, url: URL): Promise<Response> {
+    const settings = this.deps.browserOnlySlot;
+    if (!settings || !(await this.currentSlotPanelOwner(request, settings.origin))) return empty(404);
+    if (request.method !== "POST" && request.method !== "GET") return empty(405);
+    if (!(await readSlotPreparationSessionKey(request, settings.origin, request.method))) return empty(404);
+    if (request.method === "GET") {
+      if (!hasFormFields(url.searchParams, ["action", "operation_id"])) return empty(404);
+      const action = url.searchParams.get("action");
+      const operation = url.searchParams.get("operation_id");
+      if ((action !== "approve" && action !== "revoke") || !isSlotOperationId(operation)) return empty(404);
+      const disposition = await this.readBrowserOnlySlotAuthorityDisposition(request, settings.origin, action, operation);
+      if (!disposition) return page(slotNotice("Não foi possível confirmar esta operação. Não repita automaticamente. Confira a revisão no painel."), 404);
+      const result = disposition.outcome === "approved" ? "autorizada" : "revogada";
+      const current = disposition.currentState === "approved" ? "autorizada" : "revogada";
+      const detail = disposition.currentRevision !== undefined
+        ? "Estado atual: revisão " + disposition.currentRevision + " " + current + "."
+        : disposition.currentState === "absent" ? "Estado atual: sem registro atual." : "Estado do slot indisponível.";
+      return page(slotNotice("Revisão " + disposition.revision + " " + result + ". " + detail), 200);
+    }
+
+    if (url.search || !/^application\/x-www-form-urlencoded(?:;\s*charset=utf-8)?$/iu.test(request.headers.get("content-type") ?? "")) return empty(400);
+    const form = await readSlotForm(request);
+    if (typeof form === "number") return empty(form);
+    const action = form.get("action");
+    if (action === "begin_approve" || action === "begin_revoke") {
+      if (!hasFormFields(form, ["action"])) return empty(400);
+      const display = action === "begin_approve"
+        ? await this.beginBrowserOnlySlotAuthorityPreparation(request, settings.approvalPolicy)
+        : await this.beginBrowserOnlySlotAuthorityRevocation(request, settings.origin);
+      return display ? page(slotConfirmation(display), 200) : empty(404);
+    }
+    if ((action !== "approve" && action !== "revoke") ||
+        !hasFormFields(form, ["action", "operation_id", "confirmation_digest", "owner_password"])) return empty(400);
+    if (action === "approve" && !settings.approvalPolicy) return empty(404);
+    const operation = form.get("operation_id");
+    if (!isSlotOperationId(operation)) return empty(400);
+    const digest = form.get("confirmation_digest");
+    const password = form.get("owner_password");
+    const result = action === "approve"
+      ? await this.confirmBrowserOnlySlotAuthority(request, settings.approvalPolicy, operation, digest, password)
+      : await this.confirmBrowserOnlySlotAuthorityRevocation(request, settings.origin, operation, digest, password);
+    if (result === "denied") return page(slotNotice("Não foi possível confirmar. Confira a senha e o prazo da confirmação."), 403);
+    // Confirmed and ambiguous commits both go to a fresh read-only check. Never re-submit these forms.
+    const location = SLOT_AUTHORITY_PATH + "?" + new URLSearchParams({ action, operation_id: operation });
+    return new Response(null, { status: 303, headers: { ...commonHeaders, location } });
   }
 
   /**
@@ -235,7 +318,7 @@ export class DeviceAdminDashboard {
     }
   }
 
-  /** Internal draft creation. No route calls this method. */
+  /** Creates a bound structural draft without granting access. */
   async beginBrowserOnlySlotAuthorityPreparation(
     request: Request, policy: BrowserOnlyEnrollmentSlotPolicy | null,
   ): Promise<SlotPreparationDisplay | null> {
@@ -288,13 +371,15 @@ export class DeviceAdminDashboard {
             row.operationId !== operationId || row.scope.ownerUserId !== session.userId ||
             !(await this.currentVersionedBrowserOnlyOwnerSession(tx, sessionStorageKey, session.userId,
               session.credentialVersion, session.expiresAt))) return null;
-        const observed = await readBrowserOnlySlotAuthorityObservation(tx);
-        const current = readBrowserOnlySlotAuthorityRecord(observed);
         const disposition = { outcome: action === "approve" ? "approved" as const : "revoked" as const,
           revision: row.scope.revision };
-        return current?.ownerUserId === session.userId
-          ? { ...disposition, currentState: current.state, currentRevision: current.revision }
-          : { ...disposition, currentState: observed === undefined ? "absent" : "unavailable" };
+        try {
+          const observed = await readBrowserOnlySlotAuthorityObservation(tx);
+          const current = readBrowserOnlySlotAuthorityRecord(observed);
+          return current?.ownerUserId === session.userId
+            ? { ...disposition, currentState: current.state, currentRevision: current.revision }
+            : { ...disposition, currentState: observed === undefined ? "absent" : "unavailable" };
+        } catch { return { ...disposition, currentState: "unavailable" }; }
       });
     } catch {
       return null;
@@ -820,7 +905,76 @@ ${invalidRequest ? '<p id="error" role="alert">Não foi possível validar esta t
 <form method="post" action="/admin/devices"><label for="password">Senha da conta</label><input id="password" name="owner_password" type="password" autocomplete="current-password" required><button type="submit">Entrar</button></form>
 </main></html>`;
 }
-function dashboardPage(): string {
+function hasFormFields(form: URLSearchParams, keys: readonly string[]): boolean {
+  return [...form.keys()].length === keys.length && keys.every(key => form.getAll(key).length === 1);
+}
+
+async function readSlotForm(request: Request): Promise<URLSearchParams | 400 | 413> {
+  const reader = request.body?.getReader();
+  if (!reader) return 400;
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let bytes = 0;
+  let body = "";
+  try {
+    while (true) {
+      const part = await reader.read();
+      if (part.done) {
+        body += decoder.decode();
+        // URLSearchParams otherwise repairs invalid % escapes and invalid escaped UTF-8.
+        decodeURIComponent(body);
+        return new URLSearchParams(body);
+      }
+      bytes += part.value.byteLength;
+      if (bytes > 4096) {
+        await reader.cancel();
+        return 413;
+      }
+      body += decoder.decode(part.value, { stream: true });
+    }
+  } catch { return 400; }
+  finally { reader.releaseLock(); }
+}
+
+function slotEscape(value: string): string {
+  return value.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;")
+    .replace(/"/gu, "&quot;").replace(/'/gu, "&#39;");
+}
+
+function slotCard(state: string, canApprove: boolean, canRevoke: boolean): string {
+  const begin = (action: "begin_approve" | "begin_revoke", title: string) =>
+    '<form method="post" action="' + SLOT_AUTHORITY_PATH + '"><button class="button" name="action" value="' +
+    action + '" type="submit">' + title + '</button></form>';
+  return '<section class="card audit-section"><h2>VM auxiliar: autorização estrutural</h2><p>' + slotEscape(state) +
+    '</p><div class="controls">' + (canApprove ? begin("begin_approve", "Revisar autorização") : "") +
+    (canRevoke ? begin("begin_revoke", "Revisar revogação") : "") + '</div></section>';
+}
+
+function slotPage(content: string): string {
+  return '<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>MCP V3 — VM auxiliar</title><style nonce="__CSP_NONCE__">' + CSS + '</style>' +
+    '<main class="shell">' + content + '<p><a href="' + PAGE + '">Voltar ao painel</a></p></main></html>';
+}
+
+function slotConfirmation(display: SlotPreparationDisplay): string {
+  const verb = display.action === "approve" ? "Autorizar" : "Revogar";
+  return slotPage('<section class="card"><h1>' + verb + ' VM auxiliar</h1><p>Revisão ' +
+    display.scope.revision + ' · Slot auxiliar · Somente navegador</p><p>Identidade: ' +
+    slotEscape(display.scope.runtimeId) + '<br>Destino: ' + slotEscape(display.scope.audience) +
+    '</p><p>Esta ação altera somente o registro estrutural e não liga a VM nem concede acesso.</p>' +
+    '<form method="post" action="' + SLOT_AUTHORITY_PATH + '">' +
+    '<input type="hidden" name="action" value="' + display.action + '">' +
+    '<input type="hidden" name="operation_id" value="' + slotEscape(display.operationId) + '">' +
+    '<input type="hidden" name="confirmation_digest" value="' + slotEscape(display.confirmationDigest) + '">' +
+    '<label>Senha da conta <input type="password" name="owner_password" autocomplete="current-password" maxlength="2048" required></label> ' +
+    '<button class="button" type="submit">Confirmar</button></form></section>');
+}
+
+function slotNotice(content: string): string {
+  return slotPage('<section class="card"><h1>VM auxiliar</h1><p role="status">' + slotEscape(content) +
+    '</p><p>Uma nova operação do mesmo tipo pode substituir este resultado.</p></section>');
+}
+
+function dashboardPage(slot: string): string {
   return `<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MCP V3 — Dispositivos</title>
 <style nonce="__CSP_NONCE__">${CSS}</style>
 <div class="shell">
@@ -837,6 +991,7 @@ function dashboardPage(): string {
 </div></section>
 <section class="card audit-section"><div class="panel-header"><h2>Auditoria na nuvem</h2><span class="pill">Privada por conta</span></div><p id="audit-status" role="status">Carregando registros…</p>
 <div class="table-wrap"><table><thead><tr><th>Recebido</th><th>Dispositivo</th><th>Operação</th><th>Resultado</th><th>Workspace</th></tr></thead><tbody id="audit-events"></tbody></table></div></section>
+${slot}
 <footer>Os registros são enviados à nuvem. Sem conexão, a auditoria pode atrasar ou perder eventos; as permissões das ferramentas continuam independentes.</footer></main></div>
 <script nonce="__CSP_NONCE__">
 (function(){

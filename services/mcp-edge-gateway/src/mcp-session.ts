@@ -106,6 +106,7 @@ import {
   EDGE_BUILD_MCP_CATALOG,
   EdgeControlPlaneConfigurationError,
   createEdgeControlPlaneRuntime,
+  readBrowserOnlySlotAdminSettings,
   type EdgeControlPlaneEnv,
   type EdgeControlPlaneRuntime,
 } from "./control-plane/runtime.js";
@@ -918,6 +919,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       return jsonResponse({ error: "admin_requires_owner_accounts" }, 503);
     }
     const dashboard = new DeviceAdminDashboard(this.ctx.storage, {
+      browserOnlySlot: readBrowserOnlySlotAdminSettings(this.edgeEnv),
       audit: (userId) => new CloudAuditStore(this.ctx.storage).latest(userId),
       authenticate: (password) => ownerOAuth.authenticateViewer(password),
       credentialVersion: () => ownerOAuth.viewerCredentialVersion(),

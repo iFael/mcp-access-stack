@@ -26,6 +26,7 @@ import {
 export interface EdgeControlPlaneEnv {
   MCP_PUBLIC_BASE_URL?: string;
   MCP_BROWSER_ONLY_AUX_SLOT?: string;
+  MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED?: string;
   MCP_OWNER_TOKEN?: string;
   MCP_OWNER_OAUTH_SCOPES?: string;
   MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS?: string;
@@ -116,6 +117,23 @@ export function readBrowserOnlyEnrollmentSlotPolicy(env: EdgeControlPlaneEnv): B
   } catch {
     return null;
   }
+}
+
+export type BrowserOnlySlotAdminSettings = Readonly<{
+  origin: string;
+  approvalPolicy: BrowserOnlyEnrollmentSlotPolicy | null;
+}>;
+
+/** New approvals are opt-in; turning them off must not stop an owner's revocation or readback. */
+export function readBrowserOnlySlotAdminSettings(env: EdgeControlPlaneEnv): BrowserOnlySlotAdminSettings | null {
+  if (!env.MCP_PUBLIC_BASE_URL) return null;
+  try {
+    return Object.freeze({
+      origin: parsePublicBaseUrl(env.MCP_PUBLIC_BASE_URL).origin,
+      approvalPolicy: env.MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED === "true"
+        ? readBrowserOnlyEnrollmentSlotPolicy(env) : null,
+    });
+  } catch { return null; }
 }
 
 /** Raw observation for an explicit CAS; a failed read is not an absent row. */
