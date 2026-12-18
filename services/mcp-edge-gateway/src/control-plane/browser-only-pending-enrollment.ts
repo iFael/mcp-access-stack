@@ -1,0 +1,141 @@
+import { validateCanonicalBrowserOnlyPublicKey } from "./browser-only-public-pin.js";
+import type { BrowserOnlyEnrollmentSlotPolicy } from "./runtime.js";
+
+export const BROWSER_ONLY_PROOF_MAX_AGE_SECONDS = 60;
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+export type PendingBrowserOnlyEnrollment = Readonly<{
+  version: 2;
+  state: "pending-possession";
+  operationId: string;
+  recordedAtMs: number;
+  confirmationExpiresAtMs: number;
+  binding: Readonly<{
+    ownerUserId: string;
+    slotId: "auxiliary";
+    slotRevision: number;
+    registrationId: string;
+    runtimeId: string;
+    audience: string;
+    purpose: "browser-only";
+  }>;
+  grant: Readonly<{ routeClass: "browser-only"; expiresAt: string }>;
+  pin: Readonly<{ keyVersion: 1; keyFingerprint: string; publicKeySpkiDer: Uint8Array<ArrayBuffer> }>;
+  commitObservation?: Readonly<{ observedAtMs: number; credentialVersion: string }>;
+}>;
+
+export type BrowserOnlyInitialProofChallenge = Readonly<{
+  version: 2;
+  state: "pending-proof";
+  enrollmentOperationId: string;
+  attemptId: string;
+  ownerUserId: string;
+  registrationId: string;
+  runtimeId: string;
+  audience: string;
+  purpose: "browser-only";
+  slotRevision: number;
+  keyVersion: 1;
+  keyFingerprint: string;
+  browserEpoch: string;
+  connectionGeneration: number;
+  issuedAtMs: number;
+  expiresAtMs: number;
+}>;
+
+export function browserOnlyInitialProofChallengeKey(registrationId: string): string {
+  return `account:browser-only-initial-challenge:v2:${registrationId}`;
+}
+
+function exact(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function sameExact(actual: unknown, expected: Record<string, unknown>): boolean {
+  return exact(actual, Object.keys(expected)) && Object.keys(expected).every(key => actual[key] === expected[key]);
+}
+
+function positiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function canonicalDate(value: unknown): number | null {
+  if (typeof value !== "string" || value.length !== 24) return null;
+  const ms = Date.parse(value);
+  return positiveInteger(ms) && new Date(ms).toISOString() === value ? ms : null;
+}
+
+/** Strict scoped decoding; possession and live slot authority are separate. */
+export async function readPendingBrowserOnlyEnrollment(
+  value: unknown, slot: BrowserOnlyEnrollmentSlotPolicy,
+): Promise<PendingBrowserOnlyEnrollment | null> {
+  if (value === null || typeof value !== "object") return null;
+  const fields = ["version", "state", "operationId", "recordedAtMs", "confirmationExpiresAtMs", "binding", "grant", "pin"];
+  const observed = Object.hasOwn(value, "commitObservation");
+  if (observed) fields.push("commitObservation");
+  if (!exact(value, fields)) return null;
+  const record = value as PendingBrowserOnlyEnrollment;
+  if (record.version !== 2 || record.state !== "pending-possession" ||
+      typeof record.operationId !== "string" || !uuid.test(record.operationId) ||
+      !positiveInteger(record.recordedAtMs) || !positiveInteger(record.confirmationExpiresAtMs) ||
+      record.confirmationExpiresAtMs <= record.recordedAtMs ||
+      !exact(record.binding, ["ownerUserId", "slotId", "slotRevision", "registrationId", "runtimeId", "audience", "purpose"]) ||
+      !positiveInteger(record.binding.slotRevision) || !sameExact(record.binding, {
+        ownerUserId: slot.ownerUserId, slotId: slot.slotId, slotRevision: record.binding.slotRevision,
+        registrationId: slot.registrationId, runtimeId: slot.runtimeId, audience: slot.audience, purpose: slot.purpose,
+      }) || !exact(record.grant, ["routeClass", "expiresAt"]) || record.grant.routeClass !== "browser-only" ||
+      !exact(record.pin, ["keyVersion", "keyFingerprint", "publicKeySpkiDer"]) || record.pin.keyVersion !== 1) return null;
+
+  const expiry = canonicalDate(record.grant.expiresAt);
+  if (expiry === null || expiry < record.confirmationExpiresAtMs) return null;
+  const observation = record.commitObservation;
+  if (observed && (!observation || !exact(observation, ["observedAtMs", "credentialVersion"]) ||
+      !positiveInteger(observation.observedAtMs) || observation.observedAtMs < record.recordedAtMs ||
+      observation.observedAtMs >= record.confirmationExpiresAtMs || typeof observation.credentialVersion !== "string" ||
+      !uuid.test(observation.credentialVersion))) return null;
+  const spki = await validateCanonicalBrowserOnlyPublicKey(record.pin.publicKeySpkiDer, record.pin.keyFingerprint);
+  return spki ? { ...record, pin: { ...record.pin, publicKeySpkiDer: spki } } : null;
+}
+
+export function sameUnobservedBrowserOnlyEnrollment(
+  current: PendingBrowserOnlyEnrollment, expected: PendingBrowserOnlyEnrollment,
+): boolean {
+  return !current.commitObservation && !expected.commitObservation &&
+    current.operationId === expected.operationId && current.recordedAtMs === expected.recordedAtMs &&
+    current.confirmationExpiresAtMs === expected.confirmationExpiresAtMs &&
+    sameExact(current.binding, expected.binding) && sameExact(current.grant, expected.grant) &&
+    current.pin.keyVersion === expected.pin.keyVersion && current.pin.keyFingerprint === expected.pin.keyFingerprint &&
+    current.pin.publicKeySpkiDer.every((byte, index) => expected.pin.publicKeySpkiDer[index] === byte);
+}
+
+/** Issues only a new pending challenge. The caller must recheck current owner
+ * and slot inside its transaction; this proposal never verifies or admits a VM. */
+export function planBrowserOnlyInitialProofChallenge(
+  record: PendingBrowserOnlyEnrollment, previous: unknown, now: number, latestExpiry: number,
+): BrowserOnlyInitialProofChallenge | null {
+  if (!record.commitObservation || !positiveInteger(now) || !positiveInteger(latestExpiry) ||
+      now < record.commitObservation.observedAtMs) return null;
+  const expiry = Math.min(now + BROWSER_ONLY_PROOF_MAX_AGE_SECONDS * 1000, latestExpiry, Date.parse(record.grant.expiresAt));
+  if (!positiveInteger(expiry) || Math.floor(expiry / 1000) <= Math.floor(now / 1000)) return null;
+  const { ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision } = record.binding;
+  const { keyVersion, keyFingerprint } = record.pin;
+  const scope = { version: 2 as const, state: "pending-proof" as const, enrollmentOperationId: record.operationId,
+    ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision, keyVersion, keyFingerprint };
+  let connectionGeneration = 1;
+  if (previous !== undefined) {
+    if (previous === null || typeof previous !== "object") return null;
+    const prior = previous as BrowserOnlyInitialProofChallenge;
+    if (!sameExact(prior, { ...scope, attemptId: prior.attemptId, browserEpoch: prior.browserEpoch,
+      connectionGeneration: prior.connectionGeneration, issuedAtMs: prior.issuedAtMs, expiresAtMs: prior.expiresAtMs }) ||
+        typeof prior.attemptId !== "string" || !prior.attemptId.startsWith("bca_") || !uuid.test(prior.attemptId.slice(4)) ||
+        typeof prior.browserEpoch !== "string" || !uuid.test(prior.browserEpoch) ||
+        !positiveInteger(prior.connectionGeneration) || prior.connectionGeneration >= Number.MAX_SAFE_INTEGER ||
+        !positiveInteger(prior.issuedAtMs) || !positiveInteger(prior.expiresAtMs) || prior.issuedAtMs >= prior.expiresAtMs ||
+        prior.expiresAtMs - prior.issuedAtMs > BROWSER_ONLY_PROOF_MAX_AGE_SECONDS * 1000 || now < prior.expiresAtMs) return null;
+    connectionGeneration = prior.connectionGeneration + 1;
+  }
+  return { ...scope, attemptId: `bca_${crypto.randomUUID()}`, browserEpoch: crypto.randomUUID(),
+    connectionGeneration, issuedAtMs: now, expiresAtMs: expiry };
+}

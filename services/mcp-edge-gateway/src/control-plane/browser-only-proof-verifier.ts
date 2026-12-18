@@ -1,10 +1,10 @@
 import { jwtVerify } from "edge-browser-jose";
 import type { EdgeAccountStore } from "./account-store.js";
+import { BROWSER_ONLY_PROOF_MAX_AGE_SECONDS as maximumProofAgeSeconds } from "./browser-only-pending-enrollment.js";
 
 const algorithm = "Ed25519";
 const proofType = "mcp-browser-only-proof+jwt";
 const maximumProofLength = 4096;
-const maximumProofAgeSeconds = 60;
 const maximumDateMs = 8_640_000_000_000_000;
 const requiredClaims = [
   "iss", "sub", "aud", "jti", "iat", "exp", "ownerUserId", "registrationId",

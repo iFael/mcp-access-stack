@@ -1306,6 +1306,131 @@ describe("initial auxiliary enrollment, pending possession and no admission", ()
   });
 });
 
+
+type InitialProofChallenge = {
+  attemptId: string; registrationId: string; runtimeId: string; browserEpoch: string;
+  connectionGeneration: number; slotRevision: number; keyVersion: number; expiresAtMs: number;
+};
+type InitialProofPreparationAPI = {
+  readBrowserOnlyInitialEnrollmentDisposition?: (request: Request, policy: unknown, op: string) => Promise<unknown>;
+  issueBrowserOnlyInitialProofChallenge?: (request: Request, policy: unknown, op: string) => Promise<InitialProofChallenge | null>;
+};
+
+function initialProofFixture(f: Awaited<ReturnType<typeof durableApprovalFixture>>, e = initialEnrollmentFixture(f)) {
+  const actions = f.dashboard as unknown as InitialProofPreparationAPI;
+  const view = () => new Request(url, { headers: { cookie: f.cookie, "sec-fetch-site": "same-origin" } });
+  return {
+    ...e, challengeKey: "account:browser-only-initial-challenge:v2:" + f.setting.registrationId,
+    readback: (operation: string, request = view()) =>
+      actions.readBrowserOnlyInitialEnrollmentDisposition?.(request, f.policy, operation) ?? Promise.resolve(null),
+    issue: (operation: string, policy = e.policy, request = ownerPost(f.cookie)) =>
+      actions.issueBrowserOnlyInitialProofChallenge?.(request, policy, operation) ?? Promise.resolve(null),
+  };
+}
+
+describe("witnessed initial enrollment and the v2 preflight challenge", () => {
+  it("observes the original commit, reads back without mutation, and serializes one initial challenge", async () => {
+    jest.useFakeTimers({ now: new Date("2032-01-01T00:00:00.000Z") });
+    try {
+      const f = await durableApprovalFixture();
+      const p = initialProofFixture(f);
+      const shown = await p.begin();
+      if (!shown) throw new Error("expected live enrollment draft");
+      expect(await p.commit(shown)).toBe("recorded");
+      expect(await f.storage.get(p.enrollmentKey)).toMatchObject({
+        state: "pending-possession", commitObservation: { observedAtMs: expect.any(Number) },
+      });
+      const beforeReadback = structuredClone(f.storage.values);
+      expect(await p.readback(shown.operationId)).toEqual({ outcome: "observed", slotRevision: 7 });
+      expect(f.storage.values).toEqual(beforeReadback);
+      expect(await p.readback(shown.operationId, new Request(url))).toBeNull();
+      expect(await p.issue(shown.operationId, p.policy, ownerPost(f.cookie, "https://other.example"))).toBeNull();
+      expect(await p.issue(crypto.randomUUID())).toBeNull();
+      const results = await Promise.all([p.issue(shown.operationId), p.issue(shown.operationId)]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      const first = results.find(value => value !== null)!;
+      expect(first).toMatchObject({
+        attemptId: expect.stringMatching(/^bca_[0-9a-f-]{36}$/u),
+        registrationId: f.setting.registrationId, runtimeId: f.setting.runtimeId,
+        connectionGeneration: 1, slotRevision: 7, keyVersion: 1, expiresAtMs: Date.now() + 60_000,
+      });
+      expect(await f.storage.get(p.challengeKey)).toMatchObject({ state: "pending-proof", attemptId: first.attemptId });
+      expect(await p.issue(shown.operationId)).toBeNull();
+      jest.setSystemTime(first.expiresAtMs);
+      const second = await p.issue(shown.operationId);
+      expect(second).toMatchObject({ connectionGeneration: 2, slotRevision: 7 });
+      expect(second!.attemptId).not.toBe(first.attemptId);
+      expect(second!.browserEpoch).not.toBe(first.browserEpoch);
+      expect(await new EdgeAccountStore(f.storage).resolveActiveBrowserOnlyRegistration({
+        ownerScope: "owner", userId: f.setting.ownerUserId,
+      }, f.setting.registrationId)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("reports a lost enrollment ACK without retroactively witnessing or issuing from the raw row", async () => {
+    const f = await durableApprovalFixture();
+    const p = initialProofFixture(f);
+    const shown = await p.begin();
+    if (!shown) throw new Error("expected live enrollment draft");
+    const transact = f.storage.transaction.bind(f.storage);
+    const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async action => {
+      const result = await transact(action);
+      if (await f.storage.get(p.enrollmentKey)) throw new Error("fixture lost original enrollment ACK");
+      return result;
+    });
+    expect(await p.commit(shown)).toBe("unconfirmed");
+    spy.mockRestore();
+    const observed = await f.storage.get(p.enrollmentKey);
+    expect(observed).toMatchObject({ state: "pending-possession" });
+    expect(observed).not.toHaveProperty("commitObservation");
+    expect(await p.readback(shown.operationId)).toEqual({ outcome: "unconfirmed", slotRevision: 7 });
+    expect(await p.issue(shown.operationId)).toBeNull();
+    expect(await f.storage.get(p.enrollmentKey)).toEqual(observed);
+    expect(await f.storage.get(p.challengeKey)).toBeUndefined();
+  });
+
+  it("fences issuance on a changed slot and exposes no old pin or grant through readback", async () => {
+    const f = await durableApprovalFixture();
+    const p = initialProofFixture(f);
+    const shown = await p.begin();
+    if (!shown) throw new Error("expected live enrollment draft");
+    expect(await p.commit(shown)).toBe("recorded");
+    const next = f.storage.transactionsStarted + 1;
+    f.storage.beforeTransaction = sequence => {
+      if (sequence === next) return f.storage.put(slotAuthorityKey, { ...f.slotAuthority, revision: 8, state: "revoked" });
+    };
+    expect(await p.issue(shown.operationId)).toBeNull();
+    expect(await p.readback(shown.operationId)).toEqual({ outcome: "stale", slotRevision: 7 });
+    expect(await f.storage.get(p.challengeKey)).toBeUndefined();
+  });
+
+  it("caps the challenge at the explicit enrollment expiry, and never returns an ambiguously committed nonce", async () => {
+    const start = Date.parse("2032-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const f = await durableApprovalFixture();
+      const p = initialProofFixture(f);
+      const cap = start + 12_000;
+      const policy = p.readPolicy?.({ ...p.config, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: new Date(cap).toISOString() });
+      const shown = await p.begin(policy);
+      if (!shown) throw new Error("expected short enrollment draft");
+      expect(await p.commit(shown, policy)).toBe("recorded");
+      const transact = f.storage.transaction.bind(f.storage);
+      const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async action => {
+        const result = await transact(action);
+        if (await f.storage.get(p.challengeKey)) throw new Error("fixture lost issuance ACK");
+        return result;
+      });
+      expect(await p.issue(shown.operationId, policy)).toBeNull();
+      spy.mockRestore();
+      expect(await f.storage.get(p.challengeKey)).toMatchObject({ expiresAtMs: cap, state: "pending-proof" });
+      expect(await p.issue(shown.operationId, policy)).toBeNull();
+      jest.setSystemTime(cap);
+      expect(await p.issue(shown.operationId, policy)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+});
+
 describe("internal browser-only owner step-up, without a live route", () => {
   it("shows the exact purpose and public pin scope, and checks the current password without writing a grant", async () => {
     const { dashboard, login, passwordChecks, values } = fixture();
