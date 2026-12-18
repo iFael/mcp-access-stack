@@ -151,17 +151,9 @@ function Ensure-McpV3LocalCompanionRunning {
     if ([string]$task.State -ne 'Ready') {
         throw "MCP V3 local companion task is not recoverable in state: $($task.State)"
     }
-    Assert-McpPublicFile -Path $launcher -AllowUnsignedDevelopment:$AllowUnsignedDevelopment
-    Start-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
-    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(10)
-    do {
-        Start-Sleep -Milliseconds 250
-        $task = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
-        if ([string]$task.State -eq 'Running') {
-            return 'restarted'
-        }
-    } while ([DateTimeOffset]::UtcNow -lt $deadline)
-    throw 'MCP V3 local companion task did not remain running after recovery.'
+    # The installed task binding does not prove that the release is still safe
+    # to launch. Do not execute package code to obtain that proof.
+    return 'restart-proof-unavailable'
 }
 
 function Get-McpV3AutomaticUpdateDeferral {
@@ -235,6 +227,10 @@ try {
     }
     else {
         $companionRecovery = Ensure-McpV3LocalCompanionRunning -InstallationRoot $installation -StateRoot $state -TaskName $CompanionTaskName -CurrentUser ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -AllowUnsignedDevelopment:$AllowUnsignedDevelopment
+        if ($companionRecovery -eq 'restart-proof-unavailable') {
+            [pscustomobject]@{ status = 'idle'; reason = 'companion-restart-proof-unavailable'; companionRecovery = $companionRecovery } | ConvertTo-Json -Compress
+            return
+        }
         $settingsPath = Join-Path $state 'updater\settings.json'
         $autoUpdate = $true
         if (Test-Path -LiteralPath $settingsPath -PathType Leaf) {
