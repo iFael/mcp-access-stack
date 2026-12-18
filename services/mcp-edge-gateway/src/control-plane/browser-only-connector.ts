@@ -51,6 +51,45 @@ type PendingBrowserOnlyTabs = {
   timeout?: ReturnType<typeof setTimeout>;
 };
 
+type BrowserOnlyViewerFrameScope = Readonly<{
+  runtimeId: string; browserEpoch: string; taskId: string; tabId: string;
+}>;
+
+type BrowserOnlyViewerFrameGrant = BrowserOnlyViewerFrameScope & Readonly<{
+  purpose: "view-frame";
+  ownerUserId: string;
+  sessionRef: string;
+  slotRevision: number;
+  connectionGeneration: number;
+  attemptId: string;
+  expiresAtMs: number;
+}>;
+
+/** Internal only: this authority must verify the exact viewer session and
+ * purpose-specific consent in the slot transaction, not rely on tab discovery. */
+type BrowserOnlyViewerFrameAuthority = Readonly<{
+  authenticate(): Promise<BrowserOnlyViewerFrameGrant | null>;
+  checkGrant(tx: Pick<AccountStorage, "get">, grant: BrowserOnlyViewerFrameGrant): Promise<boolean>;
+}>;
+
+type BrowserOnlyViewerFrameSource = (
+  socket: WebSocket,
+  request: Readonly<BrowserOnlyViewerFrameScope & { requestId: string }>,
+  signal: AbortSignal,
+) => Promise<Readonly<{ socket: WebSocket; requestId: string; jpeg: Uint8Array }> | null>;
+
+type PendingBrowserOnlyViewerFrame = {
+  lease: BrowserOnlyLease;
+  stop(): void;
+  jpeg?: Uint8Array<ArrayBuffer>;
+};
+
+const MAX_BROWSER_ONLY_JPEG_BYTES = 384 * 1024;
+
+function unavailableBrowserOnlyViewerFrame(): Response {
+  return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+}
+
 const BROWSER_ONLY_TABS_MAX_WAIT_MS = 5_000;
 export const BROWSER_ONLY_CONNECTOR_TAG = "browser-only-connector";
 
@@ -61,6 +100,7 @@ export class BrowserOnlyConnectorLane {
   #tail: Promise<unknown> = Promise.resolve();
   #lease: BrowserOnlyLease | undefined;
   #pendingTabs: PendingBrowserOnlyTabs | undefined;
+  #pendingViewerFrame: PendingBrowserOnlyViewerFrame | undefined;
   // Remain fail-closed across wall clock setbacks within this instance.
   #lastSample = 0;
 
@@ -135,6 +175,7 @@ export class BrowserOnlyConnectorLane {
     if (this.#lease?.socket !== socket) return false;
     this.#lease = undefined;
     if (this.#pendingTabs?.lease.socket === socket) this.#completeTabs(this.#pendingTabs, unavailableBrowserOnlyTabs);
+    if (this.#pendingViewerFrame?.lease.socket === socket) this.#pendingViewerFrame.stop();
     return true;
   }
 
@@ -234,6 +275,102 @@ export class BrowserOnlyConnectorLane {
       });
       return sent ? await sent.reply : unavailableBrowserOnlyTabs;
     } catch { return unavailableBrowserOnlyTabs; }
+  }
+
+  /** Default-off preparation seam, not a connector opcode. Wait for the
+   * peer outside the slot queue. Do not expose a JPEG in a resolved promise. */
+  async requestBrowserOnlyViewerFrame(
+    scope: BrowserOnlyViewerFrameScope,
+    authority: BrowserOnlyViewerFrameAuthority,
+    source: BrowserOnlyViewerFrameSource,
+    viewerSignal: AbortSignal,
+  ): Promise<Response> {
+    const lease = this.#lease;
+    if (!lease || viewerSignal.aborted) return unavailableBrowserOnlyViewerFrame();
+    const bound = lease.observed.binding;
+    if (scope.runtimeId !== bound.runtimeId || scope.browserEpoch !== bound.browserEpoch) {
+      return unavailableBrowserOnlyViewerFrame();
+    }
+    let started: PendingBrowserOnlyViewerFrame | undefined;
+    try {
+      const actor = await authority.authenticate();
+      if (!actor || actor.purpose !== "view-frame" || !actor.sessionRef || actor.ownerUserId !== bound.ownerUserId ||
+          actor.runtimeId !== bound.runtimeId || actor.browserEpoch !== bound.browserEpoch ||
+          actor.slotRevision !== bound.slotRevision || actor.attemptId !== bound.attemptId ||
+          actor.connectionGeneration !== bound.connectionGeneration || actor.taskId !== scope.taskId ||
+          actor.tabId !== scope.tabId || !Number.isSafeInteger(actor.expiresAtMs)) return unavailableBrowserOnlyViewerFrame();
+      const grant = Object.freeze({ ...actor });
+      const checkCurrentGrant = authority.checkGrant.bind(authority);
+      const checkGrant = (tx: Pick<AccountStorage, "get">) => checkCurrentGrant(tx, grant);
+      const opening = await this.#run(async () => {
+        if (this.#pendingViewerFrame || this.#lease !== lease || viewerSignal.aborted ||
+            lease.socket.readyState !== 1 || !await this.#current(lease.observed, checkGrant)) return null;
+        const now = Date.now();
+        const deadline = Math.min(bound.reservedUntilMs, grant.expiresAtMs, now + BROWSER_ONLY_TABS_MAX_WAIT_MS);
+        if (this.#lease !== lease || viewerSignal.aborted || lease.socket.readyState !== 1 ||
+            !this.#withinLeaseWindow(lease.observed, deadline)) return null;
+        const stop = new AbortController();
+        const signal = AbortSignal.any([stop.signal, viewerSignal]);
+        const pending: PendingBrowserOnlyViewerFrame = { lease, stop: () => stop.abort() };
+        started = this.#pendingViewerFrame = pending;
+        const timer = setTimeout(pending.stop, Math.max(0, deadline - Date.now()));
+        const interrupted = new Promise<null>(resolve => {
+          const release = () => {
+            clearTimeout(timer);
+            delete pending.jpeg;
+            if (this.#pendingViewerFrame === pending) this.#pendingViewerFrame = undefined;
+            resolve(null);
+          };
+          signal.addEventListener("abort", release, { once: true });
+          if (signal.aborted) release();
+        });
+        const ready = () => this.#pendingViewerFrame === pending && this.#lease === lease &&
+          !signal.aborted && lease.socket.readyState === 1 && this.#withinLeaseWindow(lease.observed, deadline);
+        if (!ready()) { pending.stop(); return null; }
+        const requestId = crypto.randomUUID();
+        const reply = source(lease.socket, Object.freeze({
+          runtimeId: grant.runtimeId, browserEpoch: grant.browserEpoch, taskId: grant.taskId, tabId: grant.tabId, requestId,
+        }), signal);
+        return { pending, ready, requestId, reply, interrupted };
+      });
+      if (!opening) return unavailableBrowserOnlyViewerFrame();
+      const { pending, ready, requestId, reply, interrupted } = opening;
+      const response = await Promise.race([reply, interrupted]);
+      if (!ready() || !response || response.socket !== lease.socket || response.requestId !== requestId ||
+          !(response.jpeg instanceof Uint8Array) || response.jpeg.byteLength < 4 ||
+          response.jpeg.byteLength > MAX_BROWSER_ONLY_JPEG_BYTES ||
+          response.jpeg[0] !== 0xff || response.jpeg[1] !== 0xd8 ||
+          response.jpeg.at(-2) !== 0xff || response.jpeg.at(-1) !== 0xd9) {
+        pending.stop();
+        return unavailableBrowserOnlyViewerFrame();
+      }
+      pending.jpeg = Uint8Array.from(response.jpeg);
+
+      let canceled = false;
+      const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
+        pull: async controller => {
+          try {
+            await this.#run(async () => {
+              const jpeg = pending.jpeg;
+              if (canceled || !jpeg || !ready() || !await this.#current(lease.observed, checkGrant) ||
+                  canceled || pending.jpeg !== jpeg || !ready()) return;
+              // Last local delivery boundary: no await after the durable
+              // recheck and final exact lease/clock fence, one bounded chunk.
+              controller.enqueue(jpeg);
+            });
+          } catch { /* No error body or sensitive bytes. */ }
+          finally {
+            pending.stop();
+            if (!canceled) controller.close();
+          }
+        },
+        cancel: () => { canceled = true; pending.stop(); },
+      }, { highWaterMark: 0 });
+      return new Response(body, { status: 200, headers: { "content-type": "image/jpeg", "cache-control": "no-store" } });
+    } catch {
+      started?.stop();
+      return unavailableBrowserOnlyViewerFrame();
+    }
   }
 
   ownsSocket(socket: WebSocket): boolean {

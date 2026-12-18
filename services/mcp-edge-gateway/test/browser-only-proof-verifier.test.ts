@@ -419,6 +419,93 @@ async function prepareOwnerPanelRevocation(f: Awaited<ReturnType<typeof auxiliar
     confirmation_digest: digest, owner_password: panelPassword }, cookie);
 }
 
+describe("browser-only Viewer JPEG before the first byte", () => {
+  it.each(["healthy", "owner panel", "view grant"] as const)(
+    "keeps the existing Viewer on one B lease, including %s after reply", async outcome => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const issuer = await authenticatedRequestFixture();
+        await seedPanelContract(issuer.storage);
+        await issuer.storage.delete(issuer.challengeKey);
+        const issued = await issuer.issue(await issuer.proofFor());
+        if (issued.kind !== "issued") throw new Error("Expected a host challenge");
+        const f = await auxiliaryLaneFixture(issuer);
+        f.selectProof(await issuer.possession(issued.challenge), issued.challenge.attemptId);
+        expect((await f.attach()).status).toBe(204);
+        const { EXPECTED_MCP_CONTRACT_REVISION } = await import("../src/contract-compatibility.js");
+        f.primary.serializeAttachment({ role: "connector", ready: true, protocolVersion: 3,
+          contractCompatible: true, runtime: { version: 1, catalogContractRevision: EXPECTED_MCP_CONTRACT_REVISION,
+            connectorInstanceId: "12000000-2000-4000-8000-000000000009", connectionGeneration: 1,
+            browserEpoch: "12000000-2000-4000-8000-000000000010", processStartedAt: new Date(observedAt).toISOString(),
+            toolSetRevision: "a".repeat(64), toolCount: 1, serverVersion: "1.0.0", nodePid: 1, hostPid: 1 } });
+        f.primary.serializeAttachment.mockClear();
+
+        const principal = await f.authenticate();
+        const grant = Object.freeze({
+          purpose: "view-frame" as const, ownerUserId: principal.userId, sessionRef: "only-this-viewer",
+          runtimeId: f.initial.runtimeId, browserEpoch: issued.challenge.browserEpoch,
+          connectionGeneration: issued.challenge.connectionGeneration, attemptId: issued.challenge.attemptId,
+          slotRevision: f.slotRow.revision, taskId: "task-b", tabId: "tab-b", expiresAtMs: observedAt + 3_000,
+        });
+        const viewKey = "fixture:explicit-b-frame-grant";
+        await f.storage.put(viewKey, grant);
+        const authority = {
+          authenticate: async () => grant,
+          checkGrant: jest.fn(async (tx: Pick<AccountStorage, "get">, expected: typeof grant) =>
+            JSON.stringify(await tx.get(viewKey)) === JSON.stringify(expected)),
+        };
+        // Only a payload sentinel; this does not run a browser or decode pixels.
+        const jpeg = Uint8Array.of(255, 216, 255, 217);
+        const source = jest.fn(async (socket: WebSocket, request: { requestId: string }, _signal: AbortSignal) => ({
+          socket, requestId: request.requestId, jpeg,
+        }));
+        const legacy = jest.fn(async () => new Response("legacy"));
+        const { BrowserLiveViewer } = await import("../src/control-plane/browser-live-viewer.js");
+        const viewer = new BrowserLiveViewer(f.storage, {
+          authenticate: async () => null, credentialVersion: async () => "",
+          registerViewerDevice: async () => "", viewerDeviceAuthorized: async () => false,
+          blockLegacyRuntime: async scope => scope.runtimeId === grant.runtimeId,
+          authorizeSource: async () => false, frame: legacy,
+          browserOnlyFrame: (request, scope) => f.lane.requestBrowserOnlyViewerFrame(scope, authority, source, request.signal),
+        });
+        const response = await viewer.handle(new Request(
+          f.config.MCP_PUBLIC_BASE_URL + "/viewer/runtime/" + grant.runtimeId + "/" + grant.browserEpoch + "/" +
+          grant.taskId + "/" + grant.tabId + "/frame?afterSeq=0",
+        ));
+        expect(response.status).toBe(200);
+        expect(response.headers.get("cache-control")).toBe("no-store");
+        expect(response.headers.get("content-type")).toBe("image/jpeg");
+        expect(source).toHaveBeenCalledTimes(1);
+        expect(source.mock.calls[0]?.[0]).toBe(f.auxiliary);
+        // Response creation must not pull/prefetch body data.
+        expect(authority.checkGrant).toHaveBeenCalledTimes(1);
+
+        if (outcome === "owner panel") {
+          const confirm = await prepareOwnerPanelRevocation(f);
+          expect((await confirm()).status).toBe(303);
+          expect(await f.storage.get(AUXILIARY_SLOT_AUTHORITY_KEY))
+            .toMatchObject({ state: "revoked", revision: f.slotRow.revision + 1 });
+        } else if (outcome === "view grant") {
+          await f.lane.runAuthorityMutation(() => f.storage.transaction(tx => tx.delete(viewKey)));
+          expect(await f.storage.get(viewKey)).toBeUndefined();
+          expect(f.auxiliary.close).not.toHaveBeenCalled();
+        }
+
+        const primaryLookups = f.ctx.getWebSockets.mock.calls.length;
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        expect(bytes).toEqual(outcome === "healthy" ? jpeg : new Uint8Array());
+        if (outcome !== "owner panel") expect(authority.checkGrant).toHaveBeenCalledTimes(2);
+        expect(f.ctx.getWebSockets).toHaveBeenCalledTimes(primaryLookups);
+        expect(legacy).not.toHaveBeenCalled();
+        expect(f.primary.send).not.toHaveBeenCalled();
+        expect(f.primary.close).not.toHaveBeenCalled();
+        expect(f.primary.serializeAttachment).not.toHaveBeenCalled();
+        expect(f.ctx.acceptWebSocket).toHaveBeenCalledTimes(1);
+      } finally { jest.useRealTimers(); }
+    },
+  );
+});
+
 describe("private browser-only tab replies on the bound Durable Object socket", () => {
   async function tabsFixture({ ownerPanel = false }: { ownerPanel?: boolean } = {}) {
     const issuer = await authenticatedRequestFixture();
