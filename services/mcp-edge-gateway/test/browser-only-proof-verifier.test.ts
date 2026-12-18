@@ -1,7 +1,13 @@
 import { beforeAll, describe, expect, it, jest } from "@jest/globals";
 import { SignJWT } from "edge-browser-jose";
+import { pendingBrowserOnlyEnrollmentKey } from "../src/control-plane/account-store.js";
+import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
+import { readBrowserOnlyInitialEnrollmentPolicy, AUXILIARY_SLOT_AUTHORITY_KEY } from "../src/control-plane/runtime.js";
+import { browserOnlyInitialProofChallengeKey, planBrowserOnlyInitialProofChallenge,
+  type PendingBrowserOnlyEnrollment } from "../src/control-plane/browser-only-pending-enrollment.js";
 import { EdgeAccountStore, type AccountStorage } from "../src/control-plane/account-store.js";
 import {
+  verifyAndConsumeBrowserOnlyInitialProof,
   verifyAndConsumeBrowserOnlyProof,
   verifyBrowserOnlyProof,
   type BrowserOnlyProofExpectation,
@@ -230,5 +236,177 @@ describe("internal JOSE proof consumption (no admission or dispatch)", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+const v2ProofType = "mcp-browser-only-initial-proof-v2+jwt";
+
+async function initialV2Exchange() {
+  const storage = serialStorage();
+  const accounts = new EdgeAccountStore(storage);
+  const owner = await accounts.createSingleUserIdentity("Synthetic v2 proof owner");
+  const origin = "https://edge.example.test";
+  const oauth = new EdgeOwnerOAuth(storage, {
+    ownerSecret: "fixture password for canonical v2 proof owner", publicBaseUrl: new URL(origin), mcpPath: "/mcp",
+    scopes: ["workspaces:read"], accessTokenTtlSeconds: 60, refreshTokenTtlSeconds: 600, resourceName: "V2 fixture",
+  });
+  await oauth.activateSingleUser(owner.id);
+  const deadline = new Date(observedAt + 120_000).toISOString();
+  const settings = { version: 1, revision: 4, ownerUserId: owner.id,
+    registrationId: "brg_10000000-2000-4000-8000-100000000002",
+    runtimeId: "rt_10000000-2000-4000-8000-100000000003" };
+  const policy = readBrowserOnlyInitialEnrollmentPolicy({
+    MCP_PUBLIC_BASE_URL: origin, MCP_BROWSER_ONLY_AUX_SLOT: JSON.stringify(settings),
+    MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: deadline,
+  });
+  if (!policy) throw new Error("expected trusted enrollment test policy");
+  const { slot } = policy;
+  const slotRow = { ...settings, state: "approved", slotId: slot.slotId, purpose: slot.purpose, audience: slot.audience };
+  await storage.put(AUXILIARY_SLOT_AUTHORITY_KEY, slotRow);
+  const pending: PendingBrowserOnlyEnrollment = {
+    version: 2, state: "pending-possession", operationId: crypto.randomUUID(), recordedAtMs: observedAt - 25,
+    confirmationExpiresAtMs: observedAt + 1000,
+    binding: { ownerUserId: owner.id, slotId: slot.slotId, slotRevision: slot.revision, registrationId: slot.registrationId,
+      runtimeId: slot.runtimeId, audience: slot.audience, purpose: slot.purpose },
+    grant: { routeClass: "browser-only", expiresAt: deadline },
+    pin: { keyVersion: 1, keyFingerprint: expectation.binding.keyFingerprint, publicKeySpkiDer: expectation.publicKeySpkiDer },
+    commitObservation: { observedAtMs: observedAt - 10, credentialVersion: await oauth.viewerCredentialVersion() },
+  };
+  const initial = planBrowserOnlyInitialProofChallenge(pending, undefined, observedAt, Date.parse(deadline));
+  if (!initial) throw new Error("expected server-derived v2 challenge");
+  const pendingKey = pendingBrowserOnlyEnrollmentKey(slot.registrationId);
+  const challengeKey = browserOnlyInitialProofChallengeKey(slot.registrationId);
+  await storage.put(pendingKey, pending);
+  await storage.put(challengeKey, initial);
+  const signedUntil = observedAt + 30_000;
+  const claims = {
+    iss: slot.registrationId, sub: slot.runtimeId, aud: slot.audience, jti: initial.attemptId, nonce: initial.nonce,
+    iat: observedAt / 1000, exp: signedUntil / 1000, ownerUserId: owner.id, registrationId: slot.registrationId,
+    runtimeId: slot.runtimeId, browserEpoch: initial.browserEpoch, connectionGeneration: initial.connectionGeneration,
+    purpose: slot.purpose, keyFingerprint: pending.pin.keyFingerprint, keyVersion: pending.pin.keyVersion,
+    slotRevision: slot.revision,
+  };
+  const sign = (override: Record<string, unknown> = {}, typ = v2ProofType) =>
+    new SignJWT({ ...claims, ...override }).setProtectedHeader({ typ, alg: "Ed25519" }).sign(fixtureKey);
+  return { storage, slotRow, policy, challengeKey, initial, claims, sign, signedUntil,
+    consume: (proof: unknown) => verifyAndConsumeBrowserOnlyInitialProof(storage, policy, initial.attemptId, proof) };
+}
+
+describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
+  it("accepts at most one valid concurrent proof and records only a typed consumption", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const signed = await f.sign();
+      const outcomes = await Promise.all([f.consume(signed), f.consume(signed), f.consume(signed)]);
+      expect(outcomes.filter(x => x.kind === "proof-consumed")).toEqual([{
+        kind: "proof-consumed", attemptId: f.initial.attemptId, slotRevision: f.initial.slotRevision,
+      }]);
+      expect(await f.storage.get(f.challengeKey)).toEqual({ ...f.initial, state: "consumed-proof",
+        consumedAtMs: observedAt, signedDeadlineMs: f.signedUntil });
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("rejects a validly signed wrong nonce, revision, epoch, jti, audience, issuer, purpose or legacy type", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      for (const wrong of [
+        { nonce: f.initial.attemptId }, { slotRevision: f.initial.slotRevision + 1 }, { browserEpoch: crypto.randomUUID() },
+        { jti: "bca_" + crypto.randomUUID() }, { aud: [f.claims.aud] }, { iss: "other" }, { sub: "other" },
+        { purpose: "primary" }, { registrationId: "other" }, { connectionGeneration: 2 },
+      ]) await expect(f.consume(await f.sign(wrong))).resolves.toEqual({ kind: "denied" });
+      await expect(f.consume(await f.sign({}, proofType))).resolves.toEqual({ kind: "denied" });
+      expect(await f.storage.get(f.challengeKey)).toEqual(f.initial);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("rechecks slot revocation and signed expiry in the consumption transaction", async () => {
+    for (const fault of ["revoke", "expire"] as const) {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const f = await initialV2Exchange();
+        const original = f.storage.transaction.bind(f.storage);
+        let transactions = 0;
+        const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+          if (++transactions === 2) {
+            if (fault === "revoke") {
+              await f.storage.put(AUXILIARY_SLOT_AUTHORITY_KEY, { ...f.slotRow, state: "revoked", revision: 5 });
+            } else jest.setSystemTime(f.signedUntil);
+          }
+          return original(apply);
+        });
+        const signed = await f.sign();
+        await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+        spy.mockRestore();
+        expect(await f.storage.get(f.challengeKey)).toEqual(f.initial);
+      } finally { jest.useRealTimers(); }
+    }
+  });
+
+  it("rejects a clock that retreats below the post-verification sample but stays after issuance", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const signed = await f.sign();
+      const original = f.storage.transaction.bind(f.storage);
+      let transactions = 0;
+      const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+        if (++transactions === 2) jest.setSystemTime(observedAt + 4_000);
+        return original(apply);
+      });
+      jest.setSystemTime(observedAt + 5_000);
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+      spy.mockRestore();
+      expect(await f.storage.get(f.challengeKey)).toEqual(f.initial);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("does not authorize a result observed on a clock earlier than the completed write", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const signed = await f.sign();
+      const put = f.storage.put.bind(f.storage);
+      const txn = f.storage.transaction.bind(f.storage);
+      let wrote = false;
+      const putSpy = jest.spyOn(f.storage, "put").mockImplementation(async (key, value) => {
+        await put(key, value);
+        if (key === f.challengeKey && (value as { state?: string }).state === "consumed-proof") {
+          wrote = true;
+          jest.setSystemTime(observedAt + 2_000);
+        }
+      });
+      const txnSpy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+        const result = await txn(apply);
+        if (wrote) jest.setSystemTime(observedAt + 1_000);
+        return result;
+      });
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId });
+      putSpy.mockRestore();
+      txnSpy.mockRestore();
+      expect(await f.storage.get(f.challengeKey)).toMatchObject({ state: "consumed-proof" });
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("does not return trusted proof consumption on a lost final acknowledgement and cannot replay it", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await initialV2Exchange();
+      const original = f.storage.transaction.bind(f.storage);
+      const spy = jest.spyOn(f.storage, "transaction").mockImplementation(async apply => {
+        const value = await original(apply);
+        if ((await f.storage.get<{ state: string }>(f.challengeKey))?.state === "consumed-proof") {
+          throw new Error("fixture lost consume ACK");
+        }
+        return value;
+      });
+      const signed = await f.sign();
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "unconfirmed", attemptId: f.initial.attemptId });
+      spy.mockRestore();
+      await expect(f.consume(signed)).resolves.toEqual({ kind: "denied" });
+    } finally { jest.useRealTimers(); }
   });
 });

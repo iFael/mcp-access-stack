@@ -1404,6 +1404,35 @@ describe("witnessed initial enrollment and the v2 preflight challenge", () => {
     expect(await f.storage.get(p.challengeKey)).toBeUndefined();
   });
 
+
+  it("separates attempt ID and fresh nonce, and checks stored authority before importing SPKI", async () => {
+    const f = await durableApprovalFixture();
+    const p = initialProofFixture(f);
+    const shown = await p.begin();
+    if (!shown) throw new Error("expected live enrollment draft");
+    expect(await p.commit(shown)).toBe("recorded");
+    const challenge = await p.issue(shown.operationId);
+    if (!challenge) throw new Error("expected unconsumed challenge");
+    expect(challenge).toMatchObject({ nonce: expect.stringMatching(/^bcn_[0-9a-f-]{36}$/u) });
+    const domain = await import("../src/control-plane/browser-only-pending-enrollment.js") as unknown as {
+      readCurrentBrowserOnlyInitialProofContext?: (storage: ReceiptMemoryStorage, policy: unknown, attemptId: string) =>
+        Promise<{ challenge: Record<string, unknown> } | null>;
+    };
+    const read = () => domain.readCurrentBrowserOnlyInitialProofContext?.(f.storage, p.policy, challenge.attemptId)
+      ?? Promise.resolve(null);
+    expect((await read())?.challenge).toEqual(challenge);
+    await f.storage.put(p.challengeKey, { ...challenge, nonce: challenge.attemptId });
+    expect(await read()).toBeNull();
+    await f.storage.put(p.challengeKey, challenge);
+    const imports = jest.spyOn(crypto.subtle, "importKey");
+    try {
+      await f.storage.put(ownerPinKey, "other-owner");
+      expect(await read()).toBeNull();
+      expect(await p.issue(shown.operationId)).toBeNull();
+      expect(imports).not.toHaveBeenCalled();
+    } finally { imports.mockRestore(); }
+  });
+
   it("caps the challenge at the explicit enrollment expiry, and never returns an ambiguously committed nonce", async () => {
     const start = Date.parse("2032-01-01T00:00:00.000Z");
     jest.useFakeTimers({ now: start });

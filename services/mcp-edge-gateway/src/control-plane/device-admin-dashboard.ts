@@ -722,12 +722,13 @@ export class DeviceAdminDashboard {
       const { slot, expiresAt } = policy;
       const challenge = await transact(async tx => {
         const session = await tx.get<AdminSession>(key);
+        if (!session || !(await this.currentBrowserOnlyApprovalSession(tx, key, slot,
+          session.credentialVersion, session.expiresAt))) return null;
         const record = await readPendingBrowserOnlyEnrollment(
           await tx.get<unknown>(pendingBrowserOnlyEnrollmentKey(slot.registrationId)), slot);
-        const observation = record?.commitObservation;
-        if (!session || !record || !observation || record.operationId !== operationId ||
-            record.binding.slotRevision !== slot.revision || record.grant.expiresAt !== expiresAt ||
-            !(await this.currentBrowserOnlyApprovalSession(tx, key, slot, observation.credentialVersion, session.expiresAt))) return null;
+        if (!record || record.commitObservation?.credentialVersion !== session.credentialVersion ||
+            record.operationId !== operationId || record.binding.slotRevision !== slot.revision ||
+            record.grant.expiresAt !== expiresAt) return null;
         const challengeKey = browserOnlyInitialProofChallengeKey(slot.registrationId);
         const previous = await tx.get<unknown>(challengeKey);
         const proposed = planBrowserOnlyInitialProofChallenge(record, previous, Date.now(),

@@ -1,6 +1,10 @@
 import { jwtVerify } from "edge-browser-jose";
-import type { EdgeAccountStore } from "./account-store.js";
-import { BROWSER_ONLY_PROOF_MAX_AGE_SECONDS as maximumProofAgeSeconds } from "./browser-only-pending-enrollment.js";
+import type { AccountStorage, EdgeAccountStore } from "./account-store.js";
+import {
+  BROWSER_ONLY_PROOF_MAX_AGE_SECONDS as maximumProofAgeSeconds, browserOnlyInitialProofChallengeKey,
+  isBrowserOnlyInitialProofAttemptId, readCurrentBrowserOnlyInitialProofContext, sameBrowserOnlyInitialProofContext,
+} from "./browser-only-pending-enrollment.js";
+import type { BrowserOnlyInitialEnrollmentPolicy } from "./runtime.js";
 
 const algorithm = "Ed25519";
 const proofType = "mcp-browser-only-proof+jwt";
@@ -53,6 +57,13 @@ export async function verifyBrowserOnlyProof(
   expected: BrowserOnlyProofExpectation,
   now: () => number = Date.now,
 ): Promise<BrowserOnlyProofVerification | null> {
+  return verifyBrowserOnlyProofForProfile(proof, expected, now, proofType, {});
+}
+
+async function verifyBrowserOnlyProofForProfile(
+  proof: unknown, expected: BrowserOnlyProofExpectation, now: () => number, type: string,
+  extra: Readonly<Record<string, string | number>>,
+): Promise<BrowserOnlyProofVerification | null> {
   if (typeof proof !== "string" || proof.length === 0 || proof.length > maximumProofLength) return null;
 
   try {
@@ -80,16 +91,17 @@ export async function verifyBrowserOnlyProof(
     const publicKey = await crypto.subtle.importKey("spki", publicKeyBytes, algorithm, false, ["verify"]);
 
     // Pass a single, local public key. A resolver accepting protected-header hints is not used.
+    const claims = [...requiredClaims, ...Object.keys(extra)];
     const { payload, protectedHeader } = await jwtVerify(proof, publicKey, {
-      algorithms: [algorithm], typ: proofType, issuer, subject, audience,
-      requiredClaims: [...requiredClaims], currentDate: new Date(startedAtMs),
+      algorithms: [algorithm], typ: type, issuer, subject, audience,
+      requiredClaims: claims, currentDate: new Date(startedAtMs),
       maxTokenAge: maximumProofAgeSeconds, clockTolerance: 0,
     });
 
     // JOSE's typ match normalizes media types; its aud match accepts an array. This profile does neither.
     if (Object.keys(protectedHeader).length !== 2 ||
-        protectedHeader.alg !== algorithm || protectedHeader.typ !== proofType ||
-        Object.keys(payload).length !== requiredClaims.length ||
+        protectedHeader.alg !== algorithm || protectedHeader.typ !== type ||
+        Object.keys(payload).length !== claims.length || Object.entries(extra).some(([key, value]) => payload[key] !== value) ||
         payload.iss !== issuer || payload.sub !== subject || payload.aud !== audience ||
         payload.jti !== attemptId || payload.ownerUserId !== ownerUserId || payload.registrationId !== registrationId ||
         payload.runtimeId !== runtimeId || payload.browserEpoch !== browserEpoch ||
@@ -140,4 +152,65 @@ export async function verifyAndConsumeBrowserOnlyProof(
   } catch {
     return false;
   }
+}
+
+type InitialProofStorage = AccountStorage & {
+  transaction<T>(action: (tx: AccountStorage) => Promise<T>): Promise<T>;
+};
+
+type InitialProofResult = Readonly<
+  { kind: "denied" } |
+  { kind: "proof-consumed"; attemptId: string; slotRevision: number } |
+  { kind: "unconfirmed"; attemptId: string }
+>;
+
+/** Internal only: the peer's attempt ID and JWT are selectors, never authority.
+ * No route, lease, socket, signer, fallback or browser effect is produced here. */
+export async function verifyAndConsumeBrowserOnlyInitialProof(
+  storage: InitialProofStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown, proof: unknown,
+): Promise<InitialProofResult> {
+  if (!isBrowserOnlyInitialProofAttemptId(attemptId) || typeof proof !== "string" ||
+      !proof.length || proof.length > maximumProofLength || typeof storage?.transaction !== "function") return { kind: "denied" };
+  let attempted = false;
+  try {
+    const expected = await storage.transaction(tx => readCurrentBrowserOnlyInitialProofContext(tx, policy, attemptId));
+    if (!expected) return { kind: "denied" };
+    const { enrollment, challenge } = expected;
+    const {
+      ownerUserId, registrationId, runtimeId, audience, purpose, keyFingerprint, keyVersion, browserEpoch,
+      connectionGeneration, issuedAtMs, expiresAtMs, nonce, slotRevision,
+    } = challenge;
+    let lastVerifierSampleMs = -1;
+    const verified = await verifyBrowserOnlyProofForProfile(proof, {
+      binding: { attemptId, ownerUserId, registrationId, runtimeId, audience, purpose, keyFingerprint,
+        keyVersion, browserEpoch, connectionGeneration },
+      issuer: registrationId, subject: runtimeId, publicKeySpkiDer: enrollment.pin.publicKeySpkiDer,
+      windowStartsAtMs: issuedAtMs, windowExpiresAtMs: expiresAtMs,
+    }, () => { lastVerifierSampleMs = Date.now(); return lastVerifierSampleMs; },
+    "mcp-browser-only-initial-proof-v2+jwt", { nonce, slotRevision });
+    if (!verified || !isEpochMs(lastVerifierSampleMs)) return { kind: "denied" };
+
+    const decision = await storage.transaction(async tx => {
+      const current = await readCurrentBrowserOnlyInitialProofContext(tx, policy, attemptId);
+      if (!current || !sameBrowserOnlyInitialProofContext(current, expected)) return null;
+      const consumedAtMs = Date.now();
+      const deadline = Math.min(verified.validUntilMs, current.challenge.expiresAtMs,
+        Date.parse(current.enrollment.grant.expiresAt));
+      if (!isEpochMs(consumedAtMs) || consumedAtMs < lastVerifierSampleMs ||
+          consumedAtMs < current.challenge.issuedAtMs || consumedAtMs >= deadline) return null;
+      attempted = true;
+      await tx.put(browserOnlyInitialProofChallengeKey(registrationId), {
+        ...current.challenge, state: "consumed-proof", consumedAtMs, signedDeadlineMs: verified.validUntilMs,
+      });
+      const afterWrite = Date.now();
+      if (!isEpochMs(afterWrite) || afterWrite < consumedAtMs || afterWrite >= deadline) {
+        throw new Error("Initial browser proof expired before the transaction decision");
+      }
+      return { afterWrite, deadline };
+    });
+    if (!decision) return { kind: "denied" };
+    const acknowledgement = Date.now();
+    return isEpochMs(acknowledgement) && acknowledgement >= decision.afterWrite && acknowledgement < decision.deadline
+      ? { kind: "proof-consumed", attemptId, slotRevision } : { kind: "unconfirmed", attemptId };
+  } catch { return attempted ? { kind: "unconfirmed", attemptId } : { kind: "denied" }; }
 }

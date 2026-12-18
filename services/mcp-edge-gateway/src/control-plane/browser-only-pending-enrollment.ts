@@ -1,5 +1,8 @@
+import { readPinnedOwnerCredentialVersion } from "@mcp-access-stack/mcp-owner-auth";
+import { EdgeAccountStore, pendingBrowserOnlyEnrollmentKey, type AccountStorage } from "./account-store.js";
 import { validateCanonicalBrowserOnlyPublicKey } from "./browser-only-public-pin.js";
-import type { BrowserOnlyEnrollmentSlotPolicy } from "./runtime.js";
+import { isCurrentBrowserOnlyInitialEnrollmentPolicy, matchesDurableBrowserOnlySlotAuthority,
+  type BrowserOnlyEnrollmentSlotPolicy, type BrowserOnlyInitialEnrollmentPolicy } from "./runtime.js";
 
 export const BROWSER_ONLY_PROOF_MAX_AGE_SECONDS = 60;
 
@@ -30,6 +33,7 @@ export type BrowserOnlyInitialProofChallenge = Readonly<{
   state: "pending-proof";
   enrollmentOperationId: string;
   attemptId: string;
+  nonce: string;
   ownerUserId: string;
   registrationId: string;
   runtimeId: string;
@@ -110,6 +114,76 @@ export function sameUnobservedBrowserOnlyEnrollment(
     current.pin.publicKeySpkiDer.every((byte, index) => expected.pin.publicKeySpkiDer[index] === byte);
 }
 
+function initialProofBinding(record: PendingBrowserOnlyEnrollment) {
+  const { ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision } = record.binding;
+  const { keyVersion, keyFingerprint } = record.pin;
+  return { version: 2 as const, state: "pending-proof" as const, enrollmentOperationId: record.operationId,
+    ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision, keyVersion, keyFingerprint };
+}
+
+export function isBrowserOnlyInitialProofAttemptId(id: unknown): id is string {
+  return typeof id === "string" && id.length === 40 && id.startsWith("bca_") && uuid.test(id.slice(4));
+}
+
+function readBrowserOnlyInitialProofChallenge(
+  value: unknown, record: PendingBrowserOnlyEnrollment,
+): BrowserOnlyInitialProofChallenge | null {
+  if (value === null || typeof value !== "object") return null;
+  const prior = value as BrowserOnlyInitialProofChallenge;
+  return sameExact(prior, { ...initialProofBinding(record), attemptId: prior.attemptId, nonce: prior.nonce,
+    browserEpoch: prior.browserEpoch, connectionGeneration: prior.connectionGeneration,
+    issuedAtMs: prior.issuedAtMs, expiresAtMs: prior.expiresAtMs }) &&
+    isBrowserOnlyInitialProofAttemptId(prior.attemptId) &&
+    typeof prior.nonce === "string" && prior.nonce.length === 40 && prior.nonce.startsWith("bcn_") &&
+    uuid.test(prior.nonce.slice(4)) && prior.nonce.slice(4) !== prior.attemptId.slice(4) &&
+    typeof prior.browserEpoch === "string" && uuid.test(prior.browserEpoch) &&
+    positiveInteger(prior.connectionGeneration) && positiveInteger(prior.issuedAtMs) &&
+    positiveInteger(prior.expiresAtMs) && prior.issuedAtMs < prior.expiresAtMs &&
+    prior.expiresAtMs - prior.issuedAtMs <= BROWSER_ONLY_PROOF_MAX_AGE_SECONDS * 1000 &&
+    prior.expiresAtMs <= Date.parse(record.grant.expiresAt) &&
+    record.commitObservation !== undefined && prior.issuedAtMs >= record.commitObservation.observedAtMs ? prior : null;
+}
+
+export type BrowserOnlyInitialProofContext = Readonly<{
+  enrollment: PendingBrowserOnlyEnrollment;
+  challenge: BrowserOnlyInitialProofChallenge;
+}>;
+
+/** Server-side snapshot only. Require live owner/slot before loading public key material. */
+export async function readCurrentBrowserOnlyInitialProofContext(
+  storage: AccountStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown,
+): Promise<BrowserOnlyInitialProofContext | null> {
+  if (!isBrowserOnlyInitialProofAttemptId(attemptId) || !isCurrentBrowserOnlyInitialEnrollmentPolicy(policy)) return null;
+  try {
+    const { slot } = policy;
+    if (!(await matchesDurableBrowserOnlySlotAuthority(storage, slot))) return null;
+    const credentialVersion = await readPinnedOwnerCredentialVersion(storage, slot.ownerUserId);
+    if (typeof credentialVersion !== "string" || (await new EdgeAccountStore(storage).getUser(slot.ownerUserId))?.id !== slot.ownerUserId) return null;
+    const raw = await storage.get<unknown>(pendingBrowserOnlyEnrollmentKey(slot.registrationId));
+    if (raw === null || typeof raw !== "object" ||
+        (raw as Partial<PendingBrowserOnlyEnrollment>).commitObservation?.credentialVersion !== credentialVersion) return null;
+    const enrollment = await readPendingBrowserOnlyEnrollment(raw, slot);
+    if (!enrollment?.commitObservation || enrollment.binding.slotRevision !== slot.revision ||
+        enrollment.grant.expiresAt !== policy.expiresAt) return null;
+    const challenge = readBrowserOnlyInitialProofChallenge(
+      await storage.get<unknown>(browserOnlyInitialProofChallengeKey(slot.registrationId)), enrollment);
+    const now = Date.now();
+    return challenge?.attemptId === attemptId && positiveInteger(now) &&
+      challenge.issuedAtMs <= now && now < challenge.expiresAtMs ? { enrollment, challenge } : null;
+  } catch { return null; }
+}
+
+export function sameBrowserOnlyInitialProofContext(
+  current: BrowserOnlyInitialProofContext, expected: BrowserOnlyInitialProofContext,
+): boolean {
+  const { commitObservation: currentObservation, ...currentEnrollment } = current.enrollment;
+  const { commitObservation: expectedObservation, ...expectedEnrollment } = expected.enrollment;
+  return currentObservation !== undefined && expectedObservation !== undefined &&
+    sameExact(currentObservation, expectedObservation) &&
+    sameUnobservedBrowserOnlyEnrollment(currentEnrollment, expectedEnrollment) &&
+    sameExact(current.challenge, expected.challenge);
+}
+
 /** Issues only a new pending challenge. The caller must recheck current owner
  * and slot inside its transaction; this proposal never verifies or admits a VM. */
 export function planBrowserOnlyInitialProofChallenge(
@@ -119,23 +193,15 @@ export function planBrowserOnlyInitialProofChallenge(
       now < record.commitObservation.observedAtMs) return null;
   const expiry = Math.min(now + BROWSER_ONLY_PROOF_MAX_AGE_SECONDS * 1000, latestExpiry, Date.parse(record.grant.expiresAt));
   if (!positiveInteger(expiry) || Math.floor(expiry / 1000) <= Math.floor(now / 1000)) return null;
-  const { ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision } = record.binding;
-  const { keyVersion, keyFingerprint } = record.pin;
-  const scope = { version: 2 as const, state: "pending-proof" as const, enrollmentOperationId: record.operationId,
-    ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision, keyVersion, keyFingerprint };
   let connectionGeneration = 1;
   if (previous !== undefined) {
-    if (previous === null || typeof previous !== "object") return null;
-    const prior = previous as BrowserOnlyInitialProofChallenge;
-    if (!sameExact(prior, { ...scope, attemptId: prior.attemptId, browserEpoch: prior.browserEpoch,
-      connectionGeneration: prior.connectionGeneration, issuedAtMs: prior.issuedAtMs, expiresAtMs: prior.expiresAtMs }) ||
-        typeof prior.attemptId !== "string" || !prior.attemptId.startsWith("bca_") || !uuid.test(prior.attemptId.slice(4)) ||
-        typeof prior.browserEpoch !== "string" || !uuid.test(prior.browserEpoch) ||
-        !positiveInteger(prior.connectionGeneration) || prior.connectionGeneration >= Number.MAX_SAFE_INTEGER ||
-        !positiveInteger(prior.issuedAtMs) || !positiveInteger(prior.expiresAtMs) || prior.issuedAtMs >= prior.expiresAtMs ||
-        prior.expiresAtMs - prior.issuedAtMs > BROWSER_ONLY_PROOF_MAX_AGE_SECONDS * 1000 || now < prior.expiresAtMs) return null;
+    const prior = readBrowserOnlyInitialProofChallenge(previous, record);
+    if (!prior || prior.connectionGeneration >= Number.MAX_SAFE_INTEGER || now < prior.expiresAtMs) return null;
     connectionGeneration = prior.connectionGeneration + 1;
   }
-  return { ...scope, attemptId: `bca_${crypto.randomUUID()}`, browserEpoch: crypto.randomUUID(),
-    connectionGeneration, issuedAtMs: now, expiresAtMs: expiry };
+  const attemptUuid = crypto.randomUUID();
+  const nonceUuid = crypto.randomUUID();
+  if (nonceUuid === attemptUuid) return null;
+  return { ...initialProofBinding(record), attemptId: `bca_${attemptUuid}`, nonce: `bcn_${nonceUuid}`,
+    browserEpoch: crypto.randomUUID(), connectionGeneration, issuedAtMs: now, expiresAtMs: expiry };
 }
