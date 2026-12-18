@@ -748,7 +748,7 @@ export class LocalAgent {
   }
 
   /** tooling/release/edge-catalog-rollout.json of MAIN, read for mcp_update. */
-  async readEdgeCatalogRollout(sha: string): Promise<{ origin: string; previousRevision: string; targetRevision: string; targetToolCount: number }> {
+  async readEdgeCatalogRollout(sha: string): Promise<{ origin: string; previousRevision: string; targetRevision: string; targetToolCount: number; mode?: "catalog" | "code-only" }> {
     const client = await this.getGitHubWorkflowApiClient() as Partial<Pick<GitHubHttpClient, "readRepositoryResource">>;
     if (!client.readRepositoryResource) throw new AppError("CAPABILITY_UNSUPPORTED", "Repository contents unavailable.");
     const file = await client.readRepositoryResource(MCP_UPDATE_OWNER, MCP_UPDATE_REPOSITORY,
@@ -768,7 +768,8 @@ export class LocalAgent {
       throw new AppError("INTERNAL_ERROR", "edge-catalog-rollout.json has an invalid contract transition or mode.");
     }
     return { origin: rollout.origin, previousRevision: rollout.previousRevision,
-      targetRevision: rollout.targetRevision, targetToolCount: rollout.targetToolCount };
+      targetRevision: rollout.targetRevision, targetToolCount: rollout.targetToolCount,
+      ...(rollout.mode === "catalog" || rollout.mode === "code-only" ? { mode: rollout.mode } : {}) };
   }
 
   async prepareRelease(

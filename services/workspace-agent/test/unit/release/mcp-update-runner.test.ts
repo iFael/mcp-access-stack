@@ -217,6 +217,105 @@ describe("the autonomous MCP update on the execution node", () => {
     expect(env.progress.at(-1)!.steps[2]!.detail).toBeUndefined();
   });
 
+  it("publishes an Oracle-only release with pinned CI, without any Windows operations", async () => {
+    const seen: string[] = [];
+    const env = world({ tagCommit: async (tag) => {
+      seen.push(tag);
+      return tag === "v1.1.0-oracle.9" ? "b".repeat(40) : null;
+    } });
+    env.state.active = "1.1.0-oracle.8";
+    const updates = runner(env.port);
+    const done = await updates.settled((await updates.start({ mainSha: MAIN, planId: PLAN })).updateId);
+    expect(done).toMatchObject({ status: "succeeded", step: "oracle_verify",
+      data: { tag: "v1.1.0-oracle.10", oracleCiRunId: 4242 },
+      skipped: ["companion_release", "windows_prepare", "windows_promote"] });
+    expect(seen).toEqual(["v1.1.0-oracle.8", "v1.1.0-oracle.9", "v1.1.0-oracle.10"]);
+    expect(env.calls).toEqual([
+      "dispatch edge-cas-candidate-stage.yml", "dispatch edge-catalog-activate.yml",
+      "dispatch release-tag-bootstrap.yml", "dispatch oracle-linux-only-distribution.yml",
+      "prepare v1.1.0-oracle.10", "promote 1.1.0-oracle.10",
+    ]);
+    expect(env.dispatched[3]).toMatchObject({ tag: "v1.1.0-oracle.10", ciRunId: 4242,
+      expectedMainSha: MAIN, bootstrapOperationId: done.data.bootstrap!.operationId });
+    expect(env.requests).toHaveLength(0);
+    expect(env.progress.at(-1)!.steps.slice(-3).every(step => step.state === "skipped")).toBe(true);
+  });
+
+  it("fails closed before dispatch if Oracle's source CI is missing or MAIN is already active", async () => {
+    for (const overrides of [{ ciRun: async () => null }, { tagCommit: async () => MAIN }]) {
+      const env = world(overrides);
+      env.state.active = "1.1.0-oracle.8";
+      const updates = runner(env.port);
+      const done = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+      expect(done.status).toBe("failed");
+      expect(done.step).toBe("precheck");
+      expect(env.dispatched).toHaveLength(0);
+    }
+  });
+
+  it("executes a code-only Edge rollout without a candidate or reload prompt", async () => {
+    const env = world({ rolloutTarget: async () => ({ origin: "https://edge.example", mode: "code-only",
+      previousRevision: NEW, targetRevision: NEW, targetToolCount: 120 }) });
+    env.state.active = "1.1.0-oracle.8";
+    env.edge.active = NEW;
+    env.edge.toolCount = 120;
+    const dispatch = env.port.dispatch;
+    env.port.dispatch = async call => {
+      const result = await dispatch(call);
+      if (call.workflow === "edge-catalog-activate.yml") env.edge.candidate = null;
+      return result;
+    };
+    const updates = runner(env.port);
+    const done = await updates.settled((await updates.start({ mainSha: MAIN, planId: PLAN })).updateId);
+    expect(done.status).toBe("succeeded");
+    expect(env.dispatched.slice(0, 2).map(call => call.workflow)).toEqual(["edge-cas-candidate-stage.yml", "edge-catalog-activate.yml"]);
+    expect(env.progress.at(-1)!.steps[2]!.detail).toBeUndefined();
+    expect(env.requests).toHaveLength(0);
+  });
+
+  it("keeps Oracle topology and pinned CI when resuming a failed prepare", async () => {
+    const env = world();
+    env.state.active = "1.1.0-oracle.8";
+    const prepare = env.port.prepare;
+    let attempts = 0;
+    env.port.prepare = async (...args) => ++attempts === 1
+      ? { status: "started", taskId: "failed" } : prepare(...args);
+    env.port.task = async taskId => taskId === "failed" ? "failed" : "succeeded";
+    const updates = runner(env.port);
+    const failed = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(failed).toMatchObject({ status: "failed", step: "oracle_prepare",
+      data: { activeBefore: "1.1.0-oracle.8", oracleCiRunId: 4242 } });
+    env.port.ciRun = async () => { throw new Error("CI must not be reselected"); };
+    const restarted = runner(env.port);
+    await restarted.resume(failed.updateId);
+    const done = await restarted.settled(failed.updateId);
+    expect(done.status).toBe("succeeded");
+    expect(done.data.release).toEqual(failed.data.release);
+    expect(env.dispatched.filter(call => call.workflow === "oracle-linux-only-distribution.yml")).toHaveLength(1);
+    expect(env.requests).toHaveLength(0);
+  });
+
+  it("never invokes candidate recovery for a failed code-only Edge activation", async () => {
+    const env = world({ rolloutTarget: async () => ({ origin: "https://edge.example", mode: "code-only",
+      previousRevision: NEW, targetRevision: NEW, targetToolCount: 120 }),
+      canRecoverEdgeActivation: async () => { throw new Error("must not attempt candidate recovery"); } });
+    env.state.active = "1.1.0-oracle.8";
+    env.edge.active = NEW;
+    env.edge.toolCount = 120;
+    const reconcile = env.port.reconcile;
+    env.port.reconcile = async call => call.workflow === "edge-catalog-activate.yml"
+      ? { status: "observed", runId: 8, state: "completed", conclusion: "failure" } : reconcile(call);
+    const updates = runner(env.port);
+    const failed = await updates.settled((await updates.start({ mainSha: MAIN })).updateId);
+    expect(failed).toMatchObject({ status: "failed", step: "edge_activate",
+      error: { code: "EDGE_ACTIVATION_RECONCILIATION_REQUIRED" } });
+    await updates.resume(failed.updateId);
+    const again = await updates.settled(failed.updateId);
+    expect(again.error?.code).toBe("EDGE_ACTIVATION_RECONCILIATION_REQUIRED");
+    expect(env.dispatched.map(call => call.workflow)).toEqual(["edge-cas-candidate-stage.yml", "edge-catalog-activate.yml"]);
+    expect(again.data.activate).toEqual(failed.data.activate);
+  });
+
   it("skips an occupied connector tag without rewriting the existing GitHub ref", async () => {
     const seen: string[] = [];
     const env = world({ tagCommit: async (tag) => {
@@ -262,6 +361,7 @@ describe("the autonomous MCP update on the execution node", () => {
     const cases: Array<[Partial<McpUpdatePort>, string]> = [
       [{ mainHead: async () => "b".repeat(40) }, "MAIN_MOVED"],
       [{ checks: async () => "failed" }, "CI_FAILED"],
+      [{ releaseState: async () => ({ active: "1.1.0-unknown.8", candidate: null }) }, "UNEXPECTED_ACTIVE_RELEASE"],
       [{ releaseState: async () => ({ active: "1.1.0-beta.102-connector.1", candidate: "1.1.0-beta.103-connector.1" }) }, "CANDIDATE_PENDING"],
       [{ health: async () => ({ activeContractRevision: "2".repeat(64), candidateContractRevision: null, toolCount: 119, connectorInstanceId: "x" }) },
         "EDGE_CONTRACT_MISMATCH"],
