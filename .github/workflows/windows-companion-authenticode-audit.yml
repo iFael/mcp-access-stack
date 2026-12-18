@@ -1,0 +1,161 @@
+name: Windows Companion static Authenticode audit
+
+on:
+  push:
+    branches: [chore/windows-companion-authenticode-audit]
+    paths: [.github/workflows/windows-companion-authenticode-audit.yml]
+
+permissions: {}
+
+jobs:
+  inspect:
+    if: github.repository == 'iFael/mcp-access-stack' && github.ref == 'refs/heads/chore/windows-companion-authenticode-audit' && github.run_attempt == '1'
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Inspect exact published executable metadata without execution
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $release = '1.1.0-companion.48867094483'
+          $asset = "v${release}-windows-x64.zip"
+          $zipSha256 = 'a31cd40eb8a129d484cf64dd5ddca9248c778aa5ff490ca1dde095ed18ea53a8'
+          $spec = @(
+            @{ Entry = 'native/McpEdgeHost.exe'; File = 'McpEdgeHost.exe'; Bytes = 26112; SHA = 'b57a97879439d52e53c2f2c13724f6b38924c89a53b88c09f41ea23a0be664b3' }
+            @{ Entry = 'compat/McpNodeHostLauncher.exe'; File = 'McpNodeHostLauncher.exe'; Bytes = 18944; SHA = 'bd61914329b0f3bb7469932cf13ba787daa016508f9d519dcd66a164b5f38447' }
+            @{ Entry = 'compat/McpCredentialBroker.exe'; File = 'McpCredentialBroker.exe'; Bytes = 21504; SHA = 'b3fd7940d2c13d2d0fe113b0cb161a93b47276e82af7a6095733cce0b1b761ca' }
+            @{ Entry = 'native/McpElevationBroker.exe'; File = 'McpElevationBroker.exe'; Bytes = 15872; SHA = '008ca598af97441a08f9d22f4123e038d0ed07dcbd30bd8cc9a23faa98cb2486' }
+          )
+          function Copy-PublishedReleaseZip([uri]$uri, [string]$outPath, [long]$expectedBytes) {
+            $handler = [Net.Http.SocketsHttpHandler]::new()
+            $handler.AllowAutoRedirect = $false
+            $handler.UseCookies = $false
+            $handler.MaxResponseDrainSize = 0
+            $handler.AutomaticDecompression = [Net.DecompressionMethods]::None
+            $client = [Net.Http.HttpClient]::new($handler)
+            $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(150))
+            try {
+              for ($hop = 0; $hop -le 2; $hop++) {
+                if ($uri.Scheme -cne 'https' -or -not $uri.IsDefaultPort -or $uri.UserInfo -or $uri.Fragment -or
+                    $uri.IdnHost -cnotin @('github.com', 'release-assets.githubusercontent.com')) {
+                  throw 'Unapproved release-download redirect.'
+                }
+                $response = $client.GetAsync($uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token).GetAwaiter().GetResult()
+                try {
+                  $status = [int]$response.StatusCode
+                  if ($status -in @(301, 302, 303, 307, 308)) {
+                    if ($hop -eq 2) { throw 'Release download redirect limit reached.' }
+                    $location = @($response.Headers.GetValues('Location'))
+                    if ($location.Count -ne 1) { throw 'Ambiguous release-download redirect.' }
+                    $uri = [uri]::new($uri, $location[0])
+                    continue
+                  }
+                  if ($status -ne 200 -or $response.Content.Headers.ContentLength -ne $expectedBytes -or
+                      $response.Content.Headers.ContentEncoding.Count -ne 0) {
+                    throw 'Unexpected published ZIP response.'
+                  }
+                  $stream = $response.Content.ReadAsStreamAsync($deadline.Token).GetAwaiter().GetResult()
+                  $file = [IO.File]::Open($outPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                  try {
+                    $buffer = [byte[]]::new(65536)
+                    $remaining = $expectedBytes
+                    while ($remaining -gt 0) {
+                      $limit = [int][Math]::Min([long]$buffer.Length, $remaining)
+                      $read = $stream.ReadAsync($buffer, 0, $limit, $deadline.Token).GetAwaiter().GetResult()
+                      if ($read -le 0 -or $read -gt $limit) { throw 'Invalid published ZIP body length.' }
+                      $file.Write($buffer, 0, $read)
+                      $remaining -= $read
+                    }
+                  }
+                  finally { $file.Dispose() }
+                  return
+                }
+                finally { $response.Dispose() }
+              }
+            }
+            catch {
+              # Do not propagate a signed CDN Location or request URI to the job log.
+              throw 'Published ZIP transfer rejected or incomplete (HTTPS origin, redirect, status, length or deadline).'
+            }
+            finally {
+              $deadline.Dispose()
+              $client.Dispose()
+            }
+          }
+          $scratch = Join-Path $env:RUNNER_TEMP ('companion-authenticode-' + [guid]::NewGuid().ToString('N'))
+          $archive = $null
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          try {
+            $zipPath = Join-Path $scratch $asset
+            Copy-PublishedReleaseZip "https://github.com/iFael/mcp-access-stack/releases/download/v$release/$asset" $zipPath 112908872
+            if ((Get-Item -LiteralPath $zipPath).Length -ne 112908872) {
+              throw 'Unexpected published ZIP length; no entries read.'
+            }
+            $actualZipSha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualZipSha256 -cne $zipSha256) {
+              throw 'Published ZIP SHA-256 mismatch; no entries read.'
+            }
+            Write-Output "MCP_AUTHENTICODE_INPUT $asset $actualZipSha256"
+            $archive = [IO.Compression.ZipFile]::OpenRead($zipPath)
+            $records = foreach ($item in $spec) {
+              $entryName = "releases/$release/$($item.Entry)"
+              $entries = @($archive.Entries | Where-Object {
+                [string]::Equals($_.FullName.Replace('\', '/'), $entryName, [StringComparison]::OrdinalIgnoreCase)
+              })
+              if ($entries.Count -ne 1 -or
+                  -not [string]::Equals($entries[0].FullName.Replace('\', '/'), $entryName, [StringComparison]::Ordinal) -or
+                  $entries[0].Length -ne $item.Bytes -or $entries[0].Length -le 0 -or $entries[0].Length -gt 1MB) {
+                throw "Missing, ambiguous, or out-of-bounds allowlisted entry: $entryName"
+              }
+              # Never use an archive path as an output path or execute a package file.
+              $destination = Join-Path $scratch $item.File
+              $entryStream = $entries[0].Open()
+              try {
+                $extracted = [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try {
+                  $buffer = [byte[]]::new(65536)
+                  $remaining = $entries[0].Length
+                  while ($remaining -gt 0) {
+                    $limit = [int][Math]::Min([long]$buffer.Length, $remaining)
+                    $read = $entryStream.Read($buffer, 0, $limit)
+                    if ($read -le 0 -or $read -gt $limit) { throw "Truncated allowlisted entry: $entryName" }
+                    $extracted.Write($buffer, 0, $read)
+                    $remaining -= $read
+                  }
+                  if ($entryStream.ReadByte() -ne -1) { throw "Oversized allowlisted entry: $entryName" }
+                }
+                finally { $extracted.Dispose() }
+              }
+              finally { $entryStream.Dispose() }
+              $observedBytes = (Get-Item -LiteralPath $destination).Length
+              if ($observedBytes -ne $entries[0].Length) {
+                throw "Uncompressed entry length mismatch: $entryName"
+              }
+              $observedSha256 = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+              $matchesBuild = ($observedSha256 -ceq $item.SHA -and $observedBytes -eq $item.Bytes)
+              if (-not $matchesBuild) { throw "Published executable does not match its build record: $entryName" }
+              $signature = Get-AuthenticodeSignature -LiteralPath $destination
+              $signer = $signature.SignerCertificate
+              $timestampSigner = $signature.TimeStamperCertificate
+              [ordered]@{
+                archiveEntry = $entryName
+                bytes = $observedBytes
+                sha256 = $observedSha256
+                matchesBuildInventory = $matchesBuild
+                status = [string]$signature.Status
+                signatureType = [string]$signature.SignatureType
+                publisherSubject = if ($null -ne $signer) { $signer.Subject } else { $null }
+                signerThumbprint = if ($null -ne $signer) { $signer.Thumbprint } else { $null }
+                timestampSignerSubject = if ($null -ne $timestampSigner) { $timestampSigner.Subject } else { $null }
+                timestampSignerThumbprint = if ($null -ne $timestampSigner) { $timestampSigner.Thumbprint } else { $null }
+              }
+            }
+            foreach ($record in $records) {
+              Write-Output ('MCP_AUTHENTICODE_RESULT ' + ($record | ConvertTo-Json -Compress))
+            }
+          }
+          finally {
+            if ($null -ne $archive) { $archive.Dispose() }
+            Remove-Item -LiteralPath $scratch -Recurse -Force
+          }
