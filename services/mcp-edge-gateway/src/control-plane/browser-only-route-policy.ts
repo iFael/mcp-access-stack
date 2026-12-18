@@ -1,40 +1,51 @@
+import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
 import {
   selectBrowserExecutionRoute,
   type BrowserRemoteRuntime,
   type BrowserRouteDecision,
   type BrowserRuntimeAffinity,
-} from "../src/control-plane/browser-routing.js";
+} from "./browser-routing.js";
 
-// Synthetic enrollment boundary. The principal, registry and affinity stand in
-// for trusted server observations; only operation and runtimeId are requests.
-// This fixture is not imported by the Worker and cannot register any runtime.
-export type BrowserOnlyProbe = {
-  readonly operation: string;
-  readonly runtimeId?: string;
-  readonly principal: { readonly userId: string; readonly ownerScope: string };
-  readonly registry: readonly BrowserOnlyFixtureEntry[];
-  readonly affinity?: BrowserRuntimeAffinity & { readonly ownerId: string };
-};
-
-type BrowserOnlyFixtureEntry = BrowserRemoteRuntime & {
+type BrowserOnlyRegistration = Readonly<BrowserRemoteRuntime> & {
   readonly ownerId: string;
   readonly routeClass: "primary" | "browser-only";
+};
+
+export type BrowserOnlyTrustedContext = {
+  readonly principal: Readonly<Pick<AuthenticatedEdgePrincipal, "userId" | "ownerScope">>;
+  readonly registry: readonly BrowserOnlyRegistration[];
+  readonly affinity?: Readonly<BrowserRuntimeAffinity> & { readonly ownerId: string };
+};
+
+export type BrowserOnlyRouteRequest = {
+  readonly operation: string;
+  readonly runtimeId?: string;
 };
 
 type BrowserOnlyDecision =
   | Extract<BrowserRouteDecision, { kind: "error" }>
   | { kind: "browser-only"; runtimeId: string };
 
-export function selectFixtureBrowserOnlyRuntime(input: BrowserOnlyProbe): BrowserOnlyDecision {
-  const { affinity, operation, principal, registry, runtimeId } = input;
+/**
+ * Isolated selection for an explicitly addressed browser-only runtime.
+ * Context must come from the server's authenticated principal, registry and
+ * tab binding, not request parameters. This policy does not do authentication,
+ * admission, dispatch, or default route selection.
+ */
+export function selectRegisteredBrowserOnlyRuntime(
+  context: BrowserOnlyTrustedContext,
+  request: BrowserOnlyRouteRequest,
+): BrowserOnlyDecision {
+  const { affinity, principal, registry } = context;
+  const { operation, runtimeId } = request;
+
   if (operation !== "browser_tabs" && operation !== "browser_snapshot") {
-    return { kind: "error", code: "CAPABILITY_UNSUPPORTED", message: "The fixture permits only browser reads." };
+    return { kind: "error", code: "CAPABILITY_UNSUPPORTED", message: "This runtime permits only browser reads." };
   }
+
   if (principal.ownerScope !== "owner" || !principal.userId ||
       (affinity !== undefined && affinity.ownerId !== principal.userId) ||
-      (operation === "browser_snapshot" && affinity === undefined)) {
-    return unavailable();
-  }
+      (operation === "browser_snapshot" && affinity === undefined)) return unavailable();
 
   const selectedId = affinity?.runtimeId ?? runtimeId;
   if (selectedId === undefined) return unavailable();
