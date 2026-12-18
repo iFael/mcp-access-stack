@@ -71,6 +71,21 @@ type BrowserOnlyRegistration = Readonly<{
   revokedAt?: string;
 }>;
 
+type ActiveBrowserOnlyPin = Readonly<{
+  version: 1;
+  registrationId: string;
+  ownerUserId: string;
+  purpose: "browser-only";
+  keyFingerprint: string;
+  keyVersion: number;
+  audience: string;
+  expiresAt: string;
+}>;
+
+const ACTIVE_BROWSER_ONLY_PIN_FIELDS = new Set<string>([
+  "version", "registrationId", "ownerUserId", "purpose", "keyFingerprint", "keyVersion", "audience", "expiresAt",
+]);
+
 type BrowserOnlyChallengeBinding = Readonly<{
   attemptId: string;
   ownerUserId: string;
@@ -768,6 +783,21 @@ export class EdgeAccountStore {
     });
   }
 
+  /** Read-only metadata of an existing pin. It is not key custody or host authentication. */
+  async resolveActiveBrowserOnlyPin(
+    principal: BrowserOnlyRegistrationPrincipal,
+    registrationId: string,
+  ): Promise<ActiveBrowserOnlyPin | null> {
+    return this.withOwnedBrowserOnlyRegistration<ActiveBrowserOnlyPin | null>(
+      principal, registrationId, null, async (storage, _key, registration) => {
+        if (registration.revokedAt !== undefined) return null;
+        const pin = readBrowserOnlyPin(await storage.get<unknown>(browserOnlyPinKey(registration.id)), registration);
+        const now = new Date().toISOString();
+        return pin && registration.expiresAt > now && pin.expiresAt > now ? pin : null;
+      },
+    );
+  }
+
   /**
    * Consumes an already recorded attempt after managed verification. The
    * server owns the binding and time window; no credential, issuance path,
@@ -793,11 +823,14 @@ export class EdgeAccountStore {
         const key = `account:browser-only-challenge:v1:${observed.attemptId}`;
         const pending = readPendingBrowserOnlyChallenge(await storage.get<unknown>(key), observed);
         if (!pending) return null;
+        const pin = readBrowserOnlyPin(await storage.get<unknown>(browserOnlyPinKey(registration.id)), registration);
+        if (!pin || pin.keyFingerprint !== observed.keyFingerprint || pin.keyVersion !== observed.keyVersion ||
+            pin.audience !== observed.audience) return null;
         const now = new Date().toISOString();
-        const deadline = pending.expiresAt < registration.expiresAt ? pending.expiresAt : registration.expiresAt;
+        const deadline = [pending.expiresAt, registration.expiresAt, pin.expiresAt].reduce((a, b) => a < b ? a : b);
         if (pending.issuedAt > now || deadline <= now) return null;
-        // Reading the active grant and marking the same pending attempt happen
-        // in this one transaction. No external work occurs in the callback.
+        // Grant, pending challenge and current pin are checked in the same
+        // transaction as the one-use marker. No external work occurs here.
         await storage.put(key, { ...pending, consumedAt: now });
         return deadline;
       },
@@ -1283,6 +1316,26 @@ function readBrowserOnlyRegistration(
   return isCanonicalRegistrationDate(value.revokedAt) && value.revokedAt < record.expiresAt
     ? { ...record, revokedAt: value.revokedAt }
     : null;
+}
+
+function browserOnlyPinKey(registrationId: string): string {
+  return `account:browser-only-pin:v1:${registrationId}`;
+}
+
+function readBrowserOnlyPin(value: unknown, registration: BrowserOnlyRegistration): ActiveBrowserOnlyPin | null {
+  if (!isRecord(value) || value.version !== 1 || value.registrationId !== registration.id ||
+      value.ownerUserId !== registration.ownerUserId || value.purpose !== "browser-only" ||
+      Object.hasOwn(value, "revokedAt") ||
+      Object.keys(value).some(key => !ACTIVE_BROWSER_ONLY_PIN_FIELDS.has(key)) ||
+      typeof value.keyFingerprint !== "string" || value.keyFingerprint.length !== 64 ||
+      !/^[0-9a-f]{64}$/u.test(value.keyFingerprint) ||
+      typeof value.keyVersion !== "number" || !Number.isSafeInteger(value.keyVersion) || value.keyVersion <= 0 ||
+      typeof value.audience !== "string" || !value.audience || value.audience.length > 512 ||
+      !isCanonicalRegistrationDate(value.expiresAt)) return null;
+  return {
+    version: 1, registrationId: registration.id, ownerUserId: registration.ownerUserId, purpose: "browser-only",
+    keyFingerprint: value.keyFingerprint, keyVersion: value.keyVersion, audience: value.audience, expiresAt: value.expiresAt,
+  };
 }
 
 function readPendingBrowserOnlyChallenge(

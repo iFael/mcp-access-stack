@@ -161,15 +161,20 @@ function fixtureHostProof(ownerId: string) {
 
 const fixtureAttemptId = "bca_d8c9fcc1-c29f-4a39-9a80-038a028a3db5";
 const fixtureChallengeKey = `account:browser-only-challenge:v1:${fixtureAttemptId}`;
+const fixturePinKey = `account:browser-only-pin:v1:${browserRegistrationId}`;
 
 async function browserChallengeFixture() {
   const fixture = await registrationFixture();
   expect(typeof fixture.accounts.consumeVerifiedBrowserOnlyChallenge).toBe("function");
   // This object stands for normalized, independently verified claims. It is
   // deliberately not an HTTP signature, a key, or an enrollment operation.
+  // Hash the public SPKI in RFC 9421 B.1.4; only the fingerprint is stored.
+  const publicSpki = Uint8Array.from(atob("MCowBQYDK2VwAyEAJrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs="), byte => byte.charCodeAt(0));
+  const keyFingerprint = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", publicSpki)),
+    byte => byte.toString(16).padStart(2, "0")).join("");
   const attested = Object.freeze({
     state: "verified", attemptId: fixtureAttemptId, ownerUserId: fixture.principal.userId,
-    registrationId: browserRegistrationId, keyFingerprint: "a".repeat(64), keyVersion: 1,
+    registrationId: browserRegistrationId, keyFingerprint, keyVersion: 1,
     audience: "https://edge.example/connector", purpose: "browser-only",
     runtimeId: guardRuntime, browserEpoch: guardEpoch, connectionGeneration: 1,
   } as const);
@@ -177,9 +182,87 @@ async function browserChallengeFixture() {
   const challenge = {
     version: 1, ...binding, issuedAt: "2025-01-01T00:00:00.000Z", expiresAt: farFuture,
   };
+  const pin = {
+    version: 1, registrationId: challenge.registrationId, ownerUserId: challenge.ownerUserId, purpose: challenge.purpose,
+    keyFingerprint: challenge.keyFingerprint, keyVersion: challenge.keyVersion, audience: challenge.audience,
+    expiresAt: farFuture,
+  };
   await fixture.storage.put(fixtureChallengeKey, challenge);
-  return { ...fixture, attested, challenge };
+  await fixture.storage.put(fixturePinKey, pin);
+  return { ...fixture, attested, challenge, pin };
 }
+
+describe("Browser-only pin registry (read-only metadata, no enrollment)", () => {
+  it("looks up the exact active pin of the authenticated owner and denies unproven state", async () => {
+    const { accounts, principal, storage, pin } = await browserChallengeFixture();
+    expect(typeof accounts.resolveActiveBrowserOnlyPin).toBe("function");
+    await expect(accounts.resolveActiveBrowserOnlyPin(principal, browserRegistrationId)).resolves.toEqual(pin);
+    await expect(accounts.resolveActiveBrowserOnlyPin({ ...principal, ownerScope: "viewer" }, browserRegistrationId)).resolves.toBeNull();
+    await expect(accounts.resolveActiveBrowserOnlyPin(principal, otherBrowserRegistrationId)).resolves.toBeNull();
+    for (const invalid of [
+      { ...pin, version: 2 },
+      { ...pin, ownerUserId: "another-owner" },
+      { ...pin, purpose: "primary" },
+      { ...pin, keyVersion: 0 },
+      { ...pin, keyFingerprint: "not-sha256" },
+      { ...pin, audience: "" },
+      { ...pin, expiresAt: "2000-01-01T00:00:00.000Z" },
+      { ...pin, revokedAt: "2025-06-01T00:00:00.000Z" },
+      { ...pin, unrecognized: true },
+    ]) {
+      await storage.put(fixturePinKey, invalid);
+      await expect(accounts.resolveActiveBrowserOnlyPin(principal, browserRegistrationId)).resolves.toBeNull();
+      expect(await storage.get(fixturePinKey)).toEqual(invalid);
+    }
+  });
+
+  it("does not consume an otherwise authorized attempt if the matching pin is missing, expired, revoked, or bound to another audience", async () => {
+    const { accounts, principal, storage, attested, challenge, pin } = await browserChallengeFixture();
+    await storage.delete(fixturePinKey);
+    await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(false);
+    for (const mismatch of [
+      { ...pin, audience: "https://different.example/connector" },
+      { ...pin, expiresAt: "2000-01-01T00:00:00.000Z" },
+      { ...pin, revokedAt: "2025-06-01T00:00:00.000Z" },
+    ]) {
+      await storage.put(fixturePinKey, mismatch);
+      await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(false);
+    }
+    expect(await storage.get(fixtureChallengeKey)).toEqual(challenge);
+    expect(storage.committedWrites).toBe(0);
+    await storage.put(fixturePinKey, pin);
+    await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(true);
+  });
+
+  it("denies an old proof if a trusted test pin version changes before the consume transaction", async () => {
+    const { accounts, principal, storage, attested, challenge, pin } = await browserChallengeFixture();
+    // Replace the persisted fixture, not calling an enrollment or rotation API.
+    const replacement = { ...pin, keyVersion: 2, keyFingerprint: "b".repeat(64) };
+    const replacing = storage.transaction(tx => tx.put(fixturePinKey, replacement));
+    const consuming = new EdgeAccountStore(storage).consumeVerifiedBrowserOnlyChallenge(principal, attested);
+    await replacing;
+    await expect(consuming).resolves.toBe(false);
+    expect(await storage.get(fixturePinKey)).toEqual(replacement);
+    expect(await storage.get(fixtureChallengeKey)).toEqual(challenge);
+    expect(storage.committedWrites).toBe(1); // Only the fixture replacement.
+  });
+
+  it("does not report usable consumption if the pin alone expires while a successful commit finishes", async () => {
+    const now = "2030-01-01T00:00:00.000Z";
+    const expiresAt = "2030-01-01T00:00:01.000Z";
+    jest.useFakeTimers({ now: new Date(now) });
+    try {
+      const { accounts, principal, storage, attested, challenge, pin } = await browserChallengeFixture();
+      await storage.put(fixturePinKey, { ...pin, expiresAt });
+      storage.beforeCommit = () => jest.setSystemTime(new Date(expiresAt));
+      await expect(accounts.consumeVerifiedBrowserOnlyChallenge(principal, attested)).resolves.toBe(false);
+      expect(storage.committedWrites).toBe(1);
+      expect(await storage.get(fixtureChallengeKey)).toEqual({ ...challenge, consumedAt: now });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
 
 describe("Browser-only challenge consumption (transaction contract, no dispatch)", () => {
   it("consumes a matching active challenge exactly once, even in a new store instance", async () => {
@@ -320,7 +403,7 @@ describe("Fixed RFC 9421 fixture: signed server challenge before offline consump
   }
 
   async function signedChallengeFixture() {
-    const { accounts, storage, principal, attested, challenge } = await browserChallengeFixture();
+    const { accounts, storage, principal, attested, challenge, pin } = await browserChallengeFixture();
     const keys = await crypto.subtle.generateKey(algorithm, false, ["sign", "verify"]);
     if (!("privateKey" in keys) || keys.privateKey.extractable) throw new Error("Expected a nonextractable in-process fixture key");
     // Only public SPKI bytes are exported. The signing key stays in this test
@@ -336,6 +419,7 @@ describe("Fixed RFC 9421 fixture: signed server challenge before offline consump
       issuedAt: new Date(created * 1000).toISOString(), expiresAt: new Date(expires * 1000).toISOString(),
     });
     await storage.put(fixtureChallengeKey, expected);
+    await storage.put(fixturePinKey, { ...pin, keyFingerprint, audience: expected.audience });
     const body = JSON.stringify({ ...expected, subject: `user:${principal.userId}` });
     const expectedMessage = Object.freeze({
       method: "POST", uri: expected.audience, body, digest: await contentDigest(body),
