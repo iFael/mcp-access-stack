@@ -74,6 +74,142 @@ function toolCall(
   };
 }
 
+describe("browser-only selection with the existing in-memory relay", () => {
+  const PRIMARY = "rt_11111111-1111-4111-8111-111111111111";
+  const AUXILIARY = "rt_22222222-2222-4222-8222-222222222222";
+  const EPOCH = "11111111-1111-4111-8111-111111111112";
+  const PRIOR_EPOCH = "11111111-1111-4111-8111-111111111113";
+  const UNUSED_REPLY_ID = "11111111-1111-4111-8111-111111111114";
+  const PROTOCOL = 3 as const;
+  const principal = {
+    subject: "user:fixture",
+    userId: "fixture-owner",
+    ownerScope: "owner",
+    scopes: ["workspaces:read"],
+  };
+  const primaryRegistration = {
+    runtimeId: PRIMARY, browserEpoch: EPOCH, online: true,
+    routeClass: "primary", ownerId: principal.userId,
+  } as const;
+  const auxiliaryRegistration = {
+    runtimeId: AUXILIARY, browserEpoch: EPOCH, online: true,
+    routeClass: "browser-only", ownerId: principal.userId,
+  } as const;
+  type TrustedContext = import("../src/control-plane/browser-only-route-policy.js").BrowserOnlyTrustedContext;
+
+  async function relayFixture() {
+    // This registry, principal and both sockets exist only inside this test.
+    // No socket enrollment, receipt state, listener, external target or wire change.
+    const fakeSocket = () => ({
+      readyState: WebSocket.OPEN,
+      deserializeAttachment: () => ({ role: "connector", protocolVersion: PROTOCOL, ready: true }),
+      send: jest.fn((_frame: string) => undefined),
+      close: jest.fn(),
+    });
+    const primary = fakeSocket();
+    const auxiliary = fakeSocket();
+    const socketByRuntime = new Map<string, ReturnType<typeof fakeSocket>>([
+      [PRIMARY, primary], [AUXILIARY, auxiliary],
+    ]);
+    const session = await createSession(new MemoryStorage(), [primary, auxiliary]);
+    const started: Promise<unknown>[] = [];
+    const relay = session as unknown as {
+      ctx: { waitUntil(task: Promise<unknown>): void };
+      relayAuthenticatedRequestTo(
+        request: Request, body: string, caller: typeof principal,
+        socket: WebSocket, version: typeof PROTOCOL, fallback?: () => Response,
+        timeoutMs?: number,
+      ): Promise<Response>;
+    };
+    relay.ctx.waitUntil = (task) => { started.push(task); };
+    const abort = new AbortController();
+    const { selectRegisteredBrowserOnlyRuntime } = await import("../src/control-plane/browser-only-route-policy.js");
+
+    return {
+      primary, auxiliary,
+      async begin(runtimeId: string | null = AUXILIARY, trusted: Partial<TrustedContext> = {}) {
+        const context: TrustedContext = {
+          principal, registry: [primaryRegistration, auxiliaryRegistration], ...trusted,
+        };
+        const request = { operation: "browser_tabs", ...(runtimeId === null ? {} : { runtimeId }) };
+        const decision = selectRegisteredBrowserOnlyRuntime(context, request);
+        if (decision.kind === "error") return { kind: "denied" as const, code: decision.code };
+        const socket = socketByRuntime.get(decision.runtimeId);
+        if (!socket) return { kind: "denied" as const, code: "RUNTIME_UNAVAILABLE" };
+        const body = JSON.stringify(toolCall("browser_tabs", {}, 41));
+        return {
+          kind: "relaying" as const,
+          response: relay.relayAuthenticatedRequestTo(
+            new Request("https://edge.fixture.test/mcp", { method: "POST", signal: abort.signal }),
+            body, { ...principal, ...context.principal }, socket as unknown as WebSocket, PROTOCOL, undefined, 5000,
+          ),
+        };
+      },
+      reply(socket: ReturnType<typeof fakeSocket>, requestId: string, marker: string) {
+        session.webSocketMessage(socket as unknown as WebSocket, JSON.stringify({
+          type: "http-response", protocolVersion: PROTOCOL, requestId, status: 200,
+          body: JSON.stringify({ jsonrpc: "2.0", id: 41, result: { tabs: [marker] } }),
+        }));
+      },
+      async finish() {
+        abort.abort();
+        await Promise.all(started);
+      },
+    };
+  }
+
+  it("sends one read to the owner-selected socket and resolves only its correlated response", async () => {
+    const fixture = await relayFixture();
+    try {
+      const result = await fixture.begin();
+      expect(result.kind).toBe("relaying");
+      if (result.kind !== "relaying") throw new Error("Missing fixture read route.");
+      expect(fixture.primary.send).not.toHaveBeenCalled();
+      expect(fixture.auxiliary.send).toHaveBeenCalledTimes(1);
+      const frame = JSON.parse(fixture.auxiliary.send.mock.calls[0]![0]) as {
+        requestId: string; type: string; body: string; path: string;
+      };
+      expect(frame).toMatchObject({ type: "http-request", path: "/mcp" });
+      expect(JSON.parse(frame.body)).toEqual(toolCall("browser_tabs", {}, 41));
+      expect(frame.requestId).not.toBe(UNUSED_REPLY_ID);
+
+      // Alternate fixture messages must not complete the read or trigger a send.
+      fixture.reply(fixture.auxiliary, UNUSED_REPLY_ID, "unrelated-fixture-response");
+      fixture.reply(fixture.primary, frame.requestId, "other-fixture-socket");
+      fixture.reply(fixture.auxiliary, frame.requestId, "selected-fixture-socket");
+      fixture.reply(fixture.auxiliary, frame.requestId, "duplicate-fixture-response");
+
+      const response = await result.response;
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toEqual({
+        jsonrpc: "2.0", id: 41, result: { tabs: ["selected-fixture-socket"] },
+      });
+      expect(fixture.primary.send).not.toHaveBeenCalled();
+      expect(fixture.auxiliary.send).toHaveBeenCalledTimes(1);
+    } finally {
+      await fixture.finish();
+    }
+  });
+
+  it.each([
+    ["selection is absent", null, {}, "RUNTIME_UNAVAILABLE"],
+    ["owner is different", AUXILIARY, { principal: { ...principal, userId: "fixture-other-owner" } }, "RUNTIME_UNAVAILABLE"],
+    ["auxiliary is offline", AUXILIARY, { registry: [primaryRegistration, { ...auxiliaryRegistration, online: false }] }, "AGENT_UNAVAILABLE"],
+    ["runtime has no browser capability", AUXILIARY, { registry: [primaryRegistration, { runtimeId: AUXILIARY, online: true, routeClass: "browser-only", ownerId: principal.userId }] }, "BROWSER_WORKER_UNAVAILABLE"],
+    ["browser epoch changed", AUXILIARY, { affinity: { version: 3, ownerId: principal.userId, runtimeId: AUXILIARY, browserEpoch: PRIOR_EPOCH } }, "BROWSER_SESSION_STALE"],
+  ] as const)("sends nothing to either fixture socket when %s", async (_label, runtimeId, trusted, code) => {
+    const fixture = await relayFixture();
+    try {
+      await expect(fixture.begin(runtimeId, trusted)).resolves.toEqual({ kind: "denied", code });
+      expect(fixture.primary.send).not.toHaveBeenCalled();
+      expect(fixture.auxiliary.send).not.toHaveBeenCalled();
+    } finally {
+      await fixture.finish();
+    }
+  });
+});
+
 async function callBrowserRouter(
   session: object,
   body: Record<string, unknown>,
