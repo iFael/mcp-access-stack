@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@jest/globals";
 import { EdgeAccountStore } from "../src/control-plane/account-store.js";
 import { EdgeOwnerOAuth, type OwnerOAuthStorage } from "../src/control-plane/owner-oauth.js";
+import * as browserOnlyRoutePolicy from "../src/control-plane/browser-only-route-policy.js";
 
 class MemoryStorage implements OwnerOAuthStorage {
   readonly data = new Map<string, unknown>();
@@ -141,6 +142,102 @@ describe("Browser-only registration store", () => {
   });
 });
 
+const guardRuntime = "rt_6deb6bd6-aef4-4b01-9906-5f451649363f";
+const guardEpoch = "87b58f5a-2e03-4689-8743-f62cf9b36f87";
+const differentEpoch = "260435ec-c03e-4c63-b870-c26facd7cf82";
+const tabsRequest = { operation: "browser_tabs", runtimeId: guardRuntime } as const;
+
+function prepareBrowserOnlyRoute() {
+  expect(typeof browserOnlyRoutePolicy.prepareRegisteredBrowserOnlyRoute).toBe("function");
+  return browserOnlyRoutePolicy.prepareRegisteredBrowserOnlyRoute;
+}
+
+function fixtureHostProof(ownerId: string) {
+  return { registrationId: browserRegistrationId, ownerId, runtimeId: guardRuntime, browserEpoch: guardEpoch,
+    connectionGeneration: 1, routeClass: "browser-only" } as const;
+}
+
+describe("Browser-only route composition (no dispatch)", () => {
+  it("defaults to denial without a managed host verifier even when a valid record exists", async () => {
+    const prepare = prepareBrowserOnlyRoute();
+    const { accounts, principal } = await registrationFixture();
+    const evidence = fixtureHostProof(principal.userId);
+    await expect(prepare({ accounts, authenticate: async () => ({ ...principal, subject: "fixture-owner", scopes: ["mcp:tools"] }) },
+      { ...tabsRequest, hostProof: evidence } as typeof tabsRequest))
+      .resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+  });
+
+  it("uses only a current stored registration and fresh managed proof at each check", async () => {
+    const prepare = prepareBrowserOnlyRoute();
+    const { accounts, principal } = await registrationFixture();
+    let proofCount = 0;
+    const authorities = {
+      accounts,
+      authenticate: async () => ({ ...principal, subject: "fixture-owner", scopes: ["mcp:tools"] }),
+      verifyHost: async () => { proofCount++; return fixtureHostProof(principal.userId); },
+    };
+    const prepared = await prepare(authorities, tabsRequest);
+    expect(prepared.kind).toBe("prepared");
+    if (prepared.kind !== "prepared") throw new Error("Route not prepared");
+    expect(Object.keys(prepared).sort()).toEqual(["checkBeforeDispatch", "kind"]);
+    await expect(prepared.checkBeforeDispatch()).resolves.toEqual({
+      kind: "browser-only", runtimeId: guardRuntime, browserEpoch: guardEpoch, connectionGeneration: 1,
+    });
+    expect(proofCount).toBe(2);
+    await expect(accounts.revokeBrowserOnlyRegistration(principal, browserRegistrationId)).resolves.toBe(true);
+    await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+    expect(proofCount).toBe(3);
+  });
+
+  it("requires a server-held snapshot affinity and rejects stale epochs or replaced connections", async () => {
+    const prepare = prepareBrowserOnlyRoute();
+    const { accounts, principal } = await registrationFixture();
+    const binding = { ownerId: principal.userId, version: 3, runtimeId: guardRuntime, browserEpoch: guardEpoch } as const;
+    let proof = { ...fixtureHostProof(principal.userId), browserEpoch: guardEpoch as string, connectionGeneration: 1 as number };
+    const authorities = {
+      accounts,
+      authenticate: async () => ({ ...principal, subject: "fixture-owner", scopes: ["mcp:tools"] }),
+      verifyHost: async () => proof,
+    };
+    const request = { operation: "browser_snapshot", runtimeId: guardRuntime, affinity: binding };
+    await expect(prepare(authorities, request)).resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+    const snapshotAuthorities = { ...authorities, readSnapshotAffinity: async () => binding };
+    const prepared = await prepare(snapshotAuthorities, request);
+    expect(prepared.kind).toBe("prepared");
+    if (prepared.kind !== "prepared") throw new Error("Route not prepared");
+    await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "browser-only" });
+    proof = { ...proof, browserEpoch: differentEpoch };
+    await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "error", code: "BROWSER_SESSION_STALE" });
+    proof = { ...proof, browserEpoch: guardEpoch, connectionGeneration: 2 };
+    await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "error", code: "BROWSER_SESSION_STALE" });
+  });
+
+  it("denies unavailable, out-of-scope or inconsistent inputs and does not choose a fallback", async () => {
+    const prepare = prepareBrowserOnlyRoute();
+    const { accounts, principal, storage } = await registrationFixture();
+    let proof = { ...fixtureHostProof(principal.userId), ownerId: principal.userId as string,
+      registrationId: browserRegistrationId as string };
+    const authorities = {
+      accounts,
+      authenticate: async () => ({ ...principal, subject: "fixture-owner", scopes: ["mcp:tools"] }),
+      verifyHost: async () => proof,
+    };
+    for (const operation of ["browser_evaluate", "run_command", "read_file"]) {
+      await expect(prepare(authorities, { ...tabsRequest, operation })).resolves.toMatchObject({ kind: "error", code: "CAPABILITY_UNSUPPORTED" });
+    }
+    await expect(prepare(authorities, { operation: "browser_tabs" })).resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+    proof = { ...proof, ownerId: "some-other-owner" };
+    await expect(prepare(authorities, tabsRequest)).resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+    proof = { ...proof, ownerId: principal.userId, registrationId: otherBrowserRegistrationId };
+    await expect(prepare(authorities, tabsRequest)).resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+    proof = { ...proof, registrationId: browserRegistrationId };
+    const prepared = await prepare(authorities, tabsRequest);
+    if (prepared.kind !== "prepared") throw new Error("Route not prepared");
+    storage.failRead = true;
+    await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+  });
+});
+
 describe("Edge Owner OAuth durable state", () => {
   it("uses one-shot codes, revokes access and never persists raw secrets", async () => {
     const storage = new TransactionalMemoryStorage();
@@ -216,7 +313,39 @@ describe("Edge Owner OAuth durable state", () => {
     await storage.put(browserRegistrationKey, registration);
     await expect(accounts.resolveActiveBrowserOnlyRegistration(authenticated, browserRegistrationId)).resolves.toEqual(registration);
 
-    await oauth.rotateOwnerPassword(secondPassword);
+    const prepare = prepareBrowserOnlyRoute();
+    const authorities = {
+      accounts,
+      authenticate: () => oauth.authenticate(new Request("https://edge.example/mcp", {
+        headers: { authorization: `Bearer ${tokens.access_token}` },
+      })),
+      verifyHost: async () => fixtureHostProof(legacyUser.id),
+    };
+    const prepared = await prepare(authorities, tabsRequest);
+    if (prepared.kind !== "prepared") throw new Error("Authenticated owner did not prepare a route");
+    await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "browser-only" });
+
+    const started = Promise.withResolvers<void>();
+    const continueVerification = Promise.withResolvers<void>();
+    const pending = prepare({
+      ...authorities,
+      verifyHost: async () => {
+        started.resolve();
+        await continueVerification.promise;
+        return fixtureHostProof(legacyUser.id);
+      },
+    }, tabsRequest);
+    try {
+      await expect(Promise.race([
+        started.promise.then(() => "verifying"),
+        pending.then(() => "completed"),
+      ])).resolves.toBe("verifying");
+      await oauth.rotateOwnerPassword(secondPassword);
+    } finally {
+      continueVerification.resolve();
+    }
+    await expect(pending).resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+    await expect(prepared.checkBeforeDispatch()).resolves.toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
     await expect(oauth.authenticate(new Request("https://edge.example/mcp", {
       headers: { authorization: `Bearer ${tokens.access_token}` },
     }))).rejects.toMatchObject({ status: 401, oauthError: "invalid_token" });
