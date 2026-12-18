@@ -37,6 +37,8 @@ export type BrowserLiveViewerDependencies = {
   viewerDeviceAuthorized(userId: string, viewerDeviceId: string): Promise<boolean>;
   // Server-side isolation veto, never authority to view a frame or log in.
   blockLegacyRuntime?(scope: Extract<BrowserViewerScope, { kind: "runtime" }>): Promise<boolean>;
+  // Off unless a trusted composition supplies its own B view authority.
+  browserOnlyFrame?(request: Request, scope: Extract<BrowserViewerScope, { kind: "runtime" }>): Promise<Response>;
   authorizeSource(userId: string, scope: BrowserViewerScope): Promise<boolean>;
   frame(
     request: Request,
@@ -71,9 +73,17 @@ export class BrowserLiveViewer {
     const { scope, isFrame, isControl, pagePath } = parsed;
     const blockLegacyRuntime = this.dependencies.blockLegacyRuntime;
     if (scope.kind === "runtime" && blockLegacyRuntime) {
-      let blocked = true;
-      try { blocked = await blockLegacyRuntime(scope); } catch { /* Unknown is not legacy authority. */ }
-      if (blocked) return withPrivateHeaders(new Response(null, { status: 404 }));
+      const unavailable = () => withPrivateHeaders(new Response(null, { status: 404 }));
+      try {
+        if (await blockLegacyRuntime(scope)) {
+          const frame = this.dependencies.browserOnlyFrame;
+          // Only the first frame on the existing GET route. No login, page,
+          // control or fallback is granted by the legacy isolation veto.
+          if (!frame || !isFrame || isControl || request.method !== "GET" ||
+              (url.search !== "" && url.search !== "?afterSeq=0")) return unavailable();
+          return withPrivateHeaders(await frame(request, scope));
+        }
+      } catch { return unavailable(); }
     }
     const session = await this.readSession(request, scope);
 
