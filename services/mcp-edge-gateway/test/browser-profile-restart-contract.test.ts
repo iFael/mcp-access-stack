@@ -26,10 +26,11 @@ type FixtureOptions = { host?: string; epoch?: string; now?: () => number; store
 type Choice = { kind: "ephemeral" } | { kind: "retained"; profile: string } | { kind: "unavailable" };
 type Invocation = { owner: string; choice: Exclude<Choice, { kind: "unavailable" }>; seed: boolean };
 
-const pools: ScopedBrowserWorkerPool[] = [];
+const activeStateRoots = new Set<string>();
+const poolClosers: Array<() => Promise<void>> = [];
 const roots: string[] = [];
 afterEach(async () => {
-  await Promise.all(pools.splice(0).map((pool) => pool.close()));
+  await Promise.all(poolClosers.splice(0).map((close) => close()));
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -72,9 +73,13 @@ async function fixturePool(root: string, options: FixtureOptions = {}) {
   const invocation = new AsyncLocalStorage<Invocation>();
   let starts = 0;
   let closes = 0;
+  const stateRoot = path.join(root, "ephemeral", host);
+  // create/close remove browser-scopes, so a state root has one live fixture pool.
+  if (activeStateRoots.has(stateRoot)) throw new Error("Overlapping fixture pools for the same state root.");
+  activeStateRoots.add(stateRoot);
   const pool = await ScopedBrowserWorkerPool.create({
     releaseRoot: root,
-    stateRoot: path.join(root, "ephemeral", host),
+    stateRoot,
     startWorker: async ({ stateRoot }) => {
       const serial = ++starts;
       const taskId = "fixture-task-" + serial;
@@ -103,14 +108,19 @@ async function fixturePool(root: string, options: FixtureOptions = {}) {
         async close() { closes += 1; },
       };
     },
+  }).catch((cause: unknown) => {
+    activeStateRoots.delete(stateRoot);
+    throw cause;
   });
-  pools.push(pool);
+  let closing: Promise<void> | undefined;
+  const close = () => (closing ??= pool.close().then(() => { activeStateRoots.delete(stateRoot); }));
+  poolClosers.push(close);
   let tab: { taskId: string; tabId: string } | undefined;
   const opened = new Set<string>();
   return {
     starts: () => starts,
     closes: () => closes,
-    close: () => pool.close(),
+    close,
     status: (owner = OWNER) => pool.status({}, { ownerScope: owner }),
     async open(owner = OWNER, mode: "ephemeral" | "retained" = "ephemeral", seed = false, affinityEpoch?: string) {
       if (affinityEpoch !== undefined) {
@@ -222,10 +232,12 @@ describe("synthetic profile retention contract across pool recreation", () => {
     await old.close();
     const other = await fixturePool(root, { store });
     await expect(other.open(OTHER_OWNER, "retained")).resolves.toEqual(missingProfile);
+    await other.close();
     const otherHost = await fixturePool(root, { store, host: OTHER_HOST });
     await expect(otherHost.open(OWNER, "retained")).resolves.toEqual(missingProfile);
     const noOptIn = await fixturePool(root, { store: fixtureStore() });
     await expect(noOptIn.open(OWNER, "retained")).resolves.toEqual(missingProfile);
+    await noOptIn.close();
     const disabled = await fixturePool(root);
     await expect(disabled.open(OWNER, "retained")).resolves.toEqual(missingProfile);
     expect([other.starts(), otherHost.starts(), noOptIn.starts(), disabled.starts()]).toEqual([0, 0, 0, 0]);
@@ -240,6 +252,7 @@ describe("synthetic profile retention contract across pool recreation", () => {
     await old.close();
     const next = await fixturePool(root, { store, now: () => 1001 });
     await expect(next.open(OWNER, "retained")).resolves.toEqual(missingProfile);
+    await next.close();
     const broken = await fixturePool(root, { store: { read() { throw new Error("fixture read unavailable"); }, write() {} } });
     await expect(broken.open(OWNER, "retained")).resolves.toEqual(missingProfile);
     expect([next.starts(), broken.starts()]).toEqual([0, 0]);
