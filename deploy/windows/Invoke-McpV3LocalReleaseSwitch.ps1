@@ -69,7 +69,7 @@ if ($existingTask) {
     $taskSnapshot = [pscustomobject]@{
         xml = [string](Export-ScheduledTask -TaskName $TaskName)
         enabled = [bool]$existingTask.Settings.Enabled
-        running = [string]$existingTask.State -eq 'Running'
+        state = [string]$existingTask.State
     }
 }
 
@@ -224,32 +224,26 @@ function Stop-McpV3LocalCompanionLaunchers {
     throw 'MCP V3 local companion launcher remained alive after task stop.'
 }
 
-function Restore-McpV3LocalTask {
+function Get-McpV3LocalRollbackDisposition {
     param([AllowNull()][object]$Snapshot)
-    $current = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($current) {
-        if ([string]$current.State -eq 'Running') {
-            Stop-McpV3LocalTask -Name $TaskName
+    if ($null -eq $Snapshot) { return 'reconciliation-required' }
+    try {
+        $current = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+        if ($null -ne $current -and
+            [string]$current.State -ceq [string]$Snapshot.state -and
+            [bool]$current.Settings.Enabled -eq [bool]$Snapshot.enabled -and
+            [string](Export-ScheduledTask -TaskName $TaskName -ErrorAction Stop) -ceq [string]$Snapshot.xml) {
+            return 'unchanged'
         }
-        Stop-McpV3LocalCompanionLaunchers -InstallationRoot $installation
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
     }
-    if ($null -eq $Snapshot) {
-        return
+    catch {
+        # Unreadable is not the same as unchanged.
     }
-    Register-ScheduledTask -TaskName $TaskName -Xml ([string]$Snapshot.xml) -Force | Out-Null
-    if ([bool]$Snapshot.enabled) {
-        Enable-ScheduledTask -TaskName $TaskName | Out-Null
-    }
-    else {
-        Disable-ScheduledTask -TaskName $TaskName | Out-Null
-    }
-    if ([bool]$Snapshot.running) {
-        Start-ScheduledTask -TaskName $TaskName
-    }
+    return 'reconciliation-required'
 }
 
 $promoted = $false
+$promotionAttempted = $false
 $usedZeroGapHandover = $null -ne $handoverSource
 try {
     if (-not $usedZeroGapHandover) {
@@ -262,6 +256,7 @@ try {
     if (-not $alreadyActive) {
         $cutoverScript = Join-Path $PSScriptRoot 'Invoke-McpWindowsExecutionNodeCutover.ps1'
         Assert-McpPublicFile -Path $cutoverScript -AllowUnsignedDevelopment:$AllowUnsignedDevelopment
+        $promotionAttempted = $true
         $cutover = & $cutoverScript -InstallationRoot $installation -Operation Promote -ReleaseFilesVerified -Execute -AllowUnsignedDevelopment:$AllowUnsignedDevelopment | ConvertFrom-Json
         if ([string]$cutover.status -ne 'cutover-ready' -or [string]$cutover.activeReleaseId -ne $TargetReleaseId) {
             throw 'MCP V3 local release promotion returned unexpected evidence.'
@@ -342,28 +337,10 @@ try {
 }
 catch {
     $switchError = $_
-    try {
-        Restore-McpV3LocalTask -Snapshot $taskSnapshot
+    # An exported task is not proof that its old executable and identity are
+    # still eligible. Never restore it or rewrite lifecycle state on assumption.
+    if (-not $promotionAttempted -and (Get-McpV3LocalRollbackDisposition -Snapshot $taskSnapshot) -eq 'unchanged') {
+        throw $switchError
     }
-    catch {
-        throw "MCP V3 local switch failed and task rollback also failed. Original=$($switchError.Exception.Message) Rollback=$($_.Exception.Message)"
-    }
-
-    if ($promoted) {
-        $mutex = $null
-        try {
-            $mutex = Enter-McpWindowsExecutionNodeOperationMutex -InstallationRoot $installation
-            Write-McpWindowsExecutionNodeState -Path $statePath -Value $stateBefore
-            $restored = Read-McpWindowsExecutionNodeState -Path $statePath
-            $expectedActive = if ($null -eq $stateBefore.active) { $null } else { [string]$stateBefore.active.releaseId }
-            $actualActive = if ($null -eq $restored.active) { $null } else { [string]$restored.active.releaseId }
-            if ($expectedActive -ne $actualActive) {
-                throw 'MCP V3 local execution state rollback verification failed.'
-            }
-        }
-        finally {
-            Exit-McpWindowsExecutionNodeOperationMutex -Mutex $mutex
-        }
-    }
-    throw $switchError
+    throw [InvalidOperationException]::new('LOCAL_TASK_ROLLBACK_REQUIRES_VERIFICATION', $switchError.Exception)
 }
