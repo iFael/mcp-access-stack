@@ -10,7 +10,7 @@ import type { BrowserTab } from "@vs-code-gpt/shared";
 import { BrowserRuntime } from "../../services/browser-runtime.js";
 import { BrowserWorkerApplication } from "../../controllers/browser-worker-application.js";
 import { BrowserOperationTelemetry } from "../../infrastructure/browser-operation-telemetry.js";
-import { DirectPlaywrightDriver } from "../../drivers/direct/direct-playwright-driver.js";
+import { DirectPlaywrightDriver, type BrowserOnlyJpeg } from "../../drivers/direct/direct-playwright-driver.js";
 import { createBrowserSession } from "../../domain/browser-session-model.js";
 import type { BrowserWorkerConfig } from "../../config/browser-worker-config.js";
 import type {
@@ -50,6 +50,7 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     state?: "active" | "suspended" | "finished";
     scope?: string;
     taskId?: string;
+    frameCapture?: (signal: AbortSignal) => Promise<{ data: string; width: number; height: number } | null>;
   } = {}) {
     const directory = await makeTemporaryDirectory();
     const config = makeConfig(directory);
@@ -91,7 +92,15 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     const binding = { ownerScope: scope, sessionId: options.wrongSession ? otherSession.sessionId : session.sessionId,
       taskId: options.taskId ?? exactTaskId };
     const fake = new FakeBrowserDriver();
-    const runtime = await BrowserRuntime.create(config, () => fake,
+    const frameDriver = options.frameCapture ? new DirectPlaywrightDriver(config) : undefined;
+    if (frameDriver) config.headless = true;
+    const frameConnect = frameDriver && jest.spyOn(frameDriver, "connect")
+      .mockRejectedValue(new Error("the consultative fixture cannot launch a browser"));
+    const frameNewTab = frameDriver && jest.spyOn(frameDriver, "newTab")
+      .mockRejectedValue(new Error("the consultative fixture cannot open a tab"));
+    const frameReader = frameDriver && jest.spyOn(frameDriver, "createBrowserOnlyJpegReader")
+      .mockReturnValue({ isCurrent: () => true, read: options.frameCapture! });
+    const runtime = await BrowserRuntime.create(config, () => frameDriver ?? fake,
       options.bound === false ? {} : { browserOnlyPassiveTabs: binding });
     if (options.state === undefined || options.state === "active") {
       // Recovery suspends all restorable tasks, including interrupted
@@ -99,7 +108,8 @@ describe("BrowserRuntime passive VM2 tabs", () => {
       // method, before instrumentation and with a disconnected fake driver.
       for (const task of assignments) await runtime.tabs({ taskId: task.taskId }, { ownerScope: task.owner });
     }
-    return { config, store, runtime, fake, binding, context: { ownerScope: scope, signal: new AbortController().signal } };
+    return { config, store, runtime, fake, binding, frameConnect, frameNewTab, frameReader,
+      context: { ownerScope: scope, signal: new AbortController().signal } };
   }
 
   it("reads only native refs of the exact already registered owner/profile/task with no driver, recovery or checkpoint", async () => {
@@ -476,6 +486,142 @@ describe("BrowserRuntime passive VM2 tabs", () => {
         expect(read).toHaveBeenCalledTimes(1);
       });
     }
+  });
+
+  const syntheticJpeg: BrowserOnlyJpeg = Object.freeze({ data: "/9j/2Q==", width: 1, height: 1 });
+  async function frameFixture(capture: (signal: AbortSignal) => Promise<typeof syntheticJpeg | null>, suspended = false,
+    beforeDelivery?: () => Promise<void>) {
+    const f = await prepare({ frameCapture: capture, ...(suspended ? { state: "suspended" } : {}) });
+    const identity = Object.freeze({});
+    const revoked = new AbortController();
+    const binding = { ...f.binding, purpose: "view-frame" as const, viewerSessionRef: "fixture-viewer-session",
+      slotId: "auxiliary" as const, slotRevision: 1, runtimeId: "rt_12000000-2000-4000-8000-000000000003",
+      browserEpoch: "12000000-2000-4000-8000-000000000004", connectionGeneration: 1,
+      attemptId: "bca_12000000-2000-4000-8000-000000000005", tabId, expiresAtMs: Date.now() + 30_000 };
+    let current: typeof binding | null = binding;
+    const options = { clientIdentity: identity, binding, revoked: revoked.signal,
+      observe: () => current && { phase: "view-only-safe" as const, binding: current } };
+    const bindReader = f.runtime.createBrowserOnlyFrameReader.bind(f.runtime);
+    const boundary = beforeDelivery ? jest.spyOn(f.runtime, "createBrowserOnlyFrameReader")
+      .mockImplementation((...args) => {
+        const reader = bindReader(...args);
+        return reader && (async signal => {
+          const prepared = await reader(signal);
+          if (prepared) await beforeDelivery();
+          return prepared;
+        });
+      }) : undefined;
+    let app: BrowserWorkerApplication;
+    try { app = new BrowserWorkerApplication(f.config, f.runtime, undefined, undefined, options); }
+    finally { boundary?.mockRestore(); }
+    const tabs = jest.spyOn(f.runtime, "tabs");
+    const before = await readFile(f.store.filePath, "utf8");
+    const cleanup = async () => {
+      try {
+        expect(f.frameConnect).not.toHaveBeenCalled();
+        expect(f.frameNewTab).not.toHaveBeenCalled();
+        expect(tabs).not.toHaveBeenCalled();
+        expect(await readFile(f.store.filePath, "utf8")).toBe(before);
+      } finally {
+        tabs.mockRestore();
+        revoked.abort();
+        await f.runtime.shutdown();
+      }
+    };
+    return { ...f, app, identity, revoked, binding, options, cleanup, replace: (value: typeof binding | null) => { current = value; },
+      read: async (client = identity) => {
+        let view: typeof syntheticJpeg | null = null;
+        const delivered = await app.readBrowserOnlyLocalJpeg(client, new AbortController().signal, jpeg => {
+          view = jpeg;
+          return true;
+        });
+        return delivered ? view : null;
+      } };
+  }
+
+  it("VM2 consultative JPEG uses only the exact active task and distinct owner-bound capability", async () => {
+    const capture = jest.fn(async (_signal: AbortSignal) => syntheticJpeg);
+    const f = await frameFixture(capture);
+    try {
+      const tabsOnly = new BrowserWorkerApplication(f.config, f.runtime, undefined,
+        { clientIdentity: f.identity, binding: f.binding, revocationSignal: f.revoked.signal });
+      await expect(tabsOnly.readBrowserOnlyLocalJpeg(f.identity, new AbortController().signal,
+        () => true)).resolves.toBe(false);
+      await expect(f.read({})).resolves.toBeNull();
+      expect(capture).not.toHaveBeenCalled();
+      await expect(f.runtime.beginViewerControl(sameOwnerOtherTaskId, tabId, ownerScope))
+        .rejects.toMatchObject({ code: "TASK_NOT_FOUND" });
+      await expect(f.read()).resolves.toEqual(syntheticJpeg);
+      expect(f.frameReader).toHaveBeenCalledWith("fixture-page-0", expect.any(AbortSignal));
+      expect(capture).toHaveBeenCalledTimes(1);
+      f.replace({ ...f.binding, connectionGeneration: 2 });
+      await expect(f.read()).resolves.toBeNull();
+      f.replace(f.binding);
+      await expect(f.read()).resolves.toBeNull();
+      expect(capture).toHaveBeenCalledTimes(1);
+    } finally { await f.cleanup(); }
+
+    const suspended = await frameFixture(capture, true);
+    try {
+      await expect(suspended.read()).resolves.toBeNull();
+      expect(suspended.frameReader).not.toHaveBeenCalled();
+      expect(capture).toHaveBeenCalledTimes(1);
+    } finally { await suspended.cleanup(); }
+  });
+
+  it.each(["revocation", "credential ABA"] as const)("VM2 consultative JPEG withholds an in-flight result after %s", async transition => {
+    let started!: () => void;
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    let finish!: (value: typeof syntheticJpeg) => void;
+    const held = new Promise<typeof syntheticJpeg>(resolve => { finish = resolve; });
+    const capture = jest.fn((_signal: AbortSignal) => { started(); return held; });
+    const f = await frameFixture(capture);
+    try {
+      const response = f.read();
+      await Promise.race([entered, response.then(() => { throw new Error("the capture was not reached"); })]);
+      if (transition === "revocation") f.revoked.abort();
+      else {
+        // Run the existing guard transition, not a fake Set mutation. No
+        // broker, credential, input, navigation, or Site is used in this fixture.
+        const authenticate = jest.spyOn(f.runtime["siteAuthentication"], "authenticate")
+          .mockResolvedValue({ status: "not-required" });
+        try {
+          await f.runtime["authenticateAuthorizedSite"](
+            f.runtime["sitePolicies"].require("private-site"), exactTaskId, tabId, f.context,
+          );
+          expect(authenticate).toHaveBeenCalledTimes(1);
+          expect(f.runtime["credentialActiveTabs"].size).toBe(0);
+        } finally { authenticate.mockRestore(); }
+      }
+      await expect(response).resolves.toBeNull();
+      finish(syntheticJpeg);
+      await held;
+      await expect(f.read()).resolves.toBeNull();
+      // Reconstructing the app must not resurrect the same retired grant.
+      const replacement = new BrowserWorkerApplication(f.config, f.runtime, undefined, undefined, f.options);
+      await expect(replacement.readBrowserOnlyLocalJpeg(f.identity, new AbortController().signal,
+        () => true)).resolves.toBe(false);
+      expect(capture).toHaveBeenCalledTimes(1);
+    } finally { finish(syntheticJpeg); await f.cleanup(); }
+  });
+
+  it("VM2 consultative JPEG revocation between runtime preparation and App delivery prevents the emission", async () => {
+    let prepared!: () => void;
+    let resume!: () => void;
+    const reached = new Promise<void>(resolve => { prepared = resolve; });
+    const barrier = new Promise<void>(resolve => { resume = resolve; });
+    const capture = jest.fn(async (_signal: AbortSignal) => syntheticJpeg);
+    const f = await frameFixture(capture, false, async () => { prepared(); await barrier; });
+    try {
+      const emitted = jest.fn((_frame: typeof syntheticJpeg) => true as const);
+      const reply = f.app.readBrowserOnlyLocalJpeg(f.identity, new AbortController().signal, emitted);
+      await Promise.race([reached, reply.then(() => { throw new Error("runtime preparation was not reached"); })]);
+      expect(capture).toHaveBeenCalledTimes(1);
+      f.revoked.abort();
+      resume();
+      await expect(reply).resolves.toBe(false);
+      expect(emitted).not.toHaveBeenCalled();
+    } finally { resume(); await f.cleanup(); }
   });
 
   it("leaves the original tabs method usable when passive inventory is closed by default", async () => {
