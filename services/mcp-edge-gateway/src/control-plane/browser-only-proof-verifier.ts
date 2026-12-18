@@ -1,7 +1,8 @@
 import { jwtVerify } from "edge-browser-jose";
 import type { AccountStorage, EdgeAccountStore } from "./account-store.js";
 import {
-  BROWSER_ONLY_PROOF_MAX_AGE_SECONDS as maximumProofAgeSeconds, browserOnlyInitialProofChallengeKey,
+  BROWSER_ONLY_PROOF_MAX_AGE_SECONDS as maximumProofAgeSeconds, browserOnlyAuthenticatedProofChallengeKey,
+  browserOnlyChallengeRequestLedgerKey, matchesBrowserOnlyChallengeRequestCursor, readBrowserOnlyChallengeRequestLedger,
   isBrowserOnlyInitialProofAttemptId, planBrowserOnlyInactiveBinding, planBrowserOnlyUnattachedReservation,
   readCurrentBrowserOnlyInitialProofContext, readCurrentObservedBrowserOnlyEnrollment, sameBrowserOnlyInitialProofContext,
   sameObservedBrowserOnlyEnrollment, type BrowserOnlyInitialProofContext, type BrowserOnlyInitialProofInactiveBinding,
@@ -229,7 +230,7 @@ export async function verifyAndConsumeBrowserOnlyInitialProof(
       const reservation = planBrowserOnlyUnattachedReservation(current, verified.validUntilMs, lastVerifierSampleMs, Date.now());
       if (!reservation) return null;
       attempted = true;
-      await tx.put(browserOnlyInitialProofChallengeKey(registrationId), reservation);
+      await tx.put(current.challengeStorageKey, reservation);
       const afterWrite = Date.now();
       if (!isEpochMs(afterWrite) || afterWrite < reservation.consumedAtMs || afterWrite >= reservation.reservedUntilMs) {
         throw new Error("Initial browser reservation expired before the transaction decision");
@@ -254,6 +255,7 @@ type InitialProofBindingResult = Readonly<
 
 export type TimelyBrowserOnlyBinding = Readonly<{
   binding: BrowserOnlyInitialProofInactiveBinding;
+  challengeStorageKey: string;
   enrollment: PendingBrowserOnlyEnrollment;
   acknowledgedAtMs: number;
 }>;
@@ -274,12 +276,17 @@ export async function verifyAndBindBrowserOnlyInitialProof(
   const observed = takeObservedReservation(reserved.witness);
   if (!observed || observed.storage !== storage) return { kind: "denied" };
   const { reservation, expected, takenAtMs } = observed;
-  const rowKey = browserOnlyInitialProofChallengeKey(reservation.registrationId);
+  const rowKey = expected.challengeStorageKey;
   let attempted = false;
   try {
     const decision = await storage.transaction(async tx => {
       const enrollment = await readCurrentObservedBrowserOnlyEnrollment(tx, policy);
       if (!enrollment || !sameObservedBrowserOnlyEnrollment(enrollment, expected.enrollment)) return null;
+      if (rowKey === browserOnlyAuthenticatedProofChallengeKey(reservation.registrationId)) {
+        const ledger = readBrowserOnlyChallengeRequestLedger(
+          await tx.get<unknown>(browserOnlyChallengeRequestLedgerKey(reservation.registrationId)), enrollment);
+        if (!ledger || !matchesBrowserOnlyChallengeRequestCursor(ledger, reservation)) return null;
+      }
       const row = await tx.get<unknown>(rowKey);
       const binding = planBrowserOnlyInactiveBinding(row, reservation, takenAtMs, Date.now());
       if (!binding) return null;
@@ -297,7 +304,8 @@ export async function verifyAndBindBrowserOnlyInitialProof(
         acknowledgement >= decision.binding.reservedUntilMs) {
       return { kind: "unconfirmed", attemptId: reserved.attemptId, phase: "bind" };
     }
-    if (onBound) await onBound({ binding: decision.binding, enrollment: expected.enrollment, acknowledgedAtMs: acknowledgement });
+    if (onBound) await onBound({ binding: decision.binding, challengeStorageKey: rowKey,
+      enrollment: expected.enrollment, acknowledgedAtMs: acknowledgement });
     return { kind: "bound-inactive", attemptId: reserved.attemptId,
       slotRevision: reservation.slotRevision, reservationId: reservation.reservationId };
   } catch {

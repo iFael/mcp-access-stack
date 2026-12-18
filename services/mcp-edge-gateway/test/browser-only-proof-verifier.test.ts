@@ -3,8 +3,12 @@ import { SignJWT } from "edge-browser-jose";
 import { pendingBrowserOnlyEnrollmentKey } from "../src/control-plane/account-store.js";
 import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
 import { readBrowserOnlyInitialEnrollmentPolicy, AUXILIARY_SLOT_AUTHORITY_KEY } from "../src/control-plane/runtime.js";
-import { browserOnlyInitialProofChallengeKey, planBrowserOnlyInitialProofChallenge,
-  type PendingBrowserOnlyEnrollment } from "../src/control-plane/browser-only-pending-enrollment.js";
+import {
+  browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, browserOnlyInitialProofChallengeKey,
+  planBrowserOnlyInitialProofChallenge, readCurrentBrowserOnlyInitialProofContext,
+  type BrowserOnlyInitialProofChallenge, type PendingBrowserOnlyEnrollment,
+} from "../src/control-plane/browser-only-pending-enrollment.js";
+import { issueBrowserOnlyChallengeFromRequest } from "../src/control-plane/browser-only-challenge-request.js";
 import { EdgeAccountStore, type AccountStorage } from "../src/control-plane/account-store.js";
 import {
   takeBrowserOnlyUnattachedReservationWitness,
@@ -526,6 +530,176 @@ describe("authenticated auxiliary attach and guarded browser_tabs in process onl
         expect(f.primary.send).not.toHaveBeenCalled();
         expect(f.auxiliary.send).not.toHaveBeenCalled();
       } finally { jest.useRealTimers(); }
+    },
+  );
+});
+
+const requestProofType = "mcp-browser-only-challenge-request-v2+jwt";
+
+async function authenticatedRequestFixture() {
+  const f = await initialV2Exchange();
+  const hostKey = browserOnlyAuthenticatedProofChallengeKey(f.initial.registrationId);
+  const ledgerKey = browserOnlyChallengeRequestLedgerKey(f.initial.registrationId);
+  const proofFor = (overrides: Record<string, unknown> = {}, key: CryptoKey = fixtureKey, typ = requestProofType) => {
+    const iat = Math.floor(Date.now() / 1000);
+    return new SignJWT({
+      iss: f.initial.registrationId, sub: f.initial.runtimeId, aud: f.initial.audience,
+      jti: "bcr_" + crypto.randomUUID(), iat, exp: iat + 20,
+      ownerUserId: f.initial.ownerUserId, registrationId: f.initial.registrationId, runtimeId: f.initial.runtimeId,
+      purpose: "browser-only-challenge-request", slotRevision: f.initial.slotRevision, keyVersion: f.initial.keyVersion,
+      keyFingerprint: f.initial.keyFingerprint, ...overrides,
+    }).setProtectedHeader({ typ, alg: "Ed25519" }).sign(key);
+  };
+  const issue = (proof: unknown) => issueBrowserOnlyChallengeFromRequest(f.storage, f.policy, proof);
+  const possession = (challenge: BrowserOnlyInitialProofChallenge) => f.sign({
+    jti: challenge.attemptId, nonce: challenge.nonce, browserEpoch: challenge.browserEpoch,
+    connectionGeneration: challenge.connectionGeneration, iat: Math.floor(Date.now() / 1000),
+    exp: Math.floor(Math.min(Date.now() + 20_000, challenge.expiresAtMs) / 1000),
+  });
+  return { ...f, hostKey, ledgerKey, proofFor, issue, possession,
+    read: (challenge: BrowserOnlyInitialProofChallenge) =>
+      readCurrentBrowserOnlyInitialProofContext(f.storage, f.policy, challenge.attemptId),
+    bindHost: async (challenge: BrowserOnlyInitialProofChallenge) => verifyAndBindBrowserOnlyInitialProof(
+      f.storage, f.policy, challenge.attemptId, await possession(challenge),
+    ),
+  };
+}
+
+describe("authenticated browser challenge issue / reconnect, no transport", () => {
+  it("does not issue a nonce without the canonical short request proof and enforces a cheap pre-key budget", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await authenticatedRequestFixture();
+      await f.storage.delete(f.challengeKey);
+      await expect(f.issue(undefined)).resolves.toEqual({ kind: "denied" });
+      await expect(f.issue("x".repeat(4097))).resolves.toEqual({ kind: "denied" });
+      const foreign = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]) as CryptoKeyPair;
+      const attacks = [
+        await f.proofFor({}, foreign.privateKey),
+        await f.proofFor({ purpose: "browser-only" }),
+        await f.proofFor({ nonce: f.initial.nonce }),
+        await f.proofFor({ aud: [f.initial.audience] }),
+        await f.proofFor({}, fixtureKey, v2ProofType),
+      ];
+      for (const signed of attacks) await expect(f.issue(signed)).resolves.toEqual({ kind: "denied" });
+      const valid = await f.proofFor();
+      const imports = jest.spyOn(crypto.subtle, "importKey");
+      try {
+        await expect(f.issue(valid)).resolves.toEqual({ kind: "denied" });
+        expect(imports).not.toHaveBeenCalled();
+      } finally { imports.mockRestore(); }
+      expect(await f.storage.get(f.hostKey)).toBeUndefined();
+      expect(await f.storage.get(f.ledgerKey)).toBeUndefined();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("issues one fresh challenge for concurrent signed requests and never replays it without its durable cursor", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await authenticatedRequestFixture();
+      await f.storage.delete(f.challengeKey);
+      const proof = await f.proofFor();
+      const results = await Promise.all([f.issue(proof), f.issue(proof), f.issue(await f.proofFor())]);
+      const successes = results.filter(result => result.kind === "issued");
+      expect(successes).toHaveLength(1);
+      const accepted = successes[0];
+      if (!accepted || accepted.kind !== "issued") throw new Error("expected one authorized challenge");
+      const { challenge } = accepted;
+      expect(challenge).toMatchObject({ version: 2, state: "pending-proof", connectionGeneration: 1,
+        attemptId: expect.stringMatching(/^bca_[0-9a-f-]{36}$/u), nonce: expect.stringMatching(/^bcn_[0-9a-f-]{36}$/u),
+        issuedAtMs: observedAt, expiresAtMs: observedAt + 60_000 });
+      expect(await f.read(challenge)).toMatchObject({ challenge, challengeStorageKey: f.hostKey });
+      expect(await f.storage.get(f.ledgerKey)).toMatchObject({ currentGeneration: 1, currentAttemptId: challenge.attemptId });
+      await f.storage.put(f.challengeKey, f.initial);
+      await f.storage.delete(f.ledgerKey); // corrupt fixture: host marker is still present
+      expect(await f.read(challenge)).toBeNull();
+      expect(await f.read(f.initial)).toBeNull();
+      await expect(f.bindHost(challenge)).resolves.toEqual({ kind: "denied" });
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("reconnects after expiry with a higher generation without rewriting the prior owner-issued row", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await authenticatedRequestFixture();
+      await expect(f.issue(await f.proofFor())).resolves.toEqual({ kind: "denied" });
+      const originalAt = f.initial.expiresAtMs;
+      jest.setSystemTime(originalAt);
+      const first = await f.issue(await f.proofFor());
+      if (first.kind !== "issued") throw new Error("expected host takeover after the old challenge window");
+      expect(first.challenge.connectionGeneration).toBe(2);
+      expect(await f.storage.get(f.challengeKey)).toEqual(f.initial);
+      expect((await f.bindHost(first.challenge)).kind).toBe("bound-inactive");
+      const prior = await f.storage.get(f.hostKey);
+      expect(prior).toMatchObject({ state: "bound-inactive", connectionGeneration: 2 });
+      await expect(f.issue(await f.proofFor())).resolves.toEqual({ kind: "denied" });
+      expect(await f.storage.get(f.hostKey)).toEqual(prior);
+      // This synthetic enrollment configuration expires with the second
+      // challenge, so its reissue is deliberately blocked once the grant ends.
+      expect(first.challenge.expiresAtMs).toBe(Date.parse(f.policy.expiresAt));
+      jest.setSystemTime(first.challenge.expiresAtMs);
+      await expect(f.issue(await f.proofFor())).resolves.toEqual({ kind: "denied" });
+      expect(await f.storage.get(f.hostKey)).toEqual(prior);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("issues a new generation after a consumed host challenge ends while the approved enrollment is still valid", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await authenticatedRequestFixture();
+      await f.storage.delete(f.challengeKey);
+      const first = await f.issue(await f.proofFor());
+      if (first.kind !== "issued") throw new Error("expected first authenticated challenge");
+      expect((await f.bindHost(first.challenge)).kind).toBe("bound-inactive");
+      await expect(f.issue(await f.proofFor())).resolves.toEqual({ kind: "denied" });
+      jest.setSystemTime(first.challenge.expiresAtMs);
+      const second = await f.issue(await f.proofFor({ exp: Math.floor((Date.now() + 15_000) / 1000) }));
+      if (second.kind !== "issued") throw new Error("expected reconnect from the current pin");
+      expect(second.challenge).toMatchObject({ state: "pending-proof", connectionGeneration: 2, issuedAtMs: first.challenge.expiresAtMs });
+      expect(second.challenge.attemptId).not.toBe(first.challenge.attemptId);
+      expect(second.challenge.nonce).not.toBe(first.challenge.nonce);
+      expect(second.challenge.browserEpoch).not.toBe(first.challenge.browserEpoch);
+      await f.storage.put(f.hostKey, first.challenge); // stale image must not bypass the monotonic cursor
+      jest.setSystemTime(first.challenge.issuedAtMs);
+      expect(await f.read(first.challenge)).toBeNull();
+      expect(await f.read(second.challenge)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it.each(["revoked", "late in transaction", "lost ACK"] as const)(
+    "fails closed when the request decision is %s", async reason => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const f = await authenticatedRequestFixture();
+        await f.storage.delete(f.challengeKey);
+        const signed = await f.proofFor();
+        if (reason === "late in transaction") {
+          f.storage.onStagedPut(key => {
+            if (key === f.hostKey) jest.setSystemTime(observedAt + 20_000);
+          });
+        } else {
+          const run = f.storage.transaction.bind(f.storage);
+          let transactions = 0;
+          jest.spyOn(f.storage, "transaction").mockImplementation(async work => {
+            if (++transactions === 3 && reason === "revoked") {
+              await f.storage.put(AUXILIARY_SLOT_AUTHORITY_KEY, { ...f.slotRow, state: "revoked", revision: 5 });
+            }
+            const result = await run(work);
+            if (reason === "lost ACK" && await f.storage.get(f.hostKey)) throw new Error("fixture lost decision ACK");
+            return result;
+          });
+        }
+        await expect(f.issue(signed)).resolves.toEqual({ kind: reason === "revoked" ? "denied" : "unconfirmed" });
+        if (reason === "lost ACK") {
+          jest.restoreAllMocks();
+          expect(await f.storage.get(f.hostKey)).toMatchObject({ state: "pending-proof" });
+          expect(await f.storage.get(f.ledgerKey)).toMatchObject({ currentGeneration: 1 });
+          await expect(f.issue(signed)).resolves.toEqual({ kind: "denied" });
+        } else {
+          expect(await f.storage.get(f.hostKey)).toBeUndefined();
+          expect(await f.storage.get(f.ledgerKey)).toBeUndefined();
+        }
+      } finally { jest.restoreAllMocks(); jest.useRealTimers(); }
     },
   );
 });

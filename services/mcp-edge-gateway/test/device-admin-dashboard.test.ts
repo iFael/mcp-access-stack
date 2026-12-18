@@ -1483,6 +1483,80 @@ describe("witnessed initial enrollment and the v2 preflight challenge", () => {
     } finally { jest.useRealTimers(); }
   });
 
+  it("bounds attempted authenticated issuance before loading an enrollment and never exposes an anonymous nonce", async () => {
+    const start = Date.parse("2032-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const f = await durableApprovalFixture();
+      const p = initialProofFixture(f);
+      const policy = p.readPolicy?.({ ...p.config, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT:
+        new Date(start + 120_000).toISOString() });
+      if (!policy) throw new Error("expected trusted fixture policy");
+      const { issueBrowserOnlyChallengeFromRequest } = await import("../src/control-plane/browser-only-challenge-request.js");
+      const { browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey } =
+        await import("../src/control-plane/browser-only-pending-enrollment.js");
+      const registrationId = policy.slot.registrationId;
+      const transact = jest.spyOn(f.storage, "transaction");
+      try {
+        await expect(issueBrowserOnlyChallengeFromRequest(f.storage, policy, "not a compact JWS"))
+          .resolves.toEqual({ kind: "denied" });
+        expect(transact).toHaveBeenCalledTimes(0);
+        const compactShapeOnly = "eA.eA." + "a".repeat(86);
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          await expect(issueBrowserOnlyChallengeFromRequest(f.storage, policy, compactShapeOnly))
+            .resolves.toEqual({ kind: "denied" });
+        }
+        expect(transact).toHaveBeenCalledTimes(10); // budget and lookup, no cryptography or challenge CAS
+        await expect(issueBrowserOnlyChallengeFromRequest(f.storage, policy, compactShapeOnly))
+          .resolves.toEqual({ kind: "denied" });
+        expect(transact).toHaveBeenCalledTimes(11); // budget alone
+        expect(await f.storage.get(browserOnlyAuthenticatedProofChallengeKey(registrationId))).toBeUndefined();
+        expect(await f.storage.get(browserOnlyChallengeRequestLedgerKey(registrationId))).toBeUndefined();
+      } finally { transact.mockRestore(); }
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("reuses only the generation of a strictly valid expired challenge when reconnecting", async () => {
+    const start = Date.parse("2032-01-01T00:00:00.000Z");
+    jest.useFakeTimers({ now: start });
+    try {
+      const f = await durableApprovalFixture();
+      const p = initialProofFixture(f);
+      const cap = start + 120_000;
+      const policy = p.readPolicy?.({ ...p.config, MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: new Date(cap).toISOString() });
+      const shown = await p.begin(policy);
+      if (!shown) throw new Error("expected live enrollment draft");
+      expect(await p.commit(shown, policy)).toBe("recorded");
+      const challenge = await p.issue(shown.operationId, policy);
+      if (!challenge) throw new Error("expected pending challenge");
+      const domain = await import("../src/control-plane/browser-only-pending-enrollment.js");
+      const current = await domain.readCurrentBrowserOnlyInitialProofContext(f.storage, policy as never, challenge.attemptId);
+      if (!current) throw new Error("expected current owner/pin context");
+      const reserved = domain.planBrowserOnlyUnattachedReservation(current, start + 10_000, start, start + 100);
+      if (!reserved) throw new Error("expected reserved proof");
+      const bound = domain.planBrowserOnlyInactiveBinding(reserved, reserved, start + 200, start + 300);
+      if (!bound) throw new Error("expected bound proof");
+      const planner = (domain as typeof domain & {
+        planBrowserOnlyAuthenticatedProofChallenge?: typeof domain.planBrowserOnlyInitialProofChallenge;
+      }).planBrowserOnlyAuthenticatedProofChallenge;
+      const expired = challenge.expiresAtMs;
+      for (const previous of [challenge, reserved, bound]) {
+        const newChallenge = planner?.(current.enrollment, previous, expired, cap);
+        expect(newChallenge).toMatchObject({ state: "pending-proof", slotRevision: current.challenge.slotRevision,
+          connectionGeneration: 2, issuedAtMs: expired, expiresAtMs: cap });
+        expect(newChallenge?.attemptId).not.toBe(challenge.attemptId);
+        expect(newChallenge?.nonce).not.toBe(challenge.nonce);
+        expect(newChallenge?.browserEpoch).not.toBe(challenge.browserEpoch);
+        expect(planner?.(current.enrollment, previous, expired - 1, cap)).toBeNull();
+      }
+      for (const corrupted of [{ ...bound, keyVersion: 2 }, { ...bound, reservationId: "invalid" },
+        { ...bound, boundAtMs: expired }, { ...bound, reservedUntilMs: expired }, { ...bound, extra: true }]) {
+        expect(planner?.(current.enrollment, corrupted, expired, cap)).toBeNull();
+      }
+      expect(domain.planBrowserOnlyInitialProofChallenge(current.enrollment, bound, expired, cap)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+
   it("caps the challenge at the explicit enrollment expiry, and never returns an ambiguously committed nonce", async () => {
     const start = Date.parse("2032-01-01T00:00:00.000Z");
     jest.useFakeTimers({ now: start });

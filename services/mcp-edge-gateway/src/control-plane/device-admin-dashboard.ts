@@ -4,7 +4,7 @@ import { readPinnedOwnerCredentialVersion, verifyPinnedOwnerPassword } from "@mc
 import { EdgeAccountStore, pendingBrowserOnlyEnrollmentKey } from "./account-store.js";
 import { validateCanonicalBrowserOnlyPublicKey, type prepareBrowserOnlyPublicPin } from "./browser-only-public-pin.js";
 import {
-  browserOnlyInitialProofChallengeKey, planBrowserOnlyInitialProofChallenge, readPendingBrowserOnlyEnrollment,
+  browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, browserOnlyInitialProofChallengeKey, planBrowserOnlyInitialProofChallenge, readPendingBrowserOnlyEnrollment,
   sameUnobservedBrowserOnlyEnrollment, type BrowserOnlyInitialProofChallenge, type PendingBrowserOnlyEnrollment,
 } from "./browser-only-pending-enrollment.js";
 import {
@@ -733,6 +733,10 @@ export class DeviceAdminDashboard {
         if (!record || record.commitObservation?.credentialVersion !== session.credentialVersion ||
             record.operationId !== operationId || record.binding.slotRevision !== slot.revision ||
             record.grant.expiresAt !== expiresAt) return null;
+        // Once the pinned host starts issuing, the legacy owner-side issuer
+        // must never overwrite or reset its durable generation cursor.
+        if (await tx.get<unknown>(browserOnlyChallengeRequestLedgerKey(slot.registrationId)) !== undefined ||
+            await tx.get<unknown>(browserOnlyAuthenticatedProofChallengeKey(slot.registrationId)) !== undefined) return null;
         const challengeKey = browserOnlyInitialProofChallengeKey(slot.registrationId);
         const previous = await tx.get<unknown>(challengeKey);
         const proposed = planBrowserOnlyInitialProofChallenge(record, previous, Date.now(),

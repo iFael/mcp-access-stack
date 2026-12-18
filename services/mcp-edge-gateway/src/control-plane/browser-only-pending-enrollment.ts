@@ -152,9 +152,57 @@ function readBrowserOnlyInitialProofChallenge(
     record.commitObservation !== undefined && prior.issuedAtMs >= record.commitObservation.observedAtMs ? prior : null;
 }
 
+export const BROWSER_ONLY_CHALLENGE_REQUEST_MAX_LIVE_JTIS = 10;
+
+export type BrowserOnlyChallengeRequestLedger = Readonly<{
+  version: 2;
+  slotRevision: number;
+  enrollmentOperationId: string;
+  currentGeneration: number;
+  currentAttemptId: string;
+  uses: readonly Readonly<{ requestId: string; expiresAtMs: number }>[];
+}>;
+
+export function browserOnlyAuthenticatedProofChallengeKey(registrationId: string): string {
+  return `account:browser-only-authenticated-challenge:v2:${registrationId}`;
+}
+
+export function browserOnlyChallengeRequestLedgerKey(registrationId: string): string {
+  return `account:browser-only-challenge-request-ledger:v2:${registrationId}`;
+}
+
+export function isBrowserOnlyChallengeRequestId(id: unknown): id is string {
+  return typeof id === "string" && id.length === 40 && id.startsWith("bcr_") && uuid.test(id.slice(4));
+}
+
+export function readBrowserOnlyChallengeRequestLedger(
+  value: unknown, enrollment: PendingBrowserOnlyEnrollment,
+): BrowserOnlyChallengeRequestLedger | null {
+  if (!exact(value, ["version", "slotRevision", "enrollmentOperationId", "currentGeneration", "currentAttemptId", "uses"]) ||
+      value.version !== 2 || value.slotRevision !== enrollment.binding.slotRevision ||
+      value.enrollmentOperationId !== enrollment.operationId || !positiveInteger(value.currentGeneration) ||
+      !isBrowserOnlyInitialProofAttemptId(value.currentAttemptId) || !Array.isArray(value.uses) ||
+      value.uses.length === 0 || value.uses.length > BROWSER_ONLY_CHALLENGE_REQUEST_MAX_LIVE_JTIS) return null;
+  const known = new Set<string>();
+  for (const use of value.uses) {
+    if (!exact(use, ["requestId", "expiresAtMs"]) || !isBrowserOnlyChallengeRequestId(use.requestId) ||
+        !positiveInteger(use.expiresAtMs) || use.expiresAtMs > Date.parse(enrollment.grant.expiresAt) ||
+        known.has(use.requestId)) return null;
+    known.add(use.requestId);
+  }
+  return value as BrowserOnlyChallengeRequestLedger;
+}
+
+export function matchesBrowserOnlyChallengeRequestCursor(ledger: BrowserOnlyChallengeRequestLedger, challenge: {
+  attemptId: string; connectionGeneration: number;
+}): boolean {
+  return ledger.currentAttemptId === challenge.attemptId && ledger.currentGeneration === challenge.connectionGeneration;
+}
+
 export type BrowserOnlyInitialProofContext = Readonly<{
   enrollment: PendingBrowserOnlyEnrollment;
   challenge: BrowserOnlyInitialProofChallenge;
+  challengeStorageKey: string;
 }>;
 
 /** Common recheck for proof and reservation transactions. The current canonical
@@ -185,11 +233,22 @@ export async function readCurrentBrowserOnlyInitialProofContext(
   try {
     const enrollment = await readCurrentObservedBrowserOnlyEnrollment(storage, policy);
     if (!enrollment) return null;
+    const { registrationId } = enrollment.binding;
+    const hostKey = browserOnlyAuthenticatedProofChallengeKey(registrationId);
+    const hostRow = await storage.get<unknown>(hostKey);
+    const rawLedger = await storage.get<unknown>(browserOnlyChallengeRequestLedgerKey(registrationId));
+    const hostSelected = hostRow !== undefined || rawLedger !== undefined;
+    const challengeStorageKey = hostSelected ? hostKey : browserOnlyInitialProofChallengeKey(registrationId);
     const challenge = readBrowserOnlyInitialProofChallenge(
-      await storage.get<unknown>(browserOnlyInitialProofChallengeKey(enrollment.binding.registrationId)), enrollment);
+      hostSelected ? hostRow : await storage.get<unknown>(challengeStorageKey), enrollment);
+    if (challenge?.attemptId !== attemptId) return null;
+    if (hostSelected) {
+      const ledger = readBrowserOnlyChallengeRequestLedger(rawLedger, enrollment);
+      if (!ledger || !matchesBrowserOnlyChallengeRequestCursor(ledger, challenge)) return null;
+    }
     const now = Date.now();
-    return challenge?.attemptId === attemptId && positiveInteger(now) &&
-      challenge.issuedAtMs <= now && now < challenge.expiresAtMs ? { enrollment, challenge } : null;
+    return positiveInteger(now) && challenge.issuedAtMs <= now && now < challenge.expiresAtMs
+      ? { enrollment, challenge, challengeStorageKey } : null;
   } catch { return null; }
 }
 
@@ -206,14 +265,15 @@ export function sameObservedBrowserOnlyEnrollment(
 export function sameBrowserOnlyInitialProofContext(
   current: BrowserOnlyInitialProofContext, expected: BrowserOnlyInitialProofContext,
 ): boolean {
-  return sameObservedBrowserOnlyEnrollment(current.enrollment, expected.enrollment) &&
-    sameExact(current.challenge, expected.challenge);
+  return current.challengeStorageKey === expected.challengeStorageKey &&
+    sameObservedBrowserOnlyEnrollment(current.enrollment, expected.enrollment) && sameExact(current.challenge, expected.challenge);
 }
 
 /** Proposes one inert replacement after verification and the caller's current
  * transactional recheck. This record cannot be used to recreate a witness. */
 export function planBrowserOnlyUnattachedReservation(
-  context: BrowserOnlyInitialProofContext, signedDeadlineMs: number, lastVerifierSampleMs: number, now: number,
+  context: Pick<BrowserOnlyInitialProofContext, "enrollment" | "challenge">,
+  signedDeadlineMs: number, lastVerifierSampleMs: number, now: number,
 ): BrowserOnlyInitialProofReservation | null {
   const challenge = readBrowserOnlyInitialProofChallenge(context.challenge, context.enrollment);
   if (!challenge || !positiveInteger(signedDeadlineMs) || !positiveInteger(lastVerifierSampleMs) ||
@@ -264,4 +324,32 @@ export function planBrowserOnlyInitialProofChallenge(
   if (nonceUuid === attemptUuid) return null;
   return { ...initialProofBinding(record), attemptId: `bca_${attemptUuid}`, nonce: `bcn_${nonceUuid}`,
     browserEpoch: crypto.randomUUID(), connectionGeneration, issuedAtMs: now, expiresAtMs: expiry };
+}
+
+/**
+ * Authenticated host reissue only. A previous terminal row must decode
+ * completely as that enrollment's proof. Wait for the original challenge
+ * expiry, which is also an upper bound on any lease from that challenge.
+ */
+export function planBrowserOnlyAuthenticatedProofChallenge(
+  enrollment: PendingBrowserOnlyEnrollment, previous: unknown, now: number, latestExpiry: number,
+): BrowserOnlyInitialProofChallenge | null {
+  if (previous === undefined || (previous !== null && typeof previous === "object" &&
+      (previous as { state?: unknown }).state === "pending-proof")) {
+    return planBrowserOnlyInitialProofChallenge(enrollment, previous, now, latestExpiry);
+  }
+  if (previous === null || typeof previous !== "object" || Array.isArray(previous)) return null;
+  const { state, reservationId, consumedAtMs, signedDeadlineMs, reservedUntilMs, boundAtMs, ...fields } =
+    previous as Omit<BrowserOnlyInitialProofReservation, "state"> & { state: unknown; boundAtMs?: unknown };
+  const base = readBrowserOnlyInitialProofChallenge({ ...fields, state: "pending-proof" }, enrollment);
+  // Validate the terminal row, not just its generation field.
+  if (!base || (state !== "reserved-unattached" && state !== "bound-inactive") ||
+      typeof reservationId !== "string" || reservationId.length !== 40 || !reservationId.startsWith("blr_") ||
+      !uuid.test(reservationId.slice(4)) || !positiveInteger(consumedAtMs) || consumedAtMs < base.issuedAtMs ||
+      !positiveInteger(signedDeadlineMs) || signedDeadlineMs > base.expiresAtMs ||
+      !positiveInteger(reservedUntilMs) || reservedUntilMs !== Math.min(signedDeadlineMs, base.expiresAtMs, Date.parse(enrollment.grant.expiresAt)) ||
+      consumedAtMs >= reservedUntilMs ||
+      (state === "reserved-unattached" && Object.hasOwn(previous, "boundAtMs")) ||
+      (state === "bound-inactive" && (!positiveInteger(boundAtMs) || boundAtMs < consumedAtMs || boundAtMs >= reservedUntilMs))) return null;
+  return planBrowserOnlyInitialProofChallenge(enrollment, base, now, latestExpiry);
 }

@@ -2,7 +2,8 @@ import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol
 import { browserOnlyConnectorUnavailable, classifyConnectorIngress } from "../protocol.js";
 import type { AccountStorage } from "./account-store.js";
 import {
-  browserOnlyInitialProofChallengeKey, matchesBrowserOnlyInactiveBinding,
+  browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, matchesBrowserOnlyChallengeRequestCursor,
+  matchesBrowserOnlyInactiveBinding, readBrowserOnlyChallengeRequestLedger,
   readCurrentObservedBrowserOnlyEnrollment, sameObservedBrowserOnlyEnrollment,
 } from "./browser-only-pending-enrollment.js";
 import type { TimelyBrowserOnlyBinding } from "./browser-only-proof-verifier.js";
@@ -58,7 +59,13 @@ export class BrowserOnlyConnectorLane {
       let accepted: Response | undefined;
       await verifyAndBindBrowserOnlyInitialProof(this.storage, policy, presentation.attemptId, presentation.proof,
         observed => this.#run(async () => {
-          if (this.#lease || request.signal.aborted || !await this.#current(observed) ||
+          const incumbent = this.#lease;
+          if (incumbent) {
+            if (incumbent.socket.readyState === 1 && await this.#current(incumbent.observed) &&
+                this.#lease === incumbent && this.#withinLeaseWindow(incumbent.observed)) return;
+            this.#retire(incumbent);
+          }
+          if (request.signal.aborted || !await this.#current(observed) ||
               request.signal.aborted || !this.#withinLeaseWindow(observed)) return;
           let socket: WebSocket | undefined;
           try {
@@ -154,8 +161,13 @@ export class BrowserOnlyConnectorLane {
       if (!policy || policy.slot.revision !== binding.slotRevision || !this.#withinLeaseWindow(observed)) return false;
       const unchanged = await this.storage.transaction(async tx => {
         const current = await readCurrentObservedBrowserOnlyEnrollment(tx, policy);
-        return current !== null && sameObservedBrowserOnlyEnrollment(current, enrollment) &&
-          matchesBrowserOnlyInactiveBinding(await tx.get<unknown>(browserOnlyInitialProofChallengeKey(binding.registrationId)), binding);
+        if (!current || !sameObservedBrowserOnlyEnrollment(current, enrollment)) return false;
+        if (observed.challengeStorageKey === browserOnlyAuthenticatedProofChallengeKey(binding.registrationId)) {
+          const ledger = readBrowserOnlyChallengeRequestLedger(
+            await tx.get<unknown>(browserOnlyChallengeRequestLedgerKey(binding.registrationId)), current);
+          if (!ledger || !matchesBrowserOnlyChallengeRequestCursor(ledger, binding)) return false;
+        }
+        return matchesBrowserOnlyInactiveBinding(await tx.get<unknown>(observed.challengeStorageKey), binding);
       });
       return unchanged && this.#withinLeaseWindow(observed);
     } catch { return false; }
