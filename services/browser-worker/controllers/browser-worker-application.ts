@@ -43,7 +43,7 @@ type BrowserOnlyLocalPassiveTabs = Readonly<{
 
 type BrowserOnlyLocalFrame = BrowserOnlyFrameGrant & Readonly<{ clientIdentity: object }>;
 
-const B_FRAME_HTTP_TYPE = "application/vnd.mcp.browser-frame-request-v1+json";
+export const B_FRAME_HTTP_TYPE = "application/vnd.mcp.browser-frame-request-v1+json";
 const B_FRAME_HTTP_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const B_FRAME_HTTP_MAX_BYTES = 384 * 1024;
 const B_FRAME_HTTP_MAX_REQUESTS = 128; // No eviction into replayability.
