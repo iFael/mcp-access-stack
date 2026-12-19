@@ -1,9 +1,16 @@
-import { createBrowserOnlyAuthorityReceiver } from "@vs-code-gpt/shared";
+import { createBrowserOnlyAuthorityReceiver, createBrowserOnlyOpenedSiteReader,
+  type BrowserOnlyOpenedSitePorts } from "@vs-code-gpt/shared";
 import { loadBrowserWorkerConfig } from "./config/browser-worker-config.js";
 import { B_FRAME_HTTP_TYPE, BrowserWorkerApplication } from "./controllers/browser-worker-application.js";
+import { DirectPlaywrightDriver } from "./drivers/direct/direct-playwright-driver.js";
 import { createBrowserWorkerHttpServer } from "./infrastructure/browser-worker-http-server.js";
 import { BrowserOperationTelemetry } from "./infrastructure/browser-operation-telemetry.js";
-import { BrowserRuntime, type BrowserOnlyPassiveTabBinding } from "./services/browser-runtime.js";
+import { BrowserRuntime, type BrowserOnlyNativeGroup, type BrowserOnlyPassiveTabBinding } from "./services/browser-runtime.js";
+
+type BrowserOnlyOpenedSiteComposition = Readonly<{
+  nativeGroup: BrowserOnlyNativeGroup;
+  sitePorts(runtime: BrowserRuntime, signal: AbortSignal): Omit<BrowserOnlyOpenedSitePorts, "readLocalSelection"> | null;
+}>;
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const OWNER = /^[A-Za-z0-9:_-]+(?![\s\S])/u;
@@ -45,7 +52,7 @@ function readBinding(signal: AbortSignal): Promise<BrowserOnlyPassiveTabBinding>
 /** Selected by the dedicated Linux parent only. The inherited selector
  * identifies an existing local runtime/task, never a Page or a viewer grant.
  * The HTTP server exposes the single existing private data operation only. */
-export async function startBrowserOnlyInheritedWorker(): Promise<void> {
+export async function startBrowserOnlyInheritedWorker(composition?: BrowserOnlyOpenedSiteComposition): Promise<void> {
   if (process.platform !== "linux" || process.connected !== true || !process.send) {
     throw new Error("Dedicated Linux Worker IPC is required");
   }
@@ -81,20 +88,23 @@ export async function startBrowserOnlyInheritedWorker(): Promise<void> {
       throw new Error("Dedicated loopback browser configuration is required");
     }
     const telemetry = new BrowserOperationTelemetry(config.runtimeDirectory);
-    const bound = await BrowserRuntime.create(config, undefined, { telemetry, browserOnlyPassiveTabs });
+    const bound = await BrowserRuntime.create(config, current => new DirectPlaywrightDriver(current, "browser-only"), {
+      telemetry, browserOnlyPassiveTabs,
+      ...(composition ? { browserOnlyNativeGroup: composition.nativeGroup } : {}),
+    });
     if (lifetime.signal.aborted || process.connected !== true) {
       await bound.shutdown();
       throw new Error("Dedicated Linux Worker IPC ended during startup");
     }
     runtime = bound;
-    let projection: ReturnType<BrowserRuntime["createBrowserOnlyLocalSelection"]> = null;
-    authority = createBrowserOnlyAuthorityReceiver(process, () => {
-      if (lifetime.signal.aborted) return null;
-      const current = projection?.current();
-      if (current) return current;
-      projection = bound.createBrowserOnlyLocalSelection(lifetime.signal);
-      return projection?.current() ?? null;
-    });
+    // No caller-visible configuration activates site authority. An ordinary
+    // installed child can be ready for IPC while all frame offers fail closed.
+    const site = composition?.sitePorts(bound, lifetime.signal);
+    const selected = createBrowserOnlyOpenedSiteReader(browserOnlyPassiveTabs, lifetime.signal, site ? {
+      readOpenedSite: () => site.readOpenedSite(), resolveAuthorizedOpen: id => site.resolveAuthorizedOpen(id),
+      readLocalSelection: () => bound.readBrowserOnlyOpenedSitePage(),
+    } : undefined);
+    authority = createBrowserOnlyAuthorityReceiver(process, selected);
     if (!authority) throw new Error("Dedicated Linux Worker authority is unavailable");
     const application = new BrowserWorkerApplication(config, bound, telemetry, undefined, undefined, authority.current);
     const listener = createBrowserWorkerHttpServer({
