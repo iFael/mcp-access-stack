@@ -44,6 +44,38 @@ it("defaults B wire off, and never uses the legacy frame function for a B wire r
   expect(wire).toHaveBeenCalledTimes(1);
   expect(enabled.legacy).not.toHaveBeenCalled();
   expect(disabled.legacy).not.toHaveBeenCalled();
+
+  // Only the explicit B-only fence can trigger one retry on the same URL.
+  for (const [status, delay, expectedCalls, admitRetry] of [
+    [404, "1", 1, false], [409, "5001", 1, false], [409, "1", 2, false], [409, "1", 2, true],
+  ] as const) {
+    const lifecycle = new AbortController();
+    let requests = 0;
+    const waiting = viewer(async () => {
+      if (++requests === 2 && admitRetry) return createBrowserOnlyViewerWireResponse({
+        signal: lifecycle.signal, stop: () => {}, deadline: Date.now() + 1_000,
+        releaseFirst: async emit => emit(jpeg),
+      });
+      return new Response(null, { status, headers: { "x-mcp-browser-view-retry-ms": delay } });
+    });
+    const fetchFrameResponse = jest.fn(async (target: string) => {
+      const reply = await waiting.handler.handle(new Request(target, { headers }));
+      Object.defineProperty(reply, "url", { value: target });
+      return reply;
+    });
+    const decodeJpeg = jest.fn(async () => ({ close() {} }));
+    const client = createBrowserOnlyViewerWireClient({
+      binding, expectedOrigin: origin, revoked: lifecycle.signal, automaticRetry: true, fetchFrameResponse,
+      decodeJpeg, paint: () => true, clear() {},
+    });
+    try {
+      expect(await client.paintFirstFrame()).toBe(admitRetry);
+      expect(fetchFrameResponse).toHaveBeenCalledTimes(expectedCalls);
+      expect(fetchFrameResponse.mock.calls.every(([target]) => target === url)).toBe(true);
+      expect(decodeJpeg).toHaveBeenCalledTimes(admitRetry ? 1 : 0);
+      expect(waiting.legacy).not.toHaveBeenCalled();
+    } finally { lifecycle.abort(); }
+  }
 });
 
 it.each(["painted", "decode held"] as const)("observes server EOF after %s without a shared client signal", async (phase) => {

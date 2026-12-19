@@ -2,6 +2,7 @@ import { createBrowserOnlyViewerRenderer } from "./browser-only-viewer-renderer.
 import {
   BROWSER_ONLY_VIEWER_FRAME_BYTES, BROWSER_ONLY_VIEWER_RECORD_PREFIX_BYTES, BROWSER_ONLY_VIEWER_WIRE_MAX_MS,
   BROWSER_ONLY_VIEWER_WIRE_MEDIA, BROWSER_ONLY_VIEWER_WIRE_TTL_HEADER,
+  BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER, readBrowserOnlyViewerRetryMs,
 } from "./browser-only-viewer-wire-protocol.js";
 
 type BrowserOnlyBinding = Readonly<{
@@ -165,10 +166,24 @@ function wireRecordReader(
   };
 }
 
-/** One wire response. The revocation observed here comes from the
- * authenticated response, timeout, or local page lifecycle (never URL data). */
+function waitForAutomaticRetry(signal: AbortSignal, delayMs: number): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const timer = setTimeout(() => finish(true), delayMs);
+    const abort = () => finish(false);
+    function finish(continueOpening: boolean) {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      resolve(continueOpening && !signal.aborted);
+    }
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+/** One accepted wire response. An opted-in automatic B page can wait once
+ * for an explicit fence; ordinary denials and stream EOF stay terminal. */
 export function createBrowserOnlyViewerWireClient<Frame extends { close(): void }>(
-  ports: ClientPorts<Frame> & Readonly<{ continuous?: true }>,
+  ports: ClientPorts<Frame> & Readonly<{ continuous?: true; automaticRetry?: true }>,
 ) {
   const { binding, expectedOrigin, revoked, fetchFrameResponse, decodeJpeg, paint, clear } = ports;
   const requested = frameUrl(expectedOrigin, binding);
@@ -217,11 +232,26 @@ export function createBrowserOnlyViewerWireClient<Frame extends { close(): void 
       };
       signal.addEventListener("abort", dispose, { once: true });
 
-      const response = await fetchFrameResponse(requested, {
+      const fetchWire = () => fetchFrameResponse(requested, {
         method: "GET", mode: "same-origin", credentials: "same-origin", redirect: "error",
         cache: "no-store", referrerPolicy: "no-referrer", signal,
         headers: { accept: BROWSER_ONLY_VIEWER_WIRE_MEDIA },
       });
+      let response = await fetchWire();
+      const retryMs = ports.automaticRetry === true && response.status === 409 &&
+        !response.redirected && response.url === requested
+        ? readBrowserOnlyViewerRetryMs(response.headers.get(BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER)) : null;
+      if (retryMs !== null && current()) {
+        void response.body?.cancel().catch(() => {});
+        clearTimeout(timeout);
+        if (!await waitForAutomaticRetry(signal, retryMs) || signal.aborted) return null;
+        // No grant was opened on the first response. Count the ordinary
+        // wire budget from the start of this single fresh request.
+        start = performance.now();
+        deadline = start + BROWSER_ONLY_VIEWER_WIRE_MAX_MS;
+        timeout = setTimeout(invalidate, BROWSER_ONLY_VIEWER_WIRE_MAX_MS);
+        response = await fetchWire();
+      }
       const body = response.body;
       if (!body) return null;
       const ttl = response.headers.get(BROWSER_ONLY_VIEWER_WIRE_TTL_HEADER);

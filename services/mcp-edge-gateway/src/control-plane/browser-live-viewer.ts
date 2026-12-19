@@ -1,5 +1,6 @@
 import {
   BROWSER_ONLY_VIEWER_WIRE_MAX_MS, BROWSER_ONLY_VIEWER_WIRE_MEDIA, BROWSER_ONLY_VIEWER_WIRE_TTL_HEADER,
+  BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER, readBrowserOnlyViewerRetryMs,
 } from "./browser-only-viewer-wire-protocol.js";
 
 export type BrowserViewerScope =
@@ -45,6 +46,7 @@ export type BrowserLiveViewerDependencies = {
   browserOnlyFrame?(request: Request, scope: Extract<BrowserViewerScope, { kind: "runtime" }>): Promise<Response>;
   // Trusted B-only authority; not supplied by the production Viewer.
   browserOnlyWireFrame?(request: Request, scope: Extract<BrowserViewerScope, { kind: "runtime" }>): Promise<Response>;
+  browserOnlyPage?(request: Request, scope: Extract<BrowserViewerScope, { kind: "runtime" }>): Promise<Response>;
   authorizeSource(userId: string, scope: BrowserViewerScope): Promise<boolean>;
   frame(
     request: Request,
@@ -87,6 +89,12 @@ export class BrowserLiveViewer {
           request.headers.get("sec-fetch-site") !== "same-origin") return unavailable();
       try {
         const reply = await wire(request, scope);
+        const retryMs = readBrowserOnlyViewerRetryMs(reply.headers.get(BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER));
+        if (!request.signal.aborted && reply.status === 409 && !reply.body && retryMs !== null) {
+          return withPrivateHeaders(new Response(null, { status: 409, headers: {
+            [BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER]: String(retryMs),
+          } }));
+        }
         const ttl = reply.headers.get(BROWSER_ONLY_VIEWER_WIRE_TTL_HEADER);
         if (reply.status !== 200 || reply.headers.get("content-type") !== BROWSER_ONLY_VIEWER_WIRE_MEDIA || !reply.body ||
             !ttl || !/^\d{1,5}$/u.test(ttl) || +ttl <= 0 || +ttl > BROWSER_ONLY_VIEWER_WIRE_MAX_MS) {
@@ -105,6 +113,11 @@ export class BrowserLiveViewer {
       const unavailable = () => withPrivateHeaders(new Response(null, { status: 404 }));
       try {
         if (await blockLegacyRuntime(scope)) {
+          // A private B page may have its own owner session; never fall back to A.
+          if (!isFrame && !isControl && url.protocol === "https:" && url.pathname === pagePath && !url.search &&
+              (request.method === "GET" || request.method === "POST") && this.dependencies.browserOnlyPage) {
+            return withPrivateHeaders(await this.dependencies.browserOnlyPage(request, scope));
+          }
           const frame = this.dependencies.browserOnlyFrame;
           // Only the first frame on the existing GET route. No login, page,
           // control or fallback is granted by the legacy isolation veto.

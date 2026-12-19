@@ -15,7 +15,8 @@ import ts from "typescript";
 import { openInheritedBWireFixture } from "./browser-only-inherited-b-wire-fixture.js";
 import { readBrowserOnlyWorkerFrame } from "../../../mcp-gateway/src/browser/browser-only-worker-frame-client.js";
 import { BrowserLiveViewer } from "../../../mcp-edge-gateway/src/control-plane/browser-live-viewer.js";
-import { BrowserOnlyViewerConsentAuthority } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-consent.js";
+import { BrowserOnlyViewerConsentAuthority, type BrowserOnlyViewerConsentGrant } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-consent.js";
+import { BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-wire-protocol.js";
 import { prepareComposedViewerEdge } from "../../../mcp-edge-gateway/test/browser-only-composed-viewer-fixture.js";
 import { BrowserWorkerApplication } from "../../controllers/browser-worker-application.js";
 import { BrowserRuntime } from "../../services/browser-runtime.js";
@@ -33,7 +34,7 @@ const edgeModules = new URL("../../../mcp-edge-gateway/src/control-plane/", impo
 const modules = [
   "browser-only-viewer-client", "browser-only-viewer-renderer", "browser-only-viewer-wire-protocol",
 ];
-const pageHtml = (binding: { runtimeId: string; browserEpoch: string; taskId: string; tabId: string }) => `<!doctype html><canvas width="2" height="2"></canvas>
+const pageHtml = (binding: { runtimeId: string; browserEpoch: string; taskId: string; tabId: string }, automaticRetry = false) => `<!doctype html><canvas width="2" height="2"></canvas>
 <script type="module">
 import { createBrowserOnlyViewerWireClient } from "/fixture-assets/browser-only-viewer-client.js";
 const canvas = document.querySelector("canvas"), ctx = canvas.getContext("2d");
@@ -41,6 +42,7 @@ const lifecycle = new AbortController();
 addEventListener("pagehide", () => lifecycle.abort(), { once: true });
 const client = createBrowserOnlyViewerWireClient({
   binding: ${JSON.stringify(binding)}, expectedOrigin: location.origin, revoked: lifecycle.signal, continuous: true,
+  automaticRetry: ${automaticRetry},
   fetchFrameResponse: fetch.bind(globalThis),
   decodeJpeg: bytes => createImageBitmap(new Blob([bytes], {type:"image/jpeg"})),
   paint: image => {
@@ -328,13 +330,19 @@ async function waitForChildMessage(child: ReturnType<typeof fork>, detail: () =>
   } finally { clearTimeout(timer); }
 }
 
-linuxIt("carries the durable B claim into the same IPC child that captures and serves the native Page", async () => {
+linuxIt("carries the durable B claim into the same IPC child that captures and serves the native Page",
+  () => exerciseNativeViewer(false));
+linuxIt("closes and reopens a real Chrome tab without renewing the owner sign-in",
+  () => exerciseNativeViewer(true));
+
+async function exerciseNativeViewer(automatic: boolean): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), "viewer-inherited-e2e-"));
   const keyPath = join(directory, "key.pem"), certPath = join(directory, "cert.pem");
   const held = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const nextHeld = Promise.withResolvers<void>();
   const nextRelease = Promise.withResolvers<void>();
+  const heldDrained = Promise.withResolvers<void>();
   let chrome: Browser | undefined;
   let child: ReturnType<typeof fork> | undefined;
   let bridge: Awaited<ReturnType<typeof openInheritedBWireFixture>> | undefined;
@@ -361,7 +369,8 @@ linuxIt("carries the durable B claim into the same IPC child that captures and s
       }).outputText] as const;
     })));
     chrome = await chromium.launch({ headless: true, args: ["--ignore-certificate-errors-spki-list=" + pin] });
-    const page = await chrome.newPage();
+    const context = await chrome.newContext();
+    const page = await context.newPage();
     const transport = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
     type Ready = { type: string; pid: number; port: number; selection: {
       ownerScope: string; taskId: string; tabId: string; selectionRevision: number;
@@ -395,11 +404,18 @@ linuxIt("carries the durable B claim into the same IPC child that captures and s
     const scope = { ...approved, selectionRevision: ready.selection.selectionRevision };
     const keySelection = "fixture:actual-child-selection";
     await edge.storage.put(keySelection, scope);
+    const automaticSelection = { selection: scope, profileId: "fixture-linux-b", keyVersion: 1,
+      keyFingerprint: edge.keyFingerprint, phase: "view-only-safe" as const };
+    type SelectionReader = ConstructorParameters<typeof BrowserOnlyViewerConsentAuthority>[0]["readCurrentSelection"];
+    const readCurrentSelection: SelectionReader = async tx =>
+      edge.lane.ownsSocket(edge.socket) && child?.connected === true ? await tx.get<typeof scope>(keySelection) ?? null : null;
     const authority = new BrowserOnlyViewerConsentAuthority({
-      origin, storage: edge.storage, ownerOAuth: edge.oauth,
-      readCurrentSelection: async tx => edge.lane.ownsSocket(edge.socket) && child?.connected === true
-        ? (await tx.get<typeof scope>(keySelection) ?? null) : null,
+      origin, storage: edge.storage, ownerOAuth: edge.oauth, readCurrentSelection,
       runAuthorityMutation: work => edge.lane.runAuthorityMutation(work),
+      ...(automatic ? { automatic: { async readAuthorizedSelection(tx: Parameters<SelectionReader>[0]) {
+        const selection = await readCurrentSelection(tx);
+        return selection ? { ...automaticSelection, selection } : null;
+      } } } : {}),
     });
     const owner = await edge.oauth.authenticateViewer(password);
     if (!owner) throw new Error("Expected the fixture owner");
@@ -407,23 +423,38 @@ linuxIt("carries the durable B claim into the same IPC child that captures and s
     let leaseSignal: AbortSignal | undefined;
     let captures = 0;
     let legacy = 0;
+    let signIns = 0;
+    const automaticGrants: BrowserOnlyViewerConsentGrant[] = [];
     wire.mount(worker, channel, candidate => candidate.ownerUserId === scope.ownerUserId &&
       candidate.registrationId === scope.registrationId && candidate.connectionGeneration === scope.connectionGeneration &&
       candidate.slotRevision === scope.slotRevision && candidate.selectionRevision === scope.selectionRevision &&
       candidate.runtimeId === scope.runtimeId && candidate.browserEpoch === scope.browserEpoch &&
       candidate.attemptId === scope.attemptId && candidate.taskId === scope.taskId && candidate.tabId === scope.tabId,
     async () => {
-      if (++captures === 2) { held.resolve(); await release.promise; }
+      if (++captures === 2) { held.resolve(); await release.promise; heldDrained.resolve(); }
       if (captures === 4) { nextHeld.resolve(); await nextRelease.promise; }
     });
     const viewer = new BrowserLiveViewer(edge.storage, {
       authenticate: async () => null, credentialVersion: async () => "", registerViewerDevice: async () => "",
       viewerDeviceAuthorized: async () => false, blockLegacyRuntime: async () => true, authorizeSource: async () => false,
       frame: async () => { legacy++; return new Response(null, { status: 404 }); },
+      ...(automatic ? { browserOnlyPage: (
+        request: Request, requested: Parameters<BrowserOnlyViewerConsentAuthority["handleAutomaticPage"]>[1],
+      ) => {
+        if (request.method === "POST") signIns++;
+        return authority.handleAutomaticPage(request, requested, selection =>
+          new Response(pageHtml(selection, true), { headers: { "content-type": "text/html" } }));
+      } } : {}),
       browserOnlyWireFrame: async (request, requested) => {
-        const access = authority.forViewer(request, requested);
-        const grant = await access.authenticate();
-        if (!grant) return new Response(null, { status: 404 });
+        let waitMs: number | undefined;
+        const access = automatic ? await authority.openAutomatic(request, requested, delay => { waitMs = delay; })
+          : authority.forViewer(request, requested);
+        if (waitMs !== undefined && !request.signal.aborted) {
+          return new Response(null, { status: 409, headers: { [BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER]: String(waitMs) } });
+        }
+        const grant = await access?.authenticate();
+        if (!access || !grant) return new Response(null, { status: 404 });
+        if (automatic) automaticGrants.push(grant);
         const phase = new AbortController();
         return edge.lane.requestBrowserOnlyViewerFrame(requested, access, async (socket, input, signal) => {
           if (socket !== edge.socket || !edge.lane.ownsSocket(socket) || signal.aborted ||
@@ -441,11 +472,33 @@ linuxIt("carries the durable B claim into the same IPC child that captures and s
       const target = req.url ?? "/";
       const asset = assets.get(target);
       if (asset) { res.writeHead(200, { "content-type": "text/javascript" }); res.end(asset); return; }
-      if (target === grantViewPath) {
+      if (!automatic && target === grantViewPath) {
         res.writeHead(200, { "content-type": "text/html" }); res.end(pageHtml(scope)); return;
       }
-      void viewer.handle(new Request(origin + target, { headers: toHeaders(req) }))
-        .then(reply => send(reply, res)).catch(() => res.destroy());
+      if (!automatic) {
+        void viewer.handle(new Request(origin + target, { headers: toHeaders(req) }))
+          .then(reply => send(reply, res)).catch(() => res.destroy());
+        return;
+      }
+      const requestLifetime = new AbortController();
+      res.once("close", () => requestLifetime.abort());
+      void (async () => {
+        const method = req.method ?? "GET";
+        let body = "";
+        if (method === "POST") {
+          req.setEncoding("utf8");
+          for await (const chunk of req) {
+            body += String(chunk);
+            if (Buffer.byteLength(body) > 4096) throw new Error("Fixture request too large");
+          }
+        }
+        const reply = await viewer.handle(new Request(origin + target, {
+          method, headers: toHeaders(req), signal: requestLifetime.signal,
+          ...(method === "POST" ? { body } : {}),
+        }));
+        if (!res.destroyed) await send(reply, res);
+        else await reply.body?.cancel();
+      })().catch(() => res.destroy());
     };
     const confirm = async () => {
       const draft = await authority.prepare(owner);
@@ -461,12 +514,7 @@ linuxIt("carries the durable B claim into the same IPC child that captures and s
         domain: "127.0.0.1", path: grantViewPath, secure: true, httpOnly: true, sameSite: "Strict" }]);
       return confirmation.grantId;
     };
-    const first = await confirm();
-    await page.goto(origin + grantViewPath);
     const pixel = "document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data";
-    await page.waitForFunction("document.body.dataset.paintCount === '1'", null, { timeout: 4_000 });
-    expect(await page.evaluate<number>(pixel + "[0]")).toBeGreaterThan(155);
-    expect(await page.evaluate<number>(pixel + "[2]")).toBeLessThan(85);
     async function expectPending(pending: Promise<void>) {
       let holdTimer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -475,6 +523,54 @@ linuxIt("carries the durable B claim into the same IPC child that captures and s
         })]);
       } finally { clearTimeout(holdTimer); }
     }
+    if (automatic) {
+      const policy = await authority.configureAutomatic(new Request(origin + "/admin/devices", {
+        method: "POST", headers: { origin, "sec-fetch-site": "same-origin" },
+      }), password, null, automaticSelection);
+      if (!policy) throw new Error("Expected the synthetic owner to enable automatic viewing once");
+      await page.goto(origin + grantViewPath);
+      await page.locator('input[name="owner_password"]').fill(password);
+      await page.getByRole("button", { name: "Entrar" }).click();
+      await page.waitForFunction("document.body.dataset.paintCount === '1'", null, { timeout: 4_000 });
+      expect(await page.evaluate<number>(pixel + "[0]")).toBeGreaterThan(155);
+      await expectPending(held.promise);
+      const [closedGrant] = automaticGrants;
+      if (!closedGrant) throw new Error("Expected the claimed automatic grant before closing Chrome");
+      expect(captures).toBe(2);
+      expect(leaseSignal?.aborted).toBe(false);
+      await page.close(); // Real Chrome tab, with the BrowserContext left alive.
+      expect(page.isClosed()).toBe(true);
+      await expectPending(wire.whenStopped(closedGrant.grantId));
+      expect(leaseSignal?.aborted).toBe(true);
+      expect(Date.now()).toBeLessThan(closedGrant.expiresAtMs); // Not a timer-only cancellation.
+      expect(edge.lane.ownsSocket(edge.socket)).toBe(true);
+      expect(worker.connected).toBe(true);
+      release.resolve();
+      await expectPending(heldDrained.promise);
+      expect(await authority.readAutomaticPanel(owner)).toMatchObject({ enabled: true, revision: policy.revision });
+      expect(captures).toBe(2);
+      const reopened = await context.newPage();
+      expect(Date.now()).toBeLessThan(closedGrant.expiresAtMs);
+      const waitOnFence = reopened.waitForResponse(response =>
+        response.url() === origin + grantViewPath + "/frame?afterSeq=0" && response.status() === 409, { timeout: 4_000 });
+      await reopened.goto(origin + grantViewPath);
+      expect(Number(await (await waitOnFence).headerValue(BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER))).toBeGreaterThan(0);
+      await reopened.waitForFunction("Number(document.body.dataset.paintCount) >= 1", null, { timeout: 8_000 });
+      expect(await reopened.locator('input[name="owner_password"]').count()).toBe(0);
+      expect(await reopened.evaluate<number>(pixel + "[0]")).toBeGreaterThan(155);
+      expect(automaticGrants).toHaveLength(2);
+      expect(automaticGrants[1]?.grantId).not.toBe(closedGrant.grantId);
+      expect(automaticGrants[1]?.sessionRef).toBe(closedGrant.sessionRef);
+      expect(automaticGrants[1]?.connectionGeneration).toBe(closedGrant.connectionGeneration);
+      expect(signIns).toBe(1);
+      expect(legacy).toBe(0);
+      return;
+    }
+    const first = await confirm();
+    await page.goto(origin + grantViewPath);
+    await page.waitForFunction("document.body.dataset.paintCount === '1'", null, { timeout: 4_000 });
+    expect(await page.evaluate<number>(pixel + "[0]")).toBeGreaterThan(155);
+    expect(await page.evaluate<number>(pixel + "[2]")).toBeLessThan(85);
     await expectPending(held.promise);
     const revoke = new Request(origin + grantViewPath, {
       method: "POST", headers: { origin, "sec-fetch-site": "same-origin" },
@@ -519,4 +615,4 @@ linuxIt("carries the durable B claim into the same IPC child that captures and s
     await stopServer();
     await rm(directory, { recursive: true, force: true });
   }
-});
+}

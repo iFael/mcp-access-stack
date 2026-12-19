@@ -6,6 +6,13 @@ const DRAFT_KEY = "browser-only:viewer-consent:v1:draft";
 const CURRENT_KEY = "browser-only:viewer-consent:v1:current";
 const AUTOMATIC_KEY = "browser-only:viewer-consent:v1:automatic";
 const AUTOMATIC_GRANT_MS = 5_000;
+const AUTO_COOKIE = "__Secure-mcpv3-browser-b-session";
+const AUTO_VIEWER_KEY = "browser-only:viewer-session:v1:current";
+const AUTO_ATTEMPTS_KEY = "browser-only:viewer-session:v1:attempts";
+const AUTO_SESSION_MS = 60 * 60 * 1000;
+const AUTO_PAGE_HEADERS = {
+  "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff",
+};
 const COOKIE = "__Secure-mcpv3-browser-only-viewer";
 const DRAFT_MS = 120_000;
 const GRANT_MS = 30_000;
@@ -39,6 +46,7 @@ type AutomaticSelection = Readonly<{
   phase: "view-only-safe";
 }>;
 type AutomaticViewerSession = Owner & Readonly<{ sessionRef: string; expiresAtMs: number }>;
+type OwnAutomaticSession = AutomaticViewerSession & Readonly<{ policyRevision: string; runtimeId: string; tokenDigest: string }>;
 type AutomaticPolicy = Readonly<{ revision: string; ownerUserId: string; credentialVersion: string; scope: string | null }>;
 type ViewerScope = Pick<BrowserOnlyViewerSelection, "runtimeId" | "browserEpoch" | "taskId" | "tabId">;
 type AutomaticAccess = Readonly<{
@@ -88,7 +96,7 @@ type Ports = Readonly<{
    * The Viewer session must be dedicated to B, not the admin or A session. */
   automatic?: Readonly<{
     readAuthorizedSelection(tx: Pick<AccountStorage, "get">): Promise<AutomaticSelection | null>;
-    readOwnerViewerSession(tx: Pick<AccountStorage, "get">, request: Request): Promise<AutomaticViewerSession | null>;
+    readOwnerViewerSession?(tx: Pick<AccountStorage, "get">, request: Request): Promise<AutomaticViewerSession | null>;
   }>;
   now?(): number;
 }>;
@@ -121,9 +129,11 @@ function pathOf(b: ViewerScope): string {
   return "/viewer/runtime/" + [b.runtimeId, b.browserEpoch, b.taskId, b.tabId].map(encodeURIComponent).join("/");
 }
 
-function readToken(request: Request): string | null {
+function readToken(request: Request): string | null { return readNamedToken(request, COOKIE); }
+
+function readNamedToken(request: Request, name: string): string | null {
   const values = request.headers.get("cookie")?.split(";").map(s => s.trim())
-    .filter(s => s.startsWith(COOKIE + "=")).map(s => s.slice(COOKIE.length + 1));
+    .filter(s => s.startsWith(name + "=")).map(s => s.slice(name.length + 1));
   return values?.length === 1 && /^[A-Za-z0-9_-]{43}$/u.test(values[0] ?? "") ? values[0] ?? null : null;
 }
 
@@ -137,6 +147,28 @@ function newToken(): string {
   return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 }
 
+
+async function readAutomaticPassword(request: Request): Promise<string | null> {
+  if (!/^application\/x-www-form-urlencoded(?:;\s*charset=utf-8)?$/iu.test(request.headers.get("content-type") ?? "")) return null;
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  try {
+    const bytes = new Uint8Array(4096);
+    let size = 0;
+    for (;;) {
+      const chunk = await reader.read();
+      if (request.signal.aborted) return null;
+      if (chunk.done) break;
+      if (chunk.value.byteLength > bytes.byteLength - size) return null;
+      bytes.set(chunk.value, size);
+      size += chunk.value.byteLength;
+    }
+    const form = new URLSearchParams(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)));
+    const password = form.get("owner_password");
+    return [...form.keys()].length === 1 && password && password.length <= 2048 ? password : null;
+  } catch { return null; }
+  finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
+}
 
 function automaticScope(a: AutomaticSelection | null, now: number): string | null {
   if (!a || a.phase !== "view-only-safe" || !bound(a.selection, now) ||
@@ -317,12 +349,149 @@ export class BrowserOnlyViewerConsentAuthority {
   }
 
 
+
+  /** Dashboard-only readback. This does not authenticate a B Viewer. */
+  async readAutomaticPanel(owner: Owner) {
+    const automatic = this.ports.automatic;
+    if (!automatic) return null;
+    try {
+      return await this.ports.storage.transaction(async tx => {
+        if (await readPinnedOwnerCredentialVersion(tx, owner.userId) !== owner.credentialVersion) return null;
+        const policy = await tx.get<AutomaticPolicy>(AUTOMATIC_KEY);
+        if (policy && policy.ownerUserId !== owner.userId) return null;
+        const status = { revision: policy?.revision ?? null,
+          enabled: !!policy?.scope && policy.credentialVersion === owner.credentialVersion };
+        const paused = { ...status, selection: null, confirmationDigest: "" };
+        try {
+          const observed = await automatic.readAuthorizedSelection(tx);
+          const selection = await this.ports.readCurrentSelection(tx);
+          const now = this.#now();
+          const scope = automaticScope(observed, now);
+          if (!observed || !scope || !bound(selection, now) || selection.ownerUserId !== owner.userId ||
+              selectionKey(selection) !== selectionKey(observed.selection) || (status.enabled && scope !== policy?.scope)) {
+            return paused;
+          }
+          return { ...status, selection: observed,
+            confirmationDigest: await digest(JSON.stringify([owner.userId, owner.credentialVersion,
+              status.revision, scope, selectionKey(selection)])) };
+        } catch { return paused; /* Lost selection must not hide the OFF action. */ }
+      });
+    } catch { return null; }
+  }
+
+  /** Only a trusted B branch should call this page handler. Its account
+   * proof creates a B-only session, never a grant or a control session. */
+  async handleAutomaticPage(request: Request, requested: ViewerScope,
+    render: (selection: ViewerScope) => Response): Promise<Response> {
+    const off = () => new Response(null, { status: 404, headers: AUTO_PAGE_HEADERS });
+    try {
+      const url = new URL(request.url);
+      if (!this.ports.automatic || request.signal.aborted || url.protocol !== "https:" ||
+          url.origin !== this.ports.origin || url.search || url.hash || url.pathname !== pathOf(requested)) return off();
+      if (request.method === "GET") {
+        const context = await this.ports.storage.transaction(async tx => {
+          const current = await this.#automaticPageContext(tx, requested);
+          if (!current) return null;
+          const session = await this.#readOwnAutomaticSession(tx, request);
+          return { ...current, session: session?.policyRevision === current.policy.revision ? session : null };
+        });
+        if (!context || request.signal.aborted) return off();
+        if (!context.session) {
+          if (!sameViewerScope(context.selection, requested)) return off();
+          return new Response('<!doctype html><meta charset="utf-8"><title>Visualizador VM2</title>' +
+            '<form method="post"><label>Senha da conta <input name="owner_password" type="password" ' +
+            'autocomplete="current-password" maxlength="2048" required></label><button>Entrar</button></form>',
+          { headers: { ...AUTO_PAGE_HEADERS, "content-type": "text/html; charset=utf-8",
+            "content-security-policy": "default-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'" } });
+        }
+        if (!sameViewerScope(context.selection, requested)) return new Response(null, { status: 303,
+          headers: { ...AUTO_PAGE_HEADERS, location: pathOf(context.selection) } });
+        return render(context.selection);
+      }
+      if (request.method !== "POST" || request.headers.get("origin") !== this.ports.origin ||
+          request.headers.get("sec-fetch-site") !== "same-origin") return off();
+      const password = await readAutomaticPassword(request);
+      if (!password || request.signal.aborted) return off();
+      const reservation = await this.ports.storage.transaction(async tx => {
+        const prior = await tx.get<{ count: number; until: number }>(AUTO_ATTEMPTS_KEY);
+        const current = await this.#automaticPageContext(tx, requested);
+        const now = this.#now();
+        if (!current || !sameViewerScope(current.selection, requested) || request.signal.aborted ||
+            (prior && prior.until > now && prior.count >= 5)) return null;
+        await tx.put(AUTO_ATTEMPTS_KEY, prior && prior.until > now
+          ? { ...prior, count: prior.count + 1 } : { count: 1, until: now + 60_000 });
+        return current.policy;
+      });
+      if (!reservation || request.signal.aborted) return off();
+      const owner = await this.ports.ownerOAuth.authenticateViewer(password);
+      if (!owner || owner.userId !== reservation.ownerUserId || request.signal.aborted) return off();
+      const token = newToken();
+      const tokenDigest = await digest(token);
+      const issued = await this.ports.runAuthorityMutation(() => this.ports.storage.transaction(async tx => {
+        const current = await this.#automaticPageContext(tx, requested);
+        if (!current || current.policy.revision !== reservation.revision || !sameViewerScope(current.selection, requested) ||
+            current.policy.credentialVersion !== owner.credentialVersion || request.signal.aborted) return null;
+        const record = { ...owner, sessionRef: crypto.randomUUID(), policyRevision: current.policy.revision,
+          runtimeId: current.selection.runtimeId, expiresAtMs: this.#now() + AUTO_SESSION_MS, tokenDigest } satisfies OwnAutomaticSession;
+        const prior = await tx.get<OwnAutomaticSession>(AUTO_VIEWER_KEY);
+        const view = await tx.get<ConsentRow>(CURRENT_KEY);
+        await tx.put(AUTO_VIEWER_KEY, record);
+        if (prior && view?.automaticRevision && view.grant.sessionRef === prior.sessionRef && view.state !== "revoked") {
+          await tx.put(CURRENT_KEY, { ...view, state: "revoked" } satisfies ConsentRow);
+        }
+        await tx.delete(AUTO_ATTEMPTS_KEY);
+        if (request.signal.aborted) throw new Error("Viewer sign-in ended before commit");
+        return record;
+      }));
+      if (!issued || request.signal.aborted) return off();
+      const delivered = await this.ports.storage.transaction(async tx => {
+        const current = await this.#automaticPageContext(tx, requested);
+        const stored = await tx.get<OwnAutomaticSession>(AUTO_VIEWER_KEY);
+        return !!current && current.policy.revision === issued.policyRevision && sameViewerScope(current.selection, requested) &&
+          stored?.sessionRef === issued.sessionRef && stored.tokenDigest === tokenDigest && issued.expiresAtMs > this.#now();
+      });
+      if (!delivered || request.signal.aborted) return off();
+      return new Response(null, { status: 303, headers: {
+        ...AUTO_PAGE_HEADERS, location: pathOf(requested),
+        "set-cookie": AUTO_COOKIE + "=" + token + "; Path=/viewer/runtime/" + requested.runtimeId +
+          "; HttpOnly; Secure; SameSite=Strict; Max-Age=" + String(AUTO_SESSION_MS / 1000),
+      } });
+    } catch { return off(); }
+  }
+
+  async #automaticPageContext(tx: Pick<AccountStorage, "get">, requested: ViewerScope) {
+    const policy = await tx.get<AutomaticPolicy>(AUTOMATIC_KEY);
+    if (!policy?.scope || !this.ports.automatic ||
+        await readPinnedOwnerCredentialVersion(tx, policy.ownerUserId) !== policy.credentialVersion) return null;
+    const observed = await this.ports.automatic.readAuthorizedSelection(tx);
+    const selection = await this.ports.readCurrentSelection(tx);
+    const now = this.#now();
+    return observed && bound(selection, now) && automaticScope(observed, now) === policy.scope &&
+      selectionKey(selection) === selectionKey(observed.selection) && selection.ownerUserId === policy.ownerUserId &&
+      selection.runtimeId === requested.runtimeId && selection.taskId === requested.taskId && selection.tabId === requested.tabId
+      ? { selection, policy } : null;
+  }
+
+  async #readOwnAutomaticSession(tx: Pick<AccountStorage, "get">, request: Request) {
+    const token = readNamedToken(request, AUTO_COOKIE);
+    if (!token) return null;
+    const row = await tx.get<OwnAutomaticSession>(AUTO_VIEWER_KEY);
+    if (!row || row.tokenDigest !== await digest(token)) return null;
+    const policy = await tx.get<AutomaticPolicy>(AUTOMATIC_KEY);
+    const url = new URL(request.url);
+    return row && policy?.scope && policy.revision === row.policyRevision && url.origin === this.ports.origin &&
+      url.pathname.startsWith("/viewer/runtime/" + row.runtimeId + "/") && row.userId === policy.ownerUserId &&
+      row.credentialVersion === policy.credentialVersion && row.expiresAtMs > this.#now() &&
+      await readPinnedOwnerCredentialVersion(tx, row.userId) === row.credentialVersion ? row : null;
+  }
+
   /** One deliberate, same-origin owner action. Only a server-observed
    * scope can be enabled. A null selection disables automatic renewal and
    * ends the active automatic grant through the lane. A stale switch cannot
    * overwrite the current policy. */
   async configureAutomatic(request: Request, password: string, expectedRevision: string | null,
-    expected: AutomaticSelection | null): Promise<Readonly<{ revision: string }> | null> {
+    expected: AutomaticSelection | null,
+    panelCheck?: (tx: AccountStorage, owner: Owner) => Promise<boolean>): Promise<Readonly<{ revision: string }> | null> {
     const automatic = this.ports.automatic;
     try {
       if (!automatic || (expected && request.signal.aborted) || !this.#ownerPost(request, password) ||
@@ -343,6 +512,7 @@ export class BrowserOnlyViewerConsentAuthority {
               observed.selection.ownerUserId !== owner.userId || !bound(selection, now) ||
               selectionKey(selection) !== selectionKey(observed.selection)) return null;
         }
+        if (panelCheck && !await panelCheck(tx, owner)) return null;
         const policy = { revision: crypto.randomUUID(), scope, ownerUserId: owner.userId,
           credentialVersion: owner.credentialVersion } satisfies AutomaticPolicy;
         // Recheck immediately after the async revalidation, before enabling.
@@ -364,7 +534,8 @@ export class BrowserOnlyViewerConsentAuthority {
         const row = await tx.get<AutomaticPolicy>(AUTOMATIC_KEY);
         return row?.revision === next.revision && row.scope === next.scope &&
           row.ownerUserId === owner.userId && row.credentialVersion === owner.credentialVersion &&
-          await readPinnedOwnerCredentialVersion(tx, owner.userId) === owner.credentialVersion;
+          await readPinnedOwnerCredentialVersion(tx, owner.userId) === owner.credentialVersion &&
+          (!panelCheck || await panelCheck(tx, owner));
       });
       return readBack ? { revision: next.revision } : null;
     } catch { return null; }
@@ -373,11 +544,12 @@ export class BrowserOnlyViewerConsentAuthority {
   /** One automatically minted grant for this authenticated request. It is
    * never returned as a reusable client credential. The trusted caller mounts
    * the same private lane as manual viewing, with its terminal signal. */
-  async openAutomatic(request: Request, scope: ViewerScope): Promise<AutomaticAccess | null> {
+  async openAutomatic(request: Request, scope: ViewerScope,
+    onFence?: (waitMs: number) => void): Promise<AutomaticAccess | null> {
     try {
       if (!this.ports.automatic || !exactViewerRequest(request, this.ports.origin, scope)) return null;
       const exact = Object.freeze({ ...scope });
-      const issued = await this.ports.runAuthorityMutation(() => this.ports.storage.transaction(async tx => {
+      const opening = await this.ports.runAuthorityMutation(() => this.ports.storage.transaction(async tx => {
         const authority = await this.#automaticFrame(tx, request, exact);
         if (!authority) return null;
         const { selection, policy, session } = authority;
@@ -387,14 +559,28 @@ export class BrowserOnlyViewerConsentAuthority {
         if (!Number.isSafeInteger(now) || now < authority.observedAtMs || now >= expiresAtMs) return null;
         // A request cannot replace a live same-lease grant or a manual stream.
         if (previous && previous.state !== "revoked" && now < previous.grant.expiresAtMs &&
-            (!previous.automaticRevision || selectionKey(selection) === selectionKey(previous.grant))) return null;
+            (!previous.automaticRevision || selectionKey(selection) === selectionKey(previous.grant))) {
+          // Only this already-authenticated B session may learn that its
+          // own immediately prior claimed grant still has a live fence.
+          if (previous.state === "claimed" && previous.automaticRevision === policy.revision &&
+              previous.credentialVersion === session.credentialVersion && previous.grant.sessionRef === session.sessionRef) {
+            return { kind: "fenced" as const, expiresAtMs: previous.grant.expiresAtMs };
+          }
+          return null;
+        }
         const grant = Object.freeze({ ...selection, purpose: "view-frame" as const, grantId: crypto.randomUUID(),
           sessionRef: session.sessionRef, expiresAtMs });
         await tx.put(CURRENT_KEY, { grant, credentialVersion: session.credentialVersion,
           automaticRevision: policy.revision, state: "issued" } satisfies ConsentRow);
-        return grant;
+        return { kind: "opened" as const, grant };
       }));
-      if (!issued) return null;
+      if (!opening) return null;
+      if (opening.kind === "fenced") {
+        const waitMs = Math.max(1, opening.expiresAtMs - this.#now());
+        if (!request.signal.aborted && Number.isSafeInteger(waitMs) && waitMs <= AUTOMATIC_GRANT_MS) onFence?.(waitMs);
+        return null;
+      }
+      const issued = opening.grant;
       let ended = false;
       const current = async (tx: Pick<AccountStorage, "get">): Promise<ConsentRow | null> => {
         if (ended) return null;
@@ -433,7 +619,8 @@ export class BrowserOnlyViewerConsentAuthority {
     if (!automatic || request.signal.aborted || !exactViewerRequest(request, this.ports.origin, scope)) return null;
     const policy = await tx.get<AutomaticPolicy>(AUTOMATIC_KEY);
     if (!policy?.scope) return null;
-    const session = await automatic.readOwnerViewerSession(tx, request);
+    const session = await (automatic.readOwnerViewerSession
+      ? automatic.readOwnerViewerSession(tx, request) : this.#readOwnAutomaticSession(tx, request));
     const observed = await automatic.readAuthorizedSelection(tx);
     const selection = await this.ports.readCurrentSelection(tx);
     if (!session || session.userId !== policy.ownerUserId || session.credentialVersion !== policy.credentialVersion ||
