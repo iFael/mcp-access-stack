@@ -289,6 +289,10 @@ jobs:
           npm run build --workspace @vs-code-gpt/browser-worker
           npm run build --workspace @vs-code-gpt/remote-mcp-gateway
 
+      - name: Refresh Ubuntu package indexes for the VM2 bundle
+        shell: bash
+        run: sudo apt-get update -o APT::Update::Error-Mode=any
+
       - name: Package and qualify the extracted VM2 candidate without installation
         shell: bash
         run: |
