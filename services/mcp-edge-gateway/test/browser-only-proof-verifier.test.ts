@@ -694,6 +694,89 @@ describe("private browser-only tab replies on the bound Durable Object socket", 
     } finally { jest.useRealTimers(); }
   });
 
+  it("claims a configured B site open once inside the live lease and does not dispatch a replay", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await tabsFixture();
+      const command = Promise.withResolvers<{ socket: WebSocket; open: { operationId: string; siteId: string } }>();
+      const returned = Promise.withResolvers<{
+        socket: WebSocket; operationId: string; tabId: string; selectionRevision: number;
+        tab: import("../../../packages/mcp-core/src/browser-contracts.js").BrowserTab;
+      } | null>();
+      const permitted = {
+        ownerUserId: f.actor.ownerUserId, sessionId: "86000000-0000-4000-8000-000000000009",
+        taskId: "task-86000000-0000-4000-8000-000000000011", policyRevision: 1,
+      };
+      const readAuthorization = jest.fn(async (tx: Pick<AccountStorage, "get">, site: string) =>
+        site === "fixture-report" && await f.authority.checkSession(tx, f.actor) ? { ...permitted, subject: f.actor.subject } : null);
+      const dispatch = jest.fn((socket: WebSocket, open: { operationId: string; siteId: string }) => {
+        command.resolve({ socket, open });
+        return returned.promise;
+      });
+      const run = (operationId: string, siteId: string) => f.lane.requestBrowserOnlyOpen(operationId, siteId,
+        new AbortController().signal, { principal: { ownerScope: "owner", userId: f.actor.ownerUserId,
+          subject: f.actor.subject, scopes: ["mcp:tools"] }, readAuthorization, dispatch });
+      const id = "86000000-0000-4000-8000-000000000001";
+      const tabId = "86000000-0000-4000-8000-000000000002";
+      await expect(run(id, "not-configured")).resolves.toBeNull();
+      expect(dispatch).not.toHaveBeenCalled();
+      const running = run(id, "fixture-report");
+      const observed = await Promise.race([command.promise, running.then(() => { throw new Error("No B open"); })]);
+      expect(observed.socket).toBe(f.auxiliary);
+      expect(observed.open).toMatchObject({ operationId: id, siteId: "fixture-report", ...permitted });
+      await expect(run(id, "fixture-report")).resolves.toBeNull();
+      expect(await f.lane.readBrowserOnlyOpenedSite(f.storage)).toBeNull();
+      const tab = { tabId, taskId: permitted.taskId, purpose: "fixture-report", ownership: "mcp" as const,
+        lifecycle: "task-scoped" as const, reusable: false, sticky: true, protected: true,
+        createdAt: new Date().toISOString(), lastUsedAt: new Date().toISOString() };
+      returned.resolve({ socket: f.auxiliary as unknown as WebSocket, operationId: id, tabId, selectionRevision: 7, tab });
+      await expect(running).resolves.toMatchObject({ tab, receipt: { operationId: id, siteId: "fixture-report", tabId,
+        taskId: permitted.taskId, selectionRevision: 7, runtimeId: f.initial.runtimeId, ownerUserId: f.actor.ownerUserId } });
+      expect(await f.lane.readBrowserOnlyOpenedSite(f.storage)).toMatchObject({ operationId: id, tabId });
+      await expect(run(id, "fixture-report")).resolves.toBeNull();
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(f.primary.send).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
+  it("terminates a pending B open on same-lease session revocation before the renderer effect", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await tabsFixture();
+      const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      const op = "86000000-0000-4000-8000-000000000055";
+      let navigated = 0;
+      const principal: import("@mcp-access-stack/edge-protocol").AuthenticatedEdgePrincipal = {
+        ownerScope: "owner", userId: f.actor.ownerUserId, subject: f.actor.subject, scopes: ["mcp:tools"],
+      };
+      const ports = {
+        principal,
+        readAuthorization: async (tx: Pick<AccountStorage, "get">, site: string) =>
+          site === "fixture-report" && await f.authority.checkSession(tx, f.actor) ? {
+            ownerUserId: f.actor.ownerUserId, subject: f.actor.subject, policyRevision: 1,
+            sessionId: "86000000-0000-4000-8000-000000000009", taskId: "task-86000000-0000-4000-8000-000000000011",
+          } : null,
+        dispatch: jest.fn(async (_socket: WebSocket, _command: unknown, live: AbortSignal) => {
+          started.resolve();
+          await release.promise;
+          if (!live.aborted) navigated++;
+          return null;
+        }),
+      };
+      const request = () => f.lane.requestBrowserOnlyOpen(op, "fixture-report", new AbortController().signal, ports);
+      const first = request();
+      await Promise.race([started.promise, first.then(() => { throw new Error("No B open"); })]);
+      await f.lane.runAuthorityMutation(() => f.storage.delete(f.sessionKey));
+      expect(f.lane.ownsSocket(f.auxiliary as unknown as WebSocket)).toBe(true);
+      release.resolve();
+      await expect(first).resolves.toBeNull();
+      await expect(request()).resolves.toBeNull();
+      expect(navigated).toBe(0);
+      expect(ports.dispatch).toHaveBeenCalledTimes(1);
+      expect(await f.lane.readBrowserOnlyOpenedSite(f.storage)).toBeNull();
+    } finally { jest.useRealTimers(); }
+  });
+
   it("discards a late tab reply through McpSession after the owner panel commits revocation", async () => {
     jest.useFakeTimers({ now: observedAt });
     try {

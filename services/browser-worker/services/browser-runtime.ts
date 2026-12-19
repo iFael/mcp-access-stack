@@ -11,6 +11,8 @@ import {
   containsBrowserEnterKey,
   validateBrowserKeySequence,
   remainingOperationTimeMs,
+  parseBrowserOnlySiteOpen,
+  type BrowserOnlyOpenCommand,
   type BrowserActionResult,
   type BrowserClickInput,
   type BrowserHoverInput,
@@ -142,6 +144,7 @@ import {
   touchBrowserSession,
   type BrowserSession,
   type UnifiedBrowserTab,
+  remoteTabIdFor,
 } from "../domain/browser-session-model.js";
 import { NavigationCache, type NavigationCacheLookup } from "../domain/navigation-cache.js";
 import {
@@ -309,6 +312,8 @@ export class BrowserRuntime implements BrowserExecutor {
   #browserOnlySelection: AbortController | undefined;
   #browserOnlyReadSelection: (() => BrowserOnlyLocalSelection | null) | undefined;
   #browserOnlySelectionRevision = 0;
+  #browserOnlyOpening = false;
+  #browserOnlyOpenedTab: string | undefined;
   #browserOnlyFrameGrant: { retired: AbortController; busy: boolean } | undefined;
   readonly #browserOnlyFrameClaims = new Map<string, number>();
   #browserOnlyFrameClock = 0;
@@ -703,6 +708,98 @@ export class BrowserRuntime implements BrowserExecutor {
     return signal => this.readPassiveBrowserOnlyTabRefs({ ownerScope: binding.ownerScope, signal });
   }
 
+  /** Private B port. The local renderer opens only under the passed site
+   * policy and can hold no general URL authority. Register the exact newly
+   * created instance, never focus, navigator title or existing tab affinity. */
+  async openBrowserOnlyConfiguredSite(
+    input: BrowserOnlyOpenCommand, signal: AbortSignal,
+    open: (policy: AuthorizedSitePolicy, signal: AbortSignal, stillAuthorized: () => boolean) =>
+      Promise<Readonly<{ remote: BrowserDriverTab; close(): Promise<void> }> | null>,
+  ): Promise<Readonly<{ result: BrowserTabResult; selection: BrowserOnlyLocalSelection }> | null> {
+    const started = Date.now();
+    const claim = parseBrowserOnlySiteOpen(input, started);
+    const scope = this.browserOnlyPassiveTabs;
+    const group = this.browserOnlyNativeGroup;
+    const driver = this.driver;
+    if (!claim || !scope || !group || group.viewTabId || this.#browserOnlyOpenedTab || this.#browserOnlyOpening ||
+        claim.ownerUserId !== scope.ownerScope || claim.sessionId !== scope.sessionId || claim.taskId !== scope.taskId ||
+        this.config.host !== "127.0.0.1" || this.config.headless !== true ||
+        !isDirectPlaywrightDriver(driver) || this.credentialActiveTabs.size) return null;
+    const reader = this.createBrowserOnlyPassiveTabReader(scope);
+    if (!reader) return null;
+    const lifetime = AbortSignal.any([signal, group.ended]);
+    const context = { ownerScope: scope.ownerScope, signal: lifetime };
+    const live = () => {
+      const now = Date.now();
+      return !lifetime.aborted && now >= started && now < claim.expiresAtMs &&
+        !this.shutdownRequested && this.credentialActiveTabs.size === 0 && reader(lifetime) !== null;
+    };
+    if (!live()) return null;
+    let policy: AuthorizedSitePolicy;
+    try {
+      policy = this.sitePolicies.require(claim.siteId);
+      if (policy.loginStrategy !== "none" || !policy.requestPolicy ||
+          new URL(policy.entryUrl).protocol !== "https:" ||
+          this.sitePolicies.classify(policy.entryUrl).policy !== policy) return null;
+    } catch { return null; }
+
+    this.#browserOnlyOpening = true;
+    try {
+      return await this.withTaskLease(scope.taskId, context, async () => {
+        if (!live()) return null;
+        const created = await open(policy, lifetime, live);
+        if (!created) return null;
+        const remote = created.remote;
+        let tabId: string | undefined;
+        let cleanup: Promise<void> | undefined;
+        let newPage = false;
+        const retire = () => cleanup ??= (async () => {
+          if (tabId && this.#browserOnlyOpenedTab === tabId) this.#browserOnlyOpenedTab = undefined;
+          if (tabId) {
+            this.tabsRegistry.remove(tabId);
+            this.bindings.delete(tabId);
+            this.unifiedTabs.delete(tabId);
+            this.taskRegistry.detachTab(tabId);
+            this.interactionContext.discardReferences(tabId);
+          }
+          try { if (newPage) await created.close(); }
+          finally { if (tabId && !this.shutdownRequested) await this.checkpoint(); }
+        })();
+        let promoted = false;
+        try {
+          if (!remote.id) return null;
+          const remoteId = remoteTabIdFor("direct", remote);
+          if ([...this.bindings.values()].some(candidate => candidate.remoteTabId === remoteId)) return null;
+          newPage = true;
+          const membership = this.readBrowserOnlyGroupMember(remoteId);
+          if (!live() || remote.crashed || !membership || this.sitePolicies.classify(remote.url).policy !== policy ||
+              !driver.createBrowserOnlyJpegReader(remoteId, lifetime)?.isCurrent()) return null;
+          const tab = this.tabsRegistry.registerMcp({
+            taskId: scope.taskId, lifecycle: "task-scoped", purpose: claim.siteId, reusable: false,
+            protected: true, sticky: true, url: remote.url, requestedUrl: policy.entryUrl, title: remote.title,
+            lockedUrl: remote.url,
+          });
+          tabId = tab.tabId;
+          this.taskRegistry.attachTab(scope.taskId, tabId, context);
+          this.tabBindings.bind(tabId, remote);
+          this.#browserOnlyOpenedTab = tabId;
+          const projection = this.createBrowserOnlyLocalSelection(lifetime);
+          if (!projection) return null;
+          const selection = projection.current();
+          if (!selection || selection.tabId !== tabId || !live()) return null;
+          await this.checkpoint();
+          if (!live() || projection.current() !== selection) return null;
+          selection.ended.addEventListener("abort", () => { void retire().catch(() => {}); }, { once: true });
+          promoted = true;
+          return Object.freeze({ result: { tab }, selection });
+        } finally {
+          if (!promoted) await retire().catch(() => {});
+        }
+      });
+    } catch { return null; }
+    finally { this.#browserOnlyOpening = false; }
+  }
+
   /** Inert B producer: derive the one already-owned Page from local state.
    * No frame capture, HTTP input, tab selection, browser launch or recovery. */
   createBrowserOnlyLocalSelection(upstream: AbortSignal) {
@@ -712,7 +809,7 @@ export class BrowserRuntime implements BrowserExecutor {
     const passive = this.createBrowserOnlyPassiveTabReader(binding);
     const refs = passive?.(upstream);
     const group = this.browserOnlyNativeGroup;
-    const tabId = group ? group.viewTabId : refs?.length === 1 ? refs[0] : undefined;
+    const tabId = group ? this.#browserOnlyOpenedTab ?? group.viewTabId : refs?.length === 1 ? refs[0] : undefined;
     const remote = tabId ? this.bindings.get(tabId) : undefined;
     if (!passive || !tabId || !refs?.includes(tabId) || !remote ||
         remote.sessionId !== binding.sessionId || remote.driver !== "direct") return null;
@@ -786,7 +883,7 @@ export class BrowserRuntime implements BrowserExecutor {
     const group = this.browserOnlyNativeGroup;
     const selected = this.bindings.get(binding.tabId);
     const membership = group && selected?.driver === "direct" && this.readBrowserOnlyGroupMember(selected.remoteTabId);
-    if (group && (!membership || group.viewTabId !== binding.tabId)) return null;
+    if (group && (!membership || (this.#browserOnlyOpenedTab ?? group.viewTabId) !== binding.tabId)) return null;
     const retired = new AbortController();
     const lifetime = AbortSignal.any([grant.revoked, retired.signal, ...(membership && group ? [membership, group.ended] : [])]);
     let previousTime = now;

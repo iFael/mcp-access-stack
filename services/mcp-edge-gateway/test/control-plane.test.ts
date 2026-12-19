@@ -119,6 +119,46 @@ describe("Edge MCP control plane availability", () => {
     expect(execution.forwardedCalls.map(forwarded => forwarded.body)).toMatchObject(ordinary.map(params => ({ params })));
   });
 
+  it("routes an explicit B site selector only to the installed private opener", async () => {
+    const execution = new FakeExecutionTransport();
+    execution.ready = true;
+    const delegated: unknown[] = [];
+    const owner = { ...principal, userId: "fixture-owner" };
+    // Here opening is deliberately unavailable; no browser, grant or task
+    // is invented in this control-plane routing test.
+    const privateComposition = {
+      async browserOnlyOpen(input: unknown, caller: AuthenticatedEdgePrincipal) {
+        delegated.push({ input, caller });
+        return null;
+      },
+    };
+    const controlPlane = createMcpControlPlane({
+      manifest: [...manifest, { name: "browser_open" }, { name: "browser_open_authorized_site" }],
+      catalogMetadata, serverIdentity,
+      authenticator: { authenticate: async () => owner },
+      localTools: { handle: async () => { throw new Error("B must not use A"); } },
+      execution,
+      ...privateComposition,
+    });
+    const selected = {
+      browserMode: "browser-only", siteId: "fixture-report",
+      operationId: "86000000-0000-4000-8000-000000000001",
+    };
+    for (const [name, args] of [
+      ["browser_open", { ...selected, url: "https://example.invalid/" }],
+      ["browser_open_authorized_site", selected],
+      ["browser_open", selected],
+    ] as const) {
+      const response = await controlPlane.handle(new Request("https://edge.example/mcp", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      }));
+      expect(await response.json()).toHaveProperty("error");
+    }
+    expect(delegated).toEqual([{ input: selected, caller: owner }]);
+    expect(execution.forwardedCalls).toEqual([]);
+  });
+
   it("uses one diagnostic-aware AGENT_UNAVAILABLE response factory", async () => {
     const response = createAgentUnavailableMcpResponse({ jsonrpc: "2.0", id: 77, method: "tools/call" });
     expect(response.status).toBe(200);

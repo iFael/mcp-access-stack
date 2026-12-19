@@ -121,6 +121,13 @@ describe("explicit connector ingress remains disabled", () => {
     const checkSession = jest.fn(async () => true);
     await expect(lane.requestBrowserTabs({ authenticate, checkSession }, boundAuxiliary.runtimeId))
       .resolves.toEqual({ status: "unavailable" });
+    const readAuthorization = jest.fn(async () => null);
+    const dispatch = jest.fn(async () => null);
+    await expect(lane.requestBrowserOnlyOpen("86000000-0000-4000-8000-000000000001", "fixture-report",
+      new AbortController().signal, { principal: { ownerScope: "owner", userId: boundAuxiliary.ownerId,
+        subject: "fixture-owner", scopes: ["mcp:tools"] }, readAuthorization, dispatch })).resolves.toBeNull();
+    expect(readAuthorization).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
     expect(checkSession).not.toHaveBeenCalled();
     expect(authenticate).not.toHaveBeenCalled();
     expect(readProof).not.toHaveBeenCalled();

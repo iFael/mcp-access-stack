@@ -139,6 +139,24 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     }
   });
 
+  it("does not invoke site navigation for an inherited open without its native group", async () => {
+    const { runtime, store, fake, binding } = await prepare();
+    try {
+      const before = await readFile(store.filePath, "utf8");
+      const operation = { ownerUserId: binding.ownerScope, taskId: binding.taskId, sessionId: binding.sessionId,
+        operationId: crypto.randomUUID(), siteId: "fixture-report", registrationId: "fixture-registration",
+        policyRevision: 1, runtimeId: "rt_" + crypto.randomUUID(), browserEpoch: crypto.randomUUID(),
+        connectionGeneration: 1, attemptId: "bca_" + crypto.randomUUID(), slotRevision: 2,
+        expiresAtMs: Date.now() + 2_000, leaseExpiresAtMs: Date.now() + 3_000,
+      };
+      const open = jest.fn(async () => null);
+      await expect(runtime.openBrowserOnlyConfiguredSite(operation, new AbortController().signal, open)).resolves.toBeNull();
+      expect(open).not.toHaveBeenCalled();
+      expect([fake.connectCount, fake.newTabCount, fake.listTabsCount]).toEqual([0, 0, 0]);
+      expect(await readFile(store.filePath, "utf8")).toBe(before);
+    } finally { await runtime.shutdown(); }
+  });
+
   it("reads only native refs of the exact already registered owner/profile/task with no driver, recovery or checkpoint", async () => {
     const fixture = await prepare();
     const { runtime, store, fake, context } = fixture;
