@@ -220,6 +220,12 @@ async function inspectSemanticPoint(page: Page, x: number, y: number): Promise<{
 }
 
 export type BrowserOnlyJpeg = Readonly<Pick<BrowserLiveFrame, "data" | "width" | "height">>;
+type BrowserOnlyDocumentAuthority = Readonly<{ siteId: string; expiresAtMs: number; ended: AbortSignal }>;
+type BrowserOnlyGuardedDocument = Readonly<{
+  ended: AbortSignal;
+  navigateEntry(): Promise<boolean>;
+  close(): Promise<void>;
+}>;
 
 export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
   readonly kind = "direct" as const;
@@ -241,6 +247,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
   private readonly pageAllowedOrigins = new WeakMap<Page, Map<string, number>>();
   private readonly pageRequestPolicies = new WeakMap<Page, AuthorizedSitePolicy>();
   private readonly pageSemanticPermitCounts = new WeakMap<Page, number>();
+  #guardedDocument = false;
   private readonly privateOrigins: Set<string>;
   private readonly deniedOrigins: Set<string>;
   private readonly networkGuard: BrowserNetworkGuardProxy;
@@ -1099,6 +1106,130 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
       return active() ? result : null;
     };
     return Object.freeze({ ended: ended.signal, isCurrent, read });
+  }
+
+  /**
+   * Inert until composed by a trusted B caller. Owns one fresh Page; the
+   * caller cannot supply a URL, select a Page, or enable network access.
+   * This first proof is only for read-only main-document requests.
+   */
+  async createBrowserOnlyGuardedDocument(
+    siteId: string,
+    readAuthority: () => BrowserOnlyDocumentAuthority | null,
+    lifetime: AbortSignal,
+  ): Promise<BrowserOnlyGuardedDocument | null> {
+    const context = this.context;
+    if (this.mode !== "browser-only" || !context || lifetime.aborted || this.#guardedDocument || this.manualControlActive) return null;
+    const policies = this.config.privateSitePolicies?.filter(policy => policy.siteId === siteId);
+    const policy = policies?.length === 1 ? policies[0] : undefined;
+    if (!policy?.requestPolicy || policy.loginStrategy !== "none" || policy.allowedOrigins.length !== 1 ||
+        policy.requestPolicy.rules.some(rule => rule.navigation !== true ||
+          rule.resourceTypes?.length !== 1 || rule.resourceTypes[0] !== "document" ||
+          rule.frames?.length !== 1 || rule.frames[0] !== "top" || rule.queryKeys.length !== 0 ||
+          rule.methods.some(method => method !== "GET" && method !== "HEAD"))) return null;
+    const terminal = new AbortController();
+    let page: Page | undefined;
+    let session: CDPSession | undefined;
+    let closing: Promise<void> | undefined;
+    let handedOff = false;
+    let endWindow: AbortSignal | undefined;
+    const close = () => {
+      if (!closing) {
+        closing = Promise.resolve().then(async () => {
+          if (page) {
+            this.pageAllowedOrigins.delete(page);
+            try { await page.close(); } catch { /* Keep the veto if close is uncertain. */ }
+            if (!page.isClosed() && this.context === context) return;
+          }
+          await session?.detach().catch(() => {});
+          this.#guardedDocument = false;
+        });
+        terminal.abort();
+        endWindow?.removeEventListener("abort", stop);
+      }
+      return closing;
+    };
+    const stop = () => { void close(); };
+    this.#guardedDocument = true;
+    try {
+      const authority = readAuthority();
+      const now = Date.now();
+      const entry = new URL(policy.entryUrl);
+      if (!authority || authority.siteId !== siteId || !(authority.ended instanceof AbortSignal) || authority.ended.aborted ||
+          !Number.isSafeInteger(authority.expiresAtMs) || authority.expiresAtMs <= now || authority.expiresAtMs - now > 30_000 ||
+          entry.protocol !== "https:" || entry.username || entry.password || entry.search || entry.hash ||
+          policy.allowedOrigins[0] !== entry.origin || this.classifyNetworkUrl(entry.href) !== "private") return null;
+      const { ended, expiresAtMs } = authority;
+      endWindow = AbortSignal.any([lifetime, ended, AbortSignal.timeout(expiresAtMs - now)]);
+      let lastClock = now;
+      const current = () => {
+        if (terminal.signal.aborted || endWindow?.aborted || this.context !== context || this.manualControlActive) return false;
+        try {
+          const time = Date.now();
+          const observed = readAuthority();
+          if (observed !== authority || observed.siteId !== siteId || observed.ended !== ended ||
+              observed.expiresAtMs !== expiresAtMs || !Number.isSafeInteger(time) || time < lastClock || time >= expiresAtMs) return false;
+          lastClock = time;
+          return !endWindow?.aborted;
+        } catch { return false; }
+      };
+
+      page = await context.newPage();
+      this.attachPage(page);
+      const owned = page;
+      // Subscribe after allocation so retirement always closes the exact Page.
+      endWindow.addEventListener("abort", stop, { once: true });
+      owned.once("close", stop).once("crash", stop);
+      if (!current() || owned.isClosed() || owned.url() !== "about:blank") return null;
+      session = await context.newCDPSession(owned);
+      const exact = session;
+      if (!current() || owned.isClosed()) return null;
+      exact.once("close", stop);
+      const { frameTree } = await exact.send("Page.getFrameTree");
+      const topId = frameTree.frame.id;
+      if (!topId || frameTree.childFrames?.length || !current() || owned.isClosed()) return null;
+
+      // The existing page request policy and authenticated proxy stay active.
+      // This guard does not start the proxy or lift its configured host veto.
+      this.pageAllowedOrigins.set(owned, allowedOriginMap(policy.allowedOrigins, new Date(expiresAtMs).toISOString()));
+      this.pageRequestPolicies.set(owned, policy);
+      let decisions = 0;
+      exact.on("Fetch.requestPaused", ({ requestId, frameId, resourceType, request }) => {
+        let allow = false;
+        try {
+          const target = new URL(request.url);
+          allow = current() && !owned.isClosed() && frameId === topId && resourceType === "Document" &&
+            target.protocol === "https:" && !target.username && !target.password && !target.search && !target.hash &&
+            (request.method === "GET" || request.method === "HEAD") &&
+            this.urlAllowedByPolicy(owned, policy, request.url, request.method, "document", "top", true) && current();
+        } catch { /* Deny an unrecognized event as well. */ }
+        if (allow) decisions++;
+        // Never override URL, method, headers, auth or response. Check every
+        // destination, including redirects, without relying on redirect flags.
+        const dispatched = allow ? exact.send("Fetch.continueRequest", { requestId })
+          : exact.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
+        void dispatched.catch(stop);
+      });
+      await exact.send("Fetch.enable", {
+        patterns: [{ requestStage: "Request" }], handleAuthRequests: false,
+      });
+      if (!current() || owned.isClosed()) return null;
+      let used = false;
+      handedOff = true;
+      return Object.freeze({ ended: terminal.signal, close, navigateEntry: async () => {
+        if (used || owned.isClosed() || !current()) { await close(); return false; }
+        used = true;
+        const before = decisions;
+        try {
+          const timeout = Math.max(1, Math.min(this.config.navigationTimeoutMs, expiresAtMs - Date.now()));
+          const response = await owned.goto(entry.href, { timeout, waitUntil: "domcontentloaded" });
+          if (response?.ok() && current() && decisions > before) return true;
+        } catch { /* A blocked or uncertain navigation is terminal. */ }
+        await close();
+        return false;
+      } });
+    } catch { return null; }
+    finally { if (!handedOff) await close(); }
   }
 
   async liveFrame(
