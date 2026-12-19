@@ -4,6 +4,8 @@ import type { EdgeOwnerOAuth } from "./owner-oauth.js";
 
 const DRAFT_KEY = "browser-only:viewer-consent:v1:draft";
 const CURRENT_KEY = "browser-only:viewer-consent:v1:current";
+const AUTOMATIC_KEY = "browser-only:viewer-consent:v1:automatic";
+const AUTOMATIC_GRANT_MS = 5_000;
 const COOKIE = "__Secure-mcpv3-browser-only-viewer";
 const DRAFT_MS = 120_000;
 const GRANT_MS = 30_000;
@@ -28,6 +30,23 @@ export type BrowserOnlyViewerSelection = Readonly<{
 }>;
 
 type Owner = Readonly<{ userId: string; credentialVersion: string }>;
+
+type AutomaticSelection = Readonly<{
+  selection: BrowserOnlyViewerSelection;
+  profileId: string;
+  keyVersion: number;
+  keyFingerprint: string;
+  phase: "view-only-safe";
+}>;
+type AutomaticViewerSession = Owner & Readonly<{ sessionRef: string; expiresAtMs: number }>;
+type AutomaticPolicy = Readonly<{ revision: string; ownerUserId: string; credentialVersion: string; scope: string | null }>;
+type ViewerScope = Pick<BrowserOnlyViewerSelection, "runtimeId" | "browserEpoch" | "taskId" | "tabId">;
+type AutomaticAccess = Readonly<{
+  authenticate(): Promise<BrowserOnlyViewerConsentGrant | null>;
+  checkGrant(tx: Pick<AccountStorage, "get">, expected: unknown): Promise<boolean>;
+  claimGrant(tx: AccountStorage, expected: unknown): Promise<boolean>;
+}>;
+
 type ConsentDraft = Readonly<{
   state: "pending" | "confirming";
   operationId: string;
@@ -47,7 +66,8 @@ export type BrowserOnlyViewerConsentGrant = BrowserOnlyViewerSelection & Readonl
 type ConsentRow = Readonly<{
   grant: BrowserOnlyViewerConsentGrant;
   credentialVersion: string;
-  tokenDigest: string;
+  tokenDigest?: string;
+  automaticRevision?: string;
   state: "issued" | "claimed" | "revoked";
 }>;
 type Storage = AccountStorage & { transaction<T>(work: (tx: AccountStorage) => Promise<T>): Promise<T> };
@@ -61,6 +81,15 @@ type Ports = Readonly<{
   readCurrentSelection(tx: Pick<AccountStorage, "get">): Promise<BrowserOnlyViewerSelection | null>;
   /** Installed lane queue: slot/consent mutations both recheck live delivery. */
   runAuthorityMutation<T>(work: () => Promise<T>): Promise<T>;
+
+  /** Trusted composition only, deliberately absent in production. Resolve
+   * the current approved slot/pin/profile and safe Page on the server; neither
+   * a tab reference nor a transport bearer establishes this authority.
+   * The Viewer session must be dedicated to B, not the admin or A session. */
+  automatic?: Readonly<{
+    readAuthorizedSelection(tx: Pick<AccountStorage, "get">): Promise<AutomaticSelection | null>;
+    readOwnerViewerSession(tx: Pick<AccountStorage, "get">, request: Request): Promise<AutomaticViewerSession | null>;
+  }>;
   now?(): number;
 }>;
 
@@ -88,7 +117,7 @@ function sameGrant(a: BrowserOnlyViewerConsentGrant, expected: unknown): boolean
     a.sessionRef === b.sessionRef && a.expiresAtMs === b.expiresAtMs && selectionKey(a) === selectionKey(b);
 }
 
-function pathOf(b: BrowserOnlyViewerSelection): string {
+function pathOf(b: ViewerScope): string {
   return "/viewer/runtime/" + [b.runtimeId, b.browserEpoch, b.taskId, b.tabId].map(encodeURIComponent).join("/");
 }
 
@@ -106,6 +135,29 @@ async function digest(value: string): Promise<string> {
 function newToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+
+function automaticScope(a: AutomaticSelection | null, now: number): string | null {
+  if (!a || a.phase !== "view-only-safe" || !bound(a.selection, now) ||
+      typeof a.profileId !== "string" || !OPAQUE.test(a.profileId) || !Number.isSafeInteger(a.keyVersion) || a.keyVersion < 1 ||
+      typeof a.keyFingerprint !== "string" || !/^[0-9a-f]{64}$/u.test(a.keyFingerprint)) return null;
+  const b = a.selection;
+  // Connection, document revision and deadline are rechecked per grant, not
+  // stored as standing permission. A different identity or tab is never inherited.
+  return JSON.stringify([b.slotId, b.ownerUserId, b.registrationId, b.runtimeId, b.slotRevision,
+    a.profileId, a.keyVersion, a.keyFingerprint, b.taskId, b.tabId]);
+}
+
+function exactViewerRequest(request: Request, origin: string, scope: ViewerScope): boolean {
+  const url = new URL(request.url);
+  return request.method === "GET" && url.protocol === "https:" && url.origin === origin &&
+    url.search === "?afterSeq=0" && !url.hash && request.headers.get("sec-fetch-site") === "same-origin" &&
+    url.pathname === pathOf(scope) + "/frame";
+}
+
+function sameViewerScope(a: ViewerScope, b: ViewerScope): boolean {
+  return a.runtimeId === b.runtimeId && a.browserEpoch === b.browserEpoch && a.taskId === b.taskId && a.tabId === b.tabId;
 }
 
 /** Dedicated B consent, deliberately not mounted by the production Viewer.
@@ -203,8 +255,9 @@ export class BrowserOnlyViewerConsentAuthority {
     } catch { return null; }
   }
 
-  /** A stale owner revoke cannot clear a successor. Current consent revoke
-   * retires only its delivery via the lane and leaves the auxiliary lease. */
+  /** Revokes only this short grant, not the standing automatic permission.
+   * A stale ID cannot clear a successor, and the auxiliary lease is left intact.
+   * To stop future automatic grants, the owner must disable the policy. */
   async revoke(request: Request, grantId: string, password: string): Promise<boolean> {
     try {
       if (!this.#ownerPost(request, password)) return false;
@@ -261,6 +314,137 @@ export class BrowserOnlyViewerConsentAuthority {
         return true;
       },
     };
+  }
+
+
+  /** One deliberate, same-origin owner action. Only a server-observed
+   * scope can be enabled. A null selection disables automatic renewal and
+   * ends the active automatic grant through the lane. A stale switch cannot
+   * overwrite the current policy. */
+  async configureAutomatic(request: Request, password: string, expectedRevision: string | null,
+    expected: AutomaticSelection | null): Promise<Readonly<{ revision: string }> | null> {
+    const automatic = this.ports.automatic;
+    try {
+      if (!automatic || (expected && request.signal.aborted) || !this.#ownerPost(request, password) ||
+          new URL(request.url).pathname !== "/admin/devices") return null;
+      const owner = await this.ports.ownerOAuth.authenticateViewer(password);
+      if (!owner || (expected && request.signal.aborted)) return null;
+      const next = await this.ports.runAuthorityMutation(() => this.ports.storage.transaction(async tx => {
+        const prior = await tx.get<AutomaticPolicy>(AUTOMATIC_KEY);
+        if ((prior?.revision ?? null) !== expectedRevision || (prior && prior.ownerUserId !== owner.userId) ||
+            await readPinnedOwnerCredentialVersion(tx, owner.userId) !== owner.credentialVersion) return null;
+        let scope: string | null = null;
+        if (expected) {
+          const observed = await automatic.readAuthorizedSelection(tx);
+          const selection = await this.ports.readCurrentSelection(tx);
+          const now = this.#now();
+          scope = automaticScope(observed, now);
+          if (!observed || !scope || scope !== automaticScope(expected, now) ||
+              observed.selection.ownerUserId !== owner.userId || !bound(selection, now) ||
+              selectionKey(selection) !== selectionKey(observed.selection)) return null;
+        }
+        const policy = { revision: crypto.randomUUID(), scope, ownerUserId: owner.userId,
+          credentialVersion: owner.credentialVersion } satisfies AutomaticPolicy;
+        // Recheck immediately after the async revalidation, before enabling.
+        // Disabling remains fail-closed even when the HTTP caller has left.
+        // Cancellation cannot roll back a write that already committed.
+        if (expected && request.signal.aborted) return null;
+        await tx.put(AUTOMATIC_KEY, policy);
+        const current = await tx.get<ConsentRow>(CURRENT_KEY);
+        if (current?.automaticRevision && current.state !== "revoked") {
+          await tx.put(CURRENT_KEY, { ...current, state: "revoked" } satisfies ConsentRow);
+        }
+        // Reject the transaction callback to discard all staged writes.
+        // A cancellation observed only after commit has no rollback guarantee.
+        if (expected && request.signal.aborted) throw new Error("Automatic viewer enable ended before commit");
+        return policy;
+      }));
+      if (!next) return null;
+      const readBack = await this.ports.storage.transaction(async tx => {
+        const row = await tx.get<AutomaticPolicy>(AUTOMATIC_KEY);
+        return row?.revision === next.revision && row.scope === next.scope &&
+          row.ownerUserId === owner.userId && row.credentialVersion === owner.credentialVersion &&
+          await readPinnedOwnerCredentialVersion(tx, owner.userId) === owner.credentialVersion;
+      });
+      return readBack ? { revision: next.revision } : null;
+    } catch { return null; }
+  }
+
+  /** One automatically minted grant for this authenticated request. It is
+   * never returned as a reusable client credential. The trusted caller mounts
+   * the same private lane as manual viewing, with its terminal signal. */
+  async openAutomatic(request: Request, scope: ViewerScope): Promise<AutomaticAccess | null> {
+    try {
+      if (!this.ports.automatic || !exactViewerRequest(request, this.ports.origin, scope)) return null;
+      const exact = Object.freeze({ ...scope });
+      const issued = await this.ports.runAuthorityMutation(() => this.ports.storage.transaction(async tx => {
+        const authority = await this.#automaticFrame(tx, request, exact);
+        if (!authority) return null;
+        const { selection, policy, session } = authority;
+        const previous = await tx.get<ConsentRow>(CURRENT_KEY);
+        const now = this.#now();
+        const expiresAtMs = Math.min(now + AUTOMATIC_GRANT_MS, selection.leaseExpiresAtMs, session.expiresAtMs);
+        if (!Number.isSafeInteger(now) || now < authority.observedAtMs || now >= expiresAtMs) return null;
+        // A request cannot replace a live same-lease grant or a manual stream.
+        if (previous && previous.state !== "revoked" && now < previous.grant.expiresAtMs &&
+            (!previous.automaticRevision || selectionKey(selection) === selectionKey(previous.grant))) return null;
+        const grant = Object.freeze({ ...selection, purpose: "view-frame" as const, grantId: crypto.randomUUID(),
+          sessionRef: session.sessionRef, expiresAtMs });
+        await tx.put(CURRENT_KEY, { grant, credentialVersion: session.credentialVersion,
+          automaticRevision: policy.revision, state: "issued" } satisfies ConsentRow);
+        return grant;
+      }));
+      if (!issued) return null;
+      let ended = false;
+      const current = async (tx: Pick<AccountStorage, "get">): Promise<ConsentRow | null> => {
+        if (ended) return null;
+        try {
+          const authority = await this.#automaticFrame(tx, request, exact);
+          const row = await tx.get<ConsentRow>(CURRENT_KEY);
+          const now = this.#now();
+          if (authority && row && row.state !== "revoked" && row.automaticRevision === authority.policy.revision &&
+              row.credentialVersion === authority.session.credentialVersion && now >= authority.observedAtMs &&
+              now < row.grant.expiresAtMs && now < authority.session.expiresAtMs &&
+              authority.session.sessionRef === issued.sessionRef &&
+              selectionKey(issued) === selectionKey(authority.selection) && sameGrant(row.grant, issued)) return row;
+        } catch { /* Unknown authority is terminal for this request. */ }
+        ended = true;
+        return null;
+      };
+      if (!(await this.ports.storage.transaction(current))) return null;
+      return {
+        authenticate: async () => {
+          const row = await this.ports.storage.transaction(current);
+          return row && this.#now() < issued.expiresAtMs ? issued : null;
+        },
+        checkGrant: async (tx, expected) => sameGrant(issued, expected) && await current(tx) !== null,
+        claimGrant: async (tx, expected) => {
+          const row = sameGrant(issued, expected) ? await current(tx) : null;
+          if (row?.state !== "issued") return false;
+          await tx.put(CURRENT_KEY, { ...row, state: "claimed" } satisfies ConsentRow);
+          return true;
+        },
+      };
+    } catch { return null; }
+  }
+
+  async #automaticFrame(tx: Pick<AccountStorage, "get">, request: Request, scope: ViewerScope) {
+    const automatic = this.ports.automatic;
+    if (!automatic || request.signal.aborted || !exactViewerRequest(request, this.ports.origin, scope)) return null;
+    const policy = await tx.get<AutomaticPolicy>(AUTOMATIC_KEY);
+    if (!policy?.scope) return null;
+    const session = await automatic.readOwnerViewerSession(tx, request);
+    const observed = await automatic.readAuthorizedSelection(tx);
+    const selection = await this.ports.readCurrentSelection(tx);
+    if (!session || session.userId !== policy.ownerUserId || session.credentialVersion !== policy.credentialVersion ||
+        typeof session.sessionRef !== "string" || !OPAQUE.test(session.sessionRef) || !Number.isSafeInteger(session.expiresAtMs) ||
+        await readPinnedOwnerCredentialVersion(tx, session.userId) !== session.credentialVersion) return null;
+    const observedAtMs = this.#now();
+    return !request.signal.aborted && observed && bound(selection, observedAtMs) &&
+      automaticScope(observed, observedAtMs) === policy.scope &&
+      observedAtMs < session.expiresAtMs && selection.ownerUserId === session.userId &&
+      sameViewerScope(selection, scope) && selectionKey(observed.selection) === selectionKey(selection)
+      ? { selection, policy, session, observedAtMs } : null;
   }
 
   #ownerPost(request: Request, password: string): boolean {
