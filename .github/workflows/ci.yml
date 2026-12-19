@@ -374,8 +374,8 @@ jobs:
         shell: bash
         run: bash tooling/ci/install-windows-dependencies.sh
 
-      - name: Build shared test dependency
-        run: npm run build --workspace @vs-code-gpt/shared
+      - name: Build Browser Worker test dependencies
+        run: npm run build --workspace @vs-code-gpt/shared --workspace @mcp-access-stack/edge-protocol
 
       - name: Install Playwright Chromium
         run: npx playwright install --only-shell chromium
