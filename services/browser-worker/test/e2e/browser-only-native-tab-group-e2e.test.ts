@@ -6,7 +6,7 @@ import { expect, it, jest } from "@jest/globals";
 import { chromium, type Page } from "playwright";
 import type { BrowserWorkerConfig } from "../../config/browser-worker-config.js";
 import { BrowserWorkerApplication } from "../../controllers/browser-worker-application.js";
-import { createBrowserSession } from "../../domain/browser-session-model.js";
+import { createBrowserSession, remoteTabIdFor } from "../../domain/browser-session-model.js";
 import { hashOwnerScope } from "../../domain/browser-task-registry.js";
 import { BrowserSessionRegistry } from "../../domain/session-registry.js";
 import { browserOnlyNativeGroupManifest, observeBrowserOnlyNativeGroup } from "../../drivers/direct/browser-only-native-group.js";
@@ -70,12 +70,14 @@ sandboxedChromiumTest("creates and reuses one real Chromium tab group and observ
     const openOwnedPage = async (inside: boolean) => {
       const entry = (await driver.newTab(group.bindUrl)).find(tab => tab.current);
       const page = driver.currentPage();
-      if (!entry?.id || pages.has(entry.id)) throw new Error("Expected distinct direct-driver Page identity");
+      if (!entry?.id) throw new Error("Expected a direct-driver Page identity");
+      const remoteTabId = remoteTabIdFor("direct", entry);
+      if (pages.has(remoteTabId)) throw new Error("Expected distinct direct-driver Page identity");
       const native = inside ? await group.bind(page) : null;
       if (inside && !native) throw new Error("Expected native binding of the exact Page");
-      pages.set(entry.id, page);
+      pages.set(remoteTabId, page);
       await page.goto("data:text/html,%3Cp%3ESynthetic%20MCP%20tab%3C%2Fp%3E");
-      return { page, remoteTabId: entry.id, remoteIndex: entry.index, tabId: randomUUID(), native };
+      return { page, remoteTabId, tabId: randomUUID(), native };
     };
     const first = await openOwnedPage(true), neighbor = await openOwnedPage(true), outside = await openOwnedPage(false);
     if (!first.native || !neighbor.native) throw new Error("Expected the two native bindings");
@@ -88,11 +90,16 @@ sandboxedChromiumTest("creates and reuses one real Chromium tab group and observ
     expect(await groups()).toEqual([first.native.groupId]);
     const ownerScope = "native-group-fixture-owner", taskId = "task-" + randomUUID();
     const now = new Date().toISOString(), session = createBrowserSession("direct", now);
-    const tabs = [first, neighbor, outside].map(({ tabId, remoteTabId, remoteIndex, page }) => ({
-      tabId, remoteTabId, remoteIndex, taskId, sessionId: session.sessionId, driver: "direct" as const,
-      lifecycle: "persistent" as const, ownership: "mcp" as const, purpose: "fixture-page",
-      reusable: false, protected: true, sticky: true, createdAt: now, lastUsedAt: now, url: page.url(), title: "Synthetic",
-    }));
+    // Grouping and opening the control document can shift indexes. Resolve
+    // the final registry entries from exact driver IDs, not URL or focus.
+    const currentTabs = new Map((await driver.listTabs()).map(tab => [remoteTabIdFor("direct", tab), tab]));
+    const tabs = [first, neighbor, outside].map(({ tabId, remoteTabId }) => {
+      const remote = currentTabs.get(remoteTabId);
+      if (!remote) throw new Error("Expected the original Page in the final driver inventory");
+      return { tabId, remoteTabId, remoteIndex: remote.index, taskId, sessionId: session.sessionId, driver: "direct" as const,
+        lifecycle: "persistent" as const, ownership: "mcp" as const, purpose: "fixture-page",
+        reusable: false, protected: true, sticky: true, createdAt: now, lastUsedAt: now, url: remote.url, title: remote.title };
+    });
     const store = new BrowserSessionRegistry(directory);
     await store.save([session], tabs, tabs.map(({ tabId, sessionId, driver, remoteTabId, remoteIndex, url, title }) =>
       ({ tabId, sessionId, driver, remoteTabId, remoteIndex, url, title })), [{
@@ -104,6 +111,8 @@ sandboxedChromiumTest("creates and reuses one real Chromium tab group and observ
       browserOnlyNativeGroup: { ended: group.ended, viewTabId: first.tabId,
         member: remote => { const page = pages.get(remote); return page ? group.member(page) : null; } } });
     await runtime.tabs({ taskId }, { ownerScope });
+    const reconciledIds = new Map((await store.load()).bindings.map(tab => [tab.tabId, tab.remoteTabId]));
+    for (const tab of tabs) expect(reconciledIds.get(tab.tabId)).toBe(tab.remoteTabId);
     const identity = Object.freeze({});
     const app = new BrowserWorkerApplication(config, runtime, undefined, {
       binding, clientIdentity: identity, revocationSignal: lifetime.signal,
