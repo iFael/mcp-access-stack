@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -66,4 +66,37 @@ test("checks exact VM2 package inventory, source and the full executable browser
   manifest.files = (await hashTree(root, { ignoreManifest: false })).filter(record => record.path !== name);
   await writeManifest();
   await assert.rejects(verifyVm2BrowserDirectory(root, { sourceCommit, ciRunId }), /PATH/);
+});
+
+test("fills DejaVu documentation aliases only from the matching package tree", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vm2-font-docs-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const native = join(root, "native");
+  const core = join(native, "usr/share/doc/fonts-dejavu-core");
+  const monoArchiveTree = join(root, "mono-archive");
+  const mono = join(monoArchiveTree, "usr/share/doc/fonts-dejavu-mono");
+  const library = join(native, "usr/lib/x86_64-linux-gnu");
+  const flat = join(root, "flat");
+  for (const path of [core, mono, library]) await mkdir(path, { recursive: true });
+  await writeFile(join(core, "copyright"), "core license");
+  await writeFile(join(mono, "copyright"), "mono license");
+  for (const name of ["AUTHORS", "BUGS", "README.md", "changelog.Debian.gz", "langcover.txt.gz", "status.txt.gz", "unicover.txt.gz"]) {
+    await symlink("../fonts-dejavu-mono/" + name, join(core, name));
+    await writeFile(join(mono, name), "upstream " + name);
+  }
+  await writeFile(join(library, "libfixture.so.1.0"), "native library");
+  await symlink("libfixture.so.1.0", join(library, "libfixture.so.1"));
+  const { copyVm2NativePayload } = await import("./Build-Vm2BrowserRuntime.mjs");
+  await copyVm2NativePayload(native, monoArchiveTree, flat);
+  assert.equal(await readFile(join(flat, "usr/share/doc/fonts-dejavu-core/README.md"), "utf8"), "upstream README.md");
+  assert.equal(await readFile(join(flat, "usr/share/doc/fonts-dejavu-core/AUTHORS"), "utf8"), "upstream AUTHORS");
+  assert.equal(await readFile(join(flat, "usr/share/doc/fonts-dejavu-core/copyright"), "utf8"), "core license");
+  assert.equal(await readFile(join(flat, "usr/share/doc/fonts-dejavu-mono/copyright"), "utf8"), "mono license");
+  assert.equal(await readFile(join(flat, "usr/lib/x86_64-linux-gnu/libfixture.so.1"), "utf8"), "native library");
+  await rm(join(native, "usr/share/doc/fonts-dejavu-mono"), { recursive: true });
+  await symlink("missing-library", join(library, "libbad.so.1"));
+  await assert.rejects(copyVm2NativePayload(native, monoArchiveTree, join(root, "bad-library")), { code: "ENOENT" });
+  await rm(join(native, "usr/share/doc/fonts-dejavu-mono"), { recursive: true });
+  await rm(join(mono, "copyright"));
+  await assert.rejects(copyVm2NativePayload(native, monoArchiveTree, join(root, "bad-copyright")), { code: "ENOENT" });
 });

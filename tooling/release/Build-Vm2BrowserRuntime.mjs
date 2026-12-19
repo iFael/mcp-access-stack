@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { constants } from "node:fs";
-import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readlink, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { officialNode, TAR_OPTIONS, VERSION } from "./Build-CampaignRunnerLinux.mjs";
 import { sha256File } from "./Verify-CampaignRunnerLinux.mjs";
 import { ubuntuLibraryPath, ubuntuPackageName, verifyVm2BrowserDirectory, vm2ChromiumPath, vm2RuntimeInventory,
@@ -29,6 +30,69 @@ async function copyOwnedFiles(source, target, allowInternalLinks = false) {
       return true;
     },
   });
+}
+
+const dejavuAliases = [
+  "AUTHORS", "BUGS", "README.md", "changelog.Debian.gz", "langcover.txt.gz", "status.txt.gz", "unicover.txt.gz",
+];
+
+async function requireNonemptyFile(path) {
+  const info = await lstat(path);
+  if (!info.isFile() || !info.size || await realpath(path) !== path) {
+    throw new Error("VM2_ARTIFACT_FONT_DOCUMENTATION");
+  }
+}
+
+/** The Noble Core package links seven docs to its matching Mono package.
+ * Keep their bytes and both copyright notices, never borrow runner docs or
+ * copy Mono's fonts, and apply the ordinary containment rule to every link. */
+export async function copyVm2NativePayload(native, monoArchiveTree, target) {
+  const nativeRoot = await realpath(native);
+  const monoRoot = await realpath(monoArchiveTree);
+  const core = join(nativeRoot, "usr/share/doc/fonts-dejavu-core");
+  const monoSource = join(monoRoot, "usr/share/doc/fonts-dejavu-mono");
+  await requireNonemptyFile(join(core, "copyright"));
+  for (const name of dejavuAliases) {
+    const alias = join(core, name);
+    if (!(await lstat(alias)).isSymbolicLink() || await readlink(alias) !== "../fonts-dejavu-mono/" + name) {
+      throw new Error("VM2_ARTIFACT_FONT_DOCUMENTATION_LINK");
+    }
+  }
+  const docs = ["copyright", ...dejavuAliases];
+  for (const name of docs) await requireNonemptyFile(join(monoSource, name));
+  const monoDestination = join(dirname(core), "fonts-dejavu-mono");
+  await mkdir(monoDestination);
+  for (const name of docs) {
+    await copyFile(join(monoSource, name), join(monoDestination, name), constants.COPYFILE_EXCL);
+  }
+  await copyOwnedFiles(nativeRoot, target, true);
+}
+
+async function fetchDejavuDocumentation(native, scratch) {
+  const index = await readFile(join(native, "packages.v1.tsv"), "utf8");
+  const core = index.split("\n").map(line => line.split("\t")).filter(row => row[0] === "fonts-dejavu-core");
+  if (core.length !== 1 || core[0].length !== 4 || core[0][2] !== "all" ||
+      !/^[A-Za-z0-9.+:~_-]+$/u.test(core[0][1]) || !/^[a-f0-9]{64}$/u.test(core[0][3])) {
+    throw new Error("VM2_ARTIFACT_FONT_CORE_IDENTITY");
+  }
+  const version = core[0][1];
+  const directory = await mkdtemp(join(scratch, "font-docs-"));
+  const pkg = "fonts-dejavu-mono";
+  run("apt", ["download", pkg + "=" + version], directory);
+  const debs = (await readdir(directory)).filter(file => file.endsWith(".deb"));
+  if (debs.length !== 1) throw new Error("VM2_ARTIFACT_FONT_DOCUMENTATION_IDENTITY");
+  const deb = join(directory, debs[0]);
+  await requireNonemptyFile(deb);
+  if (run("dpkg-deb", ["-f", deb, "Package"], directory, { capture: true }) !== pkg ||
+      run("dpkg-deb", ["-f", deb, "Version"], directory, { capture: true }) !== version ||
+      run("dpkg-deb", ["-f", deb, "Architecture"], directory, { capture: true }) !== "all") {
+    throw new Error("VM2_ARTIFACT_FONT_DOCUMENTATION_IDENTITY");
+  }
+  const tree = join(directory, "contents");
+  run("dpkg-deb", ["-x", deb, tree], directory);
+  await writeFile(join(native, "documentation-packages.v1.tsv"),
+    [pkg, version, "all", await sha256File(deb)].join("\t") + "\n", { flag: "wx" });
+  return tree;
 }
 
 async function prepareTree(source, staging, scratch) {
@@ -71,7 +135,7 @@ async function prepareTree(source, staging, scratch) {
   // not depend on ambient host links and the full inventory stays link-free.
   const native = join(staging, "runtime/native-libs");
   const flattened = join(scratch, "native-flat");
-  await copyOwnedFiles(native, flattened, true);
+  await copyVm2NativePayload(native, await fetchDejavuDocumentation(native, scratch), flattened);
   await rm(native, { recursive: true });
   await cp(flattened, native, { recursive: true });
   for (const path of ["node_modules/.bin", "node_modules/.package-lock.json", worker + "/node_modules/.bin",
@@ -217,9 +281,11 @@ async function main(args) {
     await rm(scratch, { recursive: true, force: true });
   }
 }
-try {
-  await main(process.argv.slice(2));
-} catch (error) {
-  process.stderr.write("VM2_ARTIFACT_BUILD_FAILED: " + error.message + "\n");
-  process.exitCode = 1;
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    await main(process.argv.slice(2));
+  } catch (error) {
+    process.stderr.write("VM2_ARTIFACT_BUILD_FAILED: " + error.message + "\n");
+    process.exitCode = 1;
+  }
 }
