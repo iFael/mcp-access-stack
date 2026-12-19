@@ -142,6 +142,34 @@ const OPEN_MAX_MS = 10_000;
 const MAX_OPEN_REPLY_BYTES = 16_384;
 const wireEncoder = new TextEncoder();
 const SITE_ID = /^[a-z0-9][a-z0-9-]{0,63}(?![\s\S])/u;
+export const BROWSER_ONLY_SITE_AUTHORITY_KEY = "account:browser-only-site-authority:v1:auxiliary";
+const SITE_AUTHORITY_FIELDS = ["version", "state", "ownerUserId", "registrationId", "runtimeId",
+  "slotRevision", "policyRevision", "siteIds"] as const;
+
+type BrowserOnlySiteAuthorityBinding = Pick<BrowserOnlyOpenCommand,
+  "ownerUserId" | "registrationId" | "runtimeId" | "slotRevision">;
+
+/** Private, get-only veto. The deployment owner must provision this durable
+ * row separately; no request, transport adapter, or Worker can supply it.
+ * Selecting an allowed site does not grant an owner session or browser task. */
+async function readBrowserOnlySitePolicyRevision(tx: Pick<AccountStorage, "get">,
+  binding: BrowserOnlySiteAuthorityBinding, siteId: string): Promise<number | null> {
+  const value = await tx.get<unknown>(BROWSER_ONLY_SITE_AUTHORITY_KEY);
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).length !== SITE_AUTHORITY_FIELDS.length ||
+      !SITE_AUTHORITY_FIELDS.every(key => Object.hasOwn(value, key))) return null;
+  const row = value as Record<string, unknown>;
+  const { policyRevision, siteIds } = row;
+  if (row.version !== 1 || row.state !== "approved" || row.ownerUserId !== binding.ownerUserId ||
+      row.registrationId !== binding.registrationId || row.runtimeId !== binding.runtimeId ||
+      row.slotRevision !== binding.slotRevision || typeof policyRevision !== "number" ||
+      !Number.isSafeInteger(policyRevision) || policyRevision <= 0 ||
+      !Array.isArray(siteIds) || siteIds.length < 1 || siteIds.length > 20 ||
+      !siteIds.every(id => typeof id === "string" && SITE_ID.test(id)) ||
+      new Set(siteIds).size !== siteIds.length || !siteIds.includes(siteId)) return null;
+  return policyRevision;
+}
+
 const openOperationKey = (id: string) => "browser-only:open-operation:v1:" + id;
 const openLeaseKey = (attemptId: string) => "browser-only:open-attempt:v1:" + attemptId;
 
@@ -372,11 +400,13 @@ export class BrowserOnlyConnectorLane {
       let authorized: BrowserOnlyOpenCommand | undefined;
       const accepted = await this.#current(lease.observed, async tx => {
         if (!live() || await tx.get(operationKey) !== undefined || await tx.get(attemptKey) !== undefined) return false;
+        const policyRevision = await readBrowserOnlySitePolicyRevision(tx, b, siteId);
+        if (policyRevision === null || !live()) return false;
         const a = await ports.readAuthorization(tx, siteId);
         if (!a || a.subject !== subject || a.ownerUserId !== b.ownerUserId ||
             a.sessionId.length !== 36 || !VIEW_GRANT_ID.test(a.sessionId) ||
             a.taskId.length !== 41 || !a.taskId.startsWith("task-") || !VIEW_GRANT_ID.test(a.taskId.slice(5)) ||
-            !Number.isSafeInteger(a.policyRevision) || a.policyRevision <= 0 || !live()) return false;
+            a.policyRevision !== policyRevision || !live()) return false;
         authorized = Object.freeze({ ownerUserId: a.ownerUserId, sessionId: a.sessionId, taskId: a.taskId,
           policyRevision: a.policyRevision, operationId, siteId, registrationId: b.registrationId,
           runtimeId: b.runtimeId, browserEpoch: b.browserEpoch, slotRevision: b.slotRevision,
@@ -395,6 +425,7 @@ export class BrowserOnlyConnectorLane {
         lease, operationId, signal: combined, stop: () => lifecycle.abort(),
         ...(native ? { resolveNative: native.resolve } : {}),
         async check(tx) {
+          if (await readBrowserOnlySitePolicyRevision(tx, b, siteId) !== command.policyRevision) return false;
           const a = await ports.readAuthorization(tx, siteId);
           return a?.subject === subject && a.ownerUserId === command.ownerUserId && a.sessionId === command.sessionId &&
             a.taskId === command.taskId && a.policyRevision === command.policyRevision;
@@ -440,9 +471,7 @@ export class BrowserOnlyConnectorLane {
           if (!live() || await tx.get(attemptKey) !== operationId) return false;
           const prior = await tx.get<{ state: string; command: BrowserOnlyOpenCommand }>(operationKey);
           if (prior?.state !== "reserved" || JSON.stringify(prior.command) !== JSON.stringify(started.command)) return false;
-          const a = await ports.readAuthorization(tx, siteId);
-          if (!a || a.subject !== subject || a.ownerUserId !== receipt.ownerUserId || a.sessionId !== receipt.sessionId ||
-              a.taskId !== receipt.taskId || a.policyRevision !== receipt.policyRevision || !live()) return false;
+          if (!await started.pending.check(tx) || !live()) return false;
           await tx.put(operationKey, { state: "opened", command: started.command, receipt });
           if (!live()) throw new Error("B site opening no longer current");
           return true;
@@ -480,7 +509,9 @@ export class BrowserOnlyConnectorLane {
         receipt.ownerUserId !== b.ownerUserId || receipt.registrationId !== b.registrationId ||
         receipt.runtimeId !== b.runtimeId || receipt.browserEpoch !== b.browserEpoch ||
         receipt.connectionGeneration !== b.connectionGeneration || receipt.slotRevision !== b.slotRevision ||
-        receipt.leaseExpiresAtMs !== b.reservedUntilMs || this.#lease !== lease || lease.socket.readyState !== 1 ||
+        receipt.leaseExpiresAtMs !== b.reservedUntilMs ||
+        await readBrowserOnlySitePolicyRevision(tx, b, receipt.siteId) !== receipt.policyRevision ||
+        this.#lease !== lease || lease.socket.readyState !== 1 ||
         !this.#withinLeaseWindow(lease.observed)) return null;
     return Object.freeze(receipt);
   }

@@ -20,6 +20,7 @@ import { BROWSER_ONLY_VIEWER_WIRE_MEDIA, BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER }
 import { fixtureMcpBearer, prepareComposedBrowserOnlyConnection,
   prepareComposedViewerEdge } from "../../../mcp-edge-gateway/test/browser-only-composed-viewer-fixture.js";
 import { createMcpControlPlane } from "../../../mcp-edge-gateway/src/control-plane/mcp-control-plane.js";
+import { BROWSER_ONLY_SITE_AUTHORITY_KEY } from "../../../mcp-edge-gateway/src/control-plane/browser-only-connector.js";
 import type { BrowserOnlyViewerSelection } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-consent.js";
 import { browserTabResultSchema } from "../../../../packages/mcp-core/src/browser-contracts.js";
 import { BrowserWorkerApplication } from "../../controllers/browser-worker-application.js";
@@ -484,6 +485,10 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       worker.send({ type: "fixture:site-open:lease", lease: approved });
       expect(await gotPin).toEqual({ type: "fixture:site-open:bound" });
       const siteId = "synthetic-dnr-document", policyRevision = 1;
+      await edge.storage.put(BROWSER_ONLY_SITE_AUTHORITY_KEY, {
+        version: 1, state: "approved", ownerUserId: approved.ownerUserId, registrationId: approved.registrationId,
+        runtimeId: approved.runtimeId, slotRevision: approved.slotRevision, policyRevision, siteIds: [siteId],
+      });
       wire.mountOpen(worker, c => c.ownerUserId === approved.ownerUserId && c.sessionId === pinned.sessionId &&
         c.taskId === pinned.taskId && c.registrationId === approved.registrationId && c.runtimeId === approved.runtimeId &&
         c.browserEpoch === approved.browserEpoch && c.slotRevision === approved.slotRevision && c.siteId === siteId &&
@@ -747,8 +752,19 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     await page.waitForFunction("document.body.dataset.paintCount === '1'", null, { timeout: 4_000 });
     expect(await page.evaluate<number>(pixel + "[0]")).toBeGreaterThan(155);
     await expectPending(nextHeld.promise);
-    expect(edge.lane.forget(edge.socket)).toBe(true);
-    edge.socket.close();
+    if (openFromChat) {
+      // The second consent is already claimed and its next JPEG is still in
+      // flight. Removing only site authority must end the stream before it
+      // can paint the retained frame, without disconnecting the owner slot.
+      expect(await edge.lane.runAuthorityMutation(() =>
+        edge.storage.transaction(tx => tx.delete(BROWSER_ONLY_SITE_AUTHORITY_KEY)))).toBe(true);
+      expect(await edge.lane.readBrowserOnlyOpenedSite(edge.storage)).toBeNull();
+      expect(edge.lane.ownsSocket(edge.socket)).toBe(true);
+      expect(worker.connected).toBe(true);
+    } else {
+      expect(edge.lane.forget(edge.socket)).toBe(true);
+      edge.socket.close();
+    }
     expect(leaseSignal?.aborted).toBe(true);
     await expectPending(wire.whenStopped(second));
     await page.waitForFunction("document.body.dataset.state === 'cleared'", null, { timeout: 4_000 });

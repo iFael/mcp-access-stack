@@ -9,6 +9,7 @@ import {
   type BrowserOnlyInitialProofChallenge, type PendingBrowserOnlyEnrollment,
 } from "../src/control-plane/browser-only-pending-enrollment.js";
 import { issueBrowserOnlyChallengeFromRequest } from "../src/control-plane/browser-only-challenge-request.js";
+import { BROWSER_ONLY_SITE_AUTHORITY_KEY } from "../src/control-plane/browser-only-connector.js";
 import { EdgeAccountStore, type AccountStorage } from "../src/control-plane/account-store.js";
 import {
   takeBrowserOnlyUnattachedReservationWitness,
@@ -666,7 +667,12 @@ describe("private browser-only tab replies on the bound Durable Object socket", 
       f.session.webSocketMessage(f.auxiliary as unknown as WebSocket, frame);
       await f.ctx.waitUntil.mock.calls.at(-1)?.[0];
     };
-    return { ...f, actor, authority, sessionKey, launch, receive };
+    const setSitePolicy = (overrides: Record<string, unknown> = {}) => f.storage.put(BROWSER_ONLY_SITE_AUTHORITY_KEY, {
+      version: 1, state: "approved", ownerUserId: f.slotRow.ownerUserId, registrationId: f.slotRow.registrationId,
+      runtimeId: f.slotRow.runtimeId, slotRevision: f.slotRow.revision, policyRevision: 1,
+      siteIds: ["fixture-report"], ...overrides,
+    });
+    return { ...f, actor, authority, sessionKey, launch, receive, setSitePolicy, attemptId: issued.challenge.attemptId };
   }
 
   it("returns the exact owner's refs only through B, not a mismatched socket or request", async () => {
@@ -718,8 +724,26 @@ describe("private browser-only tab replies on the bound Durable Object socket", 
           subject: f.actor.subject, scopes: ["mcp:tools"] }, readAuthorization, dispatch });
       const id = "86000000-0000-4000-8000-000000000001";
       const tabId = "86000000-0000-4000-8000-000000000002";
+      const operationKey = "browser-only:open-operation:v1:" + id;
+      const attemptKey = "browser-only:open-attempt:v1:" + f.attemptId;
+      const expectOff = async () => {
+        await expect(run(id, "fixture-report")).resolves.toBeNull();
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(f.auxiliary.send).not.toHaveBeenCalled();
+        expect(await f.storage.get(operationKey)).toBeUndefined();
+        expect(await f.storage.get(attemptKey)).toBeUndefined();
+      };
+      await expectOff(); // No durable authority, even with an otherwise valid caller.
+      for (const override of [{ siteIds: [] }, { siteIds: ["fixture-other"] }, { state: "revoked" },
+        { ownerUserId: "different-owner" }, { registrationId: "different-registration" },
+        { runtimeId: "different-runtime" }, { slotRevision: f.slotRow.revision + 1 },
+        { policyRevision: 2 }, { siteIds: ["fixture-report", "fixture-report"] }]) {
+        await f.setSitePolicy(override);
+        await expectOff();
+      }
+      await f.setSitePolicy();
+      expect(readAuthorization).toHaveBeenCalledTimes(1); // Only the mismatched revision reached its session check.
       await expect(run(id, "not-configured")).resolves.toBeNull();
-      expect(dispatch).not.toHaveBeenCalled();
       const running = run(id, "fixture-report");
       const observed = await Promise.race([command.promise, running.then(() => { throw new Error("No B open"); })]);
       expect(observed.socket).toBe(f.auxiliary);
@@ -735,6 +759,8 @@ describe("private browser-only tab replies on the bound Durable Object socket", 
       expect(await f.lane.readBrowserOnlyOpenedSite(f.storage)).toMatchObject({ operationId: id, tabId });
       await expect(run(id, "fixture-report")).resolves.toBeNull();
       expect(dispatch).toHaveBeenCalledTimes(1);
+      await f.lane.runAuthorityMutation(() => f.setSitePolicy({ state: "revoked", policyRevision: 2 }));
+      expect(await f.lane.readBrowserOnlyOpenedSite(f.storage)).toBeNull();
       expect(f.primary.send).not.toHaveBeenCalled();
     } finally { jest.useRealTimers(); }
   });
@@ -759,6 +785,7 @@ describe("private browser-only tab replies on the bound Durable Object socket", 
       await f.receive(tabs.reply());
       await expect(tabs.response).resolves.toEqual({ status: "ok", tabRefs: ["tab_fixture"] });
       expect(await f.lane.readBrowserOnlyOpenedSite(f.storage)).toBeNull();
+      await f.setSitePolicy();
       const sent = Promise.withResolvers<string>();
       f.auxiliary.send.mockImplementationOnce(frame => { sent.resolve(frame); });
       const opening = f.lane.requestBrowserOnlyOpen(op, siteId, new AbortController().signal, {
@@ -787,7 +814,8 @@ describe("private browser-only tab replies on the bound Durable Object socket", 
     } finally { jest.useRealTimers(); }
   });
 
-  it("terminates a pending B open on same-lease session revocation before the renderer effect", async () => {
+  it.each(["session revoked", "policy revoked", "policy revision changed"] as const)
+    ("terminates a pending B open when %s before the renderer effect", async cause => {
     jest.useFakeTimers({ now: observedAt });
     try {
       const f = await tabsFixture();
@@ -812,9 +840,13 @@ describe("private browser-only tab replies on the bound Durable Object socket", 
         }),
       };
       const request = () => f.lane.requestBrowserOnlyOpen(op, "fixture-report", new AbortController().signal, ports);
+      await f.setSitePolicy();
       const first = request();
       await Promise.race([started.promise, first.then(() => { throw new Error("No B open"); })]);
-      await f.lane.runAuthorityMutation(() => f.storage.delete(f.sessionKey));
+      await f.lane.runAuthorityMutation(async () => {
+        if (cause === "session revoked") await f.storage.delete(f.sessionKey);
+        else await f.setSitePolicy(cause === "policy revoked" ? { state: "revoked" } : { policyRevision: 2 });
+      });
       expect(f.lane.ownsSocket(f.auxiliary as unknown as WebSocket)).toBe(true);
       release.resolve();
       await expect(first).resolves.toBeNull();

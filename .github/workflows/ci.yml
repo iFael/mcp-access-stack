@@ -862,6 +862,28 @@ jobs:
             sleep 0.1
           done
           test -S "$XDG_RUNTIME_DIR/bus"
+
+          # A private manager connection can answer "show" before the user
+          # D-Bus service is RUNNING and the manager owns its API bus name.
+          # Start the normal user units and poll the same socket as the probe.
+          if ! systemctl --user start dbus.socket dbus.service; then
+            echo "VM2_SCOPE_USER_BUS_START_FAILED" >&2
+            exit 1
+          fi
+          deadline=$((SECONDS + 5))
+          owner_present=0
+          while (( SECONDS < deadline )); do
+            if [[ "$(busctl --user --timeout=1s call org.freedesktop.DBus /org/freedesktop/DBus \
+              org.freedesktop.DBus NameHasOwner s org.freedesktop.systemd1 2>/dev/null)" = "b true" ]]; then
+              owner_present=1
+              break
+            fi
+            sleep 0.1
+          done
+          if [[ "$owner_present" != 1 ]]; then
+            echo "VM2_SCOPE_USER_BUS_MANAGER_NOT_REGISTERED" >&2
+            exit 1
+          fi
           systemctl --user show --property=Version --value
           report="$(/usr/bin/python3 -I -B deploy/linux/mcp-vm2-snap-supervisor-preflight.py --probe-isolated-user-manager)"
           printf '%s\n' "$report"
