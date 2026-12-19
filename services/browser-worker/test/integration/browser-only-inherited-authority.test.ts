@@ -8,14 +8,14 @@ import {
 
 const linux = process.platform === "linux" ? it : it.skip;
 
-function forkFixture() {
-  const child = fork(fileURLToPath(new URL("browser-only-inherited-authority-child.mjs", import.meta.url)), [], {
+function forkFixture(mode = "") {
+  const child = fork(fileURLToPath(new URL("browser-only-inherited-authority-child.mjs", import.meta.url)), mode ? [mode] : [], {
     execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
-  function message(type: string): Promise<{ type: string; grantId?: string | null }> {
+  function message(type: string): Promise<{ type: string; grantId?: string | null; admitted?: boolean }> {
     return new Promise((resolve, reject) => {
       const finish = () => { child.off("message", receive); child.off("exit", exit); };
-      const receive = (value: { type?: string; grantId?: string | null }) => {
+      const receive = (value: { type?: string; grantId?: string | null; admitted?: boolean }) => {
         if (value.type !== type) return;
         finish();
         resolve({ ...value, type });
@@ -102,6 +102,46 @@ linux("authorizes only the exact currently selected B grant over the chosen chil
     await expect(sender.authorize(changedLease, control())).resolves.toBe(false);
     await expect(sender.authorize(successor, control())).resolves.toBe(false);
   } finally {
+    sender?.close();
+    await stopFixture(child);
+  }
+});
+
+linux("binds the privately opened B site to the exact Worker selection and ends the view on drift", async () => {
+  const { child, message } = forkFixture("opened-site");
+  const grant = fixtureGrant();
+  let admittedGrant: BrowserOnlyInheritedGrant | undefined;
+  const sender = createBrowserOnlyAuthoritySender(child, candidate => candidate === admittedGrant);
+  const upstream = new AbortController();
+  const withGrantId = (digit: string) => ({ ...grant, grantId: "12000000-2000-4000-8000-00000000002" + digit });
+  const authorize = (candidate: BrowserOnlyInheritedGrant) => {
+    admittedGrant = candidate;
+    if (!sender) throw new Error("Expected a capability on the selected child's channel");
+    return sender.authorize(candidate, upstream.signal);
+  };
+  const site = async (command: string) => {
+    const reply = message("fixture:site-state");
+    child.send(command);
+    return (await reply).admitted;
+  };
+  try {
+    await message("fixture:ready");
+    await expect(authorize(withGrantId("2"))).resolves.toBe(false);
+    await expect(site("fixture:expired-site")).resolves.toBe(false);
+    await expect(authorize(withGrantId("3"))).resolves.toBe(false);
+    await expect(site("fixture:admit-site")).resolves.toBe(true);
+    await expect(authorize({ ...withGrantId("4"), selectionRevision: 2 })).resolves.toBe(false);
+    const current = withGrantId("5");
+    await expect(authorize(current)).resolves.toBe(true);
+    const view = sender?.signalFor(current);
+    expect(view?.aborted).toBe(false);
+    await expect(site("fixture:drift-site")).resolves.toBe(false);
+    expect(view?.aborted).toBe(true);
+    // A resurfacing policy with the same consumed open cannot reactivate.
+    await expect(site("fixture:admit-site")).resolves.toBe(false);
+    await expect(authorize(withGrantId("6"))).resolves.toBe(false);
+  } finally {
+    upstream.abort();
     sender?.close();
     await stopFixture(child);
   }

@@ -59,6 +59,7 @@ import {
   type BrowserOpenInput,
   type BrowserOpenAuthorizedSiteInput,
   type BrowserOpenAuthorizedSiteResult,
+  type BrowserOnlyLocalSelection,
   type BrowserPdfInput,
   type BrowserPdfResult,
   type BrowserPressInput,
@@ -306,6 +307,7 @@ export class BrowserRuntime implements BrowserExecutor {
   private readonly activeVideoTasks = new Set<string>();
   private readonly credentialActiveTabs = new Set<string>();
   #browserOnlySelection: AbortController | undefined;
+  #browserOnlyReadSelection: (() => BrowserOnlyLocalSelection | null) | undefined;
   #browserOnlySelectionRevision = 0;
   #browserOnlyFrameGrant: { retired: AbortController; busy: boolean } | undefined;
   readonly #browserOnlyFrameClaims = new Map<string, number>();
@@ -729,25 +731,34 @@ export class BrowserRuntime implements BrowserExecutor {
     this.#browserOnlySelectionRevision = currentRevision;
     this.#browserOnlySelection = retired;
     const stop = () => {
-      if (this.#browserOnlySelection === retired) this.#browserOnlySelection = undefined;
+      if (this.#browserOnlySelection === retired) {
+        this.#browserOnlySelection = undefined;
+        this.#browserOnlyReadSelection = undefined;
+      }
       retired.abort();
     };
     ended.addEventListener("abort", stop, { once: true });
     if (ended.aborted) { stop(); return null; }
     const selection = Object.freeze({ ...binding, tabId, selectionRevision: currentRevision,
       phase: "view-only-safe" as const, ended });
-    return Object.freeze({
-      current: () => {
-        const refs = passive(ended);
-        const live = this.bindings.get(tabId);
-        if (!ended.aborted && !this.credentialActiveTabs.size && refs?.includes(tabId) &&
-            (group ? this.readBrowserOnlyGroupMember(remote.remoteTabId) === membership : refs.length === 1) &&
-            live?.sessionId === remote.sessionId && live.driver === "direct" && live.remoteTabId === remote.remoteTabId &&
-            document.isCurrent()) return selection;
-        stop();
-        return null;
-      },
-    });
+    const current = () => {
+      const refs = passive(ended);
+      const live = this.bindings.get(tabId);
+      if (!ended.aborted && !this.credentialActiveTabs.size && refs?.includes(tabId) &&
+          (group ? this.readBrowserOnlyGroupMember(remote.remoteTabId) === membership : refs.length === 1) &&
+          live?.sessionId === remote.sessionId && live.driver === "direct" && live.remoteTabId === remote.remoteTabId &&
+          document.isCurrent()) return selection;
+      stop();
+      return null;
+    };
+    this.#browserOnlyReadSelection = current;
+    return Object.freeze({ current });
+  }
+
+  /** An already pinned native B Page only; never create or pick a Page in
+   * response to an inherited frame offer. */
+  readBrowserOnlyOpenedSitePage(): BrowserOnlyLocalSelection | null {
+    return this.browserOnlyNativeGroup ? this.#browserOnlyReadSelection?.() ?? null : null;
   }
 
   /** One consultative grant at a time. A retired grant keeps the capture

@@ -13,6 +13,9 @@ export {
   createBrowserOnlyAuthorityReceiver, createBrowserOnlyAuthoritySender,
   type BrowserOnlyInheritedGrant, type BrowserOnlyLocalSelection,
 } from "./browser-only-inherited-authority.js";
+export {
+  createBrowserOnlyOpenedSiteReader, type BrowserOnlyOpenedSitePorts,
+} from "./browser-only-opened-site-selection.js";
 export * from "./legacy-browser-contracts.js";
 export * from "./contracts.js";
 export * from "./errors.js";

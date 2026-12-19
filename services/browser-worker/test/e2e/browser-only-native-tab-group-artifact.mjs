@@ -26,20 +26,23 @@ try {
   const dist = join(release, "services/browser-worker/dist");
   // This process has no Jest, TS loader, source imports or env search path.
   // A missing compiled file fails before Chromium is launched.
-  const load = async path => {
-    const required = join(dist, path);
+  const load = async (path, base = dist) => {
+    const required = join(base, path);
     assert.equal(await realpath(required), required, "Expected a physical staged compiled module");
     return import(pathToFileURL(required));
   };
   const [
     { BrowserWorkerApplication }, { createBrowserSession, remoteTabIdFor }, { hashOwnerScope },
     { BrowserSessionRegistry }, { browserOnlyNativeGroupManifest, observeBrowserOnlyNativeGroup },
-    { DirectPlaywrightDriver }, { BrowserRuntime },
+    { DirectPlaywrightDriver }, { BrowserRuntime }, { createBrowserOnlyOpenedSiteReader },
+    { BrowserSitePolicyRegistry }, { BrowserSiteGrantRegistry },
   ] = await Promise.all([
     load("controllers/browser-worker-application.js"), load("domain/browser-session-model.js"),
     load("domain/browser-task-registry.js"), load("domain/session-registry.js"),
     load("drivers/direct/browser-only-native-group.js"), load("drivers/direct/direct-playwright-driver.js"),
     load("services/browser-runtime.js"),
+    load("browser-only-opened-site-selection.js", join(release, "packages/mcp-core/dist")),
+    load("domain/authorized-site-policy.js"), load("domain/browser-site-grant-registry.js"),
   ]);
   const fromRelease = createRequire(pathToFileURL(join(dist, "server.js")));
   const { chromium } = fromRelease("playwright");
@@ -53,7 +56,7 @@ try {
     actionTimeoutMs: 2_000, navigationTimeoutMs: 5_000, outputMaxBytes: 1024 * 1024,
     diagnosticTimeoutMs: 5_000, diagnosticRetentionMs: 60_000, diagnosticMaxArtifacts: 10, diagnosticMaxEntries: 10,
   };
-  driver = new DirectPlaywrightDriver(config);
+  driver = new DirectPlaywrightDriver(config, "browser-only");
   await mkdir(extension);
   // Chromium derives the unpacked extension ID from this ephemeral public
   // manifest key, not from content, URL/title matching or a service worker.
@@ -71,7 +74,10 @@ try {
   chromium.launchPersistentContext = function (profile, options) {
     assert.equal(++launched, 1);
     assert.equal(options?.serviceWorkers, "block");
-    return launch.call(this, profile, { ...options, channel: "chromium", headless: true, chromiumSandbox: true,
+    assert.equal(options?.channel, "chromium");
+    assert.equal(options?.headless, true);
+    assert.equal(options?.chromiumSandbox, true);
+    return launch.call(this, profile, { ...options,
       args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] });
   };
   try { await driver.connect(); }
@@ -125,11 +131,10 @@ try {
       reusable: false, protected: true, sticky: true, createdAt: now, lastUsedAt: now, url: remote.url, title: remote.title };
   });
   const store = new BrowserSessionRegistry(data);
+  const task = { taskId, ownerScopeHash: hashOwnerScope(ownerScope), state: "active", tabIds: tabs.map(tab => tab.tabId),
+    lifecycleVersion: 2, createdAt: now, lastActivityAt: now, expiresAt: new Date(Date.now() + 120_000).toISOString() };
   await store.save([session], tabs, tabs.map(({ tabId, sessionId, driver, remoteTabId, remoteIndex, url, title }) =>
-    ({ tabId, sessionId, driver, remoteTabId, remoteIndex, url, title })), [{
-    taskId, ownerScopeHash: hashOwnerScope(ownerScope), state: "active", tabIds: tabs.map(tab => tab.tabId),
-    lifecycleVersion: 2, createdAt: now, lastActivityAt: now, expiresAt: new Date(Date.now() + 120_000).toISOString(),
-  }]);
+    ({ tabId, sessionId, driver, remoteTabId, remoteIndex, url, title })), [task]);
   const binding = { ownerScope, taskId, sessionId: session.sessionId };
   runtime = await BrowserRuntime.create(config, () => driver, { browserOnlyPassiveTabs: binding,
     browserOnlyNativeGroup: { ended: group.ended, viewTabId: first.tabId,
@@ -184,12 +189,38 @@ try {
   const selected = projection?.current();
   if (!selected || selected.tabId !== first.tabId) throw new Error("Expected the exact selected native B tab");
   assert.ok(selected.selectionRevision > prior.selectionRevision);
+  const operationId = randomUUID();
+  const siteId = "synthetic-configured-site", purpose = "fixture-owner-approved-open";
+  const receipt = Object.freeze({ ...selected, operationId, siteId });
+  const siteLease = new AbortController();
+  const policies = new BrowserSitePolicyRegistry([{ siteId, entryUrl: startUrl,
+    allowedOrigins: [new URL(startUrl).origin], deniedOrigins: [], accessMode: "business-read-only", loginStrategy: "none" }]);
+  const siteGrants = new BrowserSiteGrantRegistry();
+  const policy = policies.require(siteId);
+  assert.equal(createBrowserOnlyOpenedSiteReader(binding, lifetime.signal)(), null);
+  const pending = siteGrants.createConfirmation(task, policy, purpose);
+  const grant = siteGrants.confirm(pending.confirmationId, task, policy, purpose);
+  const admittedSite = Object.freeze({ ...binding, operationId, siteId,
+    expiresAtMs: Math.min(Date.parse(grant.expiresAt), Date.now() + 15_000), ended: siteLease.signal });
+  const readOpenedSite = createBrowserOnlyOpenedSiteReader(binding, lifetime.signal, {
+    readOpenedSite: () => receipt,
+    readLocalSelection: () => runtime.readBrowserOnlyOpenedSitePage(),
+    resolveAuthorizedOpen: id => {
+      const current = siteGrants.grantForTaskSite(taskId, siteId);
+      const observedPolicy = policies.classify(groupedPage.url());
+      return id === operationId && current?.expiresAt === grant.expiresAt && current.ownerScopeHash === task.ownerScopeHash &&
+        observedPolicy.kind === "private" && observedPolicy.policy?.siteId === siteId ? admittedSite : null;
+    },
+  });
+  const siteSelection = readOpenedSite();
+  if (!siteSelection) throw new Error("Expected the independently allowed synthetic site on this exact native Page");
+  assert.equal(siteSelection.tabId, first.tabId);
   const frameBinding = { ...binding, purpose: "view-frame", slotId: "auxiliary",
     grantId: randomUUID(), viewerSessionRef: randomUUID(), runtimeId: "rt_" + randomUUID(),
     browserEpoch: randomUUID(), attemptId: "bca_" + randomUUID(), slotRevision: 1,
     connectionGeneration: 1, expiresAtMs: Date.now() + 15_000, tabId: first.tabId };
-  const reader = runtime.createBrowserOnlyFrameReader({ binding: frameBinding, revoked: lifetime.signal,
-    observe: () => projection?.current() ? { binding: frameBinding, phase: "view-only-safe" } : null });
+  const reader = runtime.createBrowserOnlyFrameReader({ binding: frameBinding, revoked: siteSelection.ended,
+    observe: () => readOpenedSite() ? { binding: frameBinding, phase: "view-only-safe" } : null });
   if (!reader) throw new Error("Expected a separately granted frame reader for the selected Page");
   const firstFrame = await reader(lifetime.signal);
   assert.equal(firstFrame?.(jpeg => {
@@ -202,9 +233,9 @@ try {
   const expired = AbortSignal.timeout(5_000);
   const ended = new Promise(resolve => {
     const stop = () => { expired.removeEventListener("abort", timeout); resolve(true); };
-    const timeout = () => { selected.ended.removeEventListener("abort", stop); resolve(false); };
+    const timeout = () => { siteSelection.ended.removeEventListener("abort", stop); resolve(false); };
     expired.addEventListener("abort", timeout, { once: true });
-    selected.ended.addEventListener("abort", stop, { once: true });
+    siteSelection.ended.addEventListener("abort", stop, { once: true });
   });
   await control.evaluate(tabId => globalThis.chrome.tabs.ungroup(tabId), first.native.tabId);
   assert.equal(await ended, true);
@@ -212,6 +243,8 @@ try {
   assert.equal(lateEmits, 0);
   assert.deepEqual(refs(), [neighbor.tabId]);
   assert.equal(projection?.current(), null);
+  assert.equal(readOpenedSite(), null);
+  assert.equal(siteLease.signal.aborted, false);
   assert.equal(runtime.createBrowserOnlyLocalSelection(lifetime.signal), null);
   assert.equal(await reader(lifetime.signal), null);
   assert.deepEqual(await groups(), [first.native.groupId]);

@@ -254,7 +254,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
   private readonly liveScreencasts = new Map<string, LiveScreencast>();
   private incrementalSnapshots = false;
 
-  constructor(private readonly config: BrowserWorkerConfig) {
+  constructor(private readonly config: BrowserWorkerConfig, private readonly mode: "default" | "browser-only" = "default") {
     const policies = config.privateSitePolicies ?? [];
     this.privateOrigins = new Set(
       policies.flatMap((policy) => policy.allowedOrigins.map(normalizeOrigin)),
@@ -1669,9 +1669,8 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
           password: proxyCredentials.password,
         },
         serviceWorkers: "block",
-        ...(this.config.browserChannel === "chrome"
-          ? { channel: "chrome" as const }
-          : {}),
+        ...(this.mode === "browser-only" ? { channel: "chromium" as const, chromiumSandbox: true }
+          : this.config.browserChannel === "chrome" ? { channel: "chrome" as const } : {}),
       });
       context.setDefaultTimeout(this.config.actionTimeoutMs);
       context.setDefaultNavigationTimeout(this.config.navigationTimeoutMs);
