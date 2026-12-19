@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { createHash, generateKeyPairSync, randomUUID, X509Certificate } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -21,6 +25,7 @@ const data = join(directory, "state");
 const lifetime = new AbortController();
 let driver;
 let runtime;
+let dnrUpstream;
 try {
   await stageBrowserOnlyWorkerArtifact(root, release);
   const dist = join(release, "services/browser-worker/dist");
@@ -35,7 +40,7 @@ try {
     { BrowserWorkerApplication }, { createBrowserSession, remoteTabIdFor }, { hashOwnerScope },
     { BrowserSessionRegistry }, { browserOnlyNativeGroupManifest, observeBrowserOnlyNativeGroup },
     { DirectPlaywrightDriver }, { BrowserRuntime }, { createBrowserOnlyOpenedSiteReader },
-    { BrowserSitePolicyRegistry }, { BrowserSiteGrantRegistry },
+    { BrowserSitePolicyRegistry, isAuthorizedSiteRequestAllowed }, { BrowserSiteGrantRegistry },
   ] = await Promise.all([
     load("controllers/browser-worker-application.js"), load("domain/browser-session-model.js"),
     load("domain/browser-task-registry.js"), load("domain/session-registry.js"),
@@ -49,7 +54,53 @@ try {
   const fullChromium = await realpath(chromium.executablePath());
   assert.match(fullChromium, /\/playwright-core\/\.local-browsers\/chromium-\d+\//u);
   assert.equal(basename(fullChromium), "chrome");
+  // Separate real HTTPS case, before the unrelated synthetic HTML routes.
+  const fixtureKey = join(directory, "dnr-fixture-key.pem"), fixtureCert = join(directory, "dnr-fixture-cert.pem");
+  await promisify(execFile)("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+    "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", fixtureKey, "-out", fixtureCert,
+  ], { timeout: 12_000 });
+  const [tlsKey, tlsCert] = await Promise.all([readFile(fixtureKey), readFile(fixtureCert)]);
+  const pin = createHash("sha256")
+    .update(new X509Certificate(tlsCert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
+  const counted = { entry: 0, allowed: 0, excluded: 0, blockedHop: 0 };
+  dnrUpstream = createServer({ key: tlsKey, cert: tlsCert }, (request, reply) => {
+    reply.setHeader("cache-control", "no-store");
+    if (request.url === "/entry") {
+      counted.entry++;
+      reply.writeHead(302, { location: "/allowed" }).end();
+    } else if (request.url === "/blocked-hop") {
+      counted.blockedHop++;
+      reply.writeHead(302, { location: "/excluded" }).end();
+    } else if (request.url === "/allowed") {
+      counted.allowed++;
+      reply.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>DNR fixture</title>");
+    } else if (request.url === "/excluded") {
+      counted.excluded++;
+      reply.writeHead(204).end();
+    } else reply.writeHead(404).end();
+  });
+  dnrUpstream.listen(0, "127.0.0.1");
+  await once(dnrUpstream, "listening");
+  const address = dnrUpstream.address();
+  assert.ok(address && typeof address === "object");
+  const dnrOrigin = "https://127.0.0.1:" + address.port;
+  const paths = ["/entry", "/allowed", "/blocked-hop"];
+  // The ordinary policy deliberately recognizes the excluded *fixture* path.
+  // Its zero upstream hits must be evidence of the added DNR boundary.
+  const dnrSite = new BrowserSitePolicyRegistry([{
+    siteId: "synthetic-dnr-document", entryUrl: dnrOrigin + "/entry", allowedOrigins: [dnrOrigin],
+    deniedOrigins: [], accessMode: "business-read-only", loginStrategy: "none",
+    requestPolicy: { rules: [...paths, "/excluded"].map(pathname => ({
+      methods: ["GET"], pathname, navigation: true, resourceTypes: ["document"], frames: ["top"],
+    })) },
+  }]).require("synthetic-dnr-document");
+  assert.equal(isAuthorizedSiteRequestAllowed(dnrSite, {
+    origin: dnrOrigin, pathname: "/excluded", method: "GET", queryKeys: [], resourceType: "document",
+    frame: "top", navigation: true, semanticPermit: false,
+  }), true);
   const config = {
+    privateSitePolicies: [dnrSite],
     host: "127.0.0.1", port: 3350, token: "synthetic-native-group-runtime", mode: "interactive",
     profileMode: "persistent", headless: true, runtimeDirectory: data, privateDirectory: join(directory, "private"),
     taskIdleTtlMs: 120_000, maxPayloadBytes: 1024 * 1024, connectTimeoutMs: 5_000, operationTimeoutMs: 5_000,
@@ -64,8 +115,11 @@ try {
   const extensionId = createHash("sha256").update(key).digest("hex").slice(0, 32)
     .replace(/./gu, digit => String.fromCharCode(97 + Number.parseInt(digit, 16)));
   const extensionOrigin = "chrome-extension://" + extensionId;
+  const manifest = { ...browserOnlyNativeGroupManifest(key.toString("base64")),
+    permissions: ["tabGroups", "declarativeNetRequest"] };
+  assert.deepEqual(Object.keys(manifest).sort(), ["key", "manifest_version", "name", "permissions", "version"]);
   await Promise.all([
-    writeFile(join(extension, "manifest.json"), JSON.stringify(browserOnlyNativeGroupManifest(key.toString("base64")))),
+    writeFile(join(extension, "manifest.json"), JSON.stringify(manifest)),
     writeFile(join(extension, "bind.html"), "<!doctype html><title>Native tab identity</title>"),
     writeFile(join(extension, "observe.html"), "<!doctype html><title>Native group observer</title>"),
   ]);
@@ -78,7 +132,8 @@ try {
     assert.equal(options?.headless, true);
     assert.equal(options?.chromiumSandbox, true);
     return launch.call(this, profile, { ...options,
-      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] });
+      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
+        "--ignore-certificate-errors-spki-list=" + pin] });
   };
   try { await driver.connect(); }
   finally { chromium.launchPersistentContext = launch; }
@@ -90,10 +145,6 @@ try {
     [startUrl, '<!doctype html><title>Start</title><h1>Start</h1><a href="/detail">Open details</a>'],
     [detailUrl, '<!doctype html><title>Detail</title><h1>Detail</h1><div style="height: 3200px"></div>'],
   ]);
-  await browser.route(/^https?:\/\//u, route => {
-    const body = documents.get(route.request().url());
-    return body === undefined ? route.abort() : route.fulfill({ contentType: "text/html", body });
-  });
   const group = await observeBrowserOnlyNativeGroup(browser, extensionOrigin, lifetime.signal);
   if (!group) throw new Error("Expected the private extension document with site service workers blocked");
   const pages = new Map();
@@ -118,6 +169,84 @@ try {
   const groups = () => control.evaluate(async windowId =>
     (await globalThis.chrome.tabGroups.query({ windowId })).map(group => group.id), first.native.windowId);
   assert.deepEqual(await groups(), [first.native.groupId]);
+
+  // Exercise the real Chrome request path. The fixed extension document can
+  // write session rules for just the native ID returned by this Page's bind.
+  const protectedPage = await openOwnedPage(true);
+  const native = protectedPage.native;
+  const page = protectedPage.page;
+  assert.ok(native && native.groupId === first.native.groupId && native.tabId !== neighbor.native.tabId);
+  const membership = group.member(page), neighborMembership = group.member(neighbor.page);
+  const neighborUrl = neighbor.page.url();
+  assert.ok(membership && neighborMembership);
+  const dnrTask = { taskId: "task-" + randomUUID(), ownerScopeHash: hashOwnerScope("synthetic-dnr-owner"),
+    state: "active", tabIds: [protectedPage.tabId], lifecycleVersion: 2, createdAt: new Date().toISOString(),
+    lastActivityAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() };
+  const dnrGrants = new BrowserSiteGrantRegistry();
+  const dnrPending = dnrGrants.createConfirmation(dnrTask, dnrSite, "dnr-fixture");
+  const dnrGrant = dnrGrants.confirm(dnrPending.confirmationId, dnrTask, dnrSite, "dnr-fixture");
+  // DNR omits main_frame by default if neither resource-type field is supplied.
+  const block = { id: 1, priority: 1, action: { type: "block" },
+    condition: { tabIds: [native.tabId], resourceTypes: ["main_frame"] } };
+  const allows = paths.map((pathname, index) => ({
+    id: 2 + index, priority: 2, action: { type: "allow" },
+    condition: { tabIds: [native.tabId], resourceTypes: ["main_frame"], requestMethods: ["get"],
+      urlFilter: "|" + dnrOrigin + pathname + "|", isUrlFilterCaseSensitive: true },
+  }));
+  const setRules = async (removeRuleIds, addRules, expected) => {
+    const actual = await control.evaluate(async update => {
+      const dnr = globalThis.chrome.declarativeNetRequest;
+      await dnr.updateSessionRules(update);
+      return (await dnr.getSessionRules()).sort((a, b) => a.id - b.id);
+    }, { removeRuleIds, addRules });
+    assert.ok(isDeepStrictEqual(actual, expected), "DNR session rule readback did not match exact scoped intent");
+  };
+  let navigationBlocked = 0;
+  page.on("requestfailed", request => {
+    if (request.isNavigationRequest() && request.failure()?.errorText === "net::ERR_BLOCKED_BY_CLIENT") navigationBlocked++;
+  });
+  const denied = async url => {
+    const before = navigationBlocked;
+    const completed = await driver.navigate({ url }).then(() => true, () => false);
+    assert.equal(completed, false);
+    assert.equal(navigationBlocked, before + 1);
+  };
+  driver.enablePrivateOrigin(dnrOrigin, dnrGrant.expiresAt);
+  try {
+    await driver.selectTabByRemoteId(protectedPage.remoteTabId);
+    assert.equal(driver.currentPage(), page);
+    assert.equal(group.member(page), membership);
+    await setRules([], [block, ...allows], [block, ...allows]);
+    assert.equal(group.member(page), membership);
+    driver.setActivePageAllowedOrigins(dnrSite.allowedOrigins, dnrGrant.expiresAt);
+    driver.setActivePageRequestPolicy(dnrSite);
+    assert.equal(await driver.navigate({ url: dnrSite.entryUrl }).then(() => true, () => false), true,
+      "Allowed DNR fixture navigation must work through the original authenticated proxy");
+    assert.equal(page.url() === dnrOrigin + "/allowed", true);
+    assert.deepEqual(counted, { entry: 1, allowed: 1, excluded: 0, blockedHop: 0 });
+    await denied(dnrOrigin + "/blocked-hop");
+    assert.deepEqual(counted, { entry: 1, allowed: 1, excluded: 0, blockedHop: 1 });
+
+    // Revocation removes only allows. Keep the blocking rule in place until
+    // the exact Page is closed, without changing the neighbor's authority.
+    await setRules(allows.map(rule => rule.id), [], [block]);
+    await denied(dnrOrigin + "/allowed");
+    assert.deepEqual(counted, { entry: 1, allowed: 1, excluded: 0, blockedHop: 1 });
+    assert.equal(neighbor.page.url() === neighborUrl, true);
+    assert.equal(group.member(neighbor.page), neighborMembership);
+  } finally {
+    driver.disablePrivateOrigin(dnrOrigin);
+    await page.close();
+    if (page.isClosed()) await setRules([block.id, ...allows.map(rule => rule.id)], [], []);
+  }
+  assert.equal(page.isClosed(), true);
+  assert.equal(group.member(neighbor.page), neighborMembership);
+  pages.delete(protectedPage.remoteTabId);
+
+  await browser.route(/^https?:\/\//u, route => {
+    const body = documents.get(route.request().url());
+    return body === undefined ? route.abort() : route.fulfill({ contentType: "text/html", body });
+  });
   const ownerScope = "native-group-fixture-owner", taskId = "task-" + randomUUID();
   const now = new Date().toISOString(), session = createBrowserSession("direct", now);
   // Grouping and opening the control document can shift indexes. Resolve
@@ -258,6 +387,9 @@ try {
 } finally {
   lifetime.abort();
   try { if (runtime) await runtime.shutdown(); else await driver?.close(); }
-  finally { await rm(directory, { recursive: true, force: true }); }
+  finally {
+    if (dnrUpstream?.listening) await new Promise(resolve => dnrUpstream.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  }
 }
-console.log("Staged Browser Worker dist: sandboxed native group, navigation, and revocation PASS");
+console.log("Staged Browser Worker dist: sandboxed native group, navigation, revocation, and DNR document boundary PASS");
