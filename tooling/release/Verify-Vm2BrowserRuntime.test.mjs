@@ -68,35 +68,65 @@ test("checks exact VM2 package inventory, source and the full executable browser
   await assert.rejects(verifyVm2BrowserDirectory(root, { sourceCommit, ciRunId }), /PATH/);
 });
 
-test("fills DejaVu documentation aliases only from the matching package tree", async t => {
-  const root = await mkdtemp(join(tmpdir(), "vm2-font-docs-"));
+test("repairs only exact grouped Ubuntu documentation links and blocks an unsafe native payload", async t => {
+  const root = await mkdtemp(join(tmpdir(), "vm2-native-docs-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const native = join(root, "native");
-  const core = join(native, "usr/share/doc/fonts-dejavu-core");
-  const monoArchiveTree = join(root, "mono-archive");
-  const mono = join(monoArchiveTree, "usr/share/doc/fonts-dejavu-mono");
+  const dst = pkg => join(native, "usr/share/doc", pkg);
+  const docs = pkg => join(root, pkg, "usr/share/doc", pkg);
   const library = join(native, "usr/lib/x86_64-linux-gnu");
   const flat = join(root, "flat");
-  for (const path of [core, mono, library]) await mkdir(path, { recursive: true });
-  await writeFile(join(core, "copyright"), "core license");
-  await writeFile(join(mono, "copyright"), "mono license");
-  for (const name of ["AUTHORS", "BUGS", "README.md", "changelog.Debian.gz", "langcover.txt.gz", "status.txt.gz", "unicover.txt.gz"]) {
-    await symlink("../fonts-dejavu-mono/" + name, join(core, name));
-    await writeFile(join(mono, name), "upstream " + name);
+  const version = "2.37-8";
+  for (const path of [dst("fonts-dejavu-core"), dst("libgbm1"), docs("fonts-dejavu-mono"), docs("mesa-docs"), library]) {
+    await mkdir(path, { recursive: true });
   }
+  const core = { name: "fonts-dejavu-core", version, arch: "all", sha256: digest };
+  const mesa = { name: "libgbm1", version: "25.2.8-0ubuntu0.24.04.5", arch: "amd64", sha256: digest };
+  await writeFile(join(native, "packages.v1.tsv"), [core, mesa].map(p =>
+    [p.name, p.version, p.arch, p.sha256].join("\t")).join("\n") + "\n");
+  for (const [owner, provider, names] of [
+    [core.name, "fonts-dejavu-mono", ["copyright", "AUTHORS", "README.md"]],
+    [mesa.name, "mesa-docs", ["changelog.Debian.gz"]],
+  ]) {
+    for (const name of names) {
+      await symlink("../" + provider + "/" + name, join(dst(owner), name));
+      await writeFile(join(docs(provider), name), "upstream " + name);
+    }
+    await writeFile(join(docs(provider), "copyright"), provider + " license");
+  }
+  await writeFile(join(dst(mesa.name), "copyright"), "libgbm1 license");
   await writeFile(join(library, "libfixture.so.1.0"), "native library");
   await symlink("libfixture.so.1.0", join(library, "libfixture.so.1"));
-  const { copyVm2NativePayload } = await import("./Build-Vm2BrowserRuntime.mjs");
-  await copyVm2NativePayload(native, monoArchiveTree, flat);
-  assert.equal(await readFile(join(flat, "usr/share/doc/fonts-dejavu-core/README.md"), "utf8"), "upstream README.md");
+
+  const { copyVm2NativePayload, proveVm2DocSource } = await import("./Build-Vm2BrowserRuntime.mjs");
+  const records = new Map([
+    [core.name, { ...core, source: "fonts-dejavu", sourceVersion: core.version }],
+    ["fonts-dejavu-mono", { ...core, name: "fonts-dejavu-mono", source: "fonts-dejavu", sourceVersion: core.version }],
+    [mesa.name, { ...mesa, source: "mesa", sourceVersion: mesa.version }],
+    ["mesa-docs", { ...mesa, name: "mesa-docs", arch: "all", source: "mesa", sourceVersion: mesa.version }],
+  ]);
+  const receive = [];
+  const acquire = (group) => {
+    const identity = proveVm2DocSource(group, (name) => records.get(name));
+    receive.push(identity.name);
+    return { ...identity, tree: join(root, identity.name) };
+  };
+  await copyVm2NativePayload(native, flat, acquire);
+  assert.deepEqual(receive.sort(), ["fonts-dejavu-mono", "mesa-docs"]);
+  assert.equal(await readFile(join(flat, "usr/share/doc/fonts-dejavu-core/copyright"), "utf8"), "fonts-dejavu-mono license");
   assert.equal(await readFile(join(flat, "usr/share/doc/fonts-dejavu-core/AUTHORS"), "utf8"), "upstream AUTHORS");
-  assert.equal(await readFile(join(flat, "usr/share/doc/fonts-dejavu-core/copyright"), "utf8"), "core license");
-  assert.equal(await readFile(join(flat, "usr/share/doc/fonts-dejavu-mono/copyright"), "utf8"), "mono license");
+  assert.equal(await readFile(join(flat, "usr/share/doc/libgbm1/changelog.Debian.gz"), "utf8"), "upstream changelog.Debian.gz");
   assert.equal(await readFile(join(flat, "usr/lib/x86_64-linux-gnu/libfixture.so.1"), "utf8"), "native library");
-  await rm(join(native, "usr/share/doc/fonts-dejavu-mono"), { recursive: true });
+  assert.match(await readFile(join(flat, "documentation-packages.v1.tsv"), "utf8"), /mesa-docs/);
+
+  for (const name of receive) await rm(dst(name), { recursive: true });
+  await rm(join(native, "documentation-packages.v1.tsv"));
+  const coreProvider = records.get("fonts-dejavu-mono");
+  records.set("fonts-dejavu-mono", { ...coreProvider, source: "different-source" });
+  await rm(join(docs("mesa-docs"), "copyright"));
   await symlink("missing-library", join(library, "libbad.so.1"));
-  await assert.rejects(copyVm2NativePayload(native, monoArchiveTree, join(root, "bad-library")), { code: "ENOENT" });
-  await rm(join(native, "usr/share/doc/fonts-dejavu-mono"), { recursive: true });
-  await rm(join(mono, "copyright"));
-  await assert.rejects(copyVm2NativePayload(native, monoArchiveTree, join(root, "bad-copyright")), { code: "ENOENT" });
+  await symlink("../libescape.so", join(native, "libescape.so"));
+  await assert.rejects(copyVm2NativePayload(native, join(root, "invalid"), acquire), error =>
+    /libbad\.so\.1/.test(error.message) && /libescape\.so/.test(error.message) &&
+    /fonts-dejavu-mono: .*SOURCE/.test(error.message) && /mesa-docs: .*copyright/.test(error.message));
 });

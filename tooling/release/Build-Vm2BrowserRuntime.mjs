@@ -32,67 +32,178 @@ async function copyOwnedFiles(source, target, allowInternalLinks = false) {
   });
 }
 
-const dejavuAliases = [
-  "AUTHORS", "BUGS", "README.md", "changelog.Debian.gz", "langcover.txt.gz", "status.txt.gz", "unicover.txt.gz",
-];
+const debName = /^[a-z0-9][a-z0-9+.-]{0,100}$/u;
+const debVersion = /^[A-Za-z0-9.+:~_-]{1,100}$/u;
+const debArch = /^(?:amd64|all)$/u;
+const sha = /^[a-f0-9]{64}$/u;
+const docBase = "usr/share/doc/";
+const beneath = (root, child) => child.startsWith(root + sep);
 
 async function requireNonemptyFile(path) {
   const info = await lstat(path);
   if (!info.isFile() || !info.size || await realpath(path) !== path) {
-    throw new Error("VM2_ARTIFACT_FONT_DOCUMENTATION");
+    throw new Error("VM2_ARTIFACT_FONT_DOCUMENTATION: " + basename(path));
   }
 }
 
-/** The Noble Core package links seven docs to its matching Mono package.
- * Keep their bytes and both copyright notices, never borrow runner docs or
- * copy Mono's fonts, and apply the ordinary containment rule to every link. */
-export async function copyVm2NativePayload(native, monoArchiveTree, target) {
-  const nativeRoot = await realpath(native);
-  const monoRoot = await realpath(monoArchiveTree);
-  const core = join(nativeRoot, "usr/share/doc/fonts-dejavu-core");
-  const monoSource = join(monoRoot, "usr/share/doc/fonts-dejavu-mono");
-  await requireNonemptyFile(join(core, "copyright"));
-  for (const name of dejavuAliases) {
-    const alias = join(core, name);
-    if (!(await lstat(alias)).isSymbolicLink() || await readlink(alias) !== "../fonts-dejavu-mono/" + name) {
-      throw new Error("VM2_ARTIFACT_FONT_DOCUMENTATION_LINK");
+async function nativePackageIndex(root) {
+  const index = new Map();
+  const lines = (await readFile(join(root, "packages.v1.tsv"), "utf8")).trimEnd().split("\n");
+  for (const line of lines) {
+    const [name, version, arch, digest, extra] = line.split("\t");
+    if (extra !== undefined || !debName.test(name) || !debVersion.test(version ?? "") ||
+        !debArch.test(arch ?? "") || !sha.test(digest ?? "") || index.has(name)) {
+      throw new Error("VM2_ARTIFACT_DOC_RUNTIME_INDEX");
+    }
+    index.set(name, { name, version, arch, sha256: digest });
+  }
+  return index;
+}
+
+export function proveVm2DocSource(group, metadata) {
+  const provider = metadata(group.provider, group.version);
+  const sources = group.owners.map(owner => {
+    const record = metadata(owner.name, owner.version);
+    if (!record || record.name !== owner.name || record.version !== owner.version ||
+        record.arch !== owner.arch || record.sha256 !== owner.sha256) throw new Error("VM2_ARTIFACT_DOC_OWNER");
+    return record;
+  });
+  if (!provider || provider.name !== group.provider || provider.version !== group.version ||
+      !debArch.test(provider.arch) || !sha.test(provider.sha256) ||
+      !debName.test(provider.source ?? "") || !debVersion.test(provider.sourceVersion ?? "") ||
+      sources.some(owner => owner.source !== provider.source || owner.sourceVersion !== provider.sourceVersion)) {
+    throw new Error("VM2_ARTIFACT_DOC_SOURCE");
+  }
+  return provider;
+}
+
+function aptPackage(name, version, cwd) {
+  const records = new Map();
+  const output = run("apt-cache", ["show", name + "=" + version], cwd, { capture: true });
+  for (const block of output.split(/\n\n+/u)) {
+    const entry = Object.fromEntries([...block.matchAll(/^([A-Za-z0-9-]+): (.+)$/gmu)].map(match => match.slice(1)));
+    if (entry.Package !== name || entry.Version !== version || !debArch.test(entry.Architecture ?? "") ||
+        !sha.test(entry.SHA256 ?? "") || !/^pool\/main\/[A-Za-z0-9./+_-]+\.deb$/u.test(entry.Filename ?? "") ||
+        !/^[1-9][0-9]{0,8}$/u.test(entry.Size ?? "")) continue;
+    const source = /^([a-z0-9][a-z0-9+.-]*)(?: \(([^)]+)\))?$/u.exec(entry.Source ?? name);
+    if (!source || !debVersion.test(source[2] ?? version)) throw new Error("VM2_ARTIFACT_DOC_SOURCE");
+    const value = { name, version, arch: entry.Architecture, sha256: entry.SHA256, bytes: Number(entry.Size),
+      source: source[1], sourceVersion: source[2] ?? version };
+    records.set(JSON.stringify(value), value);
+  }
+  const [candidate] = records.values();
+  const origin = run("apt-cache", ["madison", name], cwd, { capture: true });
+  const archives = origin.split("\n").map(line => line.split("|").map(value => value.trim()))
+    .filter(([pkg, pinned]) => pkg === name && pinned === version);
+  if (records.size !== 1 || !archives.length || archives.some(([, , repository]) =>
+      !/^(?:https?:\/\/(?:[a-z0-9.-]+\.)?archive\.ubuntu\.com\/ubuntu\/?|https?:\/\/security\.ubuntu\.com\/ubuntu\/?|(?:mirror\+)?file:\/etc\/apt\/apt-mirrors\.txt) noble(?:-updates|-security)?\/main amd64 Packages$/u.test(repository ?? ""))) {
+    throw new Error("VM2_ARTIFACT_DOC_APT_METADATA");
+  }
+  return candidate;
+}
+
+function fetchVm2DocProvider(group, scratch) {
+  const identity = proveVm2DocSource(group, (name, version) => aptPackage(name, version, scratch));
+  const candidate = run("apt-cache", ["policy", identity.name], scratch, { capture: true }).match(/^\s*Candidate: (\S+)$/mu)?.[1];
+  if (candidate !== identity.version || identity.bytes > 16_000_000) throw new Error("VM2_ARTIFACT_DOC_APT_CANDIDATE");
+  return download();
+  async function download() {
+    const directory = await mkdtemp(join(scratch, "font-docs-"));
+    run("apt", ["download", "-o", "APT::Get::AllowUnauthenticated=false", identity.name + "=" + identity.version], directory);
+    const debs = (await readdir(directory)).filter(file => file.endsWith(".deb"));
+    if (debs.length !== 1) throw new Error("VM2_ARTIFACT_DOC_ARCHIVE");
+    const deb = join(directory, debs[0]);
+    await requireNonemptyFile(deb);
+    if ((await lstat(deb)).size !== identity.bytes || await sha256File(deb) !== identity.sha256 ||
+        [["Package", identity.name], ["Version", identity.version], ["Architecture", identity.arch]].some(([field, value]) =>
+          run("dpkg-deb", ["-f", deb, field], directory, { capture: true }) !== value)) {
+      throw new Error("VM2_ARTIFACT_DOC_ARCHIVE");
+    }
+    const tree = join(directory, "contents");
+    run("dpkg-deb", ["-x", deb, tree], directory);
+    return { ...identity, tree };
+  }
+}
+
+/** Collect every broken link before fail-closed. Only a literal same-name
+ * sibling doc link from an exact bundled package can trigger acquisition.
+ * Unknown aliases, inherited host files, cycles and native-link errors
+ * never turn into an install or a partial bundle. */
+export async function copyVm2NativePayload(native, target, acquireDocs) {
+  const root = await realpath(native);
+  const packages = await nativePackageIndex(root);
+  const groups = new Map();
+  const issues = [];
+  const provenance = [];
+  let links = 0;
+  async function inspect(directory) {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) { await inspect(path); continue; }
+      if (!entry.isSymbolicLink()) continue;
+      const relative = path.slice(root.length + 1);
+      const raw = await readlink(path);
+      if (++links > 128 || raw.startsWith("/") || !beneath(root, resolve(directory, raw))) {
+        issues.push(relative + ": link escape or limit");
+        continue;
+      }
+      try {
+        const resolved = await realpath(path);
+        if (!beneath(root, resolved) || !(await lstat(resolved)).isFile()) issues.push(relative + ": unsafe link");
+        continue;
+      } catch (error) {
+        if (error.code !== "ENOENT") { issues.push(relative + ": " + (error.code ?? "unresolved")); continue; }
+      }
+      const file = /^usr\/share\/doc\/([a-z0-9][a-z0-9+.-]*)\/([A-Za-z0-9][A-Za-z0-9_.+-]{0,150})$/u.exec(relative);
+      const alias = /^\.\.\/([a-z0-9][a-z0-9+.-]{0,100})\/([A-Za-z0-9][A-Za-z0-9_.+-]{0,150})$/u.exec(raw);
+      const owner = file && packages.get(file[1]);
+      if (!owner || !alias || alias[2] !== file[2] || packages.has(alias[1])) {
+        issues.push(relative + ": missing native or unsupported doc link");
+        continue;
+      }
+      let group = groups.get(alias[1]);
+      if (!group) {
+        if (groups.size >= 6) { issues.push(relative + ": doc provider limit"); continue; }
+        group = { provider: alias[1], version: owner.version, owners: [], files: new Set(["copyright"]), from: [] };
+        groups.set(alias[1], group);
+      }
+      if (group.version !== owner.version) { issues.push(relative + ": mixed doc owner versions"); continue; }
+      if (!group.owners.includes(owner)) group.owners.push(owner);
+      group.files.add(alias[2]);
+      group.from.push(relative);
     }
   }
-  const docs = ["copyright", ...dejavuAliases];
-  for (const name of docs) await requireNonemptyFile(join(monoSource, name));
-  const monoDestination = join(dirname(core), "fonts-dejavu-mono");
-  await mkdir(monoDestination);
-  for (const name of docs) {
-    await copyFile(join(monoSource, name), join(monoDestination, name), constants.COPYFILE_EXCL);
+  await inspect(root);
+  for (const group of groups.values()) {
+    try {
+      const doc = await acquireDocs(group);
+      const source = join(await realpath(doc.tree), docBase, group.provider);
+      const destination = join(root, docBase, group.provider);
+      for (const file of group.files) await requireNonemptyFile(join(source, file));
+      if (await realpath(dirname(destination)) !== dirname(destination)) throw new Error("VM2_ARTIFACT_DOC_DESTINATION");
+      await mkdir(destination);
+      for (const file of group.files) {
+        await copyFile(join(source, file), join(destination, file), constants.COPYFILE_EXCL);
+      }
+      provenance.push([doc.name, doc.version, doc.arch, doc.sha256, doc.source, doc.sourceVersion].join("\t"));
+    } catch (error) {
+      issues.push(group.provider + ": " + (error.message ?? "failed") + "; " + group.from.join(", "));
+    }
   }
-  await copyOwnedFiles(nativeRoot, target, true);
-}
-
-async function fetchDejavuDocumentation(native, scratch) {
-  const index = await readFile(join(native, "packages.v1.tsv"), "utf8");
-  const core = index.split("\n").map(line => line.split("\t")).filter(row => row[0] === "fonts-dejavu-core");
-  if (core.length !== 1 || core[0].length !== 4 || core[0][2] !== "all" ||
-      !/^[A-Za-z0-9.+:~_-]+$/u.test(core[0][1]) || !/^[a-f0-9]{64}$/u.test(core[0][3])) {
-    throw new Error("VM2_ARTIFACT_FONT_CORE_IDENTITY");
+  for (const name of packages.keys()) {
+    try {
+      const notice = await realpath(join(root, docBase, name, "copyright"));
+      if (!beneath(resolve(root, docBase), notice)) throw new Error("VM2_ARTIFACT_DOC_NOTICE_ESCAPE");
+      await requireNonemptyFile(notice);
+    } catch {
+      issues.push(docBase + name + "/copyright: absent, empty or untrusted");
+    }
   }
-  const version = core[0][1];
-  const directory = await mkdtemp(join(scratch, "font-docs-"));
-  const pkg = "fonts-dejavu-mono";
-  run("apt", ["download", pkg + "=" + version], directory);
-  const debs = (await readdir(directory)).filter(file => file.endsWith(".deb"));
-  if (debs.length !== 1) throw new Error("VM2_ARTIFACT_FONT_DOCUMENTATION_IDENTITY");
-  const deb = join(directory, debs[0]);
-  await requireNonemptyFile(deb);
-  if (run("dpkg-deb", ["-f", deb, "Package"], directory, { capture: true }) !== pkg ||
-      run("dpkg-deb", ["-f", deb, "Version"], directory, { capture: true }) !== version ||
-      run("dpkg-deb", ["-f", deb, "Architecture"], directory, { capture: true }) !== "all") {
-    throw new Error("VM2_ARTIFACT_FONT_DOCUMENTATION_IDENTITY");
+  if (issues.length) throw new Error("VM2_ARTIFACT_DOC_CLOSURE:\n" + issues.join("\n"));
+  if (provenance.length) {
+    await writeFile(join(root, "documentation-packages.v1.tsv"), provenance.sort().join("\n") + "\n", { flag: "wx" });
   }
-  const tree = join(directory, "contents");
-  run("dpkg-deb", ["-x", deb, tree], directory);
-  await writeFile(join(native, "documentation-packages.v1.tsv"),
-    [pkg, version, "all", await sha256File(deb)].join("\t") + "\n", { flag: "wx" });
-  return tree;
+  await copyOwnedFiles(root, target, true);
 }
 
 async function prepareTree(source, staging, scratch) {
@@ -135,7 +246,7 @@ async function prepareTree(source, staging, scratch) {
   // not depend on ambient host links and the full inventory stays link-free.
   const native = join(staging, "runtime/native-libs");
   const flattened = join(scratch, "native-flat");
-  await copyVm2NativePayload(native, await fetchDejavuDocumentation(native, scratch), flattened);
+  await copyVm2NativePayload(native, flattened, group => fetchVm2DocProvider(group, scratch));
   await rm(native, { recursive: true });
   await cp(flattened, native, { recursive: true });
   for (const path of ["node_modules/.bin", "node_modules/.package-lock.json", worker + "/node_modules/.bin",
