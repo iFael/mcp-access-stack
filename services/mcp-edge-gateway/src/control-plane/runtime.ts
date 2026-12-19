@@ -25,9 +25,12 @@ import {
 
 export interface EdgeControlPlaneEnv {
   MCP_PUBLIC_BASE_URL?: string;
+  MCP_EDGE_ENABLED?: string;
   MCP_BROWSER_ONLY_AUX_SLOT?: string;
   MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED?: string;
   MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT?: string;
+  /** Optional Cloudflare deployment secret binding. No owner/site authority is created here. */
+  MCP_BROWSER_ONLY_PROTECTED_INGRESS?: string;
   MCP_OWNER_TOKEN?: string;
   MCP_OWNER_OAUTH_SCOPES?: string;
   MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS?: string;
@@ -122,11 +125,48 @@ export function readBrowserOnlyEnrollmentSlotPolicy(env: EdgeControlPlaneEnv): B
 
 const BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY = Symbol("browser-only-initial-enrollment-policy");
 
+type BrowserOnlyDeploymentIngress = Readonly<{
+  enrollmentOperationId: string;
+  keyVersion: 1;
+  keyFingerprint: string;
+  ingressSha256: string;
+  stillConfigured(): boolean;
+}>;
+
 export type BrowserOnlyInitialEnrollmentPolicy = Readonly<{
   [BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY]: true;
   slot: BrowserOnlyEnrollmentSlotPolicy;
   expiresAt: string;
+  deploymentIngress?: BrowserOnlyDeploymentIngress;
 }>;
+
+const ENROLLMENT_OPERATION_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/u;
+const HEX_DIGEST = /^[a-f0-9]{64}(?![\s\S])/u;
+
+function readBrowserOnlyDeploymentIngress(env: EdgeControlPlaneEnv, raw: string, slot: BrowserOnlyEnrollmentSlotPolicy,
+  expiresAt: string): BrowserOnlyDeploymentIngress | null {
+  if (typeof raw !== "string" || raw.length > 1_024) return null;
+  const value: unknown = JSON.parse(raw);
+  // Accept one canonical JSON object from the designated deployment secret.
+  // Duplicate or unexpected keys (including raw credentials) are not a policy.
+  if (!exactSlotFields(value, ["version", "enabled", "slotId", "purpose", "slotRevision", "ownerUserId",
+    "registrationId", "runtimeId", "audience", "enrollmentOperationId", "keyVersion", "keyFingerprint",
+    "ingressSha256", "expiresAt"]) || JSON.stringify(value) !== raw ||
+      value.version !== 1 || value.enabled !== true || value.slotId !== slot.slotId || value.purpose !== slot.purpose ||
+      value.slotRevision !== slot.revision || value.ownerUserId !== slot.ownerUserId ||
+      value.registrationId !== slot.registrationId || value.runtimeId !== slot.runtimeId || value.audience !== slot.audience ||
+      value.expiresAt !== expiresAt || value.keyVersion !== 1 || typeof value.enrollmentOperationId !== "string" ||
+      !ENROLLMENT_OPERATION_ID.test(value.enrollmentOperationId) || typeof value.keyFingerprint !== "string" ||
+      !HEX_DIGEST.test(value.keyFingerprint) || typeof value.ingressSha256 !== "string" ||
+      !HEX_DIGEST.test(value.ingressSha256) || value.keyFingerprint === value.ingressSha256) return null;
+  const slotInput = env.MCP_BROWSER_ONLY_AUX_SLOT;
+  const originInput = env.MCP_PUBLIC_BASE_URL;
+  return Object.freeze({ enrollmentOperationId: value.enrollmentOperationId, keyVersion: 1,
+    keyFingerprint: value.keyFingerprint, ingressSha256: value.ingressSha256,
+    stillConfigured: () => env.MCP_EDGE_ENABLED === "true" && env.MCP_BROWSER_ONLY_PROTECTED_INGRESS === raw &&
+      env.MCP_BROWSER_ONLY_AUX_SLOT === slotInput && env.MCP_PUBLIC_BASE_URL === originInput &&
+      env.MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT === expiresAt });
+}
 
 /** The absolute enrollment deadline is explicit deployment-owned policy, never a request field. */
 export function readBrowserOnlyInitialEnrollmentPolicy(env: EdgeControlPlaneEnv): BrowserOnlyInitialEnrollmentPolicy | null {
@@ -135,13 +175,21 @@ export function readBrowserOnlyInitialEnrollmentPolicy(env: EdgeControlPlaneEnv)
   if (!slot || typeof expiresAt !== "string" || expiresAt.length !== 24) return null;
   const expiry = Date.parse(expiresAt);
   if (!Number.isSafeInteger(expiry) || expiry <= Date.now() || new Date(expiry).toISOString() !== expiresAt) return null;
-  return Object.freeze({ [BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY]: true as const, slot, expiresAt });
+  try {
+    const raw = env.MCP_BROWSER_ONLY_PROTECTED_INGRESS;
+    const base = { [BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY]: true as const, slot, expiresAt };
+    // Older isolated fixtures and administrative readers have no wire gate.
+    if (raw === undefined) return Object.freeze(base);
+    const deploymentIngress = readBrowserOnlyDeploymentIngress(env, raw, slot, expiresAt);
+    return deploymentIngress?.stillConfigured() ? Object.freeze({ ...base, deploymentIngress }) : null;
+  } catch { return null; }
 }
 
 export function isCurrentBrowserOnlyInitialEnrollmentPolicy(
   policy: BrowserOnlyInitialEnrollmentPolicy | null,
 ): policy is BrowserOnlyInitialEnrollmentPolicy {
-  return policy?.[BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY] === true && Date.now() < Date.parse(policy.expiresAt);
+  return policy?.[BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY] === true && Date.now() < Date.parse(policy.expiresAt) &&
+    (policy.deploymentIngress?.stillConfigured() ?? true);
 }
 
 export type BrowserOnlySlotAdminSettings = Readonly<{

@@ -2,7 +2,7 @@ import type { ClientRequest, IncomingMessage } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { EDGE_PROTOCOL_VERSION } from "@mcp-access-stack/edge-protocol";
 import WebSocket, { type ClientOptions, type RawData } from "ws";
-import { connectBrowserOnlyVm2Once } from "./browser-only-bootstrap.js";
+import { connectBrowserOnlyVm2Once, type BrowserOnlyAttachmentReceipt } from "./browser-only-bootstrap.js";
 import type { BrowserOnlySignerBinding } from "./browser-only-initial-proof-signer.js";
 
 const ROLE_HEADER = "x-mcp-connector-role";
@@ -25,7 +25,7 @@ const JSON_TYPE = /^application\/json(?:\s*;\s*charset=utf-8)?$/iu;
 type Bootstrap = typeof connectBrowserOnlyVm2Once;
 type Outcome = Awaited<ReturnType<Bootstrap>>;
 type Transport = Parameters<Bootstrap>[2];
-type Attempt = (transport: Transport) => Promise<Outcome>;
+type Attempt = (transport: Transport) => Promise<Exclude<Outcome, { kind: "attached" }> | { kind: "attached" }>;
 
 type ProvisionalSocket = {
   readonly readyState: number;
@@ -60,6 +60,8 @@ type Controls = Readonly<{
 type Options<S extends ProvisionalSocket> = Controls & { io: Io<S> };
 type Connection<S extends ProvisionalSocket> = Exclude<Outcome, { kind: "attached" }> |
   { kind: "attached"; socket: S; drainEarly?: BrowserOnlyEarlyMessageDrain };
+type BoundConnection<S extends ProvisionalSocket> = Exclude<Connection<S>, { kind: "attached" }> |
+  (Extract<Connection<S>, { kind: "attached" }> & { receipt: BrowserOnlyAttachmentReceipt });
 
 const nativeIo: Io<WebSocket> = {
   post: (endpoint, options, proof) => new Promise((resolve, reject) => {
@@ -367,12 +369,19 @@ export async function withBrowserOnlyWssTransport<S extends ProvisionalSocket>(
 }
 
 export function connectBrowserOnlyVm2Wss<S extends ProvisionalSocket>(binding: BrowserOnlySignerBinding, key: CryptoKey,
-  options: Options<S>): Promise<Connection<S>>;
+  options: Options<S>): Promise<BoundConnection<S>>;
 export function connectBrowserOnlyVm2Wss(binding: BrowserOnlySignerBinding, key: CryptoKey,
-  controls?: Controls): Promise<Connection<WebSocket>>;
-export function connectBrowserOnlyVm2Wss(binding: BrowserOnlySignerBinding, key: CryptoKey,
-  options?: Controls & { io?: Io<ProvisionalSocket> }): Promise<Connection<ProvisionalSocket>> {
+  controls?: Controls): Promise<BoundConnection<WebSocket>>;
+export async function connectBrowserOnlyVm2Wss(binding: BrowserOnlySignerBinding, key: CryptoKey,
+  options?: Controls & { io?: Io<ProvisionalSocket> }): Promise<BoundConnection<ProvisionalSocket>> {
   const enrolled = Object.freeze({ ...binding });
-  return withBrowserOnlyWssTransport(enrolled.audience, transport =>
-    connectBrowserOnlyVm2Once(enrolled, key, transport, options?.now), { ...options, io: options?.io ?? nativeIo });
+  let receipt: BrowserOnlyAttachmentReceipt | undefined;
+  const result = await withBrowserOnlyWssTransport(enrolled.audience, async transport => {
+    const outcome = await connectBrowserOnlyVm2Once(enrolled, key, transport, options?.now);
+    if (outcome.kind === "attached") receipt = outcome.receipt;
+    return outcome;
+  }, { ...options, io: options?.io ?? nativeIo });
+  if (result.kind !== "attached") return result;
+  if (!receipt) { terminate(result.socket); return { kind: "unconfirmed", phase: "attach" }; }
+  return { ...result, receipt };
 }

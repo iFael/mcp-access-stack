@@ -12,7 +12,8 @@ import {
   jsonResponse,
 } from "./protocol.js";
 
-import { authorizeBrowserOnlyWire, classifyBrowserOnlyWire, type BrowserOnlyProtectedWireGate } from "./control-plane/browser-only-wire.js";
+import { authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrowserOnlyIngress,
+  type BrowserOnlyProtectedWireGate } from "./control-plane/browser-only-wire.js";
 
 export { McpSession };
 
@@ -88,8 +89,9 @@ async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOn
       const intent = classifyBrowserOnlyWire(request, url);
       if (intent.kind !== "unmarked") {
         // A marked request never goes through legacy bearer verification.
+        const gate = browserOnlyGate ?? createDeploymentBrowserOnlyIngress(env, { stage: "worker" })?.gate;
         if ((intent.kind !== "issue" && intent.kind !== "attach") ||
-            !await authorizeBrowserOnlyWire(browserOnlyGate, request, url, env, "worker", intent.kind)) {
+            !await authorizeBrowserOnlyWire(gate, request, url, env, "worker", intent.kind)) {
           return browserOnlyConnectorUnavailable();
         }
         return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);

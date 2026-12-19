@@ -406,7 +406,12 @@ describe("VM2 WSS wrapper using real JOSE over fake I/O", () => {
     };
     const f = rig(() => Response.json({ kind: "issued", challenge }));
     const connected = await connectBrowserOnlyVm2Wss(binding, key.privateKey, f);
-    expect(connected).toEqual({ kind: "attached", socket: f.socket });
+    expect(connected).toEqual({ kind: "attached", socket: f.socket, receipt: {
+      ownerUserId: binding.ownerUserId, registrationId: binding.registrationId, runtimeId: binding.runtimeId,
+      audience: binding.audience, slotRevision: binding.slotRevision, keyVersion: binding.keyVersion,
+      keyFingerprint: binding.keyFingerprint, attemptId, browserEpoch: challenge.browserEpoch, connectionGeneration: 2,
+      leaseCeilingAtMs: Math.floor(challenge.expiresAtMs / 1000) * 1000,
+    } });
     expect(f.posts).toHaveLength(1);
     expect(f.upgrades).toHaveLength(1);
     const headers = new Headers(f.upgrades[0]!.options.headers as Record<string, string>);

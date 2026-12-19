@@ -1,14 +1,19 @@
 import { expect, it, jest } from "@jest/globals";
-import { randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import WebSocket, { WebSocketServer } from "ws";
 import type { BrowserOnlyOpenCommand, BrowserOnlyPassiveTabsIpcBinding } from "@vs-code-gpt/shared";
+import type { BrowserOnlyAttachmentReceipt } from "../../src/edge/browser-only-bootstrap.js";
 import type { BrowserOnlyPassiveTabsRead } from "../../src/edge/browser-only-inherited-peer.js";
-import { runBrowserOnlyVm2Service } from "../../src/browser-only-vm2-cli.js";
+import { prepareBrowserOnlyVm2Identity, runBrowserOnlyVm2Service } from "../../src/browser-only-vm2-cli.js";
 
 async function fixture() {
-  const keys = await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
-  if (!("privateKey" in keys) || !("publicKey" in keys)) throw new Error("Expected an Ed25519 fixture key pair");
+  const keys = generateKeyPairSync("ed25519");
+  const der = keys.privateKey.export({ type: "pkcs8", format: "der" });
+  const importBytes = Uint8Array.from(der);
+  let key: CryptoKey;
+  try { key = await crypto.subtle.importKey("pkcs8", importBytes, { name: "Ed25519" }, false, ["sign"]); }
+  finally { der.fill(0); importBytes.fill(0); }
   const lifetime = new AbortController();
   const workerLifetime = new AbortController();
   const workerEnd = Promise.withResolvers<void>();
@@ -24,17 +29,24 @@ async function fixture() {
   const binding = {
     ownerUserId: "usr_" + randomUUID(), registrationId: "brg_" + randomUUID(), runtimeId: "rt_" + randomUUID(),
     audience: "https://mcp.example.invalid/connector", purpose: "browser-only" as const,
-    slotRevision: 3, keyVersion: 1 as const, keyFingerprint: "0".repeat(64), grantExpiresAtMs: Date.now() + 60_000,
+    slotRevision: 3, keyVersion: 1 as const,
+    keyFingerprint: createHash("sha256").update(keys.publicKey.export({ type: "spki", format: "der" })).digest("hex"),
+    grantExpiresAtMs: Date.now() + 60_000,
   };
+  const { grantExpiresAtMs: _expires, purpose: _purpose, ...anchored } = binding;
+  const receipt = { ...anchored, attemptId: "bca_" + randomUUID(), browserEpoch: randomUUID(), connectionGeneration: 2,
+    leaseCeilingAtMs: Date.now() + 40_000 };
   const scope = { ownerUserId: binding.ownerUserId, sessionId: randomUUID(), taskId: "task-" + randomUUID() };
   const closeWorker = jest.fn(async () => { workerLifetime.abort(); workerEnd.resolve(); });
-  const launch = jest.fn(async (_scope: typeof scope, _lifetime: AbortSignal) => ({
+  const bind = jest.fn((_receipt: BrowserOnlyAttachmentReceipt, _lifetime: AbortSignal) => ({
     signal: workerLifetime.signal,
     read: jest.fn(async () => null),
     listTabs,
     closed: workerEnd.promise,
     close: closeWorker,
   }));
+  const prepared = { bind, dispose: jest.fn(async () => {}) };
+  const prepareWorker = jest.fn(async (_scope: typeof scope, _lifetime: AbortSignal) => prepared);
   const tabId = randomUUID();
   const operationId = randomUUID();
   const date = new Date().toISOString();
@@ -49,11 +61,13 @@ async function fixture() {
     authorizeFrame: jest.fn(() => false),
   };
   const input = {
-    enrollment: { binding, key: keys.privateKey,
+    enrollment: { binding, key,
       protectedIngress: { audience: binding.audience, token: "A".repeat(43), lifetime: lifetime.signal } },
-    lifetime: lifetime.signal, scope, site, openInstalledWorker: launch,
+    lifetime: lifetime.signal, scope, site, prepareWorker,
+    isCurrentScope: (selected: typeof scope) => selected.ownerUserId === scope.ownerUserId &&
+      selected.sessionId === scope.sessionId && selected.taskId === scope.taskId,
   };
-  return { input, site, launch, lifetime, workerLifetime, ack, binding, scope, operationId, listTabs, tabRef, late, readStarted, closeWorker };
+  return { input, site, prepareWorker, prepared, lifetime, workerLifetime, ack, binding, scope, operationId, listTabs, tabRef, late, readStarted, closeWorker, receipt };
 }
 
 it("is inert by default and rejects a different owner before starting a Worker or a transport", async () => {
@@ -66,11 +80,13 @@ it("is inert by default and rejects a different owner before starting a Worker o
   await expect(runBrowserOnlyVm2Service({
     ...f.input, scope: { ...f.scope, taskId: "wrong-format" },
   }, connect)).resolves.toBe("blocked");
-  expect(f.launch).not.toHaveBeenCalled();
+  await expect(runBrowserOnlyVm2Service({ ...f.input, isCurrentScope: () => false }, connect)).resolves.toBe("blocked");
+  expect(f.prepareWorker).not.toHaveBeenCalled();
+  expect(f.prepared.bind).not.toHaveBeenCalled();
   expect(connect).not.toHaveBeenCalled();
 });
 
-it("wires the real B peer on the selected socket and retires the exact task at shutdown", async () => {
+it("finishes inert preparation before connecting, spends no inbox budget on setup, and binds the exact receipt", async () => {
   const f = await fixture();
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0, perMessageDeflate: false });
   await once(server, "listening");
@@ -78,11 +94,21 @@ it("wires the real B peer on the selected socket and retires the exact task at s
   if (!address || typeof address === "string") throw new Error("Fixture loopback port unavailable");
   const connection = once(server, "connection", { signal: AbortSignal.timeout(3_000) });
   const mounted = Promise.withResolvers<void>();
+  const preparing = Promise.withResolvers<void>();
+  const readyToBind = Promise.withResolvers<void>();
+  let simulatedNow = Date.now();
+  const clock = jest.spyOn(Date, "now").mockImplementation(() => simulatedNow);
+  f.prepareWorker.mockImplementationOnce(async () => {
+    preparing.resolve();
+    await readyToBind.promise;
+    return f.prepared;
+  });
   const connect = jest.fn(async () => {
+    const inboxDeadline = Date.now() + 5_000;
     const client = new WebSocket("ws://127.0.0.1:" + address.port);
     client.on("newListener", event => { if (event === "message") mounted.resolve(); });
     await once(client, "open", { signal: AbortSignal.timeout(3_000) });
-    return { socket: client, drainEarly: () => true };
+    return { socket: client, drainEarly: () => Date.now() < inboxDeadline, receipt: f.receipt };
   });
   const readerReady = Promise.withResolvers<BrowserOnlyPassiveTabsRead>();
   let tabsPermitted = false;
@@ -97,6 +123,14 @@ it("wires the real B peer on the selected socket and retires the exact task at s
     },
   }, connect);
   try {
+    await preparing.promise;
+    expect(f.prepareWorker).toHaveBeenCalledWith(f.scope, expect.any(AbortSignal));
+    expect(connect).not.toHaveBeenCalled();
+    expect(f.prepared.bind).not.toHaveBeenCalled();
+    // More than the whole inbox budget elapses in preparation, but there
+    // still is no socket or admitted Worker to which any command can go.
+    simulatedNow += 6_001;
+    readyToBind.resolve();
     const [remote] = await connection as [WebSocket];
     await Promise.race([mounted.promise, once(remote, "close", { signal: AbortSignal.timeout(3_000) }).then(() => {
       throw new Error("Fixture B peer closed before mounting");
@@ -109,17 +143,19 @@ it("wires the real B peer on the selected socket and retires the exact task at s
     const now = Date.now();
     const command: BrowserOnlyOpenCommand = {
       ...f.scope, operationId: f.operationId, policyRevision: 1, siteId: "fixture-site",
-      registrationId: f.binding.registrationId, runtimeId: f.binding.runtimeId, browserEpoch: randomUUID(),
-      slotRevision: f.binding.slotRevision, connectionGeneration: 2, attemptId: "bca_" + randomUUID(),
+      registrationId: f.binding.registrationId, runtimeId: f.binding.runtimeId, browserEpoch: f.receipt.browserEpoch,
+      slotRevision: f.binding.slotRevision, connectionGeneration: f.receipt.connectionGeneration, attemptId: f.receipt.attemptId,
       expiresAtMs: now + 5_000, leaseExpiresAtMs: now + 25_000,
     };
     const response = once(remote, "message", { signal: AbortSignal.timeout(3_000) });
     remote.send(JSON.stringify({ type: "open-site", command: { ...command, registrationId: "brg_" + randomUUID() } }));
+    remote.send(JSON.stringify({ type: "open-site", command: { ...command, browserEpoch: randomUUID() } }));
     remote.send(JSON.stringify({ type: "open-site", command }));
     const [raw] = await response;
     expect(JSON.parse(raw.toString())).toEqual({ type: "open-result", operationId: f.operationId, result: f.ack });
-    expect(f.launch).toHaveBeenCalledTimes(1);
-    expect(f.launch).toHaveBeenCalledWith(f.scope, expect.any(AbortSignal));
+    expect(f.prepareWorker).toHaveBeenCalledTimes(1);
+    expect(f.prepared.bind).toHaveBeenCalledTimes(1);
+    expect(f.prepared.bind).toHaveBeenCalledWith(f.receipt, expect.any(AbortSignal));
     expect(connect).toHaveBeenCalledTimes(1);
     expect(f.site.open).toHaveBeenCalledTimes(1);
     expect(f.site.open).toHaveBeenCalledWith(command, expect.any(AbortSignal));
@@ -160,11 +196,68 @@ it("wires the real B peer on the selected socket and retires the exact task at s
     expect(f.workerLifetime.signal.aborted).toBe(true);
     expect(f.site.cancel).toHaveBeenCalledWith(f.operationId);
     expect(unmount).toHaveBeenCalledTimes(1);
+    expect(f.prepared.dispose).toHaveBeenCalledTimes(1);
   } finally {
+    readyToBind.resolve();
+    clock.mockRestore();
     f.late.resolve(null);
     f.lifetime.abort();
     for (const socket of server.clients) socket.terminate();
     await new Promise<void>(resolve => server.close(() => resolve()));
     await result;
+  }
+});
+
+it("loads only canonical VM2 credentials whose private key matches the enrolled public pin", async () => {
+  const f = await fixture();
+  const keys = generateKeyPairSync("ed25519");
+  const pkcs8 = keys.privateKey.export({ type: "pkcs8", format: "der" });
+  const ingress = Buffer.from("A".repeat(43));
+  const fingerprint = createHash("sha256").update(keys.publicKey.export({ type: "spki", format: "der" })).digest("hex");
+  const descriptor = { ...f.binding, keyFingerprint: fingerprint };
+  const lifetime = f.lifetime.signal;
+  try {
+    const prepared = await prepareBrowserOnlyVm2Identity(Buffer.from(JSON.stringify(descriptor)), pkcs8, ingress, lifetime);
+    expect(prepared?.binding).toEqual(descriptor);
+    expect(prepared?.key.type).toBe("private");
+    expect(prepared?.key.extractable).toBe(false);
+    await expect(prepareBrowserOnlyVm2Identity(Buffer.from(JSON.stringify(f.binding)), pkcs8, ingress, lifetime)).resolves.toBeNull();
+    const bom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify(descriptor))]);
+    await expect(prepareBrowserOnlyVm2Identity(bom, pkcs8, ingress, lifetime)).resolves.toBeNull();
+    const duplicate = JSON.stringify(descriptor).replace('{"ownerUserId":', '{"ownerUserId":"duplicate","ownerUserId":');
+    await expect(prepareBrowserOnlyVm2Identity(Buffer.from(duplicate), pkcs8, ingress, lifetime)).resolves.toBeNull();
+    f.lifetime.abort();
+    await expect(prepareBrowserOnlyVm2Identity(Buffer.from(JSON.stringify(descriptor)), pkcs8, ingress, lifetime)).resolves.toBeNull();
+    expect(f.prepareWorker).not.toHaveBeenCalled();
+    expect(f.prepared.bind).not.toHaveBeenCalled();
+  } finally { pkcs8.fill(0); ingress.fill(0); }
+});
+
+it("never connects or binds if preparation is canceled; a late inert handle is disposed once", async () => {
+  const f = await fixture();
+  const started = Promise.withResolvers<void>();
+  const prepared = Promise.withResolvers<typeof f.prepared>();
+  const disposed = Promise.withResolvers<void>();
+  f.prepared.dispose.mockImplementationOnce(async () => disposed.resolve());
+  f.prepareWorker.mockImplementationOnce(async () => {
+    started.resolve();
+    return await prepared.promise;
+  });
+  const connect = jest.fn(async () => null);
+  const outcome = runBrowserOnlyVm2Service(f.input, connect);
+  try {
+    await started.promise;
+    f.lifetime.abort();
+    await expect(outcome).resolves.toBe("blocked");
+    expect(connect).not.toHaveBeenCalled();
+    expect(f.prepared.bind).not.toHaveBeenCalled();
+    prepared.resolve(f.prepared);
+    await disposed.promise;
+    expect(f.prepared.dispose).toHaveBeenCalledTimes(1);
+    expect(f.closeWorker).not.toHaveBeenCalled();
+  } finally {
+    f.lifetime.abort();
+    prepared.resolve(f.prepared);
+    await outcome;
   }
 });

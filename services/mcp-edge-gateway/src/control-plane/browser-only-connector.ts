@@ -17,7 +17,7 @@ import {
   readCurrentObservedBrowserOnlyEnrollment, sameObservedBrowserOnlyEnrollment,
 } from "./browser-only-pending-enrollment.js";
 import type { TimelyBrowserOnlyBinding } from "./browser-only-proof-verifier.js";
-import { readBrowserOnlyInitialEnrollmentPolicy, type EdgeControlPlaneEnv } from "./runtime.js";
+import { readBrowserOnlyInitialEnrollmentPolicy, type BrowserOnlyInitialEnrollmentPolicy, type EdgeControlPlaneEnv } from "./runtime.js";
 
 type SlotStorage = AccountStorage & {
   transaction<T>(work: (tx: AccountStorage) => Promise<T>): Promise<T>;
@@ -33,6 +33,9 @@ type BrowserOnlyAdmissionSocket = WebSocket & {
 type BrowserOnlyConnectorTransport = Readonly<{
   // Selectors only. The installed verifier, not this adapter, recognizes proof.
   readProof(request: Request): { attemptId: unknown; proof: unknown } | null;
+  // Production uses the exact captured deployment selector. No fallback
+  // to the isolated fixture policy once this port has been installed.
+  readPolicy?(): BrowserOnlyInitialEnrollmentPolicy | null;
   openPair(): { socket: BrowserOnlyAdmissionSocket; response: Response };
 }>;
 
@@ -196,8 +199,8 @@ function unavailableBrowserOnlyViewerFrame(): Response {
 const BROWSER_ONLY_TABS_MAX_WAIT_MS = 5_000;
 export const BROWSER_ONLY_CONNECTOR_TAG = "browser-only-connector";
 
-/** One in-process lane for the single auxiliary slot. No production caller
- * constructs it yet. It accepts neither an existing lease nor a stored
+/** One in-process lane for the single auxiliary slot. It accepts neither
+ * an existing lease nor a stored
  * witness, exposes no relay, and cannot select the primary connector. */
 export class BrowserOnlyConnectorLane {
   #tail: Promise<unknown> = Promise.resolve();
@@ -226,7 +229,7 @@ export class BrowserOnlyConnectorLane {
       return browserOnlyConnectorUnavailable();
     }
     try {
-      const policy = readBrowserOnlyInitialEnrollmentPolicy(this.config);
+      const policy = this.#readPolicy();
       if (!policy || url.origin !== policy.slot.origin || request.signal.aborted) return browserOnlyConnectorUnavailable();
       const presentation = wireProof ?? this.transport.readProof(request);
       if (!presentation) return browserOnlyConnectorUnavailable();
@@ -242,7 +245,7 @@ export class BrowserOnlyConnectorLane {
             this.#retire(incumbent);
           }
           if (request.signal.aborted || !await this.#current(observed) ||
-              request.signal.aborted || !this.#withinLeaseWindow(observed)) return;
+              request.signal.aborted || !this.#withinLeaseWindow(observed) || !this.#deploymentStillCurrent(observed)) return;
           let socket: BrowserOnlyAdmissionSocket | undefined;
           try {
             const pair = this.transport.openPair();
@@ -250,11 +253,11 @@ export class BrowserOnlyConnectorLane {
             if (pair.socket.deserializeAttachment() != null) return;
             socket = pair.socket;
             socket.serializeAttachment({ role: BROWSER_ONLY_CONNECTOR_TAG, version: 1 });
-            if (request.signal.aborted || !this.#withinLeaseWindow(observed)) {
+            const response = pair.response;
+            if (request.signal.aborted || !this.#withinLeaseWindow(observed) || !this.#deploymentStillCurrent(observed)) {
               this.#close(socket);
               return;
             }
-            const response = pair.response;
             acceptanceAttempted = true;
             acceptSocket(socket, [BROWSER_ONLY_CONNECTOR_TAG]);
             this.#lease = { observed, socket };
@@ -800,18 +803,29 @@ export class BrowserOnlyConnectorLane {
     return result;
   }
 
+  #readPolicy(): BrowserOnlyInitialEnrollmentPolicy | null {
+    return this.transport.readPolicy ? this.transport.readPolicy() : readBrowserOnlyInitialEnrollmentPolicy(this.config);
+  }
+
+  #deploymentStillCurrent(observed: TimelyBrowserOnlyBinding): boolean {
+    if (!this.transport.readPolicy || this.#readPolicy()) return true;
+    const lease = this.#lease;
+    if (lease?.observed === observed) this.#retire(lease);
+    return false;
+  }
+
   async #current(observed: TimelyBrowserOnlyBinding, checkSession?: (tx: AccountStorage) => Promise<boolean>): Promise<boolean> {
     try {
-      if (!this.#withinLeaseWindow(observed)) return false;
+      if (!this.#deploymentStillCurrent(observed) || !this.#withinLeaseWindow(observed)) return false;
       const unchanged = await this.storage.transaction(async tx => await this.#matchesAuthority(tx, observed) &&
         (checkSession === undefined || await checkSession(tx) === true));
-      return unchanged && this.#withinLeaseWindow(observed);
+      return this.#deploymentStillCurrent(observed) && unchanged && this.#withinLeaseWindow(observed);
     } catch { return false; }
   }
 
   async #matchesAuthority(tx: Pick<AccountStorage, "get">, observed: TimelyBrowserOnlyBinding): Promise<boolean> {
     const { binding, enrollment } = observed;
-    const policy = readBrowserOnlyInitialEnrollmentPolicy(this.config);
+    const policy = this.#readPolicy();
     if (!policy || policy.slot.revision !== binding.slotRevision) return false;
     const current = await readCurrentObservedBrowserOnlyEnrollment(tx, policy);
     if (!current || !sameObservedBrowserOnlyEnrollment(current, enrollment)) return false;

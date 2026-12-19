@@ -1100,6 +1100,106 @@ async function authenticatedRequestFixture() {
 }
 
 describe("authenticated browser challenge issue / reconnect with in-process transport", () => {
+  it("mounts the default Worker and DO only for a current deployed ingress and its observed enrollment", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const issuer = await authenticatedRequestFixture();
+      const f = await auxiliaryLaneFixture(issuer);
+      const { McpSession } = await import("../src/index.js");
+      const { createDeploymentBrowserOnlyIngress } = await import("../src/control-plane/browser-only-wire.js");
+      const { readCurrentObservedBrowserOnlyEnrollment } = await import("../src/control-plane/browser-only-pending-enrollment.js");
+      const token = "A".repeat(43); // Synthetic zero bytes; never a deployed credential.
+      const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)))]
+        .map(byte => byte.toString(16).padStart(2, "0")).join("");
+      const pendingKey = pendingBrowserOnlyEnrollmentKey(issuer.initial.registrationId);
+      const enrolled = await issuer.storage.get<PendingBrowserOnlyEnrollment>(pendingKey);
+      if (!enrolled) throw new Error("Expected the already observed fixture enrollment");
+      const deployment = {
+        version: 1, enabled: true, slotId: "auxiliary", purpose: "browser-only", slotRevision: enrolled.binding.slotRevision,
+        ownerUserId: enrolled.binding.ownerUserId, registrationId: enrolled.binding.registrationId, runtimeId: enrolled.binding.runtimeId,
+        audience: enrolled.binding.audience, enrollmentOperationId: enrolled.operationId, keyVersion: enrolled.pin.keyVersion,
+        keyFingerprint: enrolled.pin.keyFingerprint, ingressSha256: digest, expiresAt: enrolled.grant.expiresAt,
+      };
+      const env = { ...f.env, MCP_BROWSER_ONLY_PROTECTED_INGRESS: JSON.stringify(deployment) };
+      const session = new McpSession(f.ctx as never, env as never);
+      await f.ctx.blockConcurrencyWhile.mock.results.at(-1)?.value;
+      env.MCP_SESSION.get.mockReturnValue(session);
+      const makeIssue = (proof: string) => new Request(enrolled.binding.audience + "?protocol=3", {
+        method: "POST", body: proof,
+        headers: { "x-mcp-connector-role": "browser-only", "content-type": "application/jwt", "x-mcp-browser-only-ingress": token },
+      });
+      // No host request may bypass the previous owner cursor cooldown.
+      jest.setSystemTime(issuer.initial.expiresAtMs);
+      const accepted = await f.worker.fetch(makeIssue(await issuer.proofFor()), env as never);
+      expect(accepted.status).toBe(200);
+      const issued = await accepted.json() as { kind: string; challenge: BrowserOnlyInitialProofChallenge };
+      expect(issued).toMatchObject({ kind: "issued", challenge: { enrollmentOperationId: enrolled.operationId } });
+      const ledger = await issuer.storage.get(issuer.ledgerKey);
+      expect(ledger).toBeDefined();
+      expect(f.ctx.acceptWebSocket).not.toHaveBeenCalled();
+
+      const composition = createDeploymentBrowserOnlyIngress(env, { stage: "durable-object", storage: issuer.storage });
+      const policy = composition?.readPolicy();
+      if (!policy) throw new Error("Expected immutable opt-in scope");
+      const differentKeys = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+      if (!("publicKey" in differentKeys)) throw new Error("Expected fixture key pair");
+      const differentSpki = await crypto.subtle.exportKey("spki", differentKeys.publicKey);
+      const differentFingerprint = [...new Uint8Array(await crypto.subtle.digest("SHA-256", differentSpki))]
+        .map(byte => byte.toString(16).padStart(2, "0")).join("");
+      await issuer.storage.put(pendingKey, { ...enrolled,
+        pin: { keyVersion: 1, keyFingerprint: differentFingerprint, publicKeySpkiDer: new Uint8Array(differentSpki) } });
+      // The real issuer's transaction helper cannot reread itself into a new
+      // valid pin after an earlier transport authorizer captured this policy.
+      await expect(issuer.storage.transaction(tx => readCurrentObservedBrowserOnlyEnrollment(tx, policy))).resolves.toBeNull();
+      const wrongPin = makeIssue(await issuer.proofFor({ keyFingerprint: differentFingerprint }, differentKeys.privateKey));
+      expect((await f.worker.fetch(wrongPin, env as never)).status).toBe(403);
+      expect(wrongPin.bodyUsed).toBe(false);
+      expect(await issuer.storage.get(issuer.ledgerKey)).toEqual(ledger);
+
+      await issuer.storage.put(pendingKey, enrolled);
+      const changingEnv = { ...env };
+      const racing = createDeploymentBrowserOnlyIngress(changingEnv, { stage: "durable-object", storage: {
+        async transaction(work) {
+          const observed = await issuer.storage.transaction(work);
+          changingEnv.MCP_BROWSER_ONLY_PROTECTED_INGRESS = JSON.stringify({ ...deployment, enabled: false });
+          return observed;
+        },
+      } });
+      expect(await racing?.gate(makeIssue(await issuer.proofFor()), "durable-object", "issue")).toBe(false);
+      expect(racing?.readPolicy()).toBeNull();
+
+      const { BrowserOnlyConnectorLane } = await import("../src/control-plane/browser-only-connector.js");
+      const publicationEnv = { ...env };
+      const publication = createDeploymentBrowserOnlyIngress(publicationEnv, { stage: "durable-object", storage: issuer.storage });
+      if (!publication) throw new Error("Expected the protected deployment before publication");
+      const socket = f.makeAuxiliarySocket();
+      const openPair = jest.fn(() => ({ socket: socket as never, response: new Response(null, { status: 204 }) }));
+      const lane = new BrowserOnlyConnectorLane(issuer.storage, publicationEnv, {
+        readProof: () => null, readPolicy: publication.readPolicy, openPair,
+      });
+      socket.serializeAttachment.mockImplementationOnce(() => {
+        publicationEnv.MCP_BROWSER_ONLY_PROTECTED_INGRESS = JSON.stringify({ ...deployment, enabled: false });
+      });
+      const proof = await issuer.possession(issued.challenge);
+      const upgrade = new Request(enrolled.binding.audience + "?protocol=3", { headers: {
+        upgrade: "websocket", "x-mcp-connector-role": "browser-only", "x-mcp-browser-only-ingress": token,
+        "x-mcp-browser-only-attempt": issued.challenge.attemptId, "x-mcp-browser-only-proof": proof,
+      } });
+      expect((await lane.accept(upgrade, f.ctx.acceptWebSocket, { attemptId: issued.challenge.attemptId, proof })).status).toBe(403);
+      expect(openPair).toHaveBeenCalledTimes(1);
+      expect(socket.close).toHaveBeenCalledWith(1008, "Browser connection unavailable");
+      expect(lane.ownsSocket(socket as never)).toBe(false);
+
+      env.MCP_BROWSER_ONLY_PROTECTED_INGRESS = JSON.stringify({ ...deployment, enabled: false });
+      const revoked = makeIssue(await issuer.proofFor());
+      expect((await session.fetch(revoked)).status).toBe(403);
+      expect(revoked.bodyUsed).toBe(false);
+      expect(await issuer.storage.get(issuer.ledgerKey)).toEqual(ledger);
+      expect(f.ctx.acceptWebSocket).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+    } finally { jest.useRealTimers(); }
+  });
+
   it("routes a permitted signed POST then possession upgrade through Worker and DO without a legacy or public bypass", async () => {
     jest.useFakeTimers({ now: observedAt });
     try {

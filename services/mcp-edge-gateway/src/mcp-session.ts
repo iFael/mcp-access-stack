@@ -134,7 +134,8 @@ import {
 import { BrowserOnlyConnectorLane } from "./control-plane/browser-only-connector.js";
 import { issueBrowserOnlyChallengeFromRequest } from "./control-plane/browser-only-challenge-request.js";
 import {
-  authorizeBrowserOnlyWire, classifyBrowserOnlyWire, readBrowserOnlyChallengeWireProof, type BrowserOnlyProtectedWireGate,
+  authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrowserOnlyIngress, readBrowserOnlyChallengeWireProof,
+  type BrowserOnlyProtectedWireGate,
 } from "./control-plane/browser-only-wire.js";
 
 const EDGE_CONNECTOR_RECONNECT_GRACE_MS = 3_000;
@@ -244,19 +245,23 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     browserOnlyLane?: BrowserOnlyConnectorLane, browserOnlyWireGate?: BrowserOnlyProtectedWireGate,
   ) {
     super(ctx, edgeEnv);
-    // Default Cloudflare construction supplies neither private dependency.
-    // Explicit protected ingress opts in to the native B transport only;
-    // it still must pass the exact owner/slot possession check before openPair.
-    const selectedLane = browserOnlyLane ?? (browserOnlyWireGate === undefined ? undefined :
+    // Default remains OFF without the exact protected deployment binding.
+    // Config only selects the lane: the durable receipt and possession proof
+    // are independently required before openPair.
+    const deployment = browserOnlyLane || browserOnlyWireGate ? null
+      : createDeploymentBrowserOnlyIngress(edgeEnv, { stage: "durable-object", storage: this.ctx.storage });
+    const gate = browserOnlyWireGate ?? deployment?.gate;
+    const selectedLane = browserOnlyLane ?? (gate === undefined ? undefined :
       new BrowserOnlyConnectorLane(this.ctx.storage, edgeEnv, {
         readProof: () => null, // Only the protected, existing wire carrier is allowed.
+        ...(deployment ? { readPolicy: deployment.readPolicy } : {}),
         openPair() {
           const pair = new WebSocketPair();
           return { socket: pair[1], response: new Response(null, { status: 101, webSocket: pair[0] }) };
         },
       }));
     this.#browserOnlyLane = selectedLane?.ownsAuthority(this.ctx.storage, edgeEnv) ? selectedLane : undefined;
-    this.#browserOnlyWireGate = this.#browserOnlyLane ? browserOnlyWireGate : undefined;
+    this.#browserOnlyWireGate = this.#browserOnlyLane ? gate : undefined;
     this.connectorTelemetry = new ConnectorTelemetryStore(this.ctx.storage);
     this.accountStore = new EdgeAccountStore(this.ctx.storage);
     this.progressPlans = new ProgressPlans(this.ctx.storage);

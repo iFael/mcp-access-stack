@@ -220,8 +220,11 @@ export async function readCurrentObservedBrowserOnlyEnrollment(
     if (raw === null || typeof raw !== "object" ||
         (raw as Partial<PendingBrowserOnlyEnrollment>).commitObservation?.credentialVersion !== credentialVersion) return null;
     const enrollment = await readPendingBrowserOnlyEnrollment(raw, slot);
+    const ingress = policy.deploymentIngress;
     return enrollment?.commitObservation && enrollment.binding.slotRevision === slot.revision &&
-      enrollment.grant.expiresAt === policy.expiresAt ? enrollment : null;
+      enrollment.grant.expiresAt === policy.expiresAt && isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) &&
+      (!ingress || (ingress.enrollmentOperationId === enrollment.operationId && ingress.keyVersion === enrollment.pin.keyVersion &&
+        ingress.keyFingerprint === enrollment.pin.keyFingerprint)) ? enrollment : null;
   } catch { return null; }
 }
 
