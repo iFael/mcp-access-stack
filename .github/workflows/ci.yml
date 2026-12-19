@@ -420,6 +420,17 @@ jobs:
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 
+      - name: Exercise the compiled Linux Gateway and Worker entrypoints
+        if: needs.impact.outputs.browserWorker == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run build --workspace @mcp-access-stack/update-control-contract
+          npm run build --workspace @vs-code-gpt/local-agent
+          npm run build --workspace @vs-code-gpt/remote-mcp-gateway
+          npm run build --workspace @vs-code-gpt/browser-worker
+          node --test deploy/linux/browser-only-worker-artifact.test.mjs
+
       - name: Require the composed Linux B Worker IPC case
         if: needs.impact.outputs.browserWorker == 'true'
         shell: bash

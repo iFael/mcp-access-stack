@@ -131,7 +131,7 @@ import {
   type EdgeHttpRequestMessage,
 } from "./protocol.js";
 
-import type { BrowserOnlyConnectorLane } from "./control-plane/browser-only-connector.js";
+import { BrowserOnlyConnectorLane } from "./control-plane/browser-only-connector.js";
 import { issueBrowserOnlyChallengeFromRequest } from "./control-plane/browser-only-challenge-request.js";
 import {
   authorizeBrowserOnlyWire, classifyBrowserOnlyWire, readBrowserOnlyChallengeWireProof, type BrowserOnlyProtectedWireGate,
@@ -244,9 +244,18 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     browserOnlyLane?: BrowserOnlyConnectorLane, browserOnlyWireGate?: BrowserOnlyProtectedWireGate,
   ) {
     super(ctx, edgeEnv);
-    // Cloudflare constructs the DO without this private transport. Env values
-    // and request metadata alone never enable the auxiliary lane.
-    this.#browserOnlyLane = browserOnlyLane?.ownsAuthority(this.ctx.storage, edgeEnv) ? browserOnlyLane : undefined;
+    // Default Cloudflare construction supplies neither private dependency.
+    // Explicit protected ingress opts in to the native B transport only;
+    // it still must pass the exact owner/slot possession check before openPair.
+    const selectedLane = browserOnlyLane ?? (browserOnlyWireGate === undefined ? undefined :
+      new BrowserOnlyConnectorLane(this.ctx.storage, edgeEnv, {
+        readProof: () => null, // Only the protected, existing wire carrier is allowed.
+        openPair() {
+          const pair = new WebSocketPair();
+          return { socket: pair[1], response: new Response(null, { status: 101, webSocket: pair[0] }) };
+        },
+      }));
+    this.#browserOnlyLane = selectedLane?.ownsAuthority(this.ctx.storage, edgeEnv) ? selectedLane : undefined;
     this.#browserOnlyWireGate = this.#browserOnlyLane ? browserOnlyWireGate : undefined;
     this.connectorTelemetry = new ConnectorTelemetryStore(this.ctx.storage);
     this.accountStore = new EdgeAccountStore(this.ctx.storage);

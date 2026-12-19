@@ -32,6 +32,9 @@ type PostOptions = Readonly<{
 
 function rig(response: () => Response = () => Response.json({ kind: "issued", challenge: { attemptId } })) {
   const socket = new SocketFixture();
+  const ingressLifetime = new AbortController();
+  // Public synthetic fixture data, not a provisioned ingress credential.
+  const protectedIngress = { audience, token: "A".repeat(43), lifetime: ingressLifetime.signal };
   const posts: Request[] = [];
   const securePosts: Array<{ target: string; options: PostOptions }> = [];
   const upgrades: Array<{ url: string; options: ClientOptions }> = [];
@@ -54,11 +57,12 @@ function rig(response: () => Response = () => Response.json({ kind: "issued", ch
       return socket;
     },
   };
-  return { socket, posts, securePosts, upgrades, io, now: () => start, agentDestructions: () => agentDestructions };
+  return { socket, posts, securePosts, upgrades, io, protectedIngress, ingressLifetime,
+    now: () => start, agentDestructions: () => agentDestructions };
 }
 
 describe("VM2 bounded WSS transport", () => {
-  it("sends one exact credential-free POST and one canonical TLS upgrade without proof in the URL or subprotocol", async () => {
+  it("sends protected ingress only on the exact TLS POST and upgrade and closes the handed-off socket when revoked", async () => {
     const f = rig();
     const outcome = await withBrowserOnlyWssTransport(audience, async transport => {
       expect(await transport.requestChallenge(request())).toEqual({ kind: "issued", challenge: { attemptId } });
@@ -70,24 +74,27 @@ describe("VM2 bounded WSS transport", () => {
     const post = f.posts[0]!;
     expect(post.url).toBe(https);
     expect(post.method).toBe("POST");
-    expect(Object.fromEntries(post.headers)).toEqual({ "content-type": "application/jwt", "x-mcp-connector-role": "browser-only" });
+    expect(Object.fromEntries(post.headers)).toEqual({ "content-type": "application/jwt", "x-mcp-connector-role": "browser-only",
+      "x-mcp-browser-only-ingress": f.protectedIngress.token });
     expect(await post.text()).toBe(proof);
     expect(f.securePosts).toHaveLength(1);
     expect(f.securePosts[0]).toEqual({
       target: https, options: { agent: false, rejectUnauthorized: true, method: "POST", signal: expect.any(AbortSignal),
-        headers: { "content-type": "application/jwt", "x-mcp-connector-role": "browser-only" } },
+        headers: { "content-type": "application/jwt", "x-mcp-connector-role": "browser-only",
+          "x-mcp-browser-only-ingress": f.protectedIngress.token } },
     });
     expect(f.upgrades).toHaveLength(1);
     const upgrade = f.upgrades[0]!;
     expect(upgrade.url).toBe(wss);
     expect(upgrade.options).toMatchObject({
       rejectUnauthorized: true, followRedirects: false, perMessageDeflate: false,
-      headers: { "x-mcp-connector-role": "browser-only", "x-mcp-browser-only-attempt": attemptId, "x-mcp-browser-only-proof": proof },
+      headers: { "x-mcp-connector-role": "browser-only", "x-mcp-browser-only-attempt": attemptId,
+        "x-mcp-browser-only-proof": proof, "x-mcp-browser-only-ingress": f.protectedIngress.token },
     });
     expect(upgrade.options.agent).toBeInstanceOf(HttpsAgent);
     expect(upgrade.options.agent).toMatchObject({ maxSockets: 1, options: { keepAlive: false, rejectUnauthorized: true } });
     expect(Object.keys(upgrade.options.headers ?? {}).sort()).toEqual([
-      "x-mcp-browser-only-attempt", "x-mcp-browser-only-proof", "x-mcp-connector-role",
+      "x-mcp-browser-only-attempt", "x-mcp-browser-only-ingress", "x-mcp-browser-only-proof", "x-mcp-connector-role",
     ]);
     expect(upgrade.options.handshakeTimeout).toBeGreaterThan(0);
     expect(upgrade.options.handshakeTimeout).toBeLessThanOrEqual(5000);
@@ -95,8 +102,30 @@ describe("VM2 bounded WSS transport", () => {
     expect(upgrade.options.maxPayload).toBeLessThanOrEqual(65_536);
     expect(f.socket.terminations).toBe(0);
     expect(f.agentDestructions()).toBe(0);
-    f.socket.terminate(); // A handed-off socket releases its agent only when it closes.
+    f.ingressLifetime.abort();
+    expect(f.socket.terminations).toBe(1);
     expect(f.agentDestructions()).toBe(1);
+  });
+
+  it("does not run the bootstrap or touch I/O without a live protected ingress exact to the enrolled audience", async () => {
+    const f = rig();
+    const { io, now, protectedIngress } = f;
+    const cases: Parameters<typeof withBrowserOnlyWssTransport<SocketFixture>>[2][] = [
+      { io, now }, { io, now, protectedIngress: { ...protectedIngress, token: "G".repeat(43) } },
+      { io, now, protectedIngress: { ...protectedIngress, audience: "https://other.example.test/connector" } },
+      { io, now, protectedIngress: { ...protectedIngress, lifetime: AbortSignal.abort() } }];
+    for (const options of cases) {
+      let called = false;
+      const result = await withBrowserOnlyWssTransport(audience, async transport => {
+        called = true;
+        await transport.requestChallenge(request());
+        return { kind: "denied" };
+      }, options);
+      expect(result).toEqual({ kind: "denied" });
+      expect(called).toBe(false);
+    }
+    expect(f.posts).toHaveLength(0);
+    expect(f.upgrades).toHaveLength(0);
   });
 
   it("rejects alternate POST targets, cookies/bearers, and oversized bodies before I/O", async () => {

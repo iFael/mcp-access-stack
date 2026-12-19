@@ -8,6 +8,8 @@ import type { BrowserOnlySignerBinding } from "./browser-only-initial-proof-sign
 const ROLE_HEADER = "x-mcp-connector-role";
 const ATTEMPT_HEADER = "x-mcp-browser-only-attempt";
 const PROOF_HEADER = "x-mcp-browser-only-proof";
+const INGRESS_HEADER = "x-mcp-browser-only-ingress";
+const CANONICAL_INGRESS = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u;
 const ROLE = "browser-only";
 const MAX_PROOF_BYTES = 4096;
 const MAX_ISSUER_BYTES = 8192;
@@ -45,7 +47,8 @@ type Io<S extends ProvisionalSocket> = Readonly<{
   post(endpoint: string, options: SecurePostOptions, proof: string): Promise<PostReply>;
   dial(endpoint: string, options: ClientOptions): S;
 }>;
-type Controls = Readonly<{ now?: () => number; signal?: AbortSignal }>;
+type ProtectedIngress = Readonly<{ audience: string; token: string; lifetime: AbortSignal }>;
+type Controls = Readonly<{ now?: () => number; signal?: AbortSignal; protectedIngress?: ProtectedIngress }>;
 type Options<S extends ProvisionalSocket> = Controls & { io: Io<S> };
 type Connection<S extends ProvisionalSocket> = Exclude<Outcome, { kind: "attached" }> | { kind: "attached"; socket: S };
 
@@ -149,8 +152,14 @@ function observeUpgrade(socket: ProvisionalSocket, signal: AbortSignal | undefin
 /** One isolated exchange over the fixed enrolled address. The injected I/O
  * seam is local, not a wire caller or an alternative to verifying the proof. */
 export async function withBrowserOnlyWssTransport<S extends ProvisionalSocket>(
-  audience: string, run: Attempt, { io, now = Date.now, signal }: Options<S>,
+  audience: string, run: Attempt, { io, now = Date.now, signal: upstream, protectedIngress }: Options<S>,
 ): Promise<Connection<S>> {
+  // Only the trusted runtime can provide this immutable per-endpoint input.
+  // Neither the legacy bearer nor a signed possession request substitutes it.
+  const ingress = protectedIngress?.token;
+  if (protectedIngress?.audience !== audience || typeof ingress !== "string" || ingress.length !== 43 ||
+      !CANONICAL_INGRESS.test(ingress) || !(protectedIngress.lifetime instanceof AbortSignal)) return { kind: "denied" };
+  const signal = AbortSignal.any([protectedIngress.lifetime, ...(upstream ? [upstream] : [])]);
   let pending: S | undefined;
   let upgradeAgent: HttpsAgent | undefined;
   let handoff = false;
@@ -204,7 +213,7 @@ export async function withBrowserOnlyWssTransport<S extends ProvisionalSocket>(
         ]);
         phase = "request";
         const response = await io.post(https.href, {
-          method: "POST", headers: { [ROLE_HEADER]: ROLE, "content-type": "application/jwt" },
+          method: "POST", headers: { [ROLE_HEADER]: ROLE, "content-type": "application/jwt", [INGRESS_HEADER]: ingress },
           agent: false, rejectUnauthorized: true, signal: requestSignal,
         }, proof);
         if (requestSignal.aborted || response.status !== 200 || !JSON_TYPE.test(response.contentType)) {
@@ -232,7 +241,7 @@ export async function withBrowserOnlyWssTransport<S extends ProvisionalSocket>(
         phase = "attach";
         upgradeAgent = new HttpsAgent({ keepAlive: false, maxSockets: 1, rejectUnauthorized: true });
         const candidate = io.dial(wss.href, {
-          headers: { [ROLE_HEADER]: ROLE, [ATTEMPT_HEADER]: offeredAttempt, [PROOF_HEADER]: input.proof },
+          headers: { [ROLE_HEADER]: ROLE, [ATTEMPT_HEADER]: offeredAttempt, [PROOF_HEADER]: input.proof, [INGRESS_HEADER]: ingress },
           agent: upgradeAgent, rejectUnauthorized: true, followRedirects: false, perMessageDeflate: false,
           handshakeTimeout: remaining, maxPayload: MAX_FRAME_BYTES,
         });
@@ -252,8 +261,16 @@ export async function withBrowserOnlyWssTransport<S extends ProvisionalSocket>(
     if (!observedOpen || !pending || pending.readyState !== WebSocket.OPEN || !windowOpen()) {
       return { kind: "unconfirmed", phase: "attach" };
     }
+    const attached = pending;
+    const retire = () => terminate(attached);
+    attached.once("close", () => signal.removeEventListener("abort", retire));
+    signal.addEventListener("abort", retire, { once: true });
+    if (!windowOpen()) {
+      signal.removeEventListener("abort", retire);
+      return { kind: "unconfirmed", phase: "attach" };
+    }
     handoff = true;
-    return { kind: "attached", socket: pending };
+    return { kind: "attached", socket: attached };
   } catch {
     // No proof/header/body/URL or transport error text leaves the adapter.
     return phase ? { kind: "unconfirmed", phase } : { kind: "denied" };

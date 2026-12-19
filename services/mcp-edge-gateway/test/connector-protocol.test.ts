@@ -44,6 +44,7 @@ const verifiedAuxiliary = {
 
 async function connectorIngressFixture(
   gate?: import("../src/control-plane/browser-only-wire.js").BrowserOnlyProtectedWireGate,
+  nativeLane = false,
 ) {
   const { default: worker, McpSession } = await import("../src/index.js");
   const { BrowserOnlyConnectorLane } = await import("../src/control-plane/browser-only-connector.js");
@@ -68,7 +69,7 @@ async function connectorIngressFixture(
       registrationId: boundAuxiliary.registrationId, runtimeId: boundAuxiliary.runtimeId,
     }),
   }) : env;
-  const lane = gate ? new BrowserOnlyConnectorLane(ctx.storage as never, configured, {
+  const lane = gate && !nativeLane ? new BrowserOnlyConnectorLane(ctx.storage as never, configured, {
     readProof: () => null,
     openPair: () => { throw new Error("No browser socket in this fixture"); },
   }) : undefined;
@@ -232,7 +233,7 @@ describe("explicit connector ingress remains disabled", () => {
     const createIngressGate = await loadIngressGate();
     const expected = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(browserIngressFixture)));
     const gate = jest.fn(createIngressGate(expected));
-    const f = await connectorIngressFixture(gate);
+    const f = await connectorIngressFixture(gate, true);
     const protectedWorker = createEdgeWorker(gate);
     const mustNotLoadPrimary = jest.fn(() => { throw new Error("Unexpected primary token read"); });
     Object.defineProperty(f.env, "MCP_CONNECTOR_TOKEN", { get: mustNotLoadPrimary });
