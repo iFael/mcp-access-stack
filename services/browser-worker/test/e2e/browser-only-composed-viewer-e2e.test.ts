@@ -530,7 +530,12 @@ async function exerciseNativeViewer(automatic: boolean): Promise<void> {
       if (!policy) throw new Error("Expected the synthetic owner to enable automatic viewing once");
       await page.goto(origin + grantViewPath);
       await page.locator('input[name="owner_password"]').fill(password);
+      const signIn = page.waitForResponse(response => response.url() === origin + grantViewPath &&
+        response.request().method() === "POST");
       await page.getByRole("button", { name: "Entrar" }).click();
+      const signInResponse = await signIn;
+      expect(await signInResponse.request().headerValue("origin")).toBe(origin);
+      expect(signInResponse.status()).toBe(303);
       await page.waitForFunction("document.body.dataset.paintCount === '1'", null, { timeout: 4_000 });
       expect(await page.evaluate<number>(pixel + "[0]")).toBeGreaterThan(155);
       await expectPending(held.promise);

@@ -438,16 +438,15 @@ jobs:
           set -euo pipefail
           report="$(mktemp "$RUNNER_TEMP/browser-only-ipc.XXXXXX")"
           trap 'rm -f -- "$report"' EXIT
-          MCP_REQUIRE_SANDBOXED_NATIVE_TAB_GROUP=1 npm run test:e2e --workspace @vs-code-gpt/browser-worker -- \
-            --runTestsByPath test/e2e/browser-only-composed-viewer-e2e.test.ts test/e2e/browser-only-native-tab-group-e2e.test.ts \
-            --testNamePattern 'same IPC child|closes and reopens a real Chrome tab|creates and reuses one real Chromium tab group' --verbose --json --outputFile "$report"
+          npm run test:e2e --workspace @vs-code-gpt/browser-worker -- \
+            --runTestsByPath test/e2e/browser-only-composed-viewer-e2e.test.ts \
+            --testNamePattern 'same IPC child|closes and reopens a real Chrome tab' --verbose --json --outputFile "$report"
           node --input-type=module - "$report" <<'NODE'
           import { readFileSync } from "node:fs";
           const result = JSON.parse(readFileSync(process.argv[2], "utf8"));
           const expected = [
             "carries the durable B claim into the same IPC child that captures and serves the native Page",
             "closes and reopens a real Chrome tab without renewing the owner sign-in",
-            "creates and reuses one real Chromium tab group and observes a tab leaving it",
           ];
           const assertions = result.testResults.flatMap(suite => suite.assertionResults);
           if (process.platform !== "linux" || result.success !== true || result.numPassedTests !== expected.length) {
@@ -488,6 +487,65 @@ jobs:
         env:
           PERSONAL_SMOKE_REAL_EDITORS_ONLY: "1"
         run: npm run smoke:browser:personal-frames
+  pr-native-tab-group-sandbox:
+    needs: impact
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      needs.impact.result == 'success' &&
+      needs.impact.outputs.browserWorker == 'true'
+    # Temporary hosted image for the native Chromium sandbox proof. Remove
+    # before Jammy's April 2027 retirement after a sandboxed PASS on a supported replacement.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - name: Checkout exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install locked test dependencies
+        run: npm ci
+
+      - name: Download the locked Chromium without host changes
+        run: npm exec --no -- playwright install chromium
+
+      - name: Require the sandboxed native Chromium tab group case
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MCP_REQUIRE_SANDBOXED_NATIVE_TAB_GROUP: "1"
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(id -u)" -ne 0
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD_SHA"
+          report="$(mktemp "$RUNNER_TEMP/browser-native-tab-group.XXXXXX")"
+          trap 'rm -f -- "$report"' EXIT
+          npm run test:e2e --workspace @vs-code-gpt/browser-worker -- \
+            --runInBand --runTestsByPath test/e2e/browser-only-native-tab-group-e2e.test.ts \
+            --verbose --json --outputFile "$report"
+          node --input-type=module - "$report" <<'NODE'
+          import { readFileSync } from "node:fs";
+          const result = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          const expected = "creates and reuses one real Chromium tab group and observes a tab leaving it";
+          const assertions = result.testResults.flatMap(suite => suite.assertionResults);
+          if (result.success !== true || result.testResults.length !== 1 ||
+              result.numPassedTests !== 1 || assertions.length !== 1 ||
+              assertions[0]?.fullName !== expected || assertions[0].status !== "passed") {
+            throw new Error("The exact sandboxed native Chromium case did not run and pass.");
+          }
+          console.log("Verified Linux sandboxed native tab group PASS:", expected);
+          NODE
+
   pr-workspace-agent-unit:
     needs: impact
     if: >-
@@ -764,6 +822,7 @@ jobs:
       - pr-validation
       - pr-browser-worker
       - pr-personal-chrome-smoke
+      - pr-native-tab-group-sandbox
       - pr-workspace-agent
       - pr-runtime-assurance
       - pr-linux-runtime
@@ -787,6 +846,7 @@ jobs:
           VALIDATION_RESULT: ${{ needs.pr-validation.result }}
           EDGE_BRIDGE_LINUX_RESULT: ${{ needs.pr-edge-beta84-bridge-dry-run.result }}
           BROWSER_WORKER_RESULT: ${{ needs.pr-browser-worker.result }}
+          NATIVE_TAB_GROUP_SANDBOX_RESULT: ${{ needs.pr-native-tab-group-sandbox.result }}
           PERSONAL_CHROME_SMOKE_RESULT: ${{ needs.pr-personal-chrome-smoke.result }}
           WORKSPACE_AGENT_RESULT: ${{ needs.pr-workspace-agent.result }}
           RUNTIME_ASSURANCE_RESULT: ${{ needs.pr-runtime-assurance.result }}
@@ -795,6 +855,14 @@ jobs:
           set -euo pipefail
           test "$IMPACT_RESULT" = "success"
           test "$VALIDATION_RESULT" = "success"
+          if [[ "$EVENT_NAME" == "pull_request" && "$BROWSER_WORKER_IMPACT" == "true" ]]; then
+            if [[ "$NATIVE_TAB_GROUP_SANDBOX_RESULT" != "success" ]]; then
+              echo "Sandboxed native tab group check did not pass: $NATIVE_TAB_GROUP_SANDBOX_RESULT" >&2
+              exit 1
+            fi
+          else
+            test "$NATIVE_TAB_GROUP_SANDBOX_RESULT" = "skipped"
+          fi
           if [[ "$EVENT_NAME" != "pull_request" ]]; then
             test "$EDGE_BRIDGE_LINUX_RESULT" = "skipped"
           fi
