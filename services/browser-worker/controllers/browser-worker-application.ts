@@ -43,11 +43,31 @@ type BrowserOnlyLocalPassiveTabs = Readonly<{
 
 type BrowserOnlyLocalFrame = BrowserOnlyFrameGrant & Readonly<{ clientIdentity: object }>;
 
+const B_FRAME_HTTP_TYPE = "application/vnd.mcp.browser-frame-request-v1+json";
+const B_FRAME_HTTP_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const B_FRAME_HTTP_MAX_BYTES = 384 * 1024;
+const B_FRAME_HTTP_MAX_REQUESTS = 128; // No eviction into replayability.
+
+function readPrivateFrameIds(value: unknown): { grantId: string; requestId: string } | null {
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 2) return null;
+  const { grantId, requestId } = value as Record<string, unknown>;
+  return typeof grantId === "string" && grantId.length === 36 && B_FRAME_HTTP_ID.test(grantId) &&
+    typeof requestId === "string" && requestId.length === 36 && B_FRAME_HTTP_ID.test(requestId)
+    ? { grantId, requestId } : null;
+}
+
+
 export class BrowserWorkerApplication {
   readonly #localBrowserOnlyFrame?: Readonly<{
     clientIdentity: object;
     read(signal: AbortSignal): Promise<BrowserOnlyFrameDelivery | null>;
   }>;
+  #privateBrowserFrame?: {
+    grant: BrowserOnlyFrameGrant;
+    read(signal: AbortSignal): Promise<BrowserOnlyFrameDelivery | null>;
+    seen: Set<string>;
+  };
+  #privateBrowserFramePending = false;
   private readonly audit: BrowserAuditLogger;
   private readonly operations: BrowserOperationQueue;
   private readonly idempotency: BrowserIdempotencyRegistry;
@@ -65,6 +85,7 @@ export class BrowserWorkerApplication {
     telemetry?: BrowserOperationTelemetry,
     localPassiveTabs?: BrowserOnlyLocalPassiveTabs,
     localFrame?: BrowserOnlyLocalFrame,
+    private readonly currentPrivateBrowserGrant?: () => BrowserOnlyFrameGrant | null,
   ) {
     if (config.host === "127.0.0.1" && localPassiveTabs &&
         typeof localPassiveTabs.clientIdentity === "object" && localPassiveTabs.clientIdentity !== null &&
@@ -126,6 +147,77 @@ export class BrowserWorkerApplication {
         typeof emit !== "function" || !allowed()) return false;
     const deliver = await port.read(signal);
     return deliver !== null && allowed() && deliver(emit);
+  }
+
+/** Private /operations variant. The transport bearer never supplies the
+   * current grant; this port is absent in the production bootstrap. */
+  private async handlePrivateBrowserFrame(
+    request: IncomingMessage, response: ServerResponse,
+  ): Promise<void> {
+    const unavailable = () => {
+      if (!response.destroyed && !response.writableEnded) {
+        response.statusCode = 404;
+        response.end();
+      }
+    };
+    response.setHeader("cache-control", "no-store");
+    const current = this.currentPrivateBrowserGrant;
+    if (!current || this.#privateBrowserFramePending || this.config.host !== "127.0.0.1" ||
+        !this.config.headless || request.socket.remoteAddress !== "127.0.0.1" ||
+        request.url !== "/operations" || !authenticate(request, this.config.token)) return unavailable();
+    this.#privateBrowserFramePending = true;
+    const disconnected = new AbortController();
+    const disconnect = () => disconnected.abort();
+    const deadline = Date.now() + 1_500;
+    const timer = setTimeout(() => {
+      disconnect();
+      if (!request.complete) request.destroy();
+    }, 1_500);
+    timer.unref();
+    request.once("aborted", disconnect);
+    response.once("close", disconnect);
+    try {
+      const ids = readPrivateFrameIds(await readJson(request, Math.min(this.config.maxPayloadBytes, 192)));
+      const grant = current();
+      if (!ids || !grant || grant.binding.grantId !== ids.grantId || grant.revoked.aborted ||
+          disconnected.signal.aborted || Date.now() >= deadline) return unavailable();
+      let slot = this.#privateBrowserFrame;
+      if (slot?.grant !== grant) {
+        // Runtime owns terminal state, capture drainage and replay fencing.
+        // Its local retirement need not abort the prior upstream signal.
+        const read = this.runtime.createBrowserOnlyFrameReader(grant);
+        if (!read) return unavailable();
+        slot = this.#privateBrowserFrame = { grant, read, seen: new Set() };
+      }
+      if (slot.seen.has(ids.requestId) || slot.seen.size >= B_FRAME_HTTP_MAX_REQUESTS) return unavailable();
+      slot.seen.add(ids.requestId);
+      const signal = AbortSignal.any([grant.revoked, disconnected.signal]);
+      const deliver = await slot.read(signal);
+      const allowed = () => !signal.aborted && this.#privateBrowserFrame === slot && current() === grant &&
+        Date.now() < deadline && !response.destroyed && !response.writableEnded;
+      if (!deliver || !allowed()) return unavailable();
+      const maxBytes = Math.min(this.config.maxPayloadBytes, B_FRAME_HTTP_MAX_BYTES);
+      const sent = deliver(image => {
+        if (!allowed() || image.data.length > 4 * Math.ceil(maxBytes / 3)) throw new Error("Private browser frame cannot be delivered");
+        const bytes = Buffer.from(image.data, "base64");
+        if (bytes.length < 4 || bytes.length > maxBytes || bytes.toString("base64") !== image.data ||
+            bytes[0] !== 255 || bytes[1] !== 216 || bytes.at(-2) !== 255 || bytes.at(-1) !== 217) throw new Error("Private browser frame cannot be delivered");
+        response.statusCode = 200;
+        response.setHeader("content-type", "image/jpeg");
+        response.setHeader("content-length", bytes.length);
+        response.setHeader("x-mcp-browser-frame-request-id", ids.requestId);
+        response.setHeader("x-content-type-options", "nosniff");
+        response.end(bytes);
+        return true;
+      });
+      if (!sent) unavailable();
+    } catch { unavailable(); }
+    finally {
+      clearTimeout(timer);
+      request.off("aborted", disconnect);
+      response.off("close", disconnect);
+      this.#privateBrowserFramePending = false;
+    }
   }
 
   handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
@@ -209,6 +301,9 @@ export class BrowserWorkerApplication {
     }
     if (request.method !== "POST" || url.pathname !== "/operations") {
       return json(response, 404, { error: "not_found" });
+    }
+    if (request.headers["content-type"] === B_FRAME_HTTP_TYPE) {
+      return this.handlePrivateBrowserFrame(request, response);
     }
     if (!authenticate(request, this.config.token)) {
       response.setHeader("WWW-Authenticate", 'Bearer realm="browser-worker"');

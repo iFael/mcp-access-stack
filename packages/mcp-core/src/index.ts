@@ -9,6 +9,10 @@ export * from "./browser-evaluation.js";
 export * from "./browser-executor.js";
 export * from "./browser-idempotency.js";
 export * from "./browser-observability.js";
+export {
+  createBrowserOnlyAuthorityReceiver, createBrowserOnlyAuthoritySender,
+  type BrowserOnlyInheritedGrant, type BrowserOnlyLocalSelection,
+} from "./browser-only-inherited-authority.js";
 export * from "./legacy-browser-contracts.js";
 export * from "./contracts.js";
 export * from "./errors.js";

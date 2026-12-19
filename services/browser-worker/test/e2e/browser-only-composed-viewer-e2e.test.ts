@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, fork } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -7,10 +7,13 @@ import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { expect, it } from "@jest/globals";
 import { chromium, type Browser } from "playwright";
 import ts from "typescript";
 
+import { openInheritedBWireFixture } from "./browser-only-inherited-b-wire-fixture.js";
+import { readBrowserOnlyWorkerFrame } from "../../../mcp-gateway/src/browser/browser-only-worker-frame-client.js";
 import { BrowserLiveViewer } from "../../../mcp-edge-gateway/src/control-plane/browser-live-viewer.js";
 import { BrowserOnlyViewerConsentAuthority } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-consent.js";
 import { prepareComposedViewerEdge } from "../../../mcp-edge-gateway/test/browser-only-composed-viewer-fixture.js";
@@ -304,6 +307,215 @@ it("paints two distinct B screenshots from one grant and drops a retained third 
     workerPhase.abort();
     await runtime?.shutdown();
     await browser?.close();
+    await stopServer();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+const linuxIt = process.platform === "linux" ? it : it.skip;
+
+async function waitForChildMessage(child: ReturnType<typeof fork>, detail: () => string): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const [value] = await Promise.race([
+      once(child, "message"),
+      once(child, "exit").then(() => { throw new Error("Fixture B worker failed: " + detail()); }),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("Fixture B worker startup timed out: " + detail())), 15_000);
+      }),
+    ]);
+    return value;
+  } finally { clearTimeout(timer); }
+}
+
+linuxIt("carries the durable B claim into the same IPC child that captures and serves the native Page", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "viewer-inherited-e2e-"));
+  const keyPath = join(directory, "key.pem"), certPath = join(directory, "cert.pem");
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const nextHeld = Promise.withResolvers<void>();
+  const nextRelease = Promise.withResolvers<void>();
+  let chrome: Browser | undefined;
+  let child: ReturnType<typeof fork> | undefined;
+  let bridge: Awaited<ReturnType<typeof openInheritedBWireFixture>> | undefined;
+  let stopServer = async () => {};
+  try {
+    await promisify(execFile)(await testOpenSsl(), [
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+      "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", keyPath, "-out", certPath,
+    ], { timeout: 15_000 });
+    const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
+    const pin = createHash("sha256").update(new X509Certificate(cert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
+    let serve = (_req: IncomingMessage, res: ServerResponse) => { res.writeHead(503); res.end(); };
+    const server = createServer({ key, cert }, (req, res) => serve(req, res));
+    stopServer = async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); };
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected loopback listener");
+    const origin = "https://127.0.0.1:" + addr.port;
+    const assets = new Map(await Promise.all(modules.map(async name => {
+      const code = await readFile(new URL(name + ".ts", edgeModules), "utf8");
+      return ["/fixture-assets/" + name + ".js", ts.transpileModule(code, {
+        compilerOptions: { target: ts.ScriptTarget.ES2024, module: ts.ModuleKind.ESNext },
+      }).outputText] as const;
+    })));
+    chrome = await chromium.launch({ headless: true, args: ["--ignore-certificate-errors-spki-list=" + pin] });
+    const page = await chrome.newPage();
+    const transport = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+    type Ready = { type: string; pid: number; port: number; selection: {
+      ownerScope: string; taskId: string; tabId: string; selectionRevision: number;
+    } };
+    const running: { worker?: ReturnType<typeof fork>; observed?: Ready } = {};
+    const wire = bridge = await openInheritedBWireFixture(server, origin, cert);
+    const edge = await prepareComposedViewerEdge(origin, password, taskId, tabId, async ownerScope => {
+      const worker = fork(fileURLToPath(new URL("browser-only-inherited-worker-child.ts", import.meta.url)), [], {
+        execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "pipe", "ipc"],
+      });
+      child = running.worker = worker;
+      let detail = "";
+      worker.stderr?.on("data", data => { detail = (detail + String(data)).slice(-2_000); });
+      expect(await waitForChildMessage(worker, () => detail)).toEqual({ type: "fixture:awaiting-start" });
+      const readiness = waitForChildMessage(worker, () => detail);
+      worker.send({ directory: join(directory, "worker"), ownerScope, taskId, tabId, transport });
+      running.observed = await readiness as Ready;
+    }, wire.edgeSocket);
+    const { worker, observed: ready } = running;
+    if (!worker || !ready) throw new Error("Expected the native Worker before acquiring the timed B lease");
+    const approved = edge.selection;
+    expect(ready.type).toBe("fixture:ready");
+    expect(ready.pid).not.toBe(process.pid);
+    expect(ready.selection).toMatchObject({ ownerScope: approved.ownerUserId, taskId, tabId });
+    const channel = {
+      origin: "http://127.0.0.1:" + ready.port, transportBearer: transport, maxPayloadBytes: 384 * 1024,
+    };
+    expect(await readBrowserOnlyWorkerFrame(channel, {
+      grantId: crypto.randomUUID(), requestId: crypto.randomUUID(), signal: new AbortController().signal, isCurrent: () => true,
+    })).toBeNull(); // Worker with IPC open is still OFF without the exact claimed grant.
+    const scope = { ...approved, selectionRevision: ready.selection.selectionRevision };
+    const keySelection = "fixture:actual-child-selection";
+    await edge.storage.put(keySelection, scope);
+    const authority = new BrowserOnlyViewerConsentAuthority({
+      origin, storage: edge.storage, ownerOAuth: edge.oauth,
+      readCurrentSelection: async tx => edge.lane.ownsSocket(edge.socket) && child?.connected === true
+        ? (await tx.get<typeof scope>(keySelection) ?? null) : null,
+      runAuthorityMutation: work => edge.lane.runAuthorityMutation(work),
+    });
+    const owner = await edge.oauth.authenticateViewer(password);
+    if (!owner) throw new Error("Expected the fixture owner");
+    const grantViewPath = "/viewer/runtime/" + [scope.runtimeId, scope.browserEpoch, taskId, tabId].join("/");
+    let leaseSignal: AbortSignal | undefined;
+    let captures = 0;
+    let legacy = 0;
+    wire.mount(worker, channel, candidate => candidate.ownerUserId === scope.ownerUserId &&
+      candidate.registrationId === scope.registrationId && candidate.connectionGeneration === scope.connectionGeneration &&
+      candidate.slotRevision === scope.slotRevision && candidate.selectionRevision === scope.selectionRevision &&
+      candidate.runtimeId === scope.runtimeId && candidate.browserEpoch === scope.browserEpoch &&
+      candidate.attemptId === scope.attemptId && candidate.taskId === scope.taskId && candidate.tabId === scope.tabId,
+    async () => {
+      if (++captures === 2) { held.resolve(); await release.promise; }
+      if (captures === 4) { nextHeld.resolve(); await nextRelease.promise; }
+    });
+    const viewer = new BrowserLiveViewer(edge.storage, {
+      authenticate: async () => null, credentialVersion: async () => "", registerViewerDevice: async () => "",
+      viewerDeviceAuthorized: async () => false, blockLegacyRuntime: async () => true, authorizeSource: async () => false,
+      frame: async () => { legacy++; return new Response(null, { status: 404 }); },
+      browserOnlyWireFrame: async (request, requested) => {
+        const access = authority.forViewer(request, requested);
+        const grant = await access.authenticate();
+        if (!grant) return new Response(null, { status: 404 });
+        const phase = new AbortController();
+        return edge.lane.requestBrowserOnlyViewerFrame(requested, access, async (socket, input, signal) => {
+          if (socket !== edge.socket || !edge.lane.ownsSocket(socket) || signal.aborted ||
+              input.taskId !== grant.taskId || input.tabId !== grant.tabId) return null;
+          // Only the admitted lane calls this source, after durable claim.
+          // The Gateway receives the grant and cancellation on the real WSS
+          // peer, never via a shared promise, signal or object.
+          leaseSignal = signal;
+          const jpeg = await wire.frame(grant, input.requestId, signal, () => phase.abort());
+          return jpeg ? { socket, requestId: input.requestId, jpeg } : null;
+        }, request.signal, { claimGrant: access.claimGrant, phaseRevoked: phase.signal, continuous: true });
+      },
+    });
+    serve = (req, res) => {
+      const target = req.url ?? "/";
+      const asset = assets.get(target);
+      if (asset) { res.writeHead(200, { "content-type": "text/javascript" }); res.end(asset); return; }
+      if (target === grantViewPath) {
+        res.writeHead(200, { "content-type": "text/html" }); res.end(pageHtml(scope)); return;
+      }
+      void viewer.handle(new Request(origin + target, { headers: toHeaders(req) }))
+        .then(reply => send(reply, res)).catch(() => res.destroy());
+    };
+    const confirm = async () => {
+      const draft = await authority.prepare(owner);
+      if (!draft) throw new Error("Expected a consent draft for the observed Page");
+      const confirmation = await authority.confirm(new Request(origin + grantViewPath, {
+        method: "POST", headers: { origin, "sec-fetch-site": "same-origin" },
+      }), draft.operationId, draft.confirmationDigest, password);
+      if (!confirmation) throw new Error("Expected the actual owner confirmation");
+      const [cookie] = confirmation.setCookie.split(";");
+      const equal = cookie?.indexOf("=") ?? -1;
+      if (!cookie || equal < 1) throw new Error("Expected a scoped cookie");
+      await page.context().addCookies([{ name: cookie.slice(0, equal), value: cookie.slice(equal + 1),
+        domain: "127.0.0.1", path: grantViewPath, secure: true, httpOnly: true, sameSite: "Strict" }]);
+      return confirmation.grantId;
+    };
+    const first = await confirm();
+    await page.goto(origin + grantViewPath);
+    const pixel = "document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data";
+    await page.waitForFunction("document.body.dataset.paintCount === '1'", null, { timeout: 4_000 });
+    expect(await page.evaluate<number>(pixel + "[0]")).toBeGreaterThan(155);
+    expect(await page.evaluate<number>(pixel + "[2]")).toBeLessThan(85);
+    async function expectPending(pending: Promise<void>) {
+      let holdTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([pending, new Promise<never>((_resolve, reject) => {
+          holdTimer = setTimeout(() => reject(new Error("Expected the pending native JPEG")), 3_500);
+        })]);
+      } finally { clearTimeout(holdTimer); }
+    }
+    await expectPending(held.promise);
+    const revoke = new Request(origin + grantViewPath, {
+      method: "POST", headers: { origin, "sec-fetch-site": "same-origin" },
+    });
+    expect(await authority.revoke(revoke, first, password)).toBe(true);
+    expect(leaseSignal?.aborted).toBe(true);
+    expect(edge.lane.ownsSocket(edge.socket)).toBe(true);
+    await expectPending(wire.whenStopped(first));
+    await page.waitForFunction("document.body.dataset.state === 'cleared'", null, { timeout: 4_000 });
+    release.resolve();
+    expect(await page.evaluate<number>(pixel + "[3]")).toBe(0);
+    expect(await page.evaluate("document.body.dataset.paintCount")).toBe("1");
+
+    const second = await confirm();
+    expect(second).not.toBe(first);
+    await page.goto(origin + grantViewPath);
+    await page.waitForFunction("document.body.dataset.paintCount === '1'", null, { timeout: 4_000 });
+    expect(await page.evaluate<number>(pixel + "[0]")).toBeGreaterThan(155);
+    await expectPending(nextHeld.promise);
+    expect(edge.lane.forget(edge.socket)).toBe(true);
+    edge.socket.close();
+    expect(leaseSignal?.aborted).toBe(true);
+    await expectPending(wire.whenStopped(second));
+    await page.waitForFunction("document.body.dataset.state === 'cleared'", null, { timeout: 4_000 });
+    nextRelease.resolve();
+    expect(await page.evaluate<number>(pixel + "[3]")).toBe(0);
+    expect(await page.evaluate("document.body.dataset.paintCount")).toBe("1");
+    expect(captures).toBe(4);
+    expect(legacy).toBe(0);
+  } finally {
+    release.resolve();
+    nextRelease.resolve();
+    bridge?.close();
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const worker = child;
+      const done = once(worker, "exit");
+      worker.kill();
+      const killTimer = setTimeout(() => worker.kill("SIGKILL"), 2_000);
+      try { await done; } finally { clearTimeout(killTimer); }
+    }
+    await chrome?.close();
     await stopServer();
     await rm(directory, { recursive: true, force: true });
   }

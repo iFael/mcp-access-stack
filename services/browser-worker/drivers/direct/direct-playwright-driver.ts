@@ -1053,18 +1053,21 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
   createBrowserOnlyJpegReader(
     remoteTabId: string,
     lifetime: AbortSignal,
-  ): Readonly<{ isCurrent(): boolean; read(signal: AbortSignal): Promise<BrowserOnlyJpeg | null> }> | null {
+  ): Readonly<{ ended?: AbortSignal; isCurrent(): boolean; read(signal: AbortSignal): Promise<BrowserOnlyJpeg | null> }> | null {
     const id = remoteTabId.includes(":page:") ? remoteTabId.slice(remoteTabId.indexOf(":page:") + 6) : remoteTabId;
     const page = this.pagesById.get(id);
     const context = this.context;
     if (!page || !context || page.isClosed() || this.crashedPages.has(page) || this.manualControlActive ||
         lifetime.aborted || page.frames().length !== 1) return null;
     let valid = true;
+    const ended = new AbortController();
     const retire = () => {
+      if (!valid) return;
       valid = false;
       page.off("close", retire).off("crash", retire).off("frameattached", retire)
         .off("framedetached", retire).off("framenavigated", retire);
       lifetime.removeEventListener("abort", retire);
+      ended.abort();
     };
     page.on("close", retire).on("crash", retire).on("frameattached", retire)
       .on("framedetached", retire).on("framenavigated", retire);
@@ -1095,7 +1098,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
       finally { await cdp?.detach().catch(() => undefined); }
       return active() ? result : null;
     };
-    return Object.freeze({ isCurrent, read });
+    return Object.freeze({ ended: ended.signal, isCurrent, read });
   }
 
   async liveFrame(
