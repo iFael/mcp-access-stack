@@ -18,7 +18,8 @@ import {
   type Route,
   type WebSocketRoute,
 } from "playwright";
-import { duringVm2SnapStartup, isVm2SnapChromiumProvider, VM2_SNAP_CHROMIUM_LAUNCHER, type Vm2SnapChromiumProvider } from "./vm2-snap-chromium-provider.js";
+import { duringVm2SnapStartup, isVm2SnapChromiumProvider, readVm2ChromiumSandboxDiagnostic,
+  VM2_SNAP_CHROMIUM_LAUNCHER, type Vm2SnapChromiumProvider } from "./vm2-snap-chromium-provider.js";
 import {
   abortSignalError,
   AppError,
@@ -1732,6 +1733,9 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
       if (snap && snapSignal) {
         const signal = snapSignal;
         await startup(() => snap.verifyLaunched(context, this.config.privateDirectory, profileDirectory, signal));
+        if (!await startup(() => readVm2ChromiumSandboxDiagnostic(context, signal))) {
+          throw new Error("VM2 Chromium internal sandbox was not verified");
+        }
       }
       context.setDefaultTimeout(this.config.actionTimeoutMs);
       context.setDefaultNavigationTimeout(this.config.navigationTimeoutMs);

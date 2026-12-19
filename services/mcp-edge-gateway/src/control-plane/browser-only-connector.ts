@@ -1,4 +1,8 @@
 import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
+import { readBrowserOnlyInheritedGrant, type BrowserOnlyInheritedGrant } from
+  "../../../../packages/mcp-core/src/browser-only-inherited-authority.js";
+import { decodeBrowserOnlyJpeg, encodeBrowserOnlyFrameWire, MAX_BROWSER_ONLY_FRAME_WIRE_BYTES,
+  MAX_BROWSER_ONLY_JPEG_BYTES, readBrowserOnlyFrameWire } from "../../../../packages/mcp-core/src/browser-only-frame-wire.js";
 import { readBrowserOnlyOpenAck, type BrowserOnlyOpenAck } from "../../../../packages/mcp-core/src/browser-only-site-open.js";
 import { browserOnlyConnectorUnavailable, classifyConnectorIngress, jsonResponse } from "../protocol.js";
 import type { AccountStorage } from "./account-store.js";
@@ -69,6 +73,9 @@ type BrowserOnlyViewerFrameGrant = BrowserOnlyViewerFrameScope & Readonly<{
   purpose: "view-frame";
   grantId?: string;
   registrationId?: string;
+  slotId?: "auxiliary";
+  selectionRevision?: number;
+  leaseExpiresAtMs?: number;
   ownerUserId: string;
   sessionRef: string;
   slotRevision: number;
@@ -84,11 +91,12 @@ type BrowserOnlyViewerFrameAuthority = Readonly<{
   checkGrant(tx: Pick<AccountStorage, "get">, grant: BrowserOnlyViewerFrameGrant): Promise<boolean>;
 }>;
 
+type BrowserOnlyViewerFrameReply = Readonly<{ socket: WebSocket; requestId: string; jpeg: Uint8Array }>;
 type BrowserOnlyViewerFrameSource = (
   socket: WebSocket,
   request: Readonly<BrowserOnlyViewerFrameScope & { requestId: string }>,
   signal: AbortSignal,
-) => Promise<Readonly<{ socket: WebSocket; requestId: string; jpeg: Uint8Array }> | null>;
+) => Promise<BrowserOnlyViewerFrameReply | null>;
 
 /** Internal live-wire authority. The claim must be durable and one-shot for
  * this exact grant even across cancellation, EOF, disconnect, or restart.
@@ -104,6 +112,12 @@ type PendingBrowserOnlyViewerFrame = {
   stop(): void;
   checkWireGrant?: (tx: Pick<AccountStorage, "get">) => Promise<boolean>;
   jpeg?: Uint8Array<ArrayBuffer>;
+  native?: {
+    grant: BrowserOnlyInheritedGrant;
+    signal: AbortSignal;
+    sent: boolean;
+    capture?: { requestId: string; finish(reply: BrowserOnlyViewerFrameReply | null): void };
+  };
 };
 
 /** Internal site admission from trusted configuration and the current owner
@@ -173,7 +187,6 @@ async function readBrowserOnlySitePolicyRevision(tx: Pick<AccountStorage, "get">
 const openOperationKey = (id: string) => "browser-only:open-operation:v1:" + id;
 const openLeaseKey = (attemptId: string) => "browser-only:open-attempt:v1:" + attemptId;
 
-const MAX_BROWSER_ONLY_JPEG_BYTES = 384 * 1024;
 const VIEW_GRANT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 function unavailableBrowserOnlyViewerFrame(): Response {
@@ -521,12 +534,14 @@ export class BrowserOnlyConnectorLane {
   async requestBrowserOnlyViewerFrame(
     scope: BrowserOnlyViewerFrameScope,
     authority: BrowserOnlyViewerFrameAuthority,
-    source: BrowserOnlyViewerFrameSource,
+    source: BrowserOnlyViewerFrameSource | undefined,
     viewerSignal: AbortSignal,
     wire?: BrowserOnlyViewerWireAuthority,
   ): Promise<Response> {
     const lease = this.#lease;
-    if (!lease || viewerSignal.aborted || wire?.phaseRevoked.aborted) return unavailableBrowserOnlyViewerFrame();
+    if (!lease || (!source && !wire) || viewerSignal.aborted || wire?.phaseRevoked.aborted) {
+      return unavailableBrowserOnlyViewerFrame();
+    }
     const bound = lease.observed.binding;
     if (scope.runtimeId !== bound.runtimeId || scope.browserEpoch !== bound.browserEpoch) {
       return unavailableBrowserOnlyViewerFrame();
@@ -543,8 +558,27 @@ export class BrowserOnlyConnectorLane {
         return unavailableBrowserOnlyViewerFrame();
       }
       const grant = Object.freeze({ ...actor });
+      const nativeGrant = source ? null : readBrowserOnlyInheritedGrant({
+        purpose: grant.purpose, grantId: grant.grantId, sessionRef: grant.sessionRef, ownerUserId: grant.ownerUserId,
+        registrationId: grant.registrationId, slotId: grant.slotId, slotRevision: grant.slotRevision, runtimeId: grant.runtimeId,
+        browserEpoch: grant.browserEpoch, taskId: grant.taskId, tabId: grant.tabId, selectionRevision: grant.selectionRevision,
+        connectionGeneration: grant.connectionGeneration, attemptId: grant.attemptId, expiresAtMs: grant.expiresAtMs,
+        leaseExpiresAtMs: grant.leaseExpiresAtMs,
+      }, Date.now());
+      if (!source && (!nativeGrant || nativeGrant.leaseExpiresAtMs !== bound.reservedUntilMs)) {
+        return unavailableBrowserOnlyViewerFrame();
+      }
       const checkCurrentGrant = authority.checkGrant.bind(authority);
-      const checkGrant = (tx: Pick<AccountStorage, "get">) => checkCurrentGrant(tx, grant);
+      const checkGrant = async (tx: Pick<AccountStorage, "get">) => {
+        if (nativeGrant) {
+          // Never hand off a frame grant for an inventory tab or an older
+          // selection. The opened-site receipt is independently authoritative.
+          const opened = await this.readBrowserOnlyOpenedSite(tx);
+          if (!opened || opened.taskId !== nativeGrant.taskId || opened.tabId !== nativeGrant.tabId ||
+              opened.selectionRevision !== nativeGrant.selectionRevision) return false;
+        }
+        return checkCurrentGrant(tx, grant);
+      };
       const opening = await this.#run(async () => {
         const claim = wire
           ? async (tx: AccountStorage) => await checkGrant(tx) && await wire.claimGrant(tx, grant) === true
@@ -560,6 +594,7 @@ export class BrowserOnlyConnectorLane {
         const signal = AbortSignal.any([stop.signal, viewerSignal, ...(wire ? [wire.phaseRevoked] : [])]);
         const pending: PendingBrowserOnlyViewerFrame = {
           lease, stop: () => stop.abort(), ...(wire ? { checkWireGrant: checkGrant } : {}),
+          ...(nativeGrant ? { native: { grant: nativeGrant, signal, sent: false } } : {}),
         };
         started = this.#pendingViewerFrame = pending;
         const timer = setTimeout(pending.stop, Math.max(0, deadline - Date.now()));
@@ -568,6 +603,16 @@ export class BrowserOnlyConnectorLane {
             clearTimeout(timer);
             delete pending.jpeg;
             if (this.#pendingViewerFrame === pending) this.#pendingViewerFrame = undefined;
+            const native = pending.native;
+            if (native) {
+              const capture = native.capture;
+              delete native.capture;
+              capture?.finish(null);
+              if (native.sent && this.#lease === lease && lease.socket.readyState === 1) {
+                try { lease.socket.send(encodeBrowserOnlyFrameWire({ type: "cancel", version: 1, grantId: native.grant.grantId })); }
+                catch { /* Terminal; never retry on another connection. */ }
+              }
+            }
             resolve(null);
           };
           signal.addEventListener("abort", release, { once: true });
@@ -578,9 +623,11 @@ export class BrowserOnlyConnectorLane {
         if (!ready()) { pending.stop(); return null; }
         const capture = () => {
           const requestId = crypto.randomUUID();
-          const reply = source(lease.socket, Object.freeze({
-            runtimeId: grant.runtimeId, browserEpoch: grant.browserEpoch, taskId: grant.taskId, tabId: grant.tabId, requestId,
-          }), signal);
+          const reply = source
+            ? source(lease.socket, Object.freeze({
+              runtimeId: grant.runtimeId, browserEpoch: grant.browserEpoch, taskId: grant.taskId, tabId: grant.tabId, requestId,
+            }), signal)
+            : this.#requestNativeFrame(pending, requestId);
           return { requestId, reply };
         };
         return { pending, ready, ...capture(), capture, interrupted, signal, deadline };
@@ -659,11 +706,45 @@ export class BrowserOnlyConnectorLane {
     return this.#lease?.socket === socket;
   }
 
-  /** The sender identity comes from the selected connection, never the frame.
-   * Unknown view events remain inert; this lane does not yet transport them. */
+  #requestNativeFrame(pending: PendingBrowserOnlyViewerFrame, requestId: string): Promise<BrowserOnlyViewerFrameReply | null> {
+    const { native, lease } = pending;
+    if (!native || native.signal.aborted || native.capture || this.#pendingViewerFrame !== pending ||
+        this.#lease !== lease || lease.socket.readyState !== 1) return Promise.resolve(null);
+    const reply = Promise.withResolvers<BrowserOnlyViewerFrameReply | null>();
+    native.capture = { requestId, finish: reply.resolve };
+    native.sent = true;
+    try {
+      lease.socket.send(encodeBrowserOnlyFrameWire({ type: "frame", version: 1, requestId, grant: native.grant }));
+    } catch { pending.stop(); }
+    return reply.promise;
+  }
+
+  /** Sender identity comes from the selected connection, never the frame.
+   * Inbound messages can settle only an existing, independently claimed grant. */
   async receiveBrowserOnlyMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (!this.ownsSocket(socket)) return;
-    if (typeof message === "string" && message.length <= MAX_OPEN_REPLY_BYTES &&
+    if (typeof message !== "string") {
+      await this.receiveBrowserTabs(socket, message);
+      return;
+    }
+    const prefix = message.slice(0, 24);
+    if (prefix.startsWith('{"type":"reply",') || prefix.startsWith('{"type":"ended",')) {
+      const pending = this.#pendingViewerFrame;
+      const native = pending?.native;
+      if (!pending || !native || native.signal.aborted || pending.lease.socket !== socket ||
+          this.#lease !== pending.lease || !this.#withinLeaseWindow(pending.lease.observed, native.grant.expiresAtMs) ||
+          socket.readyState !== 1 || message.length > MAX_BROWSER_ONLY_FRAME_WIRE_BYTES) return;
+      const packet = readBrowserOnlyFrameWire(message);
+      if (!packet || (packet.type !== "reply" && packet.type !== "ended") || packet.grantId !== native.grant.grantId) return;
+      if (packet.type === "ended") { pending.stop(); return; }
+      const capture = native.capture;
+      if (!capture || packet.requestId !== capture.requestId) return;
+      delete native.capture;
+      const jpeg = decodeBrowserOnlyJpeg(packet.jpeg);
+      capture.finish(jpeg ? { socket, requestId: capture.requestId, jpeg } : null);
+      return;
+    }
+    if (message.length <= MAX_OPEN_REPLY_BYTES &&
         wireEncoder.encode(message).byteLength <= MAX_OPEN_REPLY_BYTES) {
       let value: unknown;
       try { value = JSON.parse(message); } catch { /* Existing tabs failure handling below. */ }

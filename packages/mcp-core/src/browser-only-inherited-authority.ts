@@ -54,7 +54,7 @@ function positive(value: unknown): value is number {
 function prefixed(value: unknown, prefix: string): value is string {
   return typeof value === "string" && value.startsWith(prefix) && uuid(value.slice(prefix.length));
 }
-function grantValue(value: unknown, now: number): BrowserOnlyInheritedGrant | null {
+export function readBrowserOnlyInheritedGrant(value: unknown, now: number): BrowserOnlyInheritedGrant | null {
   const b = record(value);
   if (!b || Object.keys(b).length !== 16 || b.purpose !== "view-frame" || b.slotId !== "auxiliary" ||
       !uuid(b.grantId) || !ref(b.sessionRef) || !ref(b.ownerUserId) || !ref(b.registrationId) ||
@@ -160,7 +160,7 @@ export function createBrowserOnlyAuthoritySender(link: Link, isClaimed: (grant: 
   for (const event of EVENTS) link.on(event, close);
   return Object.freeze({
     authorize(grant: BrowserOnlyInheritedGrant, signal: AbortSignal): Promise<boolean> {
-      const wire = grantValue(grant, Date.now());
+      const wire = readBrowserOnlyInheritedGrant(grant, Date.now());
       if (!wire || signal.aborted || !check(grant) || pending || seen.has(wire.grantId) || seen.size >= MAX_GRANTS) {
         return Promise.resolve(false);
       }
@@ -255,7 +255,7 @@ export function createBrowserOnlyAuthorityReceiver(link: Link, observeSelection:
     if (!m || closed) return;
     if (m.type === REVOKE && active && sameStamp(m.stamp, active.exact)) { active.terminal.abort(); return; }
     if (m.type !== OFFER || Object.keys(m).length !== 3) return;
-    const g = grantValue(m.grant, Date.now());
+    const g = readBrowserOnlyInheritedGrant(m.grant, Date.now());
     const incoming = record(m.stamp);
     if (!g || !uuid(incoming?.epoch)) return;
     const exact = stamp(incoming.epoch, g);

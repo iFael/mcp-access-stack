@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
-import { chromium } from "playwright";
+import { chromium, type BrowserContext } from "playwright";
 import { BrowserNetworkGuardProxy } from "../../drivers/direct/browser-network-guard-proxy.js";
 import { loadBrowserWorkerConfig } from "../../config/browser-worker-config.js";
 import type { Vm2ProfileSlotInspection } from "../../services/vm2-profile-slot.js";
@@ -12,7 +12,7 @@ import type { Vm2ProfileSlotInspection } from "../../services/vm2-profile-slot.j
 // must not be used to weaken its production authority checks.
 const inspectVm2ProfileSlot = jest.fn<() => Promise<Vm2ProfileSlotInspection>>();
 jest.unstable_mockModule("../../services/vm2-profile-slot.js", () => ({ inspectVm2ProfileSlot }));
-const { createVm2SnapChromiumProvider } = await import("../../drivers/direct/vm2-snap-chromium-provider.js");
+const { createVm2SnapChromiumProvider, readVm2ChromiumSandboxDiagnostic } = await import("../../drivers/direct/vm2-snap-chromium-provider.js");
 const { DirectPlaywrightDriver } = await import("../../drivers/direct/direct-playwright-driver.js");
 
 const directories: string[] = [];
@@ -91,6 +91,66 @@ describe("VM2 Snap Chromium provider", () => {
     expect(pages).not.toHaveBeenCalled();
     expect(route).not.toHaveBeenCalled();
   });
+  it("requires the sandbox diagnostic in the same context even after the OS receipt passes", async () => {
+    const slot = await profileFixture();
+    const diagnostic = {
+      goto: jest.fn(async () => null), url: jest.fn(() => "chrome://sandbox/"),
+      evaluate: jest.fn(async () => false), isClosed: jest.fn(() => false), close: jest.fn(async () => {}),
+    };
+    const route = jest.fn(async () => {});
+    const close = jest.fn(async () => {});
+    const instance = { newPage: jest.fn(async () => diagnostic), route, close } as unknown as BrowserContext;
+    const requestReap = jest.fn<() => void>();
+    const endQuarantine = jest.spyOn(BrowserNetworkGuardProxy.prototype, "endQuarantine");
+    const provider = createVm2SnapChromiumProvider({
+      provisioned: slot.provisioned, binding, pin, lifetime: new AbortController().signal,
+      requestReap, holdsProfileLock: () => true, readInstalled: async () => installed,
+      observeLaunched: async () => ({ ...installed, sandboxed: true, userDataDirectory: slot.userDataDirectory }),
+    });
+    const driver = new DirectPlaywrightDriver(slot.config, "browser-only", provider);
+    drivers.push(driver);
+    jest.spyOn(chromium, "launchPersistentContext").mockResolvedValue(instance);
+    await expect(driver.connect()).rejects.toThrow("VM2 Chromium internal sandbox was not verified");
+    expect(diagnostic.goto).toHaveBeenCalledWith("chrome://sandbox/", { waitUntil: "domcontentloaded" });
+    expect(diagnostic.close).toHaveBeenCalledTimes(1);
+    expect(requestReap).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(route).not.toHaveBeenCalled();
+    expect(endQuarantine).not.toHaveBeenCalled();
+    expect(driver.isConnected()).toBe(false);
+  });
+
+  it("accepts only the fixed internal origin and closes the temporary diagnostic page", async () => {
+    const current = new AbortController();
+    const diagnostic = {
+      goto: jest.fn(async () => null), url: jest.fn(() => "chrome://sandbox/"),
+      evaluate: jest.fn(async () => true), isClosed: jest.fn(() => false), close: jest.fn(async () => {}),
+    };
+    const instance = { newPage: async () => diagnostic } as unknown as BrowserContext;
+    await expect(readVm2ChromiumSandboxDiagnostic(instance, current.signal)).resolves.toBe(true);
+    expect(diagnostic.close).toHaveBeenCalledTimes(1);
+    diagnostic.url.mockReturnValue("about:blank");
+    diagnostic.evaluate.mockClear();
+    await expect(readVm2ChromiumSandboxDiagnostic(instance, current.signal)).resolves.toBe(false);
+    expect(diagnostic.evaluate).not.toHaveBeenCalled();
+    expect(diagnostic.close).toHaveBeenCalledTimes(2);
+  });
+
+  it("cleans up an internal diagnostic page allocated after cancellation", async () => {
+    const current = new AbortController();
+    const entered = Promise.withResolvers<void>();
+    const pageClosed = Promise.withResolvers<void>();
+    const page = { close: async () => { pageClosed.resolve(); } };
+    const allocation = Promise.withResolvers<typeof page>();
+    const instance = { newPage: () => { entered.resolve(); return allocation.promise; } } as unknown as BrowserContext;
+    const result = readVm2ChromiumSandboxDiagnostic(instance, current.signal);
+    await entered.promise;
+    current.abort();
+    await expect(result).resolves.toBe(false);
+    allocation.resolve(page);
+    await pageClosed.promise;
+  });
+
   it("bounds a stalled installed probe before starting Chromium", async () => {
     const slot = await profileFixture();
     const readInstalled = jest.fn(() => new Promise<null>(() => {}));

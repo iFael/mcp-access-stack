@@ -1,4 +1,6 @@
 import { expect, it, jest } from "@jest/globals";
+import { decodeBrowserOnlyJpeg, MAX_BROWSER_ONLY_JPEG_BYTES, readBrowserOnlyFrameWire } from
+  "../../../packages/mcp-core/src/browser-only-frame-wire.js";
 
 import { BrowserLiveViewer, type BrowserLiveViewerDependencies } from "../src/control-plane/browser-live-viewer.js";
 import { createBrowserOnlyViewerWireClient } from "../src/control-plane/browser-only-viewer-client.js";
@@ -15,6 +17,20 @@ const binding = {
 const url = origin + "/viewer/runtime/" + binding.runtimeId + "/" + binding.browserEpoch +
   "/task-b/tab-b/frame?afterSeq=0";
 const jpeg = Uint8Array.of(255, 216, 255, 217);
+
+it("requires bounded canonical B frame envelopes and JPEG payloads", () => {
+  const grantId = "a2222222-2222-4222-8222-222222222222", requestId = "a3333333-3333-4333-8333-333333333333";
+  const reply = { type: "reply", version: 1, requestId, grantId, jpeg: "/9j/2Q==" };
+  expect(readBrowserOnlyFrameWire(JSON.stringify(reply))).toEqual(reply);
+  expect(decodeBrowserOnlyJpeg(reply.jpeg)).toEqual(jpeg);
+  expect(readBrowserOnlyFrameWire(JSON.stringify({ ...reply, version: 2 }))).toBeNull();
+  expect(readBrowserOnlyFrameWire(JSON.stringify({ ...reply, taskId: "other-task" }))).toBeNull();
+  expect(readBrowserOnlyFrameWire(JSON.stringify({ ...reply, requestId: grantId.toUpperCase() }))).toBeNull();
+  expect(readBrowserOnlyFrameWire(JSON.stringify(reply).replace('"version":1', '"version":1,"version":1'))).toBeNull();
+  expect(readBrowserOnlyFrameWire(JSON.stringify({ ...reply, jpeg: "A".repeat(MAX_BROWSER_ONLY_JPEG_BYTES * 2) }))).toBeNull();
+  expect(decodeBrowserOnlyJpeg("/9j/2R==")).toBeNull(); // Noncanonical padding bits.
+  expect(decodeBrowserOnlyJpeg("QUJDRA==")).toBeNull(); // Not JPEG.
+});
 
 function viewer(wire?: NonNullable<BrowserLiveViewerDependencies["browserOnlyWireFrame"]>) {
   const legacy = jest.fn(async () => new Response("legacy"));

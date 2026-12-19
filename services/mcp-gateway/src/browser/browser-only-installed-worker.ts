@@ -1,5 +1,5 @@
-import { fork, type ChildProcess } from "node:child_process";
-import { realpath, stat } from "node:fs/promises";
+import { fork, spawn, type ChildProcess } from "node:child_process";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import type { BrowserOnlyInheritedGrant } from "@vs-code-gpt/shared";
 import { createBrowserOnlyInheritedWorkerFrameSource } from "./browser-only-inherited-worker-frame-source.js";
@@ -14,6 +14,9 @@ type Bootstrap = Readonly<{
   // Installed by the dedicated B admission path, not by an HTTP request or
   // legacy browser pool. A live owner grant is still required per frame.
   lifetime: AbortSignal;
+  // A trusted deployment can explicitly request the OFF local Snap preflight.
+  // There is no setting here that allows a Snap launch or asserts readiness.
+  vm2SnapPreflight?: Readonly<{ complete(status: "verified_off" | "blocked_off"): void }>;
   isAdmittedClaim(grant: BrowserOnlyInheritedGrant): boolean;
 }>;
 type InstalledWorker = Readonly<{
@@ -41,10 +44,61 @@ function dedicatedEnvironment(input: Bootstrap): NodeJS.ProcessEnv {
   };
 }
 
+const SNAP_OFF_TIMEOUT_MS = 5_000;
+const SNAP_OFF_ACK = "VM2_SNAP_SLOT_PREFLIGHT_OFF_OK\n";
+
+async function installedSnapPreflight(input: Bootstrap): Promise<boolean> {
+  const { lifetime, binding } = input;
+  if (process.platform !== "linux" || !process.getuid?.() || !(lifetime instanceof AbortSignal) || lifetime.aborted ||
+      !isAbsolute(input.releaseRoot) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}(?![\s\S])/u.test(binding.ownerScope)) return false;
+  try {
+    const release = await realpath(input.releaseRoot);
+    const helper = join(release, "deploy/linux/mcp-vm2-snap-supervisor-preflight.py");
+    const source = await lstat(helper);
+    if (await realpath(helper) !== helper || !source.isFile() || source.uid !== 0 || (source.mode & 0o022) !== 0) return false;
+    // The provisioned release is admin-owned. The dedicated browser UID
+    // must not be able to replace its helper by renaming an ancestor.
+    for (let parent = dirname(helper); ; parent = dirname(parent)) {
+      const entry = await lstat(parent);
+      if (!entry.isDirectory() || entry.uid !== 0 || (entry.mode & 0o022) !== 0) return false;
+      if (dirname(parent) === parent) break;
+    }
+    if (lifetime.aborted) return false;
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(SNAP_OFF_TIMEOUT_MS)]);
+    return await new Promise<boolean>(resolve => {
+      const probe = spawn("/usr/bin/python3", ["-I", "-B", helper, "--check-installed-slot-off"], {
+        cwd: release, env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
+        stdio: ["pipe", "pipe", "ignore"], signal, killSignal: "SIGKILL",
+      });
+      // The inherited pipe carries just the existing authenticated owner
+      // selector. No caller controls UID, paths, commands or scope targets.
+      let output = "";
+      probe.once("error", () => resolve(false));
+      probe.stdin.once("error", () => { probe.kill("SIGKILL"); resolve(false); });
+      probe.stdout.setEncoding("utf8");
+      probe.stdout.on("data", (chunk: string) => {
+        if (output.length + chunk.length > SNAP_OFF_ACK.length) {
+          probe.kill("SIGKILL");
+          resolve(false);
+        } else output += chunk;
+      });
+      probe.once("close", code => resolve(code === 0 && !signal.aborted && output === SNAP_OFF_ACK));
+      probe.stdin.end(binding.ownerScope + "\n");
+    });
+  } catch { return false; }
+}
+
 /** The dedicated Linux launcher. No composition means no fork. Readiness
  * must come from the exact child on its inherited IPC channel, never from
  * a loopback HTTP probe, another child, or the default Worker. */
 export async function launchBrowserOnlyInstalledWorker(input?: Bootstrap): Promise<InstalledWorker | null> {
+  if (input?.vm2SnapPreflight) {
+    const checked = await installedSnapPreflight(input);
+    // The probe can verify deployment facts, never authorize browser launch.
+    // No live renderer, scope and observer proof means no B IPC or old Worker.
+    input.vm2SnapPreflight.complete(checked ? "verified_off" : "blocked_off");
+    return null;
+  }
   if (!input || process.platform !== "linux" || !(input.lifetime instanceof AbortSignal) || input.lifetime.aborted ||
       typeof input.isAdmittedClaim !== "function" || !isAbsolute(input.releaseRoot) ||
       !Number.isSafeInteger(input.workerPort) || input.workerPort < 1024 || input.workerPort > 65_535 ||

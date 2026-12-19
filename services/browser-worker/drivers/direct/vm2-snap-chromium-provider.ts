@@ -1,4 +1,4 @@
-import type { BrowserContext } from "playwright";
+import type { BrowserContext, Page } from "playwright";
 import {
   inspectVm2ProfileSlot,
   type Vm2ProfileSlotBinding,
@@ -44,6 +44,47 @@ export async function duringVm2SnapStartup<T>(signal: AbortSignal, work: () => P
 
 export function isVm2SnapChromiumProvider(value: unknown): value is Vm2SnapChromiumProvider {
   return !!value && typeof value === "object" && providers.has(value);
+}
+
+const VM2_CHROMIUM_SANDBOX_URL = "chrome://sandbox/";
+
+/** The OS receipt identifies the launched application/context. This second
+ * gate reads Chromium-owned diagnostics in that same isolated context.
+ * It runs during quarantine and owns the one temporary internal Page. */
+export async function readVm2ChromiumSandboxDiagnostic(context: BrowserContext, signal: AbortSignal): Promise<boolean> {
+  let diagnostic: Page | undefined;
+  let verified = false;
+  try {
+    await duringVm2SnapStartup(signal, async () => {
+      const candidate = await context.newPage();
+      if (signal.aborted) {
+        void candidate.close().catch(() => undefined);
+        signal.throwIfAborted();
+      }
+      diagnostic = candidate;
+      await candidate.goto(VM2_CHROMIUM_SANDBOX_URL, { waitUntil: "domcontentloaded" });
+      signal.throwIfAborted();
+      if (candidate.isClosed() || candidate.url() !== VM2_CHROMIUM_SANDBOX_URL) return;
+      const positive = await candidate.evaluate(() => {
+        // Chromium's own Desktop Linux WebUI sets this evaluated status.
+        // Do not infer Chromium's sandbox from an AppArmor label or the CLI.
+        return globalThis.location.href === "chrome://sandbox/" &&
+          globalThis.document.querySelector("#evaluation")?.textContent?.trim() ===
+            "You are adequately sandboxed.";
+      });
+      signal.throwIfAborted();
+      verified = positive === true && !candidate.isClosed() && candidate.url() === VM2_CHROMIUM_SANDBOX_URL;
+    });
+  } catch { verified = false; }
+  if (diagnostic) {
+    // Send close even if the budget is exhausted. Failed/stalled close never
+    // releases quarantine; the caller disposes of the isolated context.
+    const closing = diagnostic.close().then(() => true, () => false);
+    try {
+      if (!await duringVm2SnapStartup(signal, () => closing)) return false;
+    } catch { return false; }
+  }
+  return verified && !signal.aborted;
 }
 
 /**

@@ -4,6 +4,8 @@ from pathlib import Path
 import sys
 import fcntl
 import errno
+import json
+import os
 import tempfile
 import unittest
 
@@ -76,6 +78,64 @@ class ScopeProofTests(unittest.TestCase):
         with self.assertRaisesRegex(preflight.Blocked, "^scope_identity_changed$"):
             with preflight.checked("scope_lookup"):
                 raise preflight.Blocked("scope_identity_changed")
+
+    def test_off_slot_does_not_write_or_recreate_uncertain_reservation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            lock = state / "slot.lock"
+            lock.touch(mode=0o600)
+            count = []
+            with preflight.check_off_slot(state, os.geteuid()):
+                count.append(1)
+                preflight.require_contended_lock(lock)
+            self.assertEqual(sorted(p.name for p in state.iterdir()), ["slot.lock"])
+            marker = state / "inflight.json"
+            marker.write_text("previous uncertain launch", encoding="ascii")
+            with self.assertRaisesRegex(preflight.Blocked, "^slot_reconciliation_required$"):
+                with preflight.check_off_slot(state, os.geteuid()):
+                    count.append(2)
+            self.assertEqual(count, [1])
+            self.assertEqual(marker.read_text(encoding="ascii"), "previous uncertain launch")
+
+    def test_off_slot_refuses_a_second_holder_and_does_not_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            lock = state / "slot.lock"
+            with lock.open("xb") as active:
+                lock.chmod(0o600)
+                fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(preflight.Blocked, "^slot_busy$"):
+                    with preflight.check_off_slot(state, os.geteuid()):
+                        self.fail("The preflight must not enter a held slot")
+            self.assertEqual(sorted(p.name for p in state.iterdir()), ["slot.lock"])
+
+    def test_snap_metadata_is_not_a_pin_and_only_the_fixed_get_is_used(self):
+        pin = {"id": "X" * 32, "revision": "3620", "version": "159.0.8154.107"}
+        fields = {**pin, "name": "chromium", "status": "active", "confinement": "strict",
+                  "publisher": {"username": "canonical", "validation": "verified"},
+                  "devmode": False, "ignore-validation": False}
+        class Reply:
+            status = 200
+            def getheader(self, name):
+                return "application/json" if name == "Content-Type" else None
+            def read(self, limit):
+                self.limit = limit
+                return json.dumps({"type": "sync", "status-code": 200, "result": fields}).encode()
+        class Client:
+            def request(self, method, path):
+                self.requested = (method, path)
+            def getresponse(self):
+                return Reply()
+        client = Client()
+        preflight.check_snap_reply(client, pin)
+        self.assertEqual(client.requested, ("GET", "/v2/snaps/chromium"))
+        fields["revision"] = "3621"
+        with self.assertRaisesRegex(preflight.Blocked, "^installed_snap_not_pinned$"):
+            preflight.check_snap_reply(client, pin)
+        fields["revision"] = "3620"
+        fields["ignore-validation"] = True
+        with self.assertRaisesRegex(preflight.Blocked, "^installed_snap_not_pinned$"):
+            preflight.check_snap_reply(client, pin)
 
     def test_default_off(self):
         self.assertEqual(preflight.main([]), 2)

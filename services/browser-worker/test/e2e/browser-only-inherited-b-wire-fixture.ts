@@ -5,16 +5,16 @@ import type { Server } from "node:https";
 import type { ChildProcess } from "node:child_process";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 import type { BrowserOnlyInheritedGrant } from "../../../../packages/mcp-core/src/browser-only-inherited-authority.js";
+import { decodeBrowserOnlyJpeg, encodeBrowserOnlyFrameWire, MAX_BROWSER_ONLY_FRAME_WIRE_BYTES, readBrowserOnlyFrameWire } from
+  "../../../../packages/mcp-core/src/browser-only-frame-wire.js";
 import { cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild, parseBrowserOnlySiteOpen, readBrowserOnlyOpenAck,
   type BrowserOnlyOpenCommand, type BrowserOnlyOpenAck } from "../../../../packages/mcp-core/src/browser-only-site-open.js";
 import { createBrowserOnlyInheritedWorkerFrameSource } from "../../../mcp-gateway/src/browser/browser-only-inherited-worker-frame-source.js";
 import { readBrowserOnlyWorkerFrame } from "../../../mcp-gateway/src/browser/browser-only-worker-frame-client.js";
 
 const PATH = "/connector?protocol=3";
-const MAX_BYTES = 384 * 1024;
 type Channel = Parameters<typeof readBrowserOnlyWorkerFrame>[0];
-type Packet = { type?: string; requestId?: string; grantId?: string; grant?: BrowserOnlyInheritedGrant; jpeg?: string;
-  command?: BrowserOnlyOpenCommand; operationId?: string; result?: BrowserOnlyOpenAck | null };
+type Packet = { type?: string; command?: BrowserOnlyOpenCommand; operationId?: string; result?: BrowserOnlyOpenAck | null };
 function packet(raw: RawData, max: number): Packet | null {
   if (!Buffer.isBuffer(raw) || raw.byteLength > max) return null;
   try {
@@ -22,14 +22,14 @@ function packet(raw: RawData, max: number): Packet | null {
     return value && typeof value === "object" && !Array.isArray(value) ? value as Packet : null;
   } catch { return null; }
 }
-function send(socket: WebSocket, value: Packet): boolean {
+function send(socket: WebSocket, value: Packet | string): boolean {
   if (socket.readyState !== WebSocket.OPEN) return false;
-  try { socket.send(JSON.stringify(value)); return true; } catch { return false; }
+  try { socket.send(typeof value === "string" ? value : JSON.stringify(value)); return true; } catch { return false; }
 }
 
 export async function openInheritedBWireFixture(server: Server, origin: string, certificate: Buffer) {
   const listener = new WebSocketServer({
-    noServer: true, perMessageDeflate: false, maxPayload: 4 * Math.ceil(MAX_BYTES / 3) + 256,
+    noServer: true, perMessageDeflate: false, maxPayload: MAX_BROWSER_ONLY_FRAME_WIRE_BYTES,
   });
   const admittedPeer = new Promise<WebSocket>(resolve => {
     server.once("upgrade", (request, socket, head) => {
@@ -57,6 +57,7 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
   } | undefined;
   let edgeView: { grantId: string; signal: AbortSignal; stopViewer(): void; canceled(): void } | undefined;
   let afterCapture: (() => Promise<void>) | undefined;
+  let receiveNativeFrame: ((text: string) => Promise<void>) | undefined;
   let site: { child: ChildProcess; matched(command: BrowserOnlyOpenCommand): boolean } | undefined;
   let siteOpen: { id: string; abort: AbortController } | undefined;
   let siteReply: { id: string; finish(result: BrowserOnlyOpenAck | null): void } | undefined;
@@ -98,48 +99,51 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
       }).catch(() => client.close());
       return;
     }
-    if (message?.type === "cancel" && active?.grant.grantId === message.grantId) {
+    const frame = Buffer.isBuffer(raw) ? readBrowserOnlyFrameWire(raw.toString("utf8")) : null;
+    if (frame?.type === "cancel" && active?.grant.grantId === frame.grantId) {
       retireGateway();
       return;
     }
-    if (message?.type !== "frame" || !message.grant || !message.requestId || !source) return;
-    const g = message.grant;
+    if (frame?.type !== "frame" || !source) return;
+    const g = frame.grant;
     if (active?.grant.grantId !== g.grantId) {
       if (active && !active.terminal.signal.aborted) return;
       active = { grant: g, terminal: new AbortController() };
-    }
+    } else if (JSON.stringify(active.grant) !== JSON.stringify(g)) return;
     const operation = active;
-    const requestId = message.requestId;
+    const requestId = frame.requestId;
     const view = source;
     void (async () => {
       const jpeg = await view.read({
         grant: operation.grant, requestId, lifetime: operation.terminal.signal,
-        stopViewer: () => send(client, { type: "ended", grantId: g.grantId }),
+        stopViewer: () => send(client, encodeBrowserOnlyFrameWire({ type: "ended", version: 1, grantId: g.grantId })),
       });
       if (jpeg) await afterCapture?.();
-      if (!operation.terminal.signal.aborted) send(client, {
-        type: "reply", requestId, grantId: g.grantId,
+      if (!operation.terminal.signal.aborted) send(client, encodeBrowserOnlyFrameWire({
+        type: "reply", version: 1, requestId, grantId: g.grantId,
         ...(jpeg ? { jpeg: Buffer.from(jpeg).toString("base64") } : {}),
-      });
+      }));
     })().catch(() => client.close());
   });
 
   peer.on("message", (raw, binary) => {
     if (binary) return;
-    const message = packet(raw, 4 * Math.ceil(MAX_BYTES / 3) + 256);
+    const message = packet(raw, 16_384);
     if (message?.type === "open-result") {
       if (!siteReply || siteReply.id !== message.operationId) return;
       const result = readBrowserOnlyOpenAck(message.result);
       siteReply.finish(result?.operationId === message.operationId ? result : null);
       return;
     }
-    if (message?.type === "ended" && edgeView?.grantId === message.grantId) { edgeView?.stopViewer(); return; }
+    if (!Buffer.isBuffer(raw)) return;
+    const text = raw.toString("utf8");
+    if (receiveNativeFrame) { void receiveNativeFrame(text).catch(() => peer.close()); return; }
+    const frame = readBrowserOnlyFrameWire(text);
+    if (frame?.type === "ended" && edgeView?.grantId === frame.grantId) { edgeView.stopViewer(); return; }
     const view = pending;
-    if (!view || message?.grantId !== view.grantId) return;
-    if (message.type !== "reply" || message.requestId !== view.requestId || view.signal.aborted) return;
-    if (typeof message.jpeg !== "string" || message.jpeg.length > 4 * Math.ceil(MAX_BYTES / 3)) { view.finish(null); return; }
-    const bytes = Buffer.from(message.jpeg, "base64");
-    view.finish(bytes.length <= MAX_BYTES ? Uint8Array.from(bytes) : null);
+    if (!view || frame?.type !== "reply" || frame.grantId !== view.grantId ||
+        frame.requestId !== view.requestId || view.signal.aborted) return;
+    view.finish(decodeBrowserOnlyJpeg(frame.jpeg));
   });
   client.on("error", () => client.terminate());
   peer.on("error", () => peer.terminate());
@@ -147,6 +151,10 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
   peer.once("close", () => { siteReply?.finish(null); edgeView?.stopViewer(); pending?.finish(null); });
   return Object.freeze({
     edgeSocket,
+    mountNativeFrames(receive: (text: string) => Promise<void>) {
+      if (receiveNativeFrame) throw new Error("Already composed");
+      receiveNativeFrame = receive;
+    },
     mount(child: ChildProcess, channel: Channel, bindingMatches: (grant: BrowserOnlyInheritedGrant) => boolean,
       captured: () => Promise<void>) {
       if (source) throw new Error("Already composed");
@@ -186,7 +194,7 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
       if (!edgeView || edgeView.grantId !== grant.grantId) {
         if (edgeView && !edgeView.signal.aborted) return Promise.resolve(null);
         const canceled = () => {
-          send(peer, { type: "cancel", grantId: grant.grantId });
+          send(peer, encodeBrowserOnlyFrameWire({ type: "cancel", version: 1, grantId: grant.grantId }));
           if (pending?.grantId === grant.grantId) pending.finish(null);
         };
         edgeView = { grantId: grant.grantId, signal, stopViewer, canceled };
@@ -198,7 +206,7 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
           resolve(value);
         };
         pending = { requestId, grantId: grant.grantId, signal, finish };
-        if (!send(peer, { type: "frame", requestId, grant })) finish(null);
+        if (!send(peer, encodeBrowserOnlyFrameWire({ type: "frame", version: 1, requestId, grant }))) finish(null);
       });
     },
     whenStopped(grantId: string) { return stoppedEvent(grantId).promise; },

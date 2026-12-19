@@ -10,12 +10,16 @@ A PASS qualifies the scope-control adapter, never the Snap, renderer or any B ro
 """
 from dataclasses import dataclass
 from pathlib import Path
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import errno
 import fcntl
+import http.client
+import json
 import os
 import re
 import select
+import socket
+import struct
 import stat
 import subprocess
 import sys
@@ -295,8 +299,142 @@ def qualify(manager):
         reap_fixture(manager, witness)
 
 
+# This owner-installed contract is not shipped with a fabricated Snap pin.
+# This operation has no spawn/activate/reap request and never creates a lease.
+OFF_SLOT = "--check-installed-slot-off"
+OFF_ACK = "VM2_SNAP_SLOT_PREFLIGHT_OFF_OK"
+DEPLOYMENT = Path("/etc/mcp-vm2/snap-browser.json")
+SLOT_STATE = Path("/var/lib/mcp-vm2-snap-supervisor")
+SNAP_SOCKET = Path("/run/snapd.socket")
+SELECTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}")
+SNAP_JSON_LIMIT = 65_536
+
+
+def trusted_root_parents(file):
+    for parent in reversed(file.parents):
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise Blocked("untrusted_host_directory")
+
+
+def load_deployment(uid, owner):
+    trusted_root_parents(DEPLOYMENT)
+    with os.fdopen(os.open(DEPLOYMENT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as config:
+        info = os.fstat(config.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or info.st_mode & 0o022 or info.st_size > 4096):
+            raise Blocked("untrusted_snap_deployment")
+        deployment = json.loads(config.read(4097))
+    if (not isinstance(deployment, dict)
+            or set(deployment) != {"schemaVersion", "uid", "ownerScope", "slotId", "snap"}
+            or type(deployment["schemaVersion"]) is not int or deployment["schemaVersion"] != 1
+            or type(deployment["uid"]) is not int or deployment["uid"] != uid
+            or deployment["ownerScope"] != owner or not isinstance(deployment["slotId"], str)
+            or not SELECTOR.fullmatch(deployment["slotId"])):
+        raise Blocked("wrong_snap_deployment_binding")
+    pin = deployment["snap"]
+    if (not isinstance(pin, dict) or set(pin) != {"id", "revision", "version"}
+            or not all(isinstance(value, str) for value in pin.values())
+            or not re.fullmatch(r"[A-Za-z0-9]{32}", pin["id"])
+            or not re.fullmatch(r"[1-9][0-9]{0,8}", pin["revision"])
+            or not re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,8}){3}", pin["version"])):
+        raise Blocked("invalid_snap_deployment_pin")
+    return pin
+
+
+@contextmanager
+def check_off_slot(directory, uid):
+    # No mkdir, O_CREAT, reservation creation, reconciliation or cleanup here.
+    # A prior uncertain attempt must stay blocked, even if its flock is gone.
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise Blocked("untrusted_slot_state_directory")
+        lock = os.open("slot.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            info = os.fstat(lock)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600):
+                raise Blocked("untrusted_slot_lock")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Blocked("slot_busy") from None
+            try:
+                os.stat("inflight.json", dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise Blocked("slot_reconciliation_required")
+            yield
+        finally:
+            os.close(lock)
+    finally:
+        os.close(fd)
+
+
+class SnapReadConnection(http.client.HTTPConnection):
+    def connect(self):
+        # Both the filesystem entry and the connected peer must be snapd's
+        # privileged socket. A caller cannot select a different host or URI.
+        trusted_root_parents(SNAP_SOCKET)
+        info = SNAP_SOCKET.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0:
+            raise Blocked("untrusted_snapd_socket")
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.settimeout(2)
+            client.connect(str(SNAP_SOCKET))
+            pid, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+            if pid <= 0 or uid != 0:
+                raise Blocked("untrusted_snapd_peer")
+        except BaseException:
+            client.close()
+            raise
+        self.sock = client
+
+
+def check_snap_reply(connection, pin):
+    connection.request("GET", "/v2/snaps/chromium")
+    response = connection.getresponse()
+    if response.status != 200 or (response.getheader("Content-Type") or "").split(";")[0].strip() != "application/json":
+        raise Blocked("snapd_metadata_unavailable")
+    body = response.read(SNAP_JSON_LIMIT + 1)
+    if not body or len(body) > SNAP_JSON_LIMIT:
+        raise Blocked("snapd_metadata_size_invalid")
+    envelope = json.loads(body)
+    snap = envelope.get("result") if isinstance(envelope, dict) else None
+    publisher = snap.get("publisher") if isinstance(snap, dict) else None
+    if (not isinstance(publisher, dict) or envelope.get("type") != "sync" or envelope.get("status-code") != 200
+            or snap.get("name") != "chromium" or snap.get("status") != "active"
+            or snap.get("confinement") != "strict" or snap.get("devmode") is not False
+            or snap.get("ignore-validation") is not False or snap.get("trymode", False) is not False
+            or publisher.get("username") != "canonical" or publisher.get("validation") != "verified"
+            or any(snap.get(key) != expected for key, expected in pin.items())):
+        raise Blocked("installed_snap_not_pinned")
+
+
+def inspect_installed_slot(uid):
+    message = sys.stdin.buffer.read(162)
+    if not re.fullmatch(rb"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}\n", message):
+        raise Blocked("invalid_inherited_owner")
+    owner = message[:-1].decode("ascii")
+    with checked("snap_deployment"):
+        pin = load_deployment(uid, owner)
+        trusted_root_parents(SLOT_STATE)
+    with checked("off_slot"):
+        with check_off_slot(SLOT_STATE, uid):
+            with checked("snapd_metadata"):
+                with closing(SnapReadConnection("localhost", timeout=2)) as connection:
+                    check_snap_reply(connection, pin)
+            # A reachable properly owned user manager is prerequisite. No
+            # Stop or process lookup is invoked by this OFF operation.
+            UserManager(uid)
+
+
 def main(args):
-    if args != [EXPLICIT]:
+    if args not in ([EXPLICIT], [OFF_SLOT]):
         print("VM2_SCOPE_PREFLIGHT_OFF", file=sys.stderr)
         return 2
     uid = os.geteuid() if sys.platform == "linux" else 0
@@ -305,6 +443,10 @@ def main(args):
         return 2
     try:
         with checked("local_qualification"):
+            if args == [OFF_SLOT]:
+                inspect_installed_slot(uid)
+                print(OFF_ACK)
+                return 0
             qualify(UserManager(uid))
     except Blocked as exc:
         print(f"VM2_SCOPE_PREFLIGHT_BLOCKED: {exc}", file=sys.stderr)

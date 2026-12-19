@@ -564,10 +564,12 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     const owner = await edge.oauth.authenticateViewer(password);
     if (!owner) throw new Error("Expected the fixture owner");
     const grantViewPath = "/viewer/runtime/" + [scope.runtimeId, scope.browserEpoch, scope.taskId, scope.tabId].join("/");
+    if (openFromChat) wire.mountNativeFrames(text => edge.lane.receiveBrowserOnlyMessage(edge.socket, text));
     let leaseSignal: AbortSignal | undefined;
     let captures = 0;
     let legacy = 0;
     let signIns = 0;
+    let checkedWrongSelection = false;
     const automaticGrants: BrowserOnlyViewerConsentGrant[] = [];
     wire.mount(worker, channel, candidate => candidate.ownerUserId === scope.ownerUserId &&
       candidate.registrationId === scope.registrationId && candidate.connectionGeneration === scope.connectionGeneration &&
@@ -600,7 +602,20 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         if (!access || !grant) return new Response(null, { status: 404 });
         if (automatic) automaticGrants.push(grant);
         const phase = new AbortController();
-        return edge.lane.requestBrowserOnlyViewerFrame(requested, access, async (socket, input, signal) => {
+        if (openFromChat && !checkedWrongSelection) {
+          checkedWrongSelection = true;
+          // Even an internal authority fixture offering a malformed selection
+          // cannot dispatch or consume the legitimate granted frame scope.
+          const claimWrong = jest.fn(async () => true);
+          const wrong = await edge.lane.requestBrowserOnlyViewerFrame(requested, {
+            authenticate: async () => ({ ...grant, selectionRevision: grant.selectionRevision + 1 }),
+            checkGrant: async () => true,
+          }, undefined, request.signal, { claimGrant: claimWrong, phaseRevoked: phase.signal });
+          expect(wrong.status).toBe(404);
+          expect(claimWrong).not.toHaveBeenCalled();
+          expect(captures).toBe(0);
+        }
+        return edge.lane.requestBrowserOnlyViewerFrame(requested, access, openFromChat ? undefined : async (socket, input, signal) => {
           if (socket !== edge.socket || !edge.lane.ownsSocket(socket) || signal.aborted ||
               input.taskId !== grant.taskId || input.tabId !== grant.tabId) return null;
           // Only the admitted lane calls this source, after durable claim.
@@ -733,12 +748,12 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     expect(firstPaint.blue).toBeLessThan(85);
     previewPng = firstPaint.png;
     await expectPending(held.promise);
-    expect(leaseSignal?.aborted).toBe(false);
+    if (!openFromChat) expect(leaseSignal?.aborted).toBe(false);
     const revoke = new Request(origin + grantViewPath, {
       method: "POST", headers: { origin, "sec-fetch-site": "same-origin" },
     });
     expect(await authority.revoke(revoke, first, password)).toBe(true);
-    expect(leaseSignal?.aborted).toBe(true);
+    if (!openFromChat) expect(leaseSignal?.aborted).toBe(true);
     expect(edge.lane.ownsSocket(edge.socket)).toBe(true);
     await expectPending(wire.whenStopped(first));
     await page.waitForFunction("document.body.dataset.state === 'cleared'", null, { timeout: 4_000 });
@@ -765,7 +780,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       expect(edge.lane.forget(edge.socket)).toBe(true);
       edge.socket.close();
     }
-    expect(leaseSignal?.aborted).toBe(true);
+    if (!openFromChat) expect(leaseSignal?.aborted).toBe(true);
     await expectPending(wire.whenStopped(second));
     await page.waitForFunction("document.body.dataset.state === 'cleared'", null, { timeout: 4_000 });
     nextRelease.resolve();
