@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import fcntl
+import errno
 import tempfile
 import unittest
 
@@ -59,6 +60,22 @@ class ScopeProofTests(unittest.TestCase):
                 preflight.require_contended_lock(path)
             with self.assertRaisesRegex(preflight.Blocked, "fixture_lease_not_held"):
                 preflight.require_contended_lock(path)
+
+    def test_reports_known_dbus_failure_without_the_raw_message(self):
+        class RemoteError(Exception):
+            def get_dbus_name(self):
+                return "org.freedesktop.DBus.Error.UnknownMethod"
+        with self.assertRaisesRegex(preflight.Blocked, "^scope_lookup:dbus_unknown_method$"):
+            with preflight.checked("scope_lookup"):
+                raise RemoteError("example-sensitive-command-and-path")
+
+    def test_reports_os_failure_and_preserves_explicit_block(self):
+        with self.assertRaisesRegex(preflight.Blocked, "^fixture_spawn:os_permission$"):
+            with preflight.checked("fixture_spawn"):
+                raise OSError(errno.EACCES, "example-sensitive-path")
+        with self.assertRaisesRegex(preflight.Blocked, "^scope_identity_changed$"):
+            with preflight.checked("scope_lookup"):
+                raise preflight.Blocked("scope_identity_changed")
 
     def test_default_off(self):
         self.assertEqual(preflight.main([]), 2)

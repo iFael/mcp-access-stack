@@ -10,7 +10,8 @@ A PASS qualifies the scope-control adapter, never the Snap, renderer or any B ro
 """
 from dataclasses import dataclass
 from pathlib import Path
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+import errno
 import fcntl
 import os
 import re
@@ -25,6 +26,54 @@ import uuid
 
 class Blocked(Exception):
     pass
+
+
+DBUS_ERROR_CODES = {
+    "org.freedesktop.DBus.Error.AccessDenied": "dbus_access_denied",
+    "org.freedesktop.DBus.Error.AuthFailed": "dbus_auth_failed",
+    "org.freedesktop.DBus.Error.Disconnected": "dbus_disconnected",
+    "org.freedesktop.DBus.Error.InvalidArgs": "dbus_invalid_args",
+    "org.freedesktop.DBus.Error.NameHasNoOwner": "dbus_name_has_no_owner",
+    "org.freedesktop.DBus.Error.NoReply": "dbus_no_reply",
+    "org.freedesktop.DBus.Error.NotSupported": "dbus_not_supported",
+    "org.freedesktop.DBus.Error.ServiceUnknown": "dbus_service_unknown",
+    "org.freedesktop.DBus.Error.UnknownInterface": "dbus_unknown_interface",
+    "org.freedesktop.DBus.Error.UnknownMethod": "dbus_unknown_method",
+    "org.freedesktop.DBus.Error.UnknownObject": "dbus_unknown_object",
+    "org.freedesktop.DBus.Error.UnknownProperty": "dbus_unknown_property",
+    "org.freedesktop.systemd1.NoSuchUnit": "systemd_no_such_unit",
+    "org.freedesktop.systemd1.NoUnitForPID": "systemd_no_unit_for_pid",
+    "org.freedesktop.systemd1.UnitExists": "systemd_unit_exists",
+}
+OS_ERROR_CODES = {
+    errno.EACCES: "os_permission", errno.EPERM: "os_permission",
+    errno.ENOENT: "os_not_found", errno.ESRCH: "os_process_gone",
+    errno.EINVAL: "os_invalid_argument", errno.ENOSYS: "os_not_supported",
+    errno.ETIMEDOUT: "os_timeout", errno.ECONNREFUSED: "os_connection_refused",
+}
+
+
+@contextmanager
+def checked(phase):
+    """Expose only reviewed codes, never exception strings or remote messages."""
+    try:
+        yield
+    except Blocked:
+        raise
+    except OSError as error:
+        raise Blocked(f"{phase}:{OS_ERROR_CODES.get(error.errno, 'os_error')}") from None
+    except subprocess.TimeoutExpired:
+        raise Blocked(f"{phase}:process_wait_timeout") from None
+    except Exception as error:
+        reported_name = getattr(error, "get_dbus_name", None)
+        if callable(reported_name):
+            kind = DBUS_ERROR_CODES.get(reported_name(), "dbus_other")
+        elif isinstance(error, (AttributeError, ValueError, TypeError)):
+            kind = {AttributeError: "python_attribute_error", ValueError: "python_value_error",
+                    TypeError: "python_type_error"}.get(type(error), "python_binding_error")
+        else:
+            kind = "unexpected_error"
+        raise Blocked(f"{phase}:{kind}") from None
 
 
 MANAGER = "org.freedesktop.systemd1"
@@ -86,10 +135,12 @@ class UserManager:
     def __init__(self, uid):
         runtime = Path(f"/run/user/{uid}")
         sock = runtime / "bus"
-        if (runtime.lstat().st_uid != uid or not stat.S_ISDIR(runtime.lstat().st_mode)
-                or runtime.lstat().st_mode & 0o077 or sock.lstat().st_uid != uid
-                or not stat.S_ISSOCK(sock.lstat().st_mode)):
-            raise Blocked("user_bus_unavailable")
+        with checked("user_bus_socket"):
+            directory, socket = runtime.lstat(), sock.lstat()
+            if (directory.st_uid != uid or not stat.S_ISDIR(directory.st_mode)
+                    or directory.st_mode & 0o077 or socket.st_uid != uid
+                    or not stat.S_ISSOCK(socket.st_mode)):
+                raise Blocked("user_bus_unavailable")
         if not hasattr(os, "pidfd_open") or not (ROOT / "cgroup.controllers").is_file():
             raise Blocked("linux_pidfd_or_cgroup_unavailable")
         try:
@@ -102,18 +153,22 @@ class UserManager:
         self.dbus = dbus
         self.unix_fd = UnixFd
         self.address = f"unix:path={sock}"
-        self.bus = BusConnection(self.address)
+        with checked("user_bus_connect"):
+            self.bus = BusConnection(self.address)
         dbus_name = "org.freedesktop.DBus"
         dbus_path = "/org/freedesktop/DBus"
         def bus_identity(method, value):
             return self.bus.call_blocking(dbus_name, dbus_path, dbus_name, method, "s", (value,), timeout=2)
-        self.owner = str(bus_identity("GetNameOwner", MANAGER))
-        if not self.owner.startswith(":") or bus_identity("GetConnectionUnixUser", self.owner) != uid:
-            raise Blocked("unexpected_user_manager")
-        self.manager = self.interface(OBJECT, MANAGER + ".Manager")
-        # Require the FD interface before materializing any fixture.
-        version = self.interface(OBJECT, "org.freedesktop.DBus.Properties").Get(
-            MANAGER + ".Manager", "Version", timeout=2)
+        with checked("user_manager_name"):
+            self.owner = str(bus_identity("GetNameOwner", MANAGER))
+        with checked("user_manager_uid"):
+            if not self.owner.startswith(":") or bus_identity("GetConnectionUnixUser", self.owner) != uid:
+                raise Blocked("unexpected_user_manager")
+        # Require a compatible manager before materializing any fixture.
+        with checked("user_manager_version"):
+            self.manager = self.interface(OBJECT, MANAGER + ".Manager")
+            version = self.interface(OBJECT, "org.freedesktop.DBus.Properties").Get(
+                MANAGER + ".Manager", "Version", timeout=2)
         match = re.match(r"([0-9]+)(?:\b|~)", str(version))
         if not match or int(match.group(1)) < 253:
             raise Blocked("systemd_pidfd_interface_unavailable")
@@ -122,47 +177,55 @@ class UserManager:
         return self.dbus.Interface(self.bus.get_object(self.owner, path, introspect=False), name)
 
     def scope(self, pid, fd, expected):
-        if os.stat(f"/proc/{pid}").st_uid != self.uid:
-            raise Blocked("unexpected_fixture_uid")
-        path, unit, inv = self.manager.GetUnitByPIDFD(self.unix_fd(fd), signature="h", timeout=2)
-        prop = self.interface(path, "org.freedesktop.DBus.Properties")
-        cgroup = str(prop.Get(MANAGER + ".Scope", "ControlGroup", timeout=2))
-        scope = Scope(str(path), str(unit), bytes(inv), cgroup)
-        if not scope_allowed(scope, expected, self.uid) or proc_cgroup(pid) != scope.cgroup:
-            raise Blocked("unexpected_fixture_scope")
-        invocation = prop.Get(MANAGER + ".Unit", "InvocationID", timeout=2)
-        if bytes(invocation) != scope.invocation:
-            raise Blocked("scope_identity_changed")
+        with checked("fixture_process_uid"):
+            if os.stat(f"/proc/{pid}").st_uid != self.uid:
+                raise Blocked("unexpected_fixture_uid")
+        with checked("scope_lookup"):
+            path, unit, inv = self.manager.GetUnitByPIDFD(self.unix_fd(fd), signature="h", timeout=2)
+        with checked("scope_cgroup"):
+            prop = self.interface(path, "org.freedesktop.DBus.Properties")
+            cgroup = str(prop.Get(MANAGER + ".Scope", "ControlGroup", timeout=2))
+            scope = Scope(str(path), str(unit), bytes(inv), cgroup)
+            if not scope_allowed(scope, expected, self.uid) or proc_cgroup(pid) != scope.cgroup:
+                raise Blocked("unexpected_fixture_scope")
+        with checked("scope_invocation"):
+            invocation = prop.Get(MANAGER + ".Unit", "InvocationID", timeout=2)
+            if bytes(invocation) != scope.invocation:
+                raise Blocked("scope_identity_changed")
         return scope
 
     def stop_fixture(self, scope):
         if not scope_allowed(scope, scope.unit, self.uid):
             raise Blocked("unexpected_fixture_scope")
-        self.interface(scope.path, MANAGER + ".Unit").Stop("fail", signature="s", timeout=2)
+        with checked("scope_stop"):
+            self.interface(scope.path, MANAGER + ".Unit").Stop("fail", signature="s", timeout=2)
 
 
 def start_fixture(manager, role):
     unit = f"mcp-vm2-scope-probe-{role}-{uuid.uuid4().hex}.scope"
     # The child has its own expiry even if the caller loses the bus.
     with ExitStack() as pending:
-        process = subprocess.Popen(
-            ["/usr/bin/systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}",
-             "--property=RuntimeMaxSec=20s", "--property=TimeoutStopSec=2s",
-             "/usr/bin/python3", "-I", "-B", "-c", FIXTURE],
-            env={"PATH": "/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS": manager.address,
-                 "XDG_RUNTIME_DIR": f"/run/user/{manager.uid}"},
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        pending.callback(process.stdout.close)
-        if not select.select([process.stdout], [], [], 4)[0]:
-            raise Blocked("fixture_start_unconfirmed")
-        record = os.read(process.stdout.fileno(), 32)
-        if not re.fullmatch(rb"[1-9][0-9]{0,9}\n", record):
-            raise Blocked("fixture_start_unconfirmed")
+        with checked(f"fixture_{role}_spawn"):
+            process = subprocess.Popen(
+                ["/usr/bin/systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}",
+                 "--property=RuntimeMaxSec=20s", "--property=TimeoutStopSec=2s",
+                 "/usr/bin/python3", "-I", "-B", "-c", FIXTURE],
+                env={"PATH": "/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS": manager.address,
+                     "XDG_RUNTIME_DIR": f"/run/user/{manager.uid}"},
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            pending.callback(process.stdout.close)
+            if not select.select([process.stdout], [], [], 4)[0]:
+                raise Blocked("fixture_start_unconfirmed")
+            record = os.read(process.stdout.fileno(), 32)
+            if not re.fullmatch(rb"[1-9][0-9]{0,9}\n", record):
+                raise Blocked("fixture_start_unconfirmed")
         pid = int(record)
-        fd = os.pidfd_open(pid)
+        with checked(f"fixture_{role}_pidfd"):
+            fd = os.pidfd_open(pid)
         try:
             scope = manager.scope(pid, fd, unit)
-            directory = os.open(ROOT / scope.cgroup.lstrip("/"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            with checked(f"fixture_{role}_cgroup_open"):
+                directory = os.open(ROOT / scope.cgroup.lstrip("/"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except BaseException:
             os.close(fd)
             raise
@@ -192,8 +255,9 @@ def reap_fixture(manager, fixture):
     process, pid, fd, scope, directory = fixture
     empty = lambda: group_empty(directory, scope.cgroup)
     exited = lambda: pid_exited(fd)
-    stop_proven(scope, lambda: manager.scope(pid, fd, scope.unit), manager.stop_fixture, exited, empty, deadline)
-    process.wait(timeout=3)
+    with checked("scope_exit_readback"):
+        stop_proven(scope, lambda: manager.scope(pid, fd, scope.unit), manager.stop_fixture, exited, empty, deadline)
+        process.wait(timeout=3)
 
 
 def require_contended_lock(path):
@@ -240,12 +304,10 @@ def main(args):
         print("VM2_SCOPE_PREFLIGHT_BLOCKED: non_root_linux_required", file=sys.stderr)
         return 2
     try:
-        qualify(UserManager(uid))
+        with checked("local_qualification"):
+            qualify(UserManager(uid))
     except Blocked as exc:
         print(f"VM2_SCOPE_PREFLIGHT_BLOCKED: {exc}", file=sys.stderr)
-        return 2
-    except Exception:
-        print("VM2_SCOPE_PREFLIGHT_BLOCKED: os_or_user_bus_unavailable_or_inconclusive", file=sys.stderr)
         return 2
     print("VM2_SCOPE_PREFLIGHT_PASS: disposable_scopes_only_no_chromium")
     return 0
