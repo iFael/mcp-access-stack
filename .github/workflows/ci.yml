@@ -438,20 +438,26 @@ jobs:
           set -euo pipefail
           report="$(mktemp "$RUNNER_TEMP/browser-only-ipc.XXXXXX")"
           trap 'rm -f -- "$report"' EXIT
-          npm run test:e2e --workspace @vs-code-gpt/browser-worker -- \
-            --runTestsByPath test/e2e/browser-only-composed-viewer-e2e.test.ts \
-            --testNamePattern 'same IPC child' --verbose --json --outputFile "$report"
+          MCP_REQUIRE_SANDBOXED_NATIVE_TAB_GROUP=1 npm run test:e2e --workspace @vs-code-gpt/browser-worker -- \
+            --runTestsByPath test/e2e/browser-only-composed-viewer-e2e.test.ts test/e2e/browser-only-native-tab-group-e2e.test.ts \
+            --testNamePattern 'same IPC child|closes and reopens a real Chrome tab|creates and reuses one real Chromium tab group' --verbose --json --outputFile "$report"
           node --input-type=module - "$report" <<'NODE'
           import { readFileSync } from "node:fs";
           const result = JSON.parse(readFileSync(process.argv[2], "utf8"));
-          const expected = "carries the durable B claim into the same IPC child that captures and serves the native Page";
+          const expected = [
+            "carries the durable B claim into the same IPC child that captures and serves the native Page",
+            "closes and reopens a real Chrome tab without renewing the owner sign-in",
+            "creates and reuses one real Chromium tab group and observes a tab leaving it",
+          ];
           const assertions = result.testResults.flatMap(suite => suite.assertionResults);
-          const matches = assertions.filter(assertion => assertion.fullName === expected);
-          if (process.platform !== "linux" || result.success !== true || result.numPassedTests !== 1 ||
-              matches.length !== 1 || matches[0].status !== "passed") {
-            throw new Error("The exact Linux inherited B Worker case did not run and pass.");
+          if (process.platform !== "linux" || result.success !== true || result.numPassedTests !== expected.length) {
+            throw new Error("The exact Linux inherited B Worker cases did not run and pass.");
           }
-          console.log("Verified Linux composed test PASS:", expected);
+          for (const name of expected) {
+            const matches = assertions.filter(assertion => assertion.fullName === name);
+            if (matches.length !== 1 || matches[0].status !== "passed") throw new Error("Missing Linux PASS: " + name);
+            console.log("Verified Linux composed test PASS:", name);
+          }
           NODE
 
       - name: Verify personal Chrome bridge recovers from an occupied port

@@ -2,6 +2,7 @@
 // No new admin password, public device list, or browser-side OAuth tokens.
 import { readPinnedOwnerCredentialVersion, verifyPinnedOwnerPassword } from "@mcp-access-stack/mcp-owner-auth";
 import { EdgeAccountStore, pendingBrowserOnlyEnrollmentKey } from "./account-store.js";
+import type { BrowserOnlyViewerConsentAuthority } from "./browser-only-viewer-consent.js";
 import { validateCanonicalBrowserOnlyPublicKey, type prepareBrowserOnlyPublicPin } from "./browser-only-public-pin.js";
 import {
   browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, browserOnlyInitialProofChallengeKey, planBrowserOnlyInitialProofChallenge, readPendingBrowserOnlyEnrollment,
@@ -40,6 +41,7 @@ export type AdminDependencies = {
   devices(userId: string): Promise<AdminDevice[]>;
   audit?(userId: string): Promise<unknown[]>;
   browserOnlySlot?: BrowserOnlySlotAdminSettings | null;
+  automaticViewer?: Readonly<{ origin: string; authority: Pick<BrowserOnlyViewerConsentAuthority, "readAutomaticPanel" | "configureAutomatic"> }>;
   runBrowserOnlyAuthorityMutation?<T>(commit: () => Promise<T>): Promise<T>;
 };
 
@@ -186,13 +188,14 @@ export class DeviceAdminDashboard {
       return new Response(null, { status: 303, headers });
     }
     if (request.method === "GET") {
-      return page(session ? dashboardPage(await this.slotPanelCard(request)) : loginPage(), 200);
+      return page(session ? dashboardPage(await this.slotPanelCard(request) + await this.automaticViewerCard(request)) : loginPage(), 200);
     }
     if (request.method !== "POST") return empty(405);
     if (!sameOrigin(request, url) ||
         !(request.headers.get("content-type") ?? "").startsWith("application/x-www-form-urlencoded")) {
       return page(loginPage(false, true), 403);
     }
+    if (session && this.deps.automaticViewer) return this.handleAutomaticViewerSwitch(request);
     if (session) return new Response(null, {
       status: 303, headers: { location: PAGE, "cache-control": "no-store" },
     });
@@ -204,7 +207,9 @@ export class DeviceAdminDashboard {
     if (throttle && throttle.resetAt > Date.now() && throttle.attempts >= 5) {
       return new Response(null, { status: 429, headers: { "retry-after": "60", "cache-control": "no-store" } });
     }
-    const password = new URLSearchParams(body).get("owner_password") ?? "";
+    const login = new URLSearchParams(body);
+    if (this.deps.automaticViewer && login.has("action")) return empty(404);
+    const password = login.get("owner_password") ?? "";
     const identity = password.length <= 2048 ? await this.deps.authenticate(password) : null;
     if (!identity) {
       await this.storage.put(throttleKey, {
@@ -223,6 +228,59 @@ export class DeviceAdminDashboard {
     const headers = new Headers({ location: PAGE, "cache-control": "no-store" });
     headers.set("set-cookie", `${COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=3600`);
     return new Response(null, { status: 303, headers });
+  }
+
+
+  private async automaticViewerCard(request: Request): Promise<string> {
+    const capability = this.deps.automaticViewer;
+    if (!capability) return "";
+    const owner = await this.currentSlotPanelOwner(request, capability.origin);
+    if (!owner) return "";
+    const state = await capability.authority.readAutomaticPanel(owner);
+    if (!state) return "";
+    const enabled = state.enabled;
+    const label = enabled ? "Desligar" : "Ligar";
+    const observed = state.selection?.selection;
+    const detail = observed ? "<p>Destino: " + slotEscape(observed.runtimeId) + " · Aba: " + slotEscape(observed.tabId) + "</p>"
+      : "<p>Nenhuma aba autorizável está disponível no momento.</p>";
+    const form = enabled || observed ? '<form method="post" action="' + PAGE + '">' +
+      '<input type="hidden" name="action" value="browser_viewer_' + (enabled ? "off" : "on") + '">' +
+      '<input type="hidden" name="revision" value="' + slotEscape(state.revision ?? "") + '">' +
+      '<input type="hidden" name="selection_digest" value="' + slotEscape(enabled ? "" : state.confirmationDigest) + '">' +
+      '<label>Senha da conta <input type="password" name="owner_password" maxlength="2048" autocomplete="current-password" required></label> ' +
+      '<button class="button" type="submit">' + label + '</button></form>' : "";
+    return '<section class="card"><h2>Visualização automática da VM2</h2><p>' +
+      (enabled ? (observed ? "Ligada para a aba aprovada." : "Ligada, imagem pausada.") : "Desligada.") +
+      '</p>' + detail + form + '</section>';
+  }
+
+  private async handleAutomaticViewerSwitch(request: Request): Promise<Response> {
+    const capability = this.deps.automaticViewer;
+    if (!capability || request.headers.get("sec-fetch-site") !== "same-origin") return empty(404);
+    const owner = await this.currentSlotPanelOwner(request, capability.origin);
+    if (!owner) return empty(404);
+    const form = await readSlotForm(request);
+    if (typeof form === "number") return empty(form);
+    if (!hasFormFields(form, ["action", "revision", "selection_digest", "owner_password"])) return empty(400);
+    const action = form.get("action");
+    if (action !== "browser_viewer_on" && action !== "browser_viewer_off") return empty(400);
+    const desired = action === "browser_viewer_on";
+    const state = await capability.authority.readAutomaticPanel(owner);
+    const password = form.get("owner_password");
+    if (!state || state.enabled === desired || !password || form.get("revision") !== (state.revision ?? "") ||
+        (desired ? !state.selection || form.get("selection_digest") !== state.confirmationDigest : form.get("selection_digest") !== "")) {
+      return empty(409);
+    }
+    const panelToken = cookie(request);
+    if (!panelToken) return empty(404);
+    const panelKey = await sessionKey(panelToken);
+    const result = await capability.authority.configureAutomatic(
+      request, password, state.revision, desired ? state.selection : null,
+      (tx, identity) => identity.userId === owner.userId && identity.credentialVersion === owner.credentialVersion
+        ? this.currentVersionedBrowserOnlyOwnerSession(tx, panelKey, owner.userId, owner.credentialVersion, owner.expiresAt)
+        : Promise.resolve(false),
+    );
+    return result ? new Response(null, { status: 303, headers: { ...commonHeaders, location: PAGE } }) : empty(409);
   }
 
   private async currentSlotPanelOwner(request: Request, origin: string): Promise<AdminSession | null> {

@@ -134,5 +134,5 @@ export async function prepareComposedViewerEdge(origin: string, password: string
     slotRevision: f.initial.slotRevision, selectionRevision: 1, connectionGeneration: f.initial.connectionGeneration,
     attemptId: f.initial.attemptId, leaseExpiresAtMs: f.signedUntil,
   });
-  return { storage: f.storage, oauth: f.oauth, lane, socket, selection };
+  return { storage: f.storage, oauth: f.oauth, lane, socket, selection, keyFingerprint: fingerprint };
 }

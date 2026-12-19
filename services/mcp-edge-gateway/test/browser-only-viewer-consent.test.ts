@@ -3,6 +3,9 @@ import { expect, it, jest } from "@jest/globals";
 import { BrowserOnlyViewerConsentAuthority, type BrowserOnlyViewerSelection } from "../src/control-plane/browser-only-viewer-consent.js";
 import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
 import { EdgeAccountStore } from "../src/control-plane/account-store.js";
+import { DeviceAdminDashboard } from "../src/control-plane/device-admin-dashboard.js";
+import { BrowserLiveViewer } from "../src/control-plane/browser-live-viewer.js";
+import { BROWSER_ONLY_VIEWER_WIRE_MEDIA, BROWSER_ONLY_VIEWER_WIRE_TTL_HEADER } from "../src/control-plane/browser-only-viewer-wire-protocol.js";
 
 const origin = "https://viewer.example.test";
 const browserEpoch = "22222222-2222-4222-8222-222222222222";
@@ -230,7 +233,16 @@ it("renews automatic B viewing after reconnect without replay or a second owner 
   const initial = await first.authenticate();
   if (!initial) throw new Error("Expected first grant");
   expect(await first.claimGrant(s.tx, initial)).toBe(true);
-  expect(await open()).toBeNull();
+  const fenceDelay = jest.fn();
+  expect(await authority.openAutomatic(view(selection, "administrator=fixture"), selection, fenceDelay)).toBeNull();
+  expect(fenceDelay).not.toHaveBeenCalled();
+  await s.store.put(observationKey, { ...selected, phase: "login" });
+  expect(await authority.openAutomatic(view(), selection, fenceDelay)).toBeNull();
+  expect(fenceDelay).not.toHaveBeenCalled();
+  await s.store.put(observationKey, selected);
+  expect(await authority.openAutomatic(view(), selection, fenceDelay)).toBeNull();
+  expect(fenceDelay).toHaveBeenCalledTimes(1);
+  expect(fenceDelay).toHaveBeenCalledWith(initial.expiresAtMs - time);
   time = initial.expiresAtMs;
   expect(await first.checkGrant(s.tx, initial)).toBe(false);
   const renewed = await open();
@@ -282,4 +294,143 @@ it("renews automatic B viewing after reconnect without replay or a second owner 
   expect(capture.signal.aborted).toBe(true);
   expect(await second.authenticate()).toBeNull();
   expect(await open(next)).toBeNull();
+});
+
+it("routes the owner through the B dashboard and dedicated Viewer without another prompt on reconnection", async () => {
+  const s = storage();
+  const account = await new EdgeAccountStore(s.store).createSingleUserIdentity("Synthetic owner");
+  const oauth = new EdgeOwnerOAuth(s.store, {
+    publicBaseUrl: new URL(origin), mcpPath: "/mcp", scopes: ["workspaces:read"],
+    accessTokenTtlSeconds: 60, refreshTokenTtlSeconds: 600, resourceName: "B dashboard fixture",
+  });
+  await oauth.rotateOwnerPassword(password);
+  await oauth.activateSingleUser(account.id);
+  const selection = {
+    slotId: "auxiliary" as const, ownerUserId: account.id, registrationId: "registered-b", runtimeId, browserEpoch,
+    taskId, tabId, slotRevision: 1, selectionRevision: 1, connectionGeneration: 1,
+    attemptId: "first-attempt", leaseExpiresAtMs: Date.now() + 60_000,
+  };
+  const observed = { selection, profileId: "profile-b", keyVersion: 1, keyFingerprint: "2".repeat(64),
+    phase: "view-only-safe" as const };
+  const key = "fixture:canonical-b";
+  await s.store.put(key, observed);
+  let active: { check(): Promise<boolean>; terminal: AbortController } | undefined;
+  const authority = new BrowserOnlyViewerConsentAuthority({
+    origin, storage: s.store, ownerOAuth: oauth,
+    readCurrentSelection: async tx => (await tx.get<typeof observed>(key))?.selection ?? null,
+    automatic: { readAuthorizedSelection: async tx => await tx.get<typeof observed>(key) ?? null },
+    runAuthorityMutation: async work => {
+      const result = await work();
+      const stream = active;
+      if (stream && !await stream.check()) stream.terminal.abort();
+      return result;
+    },
+  });
+  const panel = new DeviceAdminDashboard(s.store, {
+    authenticate: candidate => oauth.authenticateViewer(candidate), credentialVersion: () => oauth.viewerCredentialVersion(),
+    devices: async () => [], automaticViewer: { origin, authority },
+  });
+  const postForm = (target: string, fields: Record<string, string>, cookie?: string, source = origin) =>
+    new Request(origin + target, { method: "POST", headers: { origin: source, "sec-fetch-site": "same-origin",
+      ...(cookie ? { cookie } : {}), "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams(fields) });
+  const panelPath = "/admin/devices";
+  const login = await panel.handle(postForm(panelPath, { owner_password: password }));
+  const adminCookie = login.headers.get("set-cookie")?.split(";")[0];
+  if (!adminCookie) throw new Error("Expected an admin session");
+  const panelState = async () => await (await panel.handle(new Request(origin + panelPath, {
+    headers: { cookie: adminCookie },
+  }))).text();
+  const field = (html: string, name: string) => {
+    const value = new RegExp('name="' + name + '" value="([^"]*)"').exec(html)?.[1];
+    if (value === undefined) throw new Error("Missing form field " + name);
+    return value;
+  };
+  const initial = await panelState();
+  expect(initial).toContain("Visualização automática da VM2");
+  const on = { action: "browser_viewer_on", revision: field(initial, "revision"),
+    selection_digest: field(initial, "selection_digest"), owner_password: password };
+  expect((await panel.handle(postForm(panelPath, on))).status).toBe(404);
+  expect((await panel.handle(postForm(panelPath, on, adminCookie, "https://other.example.test"))).status).not.toBe(303);
+  expect((await panel.handle(postForm(panelPath, on, adminCookie))).status).toBe(303);
+  expect((await panel.handle(postForm(panelPath, on, adminCookie))).status).not.toBe(303);
+
+  let fallback = 0;
+  let id = "";
+  const viewer = new BrowserLiveViewer(s.store, {
+    authenticate: async () => null, credentialVersion: async () => "", registerViewerDevice: async () => "",
+    viewerDeviceAuthorized: async () => false, blockLegacyRuntime: async () => true, authorizeSource: async () => false,
+    frame: async () => { fallback++; return new Response(null, { status: 404 }); },
+    browserOnlyPage: (request, scope) => authority.handleAutomaticPage(request, scope,
+      approved => new Response(approved.browserEpoch)),
+    browserOnlyWireFrame: async (request, scope) => {
+      const access = await authority.openAutomatic(request, scope);
+      const grant = await access?.authenticate();
+      if (!access || !grant || !await s.store.transaction(tx => access.claimGrant(tx, grant))) {
+        return new Response(null, { status: 404 });
+      }
+      id = grant.grantId;
+      const view = { check: () => access.checkGrant(s.tx, grant), terminal: new AbortController() };
+      active = view;
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(Uint8Array.of(1));
+          view.terminal.signal.addEventListener("abort", () => controller.close(), { once: true });
+        },
+        cancel() { if (active === view) active = undefined; },
+      });
+      return new Response(stream, { headers: { "content-type": BROWSER_ONLY_VIEWER_WIRE_MEDIA,
+        [BROWSER_ONLY_VIEWER_WIRE_TTL_HEADER]: "5000" } });
+    },
+  });
+  const frameAt = (page: string, cookie: string) => viewer.handle(new Request(origin + page + "/frame?afterSeq=0", {
+    headers: { cookie, accept: BROWSER_ONLY_VIEWER_WIRE_MEDIA, "sec-fetch-site": "same-origin" },
+  }));
+  expect((await frameAt(path, adminCookie)).status).toBe(404);
+  expect((await frameAt(path, "__Secure-mcpv3-viewer=legacy")).status).toBe(404);
+  const viewerLogin = await viewer.handle(postForm(path, { owner_password: password }));
+  expect(viewerLogin.status).toBe(303);
+  const oldCookie = viewerLogin.headers.get("set-cookie")?.split(";")[0];
+  if (!oldCookie) throw new Error("Expected a separate Viewer B session");
+  const former = (await frameAt(path, oldCookie)).body?.getReader();
+  if (!former) throw new Error("Expected an active session before replacement");
+  expect((await former.read()).done).toBe(false);
+  const replacement = await viewer.handle(postForm(path, { owner_password: password }));
+  expect((await former.read()).done).toBe(true);
+  expect(await panelState()).toContain("Ligada para a aba aprovada.");
+  const bCookie = replacement.headers.get("set-cookie")?.split(";")[0];
+  if (!bCookie) throw new Error("Expected the current Viewer B session");
+  expect(bCookie).not.toBe(adminCookie);
+  expect(bCookie).not.toBe(oldCookie);
+  expect((await frameAt(path, oldCookie)).status).toBe(404);
+  const first = await frameAt(path, bCookie);
+  expect(first.status).toBe(200);
+  const oldGrant = id;
+  await first.body?.cancel();
+
+  const next = { ...selection, browserEpoch: "22222222-2222-4222-8222-222222222223", selectionRevision: 2,
+    connectionGeneration: 2, attemptId: "second-attempt" };
+  const nextPath = path.replace(browserEpoch, next.browserEpoch);
+  await s.store.put(key, { ...observed, selection: { ...next, tabId: "other-tab" } });
+  expect((await frameAt(nextPath.replace(tabId, "other-tab"), bCookie)).status).toBe(404);
+  await s.store.put(key, { ...observed, selection: next, keyVersion: 2 });
+  expect(await panelState()).toContain("Ligada, imagem pausada.");
+  expect((await frameAt(nextPath, bCookie)).status).toBe(404);
+  await s.store.put(key, { ...observed, selection: next });
+  const redirect = await viewer.handle(new Request(origin + path, { headers: { cookie: bCookie } }));
+  expect(redirect.status).toBe(303);
+  expect(redirect.headers.get("location")).toBe(nextPath);
+  expect((await frameAt(path, bCookie)).status).toBe(404);
+  const second = await frameAt(nextPath, bCookie);
+  expect(second.status).toBe(200);
+  expect(id).not.toBe(oldGrant);
+  const reader = second.body?.getReader();
+  if (!reader) throw new Error("Expected an active B viewer");
+  expect((await reader.read()).done).toBe(false);
+  const enabled = await panelState();
+  expect((await panel.handle(postForm(panelPath, { action: "browser_viewer_off", revision: field(enabled, "revision"),
+    selection_digest: "", owner_password: password }, adminCookie))).status).toBe(303);
+  expect((await reader.read()).done).toBe(true);
+  expect((await frameAt(nextPath, bCookie)).status).toBe(404);
+  expect(fallback).toBe(0);
 });
