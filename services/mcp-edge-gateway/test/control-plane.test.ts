@@ -83,6 +83,42 @@ class FakeExecutionTransport implements EdgeExecutionTransport {
 }
 
 describe("Edge MCP control plane availability", () => {
+  it("blocks the native and legacy B open while OFF without retargeting ordinary browser opens", async () => {
+    const execution = new FakeExecutionTransport();
+    execution.ready = true;
+    const localCalls: unknown[] = [];
+    const controlPlane = createMcpControlPlane({
+      manifest: [...manifest, { name: "browser_open" }, { name: "browser_open_authorized_site" }],
+      catalogMetadata, serverIdentity,
+      authenticator: { authenticate: async () => ({ ...principal, userId: "fixture-owner" }) },
+      localTools: { handle: async body => { localCalls.push(body); return null; } },
+      execution,
+    });
+    const call = (name: string, args: unknown) => controlPlane.handle(new Request("https://edge.example/mcp", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: "fixture-open", method: "tools/call", params: { name, arguments: args } }),
+    }));
+    const managedInput = { siteId: "synthetic-registered-site", purpose: "read-report" };
+    for (const name of ["browser_open", "browser_open_authorized_site"]) {
+      const b = await (await call(name, { ...managedInput, browserMode: "browser-only" })).json();
+      expect(b).toMatchObject({ error: { data: { code: "BROWSER_ONLY_SITE_OPEN_UNAVAILABLE" } } });
+      expect(b).not.toHaveProperty("result");
+    }
+    expect(localCalls).toEqual([]);
+    expect(execution.forwardedCalls).toEqual([]);
+
+    const ordinary = [
+      { name: "browser_open", arguments: { browserMode: "personal", url: "https://ordinary.fixture.test/" } },
+      { name: "browser_open_authorized_site", arguments: managedInput },
+    ];
+    for (const input of ordinary) {
+      const a = await (await call(input.name, input.arguments)).json();
+      expect(a).toMatchObject({ result: { content: expect.arrayContaining([{ type: "text", text: "executed" }]) } });
+    }
+    expect(localCalls).toHaveLength(2);
+    expect(execution.forwardedCalls.map(forwarded => forwarded.body)).toMatchObject(ordinary.map(params => ({ params })));
+  });
+
   it("uses one diagnostic-aware AGENT_UNAVAILABLE response factory", async () => {
     const response = createAgentUnavailableMcpResponse({ jsonrpc: "2.0", id: 77, method: "tools/call" });
     expect(response.status).toBe(200);

@@ -171,6 +171,16 @@ export function createMcpControlPlane(options: EdgeMcpControlPlaneOptions): Edge
         return options.finishToolCall ? options.finishToolCall(parsed.raw, principal, next, request) : next;
       };
 
+      // Explicit B requests can never fall through to the managed opener.
+      if (parsed.method === "tools/call" && isRecord(parsed.params) &&
+          (parsed.params.name === "browser_open" || parsed.params.name === "browser_open_authorized_site") &&
+          isRecord(parsed.params.arguments) &&
+          parsed.params.arguments.browserMode === "browser-only") {
+        return finish(jsonRpcError(parsed.id, -32001, "Dedicated browser site opening unavailable", {
+          code: "BROWSER_ONLY_SITE_OPEN_UNAVAILABLE",
+        }));
+      }
+
       if (parsed.method === "tools/call" && options.localTools) {
         const localResponse = await options.localTools.handle(parsed.raw, principal, request);
         if (localResponse) return finish(localResponse);
