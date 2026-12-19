@@ -62,7 +62,7 @@ try {
   await runtime.tabs({ taskId }, { ownerScope });
   const projection = runtime.createBrowserOnlyLocalSelection(stopped.signal);
   const exact = projection?.current();
-  if (!exact || exact.tabId !== tabId) throw new Error("Expected canonical B Page selection");
+  if (!projection || !exact || exact.tabId !== tabId) throw new Error("Expected canonical B Page selection");
   const authority = createBrowserOnlyAuthorityReceiver(process, projection.current);
   if (!authority) throw new Error("Expected the dedicated inherited Worker authority");
   const app = new BrowserWorkerApplication(config, runtime, undefined, undefined, undefined, authority.current);
