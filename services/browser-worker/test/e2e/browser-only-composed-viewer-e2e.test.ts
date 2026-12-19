@@ -16,7 +16,7 @@ import { openInheritedBWireFixture } from "./browser-only-inherited-b-wire-fixtu
 import { readBrowserOnlyWorkerFrame } from "../../../mcp-gateway/src/browser/browser-only-worker-frame-client.js";
 import { BrowserLiveViewer } from "../../../mcp-edge-gateway/src/control-plane/browser-live-viewer.js";
 import { BrowserOnlyViewerConsentAuthority, type BrowserOnlyViewerConsentGrant } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-consent.js";
-import { BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-wire-protocol.js";
+import { BROWSER_ONLY_VIEWER_WIRE_MEDIA, BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-wire-protocol.js";
 import { prepareComposedViewerEdge } from "../../../mcp-edge-gateway/test/browser-only-composed-viewer-fixture.js";
 import { BrowserWorkerApplication } from "../../controllers/browser-worker-application.js";
 import { BrowserRuntime } from "../../services/browser-runtime.js";
@@ -34,7 +34,7 @@ const edgeModules = new URL("../../../mcp-edge-gateway/src/control-plane/", impo
 const modules = [
   "browser-only-viewer-client", "browser-only-viewer-renderer", "browser-only-viewer-wire-protocol",
 ];
-const pageHtml = (binding: { runtimeId: string; browserEpoch: string; taskId: string; tabId: string }, automaticRetry = false) => `<!doctype html><canvas width="2" height="2"></canvas>
+const pageHtml = (binding: { runtimeId: string; browserEpoch: string; taskId: string; tabId: string }, automaticRetry = false, firstFrameDiagnostics = false) => `<!doctype html><canvas width="2" height="2"></canvas>
 <script type="module">
 import { createBrowserOnlyViewerWireClient } from "/fixture-assets/browser-only-viewer-client.js";
 const canvas = document.querySelector("canvas"), ctx = canvas.getContext("2d");
@@ -43,8 +43,20 @@ addEventListener("pagehide", () => lifecycle.abort(), { once: true });
 const client = createBrowserOnlyViewerWireClient({
   binding: ${JSON.stringify(binding)}, expectedOrigin: location.origin, revoked: lifecycle.signal, continuous: true,
   automaticRetry: ${automaticRetry},
-  fetchFrameResponse: fetch.bind(globalThis),
-  decodeJpeg: bytes => createImageBitmap(new Blob([bytes], {type:"image/jpeg"})),
+  fetchFrameResponse: ${firstFrameDiagnostics ? `(url, options) => {
+    document.body.dataset.firstRequested = "yes";
+    return fetch(url, options).then(response => {
+      document.body.dataset.firstResponse = "yes";
+      return response;
+    });
+  }` : "fetch.bind(globalThis)"},
+  decodeJpeg: ${firstFrameDiagnostics ? `bytes => {
+    document.body.dataset.firstDecode = "started";
+    return createImageBitmap(new Blob([bytes], {type:"image/jpeg"})).then(frame => {
+      document.body.dataset.firstDecode = "finished";
+      return frame;
+    });
+  }` : 'bytes => createImageBitmap(new Blob([bytes], {type:"image/jpeg"}))'},
   paint: image => {
     ctx.drawImage(image, 0, 0);
     document.body.dataset.paintCount = String(Number(document.body.dataset.paintCount || "0") + 1);
@@ -53,7 +65,9 @@ const client = createBrowserOnlyViewerWireClient({
   },
   clear: () => { ctx.clearRect(0,0,2,2); document.body.dataset.state = "cleared"; },
 });
-void client.paintFirstFrame();
+${firstFrameDiagnostics ? `void client.paintFirstFrame().then(painted => {
+  if (!painted) document.body.dataset.firstTerminal = "yes";
+}, () => { document.body.dataset.firstTerminal = "yes"; });` : "void client.paintFirstFrame();"}
 </script>`;
 
 function toHeaders(request: IncomingMessage): Headers {
@@ -65,7 +79,7 @@ function toHeaders(request: IncomingMessage): Headers {
   return headers;
 }
 
-async function send(reply: Response, res: ServerResponse): Promise<void> {
+async function send(reply: Response, res: ServerResponse, onBodyWrite?: () => void): Promise<void> {
   if (!reply.body) { res.writeHead(reply.status, Object.fromEntries(reply.headers)); res.end(); return; }
   const reader = reply.body.getReader();
   const cancel = () => { void reader.cancel().catch(() => {}); };
@@ -76,7 +90,9 @@ async function send(reply: Response, res: ServerResponse): Promise<void> {
     while (!res.destroyed) {
       const chunk = await reader.read();
       if (chunk.done) break;
-      if (!res.write(chunk.value)) await Promise.race([once(res, "drain"), once(res, "close")]);
+      const accepted = res.write(chunk.value);
+      onBodyWrite?.();
+      if (!accepted) await Promise.race([once(res, "drain"), once(res, "close")]);
     }
     res.end();
   } finally { res.removeListener("close", cancel); cancel(); reader.releaseLock(); }
@@ -95,6 +111,9 @@ it("paints two distinct B screenshots from one grant and drops a retained third 
   const thirdCaptured = Promise.withResolvers<void>();
   const releaseThird = Promise.withResolvers<void>();
   const thirdReturned = Promise.withResolvers<void>();
+  // Test-only milestones: fixed labels/status only, never URLs, headers or bytes.
+  const firstFrame = { requested: false, viewerEntered: false, grantAccepted: false,
+    captureStarted: false, captureFinished: false, httpStatus: 0, wireResponse: false, bodyWritten: false };
   let browser: Browser | undefined;
   let stopServer = async () => {};
   let runtime: BrowserRuntime | undefined;
@@ -143,6 +162,7 @@ it("paints two distinct B screenshots from one grant and drops a retained third 
       if (signal.aborted) return null;
       times.push(performance.now());
       const frame = ++ordinal;
+      if (frame === 1) firstFrame.captureStarted = true;
       maxConcurrent = Math.max(maxConcurrent, ++concurrent);
       try {
         if (frame === 2) await second.promise;
@@ -150,6 +170,7 @@ it("paints two distinct B screenshots from one grant and drops a retained third 
           content: "html{background:" + (frame === 2 ? "#1010ea" : "#10ea10") + "}",
         });
         const jpeg = { data: (await source.screenshot({ type: "jpeg" })).toString("base64"), width: 2, height: 2 };
+        if (frame === 1) firstFrame.captureFinished = true;
         if (frame === 3) {
           thirdCaptured.resolve();
           // Deliberately ignore cancellation until after revocation: a stale
@@ -209,9 +230,11 @@ it("paints two distinct B screenshots from one grant and drops a retained third 
       frame: async () => { legacy++; return new Response(null, { status: 404 }); },
       browserOnlyWireFrame: async (request, requested) => {
         watchRequests++;
+        firstFrame.viewerEntered = true;
         const access = authority.forViewer(request, requested);
         const grant = await access.authenticate();
         if (!grant) return new Response(null, { status: 404 });
+        firstFrame.grantAccepted = true;
         const binding = { ...grant, ...passive, viewerSessionRef: grant.sessionRef };
         const worker = new BrowserWorkerApplication(config, workerRuntime, undefined, undefined, {
           clientIdentity: identity, binding, revoked: workerPhase.signal,
@@ -234,7 +257,7 @@ it("paints two distinct B screenshots from one grant and drops a retained third 
       if (asset) { res.writeHead(200, { "content-type": "text/javascript" }); res.end(asset); return; }
       if (target === "/" || (target === path && req.method === "GET")) {
         const route = { runtimeId: scope.runtimeId, browserEpoch: scope.browserEpoch, taskId, tabId };
-        res.writeHead(200, { "content-type": "text/html" }); res.end(target === "/" ? "<p>Consent</p>" : pageHtml(route)); return;
+        res.writeHead(200, { "content-type": "text/html" }); res.end(target === "/" ? "<p>Consent</p>" : pageHtml(route, false, true)); return;
       }
       const request = new Request(origin + target, { method: req.method ?? "GET", headers: toHeaders(req) });
       if (target === path && req.method === "POST") {
@@ -256,7 +279,14 @@ it("paints two distinct B screenshots from one grant and drops a retained third 
         })().catch(() => res.destroy());
         return;
       }
-      void viewer.handle(request).then(reply => send(reply, res)).catch(() => res.destroy());
+      const firstRequest = request.method === "GET" && target === path + "/frame?afterSeq=0" && !firstFrame.requested;
+      if (firstRequest) firstFrame.requested = true;
+      void viewer.handle(request).then(reply => {
+        if (!firstRequest) return send(reply, res);
+        firstFrame.httpStatus = reply.status;
+        firstFrame.wireResponse = reply.status === 200 && reply.headers.get("content-type") === BROWSER_ONLY_VIEWER_WIRE_MEDIA;
+        return send(reply, res, () => { firstFrame.bodyWritten = true; });
+      }).catch(() => res.destroy());
     };
     await page.goto(origin);
     type PostResult = { status: number; body: string };
@@ -272,7 +302,32 @@ it("paints two distinct B screenshots from one grant and drops a retained third 
     const { grantId } = JSON.parse(auth.body) as { grantId: string };
     await page.goto(origin + path);
     const canvas = "document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data";
-    await page.waitForFunction("document.body.dataset.paintCount === '1'", null, { timeout: 4_000 });
+    try {
+      const first = await page.waitForFunction(
+        `document.body.dataset.paintCount === "1" ? "painted" :
+          document.body.dataset.firstTerminal === "yes" ? "terminal" : false`, null, { timeout: 4_000 });
+      if (await first.jsonValue() !== "painted") throw new Error("Client stopped before the first B paint");
+    } catch {
+      const marks = await page.evaluate<{
+        requested: boolean; response: boolean; decodeStarted: boolean; decodeFinished: boolean;
+      }>(`(() => {
+        const marks = document.body.dataset;
+        return {
+          requested: marks.firstRequested === "yes",
+          response: marks.firstResponse === "yes",
+          decodeStarted: ["started", "finished"].includes(marks.firstDecode ?? ""),
+          decodeFinished: marks.firstDecode === "finished",
+        };
+      })()`).catch(() => null);
+      const missing = !marks ? "browser diagnostics (page unavailable)" :
+        !marks.requested ? "client frame request" : !firstFrame.requested ? "loopback frame request" :
+        !firstFrame.viewerEntered ? "B viewer entry" : !firstFrame.grantAccepted ? "owner grant" :
+        !firstFrame.captureStarted ? "first B capture start" : !firstFrame.captureFinished ? "first B capture completion" :
+        !firstFrame.wireResponse ? "accepted wire response" : !firstFrame.bodyWritten ? "first wire bytes" :
+        !marks.response ? "browser response" : !marks.decodeStarted ? "first JPEG record" :
+        !marks.decodeFinished ? "first JPEG decode" : "first canvas paint";
+      throw new Error("Missing " + missing + " (fixture HTTP status: " + (firstFrame.httpStatus || "none") + ")");
+    }
     expect(await page.evaluate<number>(canvas + "[0]")).toBeGreaterThan(180);
     expect(await page.evaluate<number>(canvas + "[2]")).toBeLessThan(70);
     second.resolve();
