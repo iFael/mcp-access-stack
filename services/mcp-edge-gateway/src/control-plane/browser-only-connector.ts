@@ -160,7 +160,7 @@ export class BrowserOnlyConnectorLane {
           }
           if (request.signal.aborted || !await this.#current(observed) ||
               request.signal.aborted || !this.#withinLeaseWindow(observed)) return;
-          let socket: WebSocket | undefined;
+          let socket: BrowserOnlyAdmissionSocket | undefined;
           try {
             const pair = this.transport.openPair();
             // The transport must hand us a new socket, never an existing A.
