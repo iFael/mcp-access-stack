@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import { lstat, open, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -53,6 +53,10 @@ const INGRESS_TOKEN = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048](?![\s\S])/u;
 
 const SYSTEMD_UNIT = "mcp-vm2-browser-only.service";
 const CREDENTIALS = "/run/credentials/" + SYSTEMD_UNIT;
+const CANDIDATE_DIR = "/etc/mcp-vm2/identity-candidate";
+const CANDIDATE_FILE = CANDIDATE_DIR + "/public.json";
+const MAX_PUBLIC_CANDIDATE_BYTES = 512;
+const CANDIDATE_FIELDS = ["schemaVersion", "state", "slotId", "purpose", "keyVersion", "candidateId", "publicKeySpkiDer"] as const;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const BINDING_FIELDS = [
   "ownerUserId", "registrationId", "runtimeId", "audience", "purpose", "slotRevision",
@@ -64,6 +68,44 @@ function singleLine(bytes: Uint8Array): string {
   return text.endsWith("\n") ? text.slice(0, -1) : text;
 }
 
+function strictRecord(bytes: Uint8Array, fields: readonly string[], max: number): Record<string, unknown> | null {
+  if (bytes.byteLength < 1 || bytes.byteLength > max) return null;
+  const source = singleLine(bytes);
+  const value: unknown = JSON.parse(source);
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== fields.length ||
+      !fields.every(field => Object.hasOwn(value, field)) || JSON.stringify(value) !== source) return null;
+  return value as Record<string, unknown>;
+}
+
+/** Reads a new, public-only candidate envelope. This is not proof of possession,
+ * enrollment, an active key, or approval to bind any runtime or slot. */
+export function fingerprintBrowserOnlyVm2Candidate(candidate: Uint8Array): string | null {
+  try {
+    const value = strictRecord(candidate, CANDIDATE_FIELDS, MAX_PUBLIC_CANDIDATE_BYTES);
+    if (!value || value.schemaVersion !== 1 || value.state !== "candidate-off" ||
+        value.slotId !== "auxiliary" || value.purpose !== "browser-only" || value.keyVersion !== 1 ||
+        typeof value.candidateId !== "string" || !UUID_V4.test(value.candidateId) ||
+        typeof value.publicKeySpkiDer !== "string" || value.publicKeySpkiDer.length !== 59) return null;
+    const der = Buffer.from(value.publicKeySpkiDer, "base64url");
+    if (der.length !== 44 || der.toString("base64url") !== value.publicKeySpkiDer) return null;
+    const key = createPublicKey({ key: der, type: "spki", format: "der" });
+    if (key.type !== "public" || key.asymmetricKeyType !== "ed25519" ||
+        !key.export({ type: "spki", format: "der" }).equals(der)) return null;
+    return createHash("sha256").update(der).digest("hex");
+  } catch { return null; }
+}
+
+async function readVm2CandidateFingerprintOff(lifetime: AbortSignal): Promise<string | null> {
+  if (process.platform !== "linux" || lifetime.aborted) return null;
+  try {
+    if (!await trustedDirectories(["/", "/etc", "/etc/mcp-vm2", CANDIDATE_DIR])) return null;
+    if (lifetime.aborted) return null;
+    const candidate = await readFixedFile(CANDIDATE_FILE, MAX_PUBLIC_CANDIDATE_BYTES,
+      file => file.uid === 0 && (file.mode & 0o022) === 0);
+    return lifetime.aborted ? null : fingerprintBrowserOnlyVm2Candidate(candidate);
+  } catch { return null; }
+}
+
 /** Parse dedicated, already-protected credential bytes. This has no I/O,
  * allocates no task/scope and never returns the plaintext private-key buffer. */
 export async function prepareBrowserOnlyVm2Identity(
@@ -72,11 +114,8 @@ export async function prepareBrowserOnlyVm2Identity(
   try {
     if (lifetime.aborted || descriptor.byteLength > 2_048 || pkcs8.byteLength < 32 ||
         pkcs8.byteLength > 256 || ingress.byteLength < 43 || ingress.byteLength > 44) return null;
-    const document = singleLine(descriptor);
-    const value: unknown = JSON.parse(document);
-    if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== BINDING_FIELDS.length ||
-        !BINDING_FIELDS.every(field => Object.hasOwn(value, field)) || JSON.stringify(value) !== document) return null;
-    const draft = value as Record<string, unknown>;
+    const draft = strictRecord(descriptor, BINDING_FIELDS, 2_048);
+    if (!draft) return null;
     const { ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision, keyVersion, keyFingerprint, grantExpiresAtMs } = draft;
     if (typeof ownerUserId !== "string" || typeof registrationId !== "string" || typeof runtimeId !== "string" ||
         typeof audience !== "string" || purpose !== "browser-only" || typeof slotRevision !== "number" ||
@@ -100,18 +139,32 @@ export async function prepareBrowserOnlyVm2Identity(
   } catch { return null; }
 }
 
-async function readServiceCredential(identifier: string, limit: number, uid: number): Promise<Buffer> {
-  const file = join(CREDENTIALS, identifier);
+async function trustedDirectories(directories: readonly string[], credentialsOwner?: number): Promise<boolean> {
+  for (const directory of directories) {
+    const entry = await lstat(directory);
+    if (!entry.isDirectory() || await realpath(directory) !== directory ||
+        (entry.uid !== 0 && !(directory === CREDENTIALS && entry.uid === credentialsOwner)) ||
+        (entry.mode & 0o022) !== 0) return false;
+  }
+  return true;
+}
+
+function readServiceCredential(identifier: string, limit: number, uid: number): Promise<Buffer> {
+  return readFixedFile(join(CREDENTIALS, identifier), limit, file => {
+    // Only inside the previously verified systemd read-only mount: v255
+    // uses 0400 on UID-owned files, or 0440 with a named ACL on root:root.
+    const mode = file.mode & 0o777;
+    return (mode === 0o400 && (file.uid === 0 || file.uid === uid)) ||
+      (mode === 0o440 && file.uid === 0 && file.gid === 0);
+  });
+}
+
+async function readFixedFile(file: string, limit: number, permitted: (file: Stats) => boolean): Promise<Buffer> {
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = await handle.stat();
-    // Only inside the previously verified systemd read-only mount: v255
-    // uses 0400 on UID-owned files, or 0440 with a named ACL on root:root.
-    const mode = before.mode & 0o777;
-    const privateMode = mode === 0o400 && (before.uid === 0 || before.uid === uid);
-    const systemdAclMode = mode === 0o440 && before.uid === 0 && before.gid === 0;
-    if (!before.isFile() || before.nlink !== 1 || (!privateMode && !systemdAclMode) ||
-        before.size < 1 || before.size > limit) throw new Error("Invalid credential");
+    if (!before.isFile() || before.nlink !== 1 || !permitted(before) ||
+        before.size < 1 || before.size > limit) throw new Error("Unavailable fixed file");
     const bytes = Buffer.alloc(before.size + 1);
     let offset = 0;
     try {
@@ -121,10 +174,12 @@ async function readServiceCredential(identifier: string, limit: number, uid: num
         offset += bytesRead;
       }
       const after = await handle.stat();
-      if (offset !== before.size || after.dev !== before.dev || after.ino !== before.ino ||
+      const named = await lstat(file);
+      if (!named.isFile() || named.dev !== after.dev || named.ino !== after.ino ||
+          offset !== before.size || after.dev !== before.dev || after.ino !== before.ino ||
           after.size !== before.size || after.mode !== before.mode || after.uid !== before.uid ||
           after.gid !== before.gid || after.nlink !== 1 ||
-          after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) throw new Error("Credential changed");
+          after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) throw new Error("Fixed file changed");
       return Buffer.from(bytes.subarray(0, offset));
     } finally { bytes.fill(0); }
   } finally { await handle.close(); }
@@ -142,11 +197,7 @@ async function readVm2ServiceIdentityOff(lifetime: AbortSignal): Promise<boolean
   try {
     const cgroup = await readFile("/proc/self/cgroup", "utf8");
     if (!cgroup.split("\n").includes("0::/system.slice/" + SYSTEMD_UNIT)) return false;
-    for (const dir of ["/run", "/run/credentials", CREDENTIALS]) {
-      const entry = await lstat(dir);
-      if (!entry.isDirectory() || await realpath(dir) !== dir ||
-          (entry.uid !== 0 && !(dir === CREDENTIALS && entry.uid === uid)) || (entry.mode & 0o022) !== 0) return false;
-    }
+    if (!await trustedDirectories(["/run", "/run/credentials", CREDENTIALS], uid)) return false;
     const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
     const mounted = mountInfo.split("\n").filter(line => line.split(" ")[4] === CREDENTIALS);
     if (mounted.length !== 1 || !mounted[0]?.split(" ")[5]?.split(",").includes("ro") || lifetime.aborted) return false;
@@ -300,6 +351,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       return await runBrowserOnlyVm2Service() === "off" ? "VM2_BROWSER_ONLY_OFF" : "VM2_BROWSER_ONLY_BLOCKED";
     }
     if (extra.length) return "VM2_BROWSER_ONLY_BLOCKED";
+    if (action === "--check-candidate-fingerprint-off") {
+      return await readVm2CandidateFingerprintOff(AbortSignal.timeout(6_000)) ?? "VM2_BROWSER_ONLY_BLOCKED";
+    }
     if (action === "--check-identity-off") {
       const verified = await readVm2ServiceIdentityOff(AbortSignal.timeout(6_000));
       return verified ? "VM2_IDENTITY_VERIFIED_OFF" : "VM2_BROWSER_ONLY_BLOCKED";

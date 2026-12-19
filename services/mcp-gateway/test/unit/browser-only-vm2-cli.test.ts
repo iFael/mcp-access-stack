@@ -1,11 +1,14 @@
 import { expect, it, jest } from "@jest/globals";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { link, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import WebSocket, { WebSocketServer } from "ws";
 import type { BrowserOnlyOpenCommand, BrowserOnlyPassiveTabsIpcBinding } from "@vs-code-gpt/shared";
 import type { BrowserOnlyAttachmentReceipt } from "../../src/edge/browser-only-bootstrap.js";
 import type { BrowserOnlyPassiveTabsRead } from "../../src/edge/browser-only-inherited-peer.js";
-import { prepareBrowserOnlyVm2Identity, runBrowserOnlyVm2Service } from "../../src/browser-only-vm2-cli.js";
+import { fingerprintBrowserOnlyVm2Candidate, prepareBrowserOnlyVm2Identity, runBrowserOnlyVm2Service } from "../../src/browser-only-vm2-cli.js";
 
 async function fixture() {
   const keys = generateKeyPairSync("ed25519");
@@ -260,4 +263,45 @@ it("never connects or binds if preparation is canceled; a late inert handle is d
     prepared.resolve(f.prepared);
     await outcome;
   }
+});
+
+it("returns only the SHA-256 of a newly staged canonical public candidate, not enrollment", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mcp-vm2-public-candidate-"));
+  const unpublished = join(root, ".candidate");
+  const published = join(root, "public.json");
+  const candidate = generateKeyPairSync("ed25519"); // Disposable test pair, never a machine identity.
+  const spki = candidate.publicKey.export({ type: "spki", format: "der" });
+  const encoded = spki.toString("base64url");
+  const record = {
+    schemaVersion: 1, state: "candidate-off", slotId: "auxiliary", purpose: "browser-only", keyVersion: 1,
+    candidateId: randomUUID(), publicKeySpkiDer: encoded,
+  };
+  const publishedBytes = Buffer.from(JSON.stringify(record) + "\n");
+  try {
+    await writeFile(unpublished, publishedBytes, { flag: "wx" });
+    await expect(readFile(published)).rejects.toMatchObject({ code: "ENOENT" });
+    await link(unpublished, published); // Fixture only: one no-overwrite publication of complete public bytes.
+    await expect(link(unpublished, published)).rejects.toMatchObject({ code: "EEXIST" });
+    await unlink(unpublished);
+    const result = fingerprintBrowserOnlyVm2Candidate(await readFile(published));
+    expect(result).toBe(createHash("sha256").update(spki).digest("hex"));
+    expect(result).toMatch(/^[a-f0-9]{64}$/u);
+    expect(result).not.toEqual(encoded);
+    expect(fingerprintBrowserOnlyVm2Candidate(publishedBytes.subarray(0, -5))).toBeNull();
+
+    const x25519 = generateKeyPairSync("x25519").publicKey.export({ type: "spki", format: "der" });
+    const invalid = [
+      { ...record, schemaVersion: 2 },
+      { ...record, slotId: "primary" },
+      { ...record, state: "active" },
+      { ...record, keyVersion: 2 },
+      { ...record, grant: "unexpected" },
+      { ...record, publicKeySpkiDer: encoded + "=" },
+      { ...record, publicKeySpkiDer: x25519.toString("base64url") },
+    ];
+    for (const value of invalid) expect(fingerprintBrowserOnlyVm2Candidate(Buffer.from(JSON.stringify(value)))).toBeNull();
+    const duplicate = JSON.stringify(record).replace('{"schemaVersion":', '{"schemaVersion":2,"schemaVersion":');
+    expect(fingerprintBrowserOnlyVm2Candidate(Buffer.from(duplicate))).toBeNull();
+    expect(fingerprintBrowserOnlyVm2Candidate(Buffer.alloc(513))).toBeNull();
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
