@@ -67,7 +67,8 @@ try {
 
   let fixtureMode = "allowed";
   let stopBeforeReply = () => {};
-  let entryRequests = 0, allowedRequests = 0, excludedRequests = 0, tlsFailures = 0;
+  let entryRequests = 0, allowedRequests = 0, excludedRequests = 0;
+  let acceptedTcp = 0, acceptedTls = 0, tlsFailures = 0;
   upstream = createServer({ key: tlsKey, cert: tlsCert }, (request, response) => {
     response.setHeader("cache-control", "no-store");
     if (request.url === "/entry") {
@@ -82,6 +83,8 @@ try {
       response.writeHead(204).end();
     } else response.writeHead(404).end();
   });
+  upstream.on("connection", () => { acceptedTcp++; });
+  upstream.on("secureConnection", () => { acceptedTls++; });
   upstream.on("tlsClientError", () => { tlsFailures++; });
   upstream.listen(0, "127.0.0.1");
   await once(upstream, "listening");
@@ -146,6 +149,7 @@ try {
   const guardPending = siteRegistry.createConfirmation(testTask, fixturePolicy, "network-policy-check");
   const guardGrant = siteRegistry.confirm(guardPending.confirmationId, testTask, fixturePolicy, "network-policy-check");
   driver.enablePrivateOrigin(fixtureOrigin, guardGrant.expiresAt);
+  let guardedFlowPassed = false;
   try {
     assert.equal(await driver.createBrowserOnlyGuardedDocument(fixtureSiteId, () => null, lifetime.signal), null);
     assert.deepEqual([entryRequests, allowedRequests, excludedRequests], [0, 0, 0]);
@@ -156,11 +160,13 @@ try {
         expiresAtMs: Math.min(Date.parse(guardGrant.expiresAt), Date.now() + 8_000), ended: authority.signal });
       stopBeforeReply = () => authority.abort();
       const marks = { paused: 0, allow: 0, allowAck: 0, deny: 0, denyAck: 0, dispatchError: 0,
-        response2xx: 0, response3xx: 0, responseOther: 0, requestTls: 0, requestBlocked: 0,
-        requestAborted: 0, requestOther: 0 };
-      const initialTlsFailures = tlsFailures;
+        response2xx: 0, response3xx: 0, response403: 0, response407: 0, responseOther: 0,
+        requestTls: 0, requestBlocked: 0, requestAborted: 0, requestProxyAuth: 0, requestTunnel: 0,
+        requestProxyConnection: 0, requestConnectionRefused: 0, requestOther: 0 };
+      const initialTcp = acceptedTcp, initialTls = acceptedTls, initialTlsFailures = tlsFailures;
       const evidence = () => JSON.stringify({ mode, ...marks, entryRequests, allowedRequests,
-        excludedRequests, fixtureTlsFailures: tlsFailures - initialTlsFailures });
+        excludedRequests, fixtureTcp: acceptedTcp - initialTcp, fixtureTls: acceptedTls - initialTls,
+        fixtureTlsFailures: tlsFailures - initialTlsFailures });
       // Observe only the real, ephemeral B Page/session already obtained by
       // the guard. Forward unchanged, capture no URL or protocol payload.
       const openSession = browser.newCDPSession;
@@ -171,6 +177,10 @@ try {
           if (/^net::ERR_(?:CERT_|SSL_|TLS_)/u.test(failure)) marks.requestTls++;
           else if (failure === "net::ERR_BLOCKED_BY_CLIENT") marks.requestBlocked++;
           else if (failure === "net::ERR_ABORTED") marks.requestAborted++;
+          else if (failure === "net::ERR_PROXY_AUTH_REQUESTED" || failure === "net::ERR_INVALID_AUTH_CREDENTIALS") marks.requestProxyAuth++;
+          else if (failure === "net::ERR_TUNNEL_CONNECTION_FAILED") marks.requestTunnel++;
+          else if (failure === "net::ERR_PROXY_CONNECTION_FAILED") marks.requestProxyConnection++;
+          else if (failure === "net::ERR_CONNECTION_REFUSED") marks.requestConnectionRefused++;
           else marks.requestOther++;
         });
         page.on("response", response => {
@@ -178,6 +188,8 @@ try {
           const status = response.status();
           if (status >= 200 && status < 300) marks.response2xx++;
           else if (status >= 300 && status < 400) marks.response3xx++;
+          else if (status === 403) marks.response403++;
+          else if (status === 407) marks.response407++;
           else marks.responseOther++;
         });
         const session = await openSession.call(this, page);
@@ -208,7 +220,53 @@ try {
       }
     }
     assert.deepEqual([entryRequests, allowedRequests, excludedRequests], [3, 1, 0]);
-  } finally { driver.disablePrivateOrigin(fixtureOrigin); }
+    guardedFlowPassed = true;
+  } finally {
+    // Compare after the experimental path, even on failure, so this
+    // control never warms the proxy session before the guarded attempt.
+    fixtureMode = "allowed";
+    const beforeEntry = entryRequests, beforeAllowed = allowedRequests, beforeExcluded = excludedRequests;
+    const beforeTcp = acceptedTcp, beforeTls = acceptedTls;
+    let controlTab;
+    let reachedAllowed = false;
+    let closed = false;
+    try {
+      const deadline = Math.min(Date.parse(guardGrant.expiresAt), Date.now() + 8_000);
+      if (deadline > Date.now() && !lifetime.signal.aborted) {
+        controlTab = (await driver.newTab()).find(tab => tab.current);
+        if (controlTab) {
+          const remaining = deadline - Date.now();
+          if (remaining > 0) {
+            driver.setActivePageAllowedOrigins(fixturePolicy.allowedOrigins, new Date(deadline).toISOString());
+            driver.setActivePageRequestPolicy(fixturePolicy);
+            await driver.navigate({ url: fixturePolicy.entryUrl },
+              { timeoutMs: Math.min(remaining, config.navigationTimeoutMs), signal: lifetime.signal });
+            reachedAllowed = driver.currentPage().url() === fixtureOrigin + "/allowed";
+          }
+        }
+      }
+    } catch { /* Compare counts without exposing the browser's raw failure. */ }
+    finally {
+      try {
+        if (controlTab) {
+          const current = (await driver.listTabs()).find(tab => tab.id === controlTab.id);
+          if (current) {
+            await driver.closeTab(current.index);
+            closed = true;
+          }
+        }
+      } catch { /* An unconfirmed close never counts as success. */ }
+      driver.disablePrivateOrigin(fixtureOrigin);
+    }
+    const control = {
+      reachedAllowed, closed, entryRequests: entryRequests - beforeEntry, allowedRequests: allowedRequests - beforeAllowed,
+      excludedRequests: excludedRequests - beforeExcluded, fixtureTcp: acceptedTcp - beforeTcp, fixtureTls: acceptedTls - beforeTls,
+    };
+    const passed = reachedAllowed && closed && control.entryRequests === 1 &&
+      control.allowedRequests === 1 && control.excludedRequests === 0;
+    if (guardedFlowPassed) assert.ok(passed, "Existing-guards HTTPS control failed: " + JSON.stringify(control));
+    else console.error("Existing-guards HTTPS control after primary failure: " + JSON.stringify(control));
+  }
   const startUrl = "https://navigation.fixture.test/start";
   const detailUrl = "https://navigation.fixture.test/detail";
   const documents = new Map([
