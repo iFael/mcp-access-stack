@@ -530,6 +530,7 @@ jobs:
         run: npm exec --no -- playwright install chromium
 
       - name: Require the sandboxed native DNR and chat-to-Viewer cases on the staged dist
+        id: native_chromium
         shell: bash
         env:
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -543,6 +544,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD_SHA"
           report="$(mktemp "$RUNNER_TEMP/browser-native-tab-group.XXXXXX")"
           trap 'rm -f -- "$report"' EXIT
+          if preview="$(mktemp -d "$RUNNER_TEMP/mcp-native-viewer.XXXXXX")"; then
+            export MCP_TEST_NATIVE_VIEWER_PREVIEW_DIR="$preview"
+          fi
           npm run test:e2e --workspace @vs-code-gpt/browser-worker -- \
             --runInBand --runTestsByPath test/e2e/browser-only-native-tab-group-e2e.test.ts \
             test/e2e/browser-only-composed-viewer-e2e.test.ts --verbose --json --outputFile "$report"
@@ -560,6 +564,19 @@ jobs:
           console.log("Verified Linux sandboxed native tab group PASS:", group);
           console.log("Verified Linux sandboxed chat-to-Viewer PASS:", open);
           NODE
+          if [[ -n "${preview:-}" && -f "$preview/viewer.png" ]]; then
+            printf 'viewer_png=%s\n' "$preview/viewer.png" >> "$GITHUB_OUTPUT" || true
+          fi
+
+      - name: Upload the isolated Viewer screenshot
+        if: success() && steps.native_chromium.outputs.viewer_png != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: synthetic-browser-viewer-${{ github.event.pull_request.head.sha }}
+          path: ${{ steps.native_chromium.outputs.viewer_png }}
+          retention-days: 1
+          if-no-files-found: ignore
 
   pr-workspace-agent-unit:
     needs: impact
