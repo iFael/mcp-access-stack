@@ -32,6 +32,7 @@ jobs:
       operationsTooling: ${{ steps.impact.outputs.operationsTooling }}
       updateControl: ${{ steps.impact.outputs.updateControl }}
       rootBroad: ${{ steps.impact.outputs.rootBroad }}
+      changedPathsJson: ${{ steps.impact.outputs.changedPathsJson }}
       docsOnly: ${{ steps.impact.outputs.docsOnly }}
       resolverFailed: ${{ steps.impact.outputs.resolverFailed }}
     steps:
@@ -210,6 +211,104 @@ jobs:
           path: |
             ${{ runner.temp }}/mcp-v3-campaign-linux-x64-*.tar.gz
             ${{ runner.temp }}/mcp-v3-campaign-linux-x64-*.tar.gz.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  vm2-browser-runtime-artifact:
+    needs: impact
+    if: >-
+      always() &&
+      (github.event_name == 'pull_request' || github.event_name == 'push') &&
+      needs.impact.result == 'success' &&
+      (contains(needs.impact.outputs.changedPathsJson, 'tooling/release/Build-Vm2BrowserRuntime.mjs') ||
+       contains(needs.impact.outputs.changedPathsJson, 'tooling/release/Verify-Vm2BrowserRuntime') ||
+       contains(needs.impact.outputs.changedPathsJson, 'tooling/release/Build-CampaignRunnerLinux.mjs') ||
+       contains(needs.impact.outputs.changedPathsJson, 'tooling/release/Verify-CampaignRunnerLinux.mjs'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SOURCE_TAG: v1.1.0-oracle.15
+      SOURCE_SHA: 39db9b80e41835e41ea043e53c2a2b7fe8269e48
+      SOURCE_CI_RUN_ID: '50520121685'
+    steps:
+      - name: Checkout the artifact recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Checkout immutable Oracle release source separately
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE_TAG }}
+          path: vm2-release-source
+          persist-credentials: false
+
+      - name: Set up the pinned Node runtime
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 26.10.0
+          cache: npm
+          cache-dependency-path: vm2-release-source/package-lock.json
+
+      - name: Read official source assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git -C vm2-release-source rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir "$RUNNER_TEMP/vm2-official-source"
+          gh release download "$SOURCE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "oracle-linux-source-$SOURCE_SHA.tar.gz" \
+            --pattern "oracle-linux-source-$SOURCE_SHA.tar.gz.sha256" \
+            --pattern 'oracle-source-manifest.json' \
+            --dir "$RUNNER_TEMP/vm2-official-source"
+
+      - name: Verify source metadata and artifact recipe
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/vm2-official-source/oracle-linux-source-$SOURCE_SHA.tar.gz"
+          node tooling/release/Verify-OracleLinuxSourceArtifact.mjs \
+            "$bundle" "$bundle.sha256" "$RUNNER_TEMP/vm2-official-source/oracle-source-manifest.json" \
+            "$SOURCE_SHA" "$SOURCE_CI_RUN_ID"
+          node --test tooling/release/Verify-Vm2BrowserRuntime.test.mjs
+
+      - name: Build the pinned Worker and Gateway modules
+        working-directory: vm2-release-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run build --workspace @vs-code-gpt/shared
+          npm run build --workspace @mcp-access-stack/edge-protocol
+          npm run build --workspace @mcp-access-stack/mcp-owner-auth
+          npm run build --workspace @mcp-access-stack/update-control-contract
+          npm run build --workspace @vs-code-gpt/local-agent
+          npm run build --workspace @vs-code-gpt/browser-worker
+          npm run build --workspace @vs-code-gpt/remote-mcp-gateway
+
+      - name: Refresh Ubuntu package indexes for the VM2 bundle
+        shell: bash
+        run: sudo apt-get update -o APT::Update::Error-Mode=any
+
+      - name: Package and qualify the extracted VM2 candidate without installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/mcp-v3-vm2-browser-runtime-$SOURCE_SHA.tar.gz"
+          node tooling/release/Build-Vm2BrowserRuntime.mjs \
+            vm2-release-source "$SOURCE_SHA" "$SOURCE_CI_RUN_ID" "$output"
+          (cd "$RUNNER_TEMP" && sha256sum --check "$(basename "$output").sha256")
+
+      - name: Upload private staging artifacts without publishing or installing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mcp-v3-vm2-browser-runtime-${{ env.SOURCE_SHA }}
+          path: |
+            ${{ runner.temp }}/mcp-v3-vm2-browser-runtime-${{ env.SOURCE_SHA }}.tar.gz
+            ${{ runner.temp }}/mcp-v3-vm2-browser-runtime-${{ env.SOURCE_SHA }}.tar.gz.sha256
           retention-days: 7
           if-no-files-found: error
 
