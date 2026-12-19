@@ -2,7 +2,7 @@ import { describe, expect, it, jest } from "@jest/globals";
 import { EdgeAccountStore } from "../src/control-plane/account-store.js";
 import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
 import * as edgeRuntime from "../src/control-plane/runtime.js";
-import { DeviceAdminDashboard, type BrowserOnlyConsentIntent } from "../src/control-plane/device-admin-dashboard.js";
+import { BrowserOnlySlotAdmin, DeviceAdminDashboard, type BrowserOnlyConsentIntent } from "../src/control-plane/device-admin-dashboard.js";
 
 const url = "https://edge.example/admin/devices";
 
@@ -1019,6 +1019,27 @@ function displayedSlot(html: string) {
 }
 
 describe("structural slot authority through the existing owner panel", () => {
+  it("reconciles service revocation via the old owner route without storing or repeating it twice", async () => {
+    const f = await durableApprovalFixture();
+    const session = [...f.storage.values.keys()].find(key => key.startsWith("device-admin-session:v1:"))!;
+    const service = new BrowserOnlySlotAdmin(f.storage);
+    const flow = { action: "revoke", origin: ownerOrigin } as const;
+    const panel = await slotPanelFixture(f, false);
+    const intent = await service.begin(session, flow);
+    expect(intent).not.toBeNull();
+    expect(await f.storage.get(slotAuthorityKey)).toEqual(f.slotAuthority);
+    expect(await service.confirm(session, flow, intent!.operationId, intent!.confirmationDigest, "wrong fixture")).toBe("denied");
+    expect(await service.confirm(session, flow, intent!.operationId, intent!.confirmationDigest, ownerPassword)).toBe("revoked");
+    expect(await f.storage.get(slotAuthorityKey)).toEqual({ ...f.slotAuthority, revision: f.slotAuthority.revision + 1, state: "revoked" });
+    const stored = structuredClone(f.storage.values);
+    const returned = await panel.get(slotPath + "?action=revoke&operation_id=" + intent!.operationId);
+    expect(returned.status).toBe(200);
+    expect(await returned.text()).toContain("revogada");
+    expect(await service.disposition("absent-session", "revoke", intent!.operationId)).toBeNull();
+    expect(await service.confirm(session, flow, intent!.operationId, intent!.confirmationDigest, ownerPassword)).toBe("denied");
+    expect(f.storage.values).toEqual(stored);
+  });
+
   it("is invisible and inert by default with no linked slot, even for the signed-in owner", async () => {
     const f = await durableApprovalFixture();
     await f.storage.delete(slotAuthorityKey);
