@@ -18,6 +18,7 @@ import {
   type Route,
   type WebSocketRoute,
 } from "playwright";
+import { duringVm2SnapStartup, isVm2SnapChromiumProvider, VM2_SNAP_CHROMIUM_LAUNCHER, type Vm2SnapChromiumProvider } from "./vm2-snap-chromium-provider.js";
 import {
   abortSignalError,
   AppError,
@@ -253,8 +254,18 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
   private screencast: ActiveScreencast | undefined;
   private readonly liveScreencasts = new Map<string, LiveScreencast>();
   private incrementalSnapshots = false;
+  private readonly vm2SnapCancelled = new AbortController();
+  private vm2SnapLaunchRequested = false;
+  private vm2SnapCleanup: Promise<void> | undefined;
 
-  constructor(private readonly config: BrowserWorkerConfig, private readonly mode: "default" | "browser-only" = "default") {
+  constructor(
+    private readonly config: BrowserWorkerConfig,
+    private readonly mode: "default" | "browser-only" = "default",
+    private readonly vm2SnapChromium?: Vm2SnapChromiumProvider,
+  ) {
+    if (vm2SnapChromium !== undefined && (mode !== "browser-only" || !isVm2SnapChromiumProvider(vm2SnapChromium))) {
+      throw new Error("VM2 Chromium Snap provider requires the dedicated browser-only driver");
+    }
     const policies = config.privateSitePolicies ?? [];
     this.privateOrigins = new Set(
       policies.flatMap((policy) => policy.allowedOrigins.map(normalizeOrigin)),
@@ -461,6 +472,13 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
 
   async close(): Promise<void> {
     const context = this.context;
+    let snapCleanup: Promise<void> | undefined;
+    if (this.vm2SnapChromium) {
+      this.vm2SnapCancelled.abort(new Error("VM2 Chromium Snap startup was closed"));
+      snapCleanup = context || !this.connectPromise
+        ? this.stopVm2SnapContext(context)
+        : this.connectPromise.catch(() => undefined);
+    }
     await Promise.all(
       [...this.liveScreencasts.keys()].map((id) => this.stopLiveScreencast(id)),
     );
@@ -472,6 +490,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
     this.traceActive = false;
     this.incrementalSnapshots = false;
     this.pagesById.clear();
+    if (snapCleanup) { await snapCleanup; return; }
     if (context) await context.close().catch(() => undefined);
     await this.networkGuard.stop().catch(() => undefined);
   }
@@ -1653,28 +1672,71 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
   private async connectInternal(): Promise<void> {
     const profileDirectory = this.config.userDataDirectory ??
       path.join(this.config.privateDirectory, "chrome-profile");
-    await Promise.all([
-      mkdir(profileDirectory, { recursive: true }),
-      this.artifacts.prepare(),
-    ]);
+    const snap = this.vm2SnapChromium;
+    if (!snap) {
+      // Preserve the legacy pre-launch error and storage behavior.
+      await Promise.all([
+        mkdir(profileDirectory, { recursive: true }),
+        this.artifacts.prepare(),
+      ]);
+    }
+    let snapSignal: AbortSignal | undefined;
+    let launched: BrowserContext | undefined;
+    const startup = <T>(step: () => Promise<T>) =>
+      snapSignal ? duringVm2SnapStartup(snapSignal, step) : step();
     try {
+      if (snap) {
+        const signal = snapSignal = snap.beginStartup(this.vm2SnapCancelled.signal, this.config.connectTimeoutMs);
+        await startup(async () => {
+          await snap.verifyInstalled(this.config.privateDirectory, profileDirectory, signal);
+          signal.throwIfAborted();
+          await this.artifacts.prepare();
+        });
+      }
       this.networkGuard.beginQuarantine();
-      const proxyUrl = await this.networkGuard.start();
-      const proxyCredentials = this.networkGuard.credentials();
-      const context = await chromium.launchPersistentContext(profileDirectory, {
-        headless: this.config.headless ?? false,
-        proxy: {
-          server: proxyUrl.origin,
-          username: proxyCredentials.username,
-          password: proxyCredentials.password,
-        },
-        serviceWorkers: "block",
-        ...(this.mode === "browser-only" ? { channel: "chromium" as const, chromiumSandbox: true }
-          : this.config.browserChannel === "chrome" ? { channel: "chrome" as const } : {}),
+      const proxyUrl = await startup(async () => {
+        const url = await this.networkGuard.start();
+        if (snapSignal?.aborted) {
+          // If listen completed after cancellation, stop that late listener.
+          void this.networkGuard.stop().catch(() => undefined);
+          snapSignal.throwIfAborted();
+        }
+        return url;
       });
+      const proxyCredentials = this.networkGuard.credentials();
+      const context = await startup(async () => {
+        if (snap) this.vm2SnapLaunchRequested = true;
+        const candidate = await chromium.launchPersistentContext(profileDirectory, {
+          headless: this.config.headless ?? false,
+          proxy: {
+            server: proxyUrl.origin,
+            username: proxyCredentials.username,
+            password: proxyCredentials.password,
+          },
+          serviceWorkers: "block",
+          ...(snap ? {
+            executablePath: VM2_SNAP_CHROMIUM_LAUNCHER,
+            chromiumSandbox: true,
+            timeout: this.config.connectTimeoutMs,
+          } : this.mode === "browser-only" ? { channel: "chromium" as const, chromiumSandbox: true }
+            : this.config.browserChannel === "chrome" ? { channel: "chrome" as const } : {}),
+        });
+        if (snapSignal?.aborted) {
+          // The supervisor has already been asked to reap this attempt.
+          void candidate.close().catch(() => undefined);
+          snapSignal.throwIfAborted();
+        }
+        launched = candidate;
+        return candidate;
+      });
+      if (snap && snapSignal) {
+        const signal = snapSignal;
+        await startup(() => snap.verifyLaunched(context, this.config.privateDirectory, profileDirectory, signal));
+      }
       context.setDefaultTimeout(this.config.actionTimeoutMs);
       context.setDefaultNavigationTimeout(this.config.navigationTimeoutMs);
-      await context.route("**/*", (route) => this.guardRoute(route));
+      await startup(() => context.route("**/*", (route) => this.guardRoute(route)));
+      snapSignal?.throwIfAborted();
       this.context = context;
       for (const page of context.pages()) this.attachPage(page);
       context.on("page", (page) => this.attachPage(page));
@@ -1689,17 +1751,41 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
       });
       this.current = context.pages().find((page) => !page.isClosed());
       if (!this.current) {
-        this.current = await context.newPage();
-        this.attachPage(this.current);
+        const page = await startup(() => context.newPage());
+        snapSignal?.throwIfAborted();
+        this.current = page;
+        this.attachPage(page);
       }
-      this.networkGuard.endQuarantine();
-      await this.current.bringToFront();
-      this.incrementalSnapshots = await this.probeIncrementalSnapshot(this.current);
+      if (!snap) this.networkGuard.endQuarantine();
+      const current = this.current;
+      await startup(() => current.bringToFront());
+      const incrementalSnapshots = await startup(() => this.probeIncrementalSnapshot(current));
+      snapSignal?.throwIfAborted();
+      this.incrementalSnapshots = incrementalSnapshots;
+      if (snap) this.networkGuard.endQuarantine();
     } catch (error) {
       this.context = undefined;
-      await this.networkGuard.stop().catch(() => undefined);
+      if (snapSignal) {
+        this.vm2SnapCancelled.abort();
+        this.current = undefined;
+        this.pagesById.clear();
+        await this.stopVm2SnapContext(launched);
+      } else if (!snap) await this.networkGuard.stop().catch(() => undefined);
       throw normalizeBrowserDriverError(this.kind, "connect", error);
     }
+  }
+
+  private stopVm2SnapContext(context?: BrowserContext): Promise<void> {
+    if (this.vm2SnapCleanup) return this.vm2SnapCleanup;
+    // Never put the proxy behind Playwright close or a supervisor reply.
+    // A bounded local cleanup does not acknowledge that the process exited.
+    const stopProxy = this.networkGuard.stop();
+    if (this.vm2SnapLaunchRequested) this.vm2SnapChromium?.requestReap();
+    const closed = Promise.resolve().then(() => context?.close());
+    this.vm2SnapCleanup = duringVm2SnapStartup(AbortSignal.timeout(2_000), async () => {
+      await Promise.allSettled([stopProxy, closed]);
+    }).catch(() => undefined);
+    return this.vm2SnapCleanup;
   }
 
   private async probePageStability(
