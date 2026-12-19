@@ -1,3 +1,5 @@
+/// <reference types="@cloudflare/workers-types" />
+
 import { SignJWT } from "edge-browser-jose";
 import { EdgeAccountStore, pendingBrowserOnlyEnrollmentKey, type AccountStorage } from "../src/control-plane/account-store.js";
 import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
@@ -94,7 +96,8 @@ async function initialV2Exchange(origin: string, password: string, observedAt: n
 
 /** Actual verifier and lane with test-only storage/socket boundaries. */
 export async function prepareComposedViewerEdge(origin: string, password: string, taskId: string, tabId: string) {
-  const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]) as CryptoKeyPair;
+  const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+  if (!("publicKey" in pair) || !("privateKey" in pair)) throw new Error("Expected an Ed25519 fixture key pair");
   const publicKey = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey));
   const fingerprint = Array.from(hash, b => b.toString(16).padStart(2, "0")).join("");
