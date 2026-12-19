@@ -426,6 +426,7 @@ jobs:
           npm run build --workspace @vs-code-gpt/browser-worker
           node --test deploy/linux/browser-only-worker-artifact.test.mjs
           MCP_TEST_VM2_OFF_ARTIFACT_BUILD=1 node --test deploy/linux/browser-only-vm2-off-artifact.test.mjs
+          node --test deploy/linux/vm2-browser-only-off-workflow.test.mjs
 
       - name: Require the composed Linux B Worker IPC case
         if: needs.impact.outputs.browserWorker == 'true'
