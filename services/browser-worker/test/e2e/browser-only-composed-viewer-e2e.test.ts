@@ -379,18 +379,33 @@ if (!requiresSiteOpen) it("paints two distinct B screenshots from one grant and 
 
 const linuxIt = process.platform === "linux" ? it : it.skip;
 
-async function waitForChildMessage(child: ReturnType<typeof fork>, detail: () => string, startupMs = 15_000): Promise<unknown> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const [value] = await Promise.race([
-      once(child, "message"),
-      once(child, "exit").then(() => { throw new Error("Fixture B worker failed: " + detail()); }),
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error("Fixture B worker startup timed out: " + detail())), startupMs);
-      }),
-    ]);
-    return value;
-  } finally { clearTimeout(timer); }
+function waitForChildMessage(child: ReturnType<typeof fork>, detail: () => string, waitMs = 15_000,
+  matches: (message: unknown) => boolean = () => true): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.off("message", receive);
+      child.off("exit", exited);
+      child.off("error", exited);
+    };
+    const receive = (message: unknown) => {
+      if (!matches(message)) return;
+      cleanup();
+      resolve(message);
+    };
+    const exited = () => {
+      cleanup();
+      reject(new Error("Fixture B worker failed: " + detail()));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("Fixture B worker message timed out: " + detail()));
+    }, waitMs);
+    child.on("message", receive);
+    child.once("exit", exited);
+    child.once("error", exited);
+    if (child.exitCode !== null || child.signalCode !== null) exited();
+  });
 }
 
 if (!requiresSiteOpen) linuxIt("carries the durable B claim into the same IPC child that captures and serves the native Page",
@@ -416,6 +431,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
   let bridge: Awaited<ReturnType<typeof openInheritedBWireFixture>> | undefined;
   let stopServer = async () => {};
   const phaseLifetime = new AbortController();
+  let proofStage = "fixture startup";
   let primaryFailure: unknown;
   const previewDirectory = openFromChat ? process.env.MCP_TEST_NATIVE_VIEWER_PREVIEW_DIR : undefined;
   let previewPng: string | null = null;
@@ -555,7 +571,9 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       const observePhase = (tabId: string, selectionRevision: number) => phasePort.observe({
         binding: phaseBinding, tabId, selectionRevision,
       } satisfies BrowserOnlyPhaseRequest, phaseLifetime.signal);
+      proofStage = "phase before opened tab";
       expect(await observePhase(crypto.randomUUID(), 1)).toBeNull();
+      proofStage = "authenticated native opening";
       const call = async (args: unknown, authorized = true) => (await control.handle(new Request(origin + "/mcp", {
         method: "POST", headers: authorized ? { authorization: "Bearer " + bearer } : {},
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "browser_open", arguments: args } }),
@@ -578,6 +596,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       // native group snapshot. The focused extension control page is not listed.
       expect(await listNativeTabs()).toEqual({ status: "ok", tabRefs: [tab.tabId] });
       expect(await wire.probeForeignTabsTask()).toBeNull();
+      proofStage = "phase for opened tab";
       expect(await observePhase(crypto.randomUUID(), receipt.selectionRevision)).toBeNull();
       const observation = await observePhase(tab.tabId, receipt.selectionRevision);
       expect(observation?.current()).toMatchObject({
@@ -588,13 +607,17 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         const closing = await observePhase(tab.tabId, receipt.selectionRevision);
         const live = closing?.current();
         if (!closing || !live) throw new Error("Expected an open phase before closing its own tab");
-        const terminal = once(closing.ended, "abort", { signal: AbortSignal.timeout(2_000) });
-        const closeAck = waitForChildMessage(worker, () => "exact phase tab close", 4_000);
+        const terminal = once(closing.ended, "abort", { signal: AbortSignal.timeout(2_000) }).then(() => Date.now());
+        // The same child sends phase END before its fixture cleanup ACK. END
+        // must complete the phase port, not settle the independent ACK wait.
+        const closeAck = waitForChildMessage(worker, () => "exact phase tab close", 4_000, message =>
+          !!message && typeof message === "object" && "type" in message && message.type === "fixture:exact-phase-tab-closed");
+        const outcome = Promise.all([terminal, closeAck]);
         worker.send({ type: "fixture:close-exact-phase-tab" });
-        await terminal;
-        expect(Date.now()).toBeLessThan(live.expiresAtMs); // Not a known timeout or a new observation.
+        const [endedAt, ack] = await outcome;
+        expect(endedAt).toBeLessThan(live.expiresAtMs); // Not expiry or a new observation.
         expect(closing.current()).toBeNull();
-        expect(await closeAck).toEqual({ type: "fixture:exact-phase-tab-closed", ok: true });
+        expect(ack).toEqual({ type: "fixture:exact-phase-tab-closed", ok: true });
         expect(await observePhase(tab.tabId, receipt.selectionRevision)).toBeNull();
       };
     } else {
@@ -603,6 +626,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       scope = { ...approved, taskId, tabId, selectionRevision: ready.selection.selectionRevision };
       await edge.storage.put(keySelection, scope);
     }
+    proofStage = "authorized viewer";
     const automaticSelection = { selection: scope, profileId: "fixture-linux-b", keyVersion: 1,
       keyFingerprint: edge.keyFingerprint, phase: "view-only-safe" as const };
     type SelectionReader = ConstructorParameters<typeof BrowserOnlyViewerConsentAuthority>[0]["readCurrentSelection"];
@@ -848,6 +872,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     expect(await page.evaluate("document.body.dataset.paintCount")).toBe("1");
     expect(captures).toBe(4);
     expect(legacy).toBe(0);
+    proofStage = "phase terminal after exact tab close";
     await verifyPhaseEndsOnExactTabClose?.();
   } catch (error) {
     primaryFailure = error;
@@ -873,12 +898,17 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     };
     if (openFromChat) {
       const cleanupErrors: unknown[] = [];
-      for (const cleanup of [stopChild, async () => { await chrome?.close(); }, stopServer,
-        () => rm(directory, { recursive: true, force: true })]) {
-        try { await cleanup(); } catch (error) { cleanupErrors.push(error); }
+      const failedSteps: string[] = [];
+      for (const [step, cleanup] of [
+        ["exact Worker exit", stopChild], ["viewer browser close", async () => { await chrome?.close(); }],
+        ["fixture HTTPS close", stopServer], ["temporary fixture removal", () => rm(directory, { recursive: true, force: true })],
+      ] as const) {
+        try { await cleanup(); } catch (error) { cleanupErrors.push(error); failedSteps.push(step); }
       }
       if (cleanupErrors.length) throw new AggregateError(
-        primaryFailure ? [primaryFailure, ...cleanupErrors] : cleanupErrors, "Native B proof or cleanup failed",
+        primaryFailure ? [primaryFailure, ...cleanupErrors] : cleanupErrors,
+        "Native B proof or cleanup failed (proof: " + (primaryFailure ? proofStage : "passed") +
+          "; cleanup: " + failedSteps.join(", ") + ")",
       );
     } else {
       await stopChild();
