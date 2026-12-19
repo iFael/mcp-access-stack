@@ -966,6 +966,11 @@ export class BrowserRuntime implements BrowserExecutor {
     input: BrowserOpenAuthorizedSiteInput,
     context: OperationContext = {},
   ): Promise<BrowserOpenAuthorizedSiteResult> {
+    // B must use its own authenticated, one-shot site-opening authority.
+    // The managed opener's input and confirmation do not prove that scope.
+    if (this.browserOnlyPassiveTabs) {
+      throw new AppError("BROWSER_OPERATION_MODE_UNSUPPORTED", "Managed site opening is unavailable in the dedicated browser runtime.");
+    }
     const policy = this.sitePolicies.require(input.siteId);
     const task = this.taskRegistry.resolveForOpen(input.taskId, context);
     return this.withTaskLease(task.taskId, context, async () => {
