@@ -10,12 +10,19 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import {
-  browserOnlyFixtureManifestName, stageBrowserOnlyWorkerArtifact, verifyBrowserOnlyWorkerFixture,
+  browserOnlyFixtureManifestName, browserOnlyVm2OffEntrypoints,
+  stageBrowserOnlyWorkerArtifact, verifyBrowserOnlyWorkerFixture,
 } from "./stage-browser-only-worker-artifact.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const mode = "--browser-only-inherited";
 const frameType = "application/vnd.mcp.browser-frame-request-v1+json";
+const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+
+async function pinOffEntrypoints(source) {
+  return Object.fromEntries(await Promise.all(browserOnlyVm2OffEntrypoints.map(async file =>
+    [file, sha256(await readFile(join(source, file)))])));
+}
 
 async function loopbackPort() {
   const socket = createServer();
@@ -71,17 +78,30 @@ test("portable staged browser worker carries only its locked dependency closure 
     ["packages/mcp-core", "index.js", "@vs-code-gpt/shared"],
     ["services/browser-worker", "server.js", "fixture-worker"],
     ["services/browser-worker", "browser-only-inherited-server.js", "fixture-worker"],
-    ["services/mcp-gateway", "browser/browser-only-installed-worker.js", "fixture-gateway"],
+    ["packages/edge-protocol", "index.js", "@mcp-access-stack/edge-protocol"],
+    ...[
+      "browser-only-vm2-cli.js",
+      "browser/browser-only-installed-worker.js",
+      "browser/browser-only-inherited-worker-frame-source.js",
+      "browser/browser-only-worker-frame-client.js",
+      "edge/browser-only-inherited-peer.js",
+      "edge/browser-only-wss-transport.js",
+      "edge/browser-only-bootstrap.js",
+      "edge/browser-only-initial-proof-signer.js",
+      "edge-connector-cli.js", // not in the B closure
+    ].map(entry => ["services/mcp-gateway", entry, "fixture-gateway"]),
   ]) {
     await put(base + "/package.json", JSON.stringify({ name, version: "1.2.3", main: "./dist/" + entry }));
     await put(base + "/dist/" + entry, "module.exports = 1;");
   }
+  await put(browserOnlyVm2OffEntrypoints[1], "# Synthetic helper bytes, never executed in this test\n");
   const packages = {};
   for (const [location, name, dependencies, code] of [
     ["node_modules/zod", "zod", {}, "module.exports = 1;"],
     ["node_modules/playwright", "playwright", { "playwright-core": "1.0.0" }, "module.exports = require('playwright-core');"],
     ["node_modules/playwright/node_modules/playwright-core", "playwright-core", {}, "module.exports = 42;"],
     ["node_modules/@modelcontextprotocol/sdk", "@modelcontextprotocol/sdk", {}, "module.exports = 1;"],
+    ["node_modules/ws", "ws", {}, "module.exports = 3;"],
     ["node_modules/unrelated", "unrelated", {}, "throw Error('out of closure');"],
   ]) {
     packages[location] = { version: "1.0.0", dependencies,
@@ -93,7 +113,7 @@ test("portable staged browser worker carries only its locked dependency closure 
   const lock = JSON.stringify({ lockfileVersion: 3, packages });
   await put("package-lock.json", lock);
   const lockSha256 = createHash("sha256").update(lock).digest("hex");
-  const expected = { sourceCommit, workerVersion: "1.2.3", lockSha256 };
+  const expected = { sourceCommit, workerVersion: "1.2.3", lockSha256, offEntrypointSha256: await pinOffEntrypoints(checkout) };
 
   await stageBrowserOnlyWorkerArtifact(checkout, release, { includeGateway: true, sourceCommit });
   await rename(release, moved);
@@ -103,6 +123,9 @@ test("portable staged browser worker carries only its locked dependency closure 
   const local = createRequire(pathToFileURL(join(moved, "services/browser-worker/dist/server.js")));
   assert.equal(local("playwright"), 42);
   assert.equal(local("@vs-code-gpt/shared"), 1);
+  assert.equal(local("@mcp-access-stack/edge-protocol"), 1);
+  assert.equal(local("ws"), 3);
+  await assert.rejects(lstat(join(moved, "services/mcp-gateway/dist/edge-connector-cli.js")), { code: "ENOENT" });
   assert.equal((await lstat(join(moved, "node_modules/playwright"))).isSymbolicLink(), false);
   await assert.rejects(lstat(join(moved, "node_modules/unrelated")), { code: "ENOENT" });
   const core = join(moved, "node_modules/playwright/node_modules/playwright-core");
@@ -114,6 +137,20 @@ test("portable staged browser worker carries only its locked dependency closure 
   await symlink(join(scratch, "missing-target"), unexpected);
   assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false);
   await rm(unexpected);
+  const manifestPath = join(moved, browserOnlyFixtureManifestName);
+  const manifestBytes = await readFile(manifestPath);
+  for (const path of browserOnlyVm2OffEntrypoints) {
+    const original = await readFile(join(moved, path));
+    const altered = Buffer.concat([original, Buffer.from("\n# changed")]);
+    const forged = JSON.parse(manifestBytes);
+    forged.files[path] = sha256(altered);
+    await writeFile(join(moved, path), altered);
+    await writeFile(manifestPath, JSON.stringify(forged) + "\n");
+    assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false,
+      "a changed OFF entry and matching replacement hash cannot pass the trusted pin");
+    await writeFile(manifestPath, manifestBytes);
+    await writeFile(join(moved, path), original);
+  }
   await writeFile(join(core, "index.js"), "module.exports = 43;");
   assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false);
 });
@@ -141,10 +178,12 @@ test("the installed Linux Worker leaves B off and starts B only on an inherited 
   const manifestPath = join(release, browserOnlyFixtureManifestName);
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   assert.equal(manifest.kind, "browser-only-worker-ci-fixture");
+  assert.equal(manifest.vm2Runtime, "off-only-no-authority");
   assert.equal(manifest.sourceCommit, sourceCommit);
   assert.equal(manifest.workerVersion, workerPackage.version);
   const lockSha256 = createHash("sha256").update(await readFile(join(root, "package-lock.json"))).digest("hex");
-  const expected = { sourceCommit, workerVersion: workerPackage.version, lockSha256 };
+  const expected = { sourceCommit, workerVersion: workerPackage.version, lockSha256, offEntrypointSha256: await pinOffEntrypoints(root) };
+  for (const [path, hash] of Object.entries(expected.offEntrypointSha256)) assert.equal(manifest.files[path], hash);
   const wrongCommit = (sourceCommit[0] === "0" ? "1" : "0") + sourceCommit.slice(1);
   assert.equal(await verifyBrowserOnlyWorkerFixture(release, { ...expected, sourceCommit: wrongCommit }), false);
 
@@ -165,6 +204,24 @@ test("the installed Linux Worker leaves B off and starts B only on an inherited 
   const verificationAt = performance.now();
   assert.equal(await verifyBrowserOnlyWorkerFixture(release, expected), true);
   t.diagnostic("Versioned portable fixture verified in " + Math.round(performance.now() - verificationAt) + " ms");
+  // Guard the default entrypoint before it is imported: even a short-lived
+  // connection or a child that immediately exits would fail this proof.
+  const guard = join(stage, "deny-off-side-effects.mjs");
+  await writeFile(guard, [
+    'import child from "node:child_process";',
+    'import net from "node:net";',
+    'import { syncBuiltinESMExports } from "node:module";',
+    'const reject = () => { process.exitCode = 86; throw new Error("Unexpected OFF I/O"); };',
+    'for (const name of ["spawn", "spawnSync", "fork", "exec", "execSync", "execFile", "execFileSync"]) child[name] = reject;',
+    'net.Socket.prototype.connect = reject;',
+    'net.Server.prototype.listen = reject;',
+    'syncBuiltinESMExports();',
+  ].join("\n"));
+  const off = execFileSync(process.execPath, [
+    "--import", pathToFileURL(guard).href, join(release, browserOnlyVm2OffEntrypoints[0]),
+  ], { timeout: 5_000, cwd: stage, env: { HOME: stage, PATH: "/usr/bin:/bin" }, encoding: "utf8" });
+  assert.equal(off, "VM2_BROWSER_ONLY_OFF\n");
+  await assert.rejects(lstat(join(release, gateway, "dist", "edge-connector-cli.js")), { code: "ENOENT" });
   const token = randomBytes(32).toString("base64url");
   const environment = async name => ({
     PATH: process.env.PATH,

@@ -5,12 +5,32 @@ import { hashTree } from "../../tooling/release/Verify-CampaignRunnerLinux.mjs";
 
 export const browserOnlyFixtureManifestName = "browser-only-worker-fixture-manifest.json";
 const sourceCommitPattern = /^[0-9a-f]{40}(?![\s\S])/u;
-const fixturePackages = ["packages/mcp-core", "services/browser-worker", "services/mcp-gateway"];
+const fixturePackages = ["packages/mcp-core", "services/browser-worker"];
+const gateway = "services/mcp-gateway";
+const edgeProtocol = "packages/edge-protocol";
+const edgeProtocolLocation = "node_modules/@mcp-access-stack/edge-protocol";
+export const browserOnlyVm2OffEntrypoints = Object.freeze([
+  gateway + "/dist/browser-only-vm2-cli.js",
+  "deploy/linux/mcp-vm2-snap-supervisor-preflight.py",
+]);
+const gatewayRuntimeFiles = [
+  "package.json",
+  "dist/browser-only-vm2-cli.js",
+  "dist/browser/browser-only-installed-worker.js",
+  "dist/browser/browser-only-inherited-worker-frame-source.js",
+  "dist/browser/browser-only-worker-frame-client.js",
+  "dist/edge/browser-only-inherited-peer.js",
+  "dist/edge/browser-only-wss-transport.js",
+  "dist/edge/browser-only-bootstrap.js",
+  "dist/edge/browser-only-initial-proof-signer.js",
+].map(path => gateway + "/" + path);
 const requiredEntrypoints = [
   "packages/mcp-core/dist/index.js",
   "services/browser-worker/dist/server.js",
   "services/browser-worker/dist/browser-only-inherited-server.js",
-  "services/mcp-gateway/dist/browser/browser-only-installed-worker.js",
+  edgeProtocolLocation + "/dist/index.js",
+  ...gatewayRuntimeFiles,
+  browserOnlyVm2OffEntrypoints[1],
 ];
 
 async function readOwnedFile(release, relative) {
@@ -87,6 +107,7 @@ function dependencyClosure(lockBytes) {
     }
   }
   for (const name of dependencyRoots) add("", name);
+  add(gateway, "ws");
   return new Map([...included].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
 }
 
@@ -110,7 +131,8 @@ async function readFixtureManifest(release, sourceCommit) {
   for (const { path } of inventory) {
     if (path.split("/").some(part => browserPayload.test(part))) throw new Error("Browser payload in staged fixture");
     if (path === "package-lock.json" || fixturePackages.some(pkg => isBuilt(path, pkg)) ||
-        isBuilt(path, sharedLocation)) continue;
+        isBuilt(path, sharedLocation) || isBuilt(path, edgeProtocolLocation) ||
+        gatewayRuntimeFiles.includes(path) || path === browserOnlyVm2OffEntrypoints[1]) continue;
     if (!dependencyLocations.some(pkg => path.startsWith(pkg + "/") &&
         !path.slice(pkg.length + 1).startsWith("node_modules/"))) throw new Error("Unexpected file outside fixture closure");
   }
@@ -126,8 +148,8 @@ async function readFixtureManifest(release, sourceCommit) {
   }
   const { version: workerVersion } = JSON.parse(await readOwnedFile(release, "services/browser-worker/package.json"));
   if (typeof workerVersion !== "string" || !workerVersion.length) throw new Error("Missing fixture worker version");
-  return { schemaVersion: 2, kind: "browser-only-worker-ci-fixture", sourceCommit, workerVersion,
-    lockSha256: digest(lockBytes), dependencies: Object.fromEntries(deps), files };
+  return { schemaVersion: 3, kind: "browser-only-worker-ci-fixture", sourceCommit, workerVersion,
+    vm2Runtime: "off-only-no-authority", lockSha256: digest(lockBytes), dependencies: Object.fromEntries(deps), files };
 }
 
 function entriesOf(files, prefix) {
@@ -136,13 +158,19 @@ function entriesOf(files, prefix) {
 }
 
 /** CI preparation only, not an installer, signature or runtime proof.
- * The caller pins the source and npm lock; every portable file is inventoried. */
-export async function verifyBrowserOnlyWorkerFixture(release, { sourceCommit, workerVersion, lockSha256 }) {
+ * The caller pins the source, npm lock and OFF entries against an independent
+ * trusted build; every portable file is inventoried. */
+export async function verifyBrowserOnlyWorkerFixture(release, { sourceCommit, workerVersion, lockSha256, offEntrypointSha256 }) {
   try {
     release = await realpath(release);
     const manifest = JSON.parse(await readOwnedFile(release, browserOnlyFixtureManifestName));
     if (!/^[0-9a-f]{64}$/u.test(lockSha256) || manifest?.sourceCommit !== sourceCommit ||
         manifest.workerVersion !== workerVersion || manifest.lockSha256 !== lockSha256) return false;
+    // An edited manifest cannot rebind either OFF entrypoint to modified bytes.
+    for (const path of browserOnlyVm2OffEntrypoints) {
+      const expected = offEntrypointSha256?.[path];
+      if (!/^[0-9a-f]{64}$/u.test(expected) || manifest.files?.[path] !== expected) return false;
+    }
     // Deny missing/tampered launchers before re-hashing the installed closure.
     for (const path of requiredEntrypoints) {
       if (digest(await readOwnedFile(release, path)) !== manifest.files?.[path]) return false;
@@ -180,6 +208,12 @@ async function copyBuiltPackage(root, release, relative, destination = relative)
   await cp(join(source, "dist"), join(staged, "dist"), { recursive: true });
 }
 
+async function copyOwnedArtifactFile(root, release, file) {
+  const destination = join(release, file);
+  await mkdir(dirname(destination), { recursive: true });
+  await writeFile(destination, await readOwnedFile(root, file), { flag: "wx", mode: 0o644 });
+}
+
 async function linkDependency(release, dependency, source) {
   const destination = join(release, "node_modules", dependency);
   await mkdir(dirname(destination), { recursive: true });
@@ -195,7 +229,7 @@ export async function stageBrowserOnlyWorkerArtifact(root, release, { includeGat
   root = await realpath(root);
   const shared = "packages/mcp-core";
   await copyBuiltPackage(root, release, "services/browser-worker");
-  if (includeGateway) await copyBuiltPackage(root, release, "services/mcp-gateway");
+  if (includeGateway && sourceCommit === undefined) await copyBuiltPackage(root, release, gateway);
   await copyBuiltPackage(root, release, shared);
   if (sourceCommit === undefined) {
     // Only the synthetic native-group E2E uses the already-installed Playwright
@@ -207,6 +241,12 @@ export async function stageBrowserOnlyWorkerArtifact(root, release, { includeGat
   const lockBytes = await readOwnedFile(root, "package-lock.json");
   await writeFile(join(release, "package-lock.json"), lockBytes, { flag: "wx" });
   await copyBuiltPackage(root, release, shared, sharedLocation);
+  await copyBuiltPackage(root, release, edgeProtocol, edgeProtocolLocation);
+  // Exact compiled B closure, not the unrelated legacy Gateway binaries or
+  // any per-host enrollment/state. The OS supplies Python, D-Bus and Snap.
+  for (const file of [...gatewayRuntimeFiles, browserOnlyVm2OffEntrypoints[1]]) {
+    await copyOwnedArtifactFile(root, release, file);
+  }
   for (const [location, record] of dependencyClosure(lockBytes)) await materializeDependency(root, release, location, record);
   const manifest = await readFixtureManifest(release, sourceCommit);
   await writeFile(join(release, browserOnlyFixtureManifestName), JSON.stringify(manifest) + "\n", { flag: "wx" });

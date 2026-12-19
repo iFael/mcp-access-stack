@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
-import { chromium, type BrowserContext } from "playwright";
+import { chromium, type BrowserContext, type Page } from "playwright";
 import { BrowserNetworkGuardProxy } from "../../drivers/direct/browser-network-guard-proxy.js";
 import { loadBrowserWorkerConfig } from "../../config/browser-worker-config.js";
 import type { Vm2ProfileSlotInspection } from "../../services/vm2-profile-slot.js";
@@ -94,7 +94,7 @@ describe("VM2 Snap Chromium provider", () => {
   it("requires the sandbox diagnostic in the same context even after the OS receipt passes", async () => {
     const slot = await profileFixture();
     const diagnostic = {
-      goto: jest.fn(async () => null), url: jest.fn(() => "chrome://sandbox/"),
+      goto: jest.fn<Page["goto"]>(async () => null), url: jest.fn(() => "chrome://sandbox/"),
       locator: jest.fn(() => ({ textContent: async () => "You are NOT adequately sandboxed." })), isClosed: jest.fn(() => false), close: jest.fn(async () => {}),
     };
     const route = jest.fn(async () => {});

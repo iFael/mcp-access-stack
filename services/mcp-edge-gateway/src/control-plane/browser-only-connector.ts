@@ -737,6 +737,7 @@ export class BrowserOnlyConnectorLane {
       const packet = readBrowserOnlyFrameWire(message);
       if (!packet || (packet.type !== "reply" && packet.type !== "ended") || packet.grantId !== native.grant.grantId) return;
       if (packet.type === "ended") { pending.stop(); return; }
+      if (packet.type !== "reply") return;
       const capture = native.capture;
       if (!capture || packet.requestId !== capture.requestId) return;
       delete native.capture;

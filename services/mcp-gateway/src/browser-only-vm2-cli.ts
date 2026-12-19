@@ -5,7 +5,7 @@ import {
   checkBrowserOnlyVm2InstalledSlotOff, type launchBrowserOnlyInstalledWorker,
 } from "./browser/browser-only-installed-worker.js";
 import { prepareBrowserOnlyChallengeRequest, type BrowserOnlySignerBinding } from "./edge/browser-only-initial-proof-signer.js";
-import { connectBrowserOnlyVm2Wss } from "./edge/browser-only-wss-transport.js";
+import { connectBrowserOnlyVm2Wss, type BrowserOnlyEarlyMessageDrain } from "./edge/browser-only-wss-transport.js";
 import {
   serveBrowserOnlyInheritedPeer, type BrowserOnlyInheritedPeerContext,
 } from "./edge/browser-only-inherited-peer.js";
@@ -25,16 +25,20 @@ type Composition = Readonly<{
   openInstalledWorker(scope: BrowserOnlyInheritedPeerContext["binding"], signal: AbortSignal): Promise<InstalledWorker | null>;
   site: BrowserOnlyInheritedPeerContext["site"];
 }>;
-type Connect = (enrollment: Enrollment, signal: AbortSignal) => Promise<WebSocket | null>;
+type Connect = (enrollment: Enrollment, signal: AbortSignal) => Promise<Readonly<{
+  socket: WebSocket; drainEarly: BrowserOnlyEarlyMessageDrain;
+}> | null>;
 type Result = "off" | "blocked" | "closed";
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/u;
 const INGRESS_TOKEN = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048](?![\s\S])/u;
 
 const connectEnrolled: Connect = async (enrollment, signal) => {
   const result = await connectBrowserOnlyVm2Wss(enrollment.binding, enrollment.key, {
-    protectedIngress: enrollment.protectedIngress, signal,
+    protectedIngress: enrollment.protectedIngress, signal, preserveFirstMessages: true,
   });
-  return result.kind === "attached" ? result.socket : null;
+  if (result.kind !== "attached") return null;
+  if (!result.drainEarly) { result.socket.terminate(); return null; }
+  return { socket: result.socket, drainEarly: result.drainEarly };
 };
 
 /** Single selected B deployment lifetime. Does not reconnect, reuse the A
@@ -75,8 +79,9 @@ export async function runBrowserOnlyVm2Service(input?: Composition, connect: Con
     const peerLifetime = AbortSignal.any([active, worker.signal]);
     void worker.closed.then(retire, retire);
     const enrollment = Object.freeze({ binding, key, protectedIngress });
-    socket = await connect(enrollment, peerLifetime);
-    if (!socket || peerLifetime.aborted) return "blocked";
+    const connected = await connect(enrollment, peerLifetime);
+    socket = connected?.socket ?? null;
+    if (!connected || !socket || peerLifetime.aborted) return "blocked";
     socket.once("close", retire);
     socket.once("error", retire);
     const scopedSite: BrowserOnlyInheritedPeerContext["site"] = {
@@ -90,7 +95,8 @@ export async function runBrowserOnlyVm2Service(input?: Composition, connect: Con
       authorizeFrame: (grant, opened) => Date.now() < binding.grantExpiresAtMs &&
         site.authorizeFrame(grant, opened) === true,
     };
-    retirePeer = serveBrowserOnlyInheritedPeer(socket, { binding: scope, lifetime: peerLifetime, worker, site: scopedSite });
+    retirePeer = serveBrowserOnlyInheritedPeer(socket, { binding: scope, lifetime: peerLifetime, worker, site: scopedSite },
+      connected.drainEarly);
     if (!retirePeer) return "blocked";
     await new Promise<void>(resolve => {
       peerLifetime.addEventListener("abort", () => resolve(), { once: true });

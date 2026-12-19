@@ -1,7 +1,7 @@
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { EDGE_PROTOCOL_VERSION } from "@mcp-access-stack/edge-protocol";
-import WebSocket, { type ClientOptions } from "ws";
+import WebSocket, { type ClientOptions, type RawData } from "ws";
 import { connectBrowserOnlyVm2Once } from "./browser-only-bootstrap.js";
 import type { BrowserOnlySignerBinding } from "./browser-only-initial-proof-signer.js";
 
@@ -14,6 +14,9 @@ const ROLE = "browser-only";
 const MAX_PROOF_BYTES = 4096;
 const MAX_ISSUER_BYTES = 8192;
 const MAX_FRAME_BYTES = 65_536;
+const MAX_EARLY_MESSAGE_BYTES = 4_096;
+// Allow a simultaneous passive request plus open and its cancellation.
+const MAX_EARLY_MESSAGES = 4; // At most 16 KiB total on the candidate socket.
 const NETWORK_TIMEOUT_MS = 5_000;
 const ATTEMPT = /^bca_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const COMPACT = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![\s\S])/u;
@@ -28,6 +31,8 @@ type ProvisionalSocket = {
   readonly readyState: number;
   terminate(): void;
   on(event: "error", listener: () => void): unknown;
+  on(event: "message", listener: (raw: RawData, binary: boolean) => void): unknown;
+  off(event: "message", listener: (raw: RawData, binary: boolean) => void): unknown;
   once(event: "open" | "error" | "close", listener: () => void): unknown;
   once(event: "unexpected-response", listener: (request: ClientRequest, response: IncomingMessage) => void): unknown;
 };
@@ -48,9 +53,13 @@ type Io<S extends ProvisionalSocket> = Readonly<{
   dial(endpoint: string, options: ClientOptions): S;
 }>;
 type ProtectedIngress = Readonly<{ audience: string; token: string; lifetime: AbortSignal }>;
-type Controls = Readonly<{ now?: () => number; signal?: AbortSignal; protectedIngress?: ProtectedIngress }>;
+export type BrowserOnlyEarlyMessageDrain = (deliver: (frame: Buffer, binary: false) => void) => boolean;
+type Controls = Readonly<{
+  now?: () => number; signal?: AbortSignal; protectedIngress?: ProtectedIngress; preserveFirstMessages?: true;
+}>;
 type Options<S extends ProvisionalSocket> = Controls & { io: Io<S> };
-type Connection<S extends ProvisionalSocket> = Exclude<Outcome, { kind: "attached" }> | { kind: "attached"; socket: S };
+type Connection<S extends ProvisionalSocket> = Exclude<Outcome, { kind: "attached" }> |
+  { kind: "attached"; socket: S; drainEarly?: BrowserOnlyEarlyMessageDrain };
 
 const nativeIo: Io<WebSocket> = {
   post: (endpoint, options, proof) => new Promise((resolve, reject) => {
@@ -119,10 +128,62 @@ function terminate(socket: ProvisionalSocket): void {
   try { socket.terminate(); } catch { /* No caller can obtain this socket. */ }
 }
 
+/** Stores only native post-upgrade text on the selected B socket. Its only
+ * consumer is exposed after the outer bootstrap commits. */
+function createEarlyInbox(socket: ProvisionalSocket, signal: AbortSignal, remaining: number,
+  live: () => boolean, fail: () => void) {
+  let frames: Buffer[] = [];
+  let done = false;
+  const timeout = setTimeout(reject, remaining);
+  timeout.unref();
+  function discard() {
+    if (done) return;
+    done = true;
+    frames = [];
+    clearTimeout(timeout);
+    signal.removeEventListener("abort", reject);
+    socket.off("message", receive);
+  }
+  function reject() {
+    if (done) return;
+    discard();
+    fail();
+  }
+  function receive(raw: RawData, binary: boolean) {
+    if (done) return;
+    if (!live() || binary || !Buffer.isBuffer(raw) || raw.byteLength === 0 ||
+        raw.byteLength > MAX_EARLY_MESSAGE_BYTES || frames.length >= MAX_EARLY_MESSAGES) {
+      reject();
+      return;
+    }
+    frames.push(Buffer.from(raw));
+  }
+  socket.on("message", receive);
+  socket.once("close", discard);
+  socket.once("error", discard);
+  signal.addEventListener("abort", reject, { once: true });
+  if (!live()) reject();
+  function drain(deliver: Parameters<BrowserOnlyEarlyMessageDrain>[0]): boolean {
+    if (done) return false;
+    if (!live()) { reject(); return false; }
+    const queued = frames;
+    discard();
+    try {
+      for (const frame of queued) {
+        if (!live()) { fail(); return false; }
+        deliver(frame, false);
+      }
+    } catch { fail(); return false; }
+    if (!live()) { fail(); return false; }
+    return true;
+  }
+  return { discard, drain };
+}
+
 /** Native ws validates the upgrade and TLS before emitting open, including
  * the WS acceptance hash. Never treat an HTTP header or pre-open frame as ACK. */
 function observeUpgrade(socket: ProvisionalSocket, signal: AbortSignal | undefined, remaining: number,
-  windowOpen: () => boolean): Promise<"attached" | "denied" | "unconfirmed"> {
+  windowOpen: () => boolean, onOpen?: () => boolean): Promise<"attached" | "denied" | "unconfirmed"> {
   return new Promise(resolve => {
     let finished = false;
     const result = (kind: "attached" | "denied" | "unconfirmed") => {
@@ -137,7 +198,13 @@ function observeUpgrade(socket: ProvisionalSocket, signal: AbortSignal | undefin
     socket.on("error", () => {}); // Ignore raw handshake errors and post-close error events.
     socket.once("error", cancelled);
     socket.once("close", cancelled);
-    socket.once("open", () => result(windowOpen() && socket.readyState === WebSocket.OPEN ? "attached" : "unconfirmed"));
+    socket.once("open", () => {
+      if (finished) return;
+      try {
+        const usable = windowOpen() && socket.readyState === WebSocket.OPEN && (onOpen?.() ?? true);
+        result(usable ? "attached" : "unconfirmed");
+      } catch { result("unconfirmed"); }
+    });
     socket.once("unexpected-response", (request, response) => {
       const kind = response.statusCode === 403 && windowOpen() ? "denied" : "unconfirmed";
       result(kind);
@@ -152,7 +219,7 @@ function observeUpgrade(socket: ProvisionalSocket, signal: AbortSignal | undefin
 /** One isolated exchange over the fixed enrolled address. The injected I/O
  * seam is local, not a wire caller or an alternative to verifying the proof. */
 export async function withBrowserOnlyWssTransport<S extends ProvisionalSocket>(
-  audience: string, run: Attempt, { io, now = Date.now, signal: upstream, protectedIngress }: Options<S>,
+  audience: string, run: Attempt, { io, now = Date.now, signal: upstream, protectedIngress, preserveFirstMessages }: Options<S>,
 ): Promise<Connection<S>> {
   // Only the trusted runtime can provide this immutable per-endpoint input.
   // Neither the legacy bearer nor a signed possession request substitutes it.
@@ -162,6 +229,7 @@ export async function withBrowserOnlyWssTransport<S extends ProvisionalSocket>(
   const signal = AbortSignal.any([protectedIngress.lifetime, ...(upstream ? [upstream] : [])]);
   let pending: S | undefined;
   let upgradeAgent: HttpsAgent | undefined;
+  let inbox: ReturnType<typeof createEarlyInbox> | undefined;
   let handoff = false;
   let observedOpen = false;
   let ended = false;
@@ -243,12 +311,22 @@ export async function withBrowserOnlyWssTransport<S extends ProvisionalSocket>(
         const candidate = io.dial(wss.href, {
           headers: { [ROLE_HEADER]: ROLE, [ATTEMPT_HEADER]: offeredAttempt, [PROOF_HEADER]: input.proof, [INGRESS_HEADER]: ingress },
           agent: upgradeAgent, rejectUnauthorized: true, followRedirects: false, perMessageDeflate: false,
-          handshakeTimeout: remaining, maxPayload: MAX_FRAME_BYTES,
+          handshakeTimeout: remaining, maxPayload: preserveFirstMessages ? MAX_EARLY_MESSAGE_BYTES : MAX_FRAME_BYTES,
         });
         pending = candidate;
         candidate.once("close", releaseUpgradeAgent);
-        const result = await observeUpgrade(candidate, signal, remaining, windowOpen);
-        if (result === "attached" && !ended && pending === candidate) {
+        const result = await observeUpgrade(candidate, signal, remaining, windowOpen, preserveFirstMessages ? () => {
+          const live = () => pending === candidate && candidate.readyState === WebSocket.OPEN && windowOpen();
+          if (ended || !live()) return false;
+          inbox = createEarlyInbox(candidate, signal, Math.max(0, upgradeDeadlineAtMs - lastReading), live, () => {
+            if (pending !== candidate) return;
+            pending = undefined;
+            terminate(candidate);
+          });
+          return live();
+        } : undefined);
+        if (result === "attached" && !ended && pending === candidate &&
+            (!preserveFirstMessages || candidate.readyState === WebSocket.OPEN)) {
           observedOpen = true;
           return "attached";
         }
@@ -262,7 +340,9 @@ export async function withBrowserOnlyWssTransport<S extends ProvisionalSocket>(
       return { kind: "unconfirmed", phase: "attach" };
     }
     const attached = pending;
-    const retire = () => terminate(attached);
+    const retire = () => {
+      if (!preserveFirstMessages || pending === attached) terminate(attached);
+    };
     attached.once("close", () => signal.removeEventListener("abort", retire));
     signal.addEventListener("abort", retire, { once: true });
     if (!windowOpen()) {
@@ -270,12 +350,13 @@ export async function withBrowserOnlyWssTransport<S extends ProvisionalSocket>(
       return { kind: "unconfirmed", phase: "attach" };
     }
     handoff = true;
-    return { kind: "attached", socket: attached };
+    return { kind: "attached", socket: attached, ...(inbox ? { drainEarly: inbox.drain } : {}) };
   } catch {
     // No proof/header/body/URL or transport error text leaves the adapter.
     return phase ? { kind: "unconfirmed", phase } : { kind: "denied" };
   } finally {
     ended = true;
+    if (!handoff) inbox?.discard();
     if (pending && !handoff) {
       const closing = pending;
       pending = undefined;

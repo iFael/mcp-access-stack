@@ -5,6 +5,7 @@ import {
   type BrowserOnlyInheritedGrant, type BrowserOnlyOpenAck, type BrowserOnlyOpenCommand,
 } from "@vs-code-gpt/shared";
 import type { launchBrowserOnlyInstalledWorker } from "../browser/browser-only-installed-worker.js";
+import type { BrowserOnlyEarlyMessageDrain } from "./browser-only-wss-transport.js";
 
 type Worker = Pick<NonNullable<Awaited<ReturnType<typeof launchBrowserOnlyInstalledWorker>>>, "read" | "signal">;
 type Opened = Readonly<{ command: BrowserOnlyOpenCommand; ack: BrowserOnlyOpenAck }>;
@@ -46,7 +47,8 @@ function readOpenEnvelope(text: string): { type: "open-site"; command: BrowserOn
 
 /** Mount only on the outbound socket returned by the successful admitted B
  * bootstrap. This function does not connect, discover a Worker or grant access. */
-export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: BrowserOnlyInheritedPeerContext): (() => void) | null {
+export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: BrowserOnlyInheritedPeerContext,
+  drainEarly?: BrowserOnlyEarlyMessageDrain): (() => void) | null {
   if (!context || serving.has(socket) || socket.readyState !== WebSocket.OPEN || context.lifetime.aborted ||
       context.worker.signal.aborted || typeof context.worker.read !== "function" ||
       typeof context.site?.authorizeOpen !== "function" || typeof context.site.authorizeFrame !== "function" ||
@@ -208,6 +210,8 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
   socket.once("error", stop);
   lifetime.addEventListener("abort", stop, { once: true });
   worker.signal.addEventListener("abort", stop, { once: true });
-  if (!live()) { stop(); return null; }
+  // No await between listener registration and transport relinquishing the
+  // inbox. This callback feeds only this peer, never EventEmitter replay.
+  if (!live() || (drainEarly && !drainEarly(receive))) { stop(); return null; }
   return stop;
 }

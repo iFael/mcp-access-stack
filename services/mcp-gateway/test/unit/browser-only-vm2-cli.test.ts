@@ -69,7 +69,7 @@ it("wires the real B peer on the selected socket and retires the exact task at s
     const client = new WebSocket("ws://127.0.0.1:" + address.port);
     client.on("newListener", event => { if (event === "message") mounted.resolve(); });
     await once(client, "open", { signal: AbortSignal.timeout(3_000) });
-    return client;
+    return { socket: client, drainEarly: () => true };
   });
   const result = runBrowserOnlyVm2Service(f.input, connect);
   try {
