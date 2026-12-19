@@ -1408,7 +1408,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   override webSocketMessage(webSocket: WebSocket, message: string | ArrayBuffer): void {
     const browserOnlyLane = this.#browserOnlyLane;
     if (browserOnlyLane?.ownsSocket(webSocket)) {
-      this.ctx.waitUntil(browserOnlyLane.receiveBrowserTabs(webSocket, message));
+      this.ctx.waitUntil(browserOnlyLane.receiveBrowserOnlyMessage(webSocket, message));
       return;
     }
     if (typeof message !== "string") {

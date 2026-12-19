@@ -1,5 +1,5 @@
 import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
-import type { BrowserOnlyOpenAck } from "../../../../packages/mcp-core/src/browser-only-site-open.js";
+import { readBrowserOnlyOpenAck, type BrowserOnlyOpenAck } from "../../../../packages/mcp-core/src/browser-only-site-open.js";
 import { browserOnlyConnectorUnavailable, classifyConnectorIngress, jsonResponse } from "../protocol.js";
 import type { AccountStorage } from "./account-store.js";
 import { createBrowserOnlyViewerWireResponse } from "./browser-only-viewer-wire-response.js";
@@ -121,7 +121,7 @@ type BrowserOnlyOpenPorts = Readonly<{
   readAuthorization(tx: Pick<AccountStorage, "get">, siteId: string): Promise<BrowserOnlyOpenAuthorization | null>;
   // This adapter only transports the already-claimed operation on the matching
   // socket. It must not dispatch after an abort or retry unknown results.
-  dispatch(socket: WebSocket, command: BrowserOnlyOpenCommand, signal: AbortSignal): Promise<BrowserOnlyOpenReply | null>;
+  dispatch?(socket: WebSocket, command: BrowserOnlyOpenCommand, signal: AbortSignal): Promise<BrowserOnlyOpenReply | null>;
   abandon?(socket: WebSocket, operationId: string): void;
 }>;
 export type BrowserOnlyOpenReceipt = BrowserOnlyOpenCommand &
@@ -129,7 +129,18 @@ export type BrowserOnlyOpenReceipt = BrowserOnlyOpenCommand &
 
 type BrowserOnlyOpenResult = Readonly<{ receipt: BrowserOnlyOpenReceipt; tab: BrowserOnlyOpenAck["tab"] }>;
 
+type PendingBrowserOnlyOpen = {
+  lease: BrowserOnlyLease;
+  operationId: string;
+  signal: AbortSignal;
+  check(tx: AccountStorage): Promise<boolean>;
+  stop(): void;
+  resolveNative?(reply: BrowserOnlyOpenReply | null): void;
+};
+
 const OPEN_MAX_MS = 10_000;
+const MAX_OPEN_REPLY_BYTES = 16_384;
+const wireEncoder = new TextEncoder();
 const SITE_ID = /^[a-z0-9][a-z0-9-]{0,63}(?![\s\S])/u;
 const openOperationKey = (id: string) => "browser-only:open-operation:v1:" + id;
 const openLeaseKey = (attemptId: string) => "browser-only:open-attempt:v1:" + attemptId;
@@ -151,7 +162,7 @@ export class BrowserOnlyConnectorLane {
   #tail: Promise<unknown> = Promise.resolve();
   #lease: BrowserOnlyLease | undefined;
   #pendingTabs: PendingBrowserOnlyTabs | undefined;
-  #pendingOpen: { lease: BrowserOnlyLease; check(tx: AccountStorage): Promise<boolean>; stop(): void } | undefined;
+  #pendingOpen: PendingBrowserOnlyOpen | undefined;
   #pendingViewerFrame: PendingBrowserOnlyViewerFrame | undefined;
   // Remain fail-closed across wall clock setbacks within this instance.
   #lastSample = 0;
@@ -379,17 +390,34 @@ export class BrowserOnlyConnectorLane {
       });
       if (!accepted || !authorized || !live()) return null;
       const command = authorized;
-      this.#pendingOpen = { lease, stop: () => lifecycle.abort(), async check(tx) {
-        const a = await ports.readAuthorization(tx, siteId);
-        return a?.subject === subject && a.ownerUserId === command.ownerUserId && a.sessionId === command.sessionId &&
-          a.taskId === command.taskId && a.policyRevision === command.policyRevision;
-      } };
-      // Start transport under the same lane lock as the claim. The adapter
-      // sends synchronously before waiting for the peer, outside this queue.
+      const native = ports.dispatch === undefined ? Promise.withResolvers<BrowserOnlyOpenReply | null>() : undefined;
+      const pending: PendingBrowserOnlyOpen = {
+        lease, operationId, signal: combined, stop: () => lifecycle.abort(),
+        ...(native ? { resolveNative: native.resolve } : {}),
+        async check(tx) {
+          const a = await ports.readAuthorization(tx, siteId);
+          return a?.subject === subject && a.ownerUserId === command.ownerUserId && a.sessionId === command.sessionId &&
+            a.taskId === command.taskId && a.policyRevision === command.policyRevision;
+        },
+      };
+      this.#pendingOpen = pending;
+      // Send under the same lane lock as the durable claim. Enqueuing a send
+      // does not prove delivery, and a failed or uncertain send is never retried.
       let reply: Promise<BrowserOnlyOpenReply | null>;
-      try { reply = ports.dispatch(lease.socket, command, combined); }
-      catch { reply = Promise.resolve(null); }
-      return { command, reply };
+      try {
+        if (native) {
+          reply = native.promise;
+          combined.addEventListener("abort", () => native.resolve(null), { once: true });
+          if (live()) lease.socket.send(JSON.stringify({ type: "open-site", command }));
+          else native.resolve(null);
+        } else {
+          reply = ports.dispatch?.(lease.socket, command, combined) ?? Promise.resolve(null);
+        }
+      } catch {
+        native?.resolve(null);
+        reply = Promise.resolve(null);
+      }
+      return { command, reply, pending };
     });
     if (!started) return null;
 
@@ -424,11 +452,16 @@ export class BrowserOnlyConnectorLane {
       });
     } finally {
       if (!succeeded) {
-        try { ports.abandon?.(lease.socket, operationId); } catch { /* Closed transport, never retry. */ }
+        try {
+          if (ports.abandon) ports.abandon(lease.socket, operationId);
+          else if (started.pending.resolveNative && this.#lease === lease && lease.socket.readyState === 1) {
+            lease.socket.send(JSON.stringify({ type: "open-cancel", operationId }));
+          }
+        } catch { /* Closed transport, never retry. */ }
       }
       clearTimeout(timer);
       lifecycle.abort();
-      if (this.#pendingOpen?.lease === lease) this.#pendingOpen = undefined;
+      if (this.#pendingOpen === started.pending) this.#pendingOpen = undefined;
     }
   }
 
@@ -593,6 +626,34 @@ export class BrowserOnlyConnectorLane {
 
   ownsSocket(socket: WebSocket): boolean {
     return this.#lease?.socket === socket;
+  }
+
+  /** The sender identity comes from the selected connection, never the frame.
+   * Unknown view events remain inert; this lane does not yet transport them. */
+  async receiveBrowserOnlyMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (!this.ownsSocket(socket)) return;
+    if (typeof message === "string" && message.length <= MAX_OPEN_REPLY_BYTES &&
+        wireEncoder.encode(message).byteLength <= MAX_OPEN_REPLY_BYTES) {
+      let value: unknown;
+      try { value = JSON.parse(message); } catch { /* Existing tabs failure handling below. */ }
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        const envelope = value as Record<string, unknown>;
+        if (envelope.type === "open-result") {
+          const pending = this.#pendingOpen;
+          if (!pending?.resolveNative || pending.lease.socket !== socket || pending.lease !== this.#lease ||
+              socket.readyState !== 1 || pending.signal.aborted || Object.keys(envelope).length !== 3 ||
+              envelope.operationId !== pending.operationId) return;
+          if (envelope.result === null) pending.resolveNative(null);
+          else {
+            const ack = readBrowserOnlyOpenAck(envelope.result);
+            if (ack?.operationId === pending.operationId) pending.resolveNative({ ...ack, socket });
+          }
+          return;
+        }
+        if (envelope.type === "reply" || envelope.type === "ended") return;
+      }
+    }
+    await this.receiveBrowserTabs(socket, message);
   }
 
   async receiveBrowserTabs(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {

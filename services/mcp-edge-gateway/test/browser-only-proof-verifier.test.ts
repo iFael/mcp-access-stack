@@ -739,6 +739,54 @@ describe("private browser-only tab replies on the bound Durable Object socket", 
     } finally { jest.useRealTimers(); }
   });
 
+  it("accepts an open acknowledgement only for a durable claim on the exact B socket", async () => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const f = await tabsFixture();
+      const op = "86000000-0000-4000-8000-000000000021";
+      const tabId = "86000000-0000-4000-8000-000000000022";
+      const taskId = "task-86000000-0000-4000-8000-000000000023";
+      const siteId = "fixture-report";
+      const other = "86000000-0000-4000-8000-000000000024";
+      const tab = { tabId, taskId, purpose: siteId, ownership: "mcp", lifecycle: "task-scoped",
+        reusable: false, sticky: true, protected: true, createdAt: new Date().toISOString(),
+        lastUsedAt: new Date().toISOString() };
+      const reply = (operationId: string, result: unknown = { operationId, tabId, selectionRevision: 4, tab }) =>
+        JSON.stringify({ type: "open-result", operationId, result });
+      const tabs = await f.launch();
+      await f.receive(reply(op));
+      await f.receive(JSON.stringify({ type: "ended", grantId: op }));
+      await f.receive(tabs.reply());
+      await expect(tabs.response).resolves.toEqual({ status: "ok", tabRefs: ["tab_fixture"] });
+      expect(await f.lane.readBrowserOnlyOpenedSite(f.storage)).toBeNull();
+      const sent = Promise.withResolvers<string>();
+      f.auxiliary.send.mockImplementationOnce(frame => { sent.resolve(frame); });
+      const opening = f.lane.requestBrowserOnlyOpen(op, siteId, new AbortController().signal, {
+        principal: { ownerScope: "owner", userId: f.actor.ownerUserId, subject: f.actor.subject, scopes: ["mcp:tools"] },
+        readAuthorization: async (tx, site) => site === siteId && await f.authority.checkSession(tx, f.actor)
+          ? { ownerUserId: f.actor.ownerUserId, subject: f.actor.subject, taskId, policyRevision: 1,
+              sessionId: "86000000-0000-4000-8000-000000000025" } : null,
+      });
+      const packet = await Promise.race([sent.promise, opening.then(() => { throw new Error("No native B opener"); })]);
+      expect(JSON.parse(packet)).toMatchObject({ type: "open-site", command: { operationId: op, taskId, siteId } });
+      expect(await f.lane.readBrowserOnlyOpenedSite(f.storage)).toBeNull();
+      await f.receive(reply(other));
+      await f.receive(reply(op, { operationId: op, tabId, selectionRevision: 4, tab: { ...tab, ownership: "user" } }));
+      expect(await f.lane.readBrowserOnlyOpenedSite(f.storage)).toBeNull();
+      const auxiliary = f.auxiliary as unknown as WebSocket;
+      await f.lane.receiveBrowserOnlyMessage(f.primary as unknown as WebSocket, reply(op));
+      expect(f.lane.ownsSocket(auxiliary)).toBe(true);
+      expect(await f.lane.readBrowserOnlyOpenedSite(f.storage)).toBeNull();
+      await f.receive(reply(op));
+      await expect(opening).resolves.toMatchObject({ receipt: { operationId: op, tabId, taskId, siteId } });
+      await f.receive(reply(op));
+      expect(await f.lane.readBrowserOnlyOpenedSite(f.storage)).toMatchObject({ operationId: op, tabId });
+      expect(f.primary.send).not.toHaveBeenCalled();
+      expect(f.primary.close).not.toHaveBeenCalled();
+      expect(f.auxiliary.send).toHaveBeenCalledTimes(2);
+    } finally { jest.useRealTimers(); }
+  });
+
   it("terminates a pending B open on same-lease session revocation before the renderer effect", async () => {
     jest.useFakeTimers({ now: observedAt });
     try {

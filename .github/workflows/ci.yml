@@ -784,6 +784,90 @@ jobs:
           bash -n deploy/linux/Install-McpV3CredentialQualificationBootstrap.sh
           bash -n deploy/linux/Install-McpV3OracleAdminPolicy.sh
 
+  pr-vm2-snap-scope-supervisor:
+    needs: impact
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      needs.impact.result == 'success' &&
+      needs.impact.outputs.linuxRuntime == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Test the offline scope supervisor contract
+        shell: bash
+        run: /usr/bin/python3 -I -B deploy/linux/mcp-vm2-snap-supervisor-preflight.test.py
+
+      - name: Require a real systemd scope-control proof (no Chromium)
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD_SHA"
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+          . /etc/os-release
+          test "$ID" = "ubuntu"
+          test "$VERSION_ID" = "24.04"
+          test "$(uname -m)" = "x86_64"
+          uid="$(id -u)"
+          test "$uid" -gt 0
+          test "$(stat -fc %T /sys/fs/cgroup)" = "cgroup2fs"
+          test -r /sys/fs/cgroup/cgroup.controllers
+          test "$(systemctl --version | awk 'NR == 1 {print $2}')" -ge 253
+
+          # Distribution packages on this disposable GitHub-hosted runner only.
+          if ! /usr/bin/python3 -I -B -c 'from dbus.types import UnixFd' ||
+             ! dpkg-query -W -f='${Status}' dbus-user-session 2>/dev/null | grep -qx 'install ok installed'; then
+            sudo -n /usr/bin/apt-get update -q
+            sudo -n /usr/bin/apt-get install -qy --no-install-recommends python3-dbus dbus-user-session
+          fi
+          /usr/bin/python3 -I -B - <<'PY'
+          import os
+          from dbus.types import UnixFd
+
+          fd = os.pidfd_open(os.getpid())
+          try:
+              os.close(UnixFd(fd).take())
+          finally:
+              os.close(fd)
+          PY
+
+          # Use only the existing UID. Do not enable lingering, start a
+          # login session, or change any runner security policy.
+          manager="user@$uid.service"
+          started=0
+          cleanup() {
+            if [[ "$started" = 1 ]]; then
+              sudo -n /usr/bin/systemctl stop "$manager"
+            fi
+          }
+          trap cleanup EXIT
+          if ! systemctl is-active --quiet "$manager"; then
+            started=1
+            sudo -n /usr/bin/systemctl start "$manager"
+          fi
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for _ in {1..50}; do
+            [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/bus"
+          systemctl --user show --property=Version --value
+          report="$(/usr/bin/python3 -I -B deploy/linux/mcp-vm2-snap-supervisor-preflight.py --probe-isolated-user-manager)"
+          printf '%s\n' "$report"
+          test "$report" = 'VM2_SCOPE_PREFLIGHT_PASS: disposable_scopes_only_no_chromium'
+          printf 'Verified real systemd scope proof at PR head %s\n' "$EXPECTED_HEAD_SHA"
+
   pr-runtime-assurance-core:
     needs: impact
     if: >-
@@ -851,6 +935,7 @@ jobs:
       - pr-workspace-agent
       - pr-runtime-assurance
       - pr-linux-runtime
+      - pr-vm2-snap-scope-supervisor
       - campaign-runner-linux-artifact
     if: ${{ always() }}
     runs-on: ubuntu-slim
@@ -876,6 +961,7 @@ jobs:
           WORKSPACE_AGENT_RESULT: ${{ needs.pr-workspace-agent.result }}
           RUNTIME_ASSURANCE_RESULT: ${{ needs.pr-runtime-assurance.result }}
           LINUX_RUNTIME_RESULT: ${{ needs.pr-linux-runtime.result }}
+          VM2_SCOPE_SUPERVISOR_RESULT: ${{ needs.pr-vm2-snap-scope-supervisor.result }}
         run: |
           set -euo pipefail
           test "$IMPACT_RESULT" = "success"
@@ -895,6 +981,11 @@ jobs:
             test "$CAMPAIGN_ARTIFACT_RESULT" = "success"
           else
             test "$CAMPAIGN_ARTIFACT_RESULT" = "skipped"
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" && "$LINUX_RUNTIME_IMPACT" == "true" ]]; then
+            test "$VM2_SCOPE_SUPERVISOR_RESULT" = "success"
+          else
+            test "$VM2_SCOPE_SUPERVISOR_RESULT" = "skipped"
           fi
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             test "$EDGE_BRIDGE_LINUX_RESULT" = "success"
