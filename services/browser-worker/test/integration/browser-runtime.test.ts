@@ -54,6 +54,7 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     scope?: string;
     taskId?: string;
     frameCapture?: (signal: AbortSignal) => Promise<{ data: string; width: number; height: number } | null>;
+    nativeGroup?: { ended: AbortSignal; member(remoteTabId: string): AbortSignal | null; viewTabId?: string };
   } = {}) {
     const directory = await makeTemporaryDirectory();
     const config = makeConfig(directory);
@@ -88,6 +89,11 @@ describe("BrowserRuntime passive VM2 tabs", () => {
       createdAt: now, lastUsedAt: now,
       url: "https://fixture-private.example.test/path", title: "fixture private title",
     }]);
+    if (options.nativeGroup && tabs[0] && tasks[0]) {
+      const neighbor = "12000000-2000-4000-8000-000000000025";
+      tasks[0].tabIds.push(neighbor);
+      tabs.push({ ...tabs[0], tabId: neighbor, remoteTabId: "fixture-page-neighbor", remoteIndex: 4 });
+    }
     const bindings = tabs.map(({ tabId, sessionId, driver, remoteTabId, remoteIndex, url, title }) => ({
       tabId, sessionId, driver, remoteTabId, remoteIndex, url, title,
     }));
@@ -104,7 +110,8 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     const frameReader = frameDriver && jest.spyOn(frameDriver, "createBrowserOnlyJpegReader")
       .mockReturnValue({ isCurrent: () => true, read: options.frameCapture! });
     const runtime = await BrowserRuntime.create(config, () => frameDriver ?? fake,
-      options.bound === false ? {} : { browserOnlyPassiveTabs: binding });
+      options.bound === false ? {} : { browserOnlyPassiveTabs: binding,
+        ...(options.nativeGroup ? { browserOnlyNativeGroup: options.nativeGroup } : {}) });
     if (options.state === undefined || options.state === "active") {
       // Recovery suspends all restorable tasks, including interrupted
       // finalization. Simulate explicit owner activation via the existing
@@ -493,8 +500,9 @@ describe("BrowserRuntime passive VM2 tabs", () => {
 
   const syntheticJpeg: BrowserOnlyJpeg = Object.freeze({ data: "/9j/2Q==", width: 1, height: 1 });
   async function frameFixture(capture: (signal: AbortSignal) => Promise<typeof syntheticJpeg | null>, suspended = false,
-    beforeDelivery?: () => Promise<void>) {
-    const f = await prepare({ frameCapture: capture, ...(suspended ? { state: "suspended" } : {}) });
+    beforeDelivery?: () => Promise<void>, nativeGroup?: NonNullable<Parameters<typeof prepare>[0]>["nativeGroup"]) {
+    const f = await prepare({ frameCapture: capture, ...(suspended ? { state: "suspended" } : {}),
+      ...(nativeGroup ? { nativeGroup } : {}) });
     const identity = Object.freeze({});
     const revoked = new AbortController();
     const binding = { ...f.binding, purpose: "view-frame" as const, viewerSessionRef: "fixture-viewer-session",
@@ -799,6 +807,40 @@ describe("BrowserRuntime passive VM2 tabs", () => {
       await new Promise<void>(resolve => listener.close(() => resolve()));
       await f.runtime.shutdown();
     }
+  });
+
+  it("intersects the native group with owned refs and discards a pending B frame on group exit", async () => {
+    const group = new AbortController();
+    const member = new AbortController();
+    const neighbor = new AbortController();
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const capture = jest.fn(async () => syntheticJpeg);
+    const f = await frameFixture(capture, false, async () => { reached.resolve(); await release.promise; }, {
+      ended: group.signal, viewTabId: tabId,
+      member: remote => remote === "fixture-page-0" && !member.signal.aborted ? member.signal
+        : remote === "fixture-page-neighbor" ? neighbor.signal : null,
+    });
+    const context = { ...f.context, signal: new AbortController().signal };
+    const document = new AbortController();
+    f.frameReader?.mockReturnValue({ ended: document.signal, isCurrent: () => !document.signal.aborted, read: capture });
+    try {
+      const neighborTab = "12000000-2000-4000-8000-000000000025";
+      expect(f.runtime.readPassiveBrowserOnlyTabRefs(context)).toEqual([tabId, neighborTab]);
+      const selected = f.runtime.createBrowserOnlyLocalSelection(context.signal)?.current();
+      expect(selected?.tabId).toBe(tabId);
+      const image = f.read();
+      await Promise.race([reached.promise, image.then(() => { throw new Error("Expected prepared B frame"); })]);
+      member.abort();
+      expect(selected?.ended.aborted).toBe(true);
+      expect(f.runtime.readPassiveBrowserOnlyTabRefs(context)).toEqual([neighborTab]);
+      expect(f.runtime.createBrowserOnlyLocalSelection(context.signal)).toBeNull();
+      release.resolve();
+      await expect(image).resolves.toBeNull();
+      expect(capture).toHaveBeenCalledTimes(1);
+      group.abort();
+      expect(f.runtime.readPassiveBrowserOnlyTabRefs(context)).toBeNull();
+    } finally { release.resolve(); group.abort(); await f.cleanup(); }
   });
 
   it("derives one local B selection and closes its observation when the pinned document ends", async () => {

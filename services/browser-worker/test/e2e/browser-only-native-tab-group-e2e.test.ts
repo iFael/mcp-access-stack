@@ -1,53 +1,59 @@
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { expect, it } from "@jest/globals";
-import { chromium, type BrowserContext } from "playwright";
+import { expect, it, jest } from "@jest/globals";
+import { chromium, type Page } from "playwright";
+import type { BrowserWorkerConfig } from "../../config/browser-worker-config.js";
+import { BrowserWorkerApplication } from "../../controllers/browser-worker-application.js";
+import { createBrowserSession } from "../../domain/browser-session-model.js";
+import { hashOwnerScope } from "../../domain/browser-task-registry.js";
+import { BrowserSessionRegistry } from "../../domain/session-registry.js";
+import { browserOnlyNativeGroupManifest, observeBrowserOnlyNativeGroup } from "../../drivers/direct/browser-only-native-group.js";
+import { DirectPlaywrightDriver } from "../../drivers/direct/direct-playwright-driver.js";
+import { BrowserRuntime } from "../../services/browser-runtime.js";
 
-type NativeTab = { id?: number; windowId: number; groupId: number };
-type ExtensionContext = typeof globalThis & {
-  chrome: {
-    tabs: {
-      getCurrent(): Promise<NativeTab | undefined>;
-      get(tabId: number): Promise<NativeTab>;
-      group(options: { tabIds: number; groupId?: number; createProperties?: { windowId: number } }): Promise<number>;
-      ungroup(tabId: number): Promise<void>;
-    };
-    tabGroups: { query(options: { windowId: number }): Promise<Array<{ id: number }>>; TAB_GROUP_ID_NONE: number };
-  };
-  groupChanges: Record<number, number>;
-};
+type ExtensionContext = typeof globalThis & { chrome: {
+  tabs: { get(id: number): Promise<{ groupId: number }>; ungroup(id: number): Promise<void> };
+  tabGroups: { query(query: { windowId: number }): Promise<Array<{ id: number }>>; TAB_GROUP_ID_NONE: number };
+} };
 
-// The dedicated Linux CI step opts in and requires a nominal PASS. Do not
-// duplicate this sandbox-specific proof in the generic Worker test suite.
 const sandboxedChromiumTest = process.env.MCP_REQUIRE_SANDBOXED_NATIVE_TAB_GROUP === "1" ? it : it.skip;
 sandboxedChromiumTest("creates and reuses one real Chromium tab group and observes a tab leaving it", async () => {
-  // This checks Chromium navigation and native membership on the same Page; not MCP authorization.
   const directory = await mkdtemp(join(tmpdir(), "mcp-native-tab-group-"));
   const extension = join(directory, "extension");
-  let context: BrowserContext | undefined;
+  const lifetime = new AbortController();
+  const config: BrowserWorkerConfig = {
+    host: "127.0.0.1", port: 3350, token: "synthetic-native-group-runtime", mode: "interactive",
+    profileMode: "persistent", headless: true, runtimeDirectory: directory, privateDirectory: join(directory, "private"),
+    taskIdleTtlMs: 120_000, maxPayloadBytes: 1024 * 1024, connectTimeoutMs: 5_000, operationTimeoutMs: 5_000,
+    actionTimeoutMs: 2_000, navigationTimeoutMs: 5_000, outputMaxBytes: 1024 * 1024,
+    diagnosticTimeoutMs: 5_000, diagnosticRetentionMs: 60_000, diagnosticMaxArtifacts: 10, diagnosticMaxEntries: 10,
+  };
+  const driver = new DirectPlaywrightDriver(config);
+  let runtime: BrowserRuntime | undefined;
   try {
     await mkdir(extension);
+    // Chromium derives the unpacked extension ID from this ephemeral public
+    // manifest key, not from content, URL/title matching or a service worker.
+    const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "der" });
+    const extensionId = createHash("sha256").update(key).digest("hex").slice(0, 32)
+      .replace(/./gu, digit => String.fromCharCode(97 + Number.parseInt(digit, 16)));
+    const extensionOrigin = "chrome-extension://" + extensionId;
     await Promise.all([
-      writeFile(join(extension, "manifest.json"), JSON.stringify({
-        manifest_version: 3, name: "MCP native tab group fixture", version: "1.0.0",
-        permissions: ["tabGroups"],
-        background: { service_worker: "observe.js" },
-      })),
-      writeFile(join(extension, "observe.js"), `
-globalThis.groupChanges = Object.create(null);
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (typeof changeInfo.groupId === "number") globalThis.groupChanges[tabId] = changeInfo.groupId;
-});
-`),
+      writeFile(join(extension, "manifest.json"), JSON.stringify(browserOnlyNativeGroupManifest(key.toString("base64")))),
       writeFile(join(extension, "bind.html"), "<!doctype html><title>Native tab identity</title>"),
+      writeFile(join(extension, "observe.html"), "<!doctype html><title>Native group observer</title>"),
     ]);
-    const browser = await chromium.launchPersistentContext(join(directory, "profile"), {
-      channel: "chromium", headless: true, chromiumSandbox: true,
-      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
+    const launch = chromium.launchPersistentContext.bind(chromium);
+    const requested = jest.spyOn(chromium, "launchPersistentContext").mockImplementationOnce((profile, options) => {
+      expect(options?.serviceWorkers).toBe("block");
+      return launch(profile, { ...options, channel: "chromium", headless: true, chromiumSandbox: true,
+        args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] });
     });
-    context = browser;
+    try { await driver.connect(); }
+    finally { requested.mockRestore(); }
+    const browser = driver.currentPage().context();
     const startUrl = "https://navigation.fixture.test/start";
     const detailUrl = "https://navigation.fixture.test/detail";
     const documents = new Map([
@@ -58,44 +64,55 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
       const body = documents.get(route.request().url());
       return body === undefined ? route.abort() : route.fulfill({ contentType: "text/html", body });
     });
-    const observer = browser.serviceWorkers()[0] ?? await browser.waitForEvent("serviceworker", { timeout: 7_000 });
-    const extensionOrigin = new URL(observer.url());
-    expect(extensionOrigin.protocol).toBe("chrome-extension:");
-    const bindPage = async () => {
-      const page = await browser.newPage();
-      await page.goto(`chrome-extension://${extensionOrigin.host}/bind.html`);
-      const binding = await page.evaluate(async () => {
-        const tab = await (globalThis as ExtensionContext).chrome.tabs.getCurrent();
-        return tab?.id === undefined ? null : { tabId: tab.id, windowId: tab.windowId };
-      });
-      if (!binding) throw new Error("Chromium did not bind this exact Page to a native tab");
-      // Both Pages deliberately have identical visible content; the native identity
-      // came from the same Page while it was at the fixture's own extension document.
+    const group = await observeBrowserOnlyNativeGroup(browser, extensionOrigin, lifetime.signal);
+    if (!group) throw new Error("Expected the private extension document with site service workers blocked");
+    const pages = new Map<string, Page>();
+    const openOwnedPage = async (inside: boolean) => {
+      const entry = (await driver.newTab(group.bindUrl)).find(tab => tab.current);
+      const page = driver.currentPage();
+      if (!entry?.id || pages.has(entry.id)) throw new Error("Expected distinct direct-driver Page identity");
+      const native = inside ? await group.bind(page) : null;
+      if (inside && !native) throw new Error("Expected native binding of the exact Page");
+      pages.set(entry.id, page);
       await page.goto("data:text/html,%3Cp%3ESynthetic%20MCP%20tab%3C%2Fp%3E");
-      expect(page.context()).toBe(browser);
-      expect(browser.pages()).toContain(page);
-      expect(page.isClosed()).toBe(false);
-      return { page, binding };
+      return { page, remoteTabId: entry.id, remoteIndex: entry.index, tabId: randomUUID(), native };
     };
-    const { page: groupedPage, binding: first } = await bindPage();
-    const { page: neighborPage, binding: second } = await bindPage();
-    expect(first.tabId).not.toBe(second.tabId);
-    expect(first.windowId).toBe(second.windowId);
-    const groups = () => observer.evaluate(async windowId =>
-      (await (globalThis as ExtensionContext).chrome.tabGroups.query({ windowId })).map(group => group.id), first.windowId);
-    expect(await groups()).toEqual([]);
-    const created = await observer.evaluate(({ tabId, windowId }) =>
-      (globalThis as ExtensionContext).chrome.tabs.group({ tabIds: tabId, createProperties: { windowId } }), first);
-    const reused = await observer.evaluate(({ tabId, groupId }) =>
-      (globalThis as ExtensionContext).chrome.tabs.group({ tabIds: tabId, groupId }), { tabId: second.tabId, groupId: created });
-    expect(reused).toBe(created);
-    const membership = () => observer.evaluate(async ({ one, two }) => {
-      const { tabs, tabGroups } = (globalThis as ExtensionContext).chrome;
-      return { one: (await tabs.get(one)).groupId, two: (await tabs.get(two)).groupId, none: tabGroups.TAB_GROUP_ID_NONE };
-    }, { one: first.tabId, two: second.tabId });
-    expect(await membership()).toMatchObject({ one: created, two: created });
-    expect(await groups()).toEqual([created]);
+    const first = await openOwnedPage(true), neighbor = await openOwnedPage(true), outside = await openOwnedPage(false);
+    if (!first.native || !neighbor.native) throw new Error("Expected the two native bindings");
+    expect(first.native.tabId).not.toBe(neighbor.native.tabId);
+    expect(neighbor.native.groupId).toBe(first.native.groupId);
+    const control = await browser.newPage();
+    await control.goto(group.bindUrl);
+    const groups = () => control.evaluate(async windowId =>
+      (await (globalThis as ExtensionContext).chrome.tabGroups.query({ windowId })).map(group => group.id), first.native!.windowId);
+    expect(await groups()).toEqual([first.native.groupId]);
+    const ownerScope = "native-group-fixture-owner", taskId = "task-" + randomUUID();
+    const now = new Date().toISOString(), session = createBrowserSession("direct", now);
+    const tabs = [first, neighbor, outside].map(({ tabId, remoteTabId, remoteIndex, page }) => ({
+      tabId, remoteTabId, remoteIndex, taskId, sessionId: session.sessionId, driver: "direct" as const,
+      lifecycle: "persistent" as const, ownership: "mcp" as const, purpose: "fixture-page",
+      reusable: false, protected: true, sticky: true, createdAt: now, lastUsedAt: now, url: page.url(), title: "Synthetic",
+    }));
+    const store = new BrowserSessionRegistry(directory);
+    await store.save([session], tabs, tabs.map(({ tabId, sessionId, driver, remoteTabId, remoteIndex, url, title }) =>
+      ({ tabId, sessionId, driver, remoteTabId, remoteIndex, url, title })), [{
+      taskId, ownerScopeHash: hashOwnerScope(ownerScope), state: "active", tabIds: tabs.map(tab => tab.tabId),
+      lifecycleVersion: 2, createdAt: now, lastActivityAt: now, expiresAt: new Date(Date.now() + 120_000).toISOString(),
+    }]);
+    const binding = { ownerScope, taskId, sessionId: session.sessionId };
+    runtime = await BrowserRuntime.create(config, () => driver, { browserOnlyPassiveTabs: binding,
+      browserOnlyNativeGroup: { ended: group.ended, viewTabId: first.tabId,
+        member: remote => { const page = pages.get(remote); return page ? group.member(page) : null; } } });
+    await runtime.tabs({ taskId }, { ownerScope });
+    const identity = Object.freeze({});
+    const app = new BrowserWorkerApplication(config, runtime, undefined, {
+      binding, clientIdentity: identity, revocationSignal: lifetime.signal,
+    });
+    const refs = () => app.readBrowserOnlyLocalTabRefs(identity, lifetime.signal);
+    expect(refs()).toEqual([first.tabId, neighbor.tabId]);
+    expect(refs()).not.toContain(outside.tabId);
 
+    const groupedPage = first.page;
     const openedDocuments: string[] = [];
     groupedPage.on("framenavigated", frame => {
       if (frame === groupedPage.mainFrame()) openedDocuments.push(frame.url());
@@ -109,43 +126,74 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     await groupedPage.goto(startUrl);
     expect(await groupedPage.title()).toBe("Start");
     const startDocument = await mainDocument();
+    const prior = runtime.createBrowserOnlyLocalSelection(lifetime.signal)?.current();
+    expect(prior?.tabId).toBe(first.tabId);
     await groupedPage.getByRole("link", { name: "Open details" }).click();
     await groupedPage.waitForURL(detailUrl);
     expect(await groupedPage.title()).toBe("Detail");
     const detailDocument = await mainDocument();
     expect(detailDocument.frameId).toBe(startDocument.frameId);
     expect(detailDocument.loaderId).not.toBe(startDocument.loaderId);
-    expect(await groupedPage.evaluate(() => scrollY)).toBe(0);
+    expect(prior?.ended.aborted).toBe(true);
+    expect(await groupedPage.evaluate(() => (globalThis as typeof globalThis & { scrollY: number }).scrollY)).toBe(0);
     await groupedPage.mouse.move(50, 200);
     await groupedPage.mouse.wheel(0, 1200);
-    await groupedPage.waitForFunction(() => scrollY > 600);
+    await groupedPage.waitForFunction(() => (globalThis as typeof globalThis & { scrollY: number }).scrollY > 600);
     await groupedPage.goBack();
     await groupedPage.waitForURL(startUrl);
     expect(await groupedPage.title()).toBe("Start");
     expect((await mainDocument()).frameId).toBe(startDocument.frameId);
     await pageSession.detach();
     expect(openedDocuments).toEqual([startUrl, detailUrl, startUrl]);
-    expect(neighborPage.url()).toBe("data:text/html,%3Cp%3ESynthetic%20MCP%20tab%3C%2Fp%3E");
-    expect(await membership()).toMatchObject({ one: created, two: created });
+    expect(neighbor.page.url()).toBe("data:text/html,%3Cp%3ESynthetic%20MCP%20tab%3C%2Fp%3E");
 
-    // The native identity was read from this exact Page before its first
-    // navigation; remove that tab, not the neighboring Page with the same group.
-    await observer.evaluate(tabId => (globalThis as ExtensionContext).chrome.tabs.ungroup(tabId), first.tabId);
-    const after = await membership();
-    expect(after).toMatchObject({ one: after.none, two: created });
-    expect(await groups()).toEqual([created]);
-    let observed: number | null = null;
-    const deadline = Date.now() + 5_000;
-    do {
-      observed = await observer.evaluate(tabId => (globalThis as ExtensionContext).groupChanges[tabId] ?? null, first.tabId);
-      if (observed === after.none) break;
-      await delay(25);
-    } while (Date.now() < deadline);
-    expect(observed).toBe(after.none);
-    expect(groupedPage.url()).toBe(startUrl);
+    const projection = runtime.createBrowserOnlyLocalSelection(lifetime.signal);
+    const selected = projection?.current();
+    if (!selected || selected.tabId !== first.tabId) throw new Error("Expected the exact selected native B tab");
+    expect(selected.selectionRevision).toBeGreaterThan(prior!.selectionRevision);
+    const frameBinding = { ...binding, purpose: "view-frame" as const, slotId: "auxiliary" as const,
+      grantId: randomUUID(), viewerSessionRef: randomUUID(), runtimeId: "rt_" + randomUUID(),
+      browserEpoch: randomUUID(), attemptId: "bca_" + randomUUID(), slotRevision: 1,
+      connectionGeneration: 1, expiresAtMs: Date.now() + 15_000, tabId: first.tabId };
+    const reader = runtime.createBrowserOnlyFrameReader({ binding: frameBinding, revoked: lifetime.signal,
+      observe: () => projection?.current() ? { binding: frameBinding, phase: "view-only-safe" } : null });
+    if (!reader) throw new Error("Expected a separately granted frame reader for the selected Page");
+    const firstFrame = await reader(lifetime.signal);
+    expect(firstFrame?.(jpeg => {
+      expect(jpeg.height).toBeGreaterThan(0);
+      expect(jpeg.width).toBeGreaterThan(0);
+      expect(jpeg.data.length).toBeGreaterThan(0);
+      return true;
+    })).toBe(true);
+    const retained = await reader(lifetime.signal);
+    if (!retained) throw new Error("Expected a prepared native JPEG before group exit");
+    const neverEmit = jest.fn((): true => true);
+    const expired = AbortSignal.timeout(5_000);
+    const ended = new Promise<boolean>(resolve => {
+      const stop = () => { expired.removeEventListener("abort", timeout); resolve(true); };
+      const timeout = () => { selected.ended.removeEventListener("abort", stop); resolve(false); };
+      expired.addEventListener("abort", timeout, { once: true });
+      selected.ended.addEventListener("abort", stop, { once: true });
+    });
+    await control.evaluate(tabId => (globalThis as ExtensionContext).chrome.tabs.ungroup(tabId), first.native.tabId);
+    await expect(ended).resolves.toBe(true);
+    expect(retained(neverEmit)).toBe(false);
+    expect(neverEmit).not.toHaveBeenCalled();
+    expect(refs()).toEqual([neighbor.tabId]);
+    expect(projection?.current()).toBeNull();
+    expect(runtime.createBrowserOnlyLocalSelection(lifetime.signal)).toBeNull();
+    expect(await reader(lifetime.signal)).toBeNull();
+    expect(await groups()).toEqual([first.native.groupId]);
     expect(groupedPage.isClosed()).toBe(false);
+
+    const observerPage = browser.pages().find(page => page.url() === extensionOrigin + "/observe.html");
+    if (!observerPage) throw new Error("Expected the owned observer document");
+    await observerPage.close();
+    expect(group.ended.aborted).toBe(true);
+    expect(refs()).toBeNull();
   } finally {
-    try { await context?.close(); }
+    lifetime.abort();
+    try { if (runtime) await runtime.shutdown(); else await driver.close(); }
     finally { await rm(directory, { recursive: true, force: true }); }
   }
-});
+}, 30_000);
