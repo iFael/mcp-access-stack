@@ -6,7 +6,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { MANIFEST_NAME, hashTree, isCompilerOnly, sha256File, verifyCampaignRunnerDirectory } from "./Verify-CampaignRunnerLinux.mjs";
 
-const VERSION = "v26.10.0";
+export const VERSION = "v26.10.0";
 const ARCHIVE = "node-v26.10.0-linux-x64.tar.xz";
 // SHA256 from the official Node.js v26.10.0 SHASUMS256.txt (linux-x64).
 const ARCHIVE_SHA256 = "ca70e9e349de048b9522abb3adc05b3bd6f43c5ffd3ec57916c7da292f59f022";
@@ -110,7 +110,7 @@ async function materialize(stage) {
   await rm(path.join(stage, "package.json"));
   await rm(path.join(stage, "package-lock.json"));
 }
-async function officialNode(stage, temporary) {
+export async function officialNode(stage, temporary) {
   const tar = path.join(temporary, ARCHIVE);
   // Download only the fixed HTTPS official filename; the checksum is pinned in source.
   command("curl", ["--fail", "--location", "--silent", "--show-error",
