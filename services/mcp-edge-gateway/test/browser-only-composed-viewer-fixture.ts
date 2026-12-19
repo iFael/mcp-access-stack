@@ -45,10 +45,16 @@ async function initialV2Exchange(origin: string, password: string, observedAt: n
   const storage = stagedV2Storage();
   const accounts = new EdgeAccountStore(storage);
   const owner = await accounts.createSingleUserIdentity("Synthetic v2 proof owner");
-  const oauth = new EdgeOwnerOAuth(storage, {
+  const oauthConfig = {
     publicBaseUrl: new URL(origin), mcpPath: "/mcp",
     scopes: ["workspaces:read"], accessTokenTtlSeconds: 60, refreshTokenTtlSeconds: 600, resourceName: "V2 fixture",
-  });
+  };
+  const oauthFor = (reader: Pick<AccountStorage, "get">) => new EdgeOwnerOAuth({
+    get: reader.get.bind(reader),
+    put: async () => { throw new Error("A pinned OAuth read must not write"); },
+    delete: async () => { throw new Error("A pinned OAuth read must not delete"); },
+  }, oauthConfig);
+  const oauth = new EdgeOwnerOAuth(storage, oauthConfig);
   await oauth.rotateOwnerPassword(password);
   await oauth.activateSingleUser(owner.id);
   // Do not consume a short admission lease while the isolated native browser starts.
@@ -94,14 +100,14 @@ async function initialV2Exchange(origin: string, password: string, observedAt: n
   };
   const sign = (override: Record<string, unknown> = {}, typ = v2ProofType) =>
     new SignJWT({ ...claims, ...override }).setProtectedHeader({ typ, alg: "Ed25519" }).sign(fixtureKey);
-  return { storage, oauth, slotRow, config, policy, challengeKey, initial, claims, sign, signedUntil };
+  return { storage, oauth, oauthFor, slotRow, config, policy, challengeKey, initial, claims, sign, signedUntil };
 }
 
 
 /** Actual verifier and lane with test-only storage/socket boundaries. */
-export async function prepareComposedViewerEdge(origin: string, password: string, taskId: string, tabId: string,
-  beforeAdmission?: (ownerUserId: string) => Promise<void>,
-  inheritedWireSocket?: ReturnType<ConstructorParameters<typeof BrowserOnlyConnectorLane>[2]["openPair"]>["socket"]) {
+type WireSocket = ReturnType<ConstructorParameters<typeof BrowserOnlyConnectorLane>[2]["openPair"]>["socket"];
+export async function prepareComposedBrowserOnlyConnection(origin: string, password: string,
+  beforeAdmission?: (ownerUserId: string) => Promise<void>, inheritedWireSocket?: WireSocket) {
   const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
   if (!("publicKey" in pair) || !("privateKey" in pair)) throw new Error("Expected an Ed25519 fixture key pair");
   const publicKey = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
@@ -128,11 +134,50 @@ export async function prepareComposedViewerEdge(origin: string, password: string
     headers: { upgrade: "websocket", "x-mcp-connector-role": "browser-only" },
   }), () => {});
   if (admission.status !== 204 || !lane.ownsSocket(socket)) throw new Error("Expected real B lease admission");
-  const selection: BrowserOnlyViewerSelection = Object.freeze({
-    slotId: "auxiliary", ownerUserId: f.initial.ownerUserId, registrationId: f.initial.registrationId,
-    runtimeId: f.initial.runtimeId, browserEpoch: f.initial.browserEpoch, taskId, tabId,
-    slotRevision: f.initial.slotRevision, selectionRevision: 1, connectionGeneration: f.initial.connectionGeneration,
-    attemptId: f.initial.attemptId, leaseExpiresAtMs: f.signedUntil,
+  const lease = Object.freeze({
+    slotId: "auxiliary" as const, ownerUserId: f.initial.ownerUserId, registrationId: f.initial.registrationId,
+    runtimeId: f.initial.runtimeId, browserEpoch: f.initial.browserEpoch, slotRevision: f.initial.slotRevision,
+    connectionGeneration: f.initial.connectionGeneration, attemptId: f.initial.attemptId, leaseExpiresAtMs: f.signedUntil,
   });
-  return { storage: f.storage, oauth: f.oauth, lane, socket, selection, keyFingerprint: fingerprint };
+  return { storage: f.storage, oauth: f.oauth, oauthFor: f.oauthFor, lane, socket, lease, keyFingerprint: fingerprint };
+}
+
+export async function prepareComposedViewerEdge(origin: string, password: string, taskId: string, tabId: string,
+  beforeAdmission?: (ownerUserId: string) => Promise<void>, inheritedWireSocket?: WireSocket) {
+  const edge = await prepareComposedBrowserOnlyConnection(origin, password, beforeAdmission, inheritedWireSocket);
+  const selection: BrowserOnlyViewerSelection = Object.freeze({ ...edge.lease, taskId, tabId, selectionRevision: 1 });
+  return { ...edge, selection };
+}
+
+/** Use the real public PKCE and token handlers with a throwaway owner/client. */
+export async function fixtureMcpBearer(oauth: EdgeOwnerOAuth, origin: string, password: string): Promise<string> {
+  const uri = "https://chatgpt.com/connector/oauth/test-client";
+  const resource = origin + "/mcp";
+  const registered = await oauth.handle(new Request(origin + "/register", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ client_name: "Synthetic MCP Chrome composition", redirect_uris: [uri],
+      token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }),
+  }));
+  if (registered?.status !== 201) throw new Error("Fixture PKCE client registration failed");
+  const { client_id } = await registered.json() as { client_id: string };
+  const verifier = crypto.randomUUID() + crypto.randomUUID();
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  const challenge = Buffer.from(hash).toString("base64url");
+  const form = (path: string, fields: Record<string, string>) => new Request(origin + path, {
+    method: "POST", body: new URLSearchParams(fields),
+  });
+  const consent = await oauth.handle(form("/authorize", {
+    response_type: "code", client_id, redirect_uri: uri, code_challenge: challenge,
+    code_challenge_method: "S256", scope: "workspaces:read", state: crypto.randomUUID(), resource,
+    owner_password: password,
+  }));
+  const redirect = consent?.status === 302 ? consent.headers.get("location") : null;
+  const code = redirect && new URL(redirect).searchParams.get("code");
+  if (!code) throw new Error("Fixture authorization code was not issued");
+  const token = await oauth.handle(form("/token", { grant_type: "authorization_code", client_id, code,
+    redirect_uri: uri, code_verifier: verifier, resource }));
+  if (!token?.ok) throw new Error("Fixture access token was not issued");
+  const { access_token } = await token.json() as { access_token: string };
+  if (typeof access_token !== "string") throw new Error("Fixture MCP access token unavailable");
+  return access_token;
 }

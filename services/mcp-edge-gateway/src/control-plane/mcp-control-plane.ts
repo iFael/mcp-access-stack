@@ -71,8 +71,25 @@ export interface EdgeMcpControlPlaneOptions extends EdgeMcpCatalog {
   authenticator: EdgeAuthenticator;
   execution: EdgeExecutionTransport;
   localTools?: EdgeLocalMcpToolHandler;
+  /** Trusted composition only. Absent means all explicit B opens remain OFF. */
+  browserOnlyOpen?: (input: EdgeBrowserOnlyOpenInput, principal: AuthenticatedEdgePrincipal,
+    request: Request) => Promise<EdgeBrowserOnlyOpenResult | null>;
   finishToolCall?: EdgeToolCallFinisher;
   instructions?: string;
+}
+
+export type EdgeBrowserOnlyOpenInput = Readonly<{
+  browserMode: "browser-only"; siteId: string; operationId: string;
+}>;
+
+type EdgeBrowserOnlyOpenResult = Readonly<import("../../../../packages/mcp-core/src/browser-contracts.js").BrowserTabResult>;
+
+function readBrowserOnlyOpen(value: Record<string, unknown>): EdgeBrowserOnlyOpenInput | null {
+  const { siteId, operationId, browserMode } = value;
+  if (browserMode !== "browser-only" || Object.keys(value).length !== 3 ||
+      typeof siteId !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}(?![\s\S])/u.test(siteId) ||
+      typeof operationId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/u.test(operationId)) return null;
+  return Object.freeze({ browserMode, siteId, operationId });
 }
 
 export interface EdgeMcpControlPlane {
@@ -176,6 +193,16 @@ export function createMcpControlPlane(options: EdgeMcpControlPlaneOptions): Edge
           (parsed.params.name === "browser_open" || parsed.params.name === "browser_open_authorized_site") &&
           isRecord(parsed.params.arguments) &&
           parsed.params.arguments.browserMode === "browser-only") {
+        if (parsed.params.name === "browser_open" && options.browserOnlyOpen && principal.ownerScope === "owner" &&
+            principal.userId && !request.signal.aborted) {
+          const input = readBrowserOnlyOpen(parsed.params.arguments);
+          if (input) {
+            const opened = await options.browserOnlyOpen(input, principal, request).catch(() => null);
+            if (opened && !request.signal.aborted) return finish(jsonRpcResult(parsed.id, {
+              content: [{ type: "text", text: JSON.stringify(opened) }], structuredContent: opened,
+            }));
+          }
+        }
         return finish(jsonRpcError(parsed.id, -32001, "Dedicated browser site opening unavailable", {
           code: "BROWSER_ONLY_SITE_OPEN_UNAVAILABLE",
         }));

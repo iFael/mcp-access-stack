@@ -517,19 +517,25 @@ jobs:
       - name: Install locked test dependencies
         run: npm ci
 
-      - name: Build the same shared and Worker dist used by the Linux artifact
-        run: npm run build --workspace @vs-code-gpt/shared && npm run build --workspace @vs-code-gpt/browser-worker
+      - name: Build the same shared and Worker dist used by the Linux artifact and the Edge test client
+        run: |
+          npm run build --workspace @vs-code-gpt/shared
+          npm run build --workspace @vs-code-gpt/browser-worker
+          npm run build --workspace @mcp-access-stack/edge-protocol
+          npm run build --workspace @mcp-access-stack/mcp-owner-auth
 
       - name: Download the locked full Chromium into the installed package
         env:
           PLAYWRIGHT_BROWSERS_PATH: "0"
         run: npm exec --no -- playwright install chromium
 
-      - name: Require the staged dist sandboxed native Chromium tab group case
+      - name: Require the sandboxed native DNR and chat-to-Viewer cases on the staged dist
         shell: bash
         env:
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MCP_REQUIRE_SANDBOXED_NATIVE_TAB_GROUP: "1"
+          MCP_TEST_NATIVE_SITE_OPEN: "1"
+          PLAYWRIGHT_BROWSERS_PATH: "0"
         run: |
           set -euo pipefail
           test "$(uname -s)" = Linux
@@ -539,18 +545,20 @@ jobs:
           trap 'rm -f -- "$report"' EXIT
           npm run test:e2e --workspace @vs-code-gpt/browser-worker -- \
             --runInBand --runTestsByPath test/e2e/browser-only-native-tab-group-e2e.test.ts \
-            --verbose --json --outputFile "$report"
+            test/e2e/browser-only-composed-viewer-e2e.test.ts --verbose --json --outputFile "$report"
           node --input-type=module - "$report" <<'NODE'
           import { readFileSync } from "node:fs";
           const result = JSON.parse(readFileSync(process.argv[2], "utf8"));
-          const expected = "creates and reuses one real Chromium tab group and observes a tab leaving it";
+          const group = "creates and reuses one real Chromium tab group and observes a tab leaving it";
+          const open = "opens the permitted B site from the authenticated MCP request and paints the same live tab";
           const assertions = result.testResults.flatMap(suite => suite.assertionResults);
-          if (result.success !== true || result.testResults.length !== 1 ||
-              result.numPassedTests !== 1 || assertions.length !== 1 ||
-              assertions[0]?.fullName !== expected || assertions[0].status !== "passed") {
-            throw new Error("The exact sandboxed native Chromium case did not run and pass.");
+          if (result.success !== true || result.testResults.length !== 2 || result.numPendingTests !== 0 ||
+              result.numPassedTests !== 2 || assertions.length !== 2 ||
+              ![group, open].every(name => assertions.some(test => test.fullName === name && test.status === "passed"))) {
+            throw new Error("Both exact sandboxed native Chromium cases must run and pass.");
           }
-          console.log("Verified Linux sandboxed native tab group PASS:", expected);
+          console.log("Verified Linux sandboxed native tab group PASS:", group);
+          console.log("Verified Linux sandboxed chat-to-Viewer PASS:", open);
           NODE
 
   pr-workspace-agent-unit:

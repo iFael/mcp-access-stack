@@ -1,16 +1,80 @@
-import { createBrowserOnlyAuthorityReceiver, createBrowserOnlyOpenedSiteReader,
-  type BrowserOnlyOpenedSitePorts } from "@vs-code-gpt/shared";
-import { loadBrowserWorkerConfig } from "./config/browser-worker-config.js";
+import { bindBrowserOnlySiteOpenReceiver, createBrowserOnlyAuthorityReceiver, createBrowserOnlyOpenedSiteReader,
+  type BrowserOnlyOpenCommand, type BrowserOnlyOpenedSitePorts } from "@vs-code-gpt/shared";
+import { loadBrowserWorkerConfig, type BrowserWorkerConfig } from "./config/browser-worker-config.js";
 import { B_FRAME_HTTP_TYPE, BrowserWorkerApplication } from "./controllers/browser-worker-application.js";
 import { DirectPlaywrightDriver } from "./drivers/direct/direct-playwright-driver.js";
 import { createBrowserWorkerHttpServer } from "./infrastructure/browser-worker-http-server.js";
 import { BrowserOperationTelemetry } from "./infrastructure/browser-operation-telemetry.js";
 import { BrowserRuntime, type BrowserOnlyNativeGroup, type BrowserOnlyPassiveTabBinding } from "./services/browser-runtime.js";
 
-type BrowserOnlyOpenedSiteComposition = Readonly<{
-  nativeGroup: BrowserOnlyNativeGroup;
-  sitePorts(runtime: BrowserRuntime, signal: AbortSignal): Omit<BrowserOnlyOpenedSitePorts, "readLocalSelection"> | null;
-}>;
+export type BrowserOnlyOpenedSiteComposition = (
+  config: BrowserWorkerConfig, scope: BrowserOnlyPassiveTabBinding, signal: AbortSignal,
+) => Promise<Readonly<{
+  driver: DirectPlaywrightDriver;
+  group: BrowserOnlyNativeGroup;
+  isCurrent(command: BrowserOnlyOpenCommand): boolean;
+  open: Parameters<BrowserRuntime["openBrowserOnlyConfiguredSite"]>[2];
+}> | null>;
+
+type BrowserOnlyLocalSite = NonNullable<Awaited<ReturnType<BrowserOnlyOpenedSiteComposition>>>;
+
+/** Assemble the existing inherited IPC and private HTTP data endpoint.
+ * Only a trusted process-local composition can add site opening. */
+export function createBrowserOnlyInheritedWorkerData(
+  config: BrowserWorkerConfig, bound: BrowserRuntime, browserOnlyPassiveTabs: BrowserOnlyPassiveTabBinding,
+  lifetime: AbortSignal, local?: BrowserOnlyLocalSite | null, telemetry?: BrowserOperationTelemetry,
+) {
+  let stopSite: (() => void) | undefined;
+  // No caller-visible configuration activates site authority. An ordinary
+  // installed child can be ready for IPC while all frame offers fail closed.
+  let opened: Readonly<{
+    admission: NonNullable<ReturnType<BrowserOnlyOpenedSitePorts["resolveAuthorizedOpen"]>>;
+    receipt: NonNullable<ReturnType<BrowserOnlyOpenedSitePorts["readOpenedSite"]>>;
+    command: BrowserOnlyOpenCommand;
+  }> | undefined;
+  const selected = createBrowserOnlyOpenedSiteReader(browserOnlyPassiveTabs, lifetime, local ? {
+    readOpenedSite: () => opened?.receipt ?? null,
+    resolveAuthorizedOpen: id => opened && opened.command.operationId === id && local.isCurrent(opened.command)
+      ? opened.admission : null,
+    readLocalSelection: () => bound.readBrowserOnlyOpenedSitePage(),
+  } : undefined);
+  if (local) {
+    const pinned = (candidate: BrowserOnlyOpenCommand) => candidate.ownerUserId === browserOnlyPassiveTabs.ownerScope &&
+      candidate.sessionId === browserOnlyPassiveTabs.sessionId && candidate.taskId === browserOnlyPassiveTabs.taskId &&
+      !lifetime.aborted && Date.now() < candidate.leaseExpiresAtMs && local.isCurrent(candidate);
+    stopSite = bindBrowserOnlySiteOpenReceiver(process, lifetime, pinned, async (command, live) => {
+      const openedTab = await bound.openBrowserOnlyConfiguredSite(command, live, (policy, signal, stillAuthorized) =>
+        local.open(policy, signal, () => pinned(command) && stillAuthorized()));
+      if (!openedTab || !pinned(command) || live.aborted) return null;
+      const { selection } = openedTab;
+      const issued = { operationId: command.operationId, siteId: command.siteId,
+        ownerScope: selection.ownerScope, taskId: selection.taskId, sessionId: selection.sessionId };
+      opened = Object.freeze({ command,
+        admission: Object.freeze({ ...issued, expiresAtMs: command.leaseExpiresAtMs, ended: live }),
+        receipt: Object.freeze({ ...issued, tabId: selection.tabId, selectionRevision: selection.selectionRevision, ended: selection.ended }),
+      });
+      if (!selected()) return null;
+      return { tabId: openedTab.result.tab.tabId, selectionRevision: selection.selectionRevision, tab: openedTab.result.tab };
+    });
+  }
+  const authority = createBrowserOnlyAuthorityReceiver(process, selected);
+  if (!authority) { stopSite?.(); throw new Error("Dedicated Linux Worker authority is unavailable"); }
+  const application = new BrowserWorkerApplication(config, bound, telemetry, undefined, undefined, authority.current);
+  const listener = createBrowserWorkerHttpServer({
+    async handle(request, response) {
+      if (lifetime.aborted || request.method !== "POST" || request.url !== "/operations" ||
+          request.headers["content-type"] !== B_FRAME_HTTP_TYPE) {
+        response.statusCode = 404;
+        response.setHeader("cache-control", "no-store");
+        response.end();
+        return;
+      }
+      await application.handle(request, response);
+    },
+  });
+
+  return Object.freeze({ listener, close() { stopSite?.(); authority.close(); } });
+}
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const OWNER = /^[A-Za-z0-9:_-]+(?![\s\S])/u;
@@ -59,12 +123,12 @@ export async function startBrowserOnlyInheritedWorker(composition?: BrowserOnlyO
   const lifetime = new AbortController();
   let runtime: BrowserRuntime | undefined;
   let server: ReturnType<typeof createBrowserWorkerHttpServer> | undefined;
-  let authority: ReturnType<typeof createBrowserOnlyAuthorityReceiver> = null;
+  let data: ReturnType<typeof createBrowserOnlyInheritedWorkerData> | undefined;
   let shutdown: Promise<void> | undefined;
   function stop(): Promise<void> {
     if (shutdown) return shutdown;
     lifetime.abort();
-    authority?.close();
+    data?.close();
     server?.closeAllConnections();
     const listener = server;
     shutdown = Promise.allSettled([
@@ -88,37 +152,19 @@ export async function startBrowserOnlyInheritedWorker(composition?: BrowserOnlyO
       throw new Error("Dedicated loopback browser configuration is required");
     }
     const telemetry = new BrowserOperationTelemetry(config.runtimeDirectory);
-    const bound = await BrowserRuntime.create(config, current => new DirectPlaywrightDriver(current, "browser-only"), {
+    const local = await composition?.(config, browserOnlyPassiveTabs, lifetime.signal);
+    if (composition && !local) throw new Error("Authorized B site composition unavailable");
+    const bound = await BrowserRuntime.create(config, current => local?.driver ?? new DirectPlaywrightDriver(current, "browser-only"), {
       telemetry, browserOnlyPassiveTabs,
-      ...(composition ? { browserOnlyNativeGroup: composition.nativeGroup } : {}),
+      ...(local ? { browserOnlyNativeGroup: local.group } : {}),
     });
     if (lifetime.signal.aborted || process.connected !== true) {
       await bound.shutdown();
       throw new Error("Dedicated Linux Worker IPC ended during startup");
     }
     runtime = bound;
-    // No caller-visible configuration activates site authority. An ordinary
-    // installed child can be ready for IPC while all frame offers fail closed.
-    const site = composition?.sitePorts(bound, lifetime.signal);
-    const selected = createBrowserOnlyOpenedSiteReader(browserOnlyPassiveTabs, lifetime.signal, site ? {
-      readOpenedSite: () => site.readOpenedSite(), resolveAuthorizedOpen: id => site.resolveAuthorizedOpen(id),
-      readLocalSelection: () => bound.readBrowserOnlyOpenedSitePage(),
-    } : undefined);
-    authority = createBrowserOnlyAuthorityReceiver(process, selected);
-    if (!authority) throw new Error("Dedicated Linux Worker authority is unavailable");
-    const application = new BrowserWorkerApplication(config, bound, telemetry, undefined, undefined, authority.current);
-    const listener = createBrowserWorkerHttpServer({
-      async handle(request, response) {
-        if (lifetime.signal.aborted || request.method !== "POST" || request.url !== "/operations" ||
-            request.headers["content-type"] !== B_FRAME_HTTP_TYPE) {
-          response.statusCode = 404;
-          response.setHeader("cache-control", "no-store");
-          response.end();
-          return;
-        }
-        await application.handle(request, response);
-      },
-    });
+    data = createBrowserOnlyInheritedWorkerData(config, bound, browserOnlyPassiveTabs, lifetime.signal, local, telemetry);
+    const { listener } = data;
     server = listener;
     await new Promise<void>((resolve, reject) => {
       function cancel() { done(new Error("Dedicated Linux Worker authority ended")); }

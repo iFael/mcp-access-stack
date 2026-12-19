@@ -17,7 +17,11 @@ import { readBrowserOnlyWorkerFrame } from "../../../mcp-gateway/src/browser/bro
 import { BrowserLiveViewer } from "../../../mcp-edge-gateway/src/control-plane/browser-live-viewer.js";
 import { BrowserOnlyViewerConsentAuthority, type BrowserOnlyViewerConsentGrant } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-consent.js";
 import { BROWSER_ONLY_VIEWER_WIRE_MEDIA, BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-wire-protocol.js";
-import { prepareComposedViewerEdge } from "../../../mcp-edge-gateway/test/browser-only-composed-viewer-fixture.js";
+import { fixtureMcpBearer, prepareComposedBrowserOnlyConnection,
+  prepareComposedViewerEdge } from "../../../mcp-edge-gateway/test/browser-only-composed-viewer-fixture.js";
+import { createMcpControlPlane } from "../../../mcp-edge-gateway/src/control-plane/mcp-control-plane.js";
+import type { BrowserOnlyViewerSelection } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-consent.js";
+import { browserTabResultSchema } from "../../../../packages/mcp-core/src/browser-contracts.js";
 import { BrowserWorkerApplication } from "../../controllers/browser-worker-application.js";
 import { BrowserRuntime } from "../../services/browser-runtime.js";
 import { DirectPlaywrightDriver } from "../../drivers/direct/direct-playwright-driver.js";
@@ -27,6 +31,7 @@ import { hashOwnerScope } from "../../domain/browser-task-registry.js";
 import type { BrowserWorkerConfig } from "../../config/browser-worker-config.js";
 import { jest } from "@jest/globals";
 
+const requiresSiteOpen = process.platform === "linux" && process.env.MCP_TEST_NATIVE_SITE_OPEN === "1";
 const taskId = "task-12000000-2000-4000-8000-000000000001";
 const tabId = "12000000-2000-4000-8000-000000000021";
 const password = "synthetic composed viewer password";
@@ -104,7 +109,7 @@ async function testOpenSsl(): Promise<string> {
   try { await access(gitOpenSsl); return gitOpenSsl; } catch { return "openssl"; }
 }
 
-it("paints two distinct B screenshots from one grant and drops a retained third after consent-only revoke", async () => {
+if (!requiresSiteOpen) it("paints two distinct B screenshots from one grant and drops a retained third after consent-only revoke", async () => {
   const directory = await mkdtemp(join(tmpdir(), "viewer-wire-e2e-"));
   const workerPhase = new AbortController();
   const second = Promise.withResolvers<void>();
@@ -371,26 +376,31 @@ it("paints two distinct B screenshots from one grant and drops a retained third 
 
 const linuxIt = process.platform === "linux" ? it : it.skip;
 
-async function waitForChildMessage(child: ReturnType<typeof fork>, detail: () => string): Promise<unknown> {
+async function waitForChildMessage(child: ReturnType<typeof fork>, detail: () => string, startupMs = 15_000): Promise<unknown> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const [value] = await Promise.race([
       once(child, "message"),
       once(child, "exit").then(() => { throw new Error("Fixture B worker failed: " + detail()); }),
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error("Fixture B worker startup timed out: " + detail())), 15_000);
+        timer = setTimeout(() => reject(new Error("Fixture B worker startup timed out: " + detail())), startupMs);
       }),
     ]);
     return value;
   } finally { clearTimeout(timer); }
 }
 
-linuxIt("carries the durable B claim into the same IPC child that captures and serves the native Page",
+if (!requiresSiteOpen) linuxIt("carries the durable B claim into the same IPC child that captures and serves the native Page",
   () => exerciseNativeViewer(false));
-linuxIt("closes and reopens a real Chrome tab without renewing the owner sign-in",
+if (!requiresSiteOpen) linuxIt("closes and reopens a real Chrome tab without renewing the owner sign-in",
   () => exerciseNativeViewer(true));
 
-async function exerciseNativeViewer(automatic: boolean): Promise<void> {
+// The one official Jammy artifact supplies the source Chrome and the real
+// native group. All other jobs keep their existing viewer proofs unchanged.
+if (requiresSiteOpen) it("opens the permitted B site from the authenticated MCP request and paints the same live tab",
+  () => exerciseNativeViewer(false, true), 95_000);
+
+async function exerciseNativeViewer(automatic: boolean, openFromChat = false): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), "viewer-inherited-e2e-"));
   const keyPath = join(directory, "key.pem"), certPath = join(directory, "cert.pem");
   const held = Promise.withResolvers<void>();
@@ -402,6 +412,7 @@ async function exerciseNativeViewer(automatic: boolean): Promise<void> {
   let child: ReturnType<typeof fork> | undefined;
   let bridge: Awaited<ReturnType<typeof openInheritedBWireFixture>> | undefined;
   let stopServer = async () => {};
+  let primaryFailure: unknown;
   try {
     await promisify(execFile)(await testOpenSsl(), [
       "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
@@ -423,47 +434,118 @@ async function exerciseNativeViewer(automatic: boolean): Promise<void> {
         compilerOptions: { target: ts.ScriptTarget.ES2024, module: ts.ModuleKind.ESNext },
       }).outputText] as const;
     })));
-    chrome = await chromium.launch({ headless: true, args: ["--ignore-certificate-errors-spki-list=" + pin] });
+    chrome = await chromium.launch({ headless: true, args: ["--ignore-certificate-errors-spki-list=" + pin],
+      ...(openFromChat ? { chromiumSandbox: true, executablePath: chromium.executablePath() } : {}),
+    });
     const context = await chrome.newContext();
     const page = await context.newPage();
     const transport = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
-    type Ready = { type: string; pid: number; port: number; selection: {
+    type Ready = { type: string; pid: number; port: number; selection?: {
       ownerScope: string; taskId: string; tabId: string; selectionRevision: number;
-    } };
+    }; browserScope?: { ownerScope: string; taskId: string; sessionId: string } };
     const running: { worker?: ReturnType<typeof fork>; observed?: Ready } = {};
     const wire = bridge = await openInheritedBWireFixture(server, origin, cert);
-    const edge = await prepareComposedViewerEdge(origin, password, taskId, tabId, async ownerScope => {
-      const worker = fork(fileURLToPath(new URL("browser-only-inherited-worker-child.ts", import.meta.url)), [], {
-        execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "pipe", "ipc"],
+    const edge = await prepareComposedBrowserOnlyConnection(origin, password, async ownerScope => {
+      const fixture = openFromChat ? "browser-only-native-tab-group-artifact.mjs" : "browser-only-inherited-worker-child.ts";
+      const env: NodeJS.ProcessEnv = { ...process.env, PLAYWRIGHT_BROWSERS_PATH: "0" };
+      if (openFromChat) { delete env.NODE_OPTIONS; delete env.NODE_PATH; }
+      const worker = fork(fileURLToPath(new URL(fixture, import.meta.url)), openFromChat ? ["--fixture-site-open"] : [], {
+        execArgv: openFromChat ? [] : ["--import", "tsx"], stdio: ["ignore", "ignore", "pipe", "ipc"],
+        ...(openFromChat ? { env } : {}),
       });
       child = running.worker = worker;
       let detail = "";
       worker.stderr?.on("data", data => { detail = (detail + String(data)).slice(-2_000); });
       expect(await waitForChildMessage(worker, () => detail)).toEqual({ type: "fixture:awaiting-start" });
-      const readiness = waitForChildMessage(worker, () => detail);
-      worker.send({ directory: join(directory, "worker"), ownerScope, taskId, tabId, transport });
+      const readiness = waitForChildMessage(worker, () => detail, openFromChat ? 45_000 : 15_000);
+      worker.send(openFromChat ? { ownerScope, transport } : { directory: join(directory, "worker"), ownerScope, taskId, tabId, transport });
       running.observed = await readiness as Ready;
     }, wire.edgeSocket);
     const { worker, observed: ready } = running;
     if (!worker || !ready) throw new Error("Expected the native Worker before acquiring the timed B lease");
-    const approved = edge.selection;
+    const approved = edge.lease;
     expect(ready.type).toBe("fixture:ready");
     expect(ready.pid).not.toBe(process.pid);
-    expect(ready.selection).toMatchObject({ ownerScope: approved.ownerUserId, taskId, tabId });
     const channel = {
       origin: "http://127.0.0.1:" + ready.port, transportBearer: transport, maxPayloadBytes: 384 * 1024,
     };
     expect(await readBrowserOnlyWorkerFrame(channel, {
       grantId: crypto.randomUUID(), requestId: crypto.randomUUID(), signal: new AbortController().signal, isCurrent: () => true,
     })).toBeNull(); // Worker with IPC open is still OFF without the exact claimed grant.
-    const scope = { ...approved, selectionRevision: ready.selection.selectionRevision };
     const keySelection = "fixture:actual-child-selection";
-    await edge.storage.put(keySelection, scope);
+    let scope: BrowserOnlyViewerSelection;
+    if (openFromChat) {
+      const pinned = ready.browserScope;
+      expect(ready).not.toHaveProperty("selection");
+      if (!pinned || pinned.ownerScope !== approved.ownerUserId) throw new Error("Expected the actual child's owner/session/task");
+      const gotPin = waitForChildMessage(worker, () => "B lease binding");
+      worker.send({ type: "fixture:site-open:lease", lease: approved });
+      expect(await gotPin).toEqual({ type: "fixture:site-open:bound" });
+      const siteId = "synthetic-dnr-document", policyRevision = 1;
+      wire.mountOpen(worker, c => c.ownerUserId === approved.ownerUserId && c.sessionId === pinned.sessionId &&
+        c.taskId === pinned.taskId && c.registrationId === approved.registrationId && c.runtimeId === approved.runtimeId &&
+        c.browserEpoch === approved.browserEpoch && c.slotRevision === approved.slotRevision && c.siteId === siteId &&
+        c.policyRevision === policyRevision && c.connectionGeneration === approved.connectionGeneration &&
+        c.attemptId === approved.attemptId && c.leaseExpiresAtMs === approved.leaseExpiresAtMs);
+      expect(await edge.lane.readBrowserOnlyOpenedSite(edge.storage)).toBeNull();
+      const bearer = await fixtureMcpBearer(edge.oauth, origin, password);
+      const manifest = [{ name: "browser_open" }];
+      const control = createMcpControlPlane({
+        manifest, catalogMetadata: {}, serverIdentity: { name: "synthetic-b", version: "0" }, authenticator: edge.oauth,
+        execution: { getGeneration: () => null, isReady: () => true,
+          execute: async () => { throw new Error("B must never use legacy execution"); } },
+        browserOnlyOpen: async (input, principal, request) => {
+          const result = await edge.lane.requestBrowserOnlyOpen(input.operationId, input.siteId, request.signal, {
+            principal,
+            readAuthorization: async (tx, requested) => {
+              if (requested !== siteId || worker.connected !== true) return null;
+              const actual = await edge.oauthFor(tx).authenticate(request).catch(() => null);
+              return actual?.userId === pinned.ownerScope && actual.subject === principal.subject ? {
+                ownerUserId: actual.userId, subject: actual.subject, sessionId: pinned.sessionId,
+                taskId: pinned.taskId, policyRevision,
+              } : null;
+            },
+            dispatch: wire.openSite,
+            abandon: wire.abandonOpen,
+          });
+          return result ? { tab: result.tab } : null;
+        },
+      });
+      const input = { browserMode: "browser-only", siteId, operationId: crypto.randomUUID() };
+      const call = async (args: unknown, authorized = true) => (await control.handle(new Request(origin + "/mcp", {
+        method: "POST", headers: authorized ? { authorization: "Bearer " + bearer } : {},
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "browser_open", arguments: args } }),
+      })));
+      expect((await call(input, false)).status).toBe(401);
+      expect(await (await call({ ...input, siteId: "not-configured" })).json()).toHaveProperty("error");
+      expect(await (await call({ ...input, url: origin })).json()).toHaveProperty("error");
+      expect(await edge.lane.readBrowserOnlyOpenedSite(edge.storage)).toBeNull();
+      const response = await (await call(input)).json() as { result?: { structuredContent?: unknown } };
+      const tab = browserTabResultSchema.parse(response.result?.structuredContent).tab;
+      expect(tab).toMatchObject({ taskId: pinned.taskId, purpose: siteId, ownership: "mcp", title: "DNR fixture" });
+      const receipt = await edge.lane.readBrowserOnlyOpenedSite(edge.storage);
+      if (!receipt || receipt.tabId !== tab.tabId || receipt.operationId !== input.operationId) {
+        throw new Error("Expected the locally registered logical tab from the B opening");
+      }
+      expect(await (await call(input)).json()).toHaveProperty("error");
+      expect(await (await call({ ...input, operationId: crypto.randomUUID() })).json()).toHaveProperty("error");
+      scope = { ...approved, taskId: pinned.taskId, tabId: tab.tabId, selectionRevision: receipt.selectionRevision };
+    } else {
+      expect(ready.selection).toMatchObject({ ownerScope: approved.ownerUserId, taskId, tabId });
+      if (!ready.selection) throw new Error("Expected the existing fixture selection");
+      scope = { ...approved, taskId, tabId, selectionRevision: ready.selection.selectionRevision };
+      await edge.storage.put(keySelection, scope);
+    }
     const automaticSelection = { selection: scope, profileId: "fixture-linux-b", keyVersion: 1,
       keyFingerprint: edge.keyFingerprint, phase: "view-only-safe" as const };
     type SelectionReader = ConstructorParameters<typeof BrowserOnlyViewerConsentAuthority>[0]["readCurrentSelection"];
-    const readCurrentSelection: SelectionReader = async tx =>
-      edge.lane.ownsSocket(edge.socket) && child?.connected === true ? await tx.get<typeof scope>(keySelection) ?? null : null;
+    const readCurrentSelection: SelectionReader = async tx => {
+      if (!edge.lane.ownsSocket(edge.socket) || child?.connected !== true) return null;
+      if (!openFromChat) return await tx.get<typeof scope>(keySelection) ?? null;
+      const receipt = await edge.lane.readBrowserOnlyOpenedSite(tx);
+      return receipt?.tabId === scope.tabId && receipt.taskId === scope.taskId &&
+        receipt.selectionRevision === scope.selectionRevision ? scope : null;
+    };
     const authority = new BrowserOnlyViewerConsentAuthority({
       origin, storage: edge.storage, ownerOAuth: edge.oauth, readCurrentSelection,
       runAuthorityMutation: work => edge.lane.runAuthorityMutation(work),
@@ -474,7 +556,7 @@ async function exerciseNativeViewer(automatic: boolean): Promise<void> {
     });
     const owner = await edge.oauth.authenticateViewer(password);
     if (!owner) throw new Error("Expected the fixture owner");
-    const grantViewPath = "/viewer/runtime/" + [scope.runtimeId, scope.browserEpoch, taskId, tabId].join("/");
+    const grantViewPath = "/viewer/runtime/" + [scope.runtimeId, scope.browserEpoch, scope.taskId, scope.tabId].join("/");
     let leaseSignal: AbortSignal | undefined;
     let captures = 0;
     let legacy = 0;
@@ -660,19 +742,41 @@ async function exerciseNativeViewer(automatic: boolean): Promise<void> {
     expect(await page.evaluate("document.body.dataset.paintCount")).toBe("1");
     expect(captures).toBe(4);
     expect(legacy).toBe(0);
+  } catch (error) {
+    primaryFailure = error;
+    throw error;
   } finally {
     release.resolve();
     nextRelease.resolve();
     bridge?.close();
-    if (child && child.exitCode === null && child.signalCode === null) {
+    const stopChild = async () => {
+      if (!child) return;
       const worker = child;
-      const done = once(worker, "exit");
-      worker.kill();
-      const killTimer = setTimeout(() => worker.kill("SIGKILL"), 2_000);
-      try { await done; } finally { clearTimeout(killTimer); }
+      if (worker.exitCode === null && worker.signalCode === null) {
+        const done = once(worker, "exit");
+        if (!openFromChat) worker.kill();
+        else if (worker.connected) worker.disconnect();
+        const killTimer = setTimeout(() => worker.kill("SIGKILL"), 2_000);
+        try { await done; } finally { clearTimeout(killTimer); }
+      }
+      if (openFromChat && (worker.exitCode !== 0 || worker.signalCode !== null)) {
+        throw new Error("Native B child cleanup was not clean (exit=" + worker.exitCode + ", signal=" + worker.signalCode + ")");
+      }
+    };
+    if (openFromChat) {
+      const cleanupErrors: unknown[] = [];
+      for (const cleanup of [stopChild, async () => { await chrome?.close(); }, stopServer,
+        () => rm(directory, { recursive: true, force: true })]) {
+        try { await cleanup(); } catch (error) { cleanupErrors.push(error); }
+      }
+      if (cleanupErrors.length) throw new AggregateError(
+        primaryFailure ? [primaryFailure, ...cleanupErrors] : cleanupErrors, "Native B proof or cleanup failed",
+      );
+    } else {
+      await stopChild();
+      await chrome?.close();
+      await stopServer();
+      await rm(directory, { recursive: true, force: true });
     }
-    await chrome?.close();
-    await stopServer();
-    await rm(directory, { recursive: true, force: true });
   }
 }

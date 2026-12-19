@@ -23,6 +23,15 @@ const release = join(directory, "release");
 const extension = join(directory, "extension");
 const data = join(directory, "state");
 const lifetime = new AbortController();
+const siteMode = process.argv[2] === "--fixture-site-open";
+let startup;
+if (siteMode) {
+  assert.equal(process.connected, true);
+  startup = once(process, "message");
+  process.once("disconnect", () => lifetime.abort());
+  process.once("SIGTERM", () => lifetime.abort());
+  process.send({ type: "fixture:awaiting-start" });
+}
 let driver;
 let runtime;
 let dnrUpstream;
@@ -48,6 +57,11 @@ async function stopFixtureHttps() {
 mark("starting");
 let fixtureFailed;
 try {
+  const [start] = startup ? await within("IPC startup", startup) : [];
+  if (siteMode) {
+    assert.ok(start && /^[A-Za-z0-9:_-]{1,128}$/u.test(start.ownerScope) && start.ownerScope !== "legacy-local");
+    assert.ok(/^[A-Za-z0-9_-]{43}$/u.test(start.transport));
+  }
   await stageBrowserOnlyWorkerArtifact(root, release);
   const dist = join(release, "services/browser-worker/dist");
   // This process has no Jest, TS loader, source imports or env search path.
@@ -58,10 +72,11 @@ try {
     return import(pathToFileURL(required));
   };
   const [
-    { BrowserWorkerApplication }, { createBrowserSession, remoteTabIdFor }, { hashOwnerScope },
+    { BrowserWorkerApplication }, { createBrowserSession, remoteTabIdFor }, { BrowserTaskRegistry, hashOwnerScope },
     { BrowserSessionRegistry }, { browserOnlyNativeGroupManifest, observeBrowserOnlyNativeGroup },
     { DirectPlaywrightDriver }, { BrowserRuntime }, { createBrowserOnlyOpenedSiteReader },
     { BrowserSitePolicyRegistry, isAuthorizedSiteRequestAllowed }, { BrowserSiteGrantRegistry },
+    { createBrowserOnlyInheritedWorkerData },
   ] = await Promise.all([
     load("controllers/browser-worker-application.js"), load("domain/browser-session-model.js"),
     load("domain/browser-task-registry.js"), load("domain/session-registry.js"),
@@ -69,6 +84,7 @@ try {
     load("services/browser-runtime.js"),
     load("browser-only-opened-site-selection.js", join(release, "packages/mcp-core/dist")),
     load("domain/authorized-site-policy.js"), load("domain/browser-site-grant-registry.js"),
+    load("browser-only-inherited-server.js"),
   ]);
   const fromRelease = createRequire(pathToFileURL(join(dist, "server.js")));
   const { chromium } = fromRelease("playwright");
@@ -95,7 +111,8 @@ try {
       reply.writeHead(302, { location: "/excluded" }).end();
     } else if (request.url === "/allowed") {
       counted.allowed++;
-      reply.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>DNR fixture</title>");
+      reply.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>DNR fixture</title>" +
+        (siteMode ? "<style>html,body{margin:0;background:#ef1510}</style>" : ""));
     } else if (request.url === "/excluded") {
       counted.excluded++;
       reply.writeHead(204).end();
@@ -127,7 +144,7 @@ try {
   }), true);
   const config = {
     privateSitePolicies: [dnrSite],
-    host: "127.0.0.1", port: 3350, token: "synthetic-native-group-runtime", mode: "interactive",
+    host: "127.0.0.1", port: 3350, token: siteMode ? start.transport : "synthetic-native-group-runtime", mode: "interactive",
     profileMode: "persistent", headless: true, runtimeDirectory: data, privateDirectory: join(directory, "private"),
     taskIdleTtlMs: 120_000, maxPayloadBytes: 1024 * 1024, connectTimeoutMs: 5_000, operationTimeoutMs: 5_000,
     actionTimeoutMs: 2_000, navigationTimeoutMs: 5_000, outputMaxBytes: 1024 * 1024,
@@ -182,6 +199,180 @@ try {
   const group = await observeBrowserOnlyNativeGroup(browser, extensionOrigin, lifetime.signal);
   if (!group) throw new Error("Expected the private extension document with site service workers blocked");
   const pages = new Map();
+  // Independent extension control document, never the target renderer. In
+  // this fixture Chromium may stop acknowledging a Playwright Page.close
+  // on a denied document. Keep DNR active until exact closure is observed.
+  const closeNative = (control, page, expected) => within("close exact native Page", (async () => {
+    if (page.isClosed()) return;
+    const closed = once(page, "close");
+    const removed = await control.evaluate(async target => {
+      const tab = await globalThis.chrome.tabs.get(target.tabId).catch(() => null);
+      if (!tab || tab.id !== target.tabId || tab.windowId !== target.windowId ||
+          tab.groupId !== target.groupId) return false;
+      await globalThis.chrome.tabs.remove(tab.id);
+      return true;
+    }, expected);
+    assert.equal(removed, true);
+    mark("exact native tab remove acknowledged");
+    await closed;
+    assert.equal(page.isClosed(), true);
+    mark("exact Playwright Page close observed");
+    const absent = await control.evaluate(async target => {
+      const own = await globalThis.chrome.tabs.getCurrent();
+      const windowTabs = await globalThis.chrome.tabs.query({ windowId: target.windowId });
+      return !!own && own.windowId === target.windowId && windowTabs.some(tab => tab.id === own.id) &&
+        !windowTabs.some(tab => tab.id === target.tabId);
+    }, expected);
+    assert.equal(absent, true);
+    assert.equal(group.member(page), null);
+  })());
+  if (siteMode) {
+    const context = { ownerScope: start.ownerScope, signal: lifetime.signal };
+    const active = new BrowserTaskRegistry([], 120_000).create(context);
+    const session = createBrowserSession("direct", active.createdAt);
+    const scope = Object.freeze({ ownerScope: context.ownerScope, taskId: active.taskId, sessionId: session.sessionId });
+    const store = new BrowserSessionRegistry(data);
+    await store.save([session], [], [], [active]);
+    const localGroup = { ended: group.ended,
+      member(remoteId) { const page = pages.get(remoteId); return page ? group.member(page) : null; } };
+    runtime = await BrowserRuntime.create(config, () => driver, { browserOnlyPassiveTabs: scope,
+      browserOnlyNativeGroup: localGroup });
+    await runtime.tabs({ taskId: scope.taskId }, context);
+    const control = await browser.newPage();
+    await control.goto(group.bindUrl);
+    const update = async (removeRuleIds, addRules, expected) => {
+      const actual = await control.evaluate(async value => {
+        await globalThis.chrome.declarativeNetRequest.updateSessionRules(value);
+        return (await globalThis.chrome.declarativeNetRequest.getSessionRules()).sort((a, b) => a.id - b.id);
+      }, { removeRuleIds, addRules });
+      assert.ok(isDeepStrictEqual(actual, expected), "Expected exact native tab DNR authority");
+    };
+    let lease;
+    let drainOpenedPage;
+    const inherited = createBrowserOnlyInheritedWorkerData(config, runtime, scope, lifetime.signal, {
+      driver, group: localGroup,
+      isCurrent(c) {
+        return !!lease && c.siteId === dnrSite.siteId && c.policyRevision === 1 && c.ownerUserId === scope.ownerScope &&
+          c.sessionId === scope.sessionId && c.taskId === scope.taskId && c.registrationId === lease.registrationId &&
+          c.runtimeId === lease.runtimeId && c.browserEpoch === lease.browserEpoch && c.attemptId === lease.attemptId &&
+          c.slotRevision === lease.slotRevision && c.connectionGeneration === lease.connectionGeneration &&
+          c.leaseExpiresAtMs === lease.leaseExpiresAtMs && !lifetime.signal.aborted;
+      },
+      async open(policy, signal, current) {
+        assert.equal(policy.siteId, dnrSite.siteId);
+        if (!current() || signal.aborted) return null;
+        const before = new Set(browser.pages());
+        const created = (await driver.newTab(group.bindUrl)).find(tab => tab.current);
+        const page = driver.currentPage();
+        if (!created?.id || before.has(page)) throw new Error("Expected a newly owned Page, never a focused old tab");
+        const remoteId = remoteTabIdFor("direct", created);
+        let native;
+        let block;
+        let installed = false;
+        let cleanup;
+        const done = () => cleanup ??= (async () => {
+          driver.disablePrivateOrigin(dnrOrigin);
+          const cleanupErrors = [];
+          try {
+            if (installed && !page.isClosed()) await update([2, 3, 4], [], [block]);
+          } catch (error) { cleanupErrors.push(error); }
+          try {
+            if (!page.isClosed()) {
+              if (native) await closeNative(control, page, native);
+              else await within("close unbound new Page", page.close());
+            }
+            pages.delete(remoteId);
+            if (installed && page.isClosed()) await update([1, 2, 3, 4], [], []);
+          } catch (error) { cleanupErrors.push(error); }
+          if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "Exact opened Page cleanup failed");
+        })();
+        drainOpenedPage = done;
+        const cancelNavigation = () => { void done().catch(() => {}); };
+        let complete = false;
+        let failed;
+        try {
+          native = await group.bind(page);
+          if (!native || !current() || signal.aborted) return null;
+          pages.set(remoteId, page);
+          const membership = group.member(page);
+          if (!membership) return null;
+          block = { id: 1, priority: 1, action: { type: "block" },
+            condition: { tabIds: [native.tabId], resourceTypes: ["main_frame"] } };
+          const allows = paths.map((pathname, index) => ({
+            id: 2 + index, priority: 2, action: { type: "allow" }, condition: {
+              tabIds: [native.tabId], resourceTypes: ["main_frame"], requestMethods: ["get"],
+              urlFilter: "|" + dnrOrigin + pathname + "|", isUrlFilterCaseSensitive: true,
+            },
+          }));
+          await update([], [block, ...allows], [block, ...allows]);
+          installed = true;
+          await page.setViewportSize({ width: 16, height: 16 });
+          const expires = new Date(lease.leaseExpiresAtMs).toISOString();
+          driver.enablePrivateOrigin(dnrOrigin, expires);
+          await driver.selectTabByRemoteId(remoteId);
+          assert.equal(driver.currentPage(), page);
+          driver.setActivePageAllowedOrigins(policy.allowedOrigins, expires);
+          driver.setActivePageRequestPolicy(policy);
+          // Chromium may have sent an already-started request. Cancellation
+          // fences subsequent navigation and retires this exact owned Page.
+          signal.addEventListener("abort", cancelNavigation, { once: true });
+          if (!current() || signal.aborted || group.member(page) !== membership) return null;
+          assert.deepEqual(counted, { entry: 0, allowed: 0, excluded: 0, blockedHop: 0 });
+          await driver.navigate({ url: policy.entryUrl }, { signal });
+          const remote = (await driver.listTabs()).find(tab => tab.id === created.id);
+          assert.equal(driver.currentPage(), page);
+          assert.equal(page.url(), dnrOrigin + "/allowed");
+          assert.equal(group.member(page), membership);
+          assert.deepEqual(counted, { entry: 1, allowed: 1, excluded: 0, blockedHop: 0 });
+          assert.ok([...before].every(tab => !tab.isClosed()));
+          if (!remote || !current() || signal.aborted) return null;
+          complete = true;
+          return { remote, close: done };
+        } catch (error) {
+          failed = error;
+          throw error;
+        } finally {
+          signal.removeEventListener("abort", cancelNavigation);
+          if (!complete) {
+            try { await done(); }
+            catch (error) { throw new AggregateError(failed ? [failed, error] : [error], "B opening failed during cleanup"); }
+          }
+        }
+      },
+    });
+    const { listener } = inherited;
+    let siteFailure;
+    try {
+      listener.listen(0, "127.0.0.1");
+      await within("Worker HTTPS fixture bridge", once(listener, "listening"));
+      const address = listener.address();
+      assert.ok(address && typeof address === "object");
+      const observed = once(process, "message");
+      process.send({ type: "fixture:ready", pid: process.pid, port: address.port, browserScope: scope });
+      const [message] = await within("Pinned B lease", observed);
+      assert.equal(message.type, "fixture:site-open:lease");
+      assert.equal(message.lease.ownerUserId, scope.ownerScope);
+      assert.equal(message.lease.slotId, "auxiliary");
+      assert.ok(Date.now() < message.lease.leaseExpiresAtMs);
+      lease = Object.freeze(message.lease);
+      process.send({ type: "fixture:site-open:bound" });
+      if (!lifetime.signal.aborted) await once(lifetime.signal, "abort");
+    } catch (error) {
+      siteFailure = error;
+      throw error;
+    } finally {
+      const errors = [];
+      try {
+        if (drainOpenedPage) await within("drain exact opened Page", drainOpenedPage());
+      } catch (error) { errors.push(error); }
+      try {
+        inherited.close();
+        listener.closeAllConnections();
+        if (listener.listening) await within("Worker operations close", new Promise(resolve => listener.close(resolve)));
+      } catch (error) { errors.push(error); }
+      if (errors.length) throw new AggregateError(siteFailure ? [siteFailure, ...errors] : errors, "Site-mode cleanup failed");
+    }
+  } else {
   const openOwnedPage = async (inside) => {
     const entry = (await driver.newTab(group.bindUrl)).find(tab => tab.current);
     const page = driver.currentPage();
@@ -288,7 +479,8 @@ try {
     } catch (error) { cleanupErrors.push(error); }
     try {
       mark("close exact Page");
-      await within("close exact Page", page.close());
+      if (!dnrFailed) assert.equal(page.isClosed(), false, "The DNR Page must be open before the native close");
+      await closeNative(control, page, native);
       assert.equal(page.isClosed(), true);
       await setRules("remove closed Page rules", [block.id, ...allows.map(rule => rule.id)], [], []);
     } catch (error) { cleanupErrors.push(error); }
@@ -441,6 +633,7 @@ try {
   await observerPage.close();
   assert.equal(group.ended.aborted, true);
   assert.equal(refs(), null);
+  }
 } catch (error) {
   fixtureFailed = error;
   throw error;
@@ -459,4 +652,4 @@ try {
   }
   mark("finished");
 }
-console.log("Staged Browser Worker dist: sandboxed native group, navigation, revocation, and DNR document boundary PASS");
+if (!siteMode) console.log("Staged Browser Worker dist: sandboxed native group, navigation, revocation, and DNR document boundary PASS");
