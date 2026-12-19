@@ -279,26 +279,19 @@ jobs:
         if: github.event_name == 'pull_request' && (needs.impact.outputs.docsOnly != 'true')
         run: npm run ci:contracts
 
-      - name: Build shared test dependency
+      - name: Build dependencies for PR tests and segmented typecheck
         if: >-
           github.event_name == 'pull_request' &&
-          ((needs.impact.outputs.shared == 'true') ||
-           (needs.impact.outputs.workspaceAgent == 'true') ||
-           (needs.impact.outputs.mcpGateway == 'true') ||
-           (needs.impact.outputs.browserWorker == 'true'))
-        run: npm run build --workspace @vs-code-gpt/shared
-
-      - name: Build Edge protocol test dependency
-        if: >-
-          github.event_name == 'pull_request' &&
-          ((needs.impact.outputs.edgeProtocol == 'true') || (needs.impact.outputs.mcpGateway == 'true'))
-        run: npm run build --workspace @mcp-access-stack/edge-protocol
-
-      - name: Build Workspace Agent test dependency
-        if: >-
-          github.event_name == 'pull_request' &&
-          ((needs.impact.outputs.workspaceAgent == 'true') || (needs.impact.outputs.mcpGateway == 'true'))
-        run: npm run build --workspace @vs-code-gpt/local-agent
+          (needs.impact.outputs.shared == 'true' ||
+           needs.impact.outputs.edgeProtocol == 'true' ||
+           needs.impact.outputs.workspaceAgent == 'true' ||
+           needs.impact.outputs.mcpGateway == 'true' ||
+           needs.impact.outputs.browserWorker == 'true' ||
+           needs.impact.outputs.rootBroad == 'true')
+        run: >-
+          npm run build --workspace @vs-code-gpt/shared &&
+          npm run build --workspace @mcp-access-stack/edge-protocol &&
+          npm run build --workspace @vs-code-gpt/local-agent
 
       - name: Test MCP core
         if: github.event_name == 'pull_request' && (needs.impact.outputs.shared == 'true')

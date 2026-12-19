@@ -40,7 +40,7 @@ describe("VM2 Snap Chromium provider", () => {
       BROWSER_WORKER_HEADLESS: "true",
     });
     inspectVm2ProfileSlot.mockResolvedValue({ status: "supervisor-required", privateDirectory, userDataDirectory });
-    return { config, provisioned: { stateRoot, ...binding } };
+    return { config, userDataDirectory, provisioned: { stateRoot, ...binding } };
   }
 
   it("does not launch when the deployment pin or exclusive profile lease no longer matches", async () => {
@@ -67,8 +67,9 @@ describe("VM2 Snap Chromium provider", () => {
     const pages = jest.fn(() => []);
     const route = jest.fn(async () => {});
     const instance = { close, pages, route } as unknown as Awaited<ReturnType<typeof chromium.launchPersistentContext>>;
-    const observeLaunched = jest.fn(async () => ({ ...installed, sandboxed: true, revision: "4000",
-      userDataDirectory: slot.config.userDataDirectory! }));
+    const observeLaunched = jest.fn<Parameters<typeof createVm2SnapChromiumProvider>[0]["observeLaunched"]>(
+      async () => ({ ...installed, sandboxed: true, revision: "4000", userDataDirectory: slot.userDataDirectory }),
+    );
     const provider = createVm2SnapChromiumProvider({
       provisioned: slot.provisioned, binding, pin, lifetime: new AbortController().signal, requestReap: () => {}, holdsProfileLock: () => true,
       readInstalled: async () => installed, observeLaunched,
@@ -79,7 +80,7 @@ describe("VM2 Snap Chromium provider", () => {
     const launch = jest.spyOn(chromium, "launchPersistentContext").mockResolvedValue(instance);
     await expect(driver.connect()).rejects.toThrow("VM2 Chromium Snap process was not attested");
     expect(launch).toHaveBeenCalledTimes(1);
-    expect(launch).toHaveBeenCalledWith(slot.config.userDataDirectory, expect.objectContaining({
+    expect(launch).toHaveBeenCalledWith(slot.userDataDirectory, expect.objectContaining({
       executablePath: "/snap/bin/chromium",
       chromiumSandbox: true,
       serviceWorkers: "block",
@@ -93,7 +94,7 @@ describe("VM2 Snap Chromium provider", () => {
   it("bounds a stalled installed probe before starting Chromium", async () => {
     const slot = await profileFixture();
     const readInstalled = jest.fn(() => new Promise<null>(() => {}));
-    const requestReap = jest.fn();
+    const requestReap = jest.fn<() => void>();
     const provider = createVm2SnapChromiumProvider({
       provisioned: slot.provisioned, binding, pin, lifetime: new AbortController().signal,
       requestReap, holdsProfileLock: () => true, readInstalled, observeLaunched: async () => null,
@@ -118,7 +119,7 @@ describe("VM2 Snap Chromium provider", () => {
     const proxyStop = jest.spyOn(BrowserNetworkGuardProxy.prototype, "stop");
     const open = Promise.withResolvers<void>();
     const proof = Promise.withResolvers<typeof installed & { sandboxed: boolean; userDataDirectory: string }>();
-    const requestReap = jest.fn();
+    const requestReap = jest.fn<() => void>();
     let observationSignal: AbortSignal | undefined;
     const provider = createVm2SnapChromiumProvider({
       provisioned: slot.provisioned, binding, pin, lifetime: new AbortController().signal,
@@ -135,7 +136,7 @@ describe("VM2 Snap Chromium provider", () => {
     expect(proxyStop).toHaveBeenCalled();
     expect(requestReap).toHaveBeenCalledTimes(1);
     expect(close).toHaveBeenCalledTimes(1);
-    proof.resolve({ ...installed, sandboxed: true, userDataDirectory: slot.config.userDataDirectory! });
+    proof.resolve({ ...installed, sandboxed: true, userDataDirectory: slot.userDataDirectory });
     await expect(driver.connect()).rejects.toThrow();
     expect(driver.isConnected()).toBe(false);
     expect(launch).toHaveBeenCalledTimes(1);
@@ -151,7 +152,7 @@ describe("VM2 Snap Chromium provider", () => {
     const close = jest.fn(async () => { disposed.resolve(); });
     const pages = jest.fn(() => []);
     const instance = { close, pages } as unknown as Awaited<ReturnType<typeof chromium.launchPersistentContext>>;
-    const requestReap = jest.fn();
+    const requestReap = jest.fn<() => void>();
     const observeLaunched = jest.fn(async () => null);
     const provider = createVm2SnapChromiumProvider({
       provisioned: slot.provisioned, binding, pin, lifetime: new AbortController().signal,
