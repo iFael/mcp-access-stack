@@ -13,14 +13,28 @@ const password = "synthetic viewer proof password";
 
 function storage() {
   const rows = new Map<string, unknown>();
-  const tx = {
-    async get<T>(key: string) { return rows.get(key) as T | undefined; },
-    async put<T>(key: string, value: T) { rows.set(key, structuredClone(value)); },
-    async delete(key: string) { return rows.delete(key); },
-    async list<T>() { return new Map<string, T>(); },
-  };
-  const store = { ...tx, async transaction<T>(work: (t: typeof tx) => Promise<T>) { return work(tx); } };
-  return { tx, store, rows };
+  let afterStagedPut: (() => void) | undefined;
+  function access(target: Map<string, unknown>, staged = false) {
+    return {
+      async get<T>(key: string) { return target.get(key) as T | undefined; },
+      async put<T>(key: string, value: T) {
+        target.set(key, structuredClone(value));
+        if (staged) afterStagedPut?.();
+      },
+      async delete(key: string) { return target.delete(key); },
+      async list<T>() { return new Map<string, T>(); },
+    };
+  }
+  const tx = access(rows);
+  const store = { ...tx, async transaction<T>(work: (t: typeof tx) => Promise<T>) {
+    const staged = structuredClone(rows);
+    const result = await work(access(staged, true));
+    // A rejected callback cannot publish either staged row.
+    rows.clear();
+    for (const [key, value] of staged) rows.set(key, value);
+    return result;
+  } };
+  return { tx, store, rows, afterStagedPut(hook?: () => void) { afterStagedPut = hook; } };
 }
 
 function post(cookie?: string, source = origin) {
@@ -136,4 +150,136 @@ it("issues the exact B consent, claims it once and revokes only the identified g
   afterIssue = () => { time = 121_000; };
   expect(await authority.confirm(post(), late.operationId, late.confirmationDigest, password)).toBeNull();
   expect(await authority.confirm(post(), late.operationId, late.confirmationDigest, password)).toBeNull();
+});
+
+it("renews automatic B viewing after reconnect without replay or a second owner confirmation", async () => {
+  const s = storage();
+  const account = await new EdgeAccountStore(s.store).createSingleUserIdentity("Synthetic automatic B owner");
+  const oauth = new EdgeOwnerOAuth(s.store, {
+    publicBaseUrl: new URL(origin), mcpPath: "/mcp", scopes: ["workspaces:read"],
+    accessTokenTtlSeconds: 60, refreshTokenTtlSeconds: 600, resourceName: "Automatic B fixture",
+  });
+  await oauth.rotateOwnerPassword(password);
+  await oauth.activateSingleUser(account.id);
+  const owner = await oauth.authenticateViewer(password);
+  if (!owner) throw new Error("Expected the owner");
+  const selection = {
+    slotId: "auxiliary" as const, ownerUserId: owner.userId, registrationId: "registered-b",
+    runtimeId, browserEpoch, taskId, tabId, slotRevision: 1, selectionRevision: 1,
+    connectionGeneration: 1, attemptId: "initial-attempt", leaseExpiresAtMs: 10_000,
+  };
+  const identity = { profileId: "profile-b", keyVersion: 1, keyFingerprint: "1".repeat(64) };
+  const selected = { ...identity, selection, phase: "view-only-safe" as const };
+  const ownerSession = { ...owner, sessionRef: "dedicated-viewer-b", expiresAtMs: 15_000 };
+  const switchRequest = (signal?: AbortSignal) => new Request(origin + "/admin/devices", { method: "POST",
+    headers: { origin, "sec-fetch-site": "same-origin" }, ...(signal ? { signal } : {}) });
+  const view = (scope = selection, cookie = "fixture-b-session=authenticated") => frame(cookie,
+    "/viewer/runtime/" + [scope.runtimeId, scope.browserEpoch, scope.taskId, scope.tabId].join("/"));
+  const observationKey = "fixture:b-observation";
+  const viewerKey = "fixture:b-viewer";
+  await s.store.put(observationKey, selected);
+  await s.store.put(viewerKey, ownerSession);
+  const capture = new AbortController();
+  let recheck: (() => Promise<boolean>) | undefined;
+  let cancelSelectionRead: AbortController | undefined;
+  let time = 1_000;
+  const authority = new BrowserOnlyViewerConsentAuthority({
+    origin, storage: s.store, ownerOAuth: oauth, now: () => time,
+    readCurrentSelection: async tx => (await tx.get<typeof selected>(observationKey))?.selection ?? null,
+    automatic: {
+      readAuthorizedSelection: async tx => {
+        const observed = await tx.get<typeof selected>(observationKey) ?? null;
+        cancelSelectionRead?.abort();
+        cancelSelectionRead = undefined;
+        return observed;
+      },
+      readOwnerViewerSession: async (tx, request) => request.headers.get("cookie") === "fixture-b-session=authenticated"
+        ? await tx.get<typeof ownerSession>(viewerKey) ?? null : null,
+    },
+    runAuthorityMutation: async work => {
+      const result = await work();
+      if (recheck && !await recheck()) capture.abort();
+      return result;
+    },
+  });
+  const authenticateOwner = oauth.authenticateViewer.bind(oauth);
+  const confirmOwner = jest.spyOn(oauth, "authenticateViewer");
+  const open = (scope = selection, cookie?: string) => authority.openAutomatic(view(scope, cookie), scope);
+  expect(await open()).toBeNull();
+  const alreadyCanceled = AbortSignal.abort();
+  expect(await authority.configureAutomatic(switchRequest(alreadyCanceled), password, null, selected)).toBeNull();
+  expect(confirmOwner).not.toHaveBeenCalled();
+  const duringAuth = new AbortController();
+  confirmOwner.mockImplementationOnce(async candidate => {
+    const identity = await authenticateOwner(candidate);
+    duringAuth.abort();
+    return identity;
+  });
+  expect(await authority.configureAutomatic(switchRequest(duringAuth.signal), password, null, selected)).toBeNull();
+  const duringSelection = new AbortController();
+  cancelSelectionRead = duringSelection;
+  expect(await authority.configureAutomatic(switchRequest(duringSelection.signal), password, null, selected)).toBeNull();
+  expect(duringSelection.signal.aborted).toBe(true);
+  expect(await open()).toBeNull();
+  confirmOwner.mockClear();
+  const enabled = await authority.configureAutomatic(switchRequest(), password, null, selected);
+  if (!enabled) throw new Error("Expected one explicit owner enable");
+  expect(await open(selection, "administrator=fixture")).toBeNull();
+  const first = await open();
+  if (!first) throw new Error("Expected automatic frame authority");
+  const initial = await first.authenticate();
+  if (!initial) throw new Error("Expected first grant");
+  expect(await first.claimGrant(s.tx, initial)).toBe(true);
+  expect(await open()).toBeNull();
+  time = initial.expiresAtMs;
+  expect(await first.checkGrant(s.tx, initial)).toBe(false);
+  const renewed = await open();
+  const current = await renewed?.authenticate();
+  if (!renewed || !current) throw new Error("Expected a bounded renewal on the same lease");
+  expect(current.grantId).not.toBe(initial.grantId);
+  expect(current.expiresAtMs).toBe(selection.leaseExpiresAtMs);
+  expect(await renewed.claimGrant(s.tx, current)).toBe(true);
+
+  const next = { ...selection, browserEpoch: "22222222-2222-4222-8222-222222222223", selectionRevision: 2,
+    connectionGeneration: 2, attemptId: "next-attempt", leaseExpiresAtMs: 11_000 };
+  await s.store.put(observationKey, { ...selected, selection: next });
+  expect(await renewed.checkGrant(s.tx, current)).toBe(false);
+  expect(await open()).toBeNull();
+  await s.store.put(observationKey, { ...selected, selection: next, keyVersion: 2 });
+  expect(await open(next)).toBeNull();
+  await s.store.put(observationKey, { ...selected, selection: { ...next, tabId: "not-allowed" } });
+  expect(await open({ ...next, tabId: "not-allowed" })).toBeNull();
+  await s.store.put(observationKey, { ...selected, selection: next, phase: "login" });
+  expect(await open(next)).toBeNull();
+  await s.store.put(observationKey, { ...selected, selection: next });
+  await s.store.put(viewerKey, { ...ownerSession, credentialVersion: "not-current" });
+  expect(await open(next)).toBeNull();
+  await s.store.put(viewerKey, ownerSession);
+  const second = await open(next);
+  if (!second) throw new Error("Expected fresh grant after reconnect");
+  const successor = await second.authenticate();
+  if (!successor) throw new Error("Expected successor grant");
+  expect(successor.grantId).not.toBe(initial.grantId);
+  expect(successor.connectionGeneration).toBe(2);
+  expect(confirmOwner).toHaveBeenCalledTimes(1);
+  expect(await second.claimGrant(s.tx, successor)).toBe(true);
+  expect(await second.checkGrant(s.tx, successor)).toBe(true);
+  recheck = () => second.checkGrant(s.tx, successor);
+  expect(capture.signal.aborted).toBe(false);
+  const canceledWhileStaging = new AbortController();
+  let stagedWrites = 0;
+  s.afterStagedPut(() => {
+    if (++stagedWrites === 1) canceledWhileStaging.abort();
+  });
+  try {
+    expect(await authority.configureAutomatic(switchRequest(canceledWhileStaging.signal), password,
+      enabled.revision, { ...selected, selection: next })).toBeNull();
+    expect(stagedWrites).toBeGreaterThan(0);
+  } finally { s.afterStagedPut(); }
+  expect(await second.checkGrant(s.tx, successor)).toBe(true);
+  expect(capture.signal.aborted).toBe(false);
+  expect(await authority.configureAutomatic(switchRequest(alreadyCanceled), password, enabled.revision, null)).not.toBeNull();
+  expect(capture.signal.aborted).toBe(true);
+  expect(await second.authenticate()).toBeNull();
+  expect(await open(next)).toBeNull();
 });
