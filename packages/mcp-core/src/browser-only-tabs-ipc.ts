@@ -48,7 +48,7 @@ function ref(value: unknown): value is string {
 function positive(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
-function readBinding(value: unknown, now: number): BrowserOnlyPassiveTabsIpcBinding | null {
+export function readBrowserOnlyPassiveTabsBinding(value: unknown, now: number): BrowserOnlyPassiveTabsIpcBinding | null {
   const b = record(value);
   if (!b || Object.keys(b).length !== 12 || !positive(now) || !uuid(b.operationId) || !uuid(b.sessionId) ||
       !prefixed(b.taskId, "task-") || !ref(b.ownerUserId) || b.ownerUserId === "legacy-local" || !ref(b.registrationId) ||
@@ -104,7 +104,7 @@ export function createBrowserOnlyPassiveTabsSender(link: Link, lifetime: AbortSi
   return Object.freeze({
     async read(input: BrowserOnlyPassiveTabsIpcBinding, signal: AbortSignal) {
       const began = Date.now();
-      const binding = readBinding(input, began);
+      const binding = readBrowserOnlyPassiveTabsBinding(input, began);
       if (!binding || pending || issued >= MAX_REQUESTS) return null;
       const selected = binding;
       const deadline = Math.min(began + REPLY_MS, selected.leaseExpiresAtMs);
@@ -170,7 +170,7 @@ export function createBrowserOnlyPassiveTabsReceiver(link: Link, lifetime: Abort
     if (request?.type !== REQUEST || Object.keys(request).length !== 3 || !uuid(request.requestId) ||
         seen.has(request.requestId)) return;
     const started = Date.now();
-    const binding = readBinding(request.binding, started);
+    const binding = readBrowserOnlyPassiveTabsBinding(request.binding, started);
     seen.add(request.requestId);
     let tabRefs: readonly string[] | null = null;
     if (binding) {

@@ -91,6 +91,11 @@ function send(link: Link, data: object, close: () => void): boolean {
   close();
   return false;
 }
+function unrefTimer(timer: unknown): void {
+  // Node timers support unref; Web Worker timers are numeric.
+  if (typeof timer === "object" && timer !== null && "unref" in timer && typeof timer.unref === "function") timer.unref();
+}
+
 function disconnect(link: Link): void {
   try { if (link.connected === true) link.disconnect?.(); } catch { /* Already disconnected. */ }
 }
@@ -142,7 +147,7 @@ export function createBrowserOnlyAuthoritySender(link: Link, isClaimed: (grant: 
     const controller = new AbortController();
     const toEnd = () => revoke(offer.wire);
     const timer = setTimeout(toEnd, Math.max(0, offer.grant.expiresAtMs - Date.now()));
-    timer.unref();
+    unrefTimer(timer);
     offer.signal.addEventListener("abort", toEnd, { once: true });
     active = { grant: offer.grant, wire: offer.wire, exact: offer.exact, controller, dispose: () => {
       clearTimeout(timer);
@@ -172,7 +177,7 @@ export function createBrowserOnlyAuthoritySender(link: Link, isClaimed: (grant: 
       const exact = stamp(epoch, wire);
       return new Promise(resolve => {
         const timer = setTimeout(close, Math.min(ACK_MS, wire.expiresAtMs - Date.now()));
-        timer.unref();
+        unrefTimer(timer);
         signal.addEventListener("abort", close, { once: true });
         pending = { grant, wire, exact, signal, finish(ok) {
           pending = undefined;
@@ -212,7 +217,7 @@ export function createBrowserOnlyAuthorityReceiver(link: Link, observeSelection:
     const grant: RuntimeGrant = Object.freeze({ binding, revoked: signal,
       observe: () => current() === grant ? { phase: "view-only-safe" as const, binding } : null });
     const timer = setTimeout(() => terminal.abort(), Math.max(0, g.expiresAtMs - Date.now()));
-    timer.unref();
+    unrefTimer(timer);
     const end = () => {
       clearTimeout(timer);
       if (active?.grant !== grant) return;

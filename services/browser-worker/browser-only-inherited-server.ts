@@ -1,5 +1,5 @@
 import { bindBrowserOnlySiteOpenReceiver, createBrowserOnlyAuthorityReceiver, createBrowserOnlyOpenedSiteReader,
-  createBrowserOnlyPassiveTabsReceiver, projectBrowserOnlyPassiveTabsBinding,
+  createBrowserOnlyPassiveTabsReceiver, createBrowserOnlyPhaseReceiver, projectBrowserOnlyPassiveTabsBinding,
   type BrowserOnlyOpenCommand, type BrowserOnlyOpenedSitePorts } from "@vs-code-gpt/shared";
 import { loadBrowserWorkerConfig, type BrowserWorkerConfig } from "./config/browser-worker-config.js";
 import { B_FRAME_HTTP_TYPE, BrowserWorkerApplication } from "./controllers/browser-worker-application.js";
@@ -13,6 +13,8 @@ export type BrowserOnlyOpenedSiteComposition = (
 ) => Promise<Readonly<{
   driver: DirectPlaywrightDriver;
   group: BrowserOnlyNativeGroup;
+  // Opaque identity from the dedicated, protected local profile composition only.
+  viewProfileId?: string;
   isCurrent(command: BrowserOnlyOpenCommand): boolean;
   open: Parameters<BrowserRuntime["openBrowserOnlyConfiguredSite"]>[2];
 }> | null>;
@@ -27,6 +29,7 @@ export function createBrowserOnlyInheritedWorkerData(
 ) {
   let stopSite: (() => void) | undefined;
   let stopTabs: (() => void) | null = null;
+  let stopPhase: (() => void) | null = null;
   // No caller-visible configuration activates site authority. An ordinary
   // installed child can be ready for IPC while all frame offers fail closed.
   let opened: Readonly<{
@@ -58,6 +61,17 @@ export function createBrowserOnlyInheritedWorkerData(
       if (!selected()) return null;
       return { tabId: openedTab.result.tab.tabId, selectionRevision: selection.selectionRevision, tab: openedTab.result.tab };
     });
+    if (local.viewProfileId) stopPhase = createBrowserOnlyPhaseReceiver(process,
+      AbortSignal.any([lifetime, local.group.ended]), local.viewProfileId, requested => {
+        const current = opened;
+        if (!current || JSON.stringify(projectBrowserOnlyPassiveTabsBinding(current.command)) !== JSON.stringify(requested.binding) ||
+            current.receipt.tabId !== requested.tabId || current.receipt.selectionRevision !== requested.selectionRevision) return null;
+        const allowed = () => opened === current && !current.admission.ended.aborted &&
+          !current.receipt.ended.aborted && !local.group.ended.aborted && pinned(current.command);
+        if (!allowed()) return null;
+        const document = selected();
+        return document && allowed() && selected() === document ? document : null;
+      });
     const snapshot = bound.createBrowserOnlyPassiveTabReader(browserOnlyPassiveTabs, local.group.ended);
     if (snapshot) stopTabs = createBrowserOnlyPassiveTabsReceiver(process, AbortSignal.any([lifetime, local.group.ended]),
       (requested, signal) => {
@@ -73,7 +87,7 @@ export function createBrowserOnlyInheritedWorkerData(
       });
   }
   const authority = createBrowserOnlyAuthorityReceiver(process, selected);
-  if (!authority) { stopTabs?.(); stopSite?.(); throw new Error("Dedicated Linux Worker authority is unavailable"); }
+  if (!authority) { stopPhase?.(); stopTabs?.(); stopSite?.(); throw new Error("Dedicated Linux Worker authority is unavailable"); }
   const application = new BrowserWorkerApplication(config, bound, telemetry, undefined, undefined, authority.current);
   const listener = createBrowserWorkerHttpServer({
     async handle(request, response) {
@@ -88,7 +102,7 @@ export function createBrowserOnlyInheritedWorkerData(
     },
   });
 
-  return Object.freeze({ listener, close() { stopTabs?.(); stopSite?.(); authority.close(); } });
+  return Object.freeze({ listener, close() { stopPhase?.(); stopTabs?.(); stopSite?.(); authority.close(); } });
 }
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;

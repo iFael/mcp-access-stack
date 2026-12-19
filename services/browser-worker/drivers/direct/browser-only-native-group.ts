@@ -1,8 +1,13 @@
+import { createHash } from "node:crypto";
+import { constants, type Stats } from "node:fs";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import type { BrowserContext, Page } from "playwright";
 
 type NativeTab = { id?: number; windowId: number; groupId: number };
 type GroupChrome = typeof globalThis & {
   chrome: {
+    runtime: { id?: string };
     tabs: {
       getCurrent(): Promise<NativeTab | undefined>;
       get(tabId: number): Promise<NativeTab>;
@@ -19,9 +24,115 @@ type GroupChrome = typeof globalThis & {
 
 // Fixed private document with no background worker, site permissions,
 // externally_connectable, network listener or change to site SW policy.
-export function browserOnlyNativeGroupManifest(publicKey: string) {
+export function browserOnlyNativeGroupManifest(publicKey?: string) {
   return { manifest_version: 3, name: "MCP browser-only native group", version: "1.0.0",
-    key: publicKey, permissions: ["tabGroups"] } as const;
+    ...(publicKey === undefined ? {} : { key: publicKey }), permissions: ["tabGroups"] } as const;
+}
+
+const PACKAGED_NATIVE_GROUP_DIGESTS = Object.freeze({
+  "bind.html": "266f24be05a9e941a26cebe9542177b75fd46378c3e69a33f5cd2f2194aaa6be",
+  "manifest.json": "7e8aa6dc460dae20a477273456fd3973f8abb170621a337ffaf207199c138e97",
+  "observe.html": "4425d0554865d89a19ff39ea88dc83498a3ad41cf9fed1bb8d1c46f544772822",
+});
+type GroupFile = keyof typeof PACKAGED_NATIVE_GROUP_DIGESTS;
+export const browserOnlyNativeGroupArtifactFiles = Object.freeze(Object.keys(PACKAGED_NATIVE_GROUP_DIGESTS) as GroupFile[]);
+
+function exactGroupFiles(names: string[]): boolean {
+  return names.length === browserOnlyNativeGroupArtifactFiles.length &&
+    names.sort().every((name, index) => name === browserOnlyNativeGroupArtifactFiles[index]);
+}
+
+function rootOwned(info: Stats): boolean {
+  return info.uid === 0 && (info.mode & 0o022) === 0;
+}
+
+async function readPinnedGroupFile(directory: string, name: GroupFile, requireRootOwner: boolean): Promise<Buffer> {
+  const path = join(directory, name);
+  const named = await lstat(path);
+  if (!named.isFile() || named.nlink !== 1 || await realpath(path) !== path ||
+      named.size <= 0 || named.size > 1_024 || requireRootOwner && !rootOwned(named)) throw new Error("Invalid bundled group file");
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const start = await handle.stat();
+    if (start.ino !== named.ino || start.dev !== named.dev || start.size !== named.size || !start.isFile() ||
+        start.nlink !== 1 || requireRootOwner && !rootOwned(start)) {
+      throw new Error("Bundled group file changed");
+    }
+    const bytes = Buffer.alloc(start.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const item = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!item.bytesRead) break;
+      offset += item.bytesRead;
+    }
+    const contents = bytes.subarray(0, offset);
+    const end = await lstat(path);
+    if (!end.isFile() || end.ino !== start.ino || end.dev !== start.dev || end.mtimeMs !== start.mtimeMs ||
+        end.size !== start.size || end.nlink !== 1 || requireRootOwner && !rootOwned(end) || offset !== start.size ||
+        createHash("sha256").update(contents).digest("hex") !== PACKAGED_NATIVE_GROUP_DIGESTS[name]) {
+      throw new Error("Unpinned bundled group bytes");
+    }
+    return contents;
+  } finally { await handle.close(); }
+}
+
+/** Byte receipt only: a staging directory is never a Chromium identity. */
+export function readBrowserOnlyNativeGroupArtifact(directory: string) {
+  return readGroupArtifact(directory, false);
+}
+
+async function readGroupArtifact(directory: string, requireRootOwner: boolean) {
+  try {
+    if (!isAbsolute(directory) || await realpath(directory) !== directory) return null;
+    const initial = await lstat(directory);
+    if (!initial.isDirectory() || requireRootOwner && !rootOwned(initial) || !exactGroupFiles(await readdir(directory))) return null;
+    for (const file of browserOnlyNativeGroupArtifactFiles) {
+      if (file !== "manifest.json") await readPinnedGroupFile(directory, file, requireRootOwner);
+    }
+    const manifestText = (await readPinnedGroupFile(directory, "manifest.json", requireRootOwner)).toString("utf8");
+    const expected = browserOnlyNativeGroupManifest();
+    if (manifestText !== JSON.stringify(expected) + "\n") return null;
+    const final = await lstat(directory);
+    if (!final.isDirectory() || initial.ino !== final.ino || initial.dev !== final.dev ||
+        requireRootOwner && !rootOwned(final) || !exactGroupFiles(await readdir(directory))) return null;
+    return Object.freeze({
+      mode: "verified-bytes-off" as const, version: expected.version,
+      identityMode: "canonical-installed-path" as const, files: PACKAGED_NATIVE_GROUP_DIGESTS,
+    });
+  } catch { return null; }
+}
+
+async function readProtectedGroupAncestry(directory: string): Promise<string[] | null> {
+  const dependencies: string[] = [];
+  for (let path = directory; ; path = dirname(path)) {
+    const current = await lstat(path);
+    if (!current.isDirectory() || !rootOwned(current) || await realpath(path) !== path) return null;
+    dependencies.push(path + ":" + current.dev + ":" + current.ino);
+    if (dirname(path) === path) return dependencies;
+  }
+}
+
+/** Intended for a trusted Linux deployment with an exact installed path.
+ * A user-supplied selector must never populate expectedDeploymentDirectory.
+ * Even this receipt is not proof that Snap loaded these bytes: the authorized
+ * launcher must still own the same context and check the actual observer ID. */
+export async function readInstalledBrowserOnlyNativeGroupArtifact(
+  observedDirectory: string, expectedDeploymentDirectory: string,
+) {
+  if (process.platform !== "linux" || observedDirectory !== expectedDeploymentDirectory ||
+      !/^\/[A-Za-z0-9._/-]+$/u.test(expectedDeploymentDirectory)) return null;
+  try {
+    const initial = await readProtectedGroupAncestry(expectedDeploymentDirectory);
+    if (!initial) return null;
+    const artifact = await readGroupArtifact(expectedDeploymentDirectory, true);
+    const observed = await readProtectedGroupAncestry(expectedDeploymentDirectory);
+    if (!artifact || !observed || JSON.stringify(initial) !== JSON.stringify(observed)) return null;
+    // Chromium's Linux unpacked ID hashes its real paths, then maps the first
+    // sixteen bytes of SHA-256 to a-p. Path changes intentionally change ID.
+    const nibbleHex = createHash("sha256").update(expectedDeploymentDirectory, "utf8").digest("hex").slice(0, 32);
+    const expectedExtensionId = Array.from(nibbleHex, hex => String.fromCharCode(97 + Number.parseInt(hex, 16))).join("");
+    return Object.freeze({ ...artifact, expectedExtensionId, expectedExtensionOrigin: "chrome-extension://" + expectedExtensionId });
+  } catch { return null; }
 }
 
 type LocalNativeGroup = Readonly<{
@@ -46,7 +157,12 @@ export async function observeBrowserOnlyNativeGroup(
   const observerUrl = extensionOrigin + "/observe.html";
   const bindUrl = extensionOrigin + "/bind.html";
   const observer = await context.newPage().catch(() => null);
-  if (!observer) { stop(); return null; }
+  if (!observer) {
+    lifetime.removeEventListener("abort", stop);
+    context.off("close", stop);
+    stop();
+    return null;
+  }
   const byPage = new WeakMap<Page, AbortSignal>();
   const byTab = new Map<number, { abort: AbortController; groupId: number; windowId: number }>();
   let group: { id: number; windowId: number } | undefined;
@@ -86,8 +202,9 @@ export async function observeBrowserOnlyNativeGroup(
       const item = byTab.get(tabId);
       if (item && (item.groupId !== groupId || item.windowId !== windowId)) retire(tabId);
     });
-    await observer.evaluate(() => {
+    await observer.evaluate(expectedId => {
       const window = globalThis as GroupChrome & { mcpGroupObservation(value: number[]): Promise<void> };
+      if (window.chrome.runtime?.id !== expectedId) throw new Error("Native observer identity mismatch");
       const { tabs, tabGroups } = window.chrome;
       const send = (values: number[]) => { void window.mcpGroupObservation(values).catch(() => {}); };
       tabs.onUpdated.addListener((id, change, tab) => {
@@ -96,7 +213,7 @@ export async function observeBrowserOnlyNativeGroup(
       tabs.onRemoved.addListener(id => send([id, -1, -1]));
       tabs.onDetached.addListener(id => send([id, -1, -1]));
       tabGroups.onRemoved.addListener(group => send([-1, group.id, group.windowId]));
-    });
+    }, extensionOrigin.slice("chrome-extension://".length));
     if (!live()) { stop(); return null; }
   } catch { stop(); return null; }
   // Native events retire immediately on observation; an unresponsive

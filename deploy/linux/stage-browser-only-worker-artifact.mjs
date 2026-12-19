@@ -2,6 +2,10 @@ import { createHash } from "node:crypto";
 import { cp, lstat, mkdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, posix, relative, sep } from "node:path";
 import { hashTree } from "../../tooling/release/Verify-CampaignRunnerLinux.mjs";
+import { browserOnlyNativeGroupArtifactFiles, readBrowserOnlyNativeGroupArtifact } from
+  "../../services/browser-worker/drivers/direct/browser-only-native-group.ts";
+export const browserOnlyNativeGroupArtifactPath = "deploy/linux/browser-only-native-group";
+const groupObserverFiles = browserOnlyNativeGroupArtifactFiles.map(name => browserOnlyNativeGroupArtifactPath + "/" + name);
 
 export const browserOnlyFixtureManifestName = "browser-only-worker-fixture-manifest.json";
 const sourceCommitPattern = /^[0-9a-f]{40}(?![\s\S])/u;
@@ -32,6 +36,7 @@ const requiredEntrypoints = [
   edgeProtocolLocation + "/dist/index.js",
   ...gatewayRuntimeFiles,
   browserOnlyVm2OffEntrypoints[1],
+  ...groupObserverFiles,
 ];
 
 async function readOwnedFile(release, relative) {
@@ -122,6 +127,8 @@ async function verifyPackageIdentity(release, location, expected) {
 async function readFixtureManifest(release, sourceCommit) {
   if (!sourceCommitPattern.test(sourceCommit)) throw new Error("Missing exact fixture source commit");
   release = await realpath(release);
+  const nativeGroupObserver = await readBrowserOnlyNativeGroupArtifact(join(release, browserOnlyNativeGroupArtifactPath));
+  if (!nativeGroupObserver) throw new Error("Missing or modified OFF native group observer");
   const lockBytes = await readOwnedFile(release, "package-lock.json");
   const deps = dependencyClosure(lockBytes);
   for (const [location, record] of deps) await verifyPackageIdentity(release, location, record);
@@ -133,7 +140,7 @@ async function readFixtureManifest(release, sourceCommit) {
     if (path.split("/").some(part => browserPayload.test(part))) throw new Error("Browser payload in staged fixture");
     if (path === "package-lock.json" || fixturePackages.some(pkg => isBuilt(path, pkg)) ||
         isBuilt(path, sharedLocation) || isBuilt(path, edgeProtocolLocation) ||
-        gatewayRuntimeFiles.includes(path) || path === browserOnlyVm2OffEntrypoints[1]) continue;
+        gatewayRuntimeFiles.includes(path) || path === browserOnlyVm2OffEntrypoints[1] || groupObserverFiles.includes(path)) continue;
     if (!dependencyLocations.some(pkg => path.startsWith(pkg + "/") &&
         !path.slice(pkg.length + 1).startsWith("node_modules/"))) throw new Error("Unexpected file outside fixture closure");
   }
@@ -149,7 +156,7 @@ async function readFixtureManifest(release, sourceCommit) {
   }
   const { version: workerVersion } = JSON.parse(await readOwnedFile(release, "services/browser-worker/package.json"));
   if (typeof workerVersion !== "string" || !workerVersion.length) throw new Error("Missing fixture worker version");
-  return { schemaVersion: 3, kind: "browser-only-worker-ci-fixture", sourceCommit, workerVersion,
+  return { schemaVersion: 4, kind: "browser-only-worker-ci-fixture", sourceCommit, workerVersion, nativeGroupObserver,
     vm2Runtime: "off-only-no-authority", lockSha256: digest(lockBytes), dependencies: Object.fromEntries(deps), files };
 }
 
@@ -245,7 +252,11 @@ export async function stageBrowserOnlyWorkerArtifact(root, release, { includeGat
   await copyBuiltPackage(root, release, edgeProtocol, edgeProtocolLocation);
   // Exact compiled B closure, not the unrelated legacy Gateway binaries or
   // any per-host enrollment/state. The OS supplies Python, D-Bus and Snap.
-  for (const file of [...gatewayRuntimeFiles, browserOnlyVm2OffEntrypoints[1]]) {
+  // Only stage the reviewed three public observer files; this never loads it.
+  if (!await readBrowserOnlyNativeGroupArtifact(join(root, browserOnlyNativeGroupArtifactPath))) {
+    throw new Error("Untrusted source native group observer bytes");
+  }
+  for (const file of [...gatewayRuntimeFiles, browserOnlyVm2OffEntrypoints[1], ...groupObserverFiles]) {
     await copyOwnedArtifactFile(root, release, file);
   }
   for (const [location, record] of dependencyClosure(lockBytes)) await materializeDependency(root, release, location, record);

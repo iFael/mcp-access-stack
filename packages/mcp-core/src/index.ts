@@ -29,6 +29,9 @@ export {
   createBrowserOnlyPassiveTabsReceiver, createBrowserOnlyPassiveTabsSender, projectBrowserOnlyPassiveTabsBinding,
   type BrowserOnlyPassiveTabsIpcBinding,
 } from "./browser-only-tabs-ipc.js";
+export {
+  createBrowserOnlyPhaseReceiver, createBrowserOnlyPhaseSender, type BrowserOnlyPhaseRequest,
+} from "./browser-only-phase-ipc.js";
 export * from "./legacy-browser-contracts.js";
 export * from "./contracts.js";
 export * from "./errors.js";

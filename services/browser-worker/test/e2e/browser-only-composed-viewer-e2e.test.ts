@@ -23,6 +23,8 @@ import { createMcpControlPlane } from "../../../mcp-edge-gateway/src/control-pla
 import { BROWSER_ONLY_SITE_AUTHORITY_KEY } from "../../../mcp-edge-gateway/src/control-plane/browser-only-connector.js";
 import type { BrowserOnlyViewerSelection } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-consent.js";
 import { browserTabResultSchema } from "../../../../packages/mcp-core/src/browser-contracts.js";
+import { createBrowserOnlyPhaseSender, type BrowserOnlyPhaseRequest } from
+  "../../../../packages/mcp-core/src/browser-only-phase-ipc.js";
 import { BrowserWorkerApplication } from "../../controllers/browser-worker-application.js";
 import { BrowserRuntime } from "../../services/browser-runtime.js";
 import { DirectPlaywrightDriver } from "../../drivers/direct/direct-playwright-driver.js";
@@ -413,6 +415,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
   let child: ReturnType<typeof fork> | undefined;
   let bridge: Awaited<ReturnType<typeof openInheritedBWireFixture>> | undefined;
   let stopServer = async () => {};
+  const phaseLifetime = new AbortController();
   let primaryFailure: unknown;
   const previewDirectory = openFromChat ? process.env.MCP_TEST_NATIVE_VIEWER_PREVIEW_DIR : undefined;
   let previewPng: string | null = null;
@@ -478,6 +481,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     const keySelection = "fixture:actual-child-selection";
     let scope: BrowserOnlyViewerSelection;
     let listNativeTabs: (() => ReturnType<typeof edge.lane.requestBrowserTabs>) | undefined;
+    let verifyPhaseEndsOnExactTabClose: (() => Promise<void>) | undefined;
     if (openFromChat) {
       const pinned = ready.browserScope;
       expect(ready).not.toHaveProperty("selection");
@@ -537,6 +541,21 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         },
       });
       const input = { browserMode: "browser-only", siteId, operationId: crypto.randomUUID() };
+      const phaseBinding = {
+        operationId: input.operationId, ownerUserId: approved.ownerUserId, sessionId: pinned.sessionId,
+        taskId: pinned.taskId, registrationId: approved.registrationId, slotRevision: approved.slotRevision,
+        runtimeId: approved.runtimeId, browserEpoch: approved.browserEpoch, connectionGeneration: approved.connectionGeneration,
+        attemptId: approved.attemptId, policyRevision, leaseExpiresAtMs: approved.leaseExpiresAtMs,
+      };
+      // This fixture drives the private parent-child IPC directly. It neither
+      // supplies production phase nor changes how the existing viewer grants operate.
+      const phasePort = createBrowserOnlyPhaseSender(worker, phaseLifetime.signal, request =>
+        JSON.stringify(request.binding) === JSON.stringify(phaseBinding));
+      if (!phasePort) throw new Error("Expected the actual child's phase IPC");
+      const observePhase = (tabId: string, selectionRevision: number) => phasePort.observe({
+        binding: phaseBinding, tabId, selectionRevision,
+      } satisfies BrowserOnlyPhaseRequest, phaseLifetime.signal);
+      expect(await observePhase(crypto.randomUUID(), 1)).toBeNull();
       const call = async (args: unknown, authorized = true) => (await control.handle(new Request(origin + "/mcp", {
         method: "POST", headers: authorized ? { authorization: "Bearer " + bearer } : {},
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "browser_open", arguments: args } }),
@@ -559,6 +578,25 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       // native group snapshot. The focused extension control page is not listed.
       expect(await listNativeTabs()).toEqual({ status: "ok", tabRefs: [tab.tabId] });
       expect(await wire.probeForeignTabsTask()).toBeNull();
+      expect(await observePhase(crypto.randomUUID(), receipt.selectionRevision)).toBeNull();
+      const observation = await observePhase(tab.tabId, receipt.selectionRevision);
+      expect(observation?.current()).toMatchObject({
+        phase: "view-only-safe", profileId: "fixture-linux-b", tabId: tab.tabId, selectionRevision: receipt.selectionRevision,
+      });
+      observation?.close();
+      verifyPhaseEndsOnExactTabClose = async () => {
+        const closing = await observePhase(tab.tabId, receipt.selectionRevision);
+        const live = closing?.current();
+        if (!closing || !live) throw new Error("Expected an open phase before closing its own tab");
+        const terminal = once(closing.ended, "abort", { signal: AbortSignal.timeout(2_000) });
+        const closeAck = waitForChildMessage(worker, () => "exact phase tab close", 4_000);
+        worker.send({ type: "fixture:close-exact-phase-tab" });
+        await terminal;
+        expect(Date.now()).toBeLessThan(live.expiresAtMs); // Not a known timeout or a new observation.
+        expect(closing.current()).toBeNull();
+        expect(await closeAck).toEqual({ type: "fixture:exact-phase-tab-closed", ok: true });
+        expect(await observePhase(tab.tabId, receipt.selectionRevision)).toBeNull();
+      };
     } else {
       expect(ready.selection).toMatchObject({ ownerScope: approved.ownerUserId, taskId, tabId });
       if (!ready.selection) throw new Error("Expected the existing fixture selection");
@@ -810,12 +848,14 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     expect(await page.evaluate("document.body.dataset.paintCount")).toBe("1");
     expect(captures).toBe(4);
     expect(legacy).toBe(0);
+    await verifyPhaseEndsOnExactTabClose?.();
   } catch (error) {
     primaryFailure = error;
     throw error;
   } finally {
     release.resolve();
     nextRelease.resolve();
+    phaseLifetime.abort();
     bridge?.close();
     const stopChild = async () => {
       if (!child) return;

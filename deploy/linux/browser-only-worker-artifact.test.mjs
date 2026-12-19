@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,13 +10,16 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import {
-  browserOnlyFixtureManifestName, browserOnlyVm2OffEntrypoints,
+  browserOnlyFixtureManifestName, browserOnlyNativeGroupArtifactPath, browserOnlyVm2OffEntrypoints,
   stageBrowserOnlyWorkerArtifact, verifyBrowserOnlyWorkerFixture,
 } from "./stage-browser-only-worker-artifact.mjs";
+import { readBrowserOnlyNativeGroupArtifact, readInstalledBrowserOnlyNativeGroupArtifact } from
+  "../../services/browser-worker/drivers/direct/browser-only-native-group.ts";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const mode = "--browser-only-inherited";
 const frameType = "application/vnd.mcp.browser-frame-request-v1+json";
+const observerFiles = ["bind.html", "manifest.json", "observe.html"];
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
 async function pinOffEntrypoints(source) {
@@ -95,6 +98,10 @@ test("portable staged browser worker carries only its locked dependency closure 
     await put(base + "/package.json", JSON.stringify({ name, version: "1.2.3", main: "./dist/" + entry }));
     await put(base + "/dist/" + entry, "module.exports = 1;");
   }
+  for (const name of observerFiles) {
+    const file = browserOnlyNativeGroupArtifactPath + "/" + name;
+    await put(file, await readFile(join(root, file)));
+  }
   await put(browserOnlyVm2OffEntrypoints[1], "# Synthetic helper bytes, never executed in this test\n");
   const packages = {};
   for (const [location, name, dependencies, code] of [
@@ -152,6 +159,53 @@ test("portable staged browser worker carries only its locked dependency closure 
     await writeFile(manifestPath, manifestBytes);
     await writeFile(join(moved, path), original);
   }
+  const observer = join(moved, browserOnlyNativeGroupArtifactPath);
+  const installedManifest = JSON.parse(manifestBytes);
+  const pinned = installedManifest.nativeGroupObserver;
+  assert.equal(pinned.mode, "verified-bytes-off");
+  assert.equal(pinned.version, "1.0.0");
+  assert.equal(pinned.identityMode, "canonical-installed-path");
+  assert.equal(Object.hasOwn(pinned, "expectedExtensionId"), false);
+  assert.equal(Object.hasOwn(pinned, "extensionId"), false);
+  assert.deepEqual(Object.keys(pinned.files), observerFiles);
+  assert.deepEqual((await readdir(observer)).sort(), observerFiles);
+  const alias = join(scratch, "observer-link");
+  await symlink(observer, alias, "dir");
+  assert.equal(await readBrowserOnlyNativeGroupArtifact(alias), null);
+  assert.equal(await readInstalledBrowserOnlyNativeGroupArtifact(alias, alias), null);
+  assert.equal(await readInstalledBrowserOnlyNativeGroupArtifact(observer, join(scratch, "deployed")), null);
+  await chmod(observer, 0o777);
+  try {
+    assert.equal((await readBrowserOnlyNativeGroupArtifact(observer))?.mode, "verified-bytes-off");
+    assert.equal(await readInstalledBrowserOnlyNativeGroupArtifact(observer, observer), null,
+      "same path string cannot turn writable staging into an installed identity");
+  } finally { await chmod(observer, 0o755); }
+  for (const file of observerFiles) {
+    const bytes = await readFile(join(observer, file));
+    assert.equal(pinned.files[file], sha256(bytes));
+    assert.equal(installedManifest.files[browserOnlyNativeGroupArtifactPath + "/" + file], sha256(bytes));
+  }
+  const manifestFile = join(observer, "manifest.json");
+  const originalObserverManifest = await readFile(manifestFile);
+  const changedObserver = JSON.parse(originalObserverManifest);
+  assert.deepEqual(changedObserver.permissions, ["tabGroups"]);
+  assert.equal(Object.hasOwn(changedObserver, "key"), false);
+  for (const forbidden of [{ ...changedObserver, permissions: ["tabGroups", "tabs"] }, { ...changedObserver, key: "" }]) {
+    const changedObserverBytes = Buffer.from(JSON.stringify(forbidden) + "\n");
+    const forgedObserverManifest = JSON.parse(manifestBytes);
+    forgedObserverManifest.nativeGroupObserver.files["manifest.json"] = sha256(changedObserverBytes);
+    forgedObserverManifest.files[browserOnlyNativeGroupArtifactPath + "/manifest.json"] = sha256(changedObserverBytes);
+    await writeFile(manifestFile, changedObserverBytes);
+    await writeFile(manifestPath, JSON.stringify(forgedObserverManifest) + "\n");
+    assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false,
+      "manifest cannot promote extra permissions or select a key identity");
+  }
+  await writeFile(manifestPath, manifestBytes);
+  await writeFile(manifestFile, originalObserverManifest);
+  const extraObserverFile = join(observer, "background.js");
+  await writeFile(extraObserverFile, "/* never staged */");
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false);
+  await rm(extraObserverFile);
   await writeFile(join(core, "index.js"), "module.exports = 43;");
   assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false);
 });
@@ -180,6 +234,10 @@ test("the installed Linux Worker leaves B off and starts B only on an inherited 
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   assert.equal(manifest.kind, "browser-only-worker-ci-fixture");
   assert.equal(manifest.vm2Runtime, "off-only-no-authority");
+  assert.equal(manifest.nativeGroupObserver.mode, "verified-bytes-off");
+  assert.equal(manifest.nativeGroupObserver.identityMode, "canonical-installed-path");
+  assert.equal(Object.hasOwn(manifest.nativeGroupObserver, "extensionId"), false);
+  assert.deepEqual(Object.keys(manifest.nativeGroupObserver.files), observerFiles);
   assert.equal(manifest.sourceCommit, sourceCommit);
   assert.equal(manifest.workerVersion, workerPackage.version);
   const lockSha256 = createHash("sha256").update(await readFile(join(root, "package-lock.json"))).digest("hex");

@@ -250,7 +250,7 @@ try {
     let lease;
     let drainOpenedPage;
     const inherited = createBrowserOnlyInheritedWorkerData(config, runtime, scope, lifetime.signal, {
-      driver, group: localGroup,
+      driver, group: localGroup, viewProfileId: "fixture-linux-b",
       isCurrent(c) {
         return !!lease && c.siteId === dnrSite.siteId && c.policyRevision === 1 && c.ownerUserId === scope.ownerScope &&
           c.sessionId === scope.sessionId && c.taskId === scope.taskId && c.registrationId === lease.registrationId &&
@@ -346,6 +346,17 @@ try {
     });
     const { listener } = inherited;
     let siteFailure;
+    let closeRequested = false;
+    const closeFixtureTab = message => {
+      if (message?.type !== "fixture:close-exact-phase-tab" || Object.keys(message).length !== 1 ||
+          closeRequested || !drainOpenedPage) return;
+      closeRequested = true;
+      // Only the fixture-owned Page, using its existing exact native cleanup.
+      void drainOpenedPage().then(
+        () => process.send({ type: "fixture:exact-phase-tab-closed", ok: true }),
+        () => process.send({ type: "fixture:exact-phase-tab-closed", ok: false }),
+      );
+    };
     try {
       listener.listen(0, "127.0.0.1");
       await within("Worker HTTPS fixture bridge", once(listener, "listening"));
@@ -359,12 +370,14 @@ try {
       assert.equal(message.lease.slotId, "auxiliary");
       assert.ok(Date.now() < message.lease.leaseExpiresAtMs);
       lease = Object.freeze(message.lease);
+      process.on("message", closeFixtureTab);
       process.send({ type: "fixture:site-open:bound" });
       if (!lifetime.signal.aborted) await once(lifetime.signal, "abort");
     } catch (error) {
       siteFailure = error;
       throw error;
     } finally {
+      process.off("message", closeFixtureTab);
       const errors = [];
       try {
         if (drainOpenedPage) await within("drain exact opened Page", drainOpenedPage());
