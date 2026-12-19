@@ -1,6 +1,7 @@
 import { measureEdgeMcpRequest } from "./browser-latency.js";
 import { McpSession, type EdgeGatewayEnv } from "./mcp-session.js";
 import { createEdgeHealthStatus } from "./health.js";
+import { BROWSER_ONLY_ENROLLMENT_PATH, readBrowserOnlyEnrollmentRoutePolicy } from "./control-plane/browser-only-enrollment-route.js";
 import { authorizeReceiptReader, RECEIPT_READER_PATH } from "./control-plane/receipt-reader.js";
 import {
   EDGE_SESSION_NAME,
@@ -30,6 +31,13 @@ export default createEdgeWorker();
 async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOnlyGate?: BrowserOnlyProtectedWireGate): Promise<Response> {
     const latencyEntry = { monotonic: performance.now(), wall: Date.now() };
     const url = new URL(request.url);
+    if (url.pathname === BROWSER_ONLY_ENROLLMENT_PATH) {
+      const config = readBrowserOnlyEnrollmentRoutePolicy(env);
+      if (!config || url.origin !== config.policy.slot.origin || request.signal.aborted) {
+        return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+      }
+      return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
+    }
     if (url.pathname === RECEIPT_READER_PATH) {
       const auth = await authorizeReceiptReader(request, env);
       if (auth instanceof Response) return auth;

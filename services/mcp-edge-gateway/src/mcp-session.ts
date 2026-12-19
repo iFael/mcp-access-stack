@@ -54,6 +54,8 @@ import { mirrorLegacyImportResponse } from "./control-plane/central-memory-legac
 import { findMemoryRepositoryId, memoryContextMessage, appendMemoryContextText, governanceBriefing, repositoryGovernanceBriefing, GOVERNANCE_QUERY, WorkspaceMemoryReads, supportsRepositoryGovernance } from "./control-plane/central-memory-context.js";
 import { authorizeCentralMemory } from "./control-plane/central-memory-access.js";
 import { DeviceAdminDashboard } from "./control-plane/device-admin-dashboard.js";
+import { BROWSER_ONLY_ENROLLMENT_PATH, BrowserOnlyEnrollmentRoute, readBrowserOnlyEnrollmentRoutePolicy,
+  type BrowserOnlyEnrollmentRouteEnv } from "./control-plane/browser-only-enrollment-route.js";
 import { CloudAuditStore, parseReceiptOriginProbe, receiptOriginRepositoryMatches, type ReceiptOriginEvidence } from "./control-plane/cloud-audit-store.js";
 import { CredentialOperationLedger } from "./control-plane/credential-operation-ledger.js";
 import { encryptSyntheticQualification } from "./control-plane/synthetic-qualification.js";
@@ -165,7 +167,7 @@ function validNativeCredentialKey(value: unknown): value is NativeCredentialKey 
     typeof value.wrappedKey === "string" && /^[A-Za-z0-9+/]{512}$/u.test(value.wrappedKey);
 }
 
-export type EdgeGatewayEnv = EdgeControlPlaneEnv & ReceiptReaderEnv & {
+export type EdgeGatewayEnv = EdgeControlPlaneEnv & ReceiptReaderEnv & BrowserOnlyEnrollmentRouteEnv & {
   MCP_SESSION: DurableObjectNamespace<McpSession>;
   MCP_EDGE_ENABLED?: string;
   // Remains off until the isolated synthetic consumer is qualified.
@@ -937,6 +939,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (url.pathname === "/status") {
       return jsonResponse(await this.getStatus());
     }
+    if (url.pathname === BROWSER_ONLY_ENROLLMENT_PATH) return this.handleBrowserOnlyEnrollmentRoute(request);
     if (url.pathname === "/admin" || url.pathname.startsWith("/admin/devices")) {
       return this.handleDeviceAdminDashboard(request);
     }
@@ -951,6 +954,22 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
 
     return jsonResponse({ error: "not_found" }, 404);
+  }
+
+  private async handleBrowserOnlyEnrollmentRoute(request: Request): Promise<Response> {
+    const unavailable = () => new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    const readPolicy = () => readBrowserOnlyEnrollmentRoutePolicy(this.edgeEnv);
+    if (!readPolicy() || request.signal.aborted) return unavailable();
+    try {
+      const ownerOAuth = this.getControlRuntime().oauth;
+      if (!(ownerOAuth instanceof EdgeOwnerOAuth)) return unavailable();
+      const lane = this.#browserOnlyLane;
+      return new BrowserOnlyEnrollmentRoute(this.ctx.storage, {
+        authenticate: password => ownerOAuth.authenticateViewer(password),
+        credentialVersion: () => ownerOAuth.viewerCredentialVersion(),
+        ...(lane ? { runBrowserOnlyAuthorityMutation: <T>(commit: () => Promise<T>) => lane.runAuthorityMutation(commit) } : {}),
+      }, readPolicy).handle(request);
+    } catch { return unavailable(); }
   }
 
   private async handleDeviceAdminDashboard(request: Request): Promise<Response> {

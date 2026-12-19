@@ -5,7 +5,7 @@ import { EdgeAccountStore, pendingBrowserOnlyEnrollmentKey } from "./account-sto
 import type { BrowserOnlyViewerConsentAuthority } from "./browser-only-viewer-consent.js";
 import { validateCanonicalBrowserOnlyPublicKey, type prepareBrowserOnlyPublicPin } from "./browser-only-public-pin.js";
 import {
-  browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, browserOnlyInitialProofChallengeKey, planBrowserOnlyInitialProofChallenge, readPendingBrowserOnlyEnrollment,
+  browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, browserOnlyInitialProofChallengeKey, planBrowserOnlyInitialProofChallenge, readCurrentObservedBrowserOnlyEnrollment, readPendingBrowserOnlyEnrollment,
   sameUnobservedBrowserOnlyEnrollment, type BrowserOnlyInitialProofChallenge, type PendingBrowserOnlyEnrollment,
 } from "./browser-only-pending-enrollment.js";
 import {
@@ -149,6 +149,9 @@ const BROWSER_ONLY_ATTEMPT_LIMIT = 5;
 const BROWSER_ONLY_ATTEMPT_WINDOW_MS = 60_000;
 
 const COOKIE = "__Host-mcpv3-admin";
+const CONNECTION_COOKIE = "__Host-mcpv3-vm2-connection";
+type OwnerSessionSurface = "dashboard" | "vm2-connection";
+const CONNECTION_SESSION_MS = 5 * 60_000;
 const SESSION_MS = 60 * 60 * 1000;
 const PAGE = "/admin/devices";
 const JSON_PATH = "/admin/devices/data";
@@ -381,12 +384,14 @@ async function currentVersionedBrowserOnlyOwnerSession(
 export class DeviceAdminDashboard {
   private readonly slotAuthority: BrowserOnlySlotAdmin;
 
-  constructor(private readonly storage: AdminStorage, private readonly deps: AdminDependencies) {
+  constructor(private readonly storage: AdminStorage, private readonly deps: AdminDependencies,
+    private readonly ownerSessionSurface: OwnerSessionSurface = "dashboard") {
     this.slotAuthority = new BrowserOnlySlotAdmin(storage, commit =>
       deps.runBrowserOnlyAuthorityMutation?.(commit) ?? commit());
   }
 
   async handle(request: Request): Promise<Response> {
+    if (this.ownerSessionSurface !== "dashboard") return empty(404);
     const url = new URL(request.url);
     if (url.pathname === "/admin") {
       return new Response(null, { status: 303, headers: { location: PAGE, "cache-control": "no-store" } });
@@ -632,6 +637,52 @@ export class DeviceAdminDashboard {
     }
   }
 
+  /** A dedicated, short owner session. It cannot grant legacy admin, Viewer,
+   * site or connector authority. State is stored only after real owner authentication. */
+  async beginBrowserOnlyConnectionSession(request: Request, slot: BrowserOnlyEnrollmentSlotPolicy, password: unknown): Promise<string | null> {
+    if (this.ownerSessionSurface !== "vm2-connection" || request.method !== "POST" ||
+        new URL(request.url).origin !== slot.origin || request.headers.get("origin") !== slot.origin ||
+        request.headers.get("sec-fetch-site") !== "same-origin" || typeof password !== "string" ||
+        password.length === 0 || password.length > 2048) return null;
+    try {
+      const transact = dashboardTransaction(this.storage);
+      if (!transact) return null;
+      const expiresAt = Date.now() + CONNECTION_SESSION_MS;
+      const budgetKey = "browser-only-connection-login-budget:v1:" + slot.ownerUserId;
+      if (!await transact(tx => reserveBrowserOnlyPasswordAttempt(tx, budgetKey, expiresAt))) return null;
+      const identity = await this.deps.authenticate(password);
+      if (!identity || identity.userId !== slot.ownerUserId || Date.now() >= expiresAt) return null;
+      const token = randomToken();
+      const key = await sessionKey(token, this.ownerSessionSurface);
+      const committed = await transact(async tx => {
+        if ((await EdgeAccountStore.readUser(tx, slot.ownerUserId))?.id !== slot.ownerUserId ||
+            !(await verifyPinnedOwnerPassword(tx, slot.ownerUserId, identity.credentialVersion, password)) ||
+            Date.now() >= expiresAt || await tx.get<unknown>(key) !== undefined) return false;
+        await tx.put(key, { ...identity, expiresAt } satisfies AdminSession);
+        return true;
+      });
+      if (!committed || !(await currentVersionedBrowserOnlyOwnerSession(this.storage, key, identity.userId,
+        identity.credentialVersion, expiresAt))) return null;
+      return CONNECTION_COOKIE + "=" + token + "; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=" +
+        Math.floor((expiresAt - Date.now()) / 1000);
+    } catch { return null; }
+  }
+
+  async hasBrowserOnlyConnectionSession(request: Request, slot: BrowserOnlyEnrollmentSlotPolicy): Promise<boolean> {
+    if (this.ownerSessionSurface !== "vm2-connection") return false;
+    try {
+      const method = request.method === "GET" ? "GET" : "POST";
+      const key = await this.readOperationSessionKey(request, slot.origin, method);
+      const session = key && await this.readSession(request, false);
+      return !!(key && session && await currentVersionedBrowserOnlyOwnerSession(this.storage, key,
+        slot.ownerUserId, session.credentialVersion, session.expiresAt));
+    } catch { return false; }
+  }
+
+  private readOperationSessionKey(request: Request, origin: string, method: "GET" | "POST" = "POST") {
+    return readSlotPreparationSessionKey(request, origin, method, this.ownerSessionSurface);
+  }
+
   /** Creates a bound structural draft without granting access. */
   async beginBrowserOnlySlotAuthorityPreparation(
     request: Request, policy: BrowserOnlyEnrollmentSlotPolicy | null,
@@ -685,7 +736,7 @@ export class DeviceAdminDashboard {
   private async withSlotSession<T>(request: Request, origin: string, method: "GET" | "POST", unavailable: T,
     action: (sessionStorageKey: string) => Promise<T>): Promise<T> {
     try {
-      const session = await readSlotPreparationSessionKey(request, origin, method);
+      const session = await this.readOperationSessionKey(request, origin, method);
       return session ? await action(session) : unavailable;
     } catch {
       return unavailable;
@@ -715,7 +766,7 @@ export class DeviceAdminDashboard {
     if (!isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) || typeof keyFingerprint !== "string") return null;
     try {
       const transact = dashboardTransaction(this.storage);
-      const sessionStorageKey = await readSlotPreparationSessionKey(request, policy.slot.origin);
+      const sessionStorageKey = await this.readOperationSessionKey(request, policy.slot.origin);
       const session = sessionStorageKey && await this.readSession(request, false);
       if (!transact || !sessionStorageKey || !session || session.userId !== policy.slot.ownerUserId) return null;
       const spki = await validateCanonicalBrowserOnlyPublicKey(publicKeySpkiDer, keyFingerprint);
@@ -748,10 +799,10 @@ export class DeviceAdminDashboard {
     } catch { return null; }
   }
 
-  /** Uses only a receipt freshly acknowledged in this call. No route calls this method. */
+  /** Uses only a receipt freshly acknowledged in this call. This never admits a host. */
   async confirmBrowserOnlyInitialEnrollment(
     request: Request, policy: BrowserOnlyInitialEnrollmentPolicy | null,
-    operationId: unknown, confirmationDigest: unknown, password: unknown,
+    operationId: unknown, confirmationDigest: unknown, password: unknown, expectedFingerprint?: string,
   ): Promise<"recorded" | "denied" | "unconfirmed"> {
     if (!isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ||
         !isSlotOperationId(operationId) || typeof confirmationDigest !== "string" ||
@@ -759,9 +810,10 @@ export class DeviceAdminDashboard {
     let attempted = false;
     try {
       const transact = dashboardTransaction(this.storage);
-      if (!transact || !(await readSlotPreparationSessionKey(request, policy.slot.origin))) return "denied";
+      if (!transact || !(await this.readOperationSessionKey(request, policy.slot.origin))) return "denied";
       const draft = readInitialEnrollmentDraft(await this.storage.get<unknown>(BROWSER_ONLY_INITIAL_ENROLLMENT_DRAFT_KEY));
-      if (!draft || draft.state !== "pending" || draft.operationId !== operationId) return "denied";
+      if (!draft || draft.state !== "pending" || draft.operationId !== operationId ||
+          (this.ownerSessionSurface === "vm2-connection" && draft.keyFingerprint !== expectedFingerprint)) return "denied";
       const snapshot = await this.initialEnrollmentSnapshot(request, policy, draft);
       if (!snapshot || snapshot.initialDigest !== confirmationDigest ||
           !(await new EdgeAccountStore(this.storage).hasNoBrowserOnlyGrantOrPin(policy.slot.registrationId))) return "denied";
@@ -803,10 +855,11 @@ export class DeviceAdminDashboard {
   /** Read-only administrative reconciliation; no stored row or GET can mark an ACK. */
   async readBrowserOnlyInitialEnrollmentDisposition(
     request: Request, slot: BrowserOnlyEnrollmentSlotPolicy | null, operationId: unknown,
+    connection?: Readonly<{ policy: BrowserOnlyInitialEnrollmentPolicy; keyFingerprint: string }>,
   ): Promise<Readonly<{ outcome: "observed" | "unconfirmed" | "stale"; slotRevision: number }> | null> {
     if (!slot || !isSlotOperationId(operationId)) return null;
     try {
-      const key = await readSlotPreparationSessionKey(request, slot.origin, "GET");
+      const key = await this.readOperationSessionKey(request, slot.origin, "GET");
       const transact = dashboardTransaction(this.storage);
       if (!key || !transact) return null;
       return await transact(async tx => {
@@ -816,8 +869,13 @@ export class DeviceAdminDashboard {
         const record = await readPendingBrowserOnlyEnrollment(
           await tx.get<unknown>(pendingBrowserOnlyEnrollmentKey(slot.registrationId)), slot);
         if (!record || record.operationId !== operationId) return null;
+        const isConnection = this.ownerSessionSurface === "vm2-connection";
         const current = await matchesDurableBrowserOnlySlotAuthority(tx, slot) &&
-          record.binding.slotRevision === slot.revision && Date.now() < Date.parse(record.grant.expiresAt);
+          record.binding.slotRevision === slot.revision && Date.now() < Date.parse(record.grant.expiresAt) &&
+          (!isConnection || (connection?.policy.slot === slot && isCurrentBrowserOnlyInitialEnrollmentPolicy(connection.policy) &&
+            record.grant.expiresAt === connection.policy.expiresAt && record.pin.keyFingerprint === connection.keyFingerprint &&
+            (!record.commitObservation ||
+              (await readCurrentObservedBrowserOnlyEnrollment(tx, connection.policy))?.operationId === operationId)));
         return { outcome: current ? record.commitObservation ? "observed" : "unconfirmed" : "stale",
           slotRevision: record.binding.slotRevision };
       });
@@ -831,7 +889,7 @@ export class DeviceAdminDashboard {
     if (!isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) || !isSlotOperationId(operationId)) return null;
     try {
       const transact = dashboardTransaction(this.storage);
-      const key = await readSlotPreparationSessionKey(request, policy.slot.origin);
+      const key = await this.readOperationSessionKey(request, policy.slot.origin);
       if (!key || !transact) return null;
       const { slot, expiresAt } = policy;
       const challenge = await transact(async tx => {
@@ -1029,7 +1087,7 @@ export class DeviceAdminDashboard {
         !(publicKeySpkiDer instanceof Uint8Array) || publicKeySpkiDer.byteLength !== 44) return null;
 
     const publicBytes = new Uint8Array(publicKeySpkiDer);
-    const token = cookie(request);
+    const token = cookie(request, this.ownerSessionSurface);
     if (!token || token.length !== 64 || !/^[0-9a-f]{64}$/u.test(token)) return null;
     const session = await this.readSession(request, false);
     if (!session || session.userId !== ownerUserId || !Number.isSafeInteger(session.expiresAt) ||
@@ -1042,7 +1100,7 @@ export class DeviceAdminDashboard {
       operationId, ownerUserId, registrationId, runtimeId, auxiliaryInventoryId,
       purpose, audience, keyFingerprint, expectedKeyVersion, keyVersion, expiresAt,
     });
-    const sessionStorageKey = await sessionKey(token);
+    const sessionStorageKey = await sessionKey(token, this.ownerSessionSurface);
     const confirmationDigest = await hashHex(JSON.stringify([
       "browser-only-owner-consent:v1", trustedOrigin, sessionStorageKey,
       session.credentialVersion, issuedAtMs, expiresAtMs, scope,
@@ -1053,9 +1111,9 @@ export class DeviceAdminDashboard {
   }
 
   private async readSession(request: Request, clearInvalid = true): Promise<AdminSession | null> {
-    const token = cookie(request);
+    const token = cookie(request, this.ownerSessionSurface);
     if (!token || !/^[0-9a-f]{64}$/u.test(token)) return null;
-    const key = await sessionKey(token);
+    const key = await sessionKey(token, this.ownerSessionSurface);
     const value = await this.storage.get<AdminSession>(key);
     if (!value) return null;
     if (value.expiresAt <= Date.now() ||
@@ -1147,13 +1205,14 @@ function isSlotOperationId(value: unknown): value is string {
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(value);
 }
 
-async function readSlotPreparationSessionKey(request: Request, origin: string, method: "GET" | "POST" = "POST"): Promise<string | null> {
+async function readSlotPreparationSessionKey(request: Request, origin: string, method: "GET" | "POST" = "POST",
+  surface: OwnerSessionSurface = "dashboard"): Promise<string | null> {
   const trusted = new URL(origin);
   if (trusted.origin !== origin || trusted.protocol !== "https:" || request.method !== method ||
       request.headers.get("sec-fetch-site") !== "same-origin" || new URL(request.url).origin !== origin ||
       (method === "POST" && request.headers.get("origin") !== origin)) return null;
-  const token = cookie(request);
-  return token && token.length === 64 && /^[0-9a-f]{64}$/u.test(token) ? sessionKey(token) : null;
+  const token = cookie(request, surface);
+  return token && token.length === 64 && /^[0-9a-f]{64}$/u.test(token) ? sessionKey(token, surface) : null;
 }
 
 function readSlotPreparation(value: unknown): SlotPreparation | null {
@@ -1210,9 +1269,12 @@ function sameOrigin(request: Request, url: URL): boolean {
   // Never accept this fallback without affirmative same-origin metadata.
   return (origin === null || origin === "null") && site === "same-origin";
 }
-function cookie(request: Request): string | undefined {
-  return request.headers.get("cookie")?.split(";").map((v) => v.trim())
-    .find((value) => value.startsWith(COOKIE + "="))?.slice(COOKIE.length + 1);
+function cookie(request: Request, surface: OwnerSessionSurface = "dashboard"): string | undefined {
+  const name = surface === "dashboard" ? COOKIE : CONNECTION_COOKIE;
+  const matches = request.headers.get("cookie")?.split(";").map(value => value.trim())
+    .filter(value => value.startsWith(name + "="));
+  if (surface === "vm2-connection" && matches?.length !== 1) return undefined;
+  return matches?.[0]?.slice(name.length + 1);
 }
 function randomToken(): string {
   return [...crypto.getRandomValues(new Uint8Array(32))]
@@ -1224,8 +1286,8 @@ function hex(bytes: Uint8Array): string {
 async function hashHex(value: string): Promise<string> {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
 }
-async function sessionKey(token: string): Promise<string> {
-  return "device-admin-session:v1:" + await hashHex(token);
+async function sessionKey(token: string, surface: OwnerSessionSurface = "dashboard"): Promise<string> {
+  return (surface === "dashboard" ? "device-admin-session:v1:" : "browser-only-connection-session:v1:") + await hashHex(token);
 }
 const commonHeaders = {
   "cache-control": "no-store",
@@ -1293,11 +1355,11 @@ ${invalidRequest ? '<p id="error" role="alert">Não foi possível validar esta t
 <form method="post" action="/admin/devices"><label for="password">Senha da conta</label><input id="password" name="owner_password" type="password" autocomplete="current-password" required><button type="submit">Entrar</button></form>
 </main></html>`;
 }
-function hasFormFields(form: URLSearchParams, keys: readonly string[]): boolean {
+export function hasFormFields(form: URLSearchParams, keys: readonly string[]): boolean {
   return [...form.keys()].length === keys.length && keys.every(key => form.getAll(key).length === 1);
 }
 
-async function readSlotForm(request: Request): Promise<URLSearchParams | 400 | 413> {
+export async function readSlotForm(request: Request): Promise<URLSearchParams | 400 | 413> {
   const reader = request.body?.getReader();
   if (!reader) return 400;
   const decoder = new TextDecoder("utf-8", { fatal: true });

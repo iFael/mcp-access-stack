@@ -2,6 +2,7 @@ import { describe, expect, it, jest } from "@jest/globals";
 import { EdgeAccountStore } from "../src/control-plane/account-store.js";
 import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
 import * as edgeRuntime from "../src/control-plane/runtime.js";
+import { BrowserOnlyEnrollmentRoute, readBrowserOnlyEnrollmentRoutePolicy } from "../src/control-plane/browser-only-enrollment-route.js";
 import { BrowserOnlySlotAdmin, DeviceAdminDashboard, type BrowserOnlyConsentIntent } from "../src/control-plane/device-admin-dashboard.js";
 
 const url = "https://edge.example/admin/devices";
@@ -1208,6 +1209,129 @@ function initialEnrollmentFixture(f: Awaited<ReturnType<typeof durableApprovalFi
         shown.confirmationDigest, password) ?? Promise.resolve("denied"),
   };
 }
+
+
+describe("dedicated VM2 connection route, independent of the admin panel", () => {
+  const connection = ownerOrigin + "/setup/vm2";
+  async function setup() {
+    const f = await durableApprovalFixture();
+    const e = initialEnrollmentFixture(f);
+    const env = {
+      ...e.config,
+      MCP_EDGE_ENABLED: "true",
+      MCP_BROWSER_ONLY_ENROLLMENT_ROUTE_ENABLED: "true",
+      MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED: "true",
+      MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI: Array.from(e.candidate.publicKeySpkiDer,
+        byte => byte.toString(16).padStart(2, "0")).join(""),
+    };
+    let rotateBeforeIssuingSession = false;
+    const route = new BrowserOnlyEnrollmentRoute(f.storage, {
+      authenticate: async password => {
+        const result = await f.auth.authenticateViewer(password);
+        if (!result || !rotateBeforeIssuingSession) return result;
+        await f.auth.rotateOwnerPassword(replacementPassword);
+        return { ...result, credentialVersion: await f.auth.viewerCredentialVersion() };
+      },
+      credentialVersion: () => f.auth.viewerCredentialVersion(),
+    }, () => readBrowserOnlyEnrollmentRoutePolicy(env));
+    const post = (body: Record<string, string>, cookie?: string) => route.handle(new Request(connection, {
+      method: "POST",
+      headers: { origin: ownerOrigin, "sec-fetch-site": "same-origin",
+        "content-type": "application/x-www-form-urlencoded", ...(cookie ? { cookie } : {}) },
+      body: new URLSearchParams(body),
+    }));
+    const get = (location = connection, cookie?: string) => route.handle(new Request(new URL(location, connection), {
+      headers: { "sec-fetch-site": "same-origin", ...(cookie ? { cookie } : {}) },
+    }));
+    const signIn = async (value = ownerPassword) => {
+      const login = await post({ action: "login", owner_password: value });
+      expect(login.status).toBe(303);
+      expect(login.headers.get("set-cookie")).toContain("HttpOnly; Secure; SameSite=Strict");
+      const token = cookies(login);
+      expect(token).toMatch(/^__Host-mcpv3-vm2-connection=/u);
+      return token;
+    };
+    const readConfirmation = async (response: Response) => {
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      const operation_id = /name="operation_id" value="([a-f0-9-]+)"/u.exec(html)?.[1];
+      const confirmation_digest = /name="confirmation_digest" value="([a-f0-9]+)"/u.exec(html)?.[1];
+      if (!operation_id || !confirmation_digest) throw new Error("missing exact owner confirmation");
+      return { operation_id, confirmation_digest };
+    };
+    return { f, e, env, post, get, signIn, readConfirmation,
+      rotateBeforeLoginCommit: () => { rotateBeforeIssuingSession = true; } };
+  }
+
+  it("is OFF before auth and rejects admin and viewer sessions as setup authority", async () => {
+    const t = await setup();
+    t.env.MCP_BROWSER_ONLY_ENROLLMENT_ROUTE_ENABLED = "false";
+    expect((await t.get()).status).toBe(404);
+    expect((await t.post({ action: "login", owner_password: ownerPassword })).status).toBe(404);
+    t.env.MCP_BROWSER_ONLY_ENROLLMENT_ROUTE_ENABLED = "true";
+    const request = { action: "begin_pin", fingerprint: t.e.candidate.keyFingerprint };
+    expect((await t.post(request, t.f.cookie)).status).toBe(404);
+    expect((await t.post(request, "__Secure-mcpv3-browser-only-viewer=fixture")).status).toBe(404);
+    expect(await t.f.storage.get(t.e.draftKey)).toBeUndefined();
+    expect(await t.f.storage.get(t.e.enrollmentKey)).toBeUndefined();
+  });
+
+  it("does not issue a setup session across a change of the authenticated owner credential", async () => {
+    const t = await setup();
+    t.rotateBeforeLoginCommit();
+    const login = await t.post({ action: "login", owner_password: ownerPassword });
+    expect(login.status).toBe(403);
+    expect(login.headers.has("set-cookie")).toBe(false);
+    expect([...t.f.storage.values.keys()].some(key => key.startsWith("browser-only-connection-session:"))).toBe(false);
+  });
+
+  it("requires exact public fingerprint and an independently approved slot", async () => {
+    const t = await setup();
+    const cookie = await t.signIn();
+    expect((await t.post({ action: "begin_pin", fingerprint: "0".repeat(64) }, cookie)).status).toBe(400);
+    await t.f.storage.delete(slotAuthorityKey);
+    t.env.MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED = "false";
+    expect((await t.post({ action: "begin_slot" }, cookie)).status).toBe(404);
+    expect((await t.post({ action: "begin_pin", fingerprint: t.e.candidate.keyFingerprint }, cookie)).status).toBe(404);
+    expect(await t.f.storage.get(t.e.draftKey)).toBeUndefined();
+    expect(await t.f.storage.get(t.e.enrollmentKey)).toBeUndefined();
+  });
+
+  it("uses distinct exact confirmations, records once and does not admit a host", async () => {
+    const t = await setup();
+    await t.f.storage.delete(slotAuthorityKey);
+    const cookie = await t.signIn();
+    const slot = await t.readConfirmation(await t.post({ action: "begin_slot" }, cookie));
+    const approved = await t.post({ action: "approve_slot", ...slot, owner_password: ownerPassword }, cookie);
+    expect(approved.status).toBe(303);
+    expect((await t.get(approved.headers.get("location")!, cookie)).status).toBe(200);
+    expect(await t.f.storage.get(slotAuthorityKey)).toMatchObject({ state: "approved", revision: 7 });
+    expect(await t.f.storage.get(t.e.enrollmentKey)).toBeUndefined();
+
+    const pin = await t.readConfirmation(await t.post({ action: "begin_pin", fingerprint: t.e.candidate.keyFingerprint }, cookie));
+    const input = { action: "confirm_pin", ...pin, owner_password: ownerPassword };
+    expect((await t.post(input, t.f.cookie)).status).toBe(404);
+    const enrolled = await t.post(input, cookie);
+    expect(enrolled.status).toBe(303);
+    const status = await t.get(enrolled.headers.get("location")!, cookie);
+    expect(status.status).toBe(200);
+    expect(await status.text()).toContain("Aguardando prova da VM2");
+    expect(await t.f.storage.get(t.e.enrollmentKey)).toMatchObject({
+      state: "pending-possession", operationId: pin.operation_id,
+      pin: { keyFingerprint: t.e.candidate.keyFingerprint },
+      commitObservation: { credentialVersion: await t.f.auth.viewerCredentialVersion() },
+    });
+    expect((await t.post(input, cookie)).status).toBe(403);
+    expect(await new EdgeAccountStore(t.f.storage).resolveActiveBrowserOnlyRegistration({
+      ownerScope: "owner", userId: t.f.setting.ownerUserId,
+    }, t.f.setting.registrationId)).toBeNull();
+    expect([...t.f.storage.values.keys()].filter(k => k.startsWith("account:browser-only-")).sort())
+      .toEqual([slotAuthorityKey, t.e.enrollmentKey].sort());
+    await t.f.auth.rotateOwnerPassword(replacementPassword);
+    const currentCookie = await t.signIn(replacementPassword);
+    expect((await t.get(enrolled.headers.get("location")!, currentCookie)).status).toBe(404);
+  });
+});
 
 describe("initial auxiliary enrollment, pending possession and no admission", () => {
   it("pairs an exact grant and public pin only after fresh confirmation of the correct existing owner", async () => {

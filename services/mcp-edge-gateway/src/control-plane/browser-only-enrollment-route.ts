@@ -1,0 +1,167 @@
+import {
+  DeviceAdminDashboard, hasFormFields, readSlotForm, type AdminDependencies, type AdminStorage,
+} from "./device-admin-dashboard.js";
+import { validateCanonicalBrowserOnlyPublicKey } from "./browser-only-public-pin.js";
+import {
+  readBrowserOnlyInitialEnrollmentPolicy, type BrowserOnlyInitialEnrollmentPolicy, type EdgeControlPlaneEnv,
+} from "./runtime.js";
+
+export const BROWSER_ONLY_ENROLLMENT_PATH = "/setup/vm2";
+export type BrowserOnlyEnrollmentRouteEnv = EdgeControlPlaneEnv & {
+  MCP_BROWSER_ONLY_ENROLLMENT_ROUTE_ENABLED?: string;
+  // Public canonical SPKI from the verified VM2 install, never a secret or a browser input.
+  MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI?: string;
+};
+
+type RoutePolicy = Readonly<{
+  policy: BrowserOnlyInitialEnrollmentPolicy;
+  publicSpki: Uint8Array<ArrayBuffer>;
+  slotApprovalEnabled: boolean;
+}>;
+export function readBrowserOnlyEnrollmentRoutePolicy(env: BrowserOnlyEnrollmentRouteEnv): RoutePolicy | null {
+  if (env.MCP_EDGE_ENABLED !== "true" || env.MCP_BROWSER_ONLY_ENROLLMENT_ROUTE_ENABLED !== "true") return null;
+  const policy = readBrowserOnlyInitialEnrollmentPolicy(env);
+  const hex = env.MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI;
+  if (!policy || typeof hex !== "string" || hex.length !== 88 || !/^[0-9a-f]{88}$/u.test(hex)) return null;
+  const publicSpki = new Uint8Array(44);
+  for (let i = 0; i < publicSpki.length; i++) publicSpki[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return { policy, publicSpki, slotApprovalEnabled: env.MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED === "true" };
+}
+
+const headers = {
+  "cache-control": "no-store",
+  "content-security-policy": "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  "referrer-policy": "same-origin",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+};
+const empty = (status: number) => new Response(null, { status, headers });
+const page = (body: string, status = 200) => new Response('<!doctype html><html lang="pt-BR"><meta charset="utf-8">' +
+  '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Conectar VM2</title>' +
+  '<main><h1>Conectar VM2</h1>' + body + "</main></html>", {
+  status, headers: { ...headers, "content-type": "text/html; charset=utf-8" },
+});
+const refresh = '<p><a href="' + BROWSER_ONLY_ENROLLMENT_PATH + '">Voltar à conexão</a></p>';
+const password = '<label>Senha da conta <input name="owner_password" type="password" autocomplete="current-password" maxlength="2048" required></label>';
+const form = (action: "login" | "begin_slot" | "approve_slot" | "begin_pin" | "confirm_pin", body: string, label: string) =>
+  '<form method="post" action="' + BROWSER_ONLY_ENROLLMENT_PATH + '"><input type="hidden" name="action" value="' +
+  action + '">' + body + '<button type="submit">' + label + '</button></form>';
+function redirect(location: string, cookie?: string): Response {
+  const values = new Headers({ ...headers, location });
+  if (cookie) values.set("set-cookie", cookie);
+  return new Response(null, { status: 303, headers: values });
+}
+
+function reconciliation(action: "slot" | "pin", operationId: string): Response {
+  return redirect(BROWSER_ONLY_ENROLLMENT_PATH + "?" + new URLSearchParams({ action, operation_id: operationId }));
+}
+
+function choiceFields(shown: { operationId: string; confirmationDigest: string }): string {
+  // Both values come from the existing owner decision controller, not request values.
+  return '<input type="hidden" name="operation_id" value="' + shown.operationId +
+    '"><input type="hidden" name="confirmation_digest" value="' + shown.confirmationDigest + '">';
+}
+
+async function publicFingerprint(bytes: Uint8Array<ArrayBuffer>): Promise<string | null> {
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+    byte => byte.toString(16).padStart(2, "0")).join("");
+  return await validateCanonicalBrowserOnlyPublicKey(bytes, digest) ? digest : null;
+}
+
+/** The route exposes only the existing structural slot and initial pin decisions.
+ * Neither a page render, valid session, commitment nor reconciliation attaches a host. */
+export class BrowserOnlyEnrollmentRoute {
+  private readonly owner: DeviceAdminDashboard;
+
+  constructor(storage: AdminStorage, deps: Pick<AdminDependencies, "authenticate" | "credentialVersion" | "runBrowserOnlyAuthorityMutation">,
+    private readonly readPolicy: () => RoutePolicy | null) {
+    this.owner = new DeviceAdminDashboard(storage, { ...deps, devices: async () => [] }, "vm2-connection");
+  }
+
+  async handle(request: Request): Promise<Response> {
+    const route = this.readPolicy();
+    const url = new URL(request.url);
+    if (!route || url.origin !== route.policy.slot.origin || url.pathname !== BROWSER_ONLY_ENROLLMENT_PATH ||
+        request.signal.aborted || request.headers.has("authorization")) return empty(404);
+    const { policy, publicSpki, slotApprovalEnabled } = route;
+    const { slot } = policy;
+    try {
+      if (request.method === "GET") {
+        const session = await this.owner.hasBrowserOnlyConnectionSession(request, slot);
+        if (url.search) {
+          if (!session || !hasFormFields(url.searchParams, ["action", "operation_id"])) return empty(404);
+          const operationId = url.searchParams.get("operation_id");
+          const action = url.searchParams.get("action");
+          if (action === "slot") {
+            const state = await this.owner.readBrowserOnlySlotAuthorityDisposition(request, slot.origin, "approve", operationId);
+            return state?.currentState === "approved" && state.currentRevision === slot.revision &&
+              state.revision === slot.revision ? page("<p>Destino autorizado. Ainda falta vincular a chave pública.</p>" + refresh) : empty(404);
+          }
+          if (action === "pin") {
+            const keyFingerprint = await publicFingerprint(publicSpki);
+            if (!keyFingerprint) return empty(404);
+            const state = await this.owner.readBrowserOnlyInitialEnrollmentDisposition(request, slot, operationId, { policy, keyFingerprint });
+            if (!state || state.outcome === "stale") return empty(404);
+            return state.outcome === "observed"
+              ? page("<p>Vínculo registrado. Aguardando prova da VM2. O navegador ainda não foi ativado.</p>")
+              : page("<p>O vínculo ainda não foi confirmado. Não envie a confirmação de novo.</p>", 503);
+          }
+          return empty(404);
+        }
+        return session ? page("<p>Autorize o destino auxiliar antes de vincular a chave pública.</p>" +
+          (slotApprovalEnabled ? form("begin_slot", "", "Conferir destino") : "") +
+          form("begin_pin", '<label>Impressão digital local (SHA-256) <input name="fingerprint" maxlength="64" required></label>',
+            "Conferir chave da VM2")) : page(form("login", password, "Entrar"));
+      }
+      if (request.method !== "POST") return empty(405);
+      if (url.search || request.headers.get("origin") !== slot.origin ||
+          request.headers.get("sec-fetch-site") !== "same-origin" ||
+          !/^application\/x-www-form-urlencoded(?:;\s*charset=utf-8)?$/iu.test(request.headers.get("content-type") ?? "")) return empty(403);
+      const fields = await readSlotForm(request);
+      if (typeof fields === "number") return empty(fields);
+      const action = fields.get("action");
+      const passwordInput = fields.get("owner_password");
+      if (action === "login") {
+        if (!hasFormFields(fields, ["action", "owner_password"])) return empty(400);
+        const cookie = await this.owner.beginBrowserOnlyConnectionSession(request, slot, passwordInput);
+        return cookie ? redirect(BROWSER_ONLY_ENROLLMENT_PATH, cookie) : empty(403);
+      }
+      if (!(await this.owner.hasBrowserOnlyConnectionSession(request, slot))) return empty(404);
+      const operationId = fields.get("operation_id");
+      const confirmationDigest = fields.get("confirmation_digest");
+      if (action === "begin_slot") {
+        if (!slotApprovalEnabled) return empty(404);
+        if (!hasFormFields(fields, ["action"])) return empty(400);
+        const shown = await this.owner.beginBrowserOnlySlotAuthorityPreparation(request, slot);
+        return shown ? page("<p>Autorizar somente a VM2 auxiliar para navegação (revisão " + shown.scope.revision +
+          "). Não vincula uma chave, não autoriza sites e não ativa o navegador.</p>" +
+          form("approve_slot", choiceFields(shown) + password, "Autorizar destino")) : empty(404);
+      }
+      if (action === "approve_slot") {
+        if (!slotApprovalEnabled) return empty(404);
+        if (!hasFormFields(fields, ["action", "operation_id", "confirmation_digest", "owner_password"]) || !operationId) return empty(400);
+        const state = await this.owner.confirmBrowserOnlySlotAuthority(request, slot, operationId, confirmationDigest, passwordInput);
+        return state === "denied" ? empty(403) : reconciliation("slot", operationId);
+      }
+      if (action === "begin_pin") {
+        if (!hasFormFields(fields, ["action", "fingerprint"])) return empty(400);
+        const expected = await publicFingerprint(publicSpki);
+        if (!expected || fields.get("fingerprint") !== expected) return empty(400);
+        if (policy.deploymentIngress) return empty(404);
+        const shown = await this.owner.beginBrowserOnlyInitialEnrollment(request, policy, publicSpki, expected);
+        return shown ? page("<p>Vincular a chave pública da VM2 auxiliar (revisão " + shown.scope.slotRevision +
+          "): <code>" + expected + "</code></p><p>Confirme somente se coincide com a impressão digital local.</p>" +
+          form("confirm_pin", choiceFields(shown) + password, "Vincular chave pública")) : empty(404);
+      }
+      if (action === "confirm_pin") {
+        if (!hasFormFields(fields, ["action", "operation_id", "confirmation_digest", "owner_password"]) || !operationId) return empty(400);
+        const expected = await publicFingerprint(publicSpki);
+        if (!expected || policy.deploymentIngress) return empty(404);
+        const state = await this.owner.confirmBrowserOnlyInitialEnrollment(request, policy, operationId, confirmationDigest,
+          passwordInput, expected);
+        return state === "denied" ? empty(403) : reconciliation("pin", operationId);
+      }
+      return empty(400);
+    } catch { return empty(404); }
+  }
+}
