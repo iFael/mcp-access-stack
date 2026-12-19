@@ -42,7 +42,7 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
   // The node client is outbound-only for JPEGs. The server's inbound limit
   // must allow the same bounded JPEG reply (validated before decoding below).
   let attachment: unknown = null;
-  const edgeSocket = Object.assign(peer, {
+  const edgeSocket = Object.assign(peer as unknown as InstanceType<typeof globalThis.WebSocket>, {
     serializeAttachment(value: unknown) { attachment = value; },
     deserializeAttachment() { return attachment; },
   });
@@ -112,7 +112,7 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
   client.once("close", () => { retireGateway(); source?.close(); });
   peer.once("close", () => { edgeView?.stopViewer(); pending?.finish(null); });
   return Object.freeze({
-    edgeSocket: edgeSocket as unknown as InstanceType<typeof globalThis.WebSocket>,
+    edgeSocket,
     mount(child: ChildProcess, channel: Channel, bindingMatches: (grant: BrowserOnlyInheritedGrant) => boolean,
       captured: () => Promise<void>) {
       if (source) throw new Error("Already composed");

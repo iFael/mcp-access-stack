@@ -101,7 +101,7 @@ async function initialV2Exchange(origin: string, password: string, observedAt: n
 /** Actual verifier and lane with test-only storage/socket boundaries. */
 export async function prepareComposedViewerEdge(origin: string, password: string, taskId: string, tabId: string,
   beforeAdmission?: (ownerUserId: string) => Promise<void>,
-  inheritedWireSocket?: WebSocket) {
+  inheritedWireSocket?: ReturnType<ConstructorParameters<typeof BrowserOnlyConnectorLane>[2]["openPair"]>["socket"]) {
   const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
   if (!("publicKey" in pair) || !("privateKey" in pair)) throw new Error("Expected an Ed25519 fixture key pair");
   const publicKey = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));

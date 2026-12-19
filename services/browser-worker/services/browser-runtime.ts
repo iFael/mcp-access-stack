@@ -295,9 +295,9 @@ export class BrowserRuntime implements BrowserExecutor {
   private readonly activeTraceTasks = new Set<string>();
   private readonly activeVideoTasks = new Set<string>();
   private readonly credentialActiveTabs = new Set<string>();
-  #browserOnlySelection?: AbortController;
+  #browserOnlySelection: AbortController | undefined;
   #browserOnlySelectionRevision = 0;
-  #browserOnlyFrameGrant?: { retired: AbortController; busy: boolean };
+  #browserOnlyFrameGrant: { retired: AbortController; busy: boolean } | undefined;
   readonly #browserOnlyFrameClaims = new Map<string, number>();
   #browserOnlyFrameClock = 0;
   private taskReaperTimer: ReturnType<typeof setInterval> | undefined;
