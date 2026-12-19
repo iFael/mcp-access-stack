@@ -67,7 +67,7 @@
     "ci:contracts": "node tooling/testing/run-jest.mjs --config packages/mcp-core/jest.config.ts --runInBand --runTestsByPath packages/mcp-core/test/mcp-tool-catalog.test.ts packages/mcp-core/test/source-control-public-boundary.test.ts && npm run test:update-control-contract",
     "ci:main": "npm run ci:main:core && npm run ci:main:node && npm run ci:main:workspace-agent && npm run ci:main:gateway && npm run ci:main:edge",
     "test:typescript:nonbrowser": "npm run test:mcp-core && npm run test:mcp-gateway && npm run test:workspace-agent && npm run test:mcp-edge-gateway",
-    "ci:main:browser": "npm run build --workspace @vs-code-gpt/shared && npm run test:browser-worker && npm run build --workspace @vs-code-gpt/browser-worker",
+    "ci:main:browser": "npm run build --workspace @vs-code-gpt/shared --workspace @mcp-access-stack/edge-protocol && npm run test:browser-worker && npm run build --workspace @vs-code-gpt/browser-worker",
     "ci:main:core": "npm run check:structure && npm run check:syntax && npm run check:operations && npm run build --workspace @vs-code-gpt/shared && npm run build --workspace @mcp-access-stack/edge-protocol && npm run build --workspace @mcp-access-stack/mcp-owner-auth && npm run build --workspace @mcp-access-stack/update-control-contract && npm run test:mcp-core && npm run build --workspace @mcp-access-stack/oracle-release-orchestrator && npm run test:oracle-release-orchestrator && npm run check:cutover-health-rollback",
     "ci:main:node": "npm run test:node",
     "ci:main:workspace-agent": "npm run build --workspace @vs-code-gpt/shared && npm run build --workspace @vs-code-gpt/local-agent && npm run test:workspace-agent",
