@@ -259,11 +259,21 @@ function browserOnlyFrameKey(binding: BrowserOnlyFrameBinding): string | null {
     binding.connectionGeneration, binding.attemptId, binding.expiresAtMs]);
 }
 
+/** Trusted local B-only provider. A new native membership must have a new
+ * terminal signal, never revive one that the browser retired. The tab
+ * selection is independently supplied by the owning composition. */
+export type BrowserOnlyNativeGroup = Readonly<{
+  ended: AbortSignal;
+  member(remoteTabId: string): AbortSignal | null;
+  viewTabId?: string;
+}>;
+
 export interface BrowserRuntimeDependencies {
   credentialBroker?: BrowserCredentialBroker;
   telemetry?: BrowserOperationTelemetry;
   // Internal VM2 composition only. No config/env/HTTP-input mapping.
   browserOnlyPassiveTabs?: BrowserOnlyPassiveTabBinding;
+  browserOnlyNativeGroup?: BrowserOnlyNativeGroup;
 }
 
 export class BrowserRuntime implements BrowserExecutor {
@@ -332,6 +342,7 @@ export class BrowserRuntime implements BrowserExecutor {
     persistedTasks: readonly BrowserTask[],
     credentialBroker: BrowserCredentialBroker,
     private readonly browserOnlyPassiveTabs: BrowserOnlyPassiveTabBinding | undefined,
+    private readonly browserOnlyNativeGroup: BrowserOnlyNativeGroup | undefined,
   ) {
     this.taskRegistry = new BrowserTaskRegistry(
       persistedTasks,
@@ -445,6 +456,9 @@ export class BrowserRuntime implements BrowserExecutor {
     dependencies: BrowserRuntimeDependencies = {},
   ): Promise<BrowserRuntime> {
     const passiveTabs = copyBrowserOnlyPassiveTabBinding(dependencies.browserOnlyPassiveTabs);
+    const nativeGroup = dependencies.browserOnlyNativeGroup;
+    const group = nativeGroup && Object.freeze({ ended: nativeGroup.ended, member: nativeGroup.member.bind(nativeGroup),
+      ...(nativeGroup.viewTabId === undefined ? {} : { viewTabId: nativeGroup.viewTabId }) });
     const sessionRegistry = new BrowserSessionRegistry(config.runtimeDirectory);
     const [persisted, navigationCache] = await Promise.all([
       sessionRegistry.load(),
@@ -507,6 +521,7 @@ export class BrowserRuntime implements BrowserExecutor {
       persisted.tasks,
       credentialBroker,
       passiveTabs,
+      group,
     );
     for (const binding of persisted.bindings) {
       runtime.bindings.set(binding.tabId, binding);
@@ -694,11 +709,15 @@ export class BrowserRuntime implements BrowserExecutor {
         this.config.headless !== true || !isDirectPlaywrightDriver(this.driver) || this.credentialActiveTabs.size) return null;
     const passive = this.createBrowserOnlyPassiveTabReader(binding);
     const refs = passive?.(upstream);
-    const tabId = refs?.length === 1 ? refs[0] : undefined;
+    const group = this.browserOnlyNativeGroup;
+    const tabId = group ? group.viewTabId : refs?.length === 1 ? refs[0] : undefined;
     const remote = tabId ? this.bindings.get(tabId) : undefined;
-    if (!passive || !tabId || !remote || remote.sessionId !== binding.sessionId || remote.driver !== "direct") return null;
+    if (!passive || !tabId || !refs?.includes(tabId) || !remote ||
+        remote.sessionId !== binding.sessionId || remote.driver !== "direct") return null;
+    const membership = group && this.readBrowserOnlyGroupMember(remote.remoteTabId);
+    if (group && !membership) return null;
     const retired = new AbortController();
-    const lifetime = AbortSignal.any([upstream, retired.signal]);
+    const lifetime = AbortSignal.any([upstream, retired.signal, ...(membership && group ? [membership, group.ended] : [])]);
     const document = this.driver.createBrowserOnlyJpegReader(remote.remoteTabId, lifetime);
     if (!document?.ended || document.ended.aborted || !document.isCurrent()) {
       retired.abort();
@@ -721,7 +740,8 @@ export class BrowserRuntime implements BrowserExecutor {
       current: () => {
         const refs = passive(ended);
         const live = this.bindings.get(tabId);
-        if (!ended.aborted && !this.credentialActiveTabs.size && refs?.length === 1 && refs[0] === tabId &&
+        if (!ended.aborted && !this.credentialActiveTabs.size && refs?.includes(tabId) &&
+            (group ? this.readBrowserOnlyGroupMember(remote.remoteTabId) === membership : refs.length === 1) &&
             live?.sessionId === remote.sessionId && live.driver === "direct" && live.remoteTabId === remote.remoteTabId &&
             document.isCurrent()) return selection;
         stop();
@@ -752,8 +772,12 @@ export class BrowserRuntime implements BrowserExecutor {
     }
     if (this.#browserOnlyFrameClaims.has(binding.grantId) ||
         this.#browserOnlyFrameClaims.size >= BROWSER_ONLY_FRAME_MAX_UNEXPIRED_GRANTS) return null;
+    const group = this.browserOnlyNativeGroup;
+    const selected = this.bindings.get(binding.tabId);
+    const membership = group && selected?.driver === "direct" && this.readBrowserOnlyGroupMember(selected.remoteTabId);
+    if (group && (!membership || group.viewTabId !== binding.tabId)) return null;
     const retired = new AbortController();
-    const lifetime = AbortSignal.any([grant.revoked, retired.signal]);
+    const lifetime = AbortSignal.any([grant.revoked, retired.signal, ...(membership && group ? [membership, group.ended] : [])]);
     let previousTime = now;
     const currentRemoteTab = (): string | null => {
       try {
@@ -765,6 +789,8 @@ export class BrowserRuntime implements BrowserExecutor {
         if (observed?.phase !== "view-only-safe" || browserOnlyFrameKey(observed.binding) !== key ||
             !passive(lifetime)?.includes(binding.tabId)) return null;
         const target = this.bindings.get(binding.tabId);
+        if (group && (!target || target.remoteTabId !== selected?.remoteTabId ||
+            this.readBrowserOnlyGroupMember(target.remoteTabId) !== membership)) return null;
         return target?.sessionId === binding.sessionId && target.driver === "direct" ? target.remoteTabId : null;
       } catch { return null; }
     };
@@ -841,6 +867,15 @@ export class BrowserRuntime implements BrowserExecutor {
     this.#browserOnlyFrameGrant?.retired.abort();
   }
 
+  private readBrowserOnlyGroupMember(remoteTabId: string): AbortSignal | null {
+    const group = this.browserOnlyNativeGroup;
+    if (!group || group.ended.aborted) return null;
+    try {
+      const member = group.member(remoteTabId);
+      return member instanceof AbortSignal && !member.aborted && !group.ended.aborted ? member : null;
+    } catch { return null; }
+  }
+
   /** Internal, discovery-only snapshot of registered refs. This authorizes
    * neither a browser connection nor later use of these refs. The caller must
    * already hold the owner/session lease and its revocation signal. */
@@ -858,6 +893,9 @@ export class BrowserRuntime implements BrowserExecutor {
     if (!(Date.now() < expiresAtMs)) return null;
 
     const refs = new Set<string>();
+    const group = this.browserOnlyNativeGroup;
+    if (group?.ended.aborted) return null;
+    const memberships = new Map<string, AbortSignal>();
     for (const tabId of task.tabIds) {
       if (refs.has(tabId) || tabId.length > 128 || !BROWSER_ONLY_OPAQUE_REF.test(tabId) ||
           this.taskRegistry.taskIdForTab(tabId) !== binding.taskId) return null;
@@ -869,8 +907,16 @@ export class BrowserRuntime implements BrowserExecutor {
         if (this.tabsRegistry.assertMcpOwned(tabId).taskId !== binding.taskId) return null;
       } catch { return null; }
       refs.add(tabId);
+      if (group) {
+        const target = this.bindings.get(tabId);
+        const member = target?.sessionId === binding.sessionId && target.driver === "direct"
+          ? this.readBrowserOnlyGroupMember(target.remoteTabId) : null;
+        if (member) memberships.set(tabId, member);
+      }
     }
-    return !signal.aborted && !this.shutdownRequested && Date.now() < expiresAtMs ? [...refs] : null;
+    return !signal.aborted && !group?.ended.aborted && !this.shutdownRequested && Date.now() < expiresAtMs
+      ? group ? [...memberships].filter(([, member]) => !member.aborted).map(([tabId]) => tabId) : [...refs]
+      : null;
   }
 
   async tabs(
