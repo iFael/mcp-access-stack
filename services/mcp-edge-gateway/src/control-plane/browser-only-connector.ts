@@ -18,10 +18,17 @@ type SlotStorage = AccountStorage & {
   transaction<T>(work: (tx: AccountStorage) => Promise<T>): Promise<T>;
 };
 
+// The admission adapter must supply the attachment capability explicitly.
+// Do not augment the Node WebSocket global when a cross-host test imports this module.
+type BrowserOnlyAdmissionSocket = WebSocket & {
+  serializeAttachment(value: unknown): void;
+  deserializeAttachment(): unknown;
+};
+
 type BrowserOnlyConnectorTransport = Readonly<{
   // Selectors only. The installed verifier, not this adapter, recognizes proof.
   readProof(request: Request): { attemptId: unknown; proof: unknown } | null;
-  openPair(): { socket: WebSocket; response: Response };
+  openPair(): { socket: BrowserOnlyAdmissionSocket; response: Response };
 }>;
 
 type BrowserOnlyLease = Readonly<{

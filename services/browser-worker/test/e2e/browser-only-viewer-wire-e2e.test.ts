@@ -154,7 +154,11 @@ it("clears a painted B frame when the HTTPS response ends after owner revocation
     await page.waitForFunction("document.body.dataset.state === 'painted'", null, { timeout: 4_000 });
     expect(await page.evaluate("document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data[3]")).toBe(255);
     expect(serverScope.signal.aborted).toBe(false);
-    expect(await page.evaluate("fetch('/fixture-revoke', {method:'POST'}).then(r => r.status)")).toBe(204);
+    const revoked = await page.evaluate(async ({ path, fields }) => {
+      const response = await fetch(path, { method: "POST", body: new URLSearchParams(fields) });
+      return { status: response.status, body: await response.text() };
+    }, { path: "/fixture-revoke", fields: { action: "revoke" } });
+    expect(revoked).toEqual({ status: 204, body: "" });
     await page.waitForFunction("document.body.dataset.state === 'cleared'", null, { timeout: 4_000 });
     expect(await page.evaluate("document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data[3]")).toBe(0);
     expect(captures).toBe(1);

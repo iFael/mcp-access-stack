@@ -221,9 +221,12 @@ it("uses one real B grant from owner confirmation through Chrome canvas and cons
       void viewer.handle(request).then(reply => send(reply, res)).catch(() => res.destroy());
     };
     await page.goto(origin);
-    const post = "(args) => fetch(args.path, {method:'POST', body:new URLSearchParams(args.fields)}).then(async r => ({status:r.status, body:await r.text()}))";
     type PostResult = { status: number; body: string };
     type PostInput = { path: string; fields: Record<string, string> };
+    const post = async ({ path, fields }: PostInput): Promise<PostResult> => {
+      const response = await fetch(path, { method: "POST", body: new URLSearchParams(fields) });
+      return { status: response.status, body: await response.text() };
+    };
     const auth = await page.evaluate<PostResult, PostInput>(post, {
       path, fields: { action: "confirm", operationId: draft.operationId, digest: draft.confirmationDigest, password },
     });
