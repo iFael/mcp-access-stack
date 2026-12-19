@@ -198,6 +198,8 @@ interface BrowserEngineSelection {
 export type BrowserOnlyPassiveTabBinding = Readonly<{ ownerScope: string; sessionId: string; taskId: string }>;
 const BROWSER_ONLY_OPAQUE_REF = /^[A-Za-z0-9_-]{1,128}(?![\s\S])/u;
 const BROWSER_ONLY_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const BROWSER_ONLY_FRAME_MAX_GRANT_MS = 30_000; // Owner consent authority's outer bound.
+const BROWSER_ONLY_FRAME_MAX_UNEXPIRED_GRANTS = 128;
 
 function copyBrowserOnlyPassiveTabBinding(
   binding: BrowserOnlyPassiveTabBinding | undefined,
@@ -214,6 +216,7 @@ function copyBrowserOnlyPassiveTabBinding(
 
 export type BrowserOnlyFrameBinding = BrowserOnlyPassiveTabBinding & Readonly<{
   purpose: "view-frame";
+  grantId: string;
   viewerSessionRef: string;
   slotId: "auxiliary";
   slotRevision: number;
@@ -238,7 +241,8 @@ export type BrowserOnlyFrameDelivery = (emit: BrowserOnlyFrameEmit) => boolean;
 
 function browserOnlyFrameKey(binding: BrowserOnlyFrameBinding): string | null {
   if (!copyBrowserOnlyPassiveTabBinding(binding) || binding.purpose !== "view-frame" ||
-      binding.slotId !== "auxiliary" || typeof binding.viewerSessionRef !== "string" ||
+      binding.slotId !== "auxiliary" || typeof binding.grantId !== "string" || binding.grantId.length !== 36 ||
+      !BROWSER_ONLY_SESSION_ID.test(binding.grantId) || typeof binding.viewerSessionRef !== "string" ||
       !BROWSER_ONLY_OPAQUE_REF.test(binding.viewerSessionRef) ||
       typeof binding.runtimeId !== "string" ||
       !/^rt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/u.test(binding.runtimeId) ||
@@ -251,7 +255,7 @@ function browserOnlyFrameKey(binding: BrowserOnlyFrameBinding): string | null {
       !Number.isSafeInteger(binding.connectionGeneration) || binding.connectionGeneration <= 0 ||
       !Number.isSafeInteger(binding.expiresAtMs) || binding.expiresAtMs <= 0) return null;
   return JSON.stringify([binding.ownerScope, binding.sessionId, binding.taskId, binding.tabId,
-    binding.viewerSessionRef, binding.slotRevision, binding.runtimeId, binding.browserEpoch,
+    binding.grantId, binding.viewerSessionRef, binding.slotRevision, binding.runtimeId, binding.browserEpoch,
     binding.connectionGeneration, binding.attemptId, binding.expiresAtMs]);
 }
 
@@ -291,7 +295,11 @@ export class BrowserRuntime implements BrowserExecutor {
   private readonly activeTraceTasks = new Set<string>();
   private readonly activeVideoTasks = new Set<string>();
   private readonly credentialActiveTabs = new Set<string>();
-  #browserOnlyFrameGrant?: AbortController;
+  #browserOnlySelection?: AbortController;
+  #browserOnlySelectionRevision = 0;
+  #browserOnlyFrameGrant?: { retired: AbortController; busy: boolean };
+  readonly #browserOnlyFrameClaims = new Map<string, number>();
+  #browserOnlyFrameClock = 0;
   private taskReaperTimer: ReturnType<typeof setInterval> | undefined;
   private contextIdleTimer: ReturnType<typeof setTimeout> | undefined;
   private connectPromise: Promise<void> | undefined;
@@ -678,8 +686,52 @@ export class BrowserRuntime implements BrowserExecutor {
     return signal => this.readPassiveBrowserOnlyTabRefs({ ownerScope: binding.ownerScope, signal });
   }
 
-  /** One consultative grant for this runtime lifetime; revocation cannot
-   * be reversed by rebuilding the same-process application. */
+  /** Inert B producer: derive the one already-owned Page from local state.
+   * No frame capture, HTTP input, tab selection, browser launch or recovery. */
+  createBrowserOnlyLocalSelection(upstream: AbortSignal) {
+    const binding = this.browserOnlyPassiveTabs;
+    if (!binding || this.#browserOnlySelection || upstream.aborted || this.config.host !== "127.0.0.1" ||
+        this.config.headless !== true || !isDirectPlaywrightDriver(this.driver) || this.credentialActiveTabs.size) return null;
+    const passive = this.createBrowserOnlyPassiveTabReader(binding);
+    const refs = passive?.(upstream);
+    const tabId = refs?.length === 1 ? refs[0] : undefined;
+    const remote = tabId ? this.bindings.get(tabId) : undefined;
+    if (!passive || !tabId || !remote || remote.sessionId !== binding.sessionId || remote.driver !== "direct") return null;
+    const retired = new AbortController();
+    const lifetime = AbortSignal.any([upstream, retired.signal]);
+    const document = this.driver.createBrowserOnlyJpegReader(remote.remoteTabId, lifetime);
+    if (!document?.ended || document.ended.aborted || !document.isCurrent()) {
+      retired.abort();
+      return null;
+    }
+    const ended = AbortSignal.any([lifetime, document.ended]);
+    const currentRevision = this.#browserOnlySelectionRevision + 1;
+    if (!Number.isSafeInteger(currentRevision)) { retired.abort(); return null; }
+    this.#browserOnlySelectionRevision = currentRevision;
+    this.#browserOnlySelection = retired;
+    const stop = () => {
+      if (this.#browserOnlySelection === retired) this.#browserOnlySelection = undefined;
+      retired.abort();
+    };
+    ended.addEventListener("abort", stop, { once: true });
+    if (ended.aborted) { stop(); return null; }
+    const selection = Object.freeze({ ...binding, tabId, selectionRevision: currentRevision,
+      phase: "view-only-safe" as const, ended });
+    return Object.freeze({
+      current: () => {
+        const refs = passive(ended);
+        const live = this.bindings.get(tabId);
+        if (!ended.aborted && !this.credentialActiveTabs.size && refs?.length === 1 && refs[0] === tabId &&
+            live?.sessionId === remote.sessionId && live.driver === "direct" && live.remoteTabId === remote.remoteTabId &&
+            document.isCurrent()) return selection;
+        stop();
+        return null;
+      },
+    });
+  }
+
+  /** One consultative grant at a time. A retired grant keeps the capture
+   * slot until its producer drains; only a new owner grant can replace it. */
   createBrowserOnlyFrameReader(
     grant: BrowserOnlyFrameGrant,
   ): ((signal: AbortSignal) => Promise<BrowserOnlyFrameDelivery | null>) | null {
@@ -689,10 +741,20 @@ export class BrowserRuntime implements BrowserExecutor {
     const binding = Object.freeze({ ...grant.binding });
     const key = browserOnlyFrameKey(binding);
     const passive = this.createBrowserOnlyPassiveTabReader(binding);
-    if (!key || !passive) return null;
+    const now = Date.now();
+    if (!key || !passive || !Number.isSafeInteger(now) || now < this.#browserOnlyFrameClock ||
+        now >= binding.expiresAtMs || binding.expiresAtMs - now > BROWSER_ONLY_FRAME_MAX_GRANT_MS) return null;
+    this.#browserOnlyFrameClock = now;
+    // The authority supplies immutable grant IDs/deadlines. Never evict a
+    // replay fence while that original grant could still be valid.
+    for (const [id, expiresAtMs] of this.#browserOnlyFrameClaims) {
+      if (now >= expiresAtMs) this.#browserOnlyFrameClaims.delete(id);
+    }
+    if (this.#browserOnlyFrameClaims.has(binding.grantId) ||
+        this.#browserOnlyFrameClaims.size >= BROWSER_ONLY_FRAME_MAX_UNEXPIRED_GRANTS) return null;
     const retired = new AbortController();
     const lifetime = AbortSignal.any([grant.revoked, retired.signal]);
-    let previousTime = Date.now();
+    let previousTime = now;
     const currentRemoteTab = (): string | null => {
       try {
         const now = Date.now();
@@ -709,17 +771,26 @@ export class BrowserRuntime implements BrowserExecutor {
     const remoteTabId = currentRemoteTab();
     if (!remoteTabId) return null;
     const capture = this.driver.createBrowserOnlyJpegReader(remoteTabId, lifetime);
-    if (!capture) { retired.abort(); return null; }
-    this.#browserOnlyFrameGrant = retired;
-    let busy = false;
+    if (!capture || this.#browserOnlyFrameGrant || currentRemoteTab() !== remoteTabId) { retired.abort(); return null; }
+    const active = { retired, busy: false };
+    this.#browserOnlyFrameGrant = active;
+    this.#browserOnlyFrameClaims.set(binding.grantId, binding.expiresAtMs);
+    const retireAtExpiry = setTimeout(() => retired.abort(), Math.max(0, binding.expiresAtMs - Date.now()));
+    retireAtExpiry.unref();
+    const release = () => {
+      clearTimeout(retireAtExpiry);
+      if (!active.busy && this.#browserOnlyFrameGrant === active) this.#browserOnlyFrameGrant = undefined;
+    };
+    lifetime.addEventListener("abort", release, { once: true });
+    if (lifetime.aborted) { release(); return null; }
     let latestRead: object | undefined;
     const stillBound = () => {
-      if (currentRemoteTab() === remoteTabId && capture.isCurrent()) return true;
+      if (this.#browserOnlyFrameGrant === active && currentRemoteTab() === remoteTabId && capture.isCurrent()) return true;
       retired.abort();
       return false;
     };
     return async signal => {
-      if (!(signal instanceof AbortSignal) || signal.aborted || busy || !stillBound()) return null;
+      if (!(signal instanceof AbortSignal) || signal.aborted || active.busy || !stillBound()) return null;
       const duration = Math.min(1_000, binding.expiresAtMs - Date.now());
       if (duration <= 0) { retired.abort(); return null; }
       const operation = AbortSignal.any([signal, lifetime, AbortSignal.timeout(duration)]);
@@ -731,7 +802,7 @@ export class BrowserRuntime implements BrowserExecutor {
         operation.addEventListener("abort", onAbort, { once: true });
         if (operation.aborted) onAbort();
       });
-      busy = true;
+      active.busy = true;
       const reading = Promise.resolve().then(async () => {
         if (operation.aborted || !stillBound()) return null;
         try {
@@ -742,7 +813,10 @@ export class BrowserRuntime implements BrowserExecutor {
           retired.abort();
           return null;
         }
-      }).finally(() => { busy = false; });
+      }).finally(() => {
+        active.busy = false;
+        if (lifetime.aborted) release();
+      });
       try {
         const result = await Promise.race([reading, canceled]);
         if (!result || operation.aborted || !stillBound()) return null;
@@ -762,7 +836,10 @@ export class BrowserRuntime implements BrowserExecutor {
     };
   }
 
-  private retireBrowserOnlyFrame(): void { this.#browserOnlyFrameGrant?.abort(); }
+  private retireBrowserOnlyFrame(): void {
+    this.#browserOnlySelection?.abort();
+    this.#browserOnlyFrameGrant?.retired.abort();
+  }
 
   /** Internal, discovery-only snapshot of registered refs. This authorizes
    * neither a browser connection nor later use of these refs. The caller must

@@ -420,6 +420,29 @@ jobs:
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 
+      - name: Require the composed Linux B Worker IPC case
+        if: needs.impact.outputs.browserWorker == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$(mktemp "$RUNNER_TEMP/browser-only-ipc.XXXXXX")"
+          trap 'rm -f -- "$report"' EXIT
+          npm run test:e2e --workspace @vs-code-gpt/browser-worker -- \
+            --runTestsByPath test/e2e/browser-only-composed-viewer-e2e.test.ts \
+            --testNamePattern 'same IPC child' --verbose --json --outputFile "$report"
+          node --input-type=module - "$report" <<'NODE'
+          import { readFileSync } from "node:fs";
+          const result = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          const expected = "carries the durable B claim into the same IPC child that captures and serves the native Page";
+          const assertions = result.testResults.flatMap(suite => suite.assertionResults);
+          const matches = assertions.filter(assertion => assertion.fullName === expected);
+          if (process.platform !== "linux" || result.success !== true || result.numPassedTests !== 1 ||
+              matches.length !== 1 || matches[0].status !== "passed") {
+            throw new Error("The exact Linux inherited B Worker case did not run and pass.");
+          }
+          console.log("Verified Linux composed test PASS:", expected);
+          NODE
+
       - name: Verify personal Chrome bridge recovers from an occupied port
         env:
           PERSONAL_SMOKE_BIND_RETRY_ONLY: "1"

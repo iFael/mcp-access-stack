@@ -1,6 +1,8 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { once } from "node:events";
+import { fork } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createConnection, createServer, Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +12,7 @@ import type { BrowserTab } from "@vs-code-gpt/shared";
 import { BrowserRuntime } from "../../services/browser-runtime.js";
 import { BrowserWorkerApplication } from "../../controllers/browser-worker-application.js";
 import { BrowserOperationTelemetry } from "../../infrastructure/browser-operation-telemetry.js";
+import { createBrowserWorkerHttpServer } from "../../infrastructure/browser-worker-http-server.js";
 import { DirectPlaywrightDriver, type BrowserOnlyJpeg } from "../../drivers/direct/direct-playwright-driver.js";
 import { createBrowserSession } from "../../domain/browser-session-model.js";
 import type { BrowserWorkerConfig } from "../../config/browser-worker-config.js";
@@ -495,6 +498,7 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     const identity = Object.freeze({});
     const revoked = new AbortController();
     const binding = { ...f.binding, purpose: "view-frame" as const, viewerSessionRef: "fixture-viewer-session",
+      grantId: "12000000-2000-4000-8000-000000000006",
       slotId: "auxiliary" as const, slotRevision: 1, runtimeId: "rt_12000000-2000-4000-8000-000000000003",
       browserEpoch: "12000000-2000-4000-8000-000000000004", connectionGeneration: 1,
       attemptId: "bca_12000000-2000-4000-8000-000000000005", tabId, expiresAtMs: Date.now() + 30_000 };
@@ -605,6 +609,60 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     } finally { finish(syntheticJpeg); await f.cleanup(); }
   });
 
+  it("drains a retired VM2 grant before accepting a distinct successor in the same runtime", async () => {
+    const captured = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<typeof syntheticJpeg>();
+    const distinctJpeg = Object.freeze({ ...syntheticJpeg, width: 2 });
+    const capture = jest.fn((_signal: AbortSignal) => {
+      if (capture.mock.calls.length === 1) {
+        captured.resolve();
+        return release.promise;
+      }
+      return Promise.resolve(distinctJpeg);
+    });
+    const f = await frameFixture(capture);
+    const successor = new AbortController();
+    const successorId = Object.freeze({});
+    const binding = { ...f.binding, grantId: "12000000-2000-4000-8000-000000000007" };
+    const options = { clientIdentity: successorId, binding, revoked: successor.signal,
+      observe: () => ({ phase: "view-only-safe" as const, binding }) };
+    const mount = () => new BrowserWorkerApplication(f.config, f.runtime, undefined, undefined, options);
+    const oldEmit = jest.fn((_jpeg: typeof syntheticJpeg) => true as const);
+    const newEmit = jest.fn((_jpeg: typeof syntheticJpeg) => true as const);
+    let readSignal: AbortController | undefined;
+    try {
+      readSignal = new AbortController();
+      const old = f.app.readBrowserOnlyLocalJpeg(f.identity, readSignal.signal, oldEmit);
+      await Promise.race([captured.promise, old.then(() => { throw new Error("expected an active capture"); })]);
+      f.revoked.abort();
+      await expect(old).resolves.toBe(false);
+      await expect(mount().readBrowserOnlyLocalJpeg(successorId, new AbortController().signal, newEmit)).resolves.toBe(false);
+      expect(capture).toHaveBeenCalledTimes(1);
+
+      release.resolve(syntheticJpeg);
+      await new Promise<void>(resolve => setImmediate(resolve)); // drain the actual capture, not just its abort race
+      const replaySignal = new AbortController();
+      const replay = new BrowserWorkerApplication(f.config, f.runtime, undefined, undefined, {
+        ...f.options, revoked: replaySignal.signal,
+      });
+      await expect(replay.readBrowserOnlyLocalJpeg(f.identity, new AbortController().signal, oldEmit)).resolves.toBe(false);
+      const next = mount();
+      readSignal.abort();
+      f.revoked.abort();
+      await expect(next.readBrowserOnlyLocalJpeg(successorId, new AbortController().signal, newEmit)).resolves.toBe(true);
+      expect(oldEmit).not.toHaveBeenCalled();
+      expect(newEmit).toHaveBeenCalledTimes(1);
+      expect(newEmit).toHaveBeenCalledWith(distinctJpeg);
+      expect(capture).toHaveBeenCalledTimes(2);
+      expect(f.frameReader).toHaveBeenCalledTimes(2);
+    } finally {
+      release.resolve(syntheticJpeg);
+      readSignal?.abort();
+      successor.abort();
+      await f.cleanup();
+    }
+  });
+
   it("VM2 consultative JPEG revocation between runtime preparation and App delivery prevents the emission", async () => {
     let prepared!: () => void;
     let resume!: () => void;
@@ -622,6 +680,147 @@ describe("BrowserRuntime passive VM2 tabs", () => {
       await expect(reply).resolves.toBe(false);
       expect(emitted).not.toHaveBeenCalled();
     } finally { resume(); await f.cleanup(); }
+  });
+
+  it("serves a guarded VM2 frame on the existing private operations listener only", async () => {
+    const captured = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<typeof syntheticJpeg>();
+    const capture = jest.fn((_signal: AbortSignal) => {
+      if (capture.mock.calls.length === 2) {
+        captured.resolve();
+        return release.promise;
+      }
+      return Promise.resolve(syntheticJpeg);
+    });
+    const f = await prepare({ frameCapture: capture });
+    const authority = new AbortController();
+    const binding = { ...f.binding, purpose: "view-frame" as const, viewerSessionRef: "fixture-viewer-session",
+      grantId: "12000000-2000-4000-8000-000000000006",
+      slotId: "auxiliary" as const, slotRevision: 1, runtimeId: "rt_12000000-2000-4000-8000-000000000003",
+      browserEpoch: "12000000-2000-4000-8000-000000000004", connectionGeneration: 1,
+      attemptId: "bca_12000000-2000-4000-8000-000000000005", tabId, expiresAtMs: Date.now() + 30_000 };
+    const successor = new AbortController();
+    const afterExpiry = new AbortController();
+    let current = { binding, revoked: authority.signal,
+      observe: () => ({ phase: "view-only-safe" as const, binding }) };
+    const app = new BrowserWorkerApplication(f.config, f.runtime, undefined, undefined, undefined, () => current);
+    let target = new BrowserWorkerApplication(f.config, f.runtime);
+    let oversizeRequestId: string | undefined;
+    const listener = createBrowserWorkerHttpServer({
+      async handle(request, response) {
+        if (oversizeRequestId) {
+          // Test-only peer variant: a valid reply envelope, chunked JPEG larger than the cap.
+          response.setHeader("content-type", "image/jpeg");
+          response.setHeader("cache-control", "no-store");
+          response.setHeader("x-mcp-browser-frame-request-id", oversizeRequestId);
+          response.write(Buffer.from([255, 216]));
+          const tail = Buffer.alloc(384 * 1024);
+          tail.set([255, 217], tail.length - 2);
+          response.end(tail);
+          return;
+        }
+        await target.handle(request, response);
+      },
+    });
+    const gateway = fork(fileURLToPath(new URL("browser-only-worker-gateway-child.mjs", import.meta.url)), [], {
+      execArgv: [], stdio: ["ignore", "ignore", "pipe", "ipc"],
+    });
+    let childError = "";
+    gateway.stderr?.setEncoding("utf8");
+    gateway.stderr?.on("data", chunk => { childError = (childError + chunk).slice(-2_000); });
+    const legacy = jest.spyOn(f.runtime, "liveFrame");
+    try {
+      listener.listen(0, "127.0.0.1");
+      await once(listener, "listening");
+      const address = listener.address();
+      if (!address || typeof address === "string") throw new Error("Expected loopback listener");
+      const read = (requestId: string, grantId = binding.grantId) => fetch(`http://127.0.0.1:${address.port}/operations`, {
+        method: "POST", redirect: "error",
+        headers: { authorization: `Bearer ${f.config.token}`, "content-type": "application/vnd.mcp.browser-frame-request-v1+json" },
+        body: JSON.stringify({ grantId, requestId }),
+      });
+      const requestId = "12000000-2000-4000-8000-000000000052";
+      expect((await read(requestId)).status).toBe(404);
+      expect(capture).not.toHaveBeenCalled();
+      target = app;
+      const childRead = (id: string, grantId: string) => new Promise<{ pid: number; jpeg: string | null }>((resolve, reject) => {
+        const cleanup = () => { gateway.off("exit", exited); gateway.off("message", answered); };
+        const exited = () => { cleanup(); reject(new Error("Gateway fixture exited: " + childError)); };
+        const answered = (message: { pid: number; jpeg: string | null }) => { cleanup(); resolve(message); };
+        gateway.once("exit", exited);
+        gateway.once("message", answered);
+        gateway.send({ origin: `http://127.0.0.1:${address.port}`, token: f.config.token, grantId, requestId: id },
+          error => { if (error) { cleanup(); reject(error); } });
+      });
+      const first = await childRead(requestId, binding.grantId);
+      expect(first.pid).not.toBe(process.pid);
+      expect(first.jpeg).toEqual(syntheticJpeg.data);
+      expect((await read(requestId)).status).toBe(404);
+      expect((await read("12000000-2000-4000-8000-000000000053", "12000000-2000-4000-8000-000000000007")).status).toBe(404);
+      const stale = childRead("12000000-2000-4000-8000-000000000054", binding.grantId);
+      await Promise.race([captured.promise, stale.then(() => { throw new Error("Expected retained capture"); })]);
+      authority.abort();
+      expect((await stale).jpeg).toBeNull();
+      const newer = { ...binding, grantId: "12000000-2000-4000-8000-000000000007", expiresAtMs: Date.now() + 1_000 };
+      current = { binding: newer, revoked: successor.signal,
+        observe: () => ({ phase: "view-only-safe" as const, binding: newer }) };
+      expect((await childRead("12000000-2000-4000-8000-000000000056", newer.grantId)).jpeg).toBeNull();
+      release.resolve(syntheticJpeg);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect((await childRead("12000000-2000-4000-8000-000000000057", newer.grantId)).jpeg).toEqual(syntheticJpeg.data);
+      expect(capture).toHaveBeenCalledTimes(3);
+
+      // The Worker retires its reader at expiry. The upstream owner signal
+      // is deliberately still live and is not the local slot authority.
+      await new Promise<void>(resolve => setTimeout(resolve, Math.max(0, newer.expiresAtMs - Date.now()) + 25));
+      expect(successor.signal.aborted).toBe(false);
+      const fresh = { ...binding, grantId: "12000000-2000-4000-8000-000000000008", expiresAtMs: Date.now() + 30_000 };
+      current = { binding: fresh, revoked: afterExpiry.signal,
+        observe: () => ({ phase: "view-only-safe" as const, binding: fresh }) };
+      expect((await childRead("12000000-2000-4000-8000-000000000059", fresh.grantId)).jpeg).toEqual(syntheticJpeg.data);
+      expect((await read("12000000-2000-4000-8000-000000000060", newer.grantId)).status).toBe(404);
+      expect(capture).toHaveBeenCalledTimes(4);
+
+      oversizeRequestId = "12000000-2000-4000-8000-000000000058";
+      expect((await childRead(oversizeRequestId, fresh.grantId)).jpeg).toBeNull();
+      expect(legacy).not.toHaveBeenCalled();
+    } finally {
+      authority.abort();
+      successor.abort();
+      afterExpiry.abort();
+      release.resolve(syntheticJpeg);
+      if (gateway.exitCode === null && gateway.signalCode === null) {
+        const exited = once(gateway, "exit");
+        gateway.kill();
+        await exited;
+      }
+      legacy.mockRestore();
+      listener.closeAllConnections();
+      await new Promise<void>(resolve => listener.close(() => resolve()));
+      await f.runtime.shutdown();
+    }
+  });
+
+  it("derives one local B selection and closes its observation when the pinned document ends", async () => {
+    const capture = jest.fn(async (_signal: AbortSignal) => syntheticJpeg);
+    const f = await prepare({ frameCapture: capture });
+    const document = new AbortController();
+    const lifetime = new AbortController();
+    f.frameReader?.mockReturnValue({ ended: document.signal, isCurrent: () => !document.signal.aborted, read: capture });
+    try {
+      const observer = f.runtime.createBrowserOnlyLocalSelection(lifetime.signal);
+      const selected = observer?.current();
+      expect(selected).toMatchObject({ ownerScope, taskId: exactTaskId, tabId, selectionRevision: 1, phase: "view-only-safe" });
+      expect(f.frameReader).toHaveBeenCalledWith("fixture-page-0", expect.any(AbortSignal));
+      expect(capture).not.toHaveBeenCalled();
+      document.abort();
+      expect(selected?.ended.aborted).toBe(true);
+      expect(observer?.current()).toBeNull();
+      expect(capture).not.toHaveBeenCalled();
+    } finally {
+      lifetime.abort();
+      await f.runtime.shutdown();
+    }
   });
 
   it("leaves the original tabs method usable when passive inventory is closed by default", async () => {

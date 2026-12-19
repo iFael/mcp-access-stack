@@ -40,7 +40,8 @@ function stagedV2Storage() {
   };
 }
 
-async function initialV2Exchange(origin: string, password: string, observedAt: number, fixtureKey: CryptoKey, publicKeySpkiDer: Uint8Array<ArrayBuffer>, keyFingerprint: string) {
+async function initialV2Exchange(origin: string, password: string, observedAt: number, fixtureKey: CryptoKey,
+  publicKeySpkiDer: Uint8Array<ArrayBuffer>, keyFingerprint: string, beforeAdmission?: (ownerUserId: string) => Promise<void>) {
   const storage = stagedV2Storage();
   const accounts = new EdgeAccountStore(storage);
   const owner = await accounts.createSingleUserIdentity("Synthetic v2 proof owner");
@@ -50,6 +51,11 @@ async function initialV2Exchange(origin: string, password: string, observedAt: n
   });
   await oauth.rotateOwnerPassword(password);
   await oauth.activateSingleUser(owner.id);
+  // Do not consume a short admission lease while the isolated native browser starts.
+  if (beforeAdmission) {
+    await beforeAdmission(owner.id);
+    observedAt = Math.floor(Date.now() / 1000) * 1000;
+  }
   const deadline = new Date(observedAt + 120_000).toISOString();
   const settings = { version: 1, revision: 4, ownerUserId: owner.id,
     registrationId: "brg_10000000-2000-4000-8000-100000000002",
@@ -93,21 +99,23 @@ async function initialV2Exchange(origin: string, password: string, observedAt: n
 
 
 /** Actual verifier and lane with test-only storage/socket boundaries. */
-export async function prepareComposedViewerEdge(origin: string, password: string, taskId: string, tabId: string) {
+export async function prepareComposedViewerEdge(origin: string, password: string, taskId: string, tabId: string,
+  beforeAdmission?: (ownerUserId: string) => Promise<void>,
+  inheritedWireSocket?: WebSocket) {
   const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
   if (!("publicKey" in pair) || !("privateKey" in pair)) throw new Error("Expected an Ed25519 fixture key pair");
   const publicKey = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey));
   const fingerprint = Array.from(hash, b => b.toString(16).padStart(2, "0")).join("");
   const now = Math.floor(Date.now() / 1000) * 1000;
-  const f = await initialV2Exchange(origin, password, now, pair.privateKey, publicKey, fingerprint);
+  const f = await initialV2Exchange(origin, password, now, pair.privateKey, publicKey, fingerprint, beforeAdmission);
   let attachment: unknown = null;
   let closed = false;
   const fixtureSocket = {
     get readyState() { return closed ? 3 : 1; },
     close() { closed = true; },
   } as unknown as WebSocket;
-  const socket = Object.assign(fixtureSocket, {
+  const socket = inheritedWireSocket ?? Object.assign(fixtureSocket, {
     serializeAttachment(value: unknown) { attachment = value; },
     deserializeAttachment() { return attachment; },
   });
