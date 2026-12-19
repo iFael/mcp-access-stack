@@ -1,6 +1,8 @@
 import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
 import { browserOnlyConnectorUnavailable, classifyConnectorIngress, jsonResponse } from "../protocol.js";
 import type { AccountStorage } from "./account-store.js";
+import { createBrowserOnlyViewerWireResponse } from "./browser-only-viewer-wire-response.js";
+import { BROWSER_ONLY_VIEWER_WIRE_MAX_MS } from "./browser-only-viewer-wire-protocol.js";
 import type { BrowserOnlyWirePossession } from "./browser-only-wire.js";
 import { selectRegisteredBrowserOnlyRuntime } from "./browser-only-route-policy.js";
 import { parseBrowserOnlyTabsReply, unavailableBrowserOnlyTabs, type BrowserOnlyTabsResult } from "./browser-only-tabs.js";
@@ -57,6 +59,8 @@ type BrowserOnlyViewerFrameScope = Readonly<{
 
 type BrowserOnlyViewerFrameGrant = BrowserOnlyViewerFrameScope & Readonly<{
   purpose: "view-frame";
+  grantId?: string;
+  registrationId?: string;
   ownerUserId: string;
   sessionRef: string;
   slotRevision: number;
@@ -78,13 +82,23 @@ type BrowserOnlyViewerFrameSource = (
   signal: AbortSignal,
 ) => Promise<Readonly<{ socket: WebSocket; requestId: string; jpeg: Uint8Array }> | null>;
 
+/** Internal live-wire authority. The claim must be durable and one-shot for
+ * this exact grant even across cancellation, EOF, disconnect, or restart.
+ * Phase invalidation is independently delivered by the trusted B source. */
+type BrowserOnlyViewerWireAuthority = Readonly<{
+  claimGrant(tx: AccountStorage, grant: BrowserOnlyViewerFrameGrant): Promise<boolean>;
+  phaseRevoked: AbortSignal;
+}>;
+
 type PendingBrowserOnlyViewerFrame = {
   lease: BrowserOnlyLease;
   stop(): void;
+  checkWireGrant?: (tx: Pick<AccountStorage, "get">) => Promise<boolean>;
   jpeg?: Uint8Array<ArrayBuffer>;
 };
 
 const MAX_BROWSER_ONLY_JPEG_BYTES = 384 * 1024;
+const VIEW_GRANT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 function unavailableBrowserOnlyViewerFrame(): Response {
   return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
@@ -187,6 +201,11 @@ export class BrowserOnlyConnectorLane {
       finally {
         const lease = this.#lease;
         if (lease && !await this.#current(lease.observed)) this.#retire(lease);
+        else {
+          const pending = this.#pendingViewerFrame;
+          if (lease && pending?.lease === lease && pending.checkWireGrant &&
+              !await this.#current(lease.observed, pending.checkWireGrant)) pending.stop();
+        }
       }
     });
   }
@@ -284,9 +303,10 @@ export class BrowserOnlyConnectorLane {
     authority: BrowserOnlyViewerFrameAuthority,
     source: BrowserOnlyViewerFrameSource,
     viewerSignal: AbortSignal,
+    wire?: BrowserOnlyViewerWireAuthority,
   ): Promise<Response> {
     const lease = this.#lease;
-    if (!lease || viewerSignal.aborted) return unavailableBrowserOnlyViewerFrame();
+    if (!lease || viewerSignal.aborted || wire?.phaseRevoked.aborted) return unavailableBrowserOnlyViewerFrame();
     const bound = lease.observed.binding;
     if (scope.runtimeId !== bound.runtimeId || scope.browserEpoch !== bound.browserEpoch) {
       return unavailableBrowserOnlyViewerFrame();
@@ -299,19 +319,28 @@ export class BrowserOnlyConnectorLane {
           actor.slotRevision !== bound.slotRevision || actor.attemptId !== bound.attemptId ||
           actor.connectionGeneration !== bound.connectionGeneration || actor.taskId !== scope.taskId ||
           actor.tabId !== scope.tabId || !Number.isSafeInteger(actor.expiresAtMs)) return unavailableBrowserOnlyViewerFrame();
+      if (wire && (!actor.grantId || !VIEW_GRANT_ID.test(actor.grantId) || actor.registrationId !== bound.registrationId)) {
+        return unavailableBrowserOnlyViewerFrame();
+      }
       const grant = Object.freeze({ ...actor });
       const checkCurrentGrant = authority.checkGrant.bind(authority);
       const checkGrant = (tx: Pick<AccountStorage, "get">) => checkCurrentGrant(tx, grant);
       const opening = await this.#run(async () => {
-        if (this.#pendingViewerFrame || this.#lease !== lease || viewerSignal.aborted ||
-            lease.socket.readyState !== 1 || !await this.#current(lease.observed, checkGrant)) return null;
+        const claim = wire
+          ? async (tx: AccountStorage) => await checkGrant(tx) && await wire.claimGrant(tx, grant) === true
+          : checkGrant;
+        if (this.#pendingViewerFrame || this.#lease !== lease || viewerSignal.aborted || wire?.phaseRevoked.aborted ||
+            lease.socket.readyState !== 1 || !await this.#current(lease.observed, claim)) return null;
         const now = Date.now();
-        const deadline = Math.min(bound.reservedUntilMs, grant.expiresAtMs, now + BROWSER_ONLY_TABS_MAX_WAIT_MS);
-        if (this.#lease !== lease || viewerSignal.aborted || lease.socket.readyState !== 1 ||
+        const deadline = Math.min(bound.reservedUntilMs, grant.expiresAtMs,
+          now + (wire ? BROWSER_ONLY_VIEWER_WIRE_MAX_MS : BROWSER_ONLY_TABS_MAX_WAIT_MS));
+        if (this.#lease !== lease || viewerSignal.aborted || wire?.phaseRevoked.aborted || lease.socket.readyState !== 1 ||
             !this.#withinLeaseWindow(lease.observed, deadline)) return null;
         const stop = new AbortController();
-        const signal = AbortSignal.any([stop.signal, viewerSignal]);
-        const pending: PendingBrowserOnlyViewerFrame = { lease, stop: () => stop.abort() };
+        const signal = AbortSignal.any([stop.signal, viewerSignal, ...(wire ? [wire.phaseRevoked] : [])]);
+        const pending: PendingBrowserOnlyViewerFrame = {
+          lease, stop: () => stop.abort(), ...(wire ? { checkWireGrant: checkGrant } : {}),
+        };
         started = this.#pendingViewerFrame = pending;
         const timer = setTimeout(pending.stop, Math.max(0, deadline - Date.now()));
         const interrupted = new Promise<null>(resolve => {
@@ -331,7 +360,7 @@ export class BrowserOnlyConnectorLane {
         const reply = source(lease.socket, Object.freeze({
           runtimeId: grant.runtimeId, browserEpoch: grant.browserEpoch, taskId: grant.taskId, tabId: grant.tabId, requestId,
         }), signal);
-        return { pending, ready, requestId, reply, interrupted };
+        return { pending, ready, requestId, reply, interrupted, signal, deadline };
       });
       if (!opening) return unavailableBrowserOnlyViewerFrame();
       const { pending, ready, requestId, reply, interrupted } = opening;
@@ -345,18 +374,27 @@ export class BrowserOnlyConnectorLane {
         return unavailableBrowserOnlyViewerFrame();
       }
       pending.jpeg = Uint8Array.from(response.jpeg);
+      const releaseFirst = (emit: (jpeg: Uint8Array<ArrayBuffer>) => boolean) => this.#run(async () => {
+        const jpeg = pending.jpeg;
+        if (!jpeg || !ready() || !await this.#current(lease.observed, checkGrant) ||
+            pending.jpeg !== jpeg || !ready()) return false;
+        // Drop the server-owned JPEG immediately after the last exact fence.
+        // No await between the durable check and sync emission.
+        delete pending.jpeg;
+        return emit(jpeg) === true;
+      });
+      if (wire) return createBrowserOnlyViewerWireResponse({
+        signal: opening.signal, deadline: opening.deadline, stop: pending.stop, releaseFirst,
+      });
 
       let canceled = false;
       const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
         pull: async controller => {
           try {
-            await this.#run(async () => {
-              const jpeg = pending.jpeg;
-              if (canceled || !jpeg || !ready() || !await this.#current(lease.observed, checkGrant) ||
-                  canceled || pending.jpeg !== jpeg || !ready()) return;
-              // Last local delivery boundary: no await after the durable
-              // recheck and final exact lease/clock fence, one bounded chunk.
+            await releaseFirst(jpeg => {
+              if (canceled) return false;
               controller.enqueue(jpeg);
+              return true;
             });
           } catch { /* No error body or sensitive bytes. */ }
           finally {
@@ -408,7 +446,7 @@ export class BrowserOnlyConnectorLane {
     return result;
   }
 
-  async #current(observed: TimelyBrowserOnlyBinding, checkSession?: PendingBrowserOnlyTabs["checkSession"]): Promise<boolean> {
+  async #current(observed: TimelyBrowserOnlyBinding, checkSession?: (tx: AccountStorage) => Promise<boolean>): Promise<boolean> {
     try {
       const { binding, enrollment } = observed;
       const policy = readBrowserOnlyInitialEnrollmentPolicy(this.config);

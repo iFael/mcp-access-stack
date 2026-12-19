@@ -506,6 +506,124 @@ describe("browser-only Viewer JPEG before the first byte", () => {
   );
 });
 
+describe("browser-only Viewer wire lifetime on the bound Durable Object socket", () => {
+  it.each(["owner panel", "view consent", "disconnect", "expiry", "client cancel"] as const)(
+    "terminates the claimed stream after %s and does not reuse its grant", async outcome => {
+      jest.useFakeTimers({ now: observedAt });
+      try {
+        const issuer = await authenticatedRequestFixture();
+        await seedPanelContract(issuer.storage);
+        await issuer.storage.delete(issuer.challengeKey);
+        const issued = await issuer.issue(await issuer.proofFor());
+        if (issued.kind !== "issued") throw new Error("Expected a host challenge");
+        const f = await auxiliaryLaneFixture(issuer);
+        f.selectProof(await issuer.possession(issued.challenge), issued.challenge.attemptId);
+        expect((await f.attach()).status).toBe(204);
+
+        const grant = Object.freeze({
+          purpose: "view-frame" as const, ownerUserId: f.initial.ownerUserId, sessionRef: "wire-viewer",
+          grantId: crypto.randomUUID(), registrationId: f.initial.registrationId,
+          runtimeId: f.initial.runtimeId, browserEpoch: issued.challenge.browserEpoch,
+          connectionGeneration: issued.challenge.connectionGeneration, attemptId: issued.challenge.attemptId,
+          slotRevision: f.slotRow.revision, taskId: "task-b", tabId: "tab-b", expiresAtMs: observedAt + 3_000,
+        });
+        const viewKey = "fixture:view-consent";
+        // Test-only exact immutable identity. Do not mistake this fixture
+        // for a production authority that issues or renews Viewer consent.
+        const claimKey = (value: typeof grant) => "fixture:wire-view-claim:" + JSON.stringify([
+          value.purpose, value.grantId, value.registrationId, value.ownerUserId, value.sessionRef, value.runtimeId, value.browserEpoch,
+          value.slotRevision, value.connectionGeneration, value.attemptId, value.taskId, value.tabId,
+          value.expiresAtMs,
+        ]);
+        let selectedGrant = grant;
+        await f.storage.put(viewKey, grant);
+        const authority = {
+          authenticate: async () => selectedGrant,
+          checkGrant: async (tx: Pick<AccountStorage, "get">, expected: typeof grant) =>
+            JSON.stringify(await tx.get(viewKey)) === JSON.stringify(expected),
+        };
+        const phase = new AbortController();
+        const wire = {
+          phaseRevoked: phase.signal,
+          claimGrant: async (tx: AccountStorage, expected: typeof grant) => {
+            const key = claimKey(expected);
+            if (await tx.get(key)) return false;
+            await tx.put(key, expected.sessionRef);
+            return true;
+          },
+        };
+        const jpeg = Uint8Array.of(255, 216, 255, 217);
+        const source = jest.fn(async (socket: WebSocket, request: { requestId: string }) => ({
+          socket, requestId: request.requestId, jpeg,
+        }));
+        const legacy = jest.fn(async () => new Response("legacy"));
+        const { BrowserLiveViewer } = await import("../src/control-plane/browser-live-viewer.js");
+        const { BROWSER_ONLY_VIEWER_WIRE_MEDIA } = await import("../src/control-plane/browser-only-viewer-wire-protocol.js");
+        const viewer = new BrowserLiveViewer(f.storage, {
+          authenticate: async () => null, credentialVersion: async () => "",
+          registerViewerDevice: async () => "", viewerDeviceAuthorized: async () => false,
+          blockLegacyRuntime: async () => false,
+          authorizeSource: async () => false, frame: legacy,
+          browserOnlyWireFrame: (request, scope) =>
+            f.lane.requestBrowserOnlyViewerFrame(scope, authority, source, request.signal, wire),
+        });
+        const request = () => new Request(f.config.MCP_PUBLIC_BASE_URL +
+          "/viewer/runtime/" + grant.runtimeId + "/" + grant.browserEpoch +
+          "/task-b/tab-b/frame?afterSeq=0", {
+          headers: { accept: BROWSER_ONLY_VIEWER_WIRE_MEDIA, "sec-fetch-site": "same-origin" },
+        });
+        const confirm = outcome === "owner panel" ? await prepareOwnerPanelRevocation(f) : undefined;
+        const response = await viewer.handle(request());
+        expect(response.status).toBe(200);
+        expect(response.headers.get("cache-control")).toBe("no-store, no-transform");
+        expect((await viewer.handle(request())).status).toBe(404);
+        const body = response.body?.getReader();
+        if (!body) throw new Error("Expected an authenticated stream");
+        const first = await body.read();
+        expect(first.value).toEqual(Uint8Array.of(0, 0, 0, 4, ...jpeg));
+        let ended = false;
+        const terminal = body.read().then(end => { ended = true; return end; });
+        await Promise.resolve();
+        expect(ended).toBe(false);
+
+        if (confirm) expect((await confirm()).status).toBe(303);
+        else if (outcome === "view consent") {
+          await f.lane.runAuthorityMutation(() => f.storage.transaction(tx => tx.delete(viewKey)));
+          expect(f.lane.ownsSocket(f.auxiliary)).toBe(true);
+          expect(f.auxiliary.close).not.toHaveBeenCalled();
+        } else if (outcome === "disconnect") expect(f.lane.forget(f.auxiliary)).toBe(true);
+        else if (outcome === "expiry") await jest.advanceTimersByTimeAsync(3_000);
+        else if (outcome === "client cancel") await body.cancel();
+        await expect(terminal).resolves.toMatchObject({ done: true });
+        await expect(f.storage.get(claimKey(grant))).resolves.toBe(grant.sessionRef);
+        expect((await viewer.handle(request())).status).toBe(404);
+        if (outcome === "view consent") {
+          // A distinct valid consent in the same Viewer session is not a replay.
+          const next = Object.freeze({ ...grant, grantId: crypto.randomUUID(), expiresAtMs: observedAt + 4_000 });
+          selectedGrant = next;
+          await f.lane.runAuthorityMutation(() => f.storage.transaction(tx => tx.put(viewKey, next)));
+          const replacement = await viewer.handle(request());
+          expect(replacement.status).toBe(200);
+          const replacementBody = replacement.body?.getReader();
+          if (!replacementBody) throw new Error("Expected the replacement consent stream");
+          expect((await replacementBody.read()).value).toEqual(Uint8Array.of(0, 0, 0, 4, ...jpeg));
+          await replacementBody.cancel();
+          await expect(f.storage.get(claimKey(next))).resolves.toBe(grant.sessionRef);
+          // A stale exact snapshot cannot reopen an already consumed old grant.
+          selectedGrant = grant;
+          await f.lane.runAuthorityMutation(() => f.storage.transaction(tx => tx.put(viewKey, grant)));
+          expect((await viewer.handle(request())).status).toBe(404);
+        }
+        expect(source).toHaveBeenCalledTimes(outcome === "view consent" ? 2 : 1);
+        for (const [socket] of source.mock.calls) expect(socket).toBe(f.auxiliary);
+        expect(legacy).not.toHaveBeenCalled();
+        expect(f.primary.send).not.toHaveBeenCalled();
+        expect(f.primary.close).not.toHaveBeenCalled();
+      } finally { jest.useRealTimers(); }
+    },
+  );
+});
+
 describe("private browser-only tab replies on the bound Durable Object socket", () => {
   async function tabsFixture({ ownerPanel = false }: { ownerPanel?: boolean } = {}) {
     const issuer = await authenticatedRequestFixture();

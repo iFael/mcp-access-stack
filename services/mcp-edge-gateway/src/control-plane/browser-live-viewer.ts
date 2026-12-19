@@ -1,3 +1,7 @@
+import {
+  BROWSER_ONLY_VIEWER_WIRE_MAX_MS, BROWSER_ONLY_VIEWER_WIRE_MEDIA, BROWSER_ONLY_VIEWER_WIRE_TTL_HEADER,
+} from "./browser-only-viewer-wire-protocol.js";
+
 export type BrowserViewerScope =
   | {
       kind: "runtime";
@@ -39,6 +43,8 @@ export type BrowserLiveViewerDependencies = {
   blockLegacyRuntime?(scope: Extract<BrowserViewerScope, { kind: "runtime" }>): Promise<boolean>;
   // Off unless a trusted composition supplies its own B view authority.
   browserOnlyFrame?(request: Request, scope: Extract<BrowserViewerScope, { kind: "runtime" }>): Promise<Response>;
+  // Trusted B-only authority; not supplied by the production Viewer.
+  browserOnlyWireFrame?(request: Request, scope: Extract<BrowserViewerScope, { kind: "runtime" }>): Promise<Response>;
   authorizeSource(userId: string, scope: BrowserViewerScope): Promise<boolean>;
   frame(
     request: Request,
@@ -71,6 +77,29 @@ export class BrowserLiveViewer {
     const parsed = parseViewerPath(url.pathname);
     if (!parsed) return new Response(null, { status: 404 });
     const { scope, isFrame, isControl, pagePath } = parsed;
+    if (request.headers.get("accept") === BROWSER_ONLY_VIEWER_WIRE_MEDIA) {
+      const unavailable = () => withPrivateHeaders(new Response(null, { status: 404 }));
+      const wire = this.dependencies.browserOnlyWireFrame;
+      // The wire variant is its own terminal branch, even if A's isolation
+      // veto no longer sees an active B lease. Negotiation is not authority.
+      if (!wire || url.protocol !== "https:" || scope.kind !== "runtime" || !isFrame || isControl ||
+          request.method !== "GET" || url.pathname !== pagePath + "/frame" || url.search !== "?afterSeq=0" ||
+          request.headers.get("sec-fetch-site") !== "same-origin") return unavailable();
+      try {
+        const reply = await wire(request, scope);
+        const ttl = reply.headers.get(BROWSER_ONLY_VIEWER_WIRE_TTL_HEADER);
+        if (reply.status !== 200 || reply.headers.get("content-type") !== BROWSER_ONLY_VIEWER_WIRE_MEDIA || !reply.body ||
+            !ttl || !/^\d{1,5}$/u.test(ttl) || +ttl <= 0 || +ttl > BROWSER_ONLY_VIEWER_WIRE_MAX_MS) {
+          void reply.body?.cancel().catch(() => {});
+          return unavailable();
+        }
+        return new Response(reply.body, { headers: {
+          "cache-control": "no-store, no-transform", "content-type": BROWSER_ONLY_VIEWER_WIRE_MEDIA,
+          [BROWSER_ONLY_VIEWER_WIRE_TTL_HEADER]: ttl, "referrer-policy": "no-referrer",
+          "x-content-type-options": "nosniff",
+        } });
+      } catch { return unavailable(); }
+    }
     const blockLegacyRuntime = this.dependencies.blockLegacyRuntime;
     if (scope.kind === "runtime" && blockLegacyRuntime) {
       const unavailable = () => withPrivateHeaders(new Response(null, { status: 404 }));
