@@ -26,6 +26,27 @@ const lifetime = new AbortController();
 let driver;
 let runtime;
 let dnrUpstream;
+const dnrSockets = new Set();
+const mark = phase => process.stderr.write("DNR fixture: " + phase + "\n");
+async function within(phase, operation) {
+  let timer;
+  try {
+    return await Promise.race([operation, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Fixture deadline: " + phase)), 5_000);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+async function stopFixtureHttps() {
+  if (!dnrUpstream?.listening) return;
+  const closed = new Promise((resolve, reject) => {
+    dnrUpstream.close(error => error ? reject(error) : resolve());
+  });
+  // Only this ephemeral fixture's connections, never proxy/auth state.
+  for (const socket of dnrSockets) socket.destroy();
+  await within("HTTPS fixture close", closed);
+}
+mark("starting");
+let fixtureFailed;
 try {
   await stageBrowserOnlyWorkerArtifact(root, release);
   const dist = join(release, "services/browser-worker/dist");
@@ -80,8 +101,13 @@ try {
       reply.writeHead(204).end();
     } else reply.writeHead(404).end();
   });
+  dnrUpstream.on("connection", socket => {
+    dnrSockets.add(socket);
+    socket.once("close", () => { dnrSockets.delete(socket); });
+  });
   dnrUpstream.listen(0, "127.0.0.1");
-  await once(dnrUpstream, "listening");
+  await within("HTTPS fixture listen", once(dnrUpstream, "listening"));
+  mark("HTTPS ready");
   const address = dnrUpstream.address();
   assert.ok(address && typeof address === "object");
   const dnrOrigin = "https://127.0.0.1:" + address.port;
@@ -136,8 +162,16 @@ try {
         "--ignore-certificate-errors-spki-list=" + pin] });
   };
   try { await driver.connect(); }
-  finally { chromium.launchPersistentContext = launch; }
+  catch (error) {
+    // Playwright launch errors can contain the entire command line. Keep the
+    // classification, not the original browser path, flags or proxy origin.
+    const detail = typeof error?.cause?.message === "string" ? error.cause.message : "";
+    const reason = detail.includes("error while loading shared libraries") ? "native-dependency-unavailable"
+      : /No usable sandbox|Failed to move to new namespace/iu.test(detail) ? "sandbox-unavailable" : "browser-unavailable";
+    throw new Error("Fixture Chromium startup failed: " + reason);
+  } finally { chromium.launchPersistentContext = launch; }
   assert.equal(launched, 1);
+  mark("Chromium connected");
   const browser = driver.currentPage().context();
   const startUrl = "https://navigation.fixture.test/start";
   const detailUrl = "https://navigation.fixture.test/detail";
@@ -193,12 +227,13 @@ try {
     condition: { tabIds: [native.tabId], resourceTypes: ["main_frame"], requestMethods: ["get"],
       urlFilter: "|" + dnrOrigin + pathname + "|", isUrlFilterCaseSensitive: true },
   }));
-  const setRules = async (removeRuleIds, addRules, expected) => {
-    const actual = await control.evaluate(async update => {
+  const setRules = async (phase, removeRuleIds, addRules, expected) => {
+    mark(phase);
+    const actual = await within(phase, control.evaluate(async update => {
       const dnr = globalThis.chrome.declarativeNetRequest;
       await dnr.updateSessionRules(update);
       return (await dnr.getSessionRules()).sort((a, b) => a.id - b.id);
-    }, { removeRuleIds, addRules });
+    }, { removeRuleIds, addRules }));
     assert.ok(isDeepStrictEqual(actual, expected), "DNR session rule readback did not match exact scoped intent");
   };
   let navigationBlocked = 0;
@@ -212,11 +247,14 @@ try {
     assert.equal(navigationBlocked, before + 1);
   };
   driver.enablePrivateOrigin(dnrOrigin, dnrGrant.expiresAt);
+  let dnrFailed;
   try {
-    await driver.selectTabByRemoteId(protectedPage.remoteTabId);
+    mark("native Page bound");
+    await within("select exact Page", driver.selectTabByRemoteId(protectedPage.remoteTabId));
     assert.equal(driver.currentPage(), page);
     assert.equal(group.member(page), membership);
-    await setRules([], [block, ...allows], [block, ...allows]);
+    await setRules("install and read back", [], [block, ...allows], [block, ...allows]);
+    mark("allowed navigation");
     assert.equal(group.member(page), membership);
     driver.setActivePageAllowedOrigins(dnrSite.allowedOrigins, dnrGrant.expiresAt);
     driver.setActivePageRequestPolicy(dnrSite);
@@ -224,24 +262,36 @@ try {
       "Allowed DNR fixture navigation must work through the original authenticated proxy");
     assert.equal(page.url() === dnrOrigin + "/allowed", true);
     assert.deepEqual(counted, { entry: 1, allowed: 1, excluded: 0, blockedHop: 0 });
+    mark("excluded redirect");
     await denied(dnrOrigin + "/blocked-hop");
     assert.deepEqual(counted, { entry: 1, allowed: 1, excluded: 0, blockedHop: 1 });
 
     // Revocation removes only allows. Keep the blocking rule in place until
     // the exact Page is closed, without changing the neighbor's authority.
-    await setRules(allows.map(rule => rule.id), [], [block]);
+    await setRules("revoke and read back", allows.map(rule => rule.id), [], [block]);
     await denied(dnrOrigin + "/allowed");
     assert.deepEqual(counted, { entry: 1, allowed: 1, excluded: 0, blockedHop: 1 });
     assert.equal(neighbor.page.url() === neighborUrl, true);
     assert.equal(group.member(neighbor.page), neighborMembership);
+  } catch (error) {
+    dnrFailed = error;
+    throw error;
   } finally {
     driver.disablePrivateOrigin(dnrOrigin);
-    await page.close();
-    if (page.isClosed()) await setRules([block.id, ...allows.map(rule => rule.id)], [], []);
+    try {
+      mark("close exact Page");
+      await within("close exact Page", page.close());
+      assert.equal(page.isClosed(), true);
+      await setRules("remove closed Page rules", [block.id, ...allows.map(rule => rule.id)], [], []);
+    } catch (cleanupError) {
+      if (dnrFailed) throw new AggregateError([dnrFailed, cleanupError], "DNR fixture and its cleanup failed");
+      throw cleanupError;
+    }
   }
-  assert.equal(page.isClosed(), true);
   assert.equal(group.member(neighbor.page), neighborMembership);
   pages.delete(protectedPage.remoteTabId);
+  await stopFixtureHttps();
+  mark("document boundary complete");
 
   await browser.route(/^https?:\/\//u, route => {
     const body = documents.get(route.request().url());
@@ -384,12 +434,22 @@ try {
   await observerPage.close();
   assert.equal(group.ended.aborted, true);
   assert.equal(refs(), null);
+} catch (error) {
+  fixtureFailed = error;
+  throw error;
 } finally {
   lifetime.abort();
-  try { if (runtime) await runtime.shutdown(); else await driver?.close(); }
-  finally {
-    if (dnrUpstream?.listening) await new Promise(resolve => dnrUpstream.close(resolve));
-    await rm(directory, { recursive: true, force: true });
+  const cleanupErrors = [];
+  mark("final cleanup");
+  try { await stopFixtureHttps(); }
+  catch (error) { cleanupErrors.push(error); }
+  try { await within("browser shutdown", runtime ? runtime.shutdown() : driver?.close()); }
+  catch (error) { cleanupErrors.push(error); }
+  try { await rm(directory, { recursive: true, force: true }); }
+  catch (error) { cleanupErrors.push(error); }
+  if (cleanupErrors.length) {
+    throw new AggregateError(fixtureFailed ? [fixtureFailed, ...cleanupErrors] : cleanupErrors, "Fixture cleanup failed");
   }
+  mark("finished");
 }
 console.log("Staged Browser Worker dist: sandboxed native group, navigation, revocation, and DNR document boundary PASS");

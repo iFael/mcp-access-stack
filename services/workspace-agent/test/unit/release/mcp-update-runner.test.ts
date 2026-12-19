@@ -598,15 +598,17 @@ describe("the autonomous MCP update on the execution node", () => {
     expect(attempts).toBe(1);
   });
 
-  it("goes on with a companion release published before, and one its own run refused to publish again", async () => {
+  it("goes on with a companion release published before the update", async () => {
     const before = world({ companionReleased: async () => true });
-    const first = runner(before.port);
-    const done = await first.settled((await first.start({ mainSha: MAIN, planId: PLAN })).updateId);
-    expect(done.status).toBe("succeeded");
+    const updates = runner(before.port);
+    const done = await updates.settled((await updates.start({ mainSha: MAIN, planId: PLAN })).updateId);
+    expect({ status: done.status, step: done.step, errorCode: done.error?.code ?? null })
+      .toEqual({ status: "succeeded", step: "windows_promote", errorCode: null });
     expect(before.calls).not.toContain("dispatch companion-only-distribution.yml");
     expect(before.calls).toContain("windows promote 1.1.0-companion.4242");
+  });
 
-    await rm(directory, { recursive: true, force: true });
+  it("goes on when its own companion run refuses to republish an existing release", async () => {
     let published = false;
     const refused = world({ companionReleased: async () => published });
     const reconcile = refused.port.reconcile;
@@ -615,9 +617,12 @@ describe("the autonomous MCP update on the execution node", () => {
       published = true;
       return { status: "observed", runId: 9, state: "completed", conclusion: "failure" };
     };
-    const second = runner(refused.port);
-    const after = await second.settled((await second.start({ mainSha: MAIN, planId: PLAN })).updateId);
-    expect(after.status).toBe("succeeded");
+    const updates = runner(refused.port);
+    const after = await updates.settled((await updates.start({ mainSha: MAIN, planId: PLAN })).updateId);
+    expect({ status: after.status, step: after.step, errorCode: after.error?.code ?? null })
+      .toEqual({ status: "succeeded", step: "windows_promote", errorCode: null });
+    expect(after.data.companion?.runId).toBe(9);
+    expect(refused.calls.filter(call => call === "dispatch companion-only-distribution.yml")).toHaveLength(1);
     expect(refused.windows.active).toBe("1.1.0-companion.4242");
   });
 
