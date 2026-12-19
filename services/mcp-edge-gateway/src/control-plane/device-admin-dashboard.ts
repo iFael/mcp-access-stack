@@ -156,8 +156,235 @@ const AUDIT_PATH = "/admin/devices/audit";
 const LOGOUT = "/admin/devices/logout";
 const SLOT_AUTHORITY_PATH = "/admin/devices/browser-slot";
 
+/** Internal structural slot operations. A trusted adapter must resolve the
+ * owner session key; the service rechecks it and the pinned credential in
+ * storage. No HTML, cookie parsing, request routing, or chat identity. */
+export class BrowserOnlySlotAdmin {
+  constructor(
+    private readonly storage: AdminStorage,
+    private readonly runAuthorityMutation?: AdminDependencies["runBrowserOnlyAuthorityMutation"],
+  ) {}
+
+  async prepare(sessionStorageKey: string, flow: SlotAuthorityFlow, operationId: unknown,
+    confirmationDigest: unknown, password: unknown): Promise<boolean> {
+    return (await this.sealSlotAuthorityAction(sessionStorageKey, flow, operationId, confirmationDigest, password)) !== null;
+  }
+
+  /** Read-only reconciliation for the retained consumed action and its original operation ID. */
+  async disposition(
+    sessionStorageKey: string, action: SlotAuthorityAction, operationId: unknown,
+  ): Promise<SlotStructuralDisposition | null> {
+    if ((action !== "approve" && action !== "revoke") || !isSlotOperationId(operationId)) return null;
+    try {
+      const transact = dashboardTransaction(this.storage);
+      if (!sessionStorageKey || !transact) return null;
+      return await transact(async tx => {
+        const session = await tx.get<AdminSession>(sessionStorageKey);
+        const row = readSlotPreparation(await tx.get<unknown>(slotPreparationKey(action)));
+        if (!session || row?.state !== "consumed" || row.action !== action ||
+            row.operationId !== operationId || row.scope.ownerUserId !== session.userId ||
+            !(await currentVersionedBrowserOnlyOwnerSession(tx, sessionStorageKey, session.userId,
+              session.credentialVersion, session.expiresAt))) return null;
+        const disposition = { outcome: action === "approve" ? "approved" as const : "revoked" as const,
+          revision: row.scope.revision };
+        try {
+          const observed = await readBrowserOnlySlotAuthorityObservation(tx);
+          const current = readBrowserOnlySlotAuthorityRecord(observed);
+          return current?.ownerUserId === session.userId
+            ? { ...disposition, currentState: current.state, currentRevision: current.revision }
+            : { ...disposition, currentState: observed === undefined ? "absent" : "unavailable" };
+        } catch { return { ...disposition, currentState: "unavailable" }; }
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async begin(sessionStorageKey: string, flow: SlotAuthorityFlow): Promise<SlotPreparationDisplay | null> {
+    try {
+      const transact = dashboardTransaction(this.storage);
+      if (!sessionStorageKey || !transact) return null;
+      const operationId = crypto.randomUUID();
+      const key = slotPreparationKey(flow.action);
+      const selected = await transact(async tx => {
+        const session = await tx.get<AdminSession>(sessionStorageKey);
+        const issuedAtMs = Date.now();
+        if (!session || !Number.isSafeInteger(issuedAtMs) || !Number.isSafeInteger(session.expiresAt)) return null;
+        const expiresAtMs = Math.min(issuedAtMs + BROWSER_ONLY_SLOT_PREPARATION_MS, session.expiresAt);
+        if (!(await currentVersionedBrowserOnlyOwnerSession(tx, sessionStorageKey, session.userId,
+          session.credentialVersion, expiresAtMs))) return null;
+        const active = await tx.get<unknown>(key);
+        if (active !== undefined) {
+          const previous = readSlotPreparation(active);
+          if (!previous || previous.action !== flow.action || previous.expiresAtMs > issuedAtMs) return null;
+        }
+        const observed = await readBrowserOnlySlotAuthorityObservation(tx);
+        const expectedPrevious: SlotPreparationExpectation = observed === undefined
+          ? { kind: "absent" } : { kind: "present", record: observed };
+        const next = await this.planChange(tx, flow, session.userId, observed, expectedPrevious);
+        if (!next) return null;
+        const scope = projectSlotScope(next);
+        const draft = {
+          version: 1 as const, state: "pending" as const, action: flow.action, operationId, sessionStorageKey,
+          credentialVersion: session.credentialVersion, issuedAtMs, expiresAtMs, expectedPrevious, scope,
+        };
+        const confirmationDigest = await slotPreparationDigest(flow.origin, draft);
+        if (!withinSlotWindow(Date.now(), issuedAtMs, expiresAtMs)) return null;
+        await tx.put(key, { ...draft, confirmationDigest } satisfies SlotPreparation);
+        return { action: flow.action, operationId, confirmationDigest, expiresAtMs, scope };
+      });
+      return selected && Date.now() < selected.expiresAtMs ? selected : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async sealSlotAuthorityAction(
+    sessionStorageKey: string, flow: SlotAuthorityFlow, operationId: unknown, confirmationDigest: unknown, password: unknown,
+  ): Promise<SlotSealWitness | null> {
+    if (!isSlotOperationId(operationId) || typeof confirmationDigest !== "string" ||
+        confirmationDigest.length !== 64 || !/^[0-9a-f]{64}$/u.test(confirmationDigest) ||
+        typeof password !== "string" || password.length === 0 || password.length > 2048) return null;
+    try {
+      const transact = dashboardTransaction(this.storage);
+      if (!sessionStorageKey || !transact) return null;
+      const key = slotPreparationKey(flow.action);
+      const candidate = await transact(async tx => {
+        const read = await this.currentSlotAuthorityIntent(tx, flow, sessionStorageKey, operationId,
+          confirmationDigest, "pending");
+        if (!read) return null;
+        const { row } = read;
+        const budgetKey = `device-admin-browser-slot-${flow.action}-budget:v1:auxiliary:${row.scope.ownerUserId}`;
+        return await reserveBrowserOnlyPasswordAttempt(tx, budgetKey, row.expiresAtMs) ? row : null;
+      });
+      if (!candidate || Date.now() >= candidate.expiresAtMs ||
+          !(await verifyPinnedOwnerPassword(this.storage, candidate.scope.ownerUserId,
+            candidate.credentialVersion, password))) return null;
+
+      const prepared = await transact(async tx => {
+        const read = await this.currentSlotAuthorityIntent(tx, flow, sessionStorageKey, operationId,
+          confirmationDigest, "pending");
+        const decisionAtMs = Date.now();
+        if (read?.row.state !== "pending" || read.row.credentialVersion !== candidate.credentialVersion ||
+            !withinSlotWindow(decisionAtMs, read.row.issuedAtMs, read.row.expiresAtMs)) return null;
+        const row = Object.freeze({ ...read.row, state: "prepared" as const });
+        await tx.put(key, row satisfies SlotPreparation);
+        return { row, decisionAtMs };
+      });
+      const preparedCommitObservedAtMs = Date.now();
+      if (!prepared || !withinSlotWindow(preparedCommitObservedAtMs, prepared.decisionAtMs, prepared.row.expiresAtMs)) return null;
+      // No durable readback can recreate the original prepare acknowledgement.
+      const sealed = await transact(async tx => {
+        const read = await this.currentSlotAuthorityIntent(tx, flow, sessionStorageKey, operationId,
+          confirmationDigest, "prepared");
+        const decisionAtMs = Date.now();
+        if (read?.row.state !== "prepared" || read.row.credentialVersion !== prepared.row.credentialVersion ||
+            read.row.issuedAtMs !== prepared.row.issuedAtMs || read.row.expiresAtMs !== prepared.row.expiresAtMs ||
+            !withinSlotWindow(decisionAtMs, preparedCommitObservedAtMs, read.row.expiresAtMs)) return null;
+        const row = Object.freeze({ ...read.row, state: "sealed" as const, preparedCommitObservedAtMs });
+        await tx.put(key, row satisfies SlotPreparation);
+        return { row, decisionAtMs };
+      });
+      const sealCommitObservedAtMs = Date.now();
+      // An already sealed row or a late/unknown acknowledgement never becomes a fresh witness.
+      return sealed && withinSlotWindow(sealCommitObservedAtMs, sealed.decisionAtMs, sealed.row.expiresAtMs)
+        ? { sealed: sealed.row, sealCommitObservedAtMs } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async confirm(
+    sessionStorageKey: string, flow: SlotAuthorityFlow, operationId: unknown, confirmationDigest: unknown, password: unknown,
+  ): Promise<SlotStructuralOutcome> {
+    const witness = await this.sealSlotAuthorityAction(sessionStorageKey, flow, operationId, confirmationDigest, password);
+    if (!witness) return "denied";
+    const transact = dashboardTransaction(this.storage);
+    if (!transact) return "denied";
+    let attempted = false;
+    try {
+      const { sealed, sealCommitObservedAtMs } = witness;
+      const commit = async (): Promise<SlotStructuralOutcome> => {
+        const decision = await transact(async tx => {
+          const read = await this.currentSlotAuthorityIntent(tx, flow, sealed.sessionStorageKey, sealed.operationId,
+            sealed.confirmationDigest, "sealed");
+          const decisionAtMs = Date.now();
+          if (read?.row.state !== "sealed" || read.row.credentialVersion !== sealed.credentialVersion ||
+              read.row.issuedAtMs !== sealed.issuedAtMs || read.row.expiresAtMs !== sealed.expiresAtMs ||
+              read.row.preparedCommitObservedAtMs !== sealed.preparedCommitObservedAtMs ||
+              !withinSlotWindow(decisionAtMs, sealCommitObservedAtMs, sealed.expiresAtMs)) return null;
+          attempted = true;
+          await tx.put(AUXILIARY_SLOT_AUTHORITY_KEY, read.next);
+          await tx.put(slotPreparationKey(flow.action), { ...read.row, state: "consumed" } satisfies SlotPreparation);
+          if (!withinSlotWindow(Date.now(), decisionAtMs, sealed.expiresAtMs)) {
+            throw new Error("Structural authority window ended before transaction decision");
+          }
+          return { decisionAtMs, outcome: read.next.state };
+        });
+        if (!decision) return "denied";
+        // The structural decision is atomic; observing its acknowledgement is
+        // separate. Never retry a possibly committed action or infer admission.
+        return withinSlotWindow(Date.now(), decision.decisionAtMs, sealed.expiresAtMs) ? decision.outcome : "unconfirmed";
+      };
+      return await (this.runAuthorityMutation?.(commit) ?? commit());
+    } catch {
+      return attempted ? "unconfirmed" : "denied";
+    }
+  }
+
+  async planChange(
+    tx: AdminStorage, flow: SlotAuthorityFlow, ownerUserId: string, observed: unknown,
+    expectedPrevious: SlotPreparationExpectation,
+  ): Promise<SlotAuthorityRecord | null> {
+    const target = { confirmedOwnerUserId: ownerUserId, expectedPrevious };
+    const plan = planBrowserOnlySlotAuthorityTransition(observed, flow.action === "approve"
+      ? { ...target, action: "approve", policy: flow.policy } : { ...target, action: "revoke" });
+    if (plan?.effect !== "change") return null;
+    if (flow.action === "approve" && !(await new EdgeAccountStore(tx).hasNoBrowserOnlyGrantOrPin(plan.next.registrationId))) {
+      return null;
+    }
+    return plan.next;
+  }
+
+  private async currentSlotAuthorityIntent(
+    tx: AdminStorage, flow: SlotAuthorityFlow, sessionStorageKey: string, operationId: string, confirmationDigest: string,
+    state: "pending" | "prepared" | "sealed",
+  ): Promise<{ row: SlotPreparation; next: SlotAuthorityRecord } | null> {
+    const row = readSlotPreparation(await tx.get<unknown>(slotPreparationKey(flow.action)));
+    if (!row || row.state !== state || row.action !== flow.action || row.operationId !== operationId ||
+        row.confirmationDigest !== confirmationDigest || row.sessionStorageKey !== sessionStorageKey ||
+        !(await currentVersionedBrowserOnlyOwnerSession(tx, sessionStorageKey, row.scope.ownerUserId,
+          row.credentialVersion, row.expiresAtMs))) return null;
+    const next = await this.planChange(tx, flow, row.scope.ownerUserId,
+      await readBrowserOnlySlotAuthorityObservation(tx), row.expectedPrevious);
+    if (!next) return null;
+    const scope = projectSlotScope(next);
+    if (JSON.stringify(scope) !== JSON.stringify(row.scope) ||
+        await slotPreparationDigest(flow.origin, { ...row, scope }) !== confirmationDigest ||
+        !withinSlotWindow(Date.now(), row.issuedAtMs, row.expiresAtMs)) return null;
+    return { row, next };
+  }
+
+}
+
+async function currentVersionedBrowserOnlyOwnerSession(
+  tx: AdminStorage, sessionStorageKey: string, ownerUserId: string, credentialVersion: string, deadline: number,
+): Promise<boolean> {
+  const session = await tx.get<AdminSession>(sessionStorageKey);
+  if (session?.userId !== ownerUserId || session.credentialVersion !== credentialVersion ||
+      !Number.isSafeInteger(session.expiresAt) || deadline > session.expiresAt) return false;
+  if (await readPinnedOwnerCredentialVersion(tx, ownerUserId) !== credentialVersion ||
+      (await new EdgeAccountStore(tx).getUser(ownerUserId))?.id !== ownerUserId) return false;
+  return Date.now() < deadline;
+}
+
 export class DeviceAdminDashboard {
-  constructor(private readonly storage: AdminStorage, private readonly deps: AdminDependencies) {}
+  private readonly slotAuthority: BrowserOnlySlotAdmin;
+
+  constructor(private readonly storage: AdminStorage, private readonly deps: AdminDependencies) {
+    this.slotAuthority = new BrowserOnlySlotAdmin(storage, commit =>
+      deps.runBrowserOnlyAuthorityMutation?.(commit) ?? commit());
+  }
 
   async handle(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -277,7 +504,7 @@ export class DeviceAdminDashboard {
     const result = await capability.authority.configureAutomatic(
       request, password, state.revision, desired ? state.selection : null,
       (tx, identity) => identity.userId === owner.userId && identity.credentialVersion === owner.credentialVersion
-        ? this.currentVersionedBrowserOnlyOwnerSession(tx, panelKey, owner.userId, owner.credentialVersion, owner.expiresAt)
+        ? currentVersionedBrowserOnlyOwnerSession(tx, panelKey, owner.userId, owner.credentialVersion, owner.expiresAt)
         : Promise.resolve(false),
     );
     return result ? new Response(null, { status: 303, headers: { ...commonHeaders, location: PAGE } }) : empty(409);
@@ -289,7 +516,7 @@ export class DeviceAdminDashboard {
       const token = cookie(request);
       if (!token || !/^[0-9a-f]{64}$/u.test(token)) return null;
       const session = await this.readSession(request, false);
-      return session && await this.currentVersionedBrowserOnlyOwnerSession(this.storage, await sessionKey(token),
+      return session && await currentVersionedBrowserOnlyOwnerSession(this.storage, await sessionKey(token),
         session.userId, session.credentialVersion, session.expiresAt) ? session : null;
     } catch { return null; }
   }
@@ -305,7 +532,7 @@ export class DeviceAdminDashboard {
       if (observed !== undefined && current?.ownerUserId !== owner.userId) return slotCard("Estado do slot indisponível.", false, false);
       const canRevoke = current?.state === "approved";
       const policy = settings.approvalPolicy;
-      const canApprove = policy?.ownerUserId === owner.userId && Boolean(await this.planSlotAuthorityChange(
+      const canApprove = policy?.ownerUserId === owner.userId && Boolean(await this.slotAuthority.planChange(
         this.storage, { action: "approve", origin: settings.origin, policy }, owner.userId, observed,
         observed === undefined ? { kind: "absent" } : { kind: "present", record: observed },
       ));
@@ -409,12 +636,14 @@ export class DeviceAdminDashboard {
   async beginBrowserOnlySlotAuthorityPreparation(
     request: Request, policy: BrowserOnlyEnrollmentSlotPolicy | null,
   ): Promise<SlotPreparationDisplay | null> {
-    return policy ? this.beginSlotAuthorityAction(request, { action: "approve", origin: policy.origin, policy }) : null;
+    return policy ? this.withSlotSession(request, policy.origin, "POST", null, session =>
+      this.slotAuthority.begin(session, { action: "approve", origin: policy.origin, policy })) : null;
   }
 
   /** Revocation is a separate deliberate act; no slot policy or live VM is required. */
   async beginBrowserOnlySlotAuthorityRevocation(request: Request, trustedOrigin: string): Promise<SlotPreparationDisplay | null> {
-    return this.beginSlotAuthorityAction(request, { action: "revoke", origin: trustedOrigin });
+    return this.withSlotSession(request, trustedOrigin, "POST", null, session =>
+      this.slotAuthority.begin(session, { action: "revoke", origin: trustedOrigin }));
   }
 
   /** Keeps the existing inert sealing operation; its boolean cannot be used to finalize. */
@@ -422,222 +651,45 @@ export class DeviceAdminDashboard {
     request: Request, policy: BrowserOnlyEnrollmentSlotPolicy | null,
     operationId: unknown, confirmationDigest: unknown, password: unknown,
   ): Promise<boolean> {
-    return policy !== null && (await this.sealSlotAuthorityAction(request,
-      { action: "approve", origin: policy.origin, policy }, operationId, confirmationDigest, password)) !== null;
+    return policy !== null && this.withSlotSession(request, policy.origin, "POST", false, session =>
+      this.slotAuthority.prepare(session, { action: "approve", origin: policy.origin, policy },
+        operationId, confirmationDigest, password));
   }
 
   async confirmBrowserOnlySlotAuthority(
     request: Request, policy: BrowserOnlyEnrollmentSlotPolicy | null,
     operationId: unknown, confirmationDigest: unknown, password: unknown,
   ): Promise<SlotStructuralOutcome> {
-    return policy ? this.confirmStructuralSlotAuthority(request, { action: "approve", origin: policy.origin, policy },
-      operationId, confirmationDigest, password) : "denied";
+    return policy ? this.withSlotSession<SlotStructuralOutcome>(request, policy.origin, "POST", "denied", session =>
+      this.slotAuthority.confirm(session, { action: "approve", origin: policy.origin, policy },
+        operationId, confirmationDigest, password)) : "denied";
   }
 
   async confirmBrowserOnlySlotAuthorityRevocation(
     request: Request, trustedOrigin: string,
     operationId: unknown, confirmationDigest: unknown, password: unknown,
   ): Promise<SlotStructuralOutcome> {
-    return this.confirmStructuralSlotAuthority(request, { action: "revoke", origin: trustedOrigin },
-      operationId, confirmationDigest, password);
+    return this.withSlotSession<SlotStructuralOutcome>(request, trustedOrigin, "POST", "denied", session =>
+      this.slotAuthority.confirm(session, { action: "revoke", origin: trustedOrigin },
+        operationId, confirmationDigest, password));
   }
 
-  /** Read-only reconciliation for the retained consumed action and its original operation ID. */
+  /** Reconciles the existing operation ID without resubmitting it. */
   async readBrowserOnlySlotAuthorityDisposition(
     request: Request, trustedOrigin: string, action: SlotAuthorityAction, operationId: unknown,
   ): Promise<SlotStructuralDisposition | null> {
-    if ((action !== "approve" && action !== "revoke") || !isSlotOperationId(operationId)) return null;
+    return this.withSlotSession(request, trustedOrigin, "GET", null, session =>
+      this.slotAuthority.disposition(session, action, operationId));
+  }
+
+  private async withSlotSession<T>(request: Request, origin: string, method: "GET" | "POST", unavailable: T,
+    action: (sessionStorageKey: string) => Promise<T>): Promise<T> {
     try {
-      const sessionStorageKey = await readSlotPreparationSessionKey(request, trustedOrigin, "GET");
-      const transact = dashboardTransaction(this.storage);
-      if (!sessionStorageKey || !transact) return null;
-      return await transact(async tx => {
-        const session = await tx.get<AdminSession>(sessionStorageKey);
-        const row = readSlotPreparation(await tx.get<unknown>(slotPreparationKey(action)));
-        if (!session || row?.state !== "consumed" || row.action !== action ||
-            row.operationId !== operationId || row.scope.ownerUserId !== session.userId ||
-            !(await this.currentVersionedBrowserOnlyOwnerSession(tx, sessionStorageKey, session.userId,
-              session.credentialVersion, session.expiresAt))) return null;
-        const disposition = { outcome: action === "approve" ? "approved" as const : "revoked" as const,
-          revision: row.scope.revision };
-        try {
-          const observed = await readBrowserOnlySlotAuthorityObservation(tx);
-          const current = readBrowserOnlySlotAuthorityRecord(observed);
-          return current?.ownerUserId === session.userId
-            ? { ...disposition, currentState: current.state, currentRevision: current.revision }
-            : { ...disposition, currentState: observed === undefined ? "absent" : "unavailable" };
-        } catch { return { ...disposition, currentState: "unavailable" }; }
-      });
+      const session = await readSlotPreparationSessionKey(request, origin, method);
+      return session ? await action(session) : unavailable;
     } catch {
-      return null;
+      return unavailable;
     }
-  }
-
-  private async beginSlotAuthorityAction(request: Request, flow: SlotAuthorityFlow): Promise<SlotPreparationDisplay | null> {
-    try {
-      const sessionStorageKey = await readSlotPreparationSessionKey(request, flow.origin);
-      const transact = dashboardTransaction(this.storage);
-      if (!sessionStorageKey || !transact) return null;
-      const operationId = crypto.randomUUID();
-      const key = slotPreparationKey(flow.action);
-      const selected = await transact(async tx => {
-        const session = await tx.get<AdminSession>(sessionStorageKey);
-        const issuedAtMs = Date.now();
-        if (!session || !Number.isSafeInteger(issuedAtMs) || !Number.isSafeInteger(session.expiresAt)) return null;
-        const expiresAtMs = Math.min(issuedAtMs + BROWSER_ONLY_SLOT_PREPARATION_MS, session.expiresAt);
-        if (!(await this.currentVersionedBrowserOnlyOwnerSession(tx, sessionStorageKey, session.userId,
-          session.credentialVersion, expiresAtMs))) return null;
-        const active = await tx.get<unknown>(key);
-        if (active !== undefined) {
-          const previous = readSlotPreparation(active);
-          if (!previous || previous.action !== flow.action || previous.expiresAtMs > issuedAtMs) return null;
-        }
-        const observed = await readBrowserOnlySlotAuthorityObservation(tx);
-        const expectedPrevious: SlotPreparationExpectation = observed === undefined
-          ? { kind: "absent" } : { kind: "present", record: observed };
-        const next = await this.planSlotAuthorityChange(tx, flow, session.userId, observed, expectedPrevious);
-        if (!next) return null;
-        const scope = projectSlotScope(next);
-        const draft = {
-          version: 1 as const, state: "pending" as const, action: flow.action, operationId, sessionStorageKey,
-          credentialVersion: session.credentialVersion, issuedAtMs, expiresAtMs, expectedPrevious, scope,
-        };
-        const confirmationDigest = await slotPreparationDigest(flow.origin, draft);
-        if (!withinSlotWindow(Date.now(), issuedAtMs, expiresAtMs)) return null;
-        await tx.put(key, { ...draft, confirmationDigest } satisfies SlotPreparation);
-        return { action: flow.action, operationId, confirmationDigest, expiresAtMs, scope };
-      });
-      return selected && Date.now() < selected.expiresAtMs ? selected : null;
-    } catch {
-      return null;
-    }
-  }
-
-  private async sealSlotAuthorityAction(
-    request: Request, flow: SlotAuthorityFlow, operationId: unknown, confirmationDigest: unknown, password: unknown,
-  ): Promise<SlotSealWitness | null> {
-    if (!isSlotOperationId(operationId) || typeof confirmationDigest !== "string" ||
-        confirmationDigest.length !== 64 || !/^[0-9a-f]{64}$/u.test(confirmationDigest) ||
-        typeof password !== "string" || password.length === 0 || password.length > 2048) return null;
-    try {
-      const sessionStorageKey = await readSlotPreparationSessionKey(request, flow.origin);
-      const transact = dashboardTransaction(this.storage);
-      if (!sessionStorageKey || !transact) return null;
-      const key = slotPreparationKey(flow.action);
-      const candidate = await transact(async tx => {
-        const read = await this.currentSlotAuthorityIntent(tx, flow, sessionStorageKey, operationId,
-          confirmationDigest, "pending");
-        if (!read) return null;
-        const { row } = read;
-        const budgetKey = `device-admin-browser-slot-${flow.action}-budget:v1:auxiliary:${row.scope.ownerUserId}`;
-        return await reserveBrowserOnlyPasswordAttempt(tx, budgetKey, row.expiresAtMs) ? row : null;
-      });
-      if (!candidate || Date.now() >= candidate.expiresAtMs ||
-          !(await verifyPinnedOwnerPassword(this.storage, candidate.scope.ownerUserId,
-            candidate.credentialVersion, password))) return null;
-
-      const prepared = await transact(async tx => {
-        const read = await this.currentSlotAuthorityIntent(tx, flow, sessionStorageKey, operationId,
-          confirmationDigest, "pending");
-        const decisionAtMs = Date.now();
-        if (read?.row.state !== "pending" || read.row.credentialVersion !== candidate.credentialVersion ||
-            !withinSlotWindow(decisionAtMs, read.row.issuedAtMs, read.row.expiresAtMs)) return null;
-        const row = Object.freeze({ ...read.row, state: "prepared" as const });
-        await tx.put(key, row satisfies SlotPreparation);
-        return { row, decisionAtMs };
-      });
-      const preparedCommitObservedAtMs = Date.now();
-      if (!prepared || !withinSlotWindow(preparedCommitObservedAtMs, prepared.decisionAtMs, prepared.row.expiresAtMs)) return null;
-      // No durable readback can recreate the original prepare acknowledgement.
-      const sealed = await transact(async tx => {
-        const read = await this.currentSlotAuthorityIntent(tx, flow, sessionStorageKey, operationId,
-          confirmationDigest, "prepared");
-        const decisionAtMs = Date.now();
-        if (read?.row.state !== "prepared" || read.row.credentialVersion !== prepared.row.credentialVersion ||
-            read.row.issuedAtMs !== prepared.row.issuedAtMs || read.row.expiresAtMs !== prepared.row.expiresAtMs ||
-            !withinSlotWindow(decisionAtMs, preparedCommitObservedAtMs, read.row.expiresAtMs)) return null;
-        const row = Object.freeze({ ...read.row, state: "sealed" as const, preparedCommitObservedAtMs });
-        await tx.put(key, row satisfies SlotPreparation);
-        return { row, decisionAtMs };
-      });
-      const sealCommitObservedAtMs = Date.now();
-      // An already sealed row or a late/unknown acknowledgement never becomes a fresh witness.
-      return sealed && withinSlotWindow(sealCommitObservedAtMs, sealed.decisionAtMs, sealed.row.expiresAtMs)
-        ? { sealed: sealed.row, sealCommitObservedAtMs } : null;
-    } catch {
-      return null;
-    }
-  }
-
-  private async confirmStructuralSlotAuthority(
-    request: Request, flow: SlotAuthorityFlow, operationId: unknown, confirmationDigest: unknown, password: unknown,
-  ): Promise<SlotStructuralOutcome> {
-    const witness = await this.sealSlotAuthorityAction(request, flow, operationId, confirmationDigest, password);
-    if (!witness) return "denied";
-    const transact = dashboardTransaction(this.storage);
-    if (!transact) return "denied";
-    let attempted = false;
-    try {
-      const { sealed, sealCommitObservedAtMs } = witness;
-      const commit = async (): Promise<SlotStructuralOutcome> => {
-        const decision = await transact(async tx => {
-          const read = await this.currentSlotAuthorityIntent(tx, flow, sealed.sessionStorageKey, sealed.operationId,
-            sealed.confirmationDigest, "sealed");
-          const decisionAtMs = Date.now();
-          if (read?.row.state !== "sealed" || read.row.credentialVersion !== sealed.credentialVersion ||
-              read.row.issuedAtMs !== sealed.issuedAtMs || read.row.expiresAtMs !== sealed.expiresAtMs ||
-              read.row.preparedCommitObservedAtMs !== sealed.preparedCommitObservedAtMs ||
-              !withinSlotWindow(decisionAtMs, sealCommitObservedAtMs, sealed.expiresAtMs)) return null;
-          attempted = true;
-          await tx.put(AUXILIARY_SLOT_AUTHORITY_KEY, read.next);
-          await tx.put(slotPreparationKey(flow.action), { ...read.row, state: "consumed" } satisfies SlotPreparation);
-          if (!withinSlotWindow(Date.now(), decisionAtMs, sealed.expiresAtMs)) {
-            throw new Error("Structural authority window ended before transaction decision");
-          }
-          return { decisionAtMs, outcome: read.next.state };
-        });
-        if (!decision) return "denied";
-        // The structural decision is atomic; observing its acknowledgement is
-        // separate. Never retry a possibly committed action or infer admission.
-        return withinSlotWindow(Date.now(), decision.decisionAtMs, sealed.expiresAtMs) ? decision.outcome : "unconfirmed";
-      };
-      return await (this.deps.runBrowserOnlyAuthorityMutation?.(commit) ?? commit());
-    } catch {
-      return attempted ? "unconfirmed" : "denied";
-    }
-  }
-
-  private async planSlotAuthorityChange(
-    tx: AdminStorage, flow: SlotAuthorityFlow, ownerUserId: string, observed: unknown,
-    expectedPrevious: SlotPreparationExpectation,
-  ): Promise<SlotAuthorityRecord | null> {
-    const target = { confirmedOwnerUserId: ownerUserId, expectedPrevious };
-    const plan = planBrowserOnlySlotAuthorityTransition(observed, flow.action === "approve"
-      ? { ...target, action: "approve", policy: flow.policy } : { ...target, action: "revoke" });
-    if (plan?.effect !== "change") return null;
-    if (flow.action === "approve" && !(await new EdgeAccountStore(tx).hasNoBrowserOnlyGrantOrPin(plan.next.registrationId))) {
-      return null;
-    }
-    return plan.next;
-  }
-
-  private async currentSlotAuthorityIntent(
-    tx: AdminStorage, flow: SlotAuthorityFlow, sessionStorageKey: string, operationId: string, confirmationDigest: string,
-    state: "pending" | "prepared" | "sealed",
-  ): Promise<{ row: SlotPreparation; next: SlotAuthorityRecord } | null> {
-    const row = readSlotPreparation(await tx.get<unknown>(slotPreparationKey(flow.action)));
-    if (!row || row.state !== state || row.action !== flow.action || row.operationId !== operationId ||
-        row.confirmationDigest !== confirmationDigest || row.sessionStorageKey !== sessionStorageKey ||
-        !(await this.currentVersionedBrowserOnlyOwnerSession(tx, sessionStorageKey, row.scope.ownerUserId,
-          row.credentialVersion, row.expiresAtMs))) return null;
-    const next = await this.planSlotAuthorityChange(tx, flow, row.scope.ownerUserId,
-      await readBrowserOnlySlotAuthorityObservation(tx), row.expectedPrevious);
-    if (!next) return null;
-    const scope = projectSlotScope(next);
-    if (JSON.stringify(scope) !== JSON.stringify(row.scope) ||
-        await slotPreparationDigest(flow.origin, { ...row, scope }) !== confirmationDigest ||
-        !withinSlotWindow(Date.now(), row.issuedAtMs, row.expiresAtMs)) return null;
-    return { row, next };
   }
 
   /** Internal projection for a configured, pinned slot. Never changes storage. */
@@ -759,7 +811,7 @@ export class DeviceAdminDashboard {
       if (!key || !transact) return null;
       return await transact(async tx => {
         const session = await tx.get<AdminSession>(key);
-        if (!session || !(await this.currentVersionedBrowserOnlyOwnerSession(tx, key, slot.ownerUserId,
+        if (!session || !(await currentVersionedBrowserOnlyOwnerSession(tx, key, slot.ownerUserId,
           session.credentialVersion, session.expiresAt))) return null;
         const record = await readPendingBrowserOnlyEnrollment(
           await tx.get<unknown>(pendingBrowserOnlyEnrollmentKey(slot.registrationId)), slot);
@@ -943,18 +995,7 @@ export class DeviceAdminDashboard {
     credentialVersion: string, deadline: number,
   ): Promise<boolean> {
     return await matchesDurableBrowserOnlySlotAuthority(tx, policy) &&
-      this.currentVersionedBrowserOnlyOwnerSession(tx, sessionStorageKey, policy.ownerUserId, credentialVersion, deadline);
-  }
-
-  private async currentVersionedBrowserOnlyOwnerSession(
-    tx: AdminStorage, sessionStorageKey: string, ownerUserId: string, credentialVersion: string, deadline: number,
-  ): Promise<boolean> {
-    const session = await tx.get<AdminSession>(sessionStorageKey);
-    if (session?.userId !== ownerUserId || session.credentialVersion !== credentialVersion ||
-        !Number.isSafeInteger(session.expiresAt) || deadline > session.expiresAt) return false;
-    if (await readPinnedOwnerCredentialVersion(tx, ownerUserId) !== credentialVersion ||
-        (await new EdgeAccountStore(tx).getUser(ownerUserId))?.id !== ownerUserId) return false;
-    return Date.now() < deadline;
+      currentVersionedBrowserOnlyOwnerSession(tx, sessionStorageKey, policy.ownerUserId, credentialVersion, deadline);
   }
 
   private async browserOnlyConsentSnapshot(
