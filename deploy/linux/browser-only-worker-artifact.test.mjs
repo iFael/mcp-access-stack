@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
-import { stageBrowserOnlyWorkerArtifact } from "./stage-browser-only-worker-artifact.mjs";
+import {
+  browserOnlyFixtureManifestName, stageBrowserOnlyWorkerArtifact, verifyBrowserOnlyWorkerFixture,
+} from "./stage-browser-only-worker-artifact.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const mode = "--browser-only-inherited";
@@ -60,8 +62,38 @@ test("the installed Linux Worker leaves B off and starts B only on an inherited 
   const release = join(stage, "release");
   const worker = "services/browser-worker";
   const gateway = "services/mcp-gateway";
-  await stageBrowserOnlyWorkerArtifact(root, release, { includeGateway: true });
+  const sourceCommit = execFileSync("git", ["rev-parse", "--verify", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  assert.match(sourceCommit, /^[0-9a-f]{40}$/u);
+  const expectedSource = process.env.MCP_BROWSER_ONLY_FIXTURE_SOURCE_COMMIT;
+  if (process.env.GITHUB_ACTIONS === "true" || expectedSource !== undefined) {
+    assert.equal(sourceCommit, expectedSource, "Fixture checkout does not match the exact CI source");
+  }
+  const workerPackage = JSON.parse(await readFile(join(root, worker, "package.json"), "utf8"));
+  await stageBrowserOnlyWorkerArtifact(root, release, { includeGateway: true, sourceCommit });
+  const manifestPath = join(release, browserOnlyFixtureManifestName);
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  assert.equal(manifest.kind, "browser-only-worker-ci-fixture");
+  assert.equal(manifest.sourceCommit, sourceCommit);
+  assert.equal(manifest.workerVersion, workerPackage.version);
+  const expected = { sourceCommit, workerVersion: workerPackage.version };
+  const wrongCommit = (sourceCommit[0] === "0" ? "1" : "0") + sourceCommit.slice(1);
+  assert.equal(await verifyBrowserOnlyWorkerFixture(release, { ...expected, sourceCommit: wrongCommit }), false);
+
+  // No subprocess can start until the staged bytes pass verification below.
   const entry = join(release, worker, "dist", "server.js");
+  const heldEntry = join(stage, "held-worker-server.js");
+  await rename(entry, heldEntry);
+  try {
+    assert.equal(await verifyBrowserOnlyWorkerFixture(release, expected), false, "missing entrypoint must deny");
+  } finally { await rename(heldEntry, entry); }
+  const original = await readFile(entry);
+  const altered = Buffer.from(original);
+  altered[0] ^= 1;
+  await writeFile(entry, altered);
+  try {
+    assert.equal(await verifyBrowserOnlyWorkerFixture(release, expected), false, "changed entrypoint must deny");
+  } finally { await writeFile(entry, original); }
+  assert.equal(await verifyBrowserOnlyWorkerFixture(release, expected), true);
   const token = randomBytes(32).toString("base64url");
   const environment = async name => ({
     PATH: process.env.PATH,

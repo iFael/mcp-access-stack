@@ -423,6 +423,8 @@ jobs:
       - name: Exercise the compiled Linux Gateway and Worker entrypoints
         if: needs.impact.outputs.browserWorker == 'true'
         shell: bash
+        env:
+          MCP_BROWSER_ONLY_FIXTURE_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           npm run build --workspace @mcp-access-stack/update-control-contract

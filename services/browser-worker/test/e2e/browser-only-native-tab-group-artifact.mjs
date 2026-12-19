@@ -67,7 +67,7 @@ try {
 
   let fixtureMode = "allowed";
   let stopBeforeReply = () => {};
-  let entryRequests = 0, allowedRequests = 0, excludedRequests = 0;
+  let entryRequests = 0, allowedRequests = 0, excludedRequests = 0, tlsFailures = 0;
   upstream = createServer({ key: tlsKey, cert: tlsCert }, (request, response) => {
     response.setHeader("cache-control", "no-store");
     if (request.url === "/entry") {
@@ -82,6 +82,7 @@ try {
       response.writeHead(204).end();
     } else response.writeHead(404).end();
   });
+  upstream.on("tlsClientError", () => { tlsFailures++; });
   upstream.listen(0, "127.0.0.1");
   await once(upstream, "listening");
   const address = upstream.address();
@@ -133,6 +134,7 @@ try {
   try { await driver.connect(); }
   finally { chromium.launchPersistentContext = launch; }
   assert.equal(launched, 1);
+  const browser = driver.currentPage().context();
   // Use real HTTPS prior to installing the unrelated HTML fixture route.
   // Registry approval is synthetic and does not supply the CDP mechanism.
   const testOwner = "synthetic-pre-request-owner";
@@ -153,19 +155,60 @@ try {
       const admission = Object.freeze({ siteId: fixtureSiteId,
         expiresAtMs: Math.min(Date.parse(guardGrant.expiresAt), Date.now() + 8_000), ended: authority.signal });
       stopBeforeReply = () => authority.abort();
-      const candidate = await driver.createBrowserOnlyGuardedDocument(fixtureSiteId,
-        () => authority.signal.aborted ? null : admission, lifetime.signal);
-      assert.ok(candidate, "Expected the B pre-request guard to start");
+      const marks = { paused: 0, allow: 0, allowAck: 0, deny: 0, denyAck: 0, dispatchError: 0,
+        response2xx: 0, response3xx: 0, responseOther: 0, requestTls: 0, requestBlocked: 0,
+        requestAborted: 0, requestOther: 0 };
+      const initialTlsFailures = tlsFailures;
+      const evidence = () => JSON.stringify({ mode, ...marks, entryRequests, allowedRequests,
+        excludedRequests, fixtureTlsFailures: tlsFailures - initialTlsFailures });
+      // Observe only the real, ephemeral B Page/session already obtained by
+      // the guard. Forward unchanged, capture no URL or protocol payload.
+      const openSession = browser.newCDPSession;
+      browser.newCDPSession = async function (page) {
+        page.on("requestfailed", request => {
+          if (!request.isNavigationRequest()) return;
+          const failure = request.failure()?.errorText ?? "";
+          if (/^net::ERR_(?:CERT_|SSL_|TLS_)/u.test(failure)) marks.requestTls++;
+          else if (failure === "net::ERR_BLOCKED_BY_CLIENT") marks.requestBlocked++;
+          else if (failure === "net::ERR_ABORTED") marks.requestAborted++;
+          else marks.requestOther++;
+        });
+        page.on("response", response => {
+          if (!response.request().isNavigationRequest()) return;
+          const status = response.status();
+          if (status >= 200 && status < 300) marks.response2xx++;
+          else if (status >= 300 && status < 400) marks.response3xx++;
+          else marks.responseOther++;
+        });
+        const session = await openSession.call(this, page);
+        session.on("Fetch.requestPaused", () => { marks.paused++; });
+        const send = session.send;
+        session.send = function (method, ...args) {
+          const decision = method === "Fetch.continueRequest" ? "allow"
+            : method === "Fetch.failRequest" ? "deny" : null;
+          if (decision) marks[decision]++;
+          const pending = send.call(this, method, ...args);
+          if (decision) void pending.then(() => { marks[decision + "Ack"]++; }, () => { marks.dispatchError++; });
+          return pending;
+        };
+        return session;
+      };
+      let candidate;
       try {
-        assert.equal(await candidate.navigateEntry(), mode === "allowed");
-        assert.equal(excludedRequests, 0);
-        assert.equal(allowedRequests, 1);
-        if (mode === "retired") assert.equal(candidate.ended.aborted, true);
-      } finally { await candidate.close(); }
+        candidate = await driver.createBrowserOnlyGuardedDocument(fixtureSiteId,
+          () => authority.signal.aborted ? null : admission, lifetime.signal);
+        assert.ok(candidate, "B pre-request guard did not start: " + evidence());
+        assert.equal(await candidate.navigateEntry(), mode === "allowed", evidence());
+        assert.equal(excludedRequests, 0, evidence());
+        assert.equal(allowedRequests, 1, evidence());
+        if (mode === "retired") assert.equal(candidate.ended.aborted, true, evidence());
+      } finally {
+        browser.newCDPSession = openSession;
+        await candidate?.close();
+      }
     }
     assert.deepEqual([entryRequests, allowedRequests, excludedRequests], [3, 1, 0]);
   } finally { driver.disablePrivateOrigin(fixtureOrigin); }
-    const browser = driver.currentPage().context();
   const startUrl = "https://navigation.fixture.test/start";
   const detailUrl = "https://navigation.fixture.test/detail";
   const documents = new Map([
