@@ -273,24 +273,31 @@ try {
     assert.deepEqual(counted, { entry: 1, allowed: 1, excluded: 0, blockedHop: 1 });
     assert.equal(neighbor.page.url() === neighborUrl, true);
     assert.equal(group.member(neighbor.page), neighborMembership);
+    mark("network assertions passed");
   } catch (error) {
     dnrFailed = error;
     throw error;
   } finally {
     driver.disablePrivateOrigin(dnrOrigin);
+    const cleanupErrors = [];
+    try {
+      // End only the fixture's HTTPS connections before asking Chromium to
+      // close the blocked Page. The block stays installed until close is proven.
+      await stopFixtureHttps();
+      mark("fixture HTTPS stopped");
+    } catch (error) { cleanupErrors.push(error); }
     try {
       mark("close exact Page");
       await within("close exact Page", page.close());
       assert.equal(page.isClosed(), true);
       await setRules("remove closed Page rules", [block.id, ...allows.map(rule => rule.id)], [], []);
-    } catch (cleanupError) {
-      if (dnrFailed) throw new AggregateError([dnrFailed, cleanupError], "DNR fixture and its cleanup failed");
-      throw cleanupError;
+    } catch (error) { cleanupErrors.push(error); }
+    if (cleanupErrors.length) {
+      throw new AggregateError(dnrFailed ? [dnrFailed, ...cleanupErrors] : cleanupErrors, "DNR fixture cleanup failed");
     }
   }
   assert.equal(group.member(neighbor.page), neighborMembership);
   pages.delete(protectedPage.remoteTabId);
-  await stopFixtureHttps();
   mark("document boundary complete");
 
   await browser.route(/^https?:\/\//u, route => {
