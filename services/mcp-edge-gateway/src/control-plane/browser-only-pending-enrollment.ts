@@ -208,14 +208,14 @@ export type BrowserOnlyInitialProofContext = Readonly<{
 /** Common recheck for proof and reservation transactions. The current canonical
  * owner and exact approved slot are required before loading public key material. */
 export async function readCurrentObservedBrowserOnlyEnrollment(
-  storage: AccountStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null,
+  storage: Pick<AccountStorage, "get">, policy: BrowserOnlyInitialEnrollmentPolicy | null,
 ): Promise<PendingBrowserOnlyEnrollment | null> {
   if (!isCurrentBrowserOnlyInitialEnrollmentPolicy(policy)) return null;
   try {
     const { slot } = policy;
     if (!(await matchesDurableBrowserOnlySlotAuthority(storage, slot))) return null;
     const credentialVersion = await readPinnedOwnerCredentialVersion(storage, slot.ownerUserId);
-    if (typeof credentialVersion !== "string" || (await new EdgeAccountStore(storage).getUser(slot.ownerUserId))?.id !== slot.ownerUserId) return null;
+    if (typeof credentialVersion !== "string" || (await EdgeAccountStore.readUser(storage, slot.ownerUserId))?.id !== slot.ownerUserId) return null;
     const raw = await storage.get<unknown>(pendingBrowserOnlyEnrollmentKey(slot.registrationId));
     if (raw === null || typeof raw !== "object" ||
         (raw as Partial<PendingBrowserOnlyEnrollment>).commitObservation?.credentialVersion !== credentialVersion) return null;

@@ -428,7 +428,11 @@ export class EdgeAccountStore {
   }
 
   async getUser(userId: string): Promise<AccountUser | null> {
-    const value = await this.storage.get<unknown>(userKey(userId));
+    return EdgeAccountStore.readUser(this.storage, userId);
+  }
+
+  static async readUser(storage: Pick<AccountStorage, "get">, userId: string): Promise<AccountUser | null> {
+    const value = await storage.get<unknown>(userKey(userId));
     return toAccountUser(value);
   }
 

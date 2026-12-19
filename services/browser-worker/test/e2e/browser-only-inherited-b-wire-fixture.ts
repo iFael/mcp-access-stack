@@ -159,9 +159,9 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
       if (site) throw new Error("Site opening already composed");
       site = { child, matched };
     },
-    openSite(socket: typeof edgeSocket | WebSocket, command: BrowserOnlyOpenCommand, signal: AbortSignal) {
+    openSite(socket: unknown, command: BrowserOnlyOpenCommand, signal: AbortSignal) {
       if (socket !== edgeSocket || signal.aborted || siteReply) return Promise.resolve(null);
-      return new Promise<(BrowserOnlyOpenAck & { socket: WebSocket }) | null>(resolve => {
+      return new Promise<(BrowserOnlyOpenAck & { socket: typeof edgeSocket }) | null>(resolve => {
         const abort = () => {
           send(peer, { type: "open-cancel", operationId: command.operationId });
           finish(null);
@@ -178,7 +178,7 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
         else if (!send(peer, { type: "open-site", command })) finish(null);
       });
     },
-    abandonOpen(socket: typeof edgeSocket | WebSocket, operationId: string) {
+    abandonOpen(socket: unknown, operationId: string) {
       if (socket === edgeSocket) send(peer, { type: "open-cancel", operationId });
     },
     frame(grant: BrowserOnlyInheritedGrant, requestId: string, signal: AbortSignal, stopViewer: () => void) {
