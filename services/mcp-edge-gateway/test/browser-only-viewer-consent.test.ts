@@ -388,8 +388,13 @@ it("routes the owner through the B dashboard and dedicated Viewer without anothe
   }));
   expect((await frameAt(path, adminCookie)).status).toBe(404);
   expect((await frameAt(path, "__Secure-mcpv3-viewer=legacy")).status).toBe(404);
+  const viewerForm = await viewer.handle(new Request(origin + path));
+  expect(viewerForm.headers.get("referrer-policy")).toBe("same-origin");
+  expect(viewerForm.headers.get("content-security-policy")).toContain("form-action 'self'");
+  expect((await viewer.handle(postForm(path, { owner_password: password }, undefined, "null"))).status).toBe(404);
   const viewerLogin = await viewer.handle(postForm(path, { owner_password: password }));
   expect(viewerLogin.status).toBe(303);
+  expect(viewerLogin.headers.get("referrer-policy")).toBe("no-referrer");
   const oldCookie = viewerLogin.headers.get("set-cookie")?.split(";")[0];
   if (!oldCookie) throw new Error("Expected a separate Viewer B session");
   const former = (await frameAt(path, oldCookie)).body?.getReader();

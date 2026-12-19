@@ -116,7 +116,10 @@ export class BrowserLiveViewer {
           // A private B page may have its own owner session; never fall back to A.
           if (!isFrame && !isControl && url.protocol === "https:" && url.pathname === pagePath && !url.search &&
               (request.method === "GET" || request.method === "POST") && this.dependencies.browserOnlyPage) {
-            return withPrivateHeaders(await this.dependencies.browserOnlyPage(request, scope));
+            const page = await this.dependencies.browserOnlyPage(request, scope);
+            const formPolicy = request.method === "GET" && page.status === 200 &&
+              page.headers.get("referrer-policy") === "same-origin" ? "same-origin" : "no-referrer";
+            return withPrivateHeaders(page, formPolicy);
           }
           const frame = this.dependencies.browserOnlyFrame;
           // Only the first frame on the existing GET route. No login, page,
@@ -508,10 +511,10 @@ function json(value: unknown, status: number): Response {
   );
 }
 
-function withPrivateHeaders(response: Response): Response {
+function withPrivateHeaders(response: Response, referrerPolicy: "no-referrer" | "same-origin" = "no-referrer"): Response {
   const headers = new Headers(response.headers);
   headers.set("cache-control", "no-store");
-  headers.set("referrer-policy", "no-referrer");
+  headers.set("referrer-policy", referrerPolicy);
   headers.set("x-content-type-options", "nosniff");
   return new Response(response.body, { status: response.status, headers });
 }

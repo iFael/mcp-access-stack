@@ -398,10 +398,12 @@ export class BrowserOnlyViewerConsentAuthority {
         if (!context || request.signal.aborted) return off();
         if (!context.session) {
           if (!sameViewerScope(context.selection, requested)) return off();
+          // For a native form POST, no-referrer also suppresses the Origin we
+          // require. Keep it for same-origin only, never send it off-origin.
           return new Response('<!doctype html><meta charset="utf-8"><title>Visualizador VM2</title>' +
             '<form method="post"><label>Senha da conta <input name="owner_password" type="password" ' +
             'autocomplete="current-password" maxlength="2048" required></label><button>Entrar</button></form>',
-          { headers: { ...AUTO_PAGE_HEADERS, "content-type": "text/html; charset=utf-8",
+          { headers: { ...AUTO_PAGE_HEADERS, "referrer-policy": "same-origin", "content-type": "text/html; charset=utf-8",
             "content-security-policy": "default-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'" } });
         }
         if (!sameViewerScope(context.selection, requested)) return new Response(null, { status: 303,
