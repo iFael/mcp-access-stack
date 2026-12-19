@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import {
@@ -54,7 +55,72 @@ function started(child) {
   });
 }
 
-test("the installed Linux Worker leaves B off and starts B only on an inherited opted-in channel", { timeout: 40_000 }, async t => {
+test("portable staged browser worker carries only its locked dependency closure without a browser", async t => {
+  const scratch = await mkdtemp(join(tmpdir(), "mcp-browser-only-portable-"));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const checkout = join(scratch, "checkout");
+  const release = join(scratch, "staged");
+  const moved = join(scratch, "relocated");
+  const sourceCommit = "a".repeat(40);
+  async function put(file, contents) {
+    const target = join(checkout, file);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, contents);
+  }
+  for (const [base, entry, name] of [
+    ["packages/mcp-core", "index.js", "@vs-code-gpt/shared"],
+    ["services/browser-worker", "server.js", "fixture-worker"],
+    ["services/browser-worker", "browser-only-inherited-server.js", "fixture-worker"],
+    ["services/mcp-gateway", "browser/browser-only-installed-worker.js", "fixture-gateway"],
+  ]) {
+    await put(base + "/package.json", JSON.stringify({ name, version: "1.2.3", main: "./dist/" + entry }));
+    await put(base + "/dist/" + entry, "module.exports = 1;");
+  }
+  const packages = {};
+  for (const [location, name, dependencies, code] of [
+    ["node_modules/zod", "zod", {}, "module.exports = 1;"],
+    ["node_modules/playwright", "playwright", { "playwright-core": "1.0.0" }, "module.exports = require('playwright-core');"],
+    ["node_modules/playwright/node_modules/playwright-core", "playwright-core", {}, "module.exports = 42;"],
+    ["node_modules/@modelcontextprotocol/sdk", "@modelcontextprotocol/sdk", {}, "module.exports = 1;"],
+    ["node_modules/unrelated", "unrelated", {}, "throw Error('out of closure');"],
+  ]) {
+    packages[location] = { version: "1.0.0", dependencies,
+      integrity: "sha512-" + createHash("sha512").update(location).digest("base64") };
+    await put(location + "/package.json", JSON.stringify({ name, version: "1.0.0", dependencies }));
+    await put(location + "/index.js", code);
+  }
+  await put("node_modules/playwright/node_modules/playwright-core/.local-browsers/chromium-test/chrome", "not an artifact file");
+  const lock = JSON.stringify({ lockfileVersion: 3, packages });
+  await put("package-lock.json", lock);
+  const lockSha256 = createHash("sha256").update(lock).digest("hex");
+  const expected = { sourceCommit, workerVersion: "1.2.3", lockSha256 };
+
+  await stageBrowserOnlyWorkerArtifact(checkout, release, { includeGateway: true, sourceCommit });
+  await rename(release, moved);
+  await rm(checkout, { recursive: true });
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), true);
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, { ...expected, lockSha256: "f".repeat(64) }), false);
+  const local = createRequire(pathToFileURL(join(moved, "services/browser-worker/dist/server.js")));
+  assert.equal(local("playwright"), 42);
+  assert.equal(local("@vs-code-gpt/shared"), 1);
+  assert.equal((await lstat(join(moved, "node_modules/playwright"))).isSymbolicLink(), false);
+  await assert.rejects(lstat(join(moved, "node_modules/unrelated")), { code: "ENOENT" });
+  const core = join(moved, "node_modules/playwright/node_modules/playwright-core");
+  await assert.rejects(lstat(join(core, ".local-browsers")), { code: "ENOENT" });
+  const unexpected = join(moved, "unexpected.txt");
+  await writeFile(unexpected, "unmanifested");
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false);
+  await rm(unexpected);
+  await symlink(join(scratch, "missing-target"), unexpected);
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false);
+  await rm(unexpected);
+  await writeFile(join(core, "index.js"), "module.exports = 43;");
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false);
+});
+
+// This path now copies and hashes the locked dependencies as well as the
+// compiled code. Keep the process/startup timers below at their old limits.
+test("the installed Linux Worker leaves B off and starts B only on an inherited opted-in channel", { timeout: 75_000 }, async t => {
   assert.equal(process.platform, "linux");
   assert.ok(Number(process.versions.node.split(".")[0]) >= 26);
   const stage = await mkdtemp(join(tmpdir(), "mcp-linux-worker-artifact-"));
@@ -69,13 +135,16 @@ test("the installed Linux Worker leaves B off and starts B only on an inherited 
     assert.equal(sourceCommit, expectedSource, "Fixture checkout does not match the exact CI source");
   }
   const workerPackage = JSON.parse(await readFile(join(root, worker, "package.json"), "utf8"));
+  const stagedAt = performance.now();
   await stageBrowserOnlyWorkerArtifact(root, release, { includeGateway: true, sourceCommit });
+  t.diagnostic("Versioned portable fixture staged in " + Math.round(performance.now() - stagedAt) + " ms");
   const manifestPath = join(release, browserOnlyFixtureManifestName);
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   assert.equal(manifest.kind, "browser-only-worker-ci-fixture");
   assert.equal(manifest.sourceCommit, sourceCommit);
   assert.equal(manifest.workerVersion, workerPackage.version);
-  const expected = { sourceCommit, workerVersion: workerPackage.version };
+  const lockSha256 = createHash("sha256").update(await readFile(join(root, "package-lock.json"))).digest("hex");
+  const expected = { sourceCommit, workerVersion: workerPackage.version, lockSha256 };
   const wrongCommit = (sourceCommit[0] === "0" ? "1" : "0") + sourceCommit.slice(1);
   assert.equal(await verifyBrowserOnlyWorkerFixture(release, { ...expected, sourceCommit: wrongCommit }), false);
 
@@ -93,7 +162,9 @@ test("the installed Linux Worker leaves B off and starts B only on an inherited 
   try {
     assert.equal(await verifyBrowserOnlyWorkerFixture(release, expected), false, "changed entrypoint must deny");
   } finally { await writeFile(entry, original); }
+  const verificationAt = performance.now();
   assert.equal(await verifyBrowserOnlyWorkerFixture(release, expected), true);
+  t.diagnostic("Versioned portable fixture verified in " + Math.round(performance.now() - verificationAt) + " ms");
   const token = randomBytes(32).toString("base64url");
   const environment = async name => ({
     PATH: process.env.PATH,
