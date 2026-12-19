@@ -515,10 +515,15 @@ jobs:
       - name: Install locked test dependencies
         run: npm ci
 
-      - name: Download the locked Chromium without host changes
+      - name: Build the same shared and Worker dist used by the Linux artifact
+        run: npm run build --workspace @vs-code-gpt/shared && npm run build --workspace @vs-code-gpt/browser-worker
+
+      - name: Download the locked full Chromium into the installed package
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: "0"
         run: npm exec --no -- playwright install chromium
 
-      - name: Require the sandboxed native Chromium tab group case
+      - name: Require the staged dist sandboxed native Chromium tab group case
         shell: bash
         env:
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}

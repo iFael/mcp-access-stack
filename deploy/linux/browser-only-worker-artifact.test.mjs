@@ -2,29 +2,18 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { cp, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
+import { stageBrowserOnlyWorkerArtifact } from "./stage-browser-only-worker-artifact.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const mode = "--browser-only-inherited";
 const frameType = "application/vnd.mcp.browser-frame-request-v1+json";
 
-async function copyBuiltPackage(release, relative) {
-  const source = join(root, relative);
-  const staged = join(release, relative);
-  await mkdir(staged, { recursive: true });
-  await cp(join(source, "package.json"), join(staged, "package.json"));
-  await cp(join(source, "dist"), join(staged, "dist"), { recursive: true });
-}
-async function linkDependency(release, dependency, source) {
-  const destination = join(release, "node_modules", dependency);
-  await mkdir(dirname(destination), { recursive: true });
-  await symlink(source, destination, "dir");
-}
 async function loopbackPort() {
   const socket = createServer();
   socket.listen(0, "127.0.0.1");
@@ -71,16 +60,7 @@ test("the installed Linux Worker leaves B off and starts B only on an inherited 
   const release = join(stage, "release");
   const worker = "services/browser-worker";
   const gateway = "services/mcp-gateway";
-  const shared = "packages/mcp-core";
-  await copyBuiltPackage(release, worker);
-  await copyBuiltPackage(release, gateway);
-  await copyBuiltPackage(release, shared);
-  await linkDependency(release, "@vs-code-gpt/shared", join(release, shared));
-  // Third-party dependencies come from the official lockfile install. Do not
-  // give the staged entrypoint access to workspace sources or a TS loader.
-  for (const dep of ["zod", "playwright", "@modelcontextprotocol/sdk"]) {
-    await linkDependency(release, dep, join(root, "node_modules", dep));
-  }
+  await stageBrowserOnlyWorkerArtifact(root, release, { includeGateway: true });
   const entry = join(release, worker, "dist", "server.js");
   const token = randomBytes(32).toString("base64url");
   const environment = async name => ({
