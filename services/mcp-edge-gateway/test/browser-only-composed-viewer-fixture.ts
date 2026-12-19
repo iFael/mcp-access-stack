@@ -1,5 +1,3 @@
-/// <reference types="@cloudflare/workers-types" />
-
 import { SignJWT } from "edge-browser-jose";
 import { EdgeAccountStore, pendingBrowserOnlyEnrollmentKey, type AccountStorage } from "../src/control-plane/account-store.js";
 import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
@@ -105,12 +103,14 @@ export async function prepareComposedViewerEdge(origin: string, password: string
   const f = await initialV2Exchange(origin, password, now, pair.privateKey, publicKey, fingerprint);
   let attachment: unknown = null;
   let closed = false;
-  const socket = {
+  const fixtureSocket = {
     get readyState() { return closed ? 3 : 1; },
-    serializeAttachment(value: unknown) { attachment = value; },
-    deserializeAttachment() { return attachment; },
     close() { closed = true; },
   } as unknown as WebSocket;
+  const socket = Object.assign(fixtureSocket, {
+    serializeAttachment(value: unknown) { attachment = value; },
+    deserializeAttachment() { return attachment; },
+  });
   const proof = await f.sign();
   const lane = new BrowserOnlyConnectorLane(f.storage, f.config, {
     readProof: () => ({ attemptId: f.initial.attemptId, proof }),
