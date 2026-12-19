@@ -4,6 +4,7 @@ type DecodedFrame = Readonly<{
 
 type FirstFramePorts<Frame extends DecodedFrame> = Readonly<{
   revoked: AbortSignal;
+  continuous?: true;
   fetchFrame(signal: AbortSignal): Promise<Uint8Array | null>;
   decodeJpeg(jpeg: Uint8Array, signal: AbortSignal): Promise<Frame>;
   paint(frame: Frame): true;
@@ -13,7 +14,7 @@ type FirstFramePorts<Frame extends DecodedFrame> = Readonly<{
 const MAX_FIRST_FRAME_BYTES = 384 * 1024;
 
 /**
- * One-shot first-frame guard for trusted browser-only (B) adapters.
+ * Serial first/optional-next-frame guard for trusted browser-only (B) adapters.
  * The adapters own transport and the surface; this guard only observes local
  * revocation and bounds the bytes passed to the decoder, not transport reads.
  * Paint is synchronous and must not retain the decoded frame.
@@ -25,6 +26,7 @@ export function createBrowserOnlyViewerRenderer<Frame extends DecodedFrame>(
   const abort = new AbortController();
   let generation = 0;
   let started = false;
+  let busy = false;
 
   const current = (run: number) =>
     run === generation && !revoked.aborted && !abort.signal.aborted;
@@ -47,10 +49,11 @@ export function createBrowserOnlyViewerRenderer<Frame extends DecodedFrame>(
     revoked.addEventListener("abort", invalidate, { once: true });
   }
 
-  async function paintFirstFrame(): Promise<boolean> {
+  async function paintFrame(next: boolean): Promise<boolean> {
     const run = generation;
-    if (started || !current(run)) return false;
+    if (busy || !current(run) || (next ? ports.continuous !== true || !started : started)) return false;
     started = true;
+    busy = true;
 
     let frame: Frame | undefined;
     try {
@@ -72,6 +75,7 @@ export function createBrowserOnlyViewerRenderer<Frame extends DecodedFrame>(
       invalidate();
       return false;
     } finally {
+      busy = false;
       try {
         frame?.close();
       } catch {
@@ -80,5 +84,9 @@ export function createBrowserOnlyViewerRenderer<Frame extends DecodedFrame>(
     }
   }
 
-  return Object.freeze({ paintFirstFrame, invalidate });
+  return Object.freeze({
+    paintFirstFrame: () => paintFrame(false),
+    paintNextFrame: () => paintFrame(true),
+    invalidate,
+  });
 }

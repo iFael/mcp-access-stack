@@ -116,49 +116,65 @@ export function createBrowserOnlyViewerClient<Frame extends { close(): void }>(
   });
 }
 
-/** Reads one record independent of Fetch chunk boundaries. The current caller
- * requests only the first frame; it does not accept subsequent records yet. */
-async function readWireFirstRecord(
+/** Arbitrary transport splits are valid, including two coalesced records.
+ * Keep at most one record and one bounded unread tail; never queue frames. */
+function wireRecordReader(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   current: () => boolean,
-): Promise<Uint8Array | null> {
-  const prefix = new Uint8Array(BROWSER_ONLY_VIEWER_RECORD_PREFIX_BYTES);
-  let prefixBytes = 0;
-  let jpeg: Uint8Array | undefined;
-  let filled = 0;
-  while (current()) {
-    const next = await reader.read();
-    if (!current() || next.done || next.value.byteLength === 0) return null;
-    let offset = 0;
-    if (!jpeg) {
-      const count = Math.min(prefix.byteLength - prefixBytes, next.value.byteLength);
-      prefix.set(next.value.subarray(0, count), prefixBytes);
-      prefixBytes += count;
-      if (prefixBytes < prefix.byteLength) continue;
-      const size = new DataView(prefix.buffer).getUint32(0);
-      if (size < 4 || size > MAX_FRAME_BYTES) return null;
-      jpeg = new Uint8Array(size);
-      offset = count;
+  continuous: boolean,
+) {
+  let carry: Uint8Array | undefined;
+  return async (): Promise<Uint8Array | null> => {
+    const prefix = new Uint8Array(BROWSER_ONLY_VIEWER_RECORD_PREFIX_BYTES);
+    let prefixBytes = 0;
+    let jpeg: Uint8Array | undefined;
+    let filled = 0;
+    while (current()) {
+      let bytes = carry;
+      carry = undefined;
+      if (!bytes) {
+        const next = await reader.read();
+        if (!current() || next.done || next.value.byteLength === 0) return null;
+        bytes = next.value;
+      }
+      let offset = 0;
+      if (!jpeg) {
+        const count = Math.min(prefix.byteLength - prefixBytes, bytes.byteLength);
+        prefix.set(bytes.subarray(0, count), prefixBytes);
+        prefixBytes += count;
+        if (prefixBytes < prefix.byteLength) continue;
+        const size = new DataView(prefix.buffer).getUint32(0);
+        if (size < 4 || size > MAX_FRAME_BYTES) return null;
+        jpeg = new Uint8Array(size);
+        offset = count;
+      }
+      const count = Math.min(bytes.byteLength - offset, jpeg.byteLength - filled);
+      jpeg.set(bytes.subarray(offset, offset + count), filled);
+      filled += count;
+      if (filled === jpeg.byteLength) {
+        const remaining = bytes.byteLength - offset - count;
+        if (remaining) {
+          if (!continuous || remaining > MAX_FRAME_BYTES + prefix.byteLength) return null;
+          carry = Uint8Array.from(bytes.subarray(offset + count));
+        }
+        return jpeg[0] === 0xff && jpeg[1] === 0xd8 &&
+          jpeg[filled - 2] === 0xff && jpeg[filled - 1] === 0xd9 ? jpeg : null;
+      }
     }
-    const size = next.value.byteLength - offset;
-    if (size > jpeg.byteLength - filled) return null;
-    jpeg.set(next.value.subarray(offset), filled);
-    filled += size;
-    if (filled === jpeg.byteLength) {
-      return jpeg[0] === 0xff && jpeg[1] === 0xd8 &&
-        jpeg[filled - 2] === 0xff && jpeg[filled - 1] === 0xd9 ? jpeg : null;
-    }
-  }
-  return null;
+    return null;
+  };
 }
 
-/** First-frame wire client. The revocation observed here comes from the
+/** One wire response. The revocation observed here comes from the
  * authenticated response, timeout, or local page lifecycle (never URL data). */
 export function createBrowserOnlyViewerWireClient<Frame extends { close(): void }>(
-  ports: ClientPorts<Frame>,
+  ports: ClientPorts<Frame> & Readonly<{ continuous?: true }>,
 ) {
   const { binding, expectedOrigin, revoked, fetchFrameResponse, decodeJpeg, paint, clear } = ports;
   const requested = frameUrl(expectedOrigin, binding);
+  const continuous = ports.continuous === true;
+  let openAttempted = false;
+  let readRecord: (() => Promise<Uint8Array | null>) | undefined;
   const terminal = new AbortController();
   const lifetime = AbortSignal.any([revoked, terminal.signal]);
   let start = 0;
@@ -172,7 +188,8 @@ export function createBrowserOnlyViewerWireClient<Frame extends { close(): void 
     return false;
   }
 
-  return createBrowserOnlyViewerRenderer({
+  const renderer = createBrowserOnlyViewerRenderer({
+    ...(continuous ? { continuous: true } as const : {}),
     revoked: lifetime,
     clear,
     decodeJpeg,
@@ -182,12 +199,16 @@ export function createBrowserOnlyViewerWireClient<Frame extends { close(): void 
     },
     async fetchFrame(signal) {
       if (!requested || signal.aborted) return null;
+      if (readRecord) return readRecord();
+      if (openAttempted) return null;
+      openAttempted = true;
       start = performance.now();
       deadline = start + BROWSER_ONLY_VIEWER_WIRE_MAX_MS;
       let timeout = setTimeout(invalidate, BROWSER_ONLY_VIEWER_WIRE_MAX_MS);
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       const dispose = () => {
         clearTimeout(timeout);
+        readRecord = undefined;
         if (reader) {
           void reader.cancel().catch(() => {});
           reader.releaseLock();
@@ -220,12 +241,29 @@ export function createBrowserOnlyViewerWireClient<Frame extends { close(): void 
       timeout = setTimeout(invalidate, Math.max(0, deadline - performance.now()));
       const wire = body.getReader();
       reader = wire;
-      const jpeg = await readWireFirstRecord(wire, current);
+      readRecord = wireRecordReader(wire, current, continuous);
+      if (continuous) {
+        // EOF/error can arrive while decode yields. Revoke on observation even
+        // when no subsequent frame is being painted yet.
+        void wire.closed.then(invalidate, invalidate);
+      }
+      const jpeg = await readRecord();
       if (!jpeg || !current()) return null;
-      // Observe EOF/errors and reject extra bytes in this first-frame slice.
-      // Start watching before the renderer can start asynchronous decoding.
-      void wire.read().then(invalidate, invalidate);
+      if (!continuous) void wire.read().then(invalidate, invalidate);
       return jpeg;
+    },
+  });
+
+  return Object.freeze({
+    invalidate: renderer.invalidate,
+    async paintFirstFrame() {
+      const first = await renderer.paintFirstFrame();
+      if (first && continuous) {
+        void (async () => {
+          while (current() && await renderer.paintNextFrame()) { /* No queue, no retry. */ }
+        })();
+      }
+      return first;
     },
   });
 }
