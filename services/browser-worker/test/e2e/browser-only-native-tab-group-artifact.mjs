@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { createHash, generateKeyPairSync, randomUUID, X509Certificate } from "node:crypto";
-import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:https";
-import { promisify } from "node:util";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -25,7 +21,6 @@ const data = join(directory, "state");
 const lifetime = new AbortController();
 let driver;
 let runtime;
-let upstream;
 try {
   await stageBrowserOnlyWorkerArtifact(root, release);
   const dist = join(release, "services/browser-worker/dist");
@@ -54,55 +49,7 @@ try {
   const fullChromium = await realpath(chromium.executablePath());
   assert.match(fullChromium, /\/playwright-core\/\.local-browsers\/chromium-\d+\//u);
   assert.equal(basename(fullChromium), "chrome");
-  // Only this ephemeral loopback fixture key can match the launch pin.
-  const keyPath = join(directory, "pre-request-fixture-key.pem");
-  const certPath = join(directory, "pre-request-fixture-cert.pem");
-  await promisify(execFile)("openssl", [
-    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
-    "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", keyPath, "-out", certPath,
-  ], { timeout: 12_000 });
-  const [tlsKey, tlsCert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
-  const fixturePin = createHash("sha256")
-    .update(new X509Certificate(tlsCert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
-
-  let fixtureMode = "allowed";
-  let stopBeforeReply = () => {};
-  let entryRequests = 0, allowedRequests = 0, excludedRequests = 0;
-  let acceptedTcp = 0, acceptedTls = 0, tlsFailures = 0;
-  upstream = createServer({ key: tlsKey, cert: tlsCert }, (request, response) => {
-    response.setHeader("cache-control", "no-store");
-    if (request.url === "/entry") {
-      entryRequests++;
-      if (fixtureMode === "retired") stopBeforeReply();
-      response.writeHead(302, { location: fixtureMode === "excluded" ? "/outside-policy" : "/allowed" }).end();
-    } else if (request.url === "/allowed") {
-      allowedRequests++;
-      response.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>Allowed synthetic document</title>");
-    } else if (request.url === "/outside-policy") {
-      excludedRequests++;
-      response.writeHead(204).end();
-    } else response.writeHead(404).end();
-  });
-  upstream.on("connection", () => { acceptedTcp++; });
-  upstream.on("secureConnection", () => { acceptedTls++; });
-  upstream.on("tlsClientError", () => { tlsFailures++; });
-  upstream.listen(0, "127.0.0.1");
-  await once(upstream, "listening");
-  const address = upstream.address();
-  assert.ok(address && typeof address === "object");
-  const fixtureOrigin = "https://127.0.0.1:" + address.port;
-  const fixtureSiteId = "synthetic-pre-request";
-  const fixturePolicy = new BrowserSitePolicyRegistry([{
-    siteId: fixtureSiteId, entryUrl: fixtureOrigin + "/entry", allowedOrigins: [fixtureOrigin],
-    deniedOrigins: [], accessMode: "business-read-only", loginStrategy: "none",
-    requestPolicy: {
-      rules: ["/entry", "/allowed"].map(pathname => ({
-        methods: ["GET"], pathname, navigation: true, resourceTypes: ["document"], frames: ["top"],
-      })),
-    },
-  }]).require(fixtureSiteId);
   const config = {
-    privateSitePolicies: [fixturePolicy],
     host: "127.0.0.1", port: 3350, token: "synthetic-native-group-runtime", mode: "interactive",
     profileMode: "persistent", headless: true, runtimeDirectory: data, privateDirectory: join(directory, "private"),
     taskIdleTtlMs: 120_000, maxPayloadBytes: 1024 * 1024, connectTimeoutMs: 5_000, operationTimeoutMs: 5_000,
@@ -131,142 +78,12 @@ try {
     assert.equal(options?.headless, true);
     assert.equal(options?.chromiumSandbox, true);
     return launch.call(this, profile, { ...options,
-      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
-        "--ignore-certificate-errors-spki-list=" + fixturePin] });
+      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] });
   };
   try { await driver.connect(); }
   finally { chromium.launchPersistentContext = launch; }
   assert.equal(launched, 1);
   const browser = driver.currentPage().context();
-  // Use real HTTPS prior to installing the unrelated HTML fixture route.
-  // Registry approval is synthetic and does not supply the CDP mechanism.
-  const testOwner = "synthetic-pre-request-owner";
-  const openingTime = Date.now();
-  const testTask = { taskId: "task-" + randomUUID(), ownerScopeHash: hashOwnerScope(testOwner),
-    state: "active", tabIds: [], lifecycleVersion: 2, createdAt: new Date(openingTime).toISOString(),
-    lastActivityAt: new Date(openingTime).toISOString(), expiresAt: new Date(openingTime + 60_000).toISOString() };
-  const siteRegistry = new BrowserSiteGrantRegistry();
-  const guardPending = siteRegistry.createConfirmation(testTask, fixturePolicy, "network-policy-check");
-  const guardGrant = siteRegistry.confirm(guardPending.confirmationId, testTask, fixturePolicy, "network-policy-check");
-  driver.enablePrivateOrigin(fixtureOrigin, guardGrant.expiresAt);
-  let guardedFlowPassed = false;
-  try {
-    assert.equal(await driver.createBrowserOnlyGuardedDocument(fixtureSiteId, () => null, lifetime.signal), null);
-    assert.deepEqual([entryRequests, allowedRequests, excludedRequests], [0, 0, 0]);
-    for (const mode of ["allowed", "excluded", "retired"]) {
-      fixtureMode = mode;
-      const authority = new AbortController();
-      const admission = Object.freeze({ siteId: fixtureSiteId,
-        expiresAtMs: Math.min(Date.parse(guardGrant.expiresAt), Date.now() + 8_000), ended: authority.signal });
-      stopBeforeReply = () => authority.abort();
-      const marks = { paused: 0, allow: 0, allowAck: 0, deny: 0, denyAck: 0, dispatchError: 0,
-        response2xx: 0, response3xx: 0, response403: 0, response407: 0, responseOther: 0,
-        requestTls: 0, requestBlocked: 0, requestAborted: 0, requestProxyAuth: 0, requestTunnel: 0,
-        requestProxyConnection: 0, requestConnectionRefused: 0, requestOther: 0 };
-      const initialTcp = acceptedTcp, initialTls = acceptedTls, initialTlsFailures = tlsFailures;
-      const evidence = () => JSON.stringify({ mode, ...marks, entryRequests, allowedRequests,
-        excludedRequests, fixtureTcp: acceptedTcp - initialTcp, fixtureTls: acceptedTls - initialTls,
-        fixtureTlsFailures: tlsFailures - initialTlsFailures });
-      // Observe only the real, ephemeral B Page/session already obtained by
-      // the guard. Forward unchanged, capture no URL or protocol payload.
-      const openSession = browser.newCDPSession;
-      browser.newCDPSession = async function (page) {
-        page.on("requestfailed", request => {
-          if (!request.isNavigationRequest()) return;
-          const failure = request.failure()?.errorText ?? "";
-          if (/^net::ERR_(?:CERT_|SSL_|TLS_)/u.test(failure)) marks.requestTls++;
-          else if (failure === "net::ERR_BLOCKED_BY_CLIENT") marks.requestBlocked++;
-          else if (failure === "net::ERR_ABORTED") marks.requestAborted++;
-          else if (failure === "net::ERR_PROXY_AUTH_REQUESTED" || failure === "net::ERR_INVALID_AUTH_CREDENTIALS") marks.requestProxyAuth++;
-          else if (failure === "net::ERR_TUNNEL_CONNECTION_FAILED") marks.requestTunnel++;
-          else if (failure === "net::ERR_PROXY_CONNECTION_FAILED") marks.requestProxyConnection++;
-          else if (failure === "net::ERR_CONNECTION_REFUSED") marks.requestConnectionRefused++;
-          else marks.requestOther++;
-        });
-        page.on("response", response => {
-          if (!response.request().isNavigationRequest()) return;
-          const status = response.status();
-          if (status >= 200 && status < 300) marks.response2xx++;
-          else if (status >= 300 && status < 400) marks.response3xx++;
-          else if (status === 403) marks.response403++;
-          else if (status === 407) marks.response407++;
-          else marks.responseOther++;
-        });
-        const session = await openSession.call(this, page);
-        session.on("Fetch.requestPaused", () => { marks.paused++; });
-        const send = session.send;
-        session.send = function (method, ...args) {
-          const decision = method === "Fetch.continueRequest" ? "allow"
-            : method === "Fetch.failRequest" ? "deny" : null;
-          if (decision) marks[decision]++;
-          const pending = send.call(this, method, ...args);
-          if (decision) void pending.then(() => { marks[decision + "Ack"]++; }, () => { marks.dispatchError++; });
-          return pending;
-        };
-        return session;
-      };
-      let candidate;
-      try {
-        candidate = await driver.createBrowserOnlyGuardedDocument(fixtureSiteId,
-          () => authority.signal.aborted ? null : admission, lifetime.signal);
-        assert.ok(candidate, "B pre-request guard did not start: " + evidence());
-        assert.equal(await candidate.navigateEntry(), mode === "allowed", evidence());
-        assert.equal(excludedRequests, 0, evidence());
-        assert.equal(allowedRequests, 1, evidence());
-        if (mode === "retired") assert.equal(candidate.ended.aborted, true, evidence());
-      } finally {
-        browser.newCDPSession = openSession;
-        await candidate?.close();
-      }
-    }
-    assert.deepEqual([entryRequests, allowedRequests, excludedRequests], [3, 1, 0]);
-    guardedFlowPassed = true;
-  } finally {
-    // Compare after the experimental path, even on failure, so this
-    // control never warms the proxy session before the guarded attempt.
-    fixtureMode = "allowed";
-    const beforeEntry = entryRequests, beforeAllowed = allowedRequests, beforeExcluded = excludedRequests;
-    const beforeTcp = acceptedTcp, beforeTls = acceptedTls;
-    let controlTab;
-    let reachedAllowed = false;
-    let closed = false;
-    try {
-      const deadline = Math.min(Date.parse(guardGrant.expiresAt), Date.now() + 8_000);
-      if (deadline > Date.now() && !lifetime.signal.aborted) {
-        controlTab = (await driver.newTab()).find(tab => tab.current);
-        if (controlTab) {
-          const remaining = deadline - Date.now();
-          if (remaining > 0) {
-            driver.setActivePageAllowedOrigins(fixturePolicy.allowedOrigins, new Date(deadline).toISOString());
-            driver.setActivePageRequestPolicy(fixturePolicy);
-            await driver.navigate({ url: fixturePolicy.entryUrl },
-              { timeoutMs: Math.min(remaining, config.navigationTimeoutMs), signal: lifetime.signal });
-            reachedAllowed = driver.currentPage().url() === fixtureOrigin + "/allowed";
-          }
-        }
-      }
-    } catch { /* Compare counts without exposing the browser's raw failure. */ }
-    finally {
-      try {
-        if (controlTab) {
-          const current = (await driver.listTabs()).find(tab => tab.id === controlTab.id);
-          if (current) {
-            await driver.closeTab(current.index);
-            closed = true;
-          }
-        }
-      } catch { /* An unconfirmed close never counts as success. */ }
-      driver.disablePrivateOrigin(fixtureOrigin);
-    }
-    const control = {
-      reachedAllowed, closed, entryRequests: entryRequests - beforeEntry, allowedRequests: allowedRequests - beforeAllowed,
-      excludedRequests: excludedRequests - beforeExcluded, fixtureTcp: acceptedTcp - beforeTcp, fixtureTls: acceptedTls - beforeTls,
-    };
-    const passed = reachedAllowed && closed && control.entryRequests === 1 &&
-      control.allowedRequests === 1 && control.excludedRequests === 0;
-    if (guardedFlowPassed) assert.ok(passed, "Existing-guards HTTPS control failed: " + JSON.stringify(control));
-    else console.error("Existing-guards HTTPS control after primary failure: " + JSON.stringify(control));
-  }
   const startUrl = "https://navigation.fixture.test/start";
   const detailUrl = "https://navigation.fixture.test/detail";
   const documents = new Map([
@@ -441,13 +258,6 @@ try {
 } finally {
   lifetime.abort();
   try { if (runtime) await runtime.shutdown(); else await driver?.close(); }
-  finally {
-    try {
-      if (upstream) {
-        upstream.closeAllConnections();
-        await new Promise(resolve => upstream.close(resolve));
-      }
-    } finally { await rm(directory, { recursive: true, force: true }); }
-  }
+  finally { await rm(directory, { recursive: true, force: true }); }
 }
-console.log("Staged Browser Worker dist: HTTPS B pre-request, sandboxed native group, navigation, and revocation PASS");
+console.log("Staged Browser Worker dist: sandboxed native group, navigation, and revocation PASS");

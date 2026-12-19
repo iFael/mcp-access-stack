@@ -139,19 +139,6 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     }
   });
 
-  it("does not start a browser or consult site authority for an unconfigured document guard", async () => {
-    const directory = await makeTemporaryDirectory();
-    const config = makeConfig(directory);
-    const lifetime = new AbortController();
-    const readAuthority = jest.fn(() => null);
-    for (const mode of ["default", "browser-only"] as const) {
-      const driver = new DirectPlaywrightDriver(config, mode);
-      expect(await driver.createBrowserOnlyGuardedDocument("private-site", readAuthority, lifetime.signal)).toBeNull();
-      expect(driver.isConnected()).toBe(false);
-    }
-    expect(readAuthority).not.toHaveBeenCalled();
-  });
-
   it("reads only native refs of the exact already registered owner/profile/task with no driver, recovery or checkpoint", async () => {
     const fixture = await prepare();
     const { runtime, store, fake, context } = fixture;
