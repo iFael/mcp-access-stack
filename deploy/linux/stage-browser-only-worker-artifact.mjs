@@ -20,6 +20,7 @@ const gatewayRuntimeFiles = [
   "dist/browser/browser-only-inherited-worker-frame-source.js",
   "dist/browser/browser-only-worker-frame-client.js",
   "dist/edge/browser-only-inherited-peer.js",
+  "dist/edge/browser-only-tabs-driver.js",
   "dist/edge/browser-only-wss-transport.js",
   "dist/edge/browser-only-bootstrap.js",
   "dist/edge/browser-only-initial-proof-signer.js",

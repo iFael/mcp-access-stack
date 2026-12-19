@@ -7,7 +7,7 @@ import {
 import { prepareBrowserOnlyChallengeRequest, type BrowserOnlySignerBinding } from "./edge/browser-only-initial-proof-signer.js";
 import { connectBrowserOnlyVm2Wss, type BrowserOnlyEarlyMessageDrain } from "./edge/browser-only-wss-transport.js";
 import {
-  serveBrowserOnlyInheritedPeer, type BrowserOnlyInheritedPeerContext,
+  serveBrowserOnlyInheritedPeer, type BrowserOnlyInheritedPeerContext, type BrowserOnlyPassiveTabsRead,
 } from "./edge/browser-only-inherited-peer.js";
 
 type InstalledWorker = NonNullable<Awaited<ReturnType<typeof launchBrowserOnlyInstalledWorker>>>;
@@ -24,6 +24,10 @@ type Composition = Readonly<{
   // A transport handshake can neither construct them nor admit a site.
   openInstalledWorker(scope: BrowserOnlyInheritedPeerContext["binding"], signal: AbortSignal): Promise<InstalledWorker | null>;
   site: BrowserOnlyInheritedPeerContext["site"];
+  passiveTabs?: Readonly<{
+    authorizeTabs: NonNullable<BrowserOnlyInheritedPeerContext["authorizeTabs"]>;
+    mount(read: BrowserOnlyPassiveTabsRead): () => void;
+  }>;
 }>;
 type Connect = (enrollment: Enrollment, signal: AbortSignal) => Promise<Readonly<{
   socket: WebSocket; drainEarly: BrowserOnlyEarlyMessageDrain;
@@ -49,10 +53,11 @@ export async function runBrowserOnlyVm2Service(input?: Composition, connect: Con
   let worker: InstalledWorker | null = null;
   let socket: WebSocket | null = null;
   let retirePeer: (() => void) | null = null;
+  let unmountPassiveTabs: (() => void) | undefined;
   let result: Result = "blocked";
   const retire = () => stop.abort();
   try {
-    const { enrollment: provisioned, lifetime, site } = input;
+    const { enrollment: provisioned, lifetime, site, passiveTabs } = input;
     const binding = Object.freeze({ ...provisioned.binding });
     const protectedIngress = Object.freeze({ ...provisioned.protectedIngress });
     const { key } = provisioned;
@@ -67,7 +72,8 @@ export async function runBrowserOnlyVm2Service(input?: Composition, connect: Con
         !prepareBrowserOnlyChallengeRequest(binding, "bcr_" + randomUUID(), Date.now()) ||
         typeof input.openInstalledWorker !== "function" ||
         typeof site.authorizeOpen !== "function" || typeof site.open !== "function" ||
-        typeof site.cancel !== "function" || typeof site.authorizeFrame !== "function") return "blocked";
+        typeof site.cancel !== "function" || typeof site.authorizeFrame !== "function" ||
+        (passiveTabs && (typeof passiveTabs.authorizeTabs !== "function" || typeof passiveTabs.mount !== "function"))) return "blocked";
     // Static enrollment pins never replace the site's live admission or the
     // exact operation/connection checks performed by the B peer.
     const enrollmentDelay = binding.grantExpiresAtMs - Date.now();
@@ -95,9 +101,13 @@ export async function runBrowserOnlyVm2Service(input?: Composition, connect: Con
       authorizeFrame: (grant, opened) => Date.now() < binding.grantExpiresAtMs &&
         site.authorizeFrame(grant, opened) === true,
     };
-    retirePeer = serveBrowserOnlyInheritedPeer(socket, { binding: scope, lifetime: peerLifetime, worker, site: scopedSite },
-      connected.drainEarly);
-    if (!retirePeer) return "blocked";
+    const peer = serveBrowserOnlyInheritedPeer(socket, {
+      binding: scope, lifetime: peerLifetime, worker, site: scopedSite,
+      ...(passiveTabs ? { authorizeTabs: passiveTabs.authorizeTabs } : {}),
+    }, connected.drainEarly);
+    if (!peer) return "blocked";
+    retirePeer = peer;
+    if (passiveTabs) unmountPassiveTabs = passiveTabs.mount(peer.listTabs);
     await new Promise<void>(resolve => {
       peerLifetime.addEventListener("abort", () => resolve(), { once: true });
       if (peerLifetime.aborted) resolve();
@@ -109,6 +119,7 @@ export async function runBrowserOnlyVm2Service(input?: Composition, connect: Con
   } finally {
     retire();
     try { retirePeer?.(); } catch { result = "blocked"; }
+    try { unmountPassiveTabs?.(); } catch { result = "blocked"; }
     if (socket) {
       try { socket.terminate(); } catch { result = "blocked"; }
       socket.off("close", retire);

@@ -85,6 +85,7 @@ test("portable staged browser worker carries only its locked dependency closure 
       "browser/browser-only-inherited-worker-frame-source.js",
       "browser/browser-only-worker-frame-client.js",
       "edge/browser-only-inherited-peer.js",
+      "edge/browser-only-tabs-driver.js",
       "edge/browser-only-wss-transport.js",
       "edge/browser-only-bootstrap.js",
       "edge/browser-only-initial-proof-signer.js",

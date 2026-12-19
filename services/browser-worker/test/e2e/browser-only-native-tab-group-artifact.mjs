@@ -326,6 +326,10 @@ try {
           assert.deepEqual(counted, { entry: 1, allowed: 1, excluded: 0, blockedHop: 0 });
           assert.ok([...before].every(tab => !tab.isClosed()));
           if (!remote || !current() || signal.aborted) return null;
+          // Passive listing and viewer must stay pinned to the group even
+          // with the independent extension control document now in focus.
+          await within("focus neighboring native Page", control.bringToFront());
+          if (!current() || signal.aborted) return null;
           complete = true;
           return { remote, close: done };
         } catch (error) {

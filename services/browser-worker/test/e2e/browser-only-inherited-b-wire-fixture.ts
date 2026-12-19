@@ -1,6 +1,6 @@
 // Loopback WSS test adapter only. Cloudflare's production websocket
 // attachment and a real VM2 bootstrap are not configured by this fixture.
-import { once } from "node:events";
+import { on, once } from "node:events";
 import type { Server } from "node:https";
 import type { ChildProcess } from "node:child_process";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
@@ -11,6 +11,9 @@ import { cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild, parseBrowserO
   type BrowserOnlyOpenCommand, type BrowserOnlyOpenAck } from "../../../../packages/mcp-core/src/browser-only-site-open.js";
 import { createBrowserOnlyInheritedWorkerFrameSource } from "../../../mcp-gateway/src/browser/browser-only-inherited-worker-frame-source.js";
 import { readBrowserOnlyWorkerFrame } from "../../../mcp-gateway/src/browser/browser-only-worker-frame-client.js";
+import { attachBrowserOnlyTabsDriver } from "../../../mcp-gateway/src/edge/browser-only-tabs-driver.js";
+import { createBrowserOnlyPassiveTabsSender, projectBrowserOnlyPassiveTabsBinding } from
+  "../../../../packages/mcp-core/src/browser-only-tabs-ipc.js";
 
 const PATH = "/connector?protocol=3";
 type Channel = Parameters<typeof readBrowserOnlyWorkerFrame>[0];
@@ -59,7 +62,8 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
   let afterCapture: (() => Promise<void>) | undefined;
   let receiveNativeFrame: ((text: string) => Promise<void>) | undefined;
   let site: { child: ChildProcess; matched(command: BrowserOnlyOpenCommand): boolean } | undefined;
-  let siteOpen: { id: string; abort: AbortController } | undefined;
+  let siteOpen: { id: string; command: BrowserOnlyOpenCommand; accepted: boolean; abort: AbortController } | undefined;
+  const tabsLifetime = new AbortController();
   let siteReply: { id: string; finish(result: BrowserOnlyOpenAck | null): void } | undefined;
   const stopped = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
   function stoppedEvent(id: string) {
@@ -92,10 +96,13 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
       const command = parseBrowserOnlySiteOpen(message.command);
       if (!command || !site || !site.matched(command) || siteOpen) return;
       const { child } = site;
-      const opener = { id: command.operationId, abort: new AbortController() };
+      const opener = { id: command.operationId, command, accepted: false, abort: new AbortController() };
       siteOpen = opener;
       void openBrowserOnlySiteOnChild(child, command, opener.abort.signal).then(result => {
-        if (!opener.abort.signal.aborted) send(client, { type: "open-result", operationId: command.operationId, result });
+        if (!opener.abort.signal.aborted) {
+          opener.accepted = result !== null;
+          send(client, { type: "open-result", operationId: command.operationId, result });
+        }
       }).catch(() => client.close());
       return;
     }
@@ -147,7 +154,7 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
   });
   client.on("error", () => client.terminate());
   peer.on("error", () => peer.terminate());
-  client.once("close", () => { retireSite(); retireGateway(); source?.close(); });
+  client.once("close", () => { tabsLifetime.abort(); retireSite(); retireGateway(); source?.close(); });
   peer.once("close", () => { siteReply?.finish(null); edgeView?.stopViewer(); pending?.finish(null); });
   return Object.freeze({
     edgeSocket,
@@ -166,6 +173,35 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
     mountOpen(child: ChildProcess, matched: (command: BrowserOnlyOpenCommand) => boolean) {
       if (site) throw new Error("Site opening already composed");
       site = { child, matched };
+      const tabs = createBrowserOnlyPassiveTabsSender(child, tabsLifetime.signal, candidate => !!siteOpen?.accepted &&
+        !siteOpen.abort.signal.aborted && matched(siteOpen.command) &&
+        JSON.stringify(candidate) === JSON.stringify(projectBrowserOnlyPassiveTabsBinding(siteOpen.command)));
+      if (!tabs) throw new Error("Expected the actual child passive IPC");
+      attachBrowserOnlyTabsDriver(client, async signal => {
+        const opened = siteOpen;
+        if (!opened?.accepted || opened.abort.signal.aborted || !matched(opened.command)) throw new Error("No local B task");
+        const result = await tabs.read(projectBrowserOnlyPassiveTabsBinding(opened.command),
+          AbortSignal.any([signal, opened.abort.signal]));
+        if (!result) throw new Error("No passive snapshot");
+        return result;
+      }, { signal: tabsLifetime.signal });
+    },
+    async probeForeignTabsTask() {
+      if (!site || !siteOpen?.accepted) throw new Error("Expected the already opened fixture task");
+      const child = site.child;
+      const requestId = crypto.randomUUID();
+      const binding = { ...projectBrowserOnlyPassiveTabsBinding(siteOpen.command), taskId: "task-" + crypto.randomUUID() };
+      const replies = on(child, "message", { signal: AbortSignal.timeout(2_000) });
+      try {
+        if (!child.send({ type: "mcp:browser-only-tabs:request", requestId, binding })) {
+          throw new Error("The fixture child did not accept the passive request");
+        }
+        for await (const [packet] of replies) {
+          const reply = packet as { type?: string; requestId?: string; tabRefs?: unknown };
+          if (reply?.type === "mcp:browser-only-tabs:reply" && reply.requestId === requestId) return reply.tabRefs;
+        }
+        throw new Error("Expected a refusal on the exact fixture child");
+      } finally { await replies.return?.(); }
     },
     openSite(socket: unknown, command: BrowserOnlyOpenCommand, signal: AbortSignal) {
       if (socket !== edgeSocket || signal.aborted || siteReply) return Promise.resolve(null);
@@ -211,6 +247,7 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
     },
     whenStopped(grantId: string) { return stoppedEvent(grantId).promise; },
     close() {
+      tabsLifetime.abort();
       if (edgeView) edgeView.signal.removeEventListener("abort", edgeView.canceled);
       retireSite();
       siteReply?.finish(null);

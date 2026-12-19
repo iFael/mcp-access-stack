@@ -698,13 +698,15 @@ export class BrowserRuntime implements BrowserExecutor {
    * owner, persistent browser session or task. The read still revalidates it. */
   createBrowserOnlyPassiveTabReader(
     expected: BrowserOnlyPassiveTabBinding,
+    requiredNativeGroupLifetime?: AbortSignal,
   ): ((signal: AbortSignal) => readonly string[] | null) | null {
     const binding = this.browserOnlyPassiveTabs;
     const canonical = copyBrowserOnlyPassiveTabBinding(expected);
     if (!binding || !canonical || this.shutdownRequested || this.session.sessionId !== binding.sessionId ||
         this.session.mode !== "interactive" || this.config.profileMode !== "persistent" ||
         canonical.ownerScope !== binding.ownerScope || canonical.sessionId !== binding.sessionId ||
-        canonical.taskId !== binding.taskId) return null;
+        canonical.taskId !== binding.taskId || (requiredNativeGroupLifetime !== undefined &&
+          (this.browserOnlyNativeGroup?.ended !== requiredNativeGroupLifetime || requiredNativeGroupLifetime.aborted))) return null;
     return signal => this.readPassiveBrowserOnlyTabRefs({ ownerScope: binding.ownerScope, signal });
   }
 

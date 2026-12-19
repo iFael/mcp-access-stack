@@ -1,19 +1,25 @@
 import WebSocket, { type RawData } from "ws";
 import {
   decodeBrowserOnlyJpeg, encodeBrowserOnlyFrameWire, MAX_BROWSER_ONLY_FRAME_WIRE_BYTES, MAX_BROWSER_ONLY_JPEG_BYTES,
-  parseBrowserOnlySiteOpen, readBrowserOnlyFrameWire, readBrowserOnlyOpenAck,
+  parseBrowserOnlySiteOpen, projectBrowserOnlyPassiveTabsBinding, readBrowserOnlyFrameWire, readBrowserOnlyOpenAck,
   type BrowserOnlyInheritedGrant, type BrowserOnlyOpenAck, type BrowserOnlyOpenCommand,
 } from "@vs-code-gpt/shared";
 import type { launchBrowserOnlyInstalledWorker } from "../browser/browser-only-installed-worker.js";
 import type { BrowserOnlyEarlyMessageDrain } from "./browser-only-wss-transport.js";
+import { attachBrowserOnlyTabsDriver } from "./browser-only-tabs-driver.js";
 
-type Worker = Pick<NonNullable<Awaited<ReturnType<typeof launchBrowserOnlyInstalledWorker>>>, "read" | "signal">;
+type InstalledWorker = NonNullable<Awaited<ReturnType<typeof launchBrowserOnlyInstalledWorker>>>;
+type Worker = Pick<InstalledWorker, "read" | "signal"> & Partial<Pick<InstalledWorker, "listTabs">>;
+export type BrowserOnlyPassiveTabsRead = (signal: AbortSignal) => Promise<readonly string[] | null>;
+type PeerHandle = (() => void) & Readonly<{ listTabs: BrowserOnlyPassiveTabsRead }>;
 type Opened = Readonly<{ command: BrowserOnlyOpenCommand; ack: BrowserOnlyOpenAck }>;
 export type BrowserOnlyInheritedPeerContext = Readonly<{
   // Supplied only by the trusted local composition for this admitted B socket/Worker.
   lifetime: AbortSignal;
   binding: Readonly<{ ownerUserId: string; sessionId: string; taskId: string }>;
   worker: Worker;
+  // Independent deployment authority, not a viewer/open grant or a WSS opcode.
+  authorizeTabs?(opened: Opened): boolean;
   site: Readonly<{
     // Backed by protected live state, never by data from the socket or viewer cookie.
     authorizeOpen(command: BrowserOnlyOpenCommand): boolean;
@@ -48,12 +54,12 @@ function readOpenEnvelope(text: string): { type: "open-site"; command: BrowserOn
 /** Mount only on the outbound socket returned by the successful admitted B
  * bootstrap. This function does not connect, discover a Worker or grant access. */
 export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: BrowserOnlyInheritedPeerContext,
-  drainEarly?: BrowserOnlyEarlyMessageDrain): (() => void) | null {
+  drainEarly?: BrowserOnlyEarlyMessageDrain): PeerHandle | null {
   if (!context || serving.has(socket) || socket.readyState !== WebSocket.OPEN || context.lifetime.aborted ||
       context.worker.signal.aborted || typeof context.worker.read !== "function" ||
       typeof context.site?.authorizeOpen !== "function" || typeof context.site.authorizeFrame !== "function" ||
       typeof context.site.open !== "function" || typeof context.site.cancel !== "function") return null;
-  const { lifetime, site, worker } = context;
+  const { lifetime, site, worker, authorizeTabs } = context;
   const { ownerUserId, sessionId, taskId } = context.binding;
   if (!ownerUserId || !sessionId || !taskId) return null;
   serving.add(socket);
@@ -69,6 +75,7 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
   };
   let operation: SiteOperation | undefined;
   let active: ActiveView | undefined;
+  let tabsDriver: ReturnType<typeof attachBrowserOnlyTabsDriver> | undefined;
   const grants = new Set<string>();
 
   function live(): boolean {
@@ -101,6 +108,7 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     worker.signal.removeEventListener("abort", stop);
     socket.off("message", receive);
     socket.off("close", stop);
+    tabsDriver?.();
     // Retain the blocking WeakSet entry for this socket, even after disposal.
     if (operation) endSite(operation, false);
     if (active) endView(active, false);
@@ -193,6 +201,10 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     if (binary || !Buffer.isBuffer(raw) || raw.byteLength > MAX_INBOUND_BYTES) return;
     let text: string;
     try { text = textDecoder.decode(raw); } catch { return; }
+    if (text.startsWith('{"type":"browser-only-tabs",')) {
+      tabsDriver?.receive(raw, binary);
+      return;
+    }
     if (text.startsWith('{"type":"open-')) {
       const packet = readOpenEnvelope(text);
       if (packet?.type === "open-site") startSite(packet.command);
@@ -205,6 +217,36 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     if (packet?.type === "frame") startFrame(packet.grant, packet.requestId);
     else if (packet?.type === "cancel" && active?.grant.grantId === packet.grantId) endView(active, false);
   }
+  const tabAdmissionCurrent = (selected: SiteOperation, opened: Opened) => {
+    if (!authorizeTabs || !live() || operation !== selected || selected.opened !== opened ||
+        selected.abort.signal.aborted || !(Date.now() < selected.command.leaseExpiresAtMs)) return false;
+    try { return authorizeTabs(opened) === true && live() && operation === selected && !selected.abort.signal.aborted; }
+    catch { return false; }
+  };
+  const listTabs: BrowserOnlyPassiveTabsRead = async signal => {
+    const current = operation;
+    const opened = current?.opened;
+    if (!current || !opened || !authorizeTabs || !worker.listTabs || !(signal instanceof AbortSignal)) return null;
+    const terminal = AbortSignal.any([signal, lifetime, worker.signal, current.abort.signal]);
+    const admitted = () => !terminal.aborted && tabAdmissionCurrent(current, opened) && !terminal.aborted;
+    if (!admitted()) return null;
+    try {
+      const refs = await worker.listTabs(projectBrowserOnlyPassiveTabsBinding(current.command), terminal, admitted);
+      return admitted() ? refs : null;
+    } catch { return null; }
+  };
+  if (authorizeTabs && worker.listTabs) {
+    tabsDriver = attachBrowserOnlyTabsDriver(socket, listTabs, {
+      signal: lifetime,
+      peerDispatch: {
+        authorizeResult() {
+          const selected = operation;
+          return !!selected?.opened && tabAdmissionCurrent(selected, selected.opened);
+        },
+        send,
+      },
+    });
+  }
   socket.on("message", receive);
   socket.once("close", stop);
   socket.once("error", stop);
@@ -213,5 +255,5 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
   // No await between listener registration and transport relinquishing the
   // inbox. This callback feeds only this peer, never EventEmitter replay.
   if (!live() || (drainEarly && !drainEarly(receive))) { stop(); return null; }
-  return stop;
+  return Object.freeze(Object.assign(stop, { listTabs }));
 }

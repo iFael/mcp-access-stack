@@ -1,7 +1,9 @@
 import { fork, spawn, type ChildProcess } from "node:child_process";
 import { lstat, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
-import type { BrowserOnlyInheritedGrant } from "@vs-code-gpt/shared";
+import {
+  createBrowserOnlyPassiveTabsSender, type BrowserOnlyInheritedGrant, type BrowserOnlyPassiveTabsIpcBinding,
+} from "@vs-code-gpt/shared";
 import { createBrowserOnlyInheritedWorkerFrameSource } from "./browser-only-inherited-worker-frame-source.js";
 
 type Bootstrap = Readonly<{
@@ -14,6 +16,9 @@ type Bootstrap = Readonly<{
   // Installed by the dedicated B admission path, not by an HTTP request or
   // legacy browser pool. A live owner grant is still required per frame.
   lifetime: AbortSignal;
+  // The enrolled caller ID is independent of the process/profile owner scope.
+  // Only the protected deployment can supply it; without it tabs stay off.
+  passiveTabsOwnerUserId?: string;
   // A trusted deployment can explicitly request the OFF local Snap preflight.
   // There is no setting here that allows a Snap launch or asserts readiness.
   vm2SnapPreflight?: Readonly<{ complete(status: "verified_off" | "blocked_off"): void }>;
@@ -22,11 +27,13 @@ type Bootstrap = Readonly<{
 type InstalledWorker = Readonly<{
   signal: AbortSignal;
   read: NonNullable<ReturnType<typeof createBrowserOnlyInheritedWorkerFrameSource>>["read"];
+  listTabs(binding: BrowserOnlyPassiveTabsIpcBinding, signal: AbortSignal, isCurrent: () => boolean): Promise<readonly string[] | null>;
   closed: Promise<void>;
   close(): Promise<void>;
 }>;
 const STARTUP_TIMEOUT_MS = 15_000;
 const MAX_FRAME_BYTES = 384 * 1024;
+const ENROLLED_OWNER = /^usr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/u;
 
 function dedicatedEnvironment(input: Bootstrap): NodeJS.ProcessEnv {
   const inherited: NodeJS.ProcessEnv = {};
@@ -110,7 +117,7 @@ export async function launchBrowserOnlyInstalledWorker(input?: Bootstrap): Promi
       dirname(input.runtimeDirectory) !== dirname(input.privateDirectory) || basename(input.runtimeDirectory) !== "runtime" ||
       basename(input.privateDirectory) !== "private") return null;
 
-  const { lifetime, isAdmittedClaim } = input;
+  const { lifetime, isAdmittedClaim, passiveTabsOwnerUserId } = input;
   const { ownerScope, sessionId, taskId } = input.binding;
   let child: ChildProcess;
   try {
@@ -128,6 +135,15 @@ export async function launchBrowserOnlyInstalledWorker(input?: Bootstrap): Promi
   const ready = Promise.withResolvers<boolean>();
   const reaped = Promise.withResolvers<void>();
   let source: ReturnType<typeof createBrowserOnlyInheritedWorkerFrameSource> = null;
+  let tabsSender: ReturnType<typeof createBrowserOnlyPassiveTabsSender> = null;
+  type CapturedTabs = { binding: BrowserOnlyPassiveTabsIpcBinding; signal: AbortSignal; isCurrent: () => boolean };
+  let readingTabs: CapturedTabs | undefined;
+  function canReadTabs(claim: CapturedTabs) {
+    const request = claim.binding;
+    if (readingTabs !== claim || terminal.signal.aborted || lifetime.aborted || claim.signal.aborted ||
+        request.ownerUserId !== passiveTabsOwnerUserId || request.sessionId !== sessionId || request.taskId !== taskId || !(Date.now() < request.leaseExpiresAtMs)) return false;
+    try { return claim.isCurrent() === true && !claim.signal.aborted && !terminal.signal.aborted; } catch { return false; }
+  }
   let phase: "starting" | "bound" | "ready" = "starting";
   let terminating = false;
   let exited = false;
@@ -143,6 +159,7 @@ export async function launchBrowserOnlyInstalledWorker(input?: Bootstrap): Promi
     child.off("message", receive);
     lifetime.removeEventListener("abort", stop);
     source?.close();
+    tabsSender?.close();
     if (!exited) {
       forceStop = setTimeout(() => { if (!exited) child.kill("SIGKILL"); }, 2_000);
       if (child.connected) {
@@ -201,9 +218,26 @@ export async function launchBrowserOnlyInstalledWorker(input?: Bootstrap): Promi
     await reaped.promise;
     return null;
   }
+  if (typeof passiveTabsOwnerUserId === "string" && ENROLLED_OWNER.test(passiveTabsOwnerUserId)) {
+    tabsSender = createBrowserOnlyPassiveTabsSender(child, terminal.signal, candidate => {
+      const active = readingTabs;
+      return !!active && JSON.stringify(candidate) === JSON.stringify(active.binding) && canReadTabs(active);
+    });
+  }
   return Object.freeze({
     signal: terminal.signal,
     read: source.read,
+    async listTabs(binding: BrowserOnlyPassiveTabsIpcBinding, signal: AbortSignal, isCurrent: () => boolean) {
+      if (readingTabs || !tabsSender || !(signal instanceof AbortSignal) || typeof isCurrent !== "function") return null;
+      const checked = { binding, signal, isCurrent };
+      readingTabs = checked;
+      try {
+        if (!canReadTabs(checked)) return null;
+        const refs = await tabsSender.read(binding, signal);
+        return canReadTabs(checked) ? refs : null;
+      } catch { return null; }
+      finally { if (readingTabs === checked) readingTabs = undefined; }
+    },
     closed: reaped.promise,
     async close() { stop(); await reaped.promise; },
   });

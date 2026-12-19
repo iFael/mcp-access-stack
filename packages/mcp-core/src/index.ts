@@ -25,6 +25,10 @@ export {
   parseBrowserOnlySiteOpen, readBrowserOnlyOpenAck,
   type BrowserOnlyOpenCommand, type BrowserOnlyOpenAck,
 } from "./browser-only-site-open.js";
+export {
+  createBrowserOnlyPassiveTabsReceiver, createBrowserOnlyPassiveTabsSender, projectBrowserOnlyPassiveTabsBinding,
+  type BrowserOnlyPassiveTabsIpcBinding,
+} from "./browser-only-tabs-ipc.js";
 export * from "./legacy-browser-contracts.js";
 export * from "./contracts.js";
 export * from "./errors.js";

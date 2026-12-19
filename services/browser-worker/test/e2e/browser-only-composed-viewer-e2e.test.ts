@@ -477,6 +477,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     })).toBeNull(); // Worker with IPC open is still OFF without the exact claimed grant.
     const keySelection = "fixture:actual-child-selection";
     let scope: BrowserOnlyViewerSelection;
+    let listNativeTabs: (() => ReturnType<typeof edge.lane.requestBrowserTabs>) | undefined;
     if (openFromChat) {
       const pinned = ready.browserScope;
       expect(ready).not.toHaveProperty("selection");
@@ -496,6 +497,23 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         c.attemptId === approved.attemptId && c.leaseExpiresAtMs === approved.leaseExpiresAtMs);
       expect(await edge.lane.readBrowserOnlyOpenedSite(edge.storage)).toBeNull();
       const bearer = await fixtureMcpBearer(edge.oauth, origin, password);
+      wire.mountNativeFrames(text => edge.lane.receiveBrowserOnlyMessage(edge.socket, text));
+      const listRequest = new Request(origin + "/mcp", { headers: { authorization: "Bearer " + bearer } });
+      listNativeTabs = () => edge.lane.requestBrowserTabs({
+        async authenticate() {
+          const actual = await edge.oauth.authenticate(listRequest).catch(() => null);
+          return actual?.userId === pinned.ownerScope
+            ? { sessionRef: pinned.sessionId, ownerUserId: actual.userId, subject: actual.subject, capability: "browser_tabs" }
+            : null;
+        },
+        async checkSession(tx, expected) {
+          const actual = await edge.oauthFor(tx).authenticate(listRequest).catch(() => null);
+          const opened = await edge.lane.readBrowserOnlyOpenedSite(tx);
+          return expected.sessionRef === pinned.sessionId && actual?.userId === expected.ownerUserId &&
+            actual.subject === expected.subject && opened?.taskId === pinned.taskId;
+        },
+      }, approved.runtimeId);
+      expect(await listNativeTabs()).toMatchObject({ status: "unavailable" });
       const manifest = [{ name: "browser_open" }];
       const control = createMcpControlPlane({
         manifest, catalogMetadata: {}, serverIdentity: { name: "synthetic-b", version: "0" }, authenticator: edge.oauth,
@@ -537,6 +555,10 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       expect(await (await call(input)).json()).toHaveProperty("error");
       expect(await (await call({ ...input, operationId: crypto.randomUUID() })).json()).toHaveProperty("error");
       scope = { ...approved, taskId: pinned.taskId, tabId: tab.tabId, selectionRevision: receipt.selectionRevision };
+      // Actual Edge typed request → private WSS → inherited child IPC → real
+      // native group snapshot. The focused extension control page is not listed.
+      expect(await listNativeTabs()).toEqual({ status: "ok", tabRefs: [tab.tabId] });
+      expect(await wire.probeForeignTabsTask()).toBeNull();
     } else {
       expect(ready.selection).toMatchObject({ ownerScope: approved.ownerUserId, taskId, tabId });
       if (!ready.selection) throw new Error("Expected the existing fixture selection");
@@ -564,7 +586,6 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     const owner = await edge.oauth.authenticateViewer(password);
     if (!owner) throw new Error("Expected the fixture owner");
     const grantViewPath = "/viewer/runtime/" + [scope.runtimeId, scope.browserEpoch, scope.taskId, scope.tabId].join("/");
-    if (openFromChat) wire.mountNativeFrames(text => edge.lane.receiveBrowserOnlyMessage(edge.socket, text));
     let leaseSignal: AbortSignal | undefined;
     let captures = 0;
     let legacy = 0;
@@ -774,6 +795,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       expect(await edge.lane.runAuthorityMutation(() =>
         edge.storage.transaction(tx => tx.delete(BROWSER_ONLY_SITE_AUTHORITY_KEY)))).toBe(true);
       expect(await edge.lane.readBrowserOnlyOpenedSite(edge.storage)).toBeNull();
+      expect(await listNativeTabs?.()).toMatchObject({ status: "unavailable" });
       expect(edge.lane.ownsSocket(edge.socket)).toBe(true);
       expect(worker.connected).toBe(true);
     } else {

@@ -159,13 +159,14 @@ describe("BrowserRuntime passive VM2 tabs", () => {
 
   it("reads only native refs of the exact already registered owner/profile/task with no driver, recovery or checkpoint", async () => {
     const fixture = await prepare();
-    const { runtime, store, fake, context } = fixture;
+    const { runtime, store, fake, context, binding } = fixture;
     const before = await readFile(store.filePath, "utf8");
     const save = jest.spyOn(BrowserSessionRegistry.prototype, "save");
     const resolve = jest.spyOn(BrowserTaskRegistry.prototype, "resolveScoped");
     const connection = jest.spyOn(fake, "isConnected");
     try {
       expect(runtime.readPassiveBrowserOnlyTabRefs(context)).toEqual([tabId]);
+      expect(runtime.createBrowserOnlyPassiveTabReader(binding, new AbortController().signal)).toBeNull();
       // An apparently connected driver with no usable page would let the
       // ordinary tabs path enter ensureConnection. Passive must not inspect it.
       fake.dropAllPages();
