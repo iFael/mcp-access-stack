@@ -10,12 +10,28 @@ type WireResponsePorts = Readonly<{
   // The lane rechecks the exact currently claimed grant and emits synchronously
   // in that final server-side turn. This response does not grant access itself.
   releaseFirst(emit: (jpeg: Uint8Array) => boolean): Promise<boolean>;
+  releaseNext?(emit: (jpeg: Uint8Array) => boolean): Promise<boolean>;
 }>;
 
-/** One record in this first-frame implementation. The wire record framing
- * does not depend on HTTP chunks, or on starting a new stream for each JPEG. */
+// HWM0 and one pull at a time bound the application queue. The cadence is
+// a floor even when the next downstream read is already waiting.
+const MIN_CONTINUOUS_FRAME_DELAY_MS = 125;
+
+function cadence(signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", cancel);
+      resolve(!signal.aborted);
+    }, MIN_CONTINUOUS_FRAME_DELAY_MS);
+    function cancel() { clearTimeout(timer); resolve(false); }
+    signal.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+/** First-frame or explicitly continuous records on one credited B stream. */
 export function createBrowserOnlyViewerWireResponse(ports: WireResponsePorts): Response {
-  const { signal, deadline, stop, releaseFirst } = ports;
+  const { signal, deadline, stop, releaseFirst, releaseNext } = ports;
   const ttl = Math.min(BROWSER_ONLY_VIEWER_WIRE_MAX_MS, deadline - Date.now());
   if (signal.aborted || !Number.isSafeInteger(ttl) || ttl <= 0) {
     stop();
@@ -46,19 +62,24 @@ export function createBrowserOnlyViewerWireResponse(ports: WireResponsePorts): R
     },
     async pull(stream) {
       if (terminated) return;
-      if (sent) return new Promise<void>(resolve => { wake = resolve; });
+      const release = sent ? releaseNext : releaseFirst;
+      if (!release) return new Promise<void>(resolve => { wake = resolve; });
       try {
-        const emitted = await releaseFirst(jpeg => {
-          if (sent || terminated || signal.aborted || Date.now() >= deadline ||
+        if (sent && !await cadence(signal)) { finish(true); return; }
+        if (terminated || signal.aborted || Date.now() >= deadline) { finish(true); return; }
+        let recordSent = false;
+        const emitted = await release(jpeg => {
+          if (recordSent || terminated || signal.aborted || Date.now() >= deadline ||
               jpeg.byteLength < 4 || jpeg.byteLength > BROWSER_ONLY_VIEWER_FRAME_BYTES) return false;
           const record = new Uint8Array(BROWSER_ONLY_VIEWER_RECORD_PREFIX_BYTES + jpeg.byteLength);
           new DataView(record.buffer).setUint32(0, jpeg.byteLength);
           record.set(jpeg, BROWSER_ONLY_VIEWER_RECORD_PREFIX_BYTES);
           sent = true;
+          recordSent = true;
           stream.enqueue(record);
           return true;
         });
-        if (!emitted || !sent) finish(true);
+        if (!emitted || !recordSent) finish(true);
       } catch { finish(true); }
     },
     cancel() { finish(false); },

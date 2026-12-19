@@ -95,6 +95,7 @@ type BrowserOnlyViewerFrameSource = (
 type BrowserOnlyViewerWireAuthority = Readonly<{
   claimGrant(tx: AccountStorage, grant: BrowserOnlyViewerFrameGrant): Promise<boolean>;
   phaseRevoked: AbortSignal;
+  continuous?: true;
 }>;
 
 type PendingBrowserOnlyViewerFrame = {
@@ -363,24 +364,32 @@ export class BrowserOnlyConnectorLane {
         const ready = () => this.#pendingViewerFrame === pending && this.#lease === lease &&
           !signal.aborted && lease.socket.readyState === 1 && this.#withinLeaseWindow(lease.observed, deadline);
         if (!ready()) { pending.stop(); return null; }
-        const requestId = crypto.randomUUID();
-        const reply = source(lease.socket, Object.freeze({
-          runtimeId: grant.runtimeId, browserEpoch: grant.browserEpoch, taskId: grant.taskId, tabId: grant.tabId, requestId,
-        }), signal);
-        return { pending, ready, requestId, reply, interrupted, signal, deadline };
+        const capture = () => {
+          const requestId = crypto.randomUUID();
+          const reply = source(lease.socket, Object.freeze({
+            runtimeId: grant.runtimeId, browserEpoch: grant.browserEpoch, taskId: grant.taskId, tabId: grant.tabId, requestId,
+          }), signal);
+          return { requestId, reply };
+        };
+        return { pending, ready, ...capture(), capture, interrupted, signal, deadline };
       });
       if (!opening) return unavailableBrowserOnlyViewerFrame();
-      const { pending, ready, requestId, reply, interrupted } = opening;
-      const response = await Promise.race([reply, interrupted]);
-      if (!ready() || !response || response.socket !== lease.socket || response.requestId !== requestId ||
-          !(response.jpeg instanceof Uint8Array) || response.jpeg.byteLength < 4 ||
-          response.jpeg.byteLength > MAX_BROWSER_ONLY_JPEG_BYTES ||
-          response.jpeg[0] !== 0xff || response.jpeg[1] !== 0xd8 ||
-          response.jpeg.at(-2) !== 0xff || response.jpeg.at(-1) !== 0xd9) {
+      const { pending, ready, requestId, reply, interrupted, capture } = opening;
+      const boundedReply = async (request: { requestId: string; reply: ReturnType<BrowserOnlyViewerFrameSource> }) => {
+        const response = await Promise.race([request.reply, interrupted]);
+        if (!ready() || !response || response.socket !== lease.socket || response.requestId !== request.requestId ||
+            !(response.jpeg instanceof Uint8Array) || response.jpeg.byteLength < 4 ||
+            response.jpeg.byteLength > MAX_BROWSER_ONLY_JPEG_BYTES ||
+            response.jpeg[0] !== 0xff || response.jpeg[1] !== 0xd8 ||
+            response.jpeg.at(-2) !== 0xff || response.jpeg.at(-1) !== 0xd9) return null;
+        return Uint8Array.from(response.jpeg);
+      };
+      const first = await boundedReply({ requestId, reply });
+      if (!first || !ready()) {
         pending.stop();
         return unavailableBrowserOnlyViewerFrame();
       }
-      pending.jpeg = Uint8Array.from(response.jpeg);
+      pending.jpeg = first;
       const releaseFirst = (emit: (jpeg: Uint8Array<ArrayBuffer>) => boolean) => this.#run(async () => {
         const jpeg = pending.jpeg;
         if (!jpeg || !ready() || !await this.#current(lease.observed, checkGrant) ||
@@ -390,8 +399,24 @@ export class BrowserOnlyConnectorLane {
         delete pending.jpeg;
         return emit(jpeg) === true;
       });
+      const releaseNext = async (emit: (jpeg: Uint8Array) => boolean) => {
+        // A pull requests one capture, after the wire cadence delay. The
+        // queue is free during capture, so revocation can terminate it.
+        const request = await this.#run(async () => {
+          if (!ready() || !await this.#current(lease.observed, checkGrant) || !ready()) return null;
+          return capture();
+        });
+        if (!request) return false;
+        const jpeg = await boundedReply(request);
+        if (!jpeg) return false;
+        return this.#run(async () => {
+          if (!ready() || !await this.#current(lease.observed, checkGrant) || !ready()) return false;
+          return emit(jpeg) === true;
+        });
+      };
       if (wire) return createBrowserOnlyViewerWireResponse({
         signal: opening.signal, deadline: opening.deadline, stop: pending.stop, releaseFirst,
+        ...(wire.continuous === true ? { releaseNext } : {}),
       });
 
       let canceled = false;

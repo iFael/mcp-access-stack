@@ -130,3 +130,72 @@ it.each(["read error", "local expiry"] as const)("clears a painted frame after %
     expect(clear).toHaveBeenCalledTimes(1);
   } finally { browser.abort(); jest.useRealTimers(); }
 });
+
+
+it("continues bounded records on one response and rejects a late record after EOF", async () => {
+  jest.useFakeTimers();
+  const ownerEnd = new AbortController();
+  const browserEnd = new AbortController();
+  const thirdCaptured = Promise.withResolvers<void>();
+  const releaseThird = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<boolean>();
+  const cleared = Promise.withResolvers<void>();
+  const twoPainted = Promise.withResolvers<void>();
+  const jpegN = (n: number) => Uint8Array.of(255, 216, n, 255, 217);
+  let fetched = 0;
+  let produced = 1;
+  const paint = jest.fn((frame: { value: number }) => {
+    if (frame.value === 2) twoPainted.resolve();
+    return true as const;
+  });
+  const client = createBrowserOnlyViewerWireClient({
+    binding, expectedOrigin: origin, revoked: browserEnd.signal, continuous: true,
+    decodeJpeg: async (bytes: Uint8Array) => ({ value: bytes[2]!, close() {} }),
+    paint, clear: cleared.resolve,
+    fetchFrameResponse: async () => {
+      fetched++;
+      const upstream = createBrowserOnlyViewerWireResponse({
+        signal: ownerEnd.signal, stop: () => ownerEnd.abort(), deadline: Date.now() + 4_000,
+        releaseFirst: async emit => emit(jpegN(1)),
+        releaseNext: async emit => {
+          const sequence = ++produced;
+          if (sequence !== 3) return emit(jpegN(sequence));
+          thirdCaptured.resolve();
+          await releaseThird.promise;
+          const sent = emit(jpegN(sequence));
+          late.resolve(sent);
+          return sent;
+        },
+      });
+      // Split the prefix and payload separately, regardless of wire record layout.
+      const chunks = upstream.body!.pipeThrough(new TransformStream<Uint8Array, Uint8Array<ArrayBuffer>>({
+        transform(value, sink) {
+          sink.enqueue(Uint8Array.from(value.subarray(0, 2)));
+          sink.enqueue(Uint8Array.from(value.subarray(2, 5)));
+          sink.enqueue(Uint8Array.from(value.subarray(5)));
+        },
+      }));
+      const response = new Response(chunks, { headers: upstream.headers });
+      Object.defineProperty(response, "url", { value: url });
+      return response;
+    },
+  });
+  try {
+    await expect(client.paintFirstFrame()).resolves.toBe(true);
+    expect(paint.mock.calls.map(([image]) => image.value)).toEqual([1]);
+    await jest.advanceTimersByTimeAsync(99);
+    expect(produced).toBe(1);
+    await jest.advanceTimersByTimeAsync(51);
+    await twoPainted.promise;
+    await jest.advanceTimersByTimeAsync(150);
+    await thirdCaptured.promise;
+    ownerEnd.abort();
+    await cleared.promise;
+    releaseThird.resolve();
+    await expect(late.promise).resolves.toBe(false);
+    expect(paint.mock.calls.map(([image]) => image.value)).toEqual([1, 2]);
+    expect(fetched).toBe(1);
+    expect(produced).toBe(3);
+    expect(browserEnd.signal.aborted).toBe(false);
+  } finally { releaseThird.resolve(); ownerEnd.abort(); browserEnd.abort(); jest.useRealTimers(); }
+});

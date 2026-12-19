@@ -37,10 +37,15 @@ const canvas = document.querySelector("canvas"), ctx = canvas.getContext("2d");
 const lifecycle = new AbortController();
 addEventListener("pagehide", () => lifecycle.abort(), { once: true });
 const client = createBrowserOnlyViewerWireClient({
-  binding: ${JSON.stringify(binding)}, expectedOrigin: location.origin, revoked: lifecycle.signal,
+  binding: ${JSON.stringify(binding)}, expectedOrigin: location.origin, revoked: lifecycle.signal, continuous: true,
   fetchFrameResponse: fetch.bind(globalThis),
   decodeJpeg: bytes => createImageBitmap(new Blob([bytes], {type:"image/jpeg"})),
-  paint: image => { ctx.drawImage(image, 0, 0); document.body.dataset.state = "painted"; return true; },
+  paint: image => {
+    ctx.drawImage(image, 0, 0);
+    document.body.dataset.paintCount = String(Number(document.body.dataset.paintCount || "0") + 1);
+    document.body.dataset.state = "painted";
+    return true;
+  },
   clear: () => { ctx.clearRect(0,0,2,2); document.body.dataset.state = "cleared"; },
 });
 void client.paintFirstFrame();
@@ -78,9 +83,13 @@ async function testOpenSsl(): Promise<string> {
   try { await access(gitOpenSsl); return gitOpenSsl; } catch { return "openssl"; }
 }
 
-it("uses one real B grant from owner confirmation through Chrome canvas and consent-only revoke", async () => {
+it("paints two distinct B screenshots from one grant and drops a retained third after consent-only revoke", async () => {
   const directory = await mkdtemp(join(tmpdir(), "viewer-wire-e2e-"));
   const workerPhase = new AbortController();
+  const second = Promise.withResolvers<void>();
+  const thirdCaptured = Promise.withResolvers<void>();
+  const releaseThird = Promise.withResolvers<void>();
+  const thirdReturned = Promise.withResolvers<void>();
   let browser: Browser | undefined;
   let stopServer = async () => {};
   let runtime: BrowserRuntime | undefined;
@@ -121,8 +130,30 @@ it("uses one real B grant from owner confirmation through Chrome canvas and cons
       diagnosticMaxArtifacts: 10, diagnosticMaxEntries: 10,
     };
     const driver = new DirectPlaywrightDriver(config);
-    const captures = jest.fn(async (signal: AbortSignal) => signal.aborted ? null : {
-      data: (await source.screenshot({ type: "jpeg" })).toString("base64"), width: 2, height: 2,
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    let ordinal = 0;
+    const times: number[] = [];
+    const captures = jest.fn(async (signal: AbortSignal) => {
+      if (signal.aborted) return null;
+      times.push(performance.now());
+      const frame = ++ordinal;
+      maxConcurrent = Math.max(maxConcurrent, ++concurrent);
+      try {
+        if (frame === 2) await second.promise;
+        if (frame > 1) await source.addStyleTag({
+          content: "html{background:" + (frame === 2 ? "#1010ea" : "#10ea10") + "}",
+        });
+        const jpeg = { data: (await source.screenshot({ type: "jpeg" })).toString("base64"), width: 2, height: 2 };
+        if (frame === 3) {
+          thirdCaptured.resolve();
+          // Deliberately ignore cancellation until after revocation: a stale
+          // producer result must not escape the Worker/lane/client fences.
+          await releaseThird.promise;
+          thirdReturned.resolve();
+        }
+        return jpeg;
+      } finally { concurrent--; }
     });
     jest.spyOn(driver, "connect").mockRejectedValue(new Error("No new browser"));
     jest.spyOn(driver, "newTab").mockRejectedValue(new Error("No new tab"));
@@ -165,12 +196,14 @@ it("uses one real B grant from owner confirmation through Chrome canvas and cons
     if (!draft) throw new Error("Expected exact consent draft");
     const identity = Object.freeze({});
     let legacy = 0;
+    let watchRequests = 0;
     const viewer = new BrowserLiveViewer(edge.storage, {
       authenticate: async () => null, credentialVersion: async () => "",
       registerViewerDevice: async () => "", viewerDeviceAuthorized: async () => false,
       blockLegacyRuntime: async () => true, authorizeSource: async () => false,
       frame: async () => { legacy++; return new Response(null, { status: 404 }); },
       browserOnlyWireFrame: async (request, requested) => {
+        watchRequests++;
         const access = authority.forViewer(request, requested);
         const grant = await access.authenticate();
         if (!grant) return new Response(null, { status: 404 });
@@ -186,7 +219,7 @@ it("uses one real B grant from owner confirmation through Chrome canvas and cons
             jpeg = Uint8Array.from(Buffer.from(image.data, "base64")); return true;
           });
           return ok && jpeg ? { socket, requestId: input.requestId, jpeg } : null;
-        }, request.signal, { claimGrant: access.claimGrant, phaseRevoked: workerPhase.signal });
+        }, request.signal, { claimGrant: access.claimGrant, phaseRevoked: workerPhase.signal, continuous: true });
       },
     });
 
@@ -233,18 +266,41 @@ it("uses one real B grant from owner confirmation through Chrome canvas and cons
     expect(auth.status).toBe(200);
     const { grantId } = JSON.parse(auth.body) as { grantId: string };
     await page.goto(origin + path);
-    await page.waitForFunction("document.body.dataset.state === 'painted'", null, { timeout: 4_000 });
-    expect(await page.evaluate("document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data[3]")).toBe(255);
+    const canvas = "document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data";
+    await page.waitForFunction("document.body.dataset.paintCount === '1'", null, { timeout: 4_000 });
+    expect(await page.evaluate<number>(canvas + "[0]")).toBeGreaterThan(180);
+    expect(await page.evaluate<number>(canvas + "[2]")).toBeLessThan(70);
+    second.resolve();
+    await page.waitForFunction("document.body.dataset.paintCount === '2'", null, { timeout: 4_000 });
+    expect(await page.evaluate<number>(canvas + "[0]")).toBeLessThan(70);
+    expect(await page.evaluate<number>(canvas + "[2]")).toBeGreaterThan(180);
+    let thirdTimeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([thirdCaptured.promise, new Promise<never>((_resolve, reject) => {
+        thirdTimeout = setTimeout(() => reject(new Error("Expected a retained third capture")), 4_000);
+      })]);
+    } finally { clearTimeout(thirdTimeout); }
     expect(exactReader).toHaveBeenCalledWith("source-b", expect.any(AbortSignal));
-    expect(captures).toHaveBeenCalledTimes(1);
+    expect(captures).toHaveBeenCalledTimes(3);
+    expect(maxConcurrent).toBe(1);
+    expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(100);
+    expect(times[2]! - times[1]!).toBeGreaterThanOrEqual(100);
     const revoked = await page.evaluate<PostResult, PostInput>(post, { path, fields: { action: "revoke", grantId, password } });
     expect(revoked.status).toBe(204);
     await page.waitForFunction("document.body.dataset.state === 'cleared'", null, { timeout: 4_000 });
-    expect(await page.evaluate("document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data[3]")).toBe(0);
+    expect(await page.evaluate(canvas + "[3]")).toBe(0);
+    releaseThird.resolve();
+    await thirdReturned.promise;
+    expect(await page.evaluate("document.body.dataset.paintCount")).toBe("2");
+    expect(await page.evaluate(canvas + "[3]")).toBe(0);
+    expect(watchRequests).toBe(1);
+    expect(captures).toHaveBeenCalledTimes(3);
     expect(edge.lane.ownsSocket(edge.socket)).toBe(true);
     expect(workerPhase.signal.aborted).toBe(false);
     expect(legacy).toBe(0);
   } finally {
+    second.resolve();
+    releaseThird.resolve();
     workerPhase.abort();
     await runtime?.shutdown();
     await browser?.close();
