@@ -1,11 +1,11 @@
 import { execFile, fork } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
 import { once } from "node:events";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "@jest/globals";
@@ -413,6 +413,8 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
   let bridge: Awaited<ReturnType<typeof openInheritedBWireFixture>> | undefined;
   let stopServer = async () => {};
   let primaryFailure: unknown;
+  const previewDirectory = openFromChat ? process.env.MCP_TEST_NATIVE_VIEWER_PREVIEW_DIR : undefined;
+  let previewPng: string | null = null;
   try {
     await promisify(execFile)(await testOpenSsl(), [
       "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
@@ -712,8 +714,21 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     await page.goto(origin + grantViewPath);
     await page.waitForFunction("document.body.dataset.paintCount === '1'", null, { timeout: 4_000 });
     expect(await page.evaluate<number>(pixel + "[0]")).toBeGreaterThan(155);
-    expect(await page.evaluate<number>(pixel + "[2]")).toBeLessThan(85);
+    const firstPaint = await page.evaluate<{ red: number; blue: number; png: string | null }>(`(() => {
+      const canvas = document.querySelector("canvas");
+      const [red, , blue] = canvas.getContext("2d").getImageData(0, 0, 1, 1).data;
+      let png = null;
+      if (${Boolean(previewDirectory)} && red > 155 && blue < 85 &&
+          canvas.width === 2 && canvas.height === 2) {
+        try { png = canvas.toDataURL("image/png"); } catch {}
+      }
+      return { red, blue, png };
+    })()`);
+    expect(firstPaint.red).toBeGreaterThan(155);
+    expect(firstPaint.blue).toBeLessThan(85);
+    previewPng = firstPaint.png;
     await expectPending(held.promise);
+    expect(leaseSignal?.aborted).toBe(false);
     const revoke = new Request(origin + grantViewPath, {
       method: "POST", headers: { origin, "sec-fetch-site": "same-origin" },
     });
@@ -777,6 +792,20 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       await chrome?.close();
       await stopServer();
       await rm(directory, { recursive: true, force: true });
+    }
+  }
+  // Optional synthetic paint evidence. Never write while the grant is live.
+  if (previewDirectory && process.env.RUNNER_TEMP && previewPng && previewPng.length <= 512 &&
+      /^data:image\/png;base64,[A-Za-z0-9+/]+=*$/u.test(previewPng)) {
+    try {
+      const runnerTemp = await realpath(process.env.RUNNER_TEMP);
+      const preview = await realpath(previewDirectory);
+      if (dirname(preview) === runnerTemp && /^mcp-native-viewer\.[A-Za-z0-9]+$/u.test(basename(preview))) {
+        const png = Buffer.from(previewPng.slice("data:image/png;base64,".length), "base64");
+        await writeFile(join(preview, "viewer.png"), png, { flag: "wx", mode: 0o600 });
+      }
+    } catch {
+      // A missing preview cannot change the Chromium gate result.
     }
   }
 }
