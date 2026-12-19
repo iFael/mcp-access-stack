@@ -13,5 +13,5 @@ sandboxedChromiumTest("creates and reuses one real Chromium tab group and observ
     env: { PATH: process.env.PATH, PLAYWRIGHT_BROWSERS_PATH: "0" },
     timeout: 60_000,
   });
-  expect(stdout.trim()).toBe("Staged Browser Worker dist: sandboxed native group, navigation, and revocation PASS");
+  expect(stdout.trim()).toBe("Staged Browser Worker dist: HTTPS B pre-request, sandboxed native group, navigation, and revocation PASS");
 }, 65_000);

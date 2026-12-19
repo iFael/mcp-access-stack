@@ -1292,11 +1292,19 @@ async function main(): Promise<void> {
     const editorTask = "personal-editor-robustness";
     const editorTab = (await bridge.open({ url: editorUrl, taskId: editorTask })).tab.tabId;
     const editorPage = await waitForFixturePage(context, editorUrl);
+    // An observed URL/DOM ref does not establish a live CSS viewport in headed Chrome.
+    const scrollDeadline = performance.now() + 5000;
+    await editorPage.waitForFunction(
+      'document.visibilityState === "visible" && window.innerWidth > 0 && window.innerHeight > 0 && (document.scrollingElement?.scrollWidth ?? 0) > window.innerWidth',
+      undefined, { timeout: 5000 },
+    ).catch((cause: unknown) => { throw new Error("Editor fixture did not reach a visible, scrollable CSS viewport.", { cause }); });
     const editorSnapshot = await bridge.snapshot({ tabId: editorTab });
     const expressionRef = editorSnapshot.refs.find((ref) => ref.name === "Expression")?.ref;
     if (!expressionRef) throw new Error("Editor snapshot did not expose the expression input.");
     await bridge.scroll({ tabId: editorTab, direction: "right", amount: 450 });
-    await editorPage.waitForFunction("window.scrollX > 0", undefined, { timeout: 5000 });
+    const remainingScrollMs = Math.floor(scrollDeadline - performance.now());
+    if (remainingScrollMs <= 0) throw new Error("Editor fixture exhausted its scroll-readiness budget.");
+    await editorPage.waitForFunction("window.scrollX > 0", undefined, { timeout: remainingScrollMs });
     const scrollX = await editorPage.evaluate("window.scrollX");
     const freshEditor = await bridge.snapshot({ tabId: editorTab });
     const freshRef = freshEditor.refs.find((ref) => ref.name === "Expression")?.ref;

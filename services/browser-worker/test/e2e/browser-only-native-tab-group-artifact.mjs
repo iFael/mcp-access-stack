@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { createHash, generateKeyPairSync, randomUUID, X509Certificate } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import { promisify } from "node:util";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -21,6 +25,7 @@ const data = join(directory, "state");
 const lifetime = new AbortController();
 let driver;
 let runtime;
+let upstream;
 try {
   await stageBrowserOnlyWorkerArtifact(root, release);
   const dist = join(release, "services/browser-worker/dist");
@@ -49,7 +54,51 @@ try {
   const fullChromium = await realpath(chromium.executablePath());
   assert.match(fullChromium, /\/playwright-core\/\.local-browsers\/chromium-\d+\//u);
   assert.equal(basename(fullChromium), "chrome");
+  // Only this ephemeral loopback fixture key can match the launch pin.
+  const keyPath = join(directory, "pre-request-fixture-key.pem");
+  const certPath = join(directory, "pre-request-fixture-cert.pem");
+  await promisify(execFile)("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+    "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", keyPath, "-out", certPath,
+  ], { timeout: 12_000 });
+  const [tlsKey, tlsCert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
+  const fixturePin = createHash("sha256")
+    .update(new X509Certificate(tlsCert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
+
+  let fixtureMode = "allowed";
+  let stopBeforeReply = () => {};
+  let entryRequests = 0, allowedRequests = 0, excludedRequests = 0;
+  upstream = createServer({ key: tlsKey, cert: tlsCert }, (request, response) => {
+    response.setHeader("cache-control", "no-store");
+    if (request.url === "/entry") {
+      entryRequests++;
+      if (fixtureMode === "retired") stopBeforeReply();
+      response.writeHead(302, { location: fixtureMode === "excluded" ? "/outside-policy" : "/allowed" }).end();
+    } else if (request.url === "/allowed") {
+      allowedRequests++;
+      response.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>Allowed synthetic document</title>");
+    } else if (request.url === "/outside-policy") {
+      excludedRequests++;
+      response.writeHead(204).end();
+    } else response.writeHead(404).end();
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const address = upstream.address();
+  assert.ok(address && typeof address === "object");
+  const fixtureOrigin = "https://127.0.0.1:" + address.port;
+  const fixtureSiteId = "synthetic-pre-request";
+  const fixturePolicy = new BrowserSitePolicyRegistry([{
+    siteId: fixtureSiteId, entryUrl: fixtureOrigin + "/entry", allowedOrigins: [fixtureOrigin],
+    deniedOrigins: [], accessMode: "business-read-only", loginStrategy: "none",
+    requestPolicy: {
+      rules: ["/entry", "/allowed"].map(pathname => ({
+        methods: ["GET"], pathname, navigation: true, resourceTypes: ["document"], frames: ["top"],
+      })),
+    },
+  }]).require(fixtureSiteId);
   const config = {
+    privateSitePolicies: [fixturePolicy],
     host: "127.0.0.1", port: 3350, token: "synthetic-native-group-runtime", mode: "interactive",
     profileMode: "persistent", headless: true, runtimeDirectory: data, privateDirectory: join(directory, "private"),
     taskIdleTtlMs: 120_000, maxPayloadBytes: 1024 * 1024, connectTimeoutMs: 5_000, operationTimeoutMs: 5_000,
@@ -78,12 +127,45 @@ try {
     assert.equal(options?.headless, true);
     assert.equal(options?.chromiumSandbox, true);
     return launch.call(this, profile, { ...options,
-      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] });
+      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
+        "--ignore-certificate-errors-spki-list=" + fixturePin] });
   };
   try { await driver.connect(); }
   finally { chromium.launchPersistentContext = launch; }
   assert.equal(launched, 1);
-  const browser = driver.currentPage().context();
+  // Use real HTTPS prior to installing the unrelated HTML fixture route.
+  // Registry approval is synthetic and does not supply the CDP mechanism.
+  const testOwner = "synthetic-pre-request-owner";
+  const openingTime = Date.now();
+  const testTask = { taskId: "task-" + randomUUID(), ownerScopeHash: hashOwnerScope(testOwner),
+    state: "active", tabIds: [], lifecycleVersion: 2, createdAt: new Date(openingTime).toISOString(),
+    lastActivityAt: new Date(openingTime).toISOString(), expiresAt: new Date(openingTime + 60_000).toISOString() };
+  const siteRegistry = new BrowserSiteGrantRegistry();
+  const guardPending = siteRegistry.createConfirmation(testTask, fixturePolicy, "network-policy-check");
+  const guardGrant = siteRegistry.confirm(guardPending.confirmationId, testTask, fixturePolicy, "network-policy-check");
+  driver.enablePrivateOrigin(fixtureOrigin, guardGrant.expiresAt);
+  try {
+    assert.equal(await driver.createBrowserOnlyGuardedDocument(fixtureSiteId, () => null, lifetime.signal), null);
+    assert.deepEqual([entryRequests, allowedRequests, excludedRequests], [0, 0, 0]);
+    for (const mode of ["allowed", "excluded", "retired"]) {
+      fixtureMode = mode;
+      const authority = new AbortController();
+      const admission = Object.freeze({ siteId: fixtureSiteId,
+        expiresAtMs: Math.min(Date.parse(guardGrant.expiresAt), Date.now() + 8_000), ended: authority.signal });
+      stopBeforeReply = () => authority.abort();
+      const candidate = await driver.createBrowserOnlyGuardedDocument(fixtureSiteId,
+        () => authority.signal.aborted ? null : admission, lifetime.signal);
+      assert.ok(candidate, "Expected the B pre-request guard to start");
+      try {
+        assert.equal(await candidate.navigateEntry(), mode === "allowed");
+        assert.equal(excludedRequests, 0);
+        assert.equal(allowedRequests, 1);
+        if (mode === "retired") assert.equal(candidate.ended.aborted, true);
+      } finally { await candidate.close(); }
+    }
+    assert.deepEqual([entryRequests, allowedRequests, excludedRequests], [3, 1, 0]);
+  } finally { driver.disablePrivateOrigin(fixtureOrigin); }
+    const browser = driver.currentPage().context();
   const startUrl = "https://navigation.fixture.test/start";
   const detailUrl = "https://navigation.fixture.test/detail";
   const documents = new Map([
@@ -258,6 +340,13 @@ try {
 } finally {
   lifetime.abort();
   try { if (runtime) await runtime.shutdown(); else await driver?.close(); }
-  finally { await rm(directory, { recursive: true, force: true }); }
+  finally {
+    try {
+      if (upstream) {
+        upstream.closeAllConnections();
+        await new Promise(resolve => upstream.close(resolve));
+      }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  }
 }
-console.log("Staged Browser Worker dist: sandboxed native group, navigation, and revocation PASS");
+console.log("Staged Browser Worker dist: HTTPS B pre-request, sandboxed native group, navigation, and revocation PASS");
