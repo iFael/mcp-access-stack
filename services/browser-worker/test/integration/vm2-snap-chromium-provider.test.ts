@@ -95,7 +95,7 @@ describe("VM2 Snap Chromium provider", () => {
     const slot = await profileFixture();
     const diagnostic = {
       goto: jest.fn(async () => null), url: jest.fn(() => "chrome://sandbox/"),
-      evaluate: jest.fn(async () => false), isClosed: jest.fn(() => false), close: jest.fn(async () => {}),
+      locator: jest.fn(() => ({ textContent: async () => "You are NOT adequately sandboxed." })), isClosed: jest.fn(() => false), close: jest.fn(async () => {}),
     };
     const route = jest.fn(async () => {});
     const close = jest.fn(async () => {});
@@ -124,15 +124,15 @@ describe("VM2 Snap Chromium provider", () => {
     const current = new AbortController();
     const diagnostic = {
       goto: jest.fn(async () => null), url: jest.fn(() => "chrome://sandbox/"),
-      evaluate: jest.fn(async () => true), isClosed: jest.fn(() => false), close: jest.fn(async () => {}),
+      locator: jest.fn(() => ({ textContent: async () => "You are adequately sandboxed." })), isClosed: jest.fn(() => false), close: jest.fn(async () => {}),
     };
     const instance = { newPage: async () => diagnostic } as unknown as BrowserContext;
     await expect(readVm2ChromiumSandboxDiagnostic(instance, current.signal)).resolves.toBe(true);
     expect(diagnostic.close).toHaveBeenCalledTimes(1);
     diagnostic.url.mockReturnValue("about:blank");
-    diagnostic.evaluate.mockClear();
+    diagnostic.locator.mockClear();
     await expect(readVm2ChromiumSandboxDiagnostic(instance, current.signal)).resolves.toBe(false);
-    expect(diagnostic.evaluate).not.toHaveBeenCalled();
+    expect(diagnostic.locator).not.toHaveBeenCalled();
     expect(diagnostic.close).toHaveBeenCalledTimes(2);
   });
 

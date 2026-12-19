@@ -65,13 +65,10 @@ export async function readVm2ChromiumSandboxDiagnostic(context: BrowserContext, 
       await candidate.goto(VM2_CHROMIUM_SANDBOX_URL, { waitUntil: "domcontentloaded" });
       signal.throwIfAborted();
       if (candidate.isClosed() || candidate.url() !== VM2_CHROMIUM_SANDBOX_URL) return;
-      const positive = await candidate.evaluate(() => {
-        // Chromium's own Desktop Linux WebUI sets this evaluated status.
-        // Do not infer Chromium's sandbox from an AppArmor label or the CLI.
-        return globalThis.location.href === "chrome://sandbox/" &&
-          globalThis.document.querySelector("#evaluation")?.textContent?.trim() ===
-            "You are adequately sandboxed.";
-      });
+      // Chromium's own internal WebUI sets this evaluated status. Playwright's
+      // locator reads it without loading DOM types into the Node project.
+      const evaluated = await candidate.locator("#evaluation").textContent();
+      const positive = evaluated?.trim() === "You are adequately sandboxed.";
       signal.throwIfAborted();
       verified = positive === true && !candidate.isClosed() && candidate.url() === VM2_CHROMIUM_SANDBOX_URL;
     });

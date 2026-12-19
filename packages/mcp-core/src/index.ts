@@ -14,6 +14,10 @@ export {
   type BrowserOnlyInheritedGrant, type BrowserOnlyLocalSelection,
 } from "./browser-only-inherited-authority.js";
 export {
+  decodeBrowserOnlyJpeg, encodeBrowserOnlyFrameWire, MAX_BROWSER_ONLY_FRAME_WIRE_BYTES,
+  MAX_BROWSER_ONLY_JPEG_BYTES, readBrowserOnlyFrameWire, type BrowserOnlyFrameWire,
+} from "./browser-only-frame-wire.js";
+export {
   createBrowserOnlyOpenedSiteReader, type BrowserOnlyOpenedSitePorts,
 } from "./browser-only-opened-site-selection.js";
 export {

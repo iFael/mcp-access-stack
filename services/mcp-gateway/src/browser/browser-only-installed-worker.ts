@@ -47,10 +47,12 @@ function dedicatedEnvironment(input: Bootstrap): NodeJS.ProcessEnv {
 const SNAP_OFF_TIMEOUT_MS = 5_000;
 const SNAP_OFF_ACK = "VM2_SNAP_SLOT_PREFLIGHT_OFF_OK\n";
 
-async function installedSnapPreflight(input: Bootstrap): Promise<boolean> {
-  const { lifetime, binding } = input;
+export async function checkBrowserOnlyVm2InstalledSlotOff(input: Readonly<{
+  releaseRoot: string; ownerScope: string; lifetime: AbortSignal;
+}>): Promise<boolean> {
+  const { lifetime, ownerScope } = input;
   if (process.platform !== "linux" || !process.getuid?.() || !(lifetime instanceof AbortSignal) || lifetime.aborted ||
-      !isAbsolute(input.releaseRoot) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}(?![\s\S])/u.test(binding.ownerScope)) return false;
+      !isAbsolute(input.releaseRoot) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}(?![\s\S])/u.test(ownerScope)) return false;
   try {
     const release = await realpath(input.releaseRoot);
     const helper = join(release, "deploy/linux/mcp-vm2-snap-supervisor-preflight.py");
@@ -83,7 +85,7 @@ async function installedSnapPreflight(input: Bootstrap): Promise<boolean> {
         } else output += chunk;
       });
       probe.once("close", code => resolve(code === 0 && !signal.aborted && output === SNAP_OFF_ACK));
-      probe.stdin.end(binding.ownerScope + "\n");
+      probe.stdin.end(ownerScope + "\n");
     });
   } catch { return false; }
 }
@@ -93,7 +95,9 @@ async function installedSnapPreflight(input: Bootstrap): Promise<boolean> {
  * a loopback HTTP probe, another child, or the default Worker. */
 export async function launchBrowserOnlyInstalledWorker(input?: Bootstrap): Promise<InstalledWorker | null> {
   if (input?.vm2SnapPreflight) {
-    const checked = await installedSnapPreflight(input);
+    const checked = await checkBrowserOnlyVm2InstalledSlotOff({
+      releaseRoot: input.releaseRoot, ownerScope: input.binding.ownerScope, lifetime: input.lifetime,
+    });
     // The probe can verify deployment facts, never authorize browser launch.
     // No live renderer, scope and observer proof means no B IPC or old Worker.
     input.vm2SnapPreflight.complete(checked ? "verified_off" : "blocked_off");
