@@ -122,6 +122,23 @@ describe("BrowserRuntime passive VM2 tabs", () => {
       context: { ownerScope: scope, signal: new AbortController().signal } };
   }
 
+  it("keeps the legacy managed-site opener unavailable on the dedicated B runtime", async () => {
+    const { runtime, store, fake, context } = await prepare();
+    try {
+      const before = await readFile(store.filePath, "utf8");
+      const input = { siteId: "private-site", taskId: exactTaskId, purpose: "synthetic-owner-open" };
+      for (const request of [input, { ...input, confirmationId: "site-confirm-fixture" }]) {
+        await expect(runtime.openAuthorizedSite(request, context)).rejects.toMatchObject({
+          code: "BROWSER_OPERATION_MODE_UNSUPPORTED",
+        });
+      }
+      expect([fake.connectCount, fake.newTabCount, fake.listTabsCount]).toEqual([0, 0, 0]);
+      expect(await readFile(store.filePath, "utf8")).toBe(before);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
   it("reads only native refs of the exact already registered owner/profile/task with no driver, recovery or checkpoint", async () => {
     const fixture = await prepare();
     const { runtime, store, fake, context } = fixture;
