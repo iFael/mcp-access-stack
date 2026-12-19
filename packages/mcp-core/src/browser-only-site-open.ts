@@ -27,6 +27,12 @@ const MAX_LEASE_MS = 120_000;
 function object(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
+// Node timers can release their event-loop reference; Edge timers are IDs.
+function unrefTimer(timer: unknown): void {
+  if (typeof timer === "object" && timer !== null && "unref" in timer && typeof timer.unref === "function") {
+    timer.unref();
+  }
+}
 function uuid(value: unknown): value is string { return typeof value === "string" && UUID.test(value); }
 function prefixed(value: unknown, prefix: string): value is string {
   return typeof value === "string" && value.startsWith(prefix) && uuid(value.slice(prefix.length));
@@ -84,7 +90,7 @@ export async function openBrowserOnlySiteOnChild(link: Link, input: BrowserOnlyO
   return new Promise(resolve => {
     let pending = true;
     const timer = setTimeout(cancel, Math.max(0, command.expiresAtMs - Date.now()));
-    timer.unref();
+    unrefTimer(timer);
     function finish(result: BrowserOnlyOpenAck | null) {
       if (!pending) return;
       pending = false;
@@ -153,7 +159,7 @@ export function bindBrowserOnlySiteOpenReceiver(link: Link, lifetime: AbortSigna
     if (!authorized) { reply(command.operationId, null); return; }
     consumed = command.operationId;
     timer = setTimeout(stop, Math.max(0, command.expiresAtMs - Date.now()));
-    timer.unref();
+    unrefTimer(timer);
     void (async () => {
       try {
         const opened = await open(command, operation.signal);
@@ -164,7 +170,7 @@ export function bindBrowserOnlySiteOpenReceiver(link: Link, lifetime: AbortSigna
         if (!ack) { reply(command.operationId, null); stop(); return; }
         clearTimeout(timer);
         timer = setTimeout(stop, Math.max(0, command.leaseExpiresAtMs - now));
-        timer.unref();
+        unrefTimer(timer);
         reply(command.operationId, ack);
       } catch {
         if (!operation.signal.aborted) reply(command.operationId, null);
