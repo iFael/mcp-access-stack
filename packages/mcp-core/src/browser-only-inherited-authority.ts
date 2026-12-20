@@ -54,7 +54,7 @@ function positive(value: unknown): value is number {
 function prefixed(value: unknown, prefix: string): value is string {
   return typeof value === "string" && value.startsWith(prefix) && uuid(value.slice(prefix.length));
 }
-function grantValue(value: unknown, now: number): BrowserOnlyInheritedGrant | null {
+export function readBrowserOnlyInheritedGrant(value: unknown, now: number): BrowserOnlyInheritedGrant | null {
   const b = record(value);
   if (!b || Object.keys(b).length !== 16 || b.purpose !== "view-frame" || b.slotId !== "auxiliary" ||
       !uuid(b.grantId) || !ref(b.sessionRef) || !ref(b.ownerUserId) || !ref(b.registrationId) ||
@@ -91,6 +91,11 @@ function send(link: Link, data: object, close: () => void): boolean {
   close();
   return false;
 }
+function unrefTimer(timer: unknown): void {
+  // Node timers support unref; Web Worker timers are numeric.
+  if (typeof timer === "object" && timer !== null && "unref" in timer && typeof timer.unref === "function") timer.unref();
+}
+
 function disconnect(link: Link): void {
   try { if (link.connected === true) link.disconnect?.(); } catch { /* Already disconnected. */ }
 }
@@ -142,7 +147,7 @@ export function createBrowserOnlyAuthoritySender(link: Link, isClaimed: (grant: 
     const controller = new AbortController();
     const toEnd = () => revoke(offer.wire);
     const timer = setTimeout(toEnd, Math.max(0, offer.grant.expiresAtMs - Date.now()));
-    timer.unref();
+    unrefTimer(timer);
     offer.signal.addEventListener("abort", toEnd, { once: true });
     active = { grant: offer.grant, wire: offer.wire, exact: offer.exact, controller, dispose: () => {
       clearTimeout(timer);
@@ -160,7 +165,7 @@ export function createBrowserOnlyAuthoritySender(link: Link, isClaimed: (grant: 
   for (const event of EVENTS) link.on(event, close);
   return Object.freeze({
     authorize(grant: BrowserOnlyInheritedGrant, signal: AbortSignal): Promise<boolean> {
-      const wire = grantValue(grant, Date.now());
+      const wire = readBrowserOnlyInheritedGrant(grant, Date.now());
       if (!wire || signal.aborted || !check(grant) || pending || seen.has(wire.grantId) || seen.size >= MAX_GRANTS) {
         return Promise.resolve(false);
       }
@@ -172,7 +177,7 @@ export function createBrowserOnlyAuthoritySender(link: Link, isClaimed: (grant: 
       const exact = stamp(epoch, wire);
       return new Promise(resolve => {
         const timer = setTimeout(close, Math.min(ACK_MS, wire.expiresAtMs - Date.now()));
-        timer.unref();
+        unrefTimer(timer);
         signal.addEventListener("abort", close, { once: true });
         pending = { grant, wire, exact, signal, finish(ok) {
           pending = undefined;
@@ -212,7 +217,7 @@ export function createBrowserOnlyAuthorityReceiver(link: Link, observeSelection:
     const grant: RuntimeGrant = Object.freeze({ binding, revoked: signal,
       observe: () => current() === grant ? { phase: "view-only-safe" as const, binding } : null });
     const timer = setTimeout(() => terminal.abort(), Math.max(0, g.expiresAtMs - Date.now()));
-    timer.unref();
+    unrefTimer(timer);
     const end = () => {
       clearTimeout(timer);
       if (active?.grant !== grant) return;
@@ -255,7 +260,7 @@ export function createBrowserOnlyAuthorityReceiver(link: Link, observeSelection:
     if (!m || closed) return;
     if (m.type === REVOKE && active && sameStamp(m.stamp, active.exact)) { active.terminal.abort(); return; }
     if (m.type !== OFFER || Object.keys(m).length !== 3) return;
-    const g = grantValue(m.grant, Date.now());
+    const g = readBrowserOnlyInheritedGrant(m.grant, Date.now());
     const incoming = record(m.stamp);
     if (!g || !uuid(incoming?.epoch)) return;
     const exact = stamp(incoming.epoch, g);

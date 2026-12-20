@@ -180,6 +180,48 @@ describe("explicit connector ingress remains disabled", () => {
     return factory;
   }
 
+  it("composes deployed B ingress only from its exact protected binding; primary never uses it", async () => {
+    const f = await connectorIngressFixture();
+    const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+    const digest = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(browserIngressFixture)));
+    const expiresAt = "2099-01-01T00:00:00.000Z";
+    const base = { ...f.env, MCP_PUBLIC_BASE_URL: "https://edge.example/",
+      MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: expiresAt,
+      MCP_BROWSER_ONLY_AUX_SLOT: JSON.stringify({ version: 1, revision: 1, ownerUserId: boundAuxiliary.ownerId,
+        registrationId: boundAuxiliary.registrationId, runtimeId: boundAuxiliary.runtimeId }) };
+    const binding = { version: 1, enabled: true, slotId: "auxiliary", purpose: "browser-only",
+      slotRevision: 1, ownerUserId: boundAuxiliary.ownerId, registrationId: boundAuxiliary.registrationId,
+      runtimeId: boundAuxiliary.runtimeId, audience: "https://edge.example/connector",
+      enrollmentOperationId: "86000000-0000-4000-8000-000000000071", keyVersion: 1, keyFingerprint: "1".repeat(64),
+      ingressSha256: digest, expiresAt };
+    const configure = (raw: string) => ({ ...base, MCP_BROWSER_ONLY_PROTECTED_INGRESS: raw });
+    const forwarded = jest.fn((_request: Request) => Promise.resolve(new Response(null, { status: 204 })));
+    f.env.MCP_SESSION.get.mockReturnValue({ fetch: forwarded });
+    for (const cfg of [base, configure(JSON.stringify({ ...binding, enabled: false })),
+      configure(JSON.stringify({ ...binding, slotRevision: 2 })), configure(JSON.stringify({ ...binding, keyVersion: 2 })),
+      configure(JSON.stringify({ ...binding, audience: "https://other.example/connector" })),
+      configure(JSON.stringify({ ...binding, ingressSha256: "1".repeat(64) })),
+      configure(JSON.stringify({ ...binding, expiresAt: "2098-01-01T00:00:00.000Z" })),
+      configure(JSON.stringify({ ...binding, token: browserIngressFixture })),
+      configure(JSON.stringify(binding).replace('{"version":1,', '{"version":2,"version":1,'))]) {
+      const blocked = issueRequest(browserIngressFixture);
+      await expectUnavailable(await f.worker.fetch(blocked, cfg as never));
+      expect(blocked.bodyUsed).toBe(false);
+    }
+    const configured = configure(JSON.stringify(binding));
+    await expectUnavailable(await f.worker.fetch(issueRequest(otherIngressFixture), configured as never));
+    await expectUnavailable(await f.worker.fetch(issueRequest(browserIngressFixture),
+      { ...configured, MCP_CONNECTOR_TOKEN: browserIngressFixture } as never));
+    expect(f.env.MCP_SESSION.get).not.toHaveBeenCalled();
+    const accepted = issueRequest(browserIngressFixture);
+    expect((await f.worker.fetch(accepted, configured as never)).status).toBe(204);
+    expect(accepted.bodyUsed).toBe(false);
+    expect(forwarded).toHaveBeenCalledWith(accepted);
+    const primary = new Request(endpoint, { headers: { upgrade: "websocket", authorization } });
+    expect((await f.worker.fetch(primary, configured as never)).status).toBe(204);
+    expect(forwarded).toHaveBeenLastCalledWith(primary);
+  });
+
   it("reserves the browser credential header even if its role or value is absent or invalid", async () => {
     const { classifyBrowserOnlyWire } = await import("../src/control-plane/browser-only-wire.js");
     const { createEdgeWorker } = await import("../src/index.js");

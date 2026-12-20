@@ -1,12 +1,13 @@
 {
   "worker": "mcp-access-stack",
-  "mode": "code-only",
+  "mode": "catalog",
   "origin": "https://mcp-access-stack.rafaeldamasio77.workers.dev",
   "previousRevision": "54b23213b0d11a7b582162eb0b8ebf93926f185e70411197babba9b2a5dde1f2",
   "previousToolCount": 149,
-  "targetRevision": "54b23213b0d11a7b582162eb0b8ebf93926f185e70411197babba9b2a5dde1f2",
+  "targetRevision": "dd024fffcd01d89f2bdee754ae1cbeddd5184ec3607954e8c446d25ad46634da",
   "targetToolCount": 149,
   "requiredTools": [
+    "browser_open",
     "credential_qualification",
     "oracle_credential_service_provision",
     "oracle_admin",

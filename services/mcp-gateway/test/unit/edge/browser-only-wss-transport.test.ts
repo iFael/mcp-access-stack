@@ -1,7 +1,8 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { createServer } from "node:http";
 import { Agent as HttpsAgent } from "node:https";
 import { describe, expect, it } from "@jest/globals";
-import type { ClientOptions } from "ws";
+import WebSocket, { WebSocketServer, type ClientOptions } from "ws";
 import {
   connectBrowserOnlyVm2Wss, withBrowserOnlyWssTransport,
 } from "../../../src/edge/browser-only-wss-transport.js";
@@ -228,6 +229,108 @@ describe("VM2 bounded WSS transport", () => {
     }
   });
 
+  it("drains the first frames sent with the native WebSocket upgrade once, then consumes the socket normally", async () => {
+    const f = rig();
+    const server = createServer();
+    const ws = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+    const atPeer = Promise.withResolvers<WebSocket>();
+    server.on("upgrade", (request, tcp, head) => {
+      // One corked stream flush contains the HTTP 101 and the first frames.
+      tcp.cork();
+      try {
+        ws.handleUpgrade(request, tcp, head, remote => {
+          remote.send('{"type":"open-site"}');
+          remote.send('{"type":"open-cancel"}');
+          remote.send('{"type":"tabs"}');
+          atPeer.resolve(remote);
+        });
+      } finally { tcp.uncork(); }
+    });
+    const listening = once(server, "listening");
+    server.listen(0, "127.0.0.1");
+    await listening;
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Fixture loopback port unavailable");
+      const result = await withBrowserOnlyWssTransport(audience, async transport => {
+        await transport.requestChallenge(request());
+        expect(await transport.attach(presentation)).toBe("attached");
+        // Delay completing bootstrap one turn; no caller receives frames yet.
+        await new Promise<void>(resolve => setImmediate(resolve));
+        return { kind: "attached" };
+      }, {
+        ...f, preserveFirstMessages: true,
+        io: { ...f.io, dial: (_url, { maxPayload }) => new WebSocket("ws://127.0.0.1:" + address.port, {
+          maxPayload: maxPayload ?? 4_096, followRedirects: false, perMessageDeflate: false,
+        }) },
+      });
+      if (result.kind !== "attached" || !result.drainEarly) throw new Error("No selected inbox");
+      const frames: string[] = [];
+      const receive = (raw: Buffer | ArrayBuffer | Buffer[], binary: boolean) => {
+        expect(binary).toBe(false);
+        expect(Buffer.isBuffer(raw)).toBe(true);
+        frames.push(raw.toString());
+      };
+      result.socket.on("message", receive);
+      expect(result.drainEarly(receive)).toBe(true);
+      expect(result.drainEarly(receive)).toBe(false);
+      expect(frames).toEqual(['{"type":"open-site"}', '{"type":"open-cancel"}', '{"type":"tabs"}']);
+      const normal = once(result.socket, "message", { signal: AbortSignal.timeout(2_000) });
+      (await atPeer.promise).send('{"type":"frame"}');
+      await normal;
+      expect(frames).toEqual(['{"type":"open-site"}', '{"type":"open-cancel"}', '{"type":"tabs"}', '{"type":"frame"}']);
+    } finally {
+      f.ingressLifetime.abort();
+      for (const remote of ws.clients) remote.terminate();
+      ws.close();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it("never publishes pre-upgrade messages or a provisional inbox after abort, binary, oversize or overflow", async () => {
+    for (const mode of ["pre-open only", "abort before commit", "binary", "oversize", "count"] as const) {
+      const f = rig();
+      const result = await withBrowserOnlyWssTransport(audience, async transport => {
+        await transport.requestChallenge(request());
+        await transport.attach(presentation);
+        if (mode === "abort before commit") f.ingressLifetime.abort();
+        return { kind: "attached" };
+      }, {
+        ...f, preserveFirstMessages: true, io: {
+          ...f.io,
+          dial() {
+            queueMicrotask(() => {
+              f.socket.emit("message", Buffer.from("not admitted"), false);
+              f.socket.open();
+              if (mode === "pre-open only") return;
+              f.socket.emit("message", Buffer.from("first"), false);
+              if (mode === "binary") f.socket.emit("message", Buffer.of(1), true);
+              if (mode === "oversize") f.socket.emit("message", Buffer.alloc(4_097), false);
+              if (mode === "count") {
+                f.socket.emit("message", Buffer.from("second"), false);
+                f.socket.emit("message", Buffer.from("third"), false);
+                f.socket.emit("message", Buffer.from("fourth"), false);
+                f.socket.emit("message", Buffer.from("fifth"), false);
+              }
+            });
+            return f.socket;
+          },
+        },
+      });
+      if (mode === "pre-open only") {
+        if (result.kind !== "attached" || !result.drainEarly) throw new Error("Expected selected inbox");
+        const delivered: Buffer[] = [];
+        expect(result.drainEarly(bytes => delivered.push(bytes))).toBe(true);
+        expect(delivered).toEqual([]);
+        f.ingressLifetime.abort();
+      } else {
+        expect(result).toEqual({ kind: "unconfirmed", phase: "attach" });
+      }
+      expect(f.socket.terminations).toBe(1);
+      expect(f.socket.listenerCount("message")).toBe(0);
+    }
+  });
+
   it("keeps a stalled or rejected upgrade private, destroys HTTP handles and does not retry", async () => {
     for (const mode of ["abort", "403", "503", "late", "handshake budget", "timeout"] as const) {
       const f = rig();
@@ -303,7 +406,12 @@ describe("VM2 WSS wrapper using real JOSE over fake I/O", () => {
     };
     const f = rig(() => Response.json({ kind: "issued", challenge }));
     const connected = await connectBrowserOnlyVm2Wss(binding, key.privateKey, f);
-    expect(connected).toEqual({ kind: "attached", socket: f.socket });
+    expect(connected).toEqual({ kind: "attached", socket: f.socket, receipt: {
+      ownerUserId: binding.ownerUserId, registrationId: binding.registrationId, runtimeId: binding.runtimeId,
+      audience: binding.audience, slotRevision: binding.slotRevision, keyVersion: binding.keyVersion,
+      keyFingerprint: binding.keyFingerprint, attemptId, browserEpoch: challenge.browserEpoch, connectionGeneration: 2,
+      leaseCeilingAtMs: Math.floor(challenge.expiresAtMs / 1000) * 1000,
+    } });
     expect(f.posts).toHaveLength(1);
     expect(f.upgrades).toHaveLength(1);
     const headers = new Headers(f.upgrades[0]!.options.headers as Record<string, string>);

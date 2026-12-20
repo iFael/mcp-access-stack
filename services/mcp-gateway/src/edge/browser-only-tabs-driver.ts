@@ -20,8 +20,14 @@ type TabsSocket = {
 
 /** Server-owned, owner-scoped list of opaque refs. This port must not open
  * or recover a browser. A peer frame cannot supply any worker/task inputs. */
-export type BrowserOnlyTabList = (signal: AbortSignal) => Promise<readonly string[]>;
-type Options = Readonly<{ now?: () => number; signal?: AbortSignal }>;
+export type BrowserOnlyTabList = (signal: AbortSignal) => Promise<readonly string[] | null>;
+type PeerDispatch = Readonly<{
+  // The selected peer receives the frames itself, including its early inbox.
+  authorizeResult(): boolean;
+  send(frame: string): boolean;
+}>;
+type Options = Readonly<{ now?: () => number; signal?: AbortSignal; peerDispatch?: PeerDispatch }>;
+type TabsHandle = (() => void) & Readonly<{ receive: FrameListener }>;
 type PendingList = Readonly<{ deadlineAtMs: number; controller: AbortController; timeout: ReturnType<typeof setTimeout> }>;
 const installed = new WeakSet<TabsSocket>();
 
@@ -43,7 +49,7 @@ function requestIdFrom(frame: unknown, isBinary: boolean): string | null {
   } catch { return null; }
 }
 
-function opaqueRefs(value: readonly string[]): string[] | null {
+function opaqueRefs(value: readonly string[] | null): string[] | null {
   if (!Array.isArray(value) || value.length > MAX_TAB_REFS) return null;
   const refs = new Set<string>();
   for (const ref of value) {
@@ -67,8 +73,8 @@ function frameFor(requestId: string, tabRefs: readonly string[] | null): string 
  * separately checks its authority/epoch again at receipt, including in-flight
  * replies from before the remote close reached this process. */
 export function attachBrowserOnlyTabsDriver(
-  socket: TabsSocket, listTabs: BrowserOnlyTabList, { now = Date.now, signal }: Options = {},
-): () => void {
+  socket: TabsSocket, listTabs: BrowserOnlyTabList, { now = Date.now, signal, peerDispatch }: Options = {},
+): TabsHandle {
   if (installed.has(socket)) throw new Error("Browser-only tab replies already bound");
   installed.add(socket);
   const seen = new Set<string>();
@@ -92,8 +98,13 @@ export function attachBrowserOnlyTabsDriver(
     try {
       let refs: string[] | null = null;
       try { refs = opaqueRefs(await listTabs(read.controller.signal)); } catch { /* No worker details on wire. */ }
+      if (!canReply(read)) return;
+      if (peerDispatch && refs && peerDispatch.authorizeResult() !== true) refs = null;
       const frame = frameFor(requestId, refs);
-      if (canReply(read)) socket.send(frame);
+      if (canReply(read)) {
+        if (peerDispatch) { if (!peerDispatch.send(frame)) stop(); }
+        else socket.send(frame);
+      }
     } catch {
       // An ambiguous send is never replayed.
       stop();
@@ -137,12 +148,14 @@ export function attachBrowserOnlyTabsDriver(
   }
 
   if (socketActive()) {
-    socket.on("message", onMessage);
-    socket.on("close", stop);
-    socket.on("error", stop);
+    if (!peerDispatch) {
+      socket.on("message", onMessage);
+      socket.on("close", stop);
+      socket.on("error", stop);
+    }
     signal?.addEventListener("abort", stop, { once: true });
   } else {
     stop();
   }
-  return stop;
+  return Object.freeze(Object.assign(stop, { receive: onMessage }));
 }

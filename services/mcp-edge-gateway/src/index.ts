@@ -1,6 +1,9 @@
 import { measureEdgeMcpRequest } from "./browser-latency.js";
 import { McpSession, type EdgeGatewayEnv } from "./mcp-session.js";
 import { createEdgeHealthStatus } from "./health.js";
+import { BROWSER_ONLY_ENROLLMENT_PATH, readBrowserOnlyEnrollmentRoutePolicy } from "./control-plane/browser-only-enrollment-route.js";
+import { BROWSER_ONLY_DESKTOP_SETUP_PATH } from "./control-plane/browser-only-desktop-route.js";
+import { acceptsBrowserOnlyDesktopSetup, readBrowserOnlyDesktopOrigin } from "./control-plane/browser-only-desktop-setup-page.js";
 import { authorizeReceiptReader, RECEIPT_READER_PATH } from "./control-plane/receipt-reader.js";
 import {
   EDGE_SESSION_NAME,
@@ -12,7 +15,8 @@ import {
   jsonResponse,
 } from "./protocol.js";
 
-import { authorizeBrowserOnlyWire, classifyBrowserOnlyWire, type BrowserOnlyProtectedWireGate } from "./control-plane/browser-only-wire.js";
+import { authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrowserOnlyIngress,
+  type BrowserOnlyProtectedWireGate } from "./control-plane/browser-only-wire.js";
 
 export { McpSession };
 
@@ -29,6 +33,19 @@ export default createEdgeWorker();
 async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOnlyGate?: BrowserOnlyProtectedWireGate): Promise<Response> {
     const latencyEntry = { monotonic: performance.now(), wall: Date.now() };
     const url = new URL(request.url);
+    if (url.pathname === BROWSER_ONLY_DESKTOP_SETUP_PATH) {
+      if (!acceptsBrowserOnlyDesktopSetup(request, readBrowserOnlyDesktopOrigin(env))) {
+        return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+      }
+      return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
+    }
+    if (url.pathname === BROWSER_ONLY_ENROLLMENT_PATH) {
+      const config = readBrowserOnlyEnrollmentRoutePolicy(env);
+      if (!config || url.origin !== config.policy.slot.origin || request.signal.aborted) {
+        return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+      }
+      return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
+    }
     if (url.pathname === RECEIPT_READER_PATH) {
       const auth = await authorizeReceiptReader(request, env);
       if (auth instanceof Response) return auth;
@@ -88,8 +105,9 @@ async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOn
       const intent = classifyBrowserOnlyWire(request, url);
       if (intent.kind !== "unmarked") {
         // A marked request never goes through legacy bearer verification.
+        const gate = browserOnlyGate ?? createDeploymentBrowserOnlyIngress(env, { stage: "worker" })?.gate;
         if ((intent.kind !== "issue" && intent.kind !== "attach") ||
-            !await authorizeBrowserOnlyWire(browserOnlyGate, request, url, env, "worker", intent.kind)) {
+            !await authorizeBrowserOnlyWire(gate, request, url, env, "worker", intent.kind)) {
           return browserOnlyConnectorUnavailable();
         }
         return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
