@@ -14,7 +14,8 @@ import ts from "typescript";
 
 import { openInheritedBWireFixture } from "./browser-only-inherited-b-wire-fixture.js";
 import {
-  ComposedDesktopProofError, composedDesktopUpgrade, fixtureBoundaryCode, proveComposedDesktop,
+  ComposedDesktopProofError, composedDesktopUpgrade, createComposedDesktopWireEvidence,
+  fixtureBoundaryCode, proveComposedDesktop,
 } from "./browser-only-composed-desktop-fixture.js";
 import { createBrowserOnlyDesktopComposition } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-composition.js";
 import { BROWSER_ONLY_DESKTOP_SETUP_PATH } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-route.js";
@@ -696,6 +697,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         MCP_BROWSER_ONLY_DESKTOP_CONTROL_ENABLED: "true",
         MCP_BROWSER_ONLY_WATCH_ENABLED: "true",
       });
+      const desktopEvidence = createComposedDesktopWireEvidence();
       const desktop = createBrowserOnlyDesktopComposition({
         origin, lane: edge.lane, store: edge.storage,
         enabled: () => readBrowserOnlyDesktopOrigin(desktopConfig) === origin,
@@ -704,9 +706,13 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
           credentialVersion: () => edge.oauth.viewerCredentialVersion(),
           devices: async () => [],
         }, "vm2-connection"),
-        readWatchEligibility: (tx, request, scope) => watcher.readDesktopWatchEligibility(tx, request, scope),
+        readWatchEligibility: async (tx, request, scope) => {
+          const eligible = await watcher.readDesktopWatchEligibility(tx, request, scope);
+          desktopEvidence.watch = eligible ? "allowed" : "denied";
+          return eligible;
+        },
       });
-      const desktopBridge = composedDesktopUpgrade(desktop);
+      const desktopBridge = composedDesktopUpgrade(desktop, desktopEvidence);
       const upgradeDesktop: typeof desktopBridge.upgrade = (req, socket, head) =>
         desktopBridge.upgrade(req, socket, head);
       server.on("upgrade", upgradeDesktop);
@@ -786,7 +792,14 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         return preview.toDataURL("image/png");
       });
       proofStage = "owner-authorized PC click/type → actual B Child → same mobile canvas";
-      await proveComposedDesktop(page, mobilePage, url, password);
+      await proveComposedDesktop(page, mobilePage, url, password, {
+        wire: desktopEvidence,
+        live: () => ({
+          leaseCurrent: Date.now() < approved.leaseExpiresAtMs,
+          connectorCurrent: edge.lane.ownsSocket(edge.socket),
+          nativeIpcConnected: worker.connected === true,
+        }),
+      });
       proofStage = "revocation clears the same two authorized surfaces";
       await confirmSite(true);
       expect(await edge.lane.readBrowserOnlyOpenedSite(edge.storage)).toBeNull();

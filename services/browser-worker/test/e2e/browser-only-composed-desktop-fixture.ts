@@ -1,4 +1,4 @@
-import type { Page } from "playwright";
+import type { Page, WebSocket as PlaywrightWebSocket } from "playwright";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -10,11 +10,73 @@ import { readBrowserOnlyDesktopSocketScope } from
 type Desktop = ReturnType<typeof createBrowserOnlyDesktopComposition>;
 type SocketPort = Parameters<Desktop["serve"]>[2];
 
+type UpgradeBoundary = "not-seen" | "path-or-headers-rejected" | "parsed" | "denied-before-101" |
+  "upgrade-adapter-failed" | "accepted";
+type TraceMessage = "challenge" | "proof" | "ready";
+type BrowserTransportError = "none" | "tls" | "client-policy" | "upgrade-rejected" | "network" | "other";
+type WebSocketClose = 1000 | 1001 | 1002 | 1003 | 1005 | 1006 | 1007 | 1008 | 1009 | 1010 | 1011 | 1012 |
+  1013 | 1014 | 1015 | "other";
+export function createComposedDesktopWireEvidence() {
+  return {
+    upgrade: "not-seen" as UpgradeBoundary,
+    exactOrigin: null as boolean | null, sameOriginFetch: null as boolean | null,
+    watch: "not-observed" as "not-observed" | "allowed" | "denied",
+    challengeSent: false, proofReceived: false, readySent: false,
+    serverClose: null as WebSocketClose | null,
+  };
+}
+type WireEvidence = ReturnType<typeof createComposedDesktopWireEvidence>;
+
+function traceType(frame: unknown): TraceMessage | undefined {
+  if (typeof frame !== "string" || frame.length > 4096) return undefined;
+  try {
+    const type: unknown = (JSON.parse(frame) as { type?: unknown } | null)?.type;
+    if (type === "challenge" || type === "proof" || type === "ready") return type;
+  } catch { /* Only fixed message types may enter diagnostics. */ }
+  return undefined;
+}
+function closeCategory(code: number): WebSocketClose {
+  switch (code) {
+    case 1000: case 1001: case 1002: case 1003: case 1005: case 1006: case 1007: case 1008:
+    case 1009: case 1010: case 1011: case 1012: case 1013: case 1014: case 1015: return code;
+    default: return "other";
+  }
+}
+function browserTransportError(error: string): BrowserTransportError {
+  if (/ERR_CERT_|ERR_SSL_|CERTIFICATE_VERIFY_FAILED/u.test(error)) return "tls";
+  if (/Content Security Policy|ERR_BLOCKED_BY_CLIENT/u.test(error)) return "client-policy";
+  if (/Unexpected response code: (?:400|401|403|404|426|500|503)\b/u.test(error)) return "upgrade-rejected";
+  if (/net::ERR_|ECONN(?:RESET|REFUSED)|network error/iu.test(error)) return "network";
+  return "other";
+}
+
+function observeComposedDesktopBrowser(pc: Page, link: string) {
+  const expected = new URL(link);
+  expected.protocol = "wss:";
+  expected.pathname += "/desktop";
+  const state = { observed: false, challengeReceived: false, proofSent: false, readyReceived: false,
+    closed: false, error: "none" as BrowserTransportError };
+  const onSocket = (socket: PlaywrightWebSocket) => {
+    if (socket.url() !== expected.href) return;
+    state.observed = true;
+    socket.on("framereceived", frame => {
+      const type = traceType(frame.payload);
+      if (type === "challenge") state.challengeReceived = true;
+      if (type === "ready") state.readyReceived = true;
+    });
+    socket.on("framesent", frame => { if (traceType(frame.payload) === "proof") state.proofSent = true; });
+    socket.on("socketerror", error => { state.error = browserTransportError(error); });
+    socket.on("close", () => { state.closed = true; });
+  };
+  pc.on("websocket", onSocket);
+  return { state, stop: () => { pc.off("websocket", onSocket); } };
+}
+
 /** Test-only Node transport for the existing HTTPS fixture. Uses the actual
  * desktop authorization before WS upgrade; distinguishes it from B connector
  * upgrades without opening another listener. Caller keeps the production
  * lane/child receive path and explicitly opts in using only fixture env. */
-export function composedDesktopUpgrade(fixture: Desktop) {
+export function composedDesktopUpgrade(fixture: Desktop, evidence: WireEvidence) {
   const origin = new URL(fixture.origin);
   if (origin.protocol !== "https:" || origin.hostname !== "127.0.0.1" || origin.origin !== fixture.origin) {
     throw new Error("Desktop browser fixture requires its existing HTTPS loopback origin");
@@ -26,7 +88,9 @@ export function composedDesktopUpgrade(fixture: Desktop) {
   function upgrade(incoming: IncomingMessage, raw: Duplex, head: Buffer): boolean {
     const url = new URL(incoming.url ?? "/", origin);
     if (!url.pathname.startsWith("/viewer/runtime/") || !url.pathname.endsWith("/desktop")) return false;
-    if (url.origin !== origin.origin) { absent(raw); return true; }
+    evidence.exactOrigin = incoming.headers.origin === origin.origin;
+    evidence.sameOriginFetch = incoming.headers["sec-fetch-site"] === "same-origin";
+    if (url.origin !== origin.origin) { evidence.upgrade = "path-or-headers-rejected"; absent(raw); return true; }
     const lifecycle = new AbortController();
     raw.once("close", () => lifecycle.abort());
     const headers = new Headers();
@@ -36,31 +100,45 @@ export function composedDesktopUpgrade(fixture: Desktop) {
     }
     const request = new Request(url, { method: incoming.method ?? "GET", headers, signal: lifecycle.signal });
     const scope = readBrowserOnlyDesktopSocketScope(request, origin.origin);
-    if (!scope) { absent(raw); return true; }
+    if (!scope) { evidence.upgrade = "path-or-headers-rejected"; absent(raw); return true; }
+    evidence.upgrade = "parsed";
     let ws: WebSocket | undefined;
     const socket: SocketPort = {
       accept() {
         if (lifecycle.signal.aborted || raw.destroyed || ws) throw new Error("Fixture desktop upgrade is not live");
         server.handleUpgrade(incoming, raw, head, accepted => { ws = accepted; });
-        if (!ws) throw new Error("Fixture desktop upgrade was not accepted");
+        if (!ws) { evidence.upgrade = "upgrade-adapter-failed"; throw new Error("Fixture desktop upgrade was not accepted"); }
+        evidence.upgrade = "accepted";
+        ws.on("close", code => { evidence.serverClose = closeCategory(code); });
       },
       close(code, reason) { ws?.close(code, reason); },
       send(text) {
         if (!ws) throw new Error("Fixture desktop socket must be accepted first");
         ws.send(text);
+        const type = traceType(text);
+        if (type === "challenge") evidence.challengeSent = true;
+        if (type === "ready") evidence.readySent = true;
       },
       addEventListener(type, listener) {
         if (!ws) throw new Error("Fixture desktop socket must be accepted first");
         if (type === "message") ws.on("message", (data, binary) => {
           const callback = listener as (event: MessageEvent) => void;
-          callback({ data: binary ? null : data.toString() } as MessageEvent);
+          const text = binary ? null : data.toString();
+          if (traceType(text) === "proof") evidence.proofReceived = true;
+          callback({ data: text } as MessageEvent);
         });
         else ws.on(type, () => { (listener as () => void)(); });
       },
     };
     void fixture.serve(request, scope, socket).then(accepted => {
-      if (!accepted && !ws) absent(raw);
-    }, () => { if (!ws) absent(raw); else ws.terminate(); });
+      if (!accepted && !ws) {
+        if (evidence.upgrade !== "upgrade-adapter-failed") evidence.upgrade = "denied-before-101";
+        absent(raw);
+      }
+    }, () => {
+      if (!ws) { evidence.upgrade = "upgrade-adapter-failed"; absent(raw); }
+      else ws.terminate();
+    });
     return true;
   }
   return Object.freeze({
@@ -168,7 +246,12 @@ async function requireUiOutcome(
 
 /** Both authentic Viewer sessions already watch the exact native child
  * URL; caller must install the real desktop route, never a mock input echo. */
-export async function proveComposedDesktop(pc: Page, iphone: Page, link: string, password: string) {
+export async function proveComposedDesktop(pc: Page, iphone: Page, link: string, password: string,
+  channel: Readonly<{
+    wire: WireEvidence;
+    live(): Readonly<{ leaseCurrent: boolean; connectorCurrent: boolean; nativeIpcConnected: boolean }>;
+  }>,
+) {
   await desktopOperation("separate-watch-sessions", async () => {
     if (pc.context() === iphone.context() || pc.url() !== link || iphone.url() !== link ||
         await iphone.locator(toggle).isVisible() || await iphone.locator(pairLink).isVisible()) {
@@ -225,10 +308,27 @@ export async function proveComposedDesktop(pc: Page, iphone: Page, link: string,
     pc.locator(toggle).waitFor({ state: "visible", timeout: 4000 }));
   await desktopOperation("PC-front", async () => pc.bringToFront());
   await Promise.all([expectColor(pc, 0, "PC", "initial"), expectColor(iphone, 0, "mobile", "initial")]);
-  await desktopOperation("control-toggle", async () => pc.locator(toggle).click({ timeout: 4000 }));
-  await desktopOperation("desktop-channel-ready", async () =>
-    requireUiOutcome(pc, "desktop-channel-ready", "Controle ativo neste PC. Selecione a imagem para usar o teclado.",
-      "Controle encerrado. O acompanhamento continua.", "transport-closed"));
+  const browser = observeComposedDesktopBrowser(pc, link);
+  try {
+    await desktopOperation("control-toggle", async () => pc.locator(toggle).click({ timeout: 4000 }));
+    await desktopOperation("desktop-channel-ready", async () =>
+      requireUiOutcome(pc, "desktop-channel-ready", "Controle ativo neste PC. Selecione a imagem para usar o teclado.",
+        "Controle encerrado. O acompanhamento continua.", "transport-closed"));
+  } catch (error) {
+    // Snapshot synchronously at failure. A browser read here could obscure
+    // the original error or let the lease expire before it is observed.
+    const { leaseCurrent, connectorCurrent, nativeIpcConnected } = channel.live();
+    const { observed, challengeReceived, proofSent, readyReceived, closed, error: browserError } = browser.state;
+    const { upgrade, exactOrigin, sameOriginFetch, watch, challengeSent, proofReceived, readySent, serverClose } = channel.wire;
+    process.stderr.write("[vm2-desktop-channel] " + JSON.stringify({
+      stage: "pre-input-handshake", leaseCurrent, connectorCurrent, nativeIpcConnected,
+      browser: { observed, challengeReceived, proofSent, readyReceived, closed, error: browserError },
+      server: { upgrade, exactOrigin, sameOriginFetch, watch, challengeSent, proofReceived, readySent, serverClose },
+    }) + "\n");
+    throw error;
+  } finally {
+    browser.stop();
+  }
   const image = pc.locator(canvas);
   await desktopOperation("PC-click", async () => {
     const position = await image.evaluate(node => {
