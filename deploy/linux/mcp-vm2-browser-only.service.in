@@ -1,0 +1,28 @@
+# Inert provisioning template. Do not install, unmask, enable or start as an
+# artifact step. Render only from an independently authorized protected host
+# provisioning operation with the exact verified bootstrap and credential paths.
+# Deliberately no automatic installation/restart, and no ExecStart via current.
+# An unconfirmed exit or slot leaves the launcher holding maintenance. Check the
+# fixed status and exact owned launch/slot in the approved operator channel;
+# reconcile from verified quiescence, never delete a marker or restart on timeout.
+[Unit]
+Description=MCP VM2 browser-only protected one-shot lease
+
+[Service]
+Type=simple
+User=mcp-vm2-browser-only
+Group=mcp-vm2-browser-only
+UMask=0077
+WorkingDirectory=/
+ExecStart=/usr/bin/python3 -I -B /opt/mcp-vm2-browser-only/bootstrap/mcp-vm2-browser-only-launcher.py
+RuntimeDirectory=mcp-vm2-browser-only mcp-vm2-browser-only/runtime mcp-vm2-browser-only/private
+RuntimeDirectoryMode=0700
+LoadCredential=vm2-enrollment:@VM2_ENROLLMENT_CREDENTIAL_FILE@
+LoadCredential=vm2-ed25519-pkcs8:@VM2_ED25519_CREDENTIAL_FILE@
+LoadCredential=vm2-ingress-token:@VM2_INGRESS_CREDENTIAL_FILE@
+StandardInput=null
+Restart=no
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=infinity
+SendSIGKILL=no

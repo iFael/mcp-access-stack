@@ -55,9 +55,13 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     taskId?: string;
     frameCapture?: (signal: AbortSignal) => Promise<{ data: string; width: number; height: number } | null>;
     nativeGroup?: { ended: AbortSignal; member(remoteTabId: string): AbortSignal | null; viewTabId?: string };
+    siteOrigins?: string[];
   } = {}) {
     const directory = await makeTemporaryDirectory();
     const config = makeConfig(directory);
+    if (options.siteOrigins) config.privateSitePolicies = (config.privateSitePolicies ?? []).map(policy => ({
+      ...policy, allowedOrigins: options.siteOrigins!, loginStrategy: "none",
+    }));
     config.profileMode = "persistent";
     config.taskIdleTtlMs = 120_000;
     const store = new BrowserSessionRegistry(directory);
@@ -157,15 +161,99 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     } finally { await runtime.shutdown(); }
   });
 
+  it("uses the protected site origin witness only as a pre-navigation veto", async () => {
+    const origin = "https://dev-private.example.test";
+    const hasher = async (value: string) => Array.from(new Uint8Array(await crypto.subtle.digest(
+      "SHA-256", new TextEncoder().encode(value))), byte => byte.toString(16).padStart(2, "0")).join("");
+    for (const localOrigins of [[origin], [origin, "https://other.example.test"]]) {
+      const groupLifetime = new AbortController().signal;
+      const { runtime, binding, frameNewTab, frameConnect } = await prepare({
+        frameCapture: async () => null, nativeGroup: { ended: groupLifetime, member: () => groupLifetime },
+        siteOrigins: localOrigins,
+      });
+      try {
+        const operation = { ownerUserId: binding.ownerScope, taskId: binding.taskId, sessionId: binding.sessionId,
+          operationId: crypto.randomUUID(), siteId: "private-site", registrationId: "fixture-registration",
+          policyRevision: 2, runtimeId: "rt_" + crypto.randomUUID(), browserEpoch: crypto.randomUUID(),
+          connectionGeneration: 1, attemptId: "bca_" + crypto.randomUUID(), slotRevision: 2,
+          expiresAtMs: Date.now() + 2_000, leaseExpiresAtMs: Date.now() + 3_000,
+          originSha256: await hasher("https://not-the-approved-origin.example.test"),
+        };
+        const open = jest.fn(async () => null);
+        await expect(runtime.openBrowserOnlyConfiguredSite(operation, groupLifetime, open)).resolves.toBeNull();
+        expect(open).not.toHaveBeenCalled();
+        await expect(runtime.openBrowserOnlyConfiguredSite({ ...operation, originSha256: await hasher(origin) },
+          groupLifetime, open)).resolves.toBeNull();
+        expect(open).toHaveBeenCalledTimes(localOrigins.length === 1 ? 1 : 0);
+        expect(frameNewTab).not.toHaveBeenCalled();
+        expect(frameConnect).not.toHaveBeenCalled();
+      } finally { await runtime.shutdown(); }
+    }
+  });
+
+  it("retires only the exact protected B tab when its admitted operation is cancelled", async () => {
+    const origin = "https://dev-private.example.test";
+    const transport = new AbortController();
+    const group = new AbortController();
+    const newMember = new AbortController();
+    const originalMember = new AbortController();
+    const document = new AbortController();
+    const remote: BrowserDriverTab = {
+      id: "exact-new-B-page", index: 5, current: true, title: "Synthetic report",
+      url: origin + "/app", crashed: false,
+    };
+    const f = await prepare({
+      frameCapture: async () => null,
+      nativeGroup: {
+        ended: group.signal,
+        member: id => id === "direct:page:exact-new-B-page" ? newMember.signal :
+          id === "fixture-page-0" ? originalMember.signal : null,
+      },
+      siteOrigins: [origin],
+    });
+    f.frameReader?.mockReturnValue({ ended: document.signal, isCurrent: () => !document.signal.aborted, read: async () => null });
+    const retireExact = jest.fn(async () => {});
+    try {
+      const now = Date.now();
+      const opened = await f.runtime.openBrowserOnlyConfiguredSite({
+        ownerUserId: f.binding.ownerScope, sessionId: f.binding.sessionId, taskId: f.binding.taskId,
+        operationId: crypto.randomUUID(), siteId: "private-site", registrationId: "fixture-registration",
+        policyRevision: 1, runtimeId: "rt_" + crypto.randomUUID(), browserEpoch: crypto.randomUUID(),
+        connectionGeneration: 1, attemptId: "bca_" + crypto.randomUUID(), slotRevision: 2,
+        expiresAtMs: now + 5_000, leaseExpiresAtMs: now + 20_000,
+      }, transport.signal, async () => ({ remote, close: retireExact }));
+      if (!opened) throw new Error("Expected the exact authorized B opening before cancellation");
+      expect(opened.result.tab).toMatchObject({ protected: true, sticky: true, ownership: "mcp" });
+      expect(f.runtime.readPassiveBrowserOnlyTabRefs(f.context)).toEqual(expect.arrayContaining([tabId, opened.result.tab.tabId]));
+      await expect(f.runtime.closeTab({ tabId: opened.result.tab.tabId })).rejects.toMatchObject({ code: "TAB_PROTECTED" });
+      expect(retireExact).not.toHaveBeenCalled();
+
+      transport.abort();
+      expect(opened.selection.ended.aborted).toBe(true);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(retireExact).toHaveBeenCalledTimes(1);
+      expect(f.runtime.readPassiveBrowserOnlyTabRefs(f.context)).toEqual([tabId]);
+      expect(f.runtime.readBrowserOnlyOpenedSitePage()).toBeNull();
+      newMember.abort();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(retireExact).toHaveBeenCalledTimes(1);
+      expect(f.frameConnect).not.toHaveBeenCalled();
+    } finally {
+      transport.abort();
+      await f.runtime.shutdown();
+    }
+  });
+
   it("reads only native refs of the exact already registered owner/profile/task with no driver, recovery or checkpoint", async () => {
     const fixture = await prepare();
-    const { runtime, store, fake, context } = fixture;
+    const { runtime, store, fake, context, binding } = fixture;
     const before = await readFile(store.filePath, "utf8");
     const save = jest.spyOn(BrowserSessionRegistry.prototype, "save");
     const resolve = jest.spyOn(BrowserTaskRegistry.prototype, "resolveScoped");
     const connection = jest.spyOn(fake, "isConnected");
     try {
       expect(runtime.readPassiveBrowserOnlyTabRefs(context)).toEqual([tabId]);
+      expect(runtime.createBrowserOnlyPassiveTabReader(binding, new AbortController().signal)).toBeNull();
       // An apparently connected driver with no usable page would let the
       // ordinary tabs path enter ensureConnection. Passive must not inspect it.
       fake.dropAllPages();

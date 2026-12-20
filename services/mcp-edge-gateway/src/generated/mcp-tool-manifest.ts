@@ -21083,18 +21083,93 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Opens or safely reuses an MCP-owned browser tab. On the local companion, browserMode defaults to personal and operates in the existing authenticated Chrome profile through the MCP V3 extension; managed mode is unavailable without a managed provider. The selected mode stays bound to the returned tab/task; Personal mode accepts local development HTTP(S) servers, explicit local file URLs with Chrome file permission, and supported Chrome settings pages for navigation only. Managed mode and configured protected origins retain their private-site policy. about:blank is rejected. In personal Chrome every tab belongs to a task and its tab group. Omit taskId to reuse the current conversation's default task when its session is available; always reuse the returned tab.taskId for additional tabs of that task. A new explicit taskId creates a separate task; a task holds at most 20 tabs. Next: browser_snapshot for refs, or browser_extract to read the page.",
+    "description": "Opens or safely reuses an MCP-owned browser tab. On the local companion, browserMode defaults to personal and operates in the existing authenticated Chrome profile through the MCP V3 extension; managed mode is unavailable without a managed provider. The selected mode stays bound to the returned tab/task; Personal mode accepts local development HTTP(S) servers, explicit local file URLs with Chrome file permission, and supported Chrome settings pages for navigation only. Managed mode and configured protected origins retain their private-site policy. about:blank is rejected. In personal Chrome every tab belongs to a task and its tab group. Omit taskId to reuse the current conversation's default task when its session is available; always reuse the returned tab.taskId for additional tabs of that task. A new explicit taskId creates a separate task; a task holds at most 20 tabs. For the auxiliary VM2 through the authorized Edge opener only, use browserMode=browser-only with a configured siteId and a lowercase UUIDv4 operationId. Reuse that ID only to reconcile the same request. No URL, task, owner, device or runtime override is accepted in this mode, and it does not fall back to a local browser. Next: browser_snapshot for refs, or browser_extract to read the page.",
     "execution": {
       "taskSupport": "forbidden"
     },
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "additionalProperties": false,
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "browserMode": {
+              "enum": [
+                "managed",
+                "personal"
+              ],
+              "type": "string"
+            },
+            "deviceId": {
+              "pattern": "^dev_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "knownRevision": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "protected": {
+              "type": "boolean"
+            },
+            "purpose": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reusable": {
+              "type": "boolean"
+            },
+            "runtimeId": {
+              "pattern": "^rt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "sticky": {
+              "type": "boolean"
+            },
+            "taskId": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "url": {
+              "format": "uri",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "browserMode": {
+              "const": "browser-only",
+              "type": "string"
+            },
+            "operationId": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])",
+              "type": "string"
+            },
+            "siteId": {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,63}(?![\\s\\S])",
+              "type": "string"
+            }
+          },
+          "required": [
+            "browserMode",
+            "siteId",
+            "operationId"
+          ],
+          "type": "object"
+        }
+      ],
       "properties": {
         "browserMode": {
           "enum": [
             "managed",
-            "personal"
+            "personal",
+            "browser-only"
           ],
           "type": "string"
         },
@@ -21106,6 +21181,10 @@ export const EDGE_MCP_TOOL_MANIFEST = [
           "maximum": 9007199254740991,
           "minimum": 0,
           "type": "integer"
+        },
+        "operationId": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])",
+          "type": "string"
         },
         "protected": {
           "type": "boolean"
@@ -21120,6 +21199,10 @@ export const EDGE_MCP_TOOL_MANIFEST = [
         },
         "runtimeId": {
           "pattern": "^rt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "siteId": {
+          "pattern": "^[a-z0-9][a-z0-9-]{0,63}(?![\\s\\S])",
           "type": "string"
         },
         "sticky": {
@@ -34671,15 +34754,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "e06684aeebfd824d581ac112189e94dd8b856282b6226dbed27bc26a266ddbf0",
-  "serverVersion": "0.4.0-catalog.ce06684aeebfd.seff6645bb33d",
+  "contractRevision": "d6d31b9088f39025036fc981144b9777457822aa2754b5b4502e551772ece1a6",
+  "serverVersion": "0.4.0-catalog.cd6d31b9088f3.seff6645bb33d",
   "toolCount": 149,
   "toolSetRevision": "eff6645bb33d21a050d79ad3a442500344cb979983e437a8a066c34ba4784643"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.ce06684aeebfd.seff6645bb33d"
+  "version": "0.4.0-catalog.cd6d31b9088f3.seff6645bb33d"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack (MCP GPT - OFICIAL V3). At the start or resumption of MCP work, discover the MCP V3 tools through the host tool discovery mechanism if they are not already available; rediscover once if the namespace is missing. Before reporting MCP or workspace access unavailable, call list_workspaces or get_workspace_context for the known workspace. A missing preloaded tool is not evidence of an unavailable execution plane. Distinguish missing tool discovery, stale catalog, AGENT_UNAVAILABLE, and workspace authorization; report the actual error or that discovery found no callable MCP tool. Do not use unrelated tools as a fallback. Never require the user to ask for this initial verification again. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

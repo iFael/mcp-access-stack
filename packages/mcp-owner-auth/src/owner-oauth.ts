@@ -36,6 +36,30 @@ type OwnerClient = {
   response_types: string[];
 };
 
+export type PinnedBrowserOnlyOAuthClient = Readonly<{ clientId: string; redirectUri: string }>;
+
+export function isPinnedBrowserOnlyOAuthClient(value: PinnedBrowserOnlyOAuthClient): boolean {
+  if (typeof value?.clientId !== "string" ||
+      !/^mcp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/u.test(value.clientId) ||
+      typeof value.redirectUri !== "string" || value.redirectUri.length > 512) return false;
+  try {
+    const redirect = new URL(value.redirectUri);
+    return redirect.href === value.redirectUri && redirect.origin === "https://chatgpt.com" &&
+      !redirect.username && !redirect.password && !redirect.search && !redirect.hash &&
+      /^\/connector\/oauth\/[A-Za-z0-9._~-]+(?![\s\S])/u.test(redirect.pathname);
+  } catch { return false; }
+}
+
+/** The identifier comes from trusted policy, not a form field or the client name. */
+export async function hasPinnedBrowserOnlyOAuthClient(storage: Pick<OwnerOAuthStorage, "get">,
+  expected: PinnedBrowserOnlyOAuthClient): Promise<boolean> {
+  if (!isPinnedBrowserOnlyOAuthClient(expected)) return false;
+  const row = await storage.get<OwnerClient>(clientKey(expected.clientId));
+  return row?.client_id === expected.clientId && row.token_endpoint_auth_method === "none" &&
+    Array.isArray(row.redirect_uris) && row.redirect_uris.length === 1 && row.redirect_uris[0] === expected.redirectUri &&
+    Array.isArray(row.grant_types) && row.grant_types.includes("authorization_code");
+}
+
 type AuthorizationCodeRecord = {
   clientId: string;
   redirectUri: string;
@@ -44,6 +68,7 @@ type AuthorizationCodeRecord = {
   resource: string;
   expiresAtMs: number;
   userId?: string;
+  browserOnlyAuthorizationVersion?: string;
 };
 
 type RefreshTokenRecord = {
@@ -53,6 +78,7 @@ type RefreshTokenRecord = {
   expiresAt: number;
   credentialVersion?: string;
   userId?: string;
+  browserOnlyAuthorizationVersion?: string;
 };
 
 type RevokedAccessRecord = { expiresAt: number };
@@ -107,6 +133,7 @@ type OwnerAccessClaims = {
   client_id: string;
   owner_scope: "owner";
   user_id?: string;
+  browser_only_credential_version?: string;
   iat: number;
   exp: number;
   jti: string;
@@ -176,6 +203,34 @@ export class EdgeOwnerOAuth {
     throw new EdgeAuthenticationError(401, "invalid_token", this.challenge);
   }
 
+
+  /** Narrow read-only consumer for a CURRENT browser-only policy. No token,
+   * jti or caller-supplied principal can be promoted into standing consent. */
+  async authenticatePinnedBrowserOnlyClient(request: Request, tx: Pick<OwnerOAuthStorage, "get">,
+    expected: PinnedBrowserOnlyOAuthClient & Readonly<{ ownerUserId: string; credentialVersion: string; notBeforeMs: number }>)
+    : Promise<Readonly<{ ownerUserId: string; clientId: string; subject: string; expiresAtMs: number }> | null> {
+    try {
+      const token = readBearerToken(request.headers.get("authorization"));
+      if (request.signal.aborted || !token || !Number.isSafeInteger(expected.notBeforeMs) || expected.notBeforeMs <= 0) return null;
+      const material = await readPinnedVersionedOwnerCredential(tx, expected.ownerUserId);
+      if (material?.credentialVersion !== expected.credentialVersion) return null;
+      // The caller may already hold a DO transaction. Read the signing
+      // material from that snapshot, not from an outer storage request/cache.
+      const pinnedKey = await crypto.subtle.importKey("raw", toArrayBuffer(decodeBase64UrlBytes(material.signingKey)),
+        { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+      const claims = await this.verifyAccessToken(token, pinnedKey);
+      const now = nowSeconds();
+      if (claims.client_id !== expected.clientId || claims.user_id !== expected.ownerUserId ||
+          claims.sub !== "user:" + expected.ownerUserId ||
+          claims.browser_only_credential_version !== expected.credentialVersion ||
+          !parseScopes(claims.scope).includes(this.requiredScope) ||
+          !Number.isSafeInteger(claims.iat) || !Number.isSafeInteger(claims.exp) ||
+          claims.iat < Math.ceil(expected.notBeforeMs / 1000) || claims.iat > now || claims.exp <= now ||
+          await tx.get<unknown>(revokedAccessKey(claims.jti)) !== undefined ||
+          !await hasPinnedBrowserOnlyOAuthClient(tx, expected) || request.signal.aborted) return null;
+      return { ownerUserId: expected.ownerUserId, clientId: expected.clientId, subject: claims.sub, expiresAtMs: claims.exp * 1000 };
+    } catch { return null; }
+  }
 
   async isConfigured(): Promise<boolean> {
     if (this.config.ownerSecret !== undefined && this.config.ownerSecret.length >= 16) return true;
@@ -310,9 +365,9 @@ export class EdgeOwnerOAuth {
       scopes.length === 0 || !scopes.every((scope) => this.config.scopes.includes(scope))
     ) return oauthError("invalid_request", 400);
 
-    const passwordConfigured = (await this.currentCredentialVersion()) !== undefined;
+    const authorizationVersion = await this.currentCredentialVersion();
 
-    if (!passwordConfigured) {
+    if (authorizationVersion === undefined) {
       return htmlResponse(
         this.authorizationPage(
           client,
@@ -348,6 +403,8 @@ export class EdgeOwnerOAuth {
       );
     }
 
+    const browserOnlyEpoch = isPinnedBrowserOnlyOAuthClient({ clientId, redirectUri }) &&
+      await verifyPinnedOwnerPassword(this.storage, userId, authorizationVersion, supplied) ? authorizationVersion : undefined;
     const code = `code-${randomToken()}`;
     await this.storage.put(codeKey(await sha256Base64Url(code)), {
       clientId,
@@ -357,6 +414,7 @@ export class EdgeOwnerOAuth {
       resource,
       expiresAtMs: Date.now() + AUTHORIZATION_CODE_TTL_MS,
       userId,
+      ...(browserOnlyEpoch === undefined ? {} : { browserOnlyAuthorizationVersion: browserOnlyEpoch }),
     } satisfies AuthorizationCodeRecord);
     const target = new URL(redirectUri);
     target.searchParams.set("code", code);
@@ -398,7 +456,8 @@ export class EdgeOwnerOAuth {
       const verifier = fields.get("code_verifier") ?? "";
       if ((await sha256Base64Url(verifier)) !== record.codeChallenge) return oauthError("invalid_grant", 400);
       await this.storage.delete(key);
-      return jsonResponse(await this.issueTokens(clientId, record.scopes, record.resource, record.userId));
+      return jsonResponse(await this.issueTokens(clientId, record.scopes, record.resource, record.userId,
+        record.browserOnlyAuthorizationVersion));
     }
 
     if (grantType === "refresh_token") {
@@ -413,7 +472,8 @@ export class EdgeOwnerOAuth {
       const requested = parseScopes(fields.get("scope") ?? record.scopes.join(" "));
       if (!requested.every((scope) => record.scopes.includes(scope))) return oauthError("invalid_scope", 400);
       await this.storage.delete(key);
-      return jsonResponse(await this.issueTokens(clientId, requested, record.resource, record.userId));
+      return jsonResponse(await this.issueTokens(clientId, requested, record.resource, record.userId,
+        record.browserOnlyAuthorizationVersion));
     }
 
     return oauthError("unsupported_grant_type", 400);
@@ -434,8 +494,15 @@ export class EdgeOwnerOAuth {
     return new Response(null, { status: 200, headers: { "cache-control": "no-store" } });
   }
 
-  private async issueTokens(clientId: string, scopes: string[], resource: string, userId?: string): Promise<Record<string, unknown>> {
+  private async issueTokens(clientId: string, scopes: string[], resource: string, userId?: string,
+    authorizedBrowserOnlyVersion?: string): Promise<Record<string, unknown>> {
     const now = nowSeconds();
+    // An old pending authorization code or refresh cannot acquire a newer
+    // epoch merely by being redeemed after rotation. Legacy credentials
+    // still work for their existing non-B operations.
+    const browserOnlyVersion = userId !== undefined && authorizedBrowserOnlyVersion !== undefined &&
+      await readPinnedOwnerCredentialVersion(this.storage, userId) === authorizedBrowserOnlyVersion
+      ? authorizedBrowserOnlyVersion : undefined;
     const claims: OwnerAccessClaims = {
       iss: this.config.publicBaseUrl.href,
       aud: resource,
@@ -444,6 +511,7 @@ export class EdgeOwnerOAuth {
       client_id: clientId,
       owner_scope: "owner",
       ...(userId === undefined ? {} : { user_id: userId }),
+      ...(browserOnlyVersion === undefined ? {} : { browser_only_credential_version: browserOnlyVersion }),
       iat: now,
       exp: now + this.config.accessTokenTtlSeconds,
       jti: crypto.randomUUID(),
@@ -458,6 +526,7 @@ export class EdgeOwnerOAuth {
       expiresAt: now + this.config.refreshTokenTtlSeconds,
       ...(credentialVersion === undefined ? {} : { credentialVersion }),
       ...(userId === undefined ? {} : { userId }),
+      ...(browserOnlyVersion === undefined ? {} : { browserOnlyAuthorizationVersion: browserOnlyVersion }),
     } satisfies RefreshTokenRecord);
     return {
       access_token: accessToken,
@@ -476,7 +545,7 @@ export class EdgeOwnerOAuth {
     return `${signingInput}.${base64UrlBytes(signature)}`;
   }
 
-  private async verifyAccessToken(token: string): Promise<OwnerAccessClaims> {
+  private async verifyAccessToken(token: string, pinnedKey?: CryptoKey): Promise<OwnerAccessClaims> {
     const parts = token.split(".");
     if (parts.length !== 3) throw new Error("invalid token");
     const [encodedHeader, encodedPayload, encodedSignature] = parts as [string, string, string];
@@ -485,7 +554,7 @@ export class EdgeOwnerOAuth {
     if (!isRecord(header) || header.alg !== "HS256" || header.typ !== "JWT" || !isOwnerClaims(payload)) throw new Error("invalid token");
     const valid = await crypto.subtle.verify(
       "HMAC",
-      await this.hmacKey(),
+      pinnedKey ?? await this.hmacKey(),
       toArrayBuffer(decodeBase64UrlBytes(encodedSignature)),
       new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`),
     );

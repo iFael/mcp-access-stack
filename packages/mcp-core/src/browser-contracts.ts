@@ -246,6 +246,14 @@ export const browserOpenInputSchema = z
   .strict();
 export type BrowserOpenInput = z.infer<typeof browserOpenInputSchema>;
 
+// Public MCP argument contract for the isolated Edge opener only. The ordinary
+// managed/personal BrowserExecutor contract above does not accept this mode.
+export const browserOnlyOpenInputSchema = z.object({
+  browserMode: z.literal("browser-only"),
+  siteId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}(?![\s\S])/u),
+  operationId: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/u),
+}).strict();
+
 export const browserTabResultSchema = z
   .object({
     tab: browserTabSchema,

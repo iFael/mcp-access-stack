@@ -34,14 +34,29 @@ if (siteMode) {
 }
 let driver;
 let runtime;
+let finishOwnedBrowser;
+let disposeOwnedBrowser;
 let dnrUpstream;
 const dnrSockets = new Set();
 const mark = phase => process.stderr.write("DNR fixture: " + phase + "\n");
+class FixtureDeadlineError extends Error {}
+function reportCleanup(step, error) {
+  if (!siteMode) return;
+  const code = error instanceof FixtureDeadlineError ? "deadline"
+    : error?.code === "ERR_ASSERTION" ? "assertion" : "failed";
+  process.stderr.write("[vm2-native-child-cleanup] " + JSON.stringify({ step, code }) + "\n");
+}
+function publishRuntimeRetirement(step) {
+  if (!process.connected) return;
+  const type = "fixture:product-exact-page-retired";
+  const message = step ? { type, outcome: "failed", step } : { type, outcome: "closed" };
+  try { process.send(message, () => {}); } catch { /* The parent requires an ACK. */ }
+}
 async function within(phase, operation) {
   let timer;
   try {
     return await Promise.race([operation, new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error("Fixture deadline: " + phase)), 5_000);
+      timer = setTimeout(() => reject(new FixtureDeadlineError("Fixture deadline: " + phase)), 5_000);
     })]);
   } finally { clearTimeout(timer); }
 }
@@ -112,7 +127,15 @@ try {
     } else if (request.url === "/allowed") {
       counted.allowed++;
       reply.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>DNR fixture</title>" +
-        (siteMode ? "<style>html,body{margin:0;background:#ef1510}</style>" : ""));
+        (siteMode ? "<style>html,body{margin:0;background:#ef1510}</style>" : "") +
+        (siteMode && start?.desktopProbe === true ? `<div id="pc-proof" style="position:fixed;top:16px;left:16px;width:32px;height:32px;background:#e01e1e"></div>
+<input id="pc-input" type="text" aria-label="Synthetic input" style="position:fixed;top:64px;left:32px;width:240px;height:36px">
+<script>
+const box = document.getElementById("pc-input");
+const mark = document.getElementById("pc-proof");
+box.addEventListener("focus", () => { mark.style.background = "#1e1ee0"; });
+box.addEventListener("input", () => { if (box.value === "x") mark.style.background = "#1ee01e"; });
+</script>` : ""));
     } else if (request.url === "/excluded") {
       counted.excluded++;
       reply.writeHead(204).end();
@@ -196,15 +219,76 @@ try {
     [startUrl, '<!doctype html><title>Start</title><h1>Start</h1><a href="/detail">Open details</a>'],
     [detailUrl, '<!doctype html><title>Detail</title><h1>Detail</h1><div style="height: 3200px"></div>'],
   ]);
+  const contextPagesBeforeObserver = siteMode ? new Set(browser.pages()) : null;
   const group = await observeBrowserOnlyNativeGroup(browser, extensionOrigin, lifetime.signal);
   if (!group) throw new Error("Expected the private extension document with site service workers blocked");
+  if (contextPagesBeforeObserver) {
+    const observers = browser.pages().filter(page => !contextPagesBeforeObserver.has(page) &&
+      page.context() === browser && page.url() === extensionOrigin + "/observe.html");
+    assert.equal(observers.length, 1, "Expected one new owned native observer");
+    const [observer] = observers;
+    let signalObserverClose;
+    const observerClosed = new Promise(resolve => { signalObserverClose = resolve; });
+    if (observer.isClosed()) signalObserverClose();
+    else observer.once("close", signalObserverClose);
+
+    let closeAttempts = 0;
+    let closeSettled = false;
+    let closeFulfilled = false;
+    let closeWasEarly = false;
+    let closeObservedInFlight = false;
+    let signalContextClose;
+    const contextClosed = new Promise(resolve => { signalContextClose = resolve; });
+    const onContextClose = () => {
+      closeWasEarly = closeAttempts === 0;
+      closeObservedInFlight = closeAttempts === 1 && !closeSettled;
+      signalContextClose();
+    };
+    browser.once("close", onContextClose);
+    const closeContext = browser.close;
+    const originalCloseDescriptor = Object.getOwnPropertyDescriptor(browser, "close");
+    // Observe the same driver-owned persistent close without changing its return
+    // value, consuming its rejection, or sending a second close.
+    const watchClose = function (...args) {
+      const watching = this === browser && ++closeAttempts === 1;
+      const closing = closeContext.apply(this, args);
+      if (watching) {
+        void closing.then(
+          () => { closeSettled = true; closeFulfilled = true; },
+          () => { closeSettled = true; },
+        );
+      }
+      return closing;
+    };
+    browser.close = watchClose;
+    disposeOwnedBrowser = () => {
+      observer.off("close", signalObserverClose);
+      browser.off("close", onContextClose);
+      if (browser.close === watchClose) {
+        if (originalCloseDescriptor) Object.defineProperty(browser, "close", originalCloseDescriptor);
+        else delete browser.close;
+      }
+    };
+    finishOwnedBrowser = async shutdown => {
+      // Lifetime abort already asked to close this exact observer. Join its
+      // existing close before requesting the whole-context shutdown.
+      await observerClosed;
+      assert.equal(observer.isClosed(), true);
+      mark("owned observer closed before browser shutdown");
+      await shutdown();
+      assert.ok(closeAttempts === 1 && closeFulfilled && !closeWasEarly, "Expected one fulfilled owned persistent Chromium close");
+      await contextClosed;
+      assert.ok(closeObservedInFlight, "Expected the owned persistent context close event during its close");
+    };
+  }
   const pages = new Map();
   // Independent extension control document, never the target renderer. In
   // this fixture Chromium may stop acknowledging a Playwright Page.close
   // on a denied document. Keep DNR active until exact closure is observed.
-  const closeNative = (control, page, expected) => within("close exact native Page", (async () => {
-    if (page.isClosed()) return;
+  const closeNative = (control, page, expected, stage = () => {}) => within("close exact native Page", (async () => {
+    if (page.isClosed()) return false;
     const closed = once(page, "close");
+    stage("native-tab-remove");
     const removed = await control.evaluate(async target => {
       const tab = await globalThis.chrome.tabs.get(target.tabId).catch(() => null);
       if (!tab || tab.id !== target.tabId || tab.windowId !== target.windowId ||
@@ -214,9 +298,11 @@ try {
     }, expected);
     assert.equal(removed, true);
     mark("exact native tab remove acknowledged");
+    stage("playwright-page-close");
     await closed;
     assert.equal(page.isClosed(), true);
     mark("exact Playwright Page close observed");
+    stage("native-tab-absence");
     const absent = await control.evaluate(async target => {
       const own = await globalThis.chrome.tabs.getCurrent();
       const windowTabs = await globalThis.chrome.tabs.query({ windowId: target.windowId });
@@ -225,6 +311,7 @@ try {
     }, expected);
     assert.equal(absent, true);
     assert.equal(group.member(page), null);
+    return true;
   })());
   if (siteMode) {
     const context = { ownerScope: start.ownerScope, signal: lifetime.signal };
@@ -249,14 +336,47 @@ try {
     };
     let lease;
     let drainOpenedPage;
+    let drainOpenedPageStep;
+    let desktopTarget;
+    let pinnedOperationId;
+    const observedRetirement = new Set();
+    const traceRetirement = step => {
+      if (start.desktopProbe !== true || lifetime.signal.aborted || observedRetirement.has(step)) return;
+      observedRetirement.add(step);
+      try {
+        process.stderr.write("[vm2-native-child-retirement] " + JSON.stringify({ step }) + "\n", () => {});
+      } catch { /* Diagnostics cannot interfere with the real operation. */ }
+    };
+    const observeCancellation = message => {
+      // Observe the existing correlated IPC packet only after normal receiver
+      // dispatch. Never drive the cancellation or use this as authority.
+      if (pinnedOperationId && message?.type === "mcp:browser-only-site-open:cancel" &&
+          Object.keys(message).length === 2 && message.operationId === pinnedOperationId) {
+        traceRetirement("child-cancel-received");
+      }
+    };
     const inherited = createBrowserOnlyInheritedWorkerData(config, runtime, scope, lifetime.signal, {
-      driver, group: localGroup,
+      driver, group: localGroup, viewProfileId: "fixture-linux-b",
+      ...(start.desktopProbe === true ? {
+        readOwnedPageForDesktop(remoteId, signal, stillCurrent) {
+          const target = desktopTarget;
+          if (!target || !lease || lifetime.signal.aborted || signal.aborted || !stillCurrent() ||
+              Date.now() >= lease.leaseExpiresAtMs || target.remoteId !== remoteId || pages.get(remoteId) !== target.page ||
+              target.page.isClosed() || target.page.url() !== dnrOrigin + "/allowed" ||
+              group.member(target.page) !== target.membership) return null;
+          return target.page;
+        },
+      } : {}),
       isCurrent(c) {
-        return !!lease && c.siteId === dnrSite.siteId && c.policyRevision === 1 && c.ownerUserId === scope.ownerScope &&
+        const current = !!lease && c.siteId === dnrSite.siteId && c.policyRevision === 1 && c.ownerUserId === scope.ownerScope &&
           c.sessionId === scope.sessionId && c.taskId === scope.taskId && c.registrationId === lease.registrationId &&
           c.runtimeId === lease.runtimeId && c.browserEpoch === lease.browserEpoch && c.attemptId === lease.attemptId &&
           c.slotRevision === lease.slotRevision && c.connectionGeneration === lease.connectionGeneration &&
           c.leaseExpiresAtMs === lease.leaseExpiresAtMs && !lifetime.signal.aborted;
+        // The existing decision is unchanged. Retain only its first exact
+        // operation privately to correlate observational receive evidence.
+        if (start.desktopProbe === true && current) pinnedOperationId ??= c.operationId;
+        return current;
       },
       async open(policy, signal, current) {
         assert.equal(policy.siteId, dnrSite.siteId);
@@ -270,23 +390,71 @@ try {
         let block;
         let installed = false;
         let cleanup;
+        let cleanupStep = "retirement-proof";
+        let failedStep;
+        let nativeClosed = false;
+        let rulesCleared = false;
+        let runtimeCloseObserved = false;
+        const enterNativeStep = step => {
+          cleanupStep = step;
+          if (runtimeCloseObserved) traceRetirement(step);
+        };
         const done = () => cleanup ??= (async () => {
+          if (desktopTarget?.page === page) desktopTarget = undefined;
           driver.disablePrivateOrigin(dnrOrigin);
           const cleanupErrors = [];
+          const record = error => {
+            failedStep ??= cleanupStep;
+            reportCleanup(cleanupStep, error);
+            cleanupErrors.push(error);
+          };
           try {
-            if (installed && !page.isClosed()) await update([2, 3, 4], [], [block]);
-          } catch (error) { cleanupErrors.push(error); }
+            cleanupStep = "deny-readback";
+            if (installed && !page.isClosed()) {
+              enterNativeStep("deny-readback");
+              await update([2, 3, 4], [], [block]);
+            }
+          } catch (error) { record(error); }
           try {
+            cleanupStep = "playwright-page-close";
             if (!page.isClosed()) {
-              if (native) await closeNative(control, page, native);
-              else await within("close unbound new Page", page.close());
+              if (native) {
+                nativeClosed = await closeNative(control, page, native, enterNativeStep);
+              } else {
+                enterNativeStep("playwright-page-close");
+                await within("close unbound new Page", page.close());
+              }
             }
             pages.delete(remoteId);
-            if (installed && page.isClosed()) await update([1, 2, 3, 4], [], []);
-          } catch (error) { cleanupErrors.push(error); }
+            cleanupStep = "dnr-clear-readback";
+            if (installed && page.isClosed()) {
+              enterNativeStep("dnr-clear-readback");
+              await update([1, 2, 3, 4], [], []);
+              rulesCleared = true;
+            }
+          } catch (error) { record(error); }
           if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "Exact opened Page cleanup failed");
         })();
+        // Only the product's returned close callback can acknowledge retirement.
+        // Opening cancellation, manual close and process cleanup share done()
+        // but may not originate this evidence.
+        const closeByRuntime = () => {
+          if (runtimeCloseObserved) return done();
+          runtimeCloseObserved = true;
+          traceRetirement("runtime-close-entered");
+          const startedHere = !cleanup && installed && !!native && !page.isClosed() &&
+            !lifetime.signal.aborted && process.connected;
+          const retirement = done();
+          if (!startedHere) publishRuntimeRetirement("already-closing");
+          else void retirement.then(
+            () => publishRuntimeRetirement(nativeClosed && rulesCleared && page.isClosed() && !pages.has(remoteId)
+              ? undefined : "retirement-proof"),
+            () => publishRuntimeRetirement(failedStep ?? "retirement-proof"),
+          );
+          return retirement;
+        };
         drainOpenedPage = done;
+        drainOpenedPageStep = () => failedStep ?? cleanupStep;
         const cancelNavigation = () => { void done().catch(() => {}); };
         let complete = false;
         let failed;
@@ -306,7 +474,7 @@ try {
           }));
           await update([], [block, ...allows], [block, ...allows]);
           installed = true;
-          await page.setViewportSize({ width: 16, height: 16 });
+          await page.setViewportSize(start.desktopProbe === true ? { width: 800, height: 600 } : { width: 16, height: 16 });
           const expires = new Date(lease.leaseExpiresAtMs).toISOString();
           driver.enablePrivateOrigin(dnrOrigin, expires);
           await driver.selectTabByRemoteId(remoteId);
@@ -326,8 +494,13 @@ try {
           assert.deepEqual(counted, { entry: 1, allowed: 1, excluded: 0, blockedHop: 0 });
           assert.ok([...before].every(tab => !tab.isClosed()));
           if (!remote || !current() || signal.aborted) return null;
+          // Passive listing and viewer must stay pinned to the group even
+          // with the independent extension control document now in focus.
+          await within("focus neighboring native Page", control.bringToFront());
+          if (!current() || signal.aborted) return null;
+          if (start.desktopProbe === true) desktopTarget = Object.freeze({ remoteId, page, membership });
           complete = true;
-          return { remote, close: done };
+          return { remote, close: start.desktopProbe === true ? closeByRuntime : done };
         } catch (error) {
           failed = error;
           throw error;
@@ -342,34 +515,49 @@ try {
     });
     const { listener } = inherited;
     let siteFailure;
+    let closeRequested = false;
+    const closeFixtureTab = message => {
+      if (message?.type !== "fixture:close-exact-phase-tab" || Object.keys(message).length !== 1 ||
+          closeRequested || !drainOpenedPage) return;
+      closeRequested = true;
+      // Only the fixture-owned Page, using its existing exact native cleanup.
+      void drainOpenedPage().then(
+        () => process.send({ type: "fixture:exact-phase-tab-closed", ok: true }),
+        () => process.send({ type: "fixture:exact-phase-tab-closed", ok: false }),
+      );
+    };
     try {
       listener.listen(0, "127.0.0.1");
       await within("Worker HTTPS fixture bridge", once(listener, "listening"));
       const address = listener.address();
       assert.ok(address && typeof address === "object");
       const observed = once(process, "message");
-      process.send({ type: "fixture:ready", pid: process.pid, port: address.port, browserScope: scope });
+      process.send({ type: "fixture:ready", pid: process.pid, port: address.port, browserScope: scope, siteOrigin: dnrOrigin });
       const [message] = await within("Pinned B lease", observed);
       assert.equal(message.type, "fixture:site-open:lease");
       assert.equal(message.lease.ownerUserId, scope.ownerScope);
       assert.equal(message.lease.slotId, "auxiliary");
       assert.ok(Date.now() < message.lease.leaseExpiresAtMs);
       lease = Object.freeze(message.lease);
+      process.on("message", closeFixtureTab);
+      if (start.desktopProbe === true) process.on("message", observeCancellation);
       process.send({ type: "fixture:site-open:bound" });
       if (!lifetime.signal.aborted) await once(lifetime.signal, "abort");
     } catch (error) {
       siteFailure = error;
       throw error;
     } finally {
+      process.off("message", observeCancellation);
+      process.off("message", closeFixtureTab);
       const errors = [];
       try {
         if (drainOpenedPage) await within("drain exact opened Page", drainOpenedPage());
-      } catch (error) { errors.push(error); }
+      } catch (error) { reportCleanup(drainOpenedPageStep?.() ?? "drain-exact-page", error); errors.push(error); }
       try {
         inherited.close();
         listener.closeAllConnections();
         if (listener.listening) await within("Worker operations close", new Promise(resolve => listener.close(resolve)));
-      } catch (error) { errors.push(error); }
+      } catch (error) { reportCleanup("worker-listener", error); errors.push(error); }
       if (errors.length) throw new AggregateError(siteFailure ? [siteFailure, ...errors] : errors, "Site-mode cleanup failed");
     }
   } else {
@@ -642,11 +830,23 @@ try {
   const cleanupErrors = [];
   mark("final cleanup");
   try { await stopFixtureHttps(); }
-  catch (error) { cleanupErrors.push(error); }
-  try { await within("browser shutdown", runtime ? runtime.shutdown() : driver?.close()); }
-  catch (error) { cleanupErrors.push(error); }
+  catch (error) { reportCleanup("fixture-https", error); cleanupErrors.push(error); }
+  let shutdown;
+  const beginShutdown = () => shutdown ??= (runtime ? runtime.shutdown() : driver?.close() ?? Promise.resolve());
+  try {
+    await within("browser shutdown", finishOwnedBrowser ? finishOwnedBrowser(beginShutdown) : beginShutdown());
+  } catch (error) {
+    // A failed/timed-out observer join still leaves normal cleanup responsible
+    // for the browser; initiate it once without extending the failed deadline.
+    void beginShutdown().catch(() => {});
+    reportCleanup("browser-shutdown", error);
+    cleanupErrors.push(error);
+  } finally {
+    try { disposeOwnedBrowser?.(); }
+    catch (error) { reportCleanup("browser-shutdown", error); cleanupErrors.push(error); }
+  }
   try { await rm(directory, { recursive: true, force: true }); }
-  catch (error) { cleanupErrors.push(error); }
+  catch (error) { reportCleanup("fixture-files", error); cleanupErrors.push(error); }
   if (cleanupErrors.length) {
     throw new AggregateError(fixtureFailed ? [fixtureFailed, ...cleanupErrors] : cleanupErrors, "Fixture cleanup failed");
   }

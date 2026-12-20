@@ -1,20 +1,31 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import {
-  browserOnlyFixtureManifestName, stageBrowserOnlyWorkerArtifact, verifyBrowserOnlyWorkerFixture,
+  browserOnlyFixtureManifestName, browserOnlyNativeGroupArtifactPath, browserOnlyVm2OffEntrypoints,
+  stageBrowserOnlyWorkerArtifact, verifyBrowserOnlyWorkerFixture,
 } from "./stage-browser-only-worker-artifact.mjs";
+import { readBrowserOnlyNativeGroupArtifact, readInstalledBrowserOnlyNativeGroupArtifact } from
+  "../../services/browser-worker/drivers/direct/browser-only-native-group.ts";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const mode = "--browser-only-inherited";
 const frameType = "application/vnd.mcp.browser-frame-request-v1+json";
+const observerFiles = ["bind.html", "default-deny.json", "manifest.json", "observe.html"];
+const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+
+async function pinOffEntrypoints(source) {
+  return Object.fromEntries(await Promise.all(browserOnlyVm2OffEntrypoints.map(async file =>
+    [file, sha256(await readFile(join(source, file)))])));
+}
 
 async function loopbackPort() {
   const socket = createServer();
@@ -54,7 +65,185 @@ function started(child) {
   });
 }
 
-test("the installed Linux Worker leaves B off and starts B only on an inherited opted-in channel", { timeout: 40_000 }, async t => {
+test("portable staged browser worker carries only its locked dependency closure without a browser", async t => {
+  const scratch = await mkdtemp(join(tmpdir(), "mcp-browser-only-portable-"));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const checkout = join(scratch, "checkout");
+  const release = join(scratch, "staged");
+  const moved = join(scratch, "relocated");
+  const sourceCommit = "a".repeat(40);
+  async function put(file, contents) {
+    const target = join(checkout, file);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, contents);
+  }
+  for (const [base, entry, name] of [
+    ["packages/mcp-core", "index.js", "@vs-code-gpt/shared"],
+    ["services/browser-worker", "server.js", "fixture-worker"],
+    ["services/browser-worker", "browser-only-inherited-server.js", "fixture-worker"],
+    ["packages/edge-protocol", "index.js", "@mcp-access-stack/edge-protocol"],
+    ...[
+      "browser-only-vm2-cli.js",
+      "browser/browser-only-installed-worker.js",
+      "browser/browser-only-inherited-worker-frame-source.js",
+      "browser/browser-only-worker-frame-client.js",
+      "edge/browser-only-inherited-peer.js",
+      "edge/browser-only-tabs-driver.js",
+      "edge/browser-only-wss-transport.js",
+      "edge/browser-only-bootstrap.js",
+      "edge/browser-only-initial-proof-signer.js",
+      "edge-connector-cli.js", // not in the B closure
+    ].map(entry => ["services/mcp-gateway", entry, "fixture-gateway"]),
+  ]) {
+    await put(base + "/package.json", JSON.stringify({ name, version: "1.2.3", main: "./dist/" + entry }));
+    await put(base + "/dist/" + entry, "module.exports = 1;");
+  }
+  for (const name of observerFiles) {
+    const file = browserOnlyNativeGroupArtifactPath + "/" + name;
+    await put(file, await readFile(join(root, file)));
+  }
+  for (const path of browserOnlyVm2OffEntrypoints.slice(1)) {
+    await put(path, "# Synthetic helper bytes, never executed in this test\n");
+  }
+  const packages = {};
+  for (const [location, name, dependencies, code] of [
+    ["node_modules/zod", "zod", {}, "module.exports = 1;"],
+    ["node_modules/playwright", "playwright", { "playwright-core": "1.0.0" }, "module.exports = require('playwright-core');"],
+    ["node_modules/playwright/node_modules/playwright-core", "playwright-core", {}, "module.exports = 42;"],
+    ["node_modules/@modelcontextprotocol/sdk", "@modelcontextprotocol/sdk", {}, "module.exports = 1;"],
+    ["node_modules/ws", "ws", {}, "module.exports = 3;"],
+    ["node_modules/unrelated", "unrelated", {}, "throw Error('out of closure');"],
+  ]) {
+    packages[location] = { version: "1.0.0", dependencies,
+      integrity: "sha512-" + createHash("sha512").update(location).digest("base64") };
+    await put(location + "/package.json", JSON.stringify({ name, version: "1.0.0", dependencies }));
+    await put(location + "/index.js", code);
+  }
+  await put("node_modules/playwright/node_modules/playwright-core/.local-browsers/chromium-test/chrome", "not an artifact file");
+  const lock = JSON.stringify({ lockfileVersion: 3, packages });
+  await put("package-lock.json", lock);
+  const lockSha256 = createHash("sha256").update(lock).digest("hex");
+  const expected = { sourceCommit, workerVersion: "1.2.3", lockSha256, offEntrypointSha256: await pinOffEntrypoints(checkout) };
+
+  await stageBrowserOnlyWorkerArtifact(checkout, release, { includeGateway: true, sourceCommit });
+  await rename(release, moved);
+  await rm(checkout, { recursive: true });
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), true);
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, { ...expected, lockSha256: "f".repeat(64) }), false);
+  const local = createRequire(pathToFileURL(join(moved, "services/browser-worker/dist/server.js")));
+  assert.equal(local("playwright"), 42);
+  assert.equal(local("@vs-code-gpt/shared"), 1);
+  assert.equal(local("@mcp-access-stack/edge-protocol"), 1);
+  assert.equal(local("ws"), 3);
+  await assert.rejects(lstat(join(moved, "services/mcp-gateway/dist/edge-connector-cli.js")), { code: "ENOENT" });
+  assert.equal((await lstat(join(moved, "node_modules/playwright"))).isSymbolicLink(), false);
+  await assert.rejects(lstat(join(moved, "node_modules/unrelated")), { code: "ENOENT" });
+  const supervisor = "deploy/linux/mcp-vm2-snap-runtime-supervisor.py";
+  assert.ok(browserOnlyVm2OffEntrypoints.includes(supervisor));
+  const supervisorStat = await lstat(join(moved, supervisor));
+  assert.equal(supervisorStat.isFile() && supervisorStat.nlink === 1, true);
+  // The executor may impose a stricter umask than 022; require owner read
+  // and deny group/other writes and execution without widening the mode.
+  assert.equal(supervisorStat.mode & (0o400 | 0o133), 0o400);
+  const supervisorBytes = await readFile(join(moved, supervisor));
+  assert.equal(expected.offEntrypointSha256[supervisor], sha256(supervisorBytes));
+  await rm(join(moved, supervisor));
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false,
+    "the additional supervisor remains mandatory even when the stage root is only OFF");
+  await writeFile(join(moved, supervisor), supervisorBytes, { mode: 0o644 });
+  const core = join(moved, "node_modules/playwright/node_modules/playwright-core");
+  await assert.rejects(lstat(join(core, ".local-browsers")), { code: "ENOENT" });
+  const unexpected = join(moved, "unexpected.txt");
+  await writeFile(unexpected, "unmanifested");
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false);
+  await rm(unexpected);
+  await symlink(join(scratch, "missing-target"), unexpected);
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false);
+  await rm(unexpected);
+  const manifestPath = join(moved, browserOnlyFixtureManifestName);
+  const manifestBytes = await readFile(manifestPath);
+  for (const path of browserOnlyVm2OffEntrypoints) {
+    const original = await readFile(join(moved, path));
+    const altered = Buffer.concat([original, Buffer.from("\n# changed")]);
+    const forged = JSON.parse(manifestBytes);
+    forged.files[path] = sha256(altered);
+    await writeFile(join(moved, path), altered);
+    await writeFile(manifestPath, JSON.stringify(forged) + "\n");
+    assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false,
+      "a changed OFF entry and matching replacement hash cannot pass the trusted pin");
+    await writeFile(manifestPath, manifestBytes);
+    await writeFile(join(moved, path), original);
+  }
+  const observer = join(moved, browserOnlyNativeGroupArtifactPath);
+  const installedManifest = JSON.parse(manifestBytes);
+  const pinned = installedManifest.nativeGroupObserver;
+  assert.equal(pinned.mode, "verified-bytes-off");
+  assert.equal(pinned.version, "1.1.0");
+  assert.equal(pinned.identityMode, "canonical-installed-path");
+  assert.equal(Object.hasOwn(pinned, "expectedExtensionId"), false);
+  assert.equal(Object.hasOwn(pinned, "extensionId"), false);
+  assert.deepEqual(Object.keys(pinned.files), observerFiles);
+  assert.deepEqual((await readdir(observer)).sort(), observerFiles);
+  const alias = join(scratch, "observer-link");
+  await symlink(observer, alias, "dir");
+  assert.equal(await readBrowserOnlyNativeGroupArtifact(alias), null);
+  assert.equal(await readInstalledBrowserOnlyNativeGroupArtifact(alias, alias), null);
+  assert.equal(await readInstalledBrowserOnlyNativeGroupArtifact(observer, join(scratch, "deployed")), null);
+  await chmod(observer, 0o777);
+  try {
+    assert.equal((await readBrowserOnlyNativeGroupArtifact(observer))?.mode, "verified-bytes-off");
+    assert.equal(await readInstalledBrowserOnlyNativeGroupArtifact(observer, observer), null,
+      "same path string cannot turn writable staging into an installed identity");
+  } finally { await chmod(observer, 0o755); }
+  for (const file of observerFiles) {
+    const bytes = await readFile(join(observer, file));
+    assert.equal(pinned.files[file], sha256(bytes));
+    assert.equal(installedManifest.files[browserOnlyNativeGroupArtifactPath + "/" + file], sha256(bytes));
+  }
+  const manifestFile = join(observer, "manifest.json");
+  const originalObserverManifest = await readFile(manifestFile);
+  const changedObserver = JSON.parse(originalObserverManifest);
+  assert.deepEqual(changedObserver.permissions, ["tabGroups", "declarativeNetRequest"]);
+  assert.equal(Object.hasOwn(changedObserver, "host_permissions"), false);
+  assert.equal(Object.hasOwn(changedObserver, "externally_connectable"), false);
+  assert.equal(Object.hasOwn(changedObserver, "background"), false);
+  assert.deepEqual(changedObserver.declarative_net_request.rule_resources, [{
+    id: "deny_unless_owned", enabled: true, path: "default-deny.json",
+  }]);
+  const denialPath = join(observer, "default-deny.json");
+  const denialBytes = await readFile(denialPath);
+  const denial = JSON.parse(denialBytes);
+  assert.equal(denial.length, 1);
+  assert.equal(denial[0].action.type, "block");
+  assert.equal(denial[0].condition.resourceTypes.includes("main_frame"), true);
+  await writeFile(denialPath, "[]\n");
+  assert.equal(await readBrowserOnlyNativeGroupArtifact(observer), null,
+    "no default-deny asset substitution becomes a protected browser");
+  await writeFile(denialPath, denialBytes);
+  assert.equal(Object.hasOwn(changedObserver, "key"), false);
+  for (const forbidden of [{ ...changedObserver, permissions: ["tabGroups", "tabs"] }, { ...changedObserver, key: "" }]) {
+    const changedObserverBytes = Buffer.from(JSON.stringify(forbidden) + "\n");
+    const forgedObserverManifest = JSON.parse(manifestBytes);
+    forgedObserverManifest.nativeGroupObserver.files["manifest.json"] = sha256(changedObserverBytes);
+    forgedObserverManifest.files[browserOnlyNativeGroupArtifactPath + "/manifest.json"] = sha256(changedObserverBytes);
+    await writeFile(manifestFile, changedObserverBytes);
+    await writeFile(manifestPath, JSON.stringify(forgedObserverManifest) + "\n");
+    assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false,
+      "manifest cannot promote extra permissions or select a key identity");
+  }
+  await writeFile(manifestPath, manifestBytes);
+  await writeFile(manifestFile, originalObserverManifest);
+  const extraObserverFile = join(observer, "background.js");
+  await writeFile(extraObserverFile, "/* never staged */");
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false);
+  await rm(extraObserverFile);
+  await writeFile(join(core, "index.js"), "module.exports = 43;");
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false);
+});
+
+// This path now copies and hashes the locked dependencies as well as the
+// compiled code. Keep the process/startup timers below at their old limits.
+test("the installed Linux Worker leaves B off and starts B only on an inherited opted-in channel", { timeout: 75_000 }, async t => {
   assert.equal(process.platform, "linux");
   assert.ok(Number(process.versions.node.split(".")[0]) >= 26);
   const stage = await mkdtemp(join(tmpdir(), "mcp-linux-worker-artifact-"));
@@ -69,13 +258,22 @@ test("the installed Linux Worker leaves B off and starts B only on an inherited 
     assert.equal(sourceCommit, expectedSource, "Fixture checkout does not match the exact CI source");
   }
   const workerPackage = JSON.parse(await readFile(join(root, worker, "package.json"), "utf8"));
+  const stagedAt = performance.now();
   await stageBrowserOnlyWorkerArtifact(root, release, { includeGateway: true, sourceCommit });
+  t.diagnostic("Versioned portable fixture staged in " + Math.round(performance.now() - stagedAt) + " ms");
   const manifestPath = join(release, browserOnlyFixtureManifestName);
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   assert.equal(manifest.kind, "browser-only-worker-ci-fixture");
+  assert.equal(manifest.vm2Runtime, "off-only-no-authority");
+  assert.equal(manifest.nativeGroupObserver.mode, "verified-bytes-off");
+  assert.equal(manifest.nativeGroupObserver.identityMode, "canonical-installed-path");
+  assert.equal(Object.hasOwn(manifest.nativeGroupObserver, "extensionId"), false);
+  assert.deepEqual(Object.keys(manifest.nativeGroupObserver.files), observerFiles);
   assert.equal(manifest.sourceCommit, sourceCommit);
   assert.equal(manifest.workerVersion, workerPackage.version);
-  const expected = { sourceCommit, workerVersion: workerPackage.version };
+  const lockSha256 = createHash("sha256").update(await readFile(join(root, "package-lock.json"))).digest("hex");
+  const expected = { sourceCommit, workerVersion: workerPackage.version, lockSha256, offEntrypointSha256: await pinOffEntrypoints(root) };
+  for (const [path, hash] of Object.entries(expected.offEntrypointSha256)) assert.equal(manifest.files[path], hash);
   const wrongCommit = (sourceCommit[0] === "0" ? "1" : "0") + sourceCommit.slice(1);
   assert.equal(await verifyBrowserOnlyWorkerFixture(release, { ...expected, sourceCommit: wrongCommit }), false);
 
@@ -93,7 +291,27 @@ test("the installed Linux Worker leaves B off and starts B only on an inherited 
   try {
     assert.equal(await verifyBrowserOnlyWorkerFixture(release, expected), false, "changed entrypoint must deny");
   } finally { await writeFile(entry, original); }
+  const verificationAt = performance.now();
   assert.equal(await verifyBrowserOnlyWorkerFixture(release, expected), true);
+  t.diagnostic("Versioned portable fixture verified in " + Math.round(performance.now() - verificationAt) + " ms");
+  // Guard the default entrypoint before it is imported: even a short-lived
+  // connection or a child that immediately exits would fail this proof.
+  const guard = join(stage, "deny-off-side-effects.mjs");
+  await writeFile(guard, [
+    'import child from "node:child_process";',
+    'import net from "node:net";',
+    'import { syncBuiltinESMExports } from "node:module";',
+    'const reject = () => { process.exitCode = 86; throw new Error("Unexpected OFF I/O"); };',
+    'for (const name of ["spawn", "spawnSync", "fork", "exec", "execSync", "execFile", "execFileSync"]) child[name] = reject;',
+    'net.Socket.prototype.connect = reject;',
+    'net.Server.prototype.listen = reject;',
+    'syncBuiltinESMExports();',
+  ].join("\n"));
+  const off = execFileSync(process.execPath, [
+    "--import", pathToFileURL(guard).href, join(release, browserOnlyVm2OffEntrypoints[0]),
+  ], { timeout: 5_000, cwd: stage, env: { HOME: stage, PATH: "/usr/bin:/bin" }, encoding: "utf8" });
+  assert.equal(off, "VM2_BROWSER_ONLY_OFF\n");
+  await assert.rejects(lstat(join(release, gateway, "dist", "edge-connector-cli.js")), { code: "ENOENT" });
   const token = randomBytes(32).toString("base64url");
   const environment = async name => ({
     PATH: process.env.PATH,

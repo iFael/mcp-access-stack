@@ -13,12 +13,21 @@ import { AppError } from "@vs-code-gpt/shared";
 export interface BrowserNetworkGuardProxyOptions {
   privateOrigins: readonly string[];
   deniedOrigins: readonly string[];
+  /** Dedicated VM2 only: require one exact, finite local site scope. */
+  denyUnknownHosts?: boolean;
 }
 
 export interface BrowserNetworkGuardCredentials {
   username: string;
   password: string;
 }
+
+type ProtectedProxyScope = {
+  origin: string;
+  expiresAt: number;
+  connections: Set<() => void>;
+  timer: NodeJS.Timeout;
+};
 
 export class BrowserNetworkGuardProxy {
   private readonly privateHosts: Set<string>;
@@ -30,10 +39,13 @@ export class BrowserNetworkGuardProxy {
   private server: Server | undefined;
   private proxyUrl: URL | undefined;
   private quarantined = true;
+  private readonly protectedOrigins: ReadonlySet<string> | undefined;
+  private protectedScope: ProtectedProxyScope | undefined;
 
   constructor(options: BrowserNetworkGuardProxyOptions) {
     this.privateHosts = new Set(options.privateOrigins.map(originHost));
     this.deniedHosts = new Set(options.deniedOrigins.map(originHost));
+    if (options.denyUnknownHosts) this.protectedOrigins = new Set(options.privateOrigins.map(value => new URL(value).origin));
     this.authorizationHeader = `Basic ${Buffer.from(
       `${this.username}:${this.password}`,
       "utf8",
@@ -46,6 +58,7 @@ export class BrowserNetworkGuardProxy {
 
   beginQuarantine(): void {
     this.quarantined = true;
+    this.retireProtectedScope(this.protectedScope);
   }
 
   endQuarantine(): void {
@@ -100,13 +113,27 @@ export class BrowserNetworkGuardProxy {
     this.server = undefined;
     this.proxyUrl = undefined;
     this.enabledPrivateHosts.clear();
-    this.quarantined = true;
+    this.beginQuarantine();
     if (!server) return;
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 
   enableOrigin(origin: string, expiresAt?: string): void {
     const host = originHost(origin);
+    if (this.protectedOrigins) {
+      if (!this.protectedOrigins.has(origin) || this.deniedHosts.has(host) || this.protectedScope ||
+          !expiresAt) return;
+      const expires = Date.parse(expiresAt);
+      const delay = expires - Date.now();
+      if (!Number.isFinite(expires) || delay <= 0 || delay > 2_147_483_647) return;
+      const scope: ProtectedProxyScope = {
+        origin, expiresAt: expires, connections: new Set(),
+        timer: setTimeout(() => this.retireProtectedScope(scope), delay),
+      };
+      scope.timer.unref();
+      this.protectedScope = scope;
+      return;
+    }
     if (!this.privateHosts.has(host) || this.deniedHosts.has(host)) return;
     const expiry = expiresAt === undefined
       ? Number.POSITIVE_INFINITY
@@ -116,11 +143,26 @@ export class BrowserNetworkGuardProxy {
   }
 
   disableOrigin(origin: string): void {
+    if (this.protectedScope?.origin === origin) this.retireProtectedScope(this.protectedScope);
     this.enabledPrivateHosts.delete(originHost(origin));
   }
 
   isOriginEnabled(origin: string, now = Date.now()): boolean {
-    return this.isPrivateHostEnabled(originHost(origin), now);
+    return this.protectedOrigins ? this.protectedScopeLive(this.protectedScope, origin, now)
+      : this.isPrivateHostEnabled(originHost(origin), now);
+  }
+
+  private protectedScopeLive(scope: ProtectedProxyScope | undefined, origin: string, now = Date.now()): boolean {
+    return scope !== undefined && scope === this.protectedScope && !this.quarantined &&
+      scope.origin === origin && now < scope.expiresAt;
+  }
+
+  private retireProtectedScope(scope: ProtectedProxyScope | undefined): void {
+    if (!scope || scope !== this.protectedScope) return;
+    this.protectedScope = undefined;
+    clearTimeout(scope.timer);
+    for (const close of scope.connections) close();
+    scope.connections.clear();
   }
 
   private handleConnect(
@@ -136,29 +178,37 @@ export class BrowserNetworkGuardProxy {
       );
       return;
     }
-    const target = parseAuthority(request.url);
-    if (!target || !this.isHostAllowed(target.hostname)) {
+    const target = parseBrowserConnectAuthority(request.url);
+    const scope = this.protectedScope;
+    const targetOrigin = target?.origin ?? "";
+    if (!target || (this.protectedOrigins ? !this.protectedScopeLive(scope, targetOrigin)
+      : !this.isHostAllowed(target.hostname))) {
       client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }
-    const upstream = netConnect(target.port, target.hostname);
+    const upstream = netConnect(target.port, this.protectedOrigins ? target.hostname : normalizeHost(target.hostname));
     let closing = false;
     const closePair = (): void => {
       if (closing) return;
       closing = true;
+      scope?.connections.delete(closePair);
       if (!upstream.destroyed) upstream.destroy();
       if (!client.destroyed) client.destroy();
     };
+    scope?.connections.add(closePair);
     upstream.on("error", closePair);
     client.on("error", closePair);
     upstream.once("close", () => {
+      scope?.connections.delete(closePair);
       if (!client.destroyed) client.destroy();
     });
     client.once("close", () => {
+      scope?.connections.delete(closePair);
       if (!upstream.destroyed) upstream.destroy();
     });
     upstream.once("connect", () => {
-      if (client.destroyed || upstream.destroyed) {
+      if (client.destroyed || upstream.destroyed ||
+          (this.protectedOrigins && !this.protectedScopeLive(scope, targetOrigin))) {
         closePair();
         return;
       }
@@ -189,7 +239,9 @@ export class BrowserNetworkGuardProxy {
       response.end();
       return;
     }
-    if (target.protocol !== "http:" || !this.isHostAllowed(target.hostname)) {
+    const scope = this.protectedScope;
+    if (target.protocol !== "http:" || (this.protectedOrigins
+      ? !this.protectedScopeLive(scope, target.origin) : !this.isHostAllowed(target.hostname))) {
       response.writeHead(403, { connection: "close" });
       response.end();
       return;
@@ -205,7 +257,15 @@ export class BrowserNetworkGuardProxy {
       path: `${target.pathname}${target.search}`,
       headers,
     });
+    const retireHttp = () => {
+      scope?.connections.delete(retireHttp);
+      upstream.destroy();
+      request.destroy();
+      response.destroy();
+    };
+    scope?.connections.add(retireHttp);
     const failHttp = (): void => {
+      scope?.connections.delete(retireHttp);
       if (!upstream.destroyed) upstream.destroy();
       if (!response.headersSent) response.writeHead(502, { connection: "close" });
       if (!response.writableEnded) response.end();
@@ -216,7 +276,13 @@ export class BrowserNetworkGuardProxy {
       if (!upstream.destroyed) upstream.destroy();
       if (!request.destroyed) request.destroy();
     });
+    response.once("close", () => { scope?.connections.delete(retireHttp); });
     upstream.once("response", (upstreamResponse) => {
+      if (this.protectedOrigins && !this.protectedScopeLive(scope, target.origin)) {
+        upstreamResponse.destroy();
+        retireHttp();
+        return;
+      }
       response.writeHead(
         upstreamResponse.statusCode ?? 502,
         upstreamResponse.headers,
@@ -267,16 +333,18 @@ function normalizeHost(value: string): string {
     .toLocaleLowerCase("en-US");
 }
 
-function parseAuthority(
+/** Parse one HTTP CONNECT authority without reconstructing TLS identity from
+ * a transport hostname. HTTPS defaults to 443, including explicit :443. */
+export function parseBrowserConnectAuthority(
   value: string | undefined,
-): { hostname: string; port: number } | undefined {
+): { hostname: string; port: number; origin: string } | undefined {
   if (!value) return undefined;
+  const parts = /^(\[[a-f0-9:.]+\]|[a-z0-9._-]+)(?::([0-9]{1,5}))?$/iu.exec(value);
+  if (!parts) return undefined;
+  const port = parts[2] === undefined ? 443 : Number(parts[2]);
+  if (!Number.isInteger(port) || port <= 0 || port > 65_535) return undefined;
   try {
-    const url = new URL(`http://${value}`);
-    const port = Number(url.port || 443);
-    if (!Number.isInteger(port) || port <= 0 || port > 65_535) return undefined;
-    return { hostname: normalizeHost(url.hostname), port };
-  } catch {
-    return undefined;
-  }
+    const url = new URL("https://" + parts[1] + ":" + port);
+    return { hostname: url.hostname.replace(/^\[|\]$/gu, ""), port, origin: url.origin };
+  } catch { return undefined; }
 }
