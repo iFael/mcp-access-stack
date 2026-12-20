@@ -31,7 +31,11 @@ export {
 } from "./browser-only-tabs-ipc.js";
 export {
   createBrowserOnlyPhaseReceiver, createBrowserOnlyPhaseSender, type BrowserOnlyPhaseRequest,
+  createBrowserOnlyPhaseRelay, createBrowserOnlyPhaseWireChannel, isBrowserOnlyPhaseWireMessage,
+  type BrowserOnlyPhaseObservation,
 } from "./browser-only-phase-ipc.js";
+export * from "./browser-only-desktop-input.js";
+export * from "./browser-only-desktop-ipc.js";
 export * from "./legacy-browser-contracts.js";
 export * from "./contracts.js";
 export * from "./errors.js";

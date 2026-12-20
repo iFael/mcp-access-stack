@@ -3,7 +3,7 @@ import { expect, it, jest } from "@jest/globals";
 import type WebSocket from "ws";
 import {
   encodeBrowserOnlyFrameWire, readBrowserOnlyFrameWire, type BrowserOnlyInheritedGrant,
-  type BrowserOnlyOpenAck, type BrowserOnlyOpenCommand,
+  type BrowserOnlyDesktopWireRequest, type BrowserOnlyOpenAck, type BrowserOnlyOpenCommand,
 } from "@vs-code-gpt/shared";
 import { serveBrowserOnlyInheritedPeer, type BrowserOnlyInheritedPeerContext } from
   "../../../src/edge/browser-only-inherited-peer.js";
@@ -147,4 +147,69 @@ it("does not send late open ACK after socket close or an authorization change", 
       expect(h.socket.send).not.toHaveBeenCalled();
     } finally { stop?.(); }
   }
+});
+
+function desktopRequest(h: ReturnType<typeof harness>, originSha256: string): BrowserOnlyDesktopWireRequest {
+  const { ownerUserId, sessionId, taskId, siteId, policyRevision, operationId, registrationId,
+    runtimeId, browserEpoch, slotRevision, connectionGeneration, attemptId, leaseExpiresAtMs } = h.command;
+  return { type: "desktop-input", version: 1, requestId: id(14), desktopId: id(15), sequence: 1,
+    expiresAtMs: Date.now() + 900, binding: { ownerUserId, sessionId, taskId, siteId, policyRevision, operationId,
+      registrationId, runtimeId, browserEpoch, slotRevision, connectionGeneration, attemptId, leaseExpiresAtMs,
+      originSha256, tabId: h.ack.tabId, selectionRevision: h.ack.selectionRevision },
+    event: { kind: "click", x: 32, y: 24, width: 800, height: 600 },
+  };
+}
+
+it("requires the independent desktop port and exact actual B open before finite input", async () => {
+  const h = harness();
+  const originSha256 = "c".repeat(64);
+  const desktopInput = jest.fn<NonNullable<BrowserOnlyInheritedPeerContext["worker"]["desktopInput"]>>(
+    async (_command, signal, current) => !signal.aborted && current() ? "applied" : null,
+  );
+  const authorizeDesktop = jest.fn<NonNullable<BrowserOnlyInheritedPeerContext["site"]["authorizeDesktop"]>>(() => false);
+  const stop = serveBrowserOnlyInheritedPeer(h.viewSocket, { ...h.context,
+    worker: { ...h.context.worker, desktopInput }, site: { ...h.context.site, authorizeDesktop },
+  });
+  try {
+    const request = desktopRequest(h, originSha256);
+    h.wire(JSON.stringify(request));
+    expect(desktopInput).not.toHaveBeenCalled();
+    h.open({ ...h.command, originSha256 });
+    await tick();
+    h.wire(JSON.stringify(request));
+    expect(authorizeDesktop).toHaveBeenCalled();
+    expect(desktopInput).not.toHaveBeenCalled();
+    authorizeDesktop.mockReturnValue(true);
+    h.wire(JSON.stringify({ ...request, binding: { ...request.binding, browserEpoch: id(21) } }));
+    h.wire(JSON.stringify({ ...request, binding: { ...request.binding, selectionRevision: h.ack.selectionRevision + 1 } }));
+    h.wire(JSON.stringify({ ...request, binding: { ...request.binding, tabId: id(8) } }));
+    expect(desktopInput).not.toHaveBeenCalled();
+    h.wire(JSON.stringify(request));
+    await tick();
+    expect(desktopInput).toHaveBeenCalledTimes(1);
+    expect(h.socket.send).toHaveBeenCalledWith(expect.stringContaining('"status":"applied"'), expect.any(Function));
+  } finally { stop?.(); }
+});
+
+it("open cancellation aborts desktop work and suppresses any late ACK", async () => {
+  const h = harness();
+  const originSha256 = "d".repeat(64);
+  const settled = Promise.withResolvers<"applied">();
+  const desktopInput = jest.fn<NonNullable<BrowserOnlyInheritedPeerContext["worker"]["desktopInput"]>>(
+    async () => settled.promise,
+  );
+  const stop = serveBrowserOnlyInheritedPeer(h.viewSocket, { ...h.context,
+    worker: { ...h.context.worker, desktopInput }, site: { ...h.context.site, authorizeDesktop: () => true },
+  });
+  try {
+    h.open({ ...h.command, originSha256 });
+    await tick();
+    h.wire(JSON.stringify(desktopRequest(h, originSha256)));
+    expect(desktopInput).toHaveBeenCalledTimes(1);
+    h.wire(JSON.stringify({ type: "open-cancel", operationId: h.command.operationId }));
+    expect(desktopInput.mock.calls[0]?.[1].aborted).toBe(true);
+    settled.resolve("applied");
+    await tick();
+    expect(h.socket.send.mock.calls.some(call => String(call[0]).includes("desktop-input-result"))).toBe(false);
+  } finally { stop?.(); }
 });

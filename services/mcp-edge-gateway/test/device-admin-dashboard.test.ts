@@ -1,9 +1,11 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { EdgeAccountStore } from "../src/control-plane/account-store.js";
 import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
+import { readPinnedOwnerCredentialVersion } from "@mcp-access-stack/mcp-owner-auth";
 import * as edgeRuntime from "../src/control-plane/runtime.js";
 import { BrowserOnlyEnrollmentRoute, readBrowserOnlyEnrollmentRoutePolicy } from "../src/control-plane/browser-only-enrollment-route.js";
 import { BrowserOnlySlotAdmin, DeviceAdminDashboard, type BrowserOnlyConsentIntent } from "../src/control-plane/device-admin-dashboard.js";
+import { readCurrentBrowserOnlySiteConsent } from "../src/control-plane/browser-only-site-consent.js";
 
 const url = "https://edge.example/admin/devices";
 
@@ -1330,6 +1332,114 @@ describe("dedicated VM2 connection route, independent of the admin panel", () =>
     await t.f.auth.rotateOwnerPassword(replacementPassword);
     const currentCookie = await t.signIn(replacementPassword);
     expect((await t.get(enrolled.headers.get("location")!, currentCookie)).status).toBe(404);
+  });
+  it("requires an independent explicit sites decision and can revoke it without a connector", async () => {
+    const t = await setup();
+    const cookie = await t.signIn();
+    const siteKey = "account:browser-only-site-authority:v1:auxiliary";
+    const redirectUri = "https://chatgpt.com/connector/oauth/synthetic-vm2";
+    const registration = await t.f.auth.handle(new Request(ownerOrigin + "/register", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [redirectUri] }),
+    }));
+    expect(registration?.status).toBe(201);
+    const { client_id: clientId } = await registration!.json() as { client_id: string };
+    const ceiling = { version: 1, revision: 1, clientId, redirectUri,
+      sites: [{ siteId: "fixture-site", origin: "https://allowed.invalid" }] };
+    const configure = (value: typeof ceiling) => Object.assign(t.env, {
+      MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY: JSON.stringify(value),
+    });
+    expect((await t.post({ action: "begin_sites" }, cookie)).status).toBe(404);
+    configure(ceiling);
+    expect((await t.post({ action: "begin_sites" }, cookie)).status).toBe(404);
+    const pin = await t.readConfirmation(await t.post({ action: "begin_pin", fingerprint: t.e.candidate.keyFingerprint }, cookie));
+    expect((await t.post({ action: "confirm_pin", ...pin, owner_password: ownerPassword }, cookie)).status).toBe(303);
+    expect(await t.f.storage.get(siteKey)).toBeUndefined();
+    configure({ ...ceiling, clientId: "mcp-" + crypto.randomUUID() });
+    expect((await t.post({ action: "begin_sites" }, cookie)).status).toBe(404);
+    configure({ ...ceiling, redirectUri: "https://chatgpt.com/connector/oauth/not-registered" });
+    expect((await t.post({ action: "begin_sites" }, cookie)).status).toBe(404);
+    configure(ceiling);
+    expect((await t.post({ action: "begin_sites", origin: "https://disallowed.invalid" }, cookie)).status).toBe(400);
+    const reviewed = await t.post({ action: "begin_sites" }, cookie);
+    expect(await reviewed.clone().text()).toContain("https://allowed.invalid");
+    const stale = await t.readConfirmation(reviewed);
+    configure({ ...ceiling, revision: 2 });
+    const confirm = (fields: { operation_id: string; confirmation_digest: string }, session = cookie, password = ownerPassword) =>
+      t.post({ action: "confirm_sites", ...fields, owner_password: password }, session);
+    expect((await confirm(stale)).status).toBe(403);
+
+    const fresh = await t.readConfirmation(await t.post({ action: "begin_sites" }, cookie));
+    const result = await confirm(fresh);
+    expect(result.status).toBe(303);
+    expect((await t.get(result.headers.get("location")!, cookie)).status).toBe(200);
+    expect(await t.f.storage.get(siteKey)).toMatchObject({ version: 2, state: "approved", clientId,
+      configRevision: 2, siteIds: ["fixture-site"] });
+    const approvedPolicy = readBrowserOnlyEnrollmentRoutePolicy(t.env);
+    if (!approvedPolicy?.siteCeiling) throw new Error("fixture site ceiling missing");
+    const target = { policy: approvedPolicy.policy, fingerprint: t.e.candidate.keyFingerprint, ceiling: approvedPolicy.siteCeiling };
+    expect(await readCurrentBrowserOnlySiteConsent(t.f.storage, target, "fixture-site"))
+      .toMatchObject({ clientId, origin: "https://allowed.invalid" });
+    expect(await readCurrentBrowserOnlySiteConsent(t.f.storage, target, "not-allowed")).toBeNull();
+    expect((await confirm(fresh)).status).toBe(403);
+    const revoke = await t.readConfirmation(await t.post({ action: "begin_sites_revoke" }, cookie));
+    expect((await t.post({ action: "confirm_sites_revoke", ...revoke, owner_password: ownerPassword }, cookie)).status).toBe(303);
+    expect(await t.f.storage.get(siteKey)).toMatchObject({ version: 2, state: "revoked", siteIds: [] });
+    expect(await readCurrentBrowserOnlySiteConsent(t.f.storage, target, "fixture-site")).toBeNull();
+    expect((await confirm(fresh)).status).toBe(403);
+    const beforeRotation = await t.readConfirmation(await t.post({ action: "begin_sites" }, cookie));
+    await t.f.auth.rotateOwnerPassword(replacementPassword);
+    expect((await confirm(beforeRotation)).status).toBe(404);
+    expect((await confirm(beforeRotation, await t.signIn(replacementPassword), replacementPassword)).status).toBe(403);
+    expect(await new EdgeAccountStore(t.f.storage).resolveActiveBrowserOnlyRegistration({
+      ownerScope: "owner", userId: t.f.setting.ownerUserId,
+    }, t.f.setting.registrationId)).toBeNull();
+  });
+
+  it("does not grant the browser-only epoch to a pre-rotation OAuth code redeemed later", async () => {
+    const t = await setup();
+    const redirectUri = "https://chatgpt.com/connector/oauth/synthetic-vm2";
+    const resource = ownerOrigin + "/mcp";
+    const register = await t.f.auth.handle(new Request(ownerOrigin + "/register", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [redirectUri] }),
+    }));
+    expect(register?.status).toBe(201);
+    const { client_id: clientId } = await register!.json() as { client_id: string };
+    const post = (path: string, values: Record<string, string>) => t.f.auth.handle(new Request(ownerOrigin + path, {
+      method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams(values),
+    }));
+    const codeFor = async (password: string) => {
+      const verifier = crypto.randomUUID() + crypto.randomUUID();
+      const challenge = Buffer.from(await crypto.subtle.digest("SHA-256",
+        new TextEncoder().encode(verifier))).toString("base64url");
+      const issued = await post("/authorize", { response_type: "code", resource, client_id: clientId,
+        redirect_uri: redirectUri, code_challenge_method: "S256", code_challenge: challenge, owner_password: password });
+      expect(issued?.status).toBe(302);
+      const code = new URL(issued!.headers.get("location")!).searchParams.get("code");
+      if (!code) throw new Error("fixture authorization code missing");
+      return { code, verifier };
+    };
+    const redeem = async ({ code, verifier }: Awaited<ReturnType<typeof codeFor>>) => {
+      const response = await post("/token", { grant_type: "authorization_code", resource, client_id: clientId,
+        redirect_uri: redirectUri, code, code_verifier: verifier });
+      expect(response?.status).toBe(200);
+      return (await response!.json() as { access_token: string }).access_token;
+    };
+    const old = await codeFor(ownerPassword);
+    await t.f.auth.rotateOwnerPassword(replacementPassword);
+    const ownerUserId = t.f.setting.ownerUserId;
+    const credentialVersion = await readPinnedOwnerCredentialVersion(t.f.storage, ownerUserId);
+    if (!credentialVersion) throw new Error("fixture epoch missing");
+    const expected = { ownerUserId, credentialVersion, clientId, redirectUri, notBeforeMs: Date.now() - 10_000 };
+    const authenticate = (bearer: string, required = expected) => t.f.auth.authenticatePinnedBrowserOnlyClient(
+      new Request(resource, { headers: { authorization: "Bearer " + bearer } }), t.f.storage, required);
+    expect(await authenticate(await redeem(old))).toBeNull();
+    const fresh = await redeem(await codeFor(replacementPassword));
+    expect(await authenticate(fresh)).toMatchObject({ ownerUserId, clientId, subject: "user:" + ownerUserId });
+    expect(await authenticate(fresh, { ...expected, clientId: "mcp-" + crypto.randomUUID() })).toBeNull();
+    expect(await authenticate(fresh, { ...expected, notBeforeMs: Date.now() + 10_000 })).toBeNull();
+    expect((await post("/revoke", { token: fresh })).status).toBe(200);
+    expect(await authenticate(fresh)).toBeNull();
   });
 });
 

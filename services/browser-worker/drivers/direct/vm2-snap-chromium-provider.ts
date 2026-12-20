@@ -14,11 +14,26 @@ type LaunchedSnapEvidence = Vm2SnapChromiumEvidence & Readonly<{
 }>;
 
 const providers = new WeakSet<object>();
+const qualifications = new WeakSet<object>();
+
+/** Local proof of one running, confined Chromium context. It carries no site,
+ * task, socket or Viewer authority, and is not a transport assertion. */
+export type Vm2SnapChromiumQualification = Readonly<Vm2ProfileSlotBinding & {
+  ended: AbortSignal;
+  isCurrent(): boolean;
+}>;
+
+export function isLiveVm2SnapChromiumQualification(value: unknown): value is Vm2SnapChromiumQualification {
+  return !!value && typeof value === "object" && qualifications.has(value) &&
+    (value as Vm2SnapChromiumQualification).isCurrent();
+}
 export const VM2_SNAP_CHROMIUM_LAUNCHER = "/snap/bin/chromium";
 export type Vm2SnapChromiumProvider = Readonly<{
   beginStartup(cancelled: AbortSignal, timeoutMs: number): AbortSignal;
   verifyInstalled(privateDirectory: string, userDataDirectory: string, signal: AbortSignal): Promise<void>;
   verifyLaunched(context: BrowserContext, privateDirectory: string, userDataDirectory: string, signal: AbortSignal): Promise<void>;
+  qualifyLaunched(context: BrowserContext, privateDirectory: string, userDataDirectory: string,
+    startup: AbortSignal): Promise<Vm2SnapChromiumQualification>;
   requestReap(): void;
 }>;
 
@@ -116,6 +131,10 @@ export function createVm2SnapChromiumProvider(input: Readonly<{
   }
   let attempted = false;
   let reapRequested = false;
+  let startupSignal: AbortSignal | undefined;
+  let driverCancellation: AbortSignal | undefined;
+  let qualificationStarted = false;
+  let retireQualification: (() => void) | undefined;
 
   async function verifyProfile(privateDirectory: string, userDataDirectory: string) {
     const profile = await inspectVm2ProfileSlot(provisioned, binding);
@@ -135,7 +154,9 @@ export function createVm2SnapChromiumProvider(input: Readonly<{
     beginStartup(cancelled: AbortSignal, timeoutMs: number) {
       if (attempted || cancelled.aborted || lifetime.aborted) throw new Error("VM2 Chromium Snap startup is closed");
       attempted = true;
-      return AbortSignal.any([lifetime, cancelled, AbortSignal.timeout(timeoutMs)]);
+      driverCancellation = cancelled;
+      startupSignal = AbortSignal.any([lifetime, cancelled, AbortSignal.timeout(timeoutMs)]);
+      return startupSignal;
     },
     async verifyInstalled(privateDirectory, userDataDirectory, signal) {
       signal.throwIfAborted();
@@ -158,9 +179,46 @@ export function createVm2SnapChromiumProvider(input: Readonly<{
       // invalidated the deployment between the two observations.
       await provider.verifyInstalled(privateDirectory, userDataDirectory, signal);
     },
+    async qualifyLaunched(context, privateDirectory, userDataDirectory, startup) {
+      if (qualificationStarted || reapRequested || !driverCancellation || startup !== startupSignal || startup.aborted) {
+        throw new Error("VM2 Chromium startup qualification is closed");
+      }
+      qualificationStarted = true;
+      await provider.verifyLaunched(context, privateDirectory, userDataDirectory, startup);
+      startup.throwIfAborted();
+      const retired = new AbortController();
+      const stop = () => retired.abort();
+      retireQualification = stop;
+      // The startup budget fences qualification, not subsequent ownership.
+      const ended = AbortSignal.any([lifetime, driverCancellation, retired.signal]);
+      const unlink = () => context.off("close", stop);
+      context.once("close", stop);
+      ended.addEventListener("abort", unlink, { once: true });
+      const diagnostic = AbortSignal.any([startup, ended]);
+      let issued = false;
+      try {
+        if (!await readVm2ChromiumSandboxDiagnostic(context, diagnostic)) {
+          throw new Error("VM2 Chromium internal sandbox was not verified");
+        }
+        const isCurrent = () => {
+          if (ended.aborted || reapRequested) return false;
+          try { if (holdsProfileLock() === true && !ended.aborted) return true; } catch { /* Fail closed. */ }
+          stop();
+          return false;
+        };
+        if (startup.aborted || !isCurrent()) throw new Error("VM2 Chromium qualification ended during startup");
+        const qualification = Object.freeze({ ownerScope: binding.ownerScope, slotId: binding.slotId, ended, isCurrent });
+        qualifications.add(qualification);
+        issued = true;
+        return qualification;
+      } finally {
+        if (!issued) { stop(); unlink(); }
+      }
+    },
     requestReap() {
       if (reapRequested) return;
       reapRequested = true;
+      retireQualification?.();
       void Promise.resolve().then(requestReap).catch(() => undefined);
     },
   });

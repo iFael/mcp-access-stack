@@ -134,6 +134,7 @@ import {
 } from "./protocol.js";
 
 import { BrowserOnlyConnectorLane } from "./control-plane/browser-only-connector.js";
+import { BrowserOnlyReadOnlyViewer } from "./control-plane/browser-only-read-only-viewer.js";
 import { issueBrowserOnlyChallengeFromRequest } from "./control-plane/browser-only-challenge-request.js";
 import {
   authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrowserOnlyIngress, readBrowserOnlyChallengeWireProof,
@@ -170,6 +171,9 @@ function validNativeCredentialKey(value: unknown): value is NativeCredentialKey 
 export type EdgeGatewayEnv = EdgeControlPlaneEnv & ReceiptReaderEnv & BrowserOnlyEnrollmentRouteEnv & {
   MCP_SESSION: DurableObjectNamespace<McpSession>;
   MCP_EDGE_ENABLED?: string;
+  // Both are trusted deployment settings. Neither is a view permission.
+  MCP_BROWSER_ONLY_WATCH_ENABLED?: string;
+  MCP_BROWSER_ONLY_WATCH_PROFILE_ID?: string;
   // Remains off until the isolated synthetic consumer is qualified.
   MCP_CREDENTIAL_HANDOFF_ENABLED?: string;
   // Native mode is mutually exclusive with the legacy environment secret.
@@ -225,6 +229,7 @@ type PendingRelay = {
 
 export class McpSession extends DurableObject<EdgeGatewayEnv> {
   readonly #browserOnlyLane: BrowserOnlyConnectorLane | undefined;
+  #browserOnlyWatch: { origin: string; viewer: BrowserOnlyReadOnlyViewer } | undefined;
   readonly #browserOnlyWireGate: BrowserOnlyProtectedWireGate | undefined;
   private readonly requestEntries = new WeakMap<Request, number>();
   private readonly recordLatency = createBrowserLatencyRecorder(e => console.log(JSON.stringify(e)), "relay");
@@ -1266,6 +1271,22 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
   }
 
+  private getBrowserOnlyReadOnlyViewer(): BrowserOnlyReadOnlyViewer | undefined {
+    const lane = this.#browserOnlyLane;
+    const origin = readBrowserOnlyEnrollmentSlotPolicy(this.edgeEnv)?.origin;
+    if (!lane || !origin) return undefined;
+    const readProfile = () => {
+      const profile = this.edgeEnv.MCP_BROWSER_ONLY_WATCH_PROFILE_ID;
+      return this.edgeEnv.MCP_EDGE_ENABLED === "true" && this.edgeEnv.MCP_BROWSER_ONLY_WATCH_ENABLED === "true" &&
+        readBrowserOnlyEnrollmentSlotPolicy(this.edgeEnv)?.origin === origin &&
+        typeof profile === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(profile) ? profile : null;
+    };
+    if (readProfile() === null) return undefined;
+    if (this.#browserOnlyWatch?.origin !== origin) this.#browserOnlyWatch = { origin,
+      viewer: new BrowserOnlyReadOnlyViewer({ origin, storage: this.ctx.storage, lane, readProfile }) };
+    return this.#browserOnlyWatch.viewer;
+  }
+
   private async handleBrowserLiveViewer(request: Request): Promise<Response> {
     let runtime: EdgeControlPlaneRuntime;
     try {
@@ -1281,7 +1302,12 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       return jsonResponse({ error: "viewer_requires_owner_accounts" }, 503);
     }
 
+    const browserOnly = this.getBrowserOnlyReadOnlyViewer();
     const viewer = new BrowserLiveViewer(this.ctx.storage, {
+      ...(browserOnly ? {
+        browserOnlyPage: (request, scope) => browserOnly.page(request, scope),
+        browserOnlyWireFrame: (request, scope) => browserOnly.frame(request, scope),
+      } : {}),
       blockLegacyRuntime: async (scope) => {
         const id = scope.runtimeId.toLowerCase();
         if (readBrowserOnlyEnrollmentSlotPolicy(this.edgeEnv)?.runtimeId === id) return true;
@@ -1688,6 +1714,17 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           ? this.appendCentralMemoryOnWorkspaceContext(request,body,principal,response,catalog)
           : response;
       },
+      this.#browserOnlyLane ? async (owner, input, principal, request) => {
+        const opened = await this.#browserOnlyLane?.requestBrowserOnlyOwnerOpen(
+          input.operationId, input.siteId, request.signal, principal,
+          (tx, expected) => owner.authenticatePinnedBrowserOnlyClient(request, tx, expected),
+        );
+        if (!opened) return null;
+        // A completed opening must not be reported as failed just because
+        // watching is disabled or a receipt became unavailable afterward.
+        const viewerUrl = await this.getBrowserOnlyReadOnlyViewer()?.link(opened.receipt).catch(() => null);
+        return { tab: viewerUrl ? { ...opened.tab, viewerUrl } : opened.tab };
+      } : undefined,
     );
     return this.controlRuntime;
   }

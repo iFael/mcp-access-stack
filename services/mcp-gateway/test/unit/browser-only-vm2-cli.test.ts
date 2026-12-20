@@ -89,6 +89,57 @@ it("is inert by default and rejects a different owner before starting a Worker o
   expect(connect).not.toHaveBeenCalled();
 });
 
+
+it("does not dial from the protected mode without an exact, current scope from the prepared child", async () => {
+  const f = await fixture();
+  const { scope: _static, prepareWorker: _prior, ...base } = f.input;
+  const connect = jest.fn(async () => null);
+  for (const localScope of [undefined, { ...f.scope, ownerUserId: "usr_" + randomUUID() },
+    { ...f.scope, taskId: "not-local" }, f.scope]) {
+    const prepareOwnedWorker = jest.fn(async () => ({ ...f.prepared, ...(localScope ? { localScope } : {}) }));
+    await expect(runBrowserOnlyVm2Service({
+      ...base, prepareOwnedWorker, isCurrentScope: () => localScope !== f.scope,
+    }, connect)).resolves.toBe("blocked");
+    expect(prepareOwnedWorker).toHaveBeenCalledWith(f.binding.ownerUserId, expect.any(AbortSignal));
+  }
+  expect(connect).not.toHaveBeenCalled();
+  expect(f.prepared.bind).not.toHaveBeenCalled();
+  expect(f.prepared.dispose).toHaveBeenCalledTimes(4);
+});
+
+it("announces only the locally prepared scope on the same authenticated receipt's socket", async () => {
+  const f = await fixture();
+  const { scope: _static, prepareWorker: _prior, ...base } = f.input;
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0, perMessageDeflate: false });
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Fixture loopback port unavailable");
+  const ready = Promise.withResolvers<unknown>();
+  server.once("connection", client => {
+    client.once("message", raw => { ready.resolve(JSON.parse(raw.toString())); });
+  });
+  const prepareOwnedWorker = jest.fn(async () => ({ ...f.prepared, localScope: f.scope }));
+  const connect = jest.fn(async () => {
+    expect(prepareOwnedWorker).toHaveBeenCalledTimes(1);
+    expect(f.prepared.bind).not.toHaveBeenCalled();
+    const client = new WebSocket("ws://127.0.0.1:" + address.port);
+    await once(client, "open", { signal: AbortSignal.timeout(3_000) });
+    return { socket: client, drainEarly: () => true, receipt: f.receipt };
+  });
+  const outcome = runBrowserOnlyVm2Service({ ...base, prepareOwnedWorker }, connect);
+  try {
+    const expected = { type: "scope-ready", ...f.scope, attemptId: f.receipt.attemptId,
+      browserEpoch: f.receipt.browserEpoch, connectionGeneration: f.receipt.connectionGeneration, slotRevision: f.receipt.slotRevision };
+    await expect(Promise.race([ready.promise, outcome])).resolves.toEqual(expected);
+    expect(f.prepared.bind).toHaveBeenCalledWith(f.receipt, expect.any(AbortSignal));
+    expect(f.site.open).not.toHaveBeenCalled();
+  } finally {
+    f.lifetime.abort();
+    await outcome;
+    await new Promise<void>(done => server.close(() => done()));
+  }
+});
+
 it("finishes inert preparation before connecting, spends no inbox budget on setup, and binds the exact receipt", async () => {
   const f = await fixture();
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0, perMessageDeflate: false });

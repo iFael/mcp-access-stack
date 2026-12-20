@@ -1,3 +1,5 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -444,6 +446,76 @@ async function callTool(
   if (!tool) throw new Error(`Tool ${name} is not registered.`);
   return tool.handler(input, {});
 }
+
+const vm2OpenRequest = {
+  browserMode: "browser-only",
+  siteId: "allowed-site",
+  operationId: "12345678-1234-4234-8234-123456789abc",
+};
+
+describe("explicit VM2 browser_open catalog and execution boundary", () => {
+  it("publishes the strict VM2 input branch through the actual MCP tools/list response", async () => {
+    const server = new McpServer({ name: "test", version: "0.0.0" }, { capabilities: { tools: {} } });
+    const client = new Client({ name: "catalog-test", version: "0.0.0" });
+    registerBrowserTools(server, mockExecutor(), { includeTools: ["browser_open"] });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      const [tool] = (await client.listTools()).tools;
+      expect(tool.name).toBe("browser_open");
+      expect(tool.inputSchema.type).toBe("object");
+      const branches = (tool.inputSchema.anyOf ?? []) as Array<{
+        properties?: Record<string, { const?: string }>;
+        required?: string[];
+        additionalProperties?: boolean;
+      }>;
+      const explicit = branches.find((branch) => branch.properties?.browserMode.const === "browser-only");
+      expect(Object.keys(explicit?.properties ?? {}).sort()).toEqual(["browserMode", "operationId", "siteId"]);
+      expect([...(explicit?.required ?? [])].sort()).toEqual(["browserMode", "operationId", "siteId"]);
+      expect(explicit?.additionalProperties).toBe(false);
+      const legacy = branches.find((branch) => branch.properties?.url !== undefined);
+      expect(Object.keys(legacy?.properties ?? {})).toEqual(expect.arrayContaining(["deviceId", "runtimeId", "taskId", "url"]));
+      expect(legacy?.properties?.siteId).toBeUndefined();
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("never passes an explicit VM2 request to the managed or personal browser executor", async () => {
+    const server = new McpServer({ name: "test", version: "0.0.0" }, { capabilities: { tools: {} } });
+    const browser = mockExecutor();
+    registerBrowserTools(server, browser, { includeTools: ["browser_open"] });
+    const denied = await callTool(server, "browser_open", vm2OpenRequest);
+    expect(denied.isError).toBe(true);
+    expect(denied.content).toEqual([expect.objectContaining({ type: "text", text: expect.stringContaining("BROWSER_OPERATION_MODE_UNSUPPORTED") })]);
+
+    for (const input of [
+      { ...vm2OpenRequest, url: "https://example.test/" },
+      { ...vm2OpenRequest, taskId: "task-local" },
+      { ...vm2OpenRequest, sessionId: "owned-session" },
+      { ...vm2OpenRequest, ownerUserId: "another-owner" },
+      { ...vm2OpenRequest, deviceId: "other-device" },
+      { ...vm2OpenRequest, runtimeId: "10000000-0000-4000-8000-000000000011" },
+      { ...vm2OpenRequest, siteId: "../outside" },
+      { ...vm2OpenRequest, siteId: "allowed-site\n" },
+      { ...vm2OpenRequest, operationId: "12345678-1234-1234-8234-123456789abc" },
+      { ...vm2OpenRequest, operationId: vm2OpenRequest.operationId.toUpperCase() },
+      { browserMode: "browser-only", siteId: "allowed-site" },
+      { browserMode: "personal", siteId: "allowed-site" },
+    ]) {
+      const invalid = await callTool(server, "browser_open", input);
+      expect(invalid.isError).toBe(true);
+      expect(invalid.content).toEqual([expect.objectContaining({ type: "text", text: expect.stringContaining("INVALID_ARGUMENT") })]);
+    }
+    expect(browser.open).not.toHaveBeenCalled();
+
+    await callTool(server, "browser_open", { browserMode: "personal", url: "https://example.test/" });
+    await callTool(server, "browser_open", { browserMode: "managed", url: "https://example.test/" });
+    expect(browser.open).toHaveBeenNthCalledWith(1, { browserMode: "personal", url: "https://example.test/" });
+    expect(browser.open).toHaveBeenNthCalledWith(2, { browserMode: "managed", url: "https://example.test/" });
+  });
+});
 
 describe("registerBrowserTools", () => {
   it("advertises authorized deletions and their one-use confirmation in browser_click", () => {

@@ -7,6 +7,12 @@ import {
 } from "../src/control-plane/browser-only-pending-enrollment.js";
 import { AUXILIARY_SLOT_AUTHORITY_KEY, readBrowserOnlyInitialEnrollmentPolicy } from "../src/control-plane/runtime.js";
 import type { BrowserOnlyViewerSelection } from "../src/control-plane/browser-only-viewer-consent.js";
+import { issueBrowserOnlyChallengeFromRequest } from "../src/control-plane/browser-only-challenge-request.js";
+import { authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrowserOnlyIngress, readBrowserOnlyChallengeWireProof } from
+  "../src/control-plane/browser-only-wire.js";
+import type { BrowserOnlyEnrollmentRouteEnv } from "../src/control-plane/browser-only-enrollment-route.js";
+
+const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 
 const v2ProofType = "mcp-browser-only-initial-proof-v2+jwt";
 
@@ -66,7 +72,7 @@ async function initialV2Exchange(origin: string, password: string, observedAt: n
   const settings = { version: 1, revision: 4, ownerUserId: owner.id,
     registrationId: "brg_10000000-2000-4000-8000-100000000002",
     runtimeId: "rt_10000000-2000-4000-8000-100000000003" };
-  const config = {
+  const config: BrowserOnlyEnrollmentRouteEnv = {
     MCP_PUBLIC_BASE_URL: origin, MCP_BROWSER_ONLY_AUX_SLOT: JSON.stringify(settings),
     MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: deadline,
   };
@@ -100,14 +106,14 @@ async function initialV2Exchange(origin: string, password: string, observedAt: n
   };
   const sign = (override: Record<string, unknown> = {}, typ = v2ProofType) =>
     new SignJWT({ ...claims, ...override }).setProtectedHeader({ typ, alg: "Ed25519" }).sign(fixtureKey);
-  return { storage, oauth, oauthFor, slotRow, config, policy, challengeKey, initial, claims, sign, signedUntil };
+  return { storage, oauth, oauthFor, slotRow, config, policy, pending, challengeKey, initial, claims, sign, signedUntil };
 }
 
 
 /** Actual verifier and lane with test-only storage/socket boundaries. */
 type WireSocket = ReturnType<ConstructorParameters<typeof BrowserOnlyConnectorLane>[2]["openPair"]>["socket"];
 export async function prepareComposedBrowserOnlyConnection(origin: string, password: string,
-  beforeAdmission?: (ownerUserId: string) => Promise<void>, inheritedWireSocket?: WireSocket) {
+  beforeAdmission?: (ownerUserId: string) => Promise<void>, inheritedWireSocket?: WireSocket, productWire = false) {
   const pair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
   if (!("publicKey" in pair) || !("privateKey" in pair)) throw new Error("Expected an Ed25519 fixture key pair");
   const publicKey = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
@@ -125,21 +131,80 @@ export async function prepareComposedBrowserOnlyConnection(origin: string, passw
     serializeAttachment(value: unknown) { attachment = value; },
     deserializeAttachment() { return attachment; },
   });
-  const proof = await f.sign();
+  const endpoint = f.initial.audience + "?protocol=3";
+  const headers = new Headers({ upgrade: "websocket", "x-mcp-connector-role": "browser-only" });
+  let attempt = f.initial;
+  let leaseExpiresAtMs = f.signedUntil;
+  let proof: string;
+  if (productWire) {
+    // A throwaway deployment secret lives only in this fixture. The real
+    // Worker and durable-object guards independently authorize both requests.
+    const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+    const { binding, operationId, pin, grant } = f.pending;
+    Object.assign(f.config, {
+      MCP_EDGE_ENABLED: "true",
+      MCP_BROWSER_ONLY_ENROLLMENT_ROUTE_ENABLED: "true",
+      MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI: hex(publicKey),
+      MCP_BROWSER_ONLY_PROTECTED_INGRESS: JSON.stringify({
+        version: 1, enabled: true, slotId: binding.slotId, purpose: binding.purpose, slotRevision: binding.slotRevision,
+        ownerUserId: binding.ownerUserId, registrationId: binding.registrationId, runtimeId: binding.runtimeId,
+        audience: binding.audience, enrollmentOperationId: operationId, keyVersion: pin.keyVersion,
+        keyFingerprint: pin.keyFingerprint, ingressSha256: hex(new Uint8Array(await crypto.subtle.digest(
+          "SHA-256", new TextEncoder().encode(token)))), expiresAt: grant.expiresAt,
+      }),
+    });
+    await f.storage.delete(f.challengeKey); // Only the non-product fixture plans a challenge directly.
+    const workerGate = createDeploymentBrowserOnlyIngress(f.config, { stage: "worker" });
+    const doGate = createDeploymentBrowserOnlyIngress(f.config, { stage: "durable-object", storage: f.storage });
+    const check = async (request: Request, mode: "issue" | "attach") => {
+      const url = new URL(request.url);
+      const worker = await authorizeBrowserOnlyWire(workerGate?.gate, request, url, f.config, "worker", mode);
+      return worker && await authorizeBrowserOnlyWire(doGate?.gate, request, url, f.config, "durable-object", mode);
+    };
+    const iat = Math.floor(Date.now() / 1000);
+    const challengeRequest = await new SignJWT({
+      iss: binding.registrationId, sub: binding.runtimeId, aud: binding.audience,
+      jti: "bcr_" + crypto.randomUUID(), iat, exp: iat + 20,
+      ownerUserId: binding.ownerUserId, registrationId: binding.registrationId, runtimeId: binding.runtimeId,
+      purpose: "browser-only-challenge-request", slotRevision: binding.slotRevision, keyVersion: pin.keyVersion,
+      keyFingerprint: pin.keyFingerprint,
+    }).setProtectedHeader({ typ: "mcp-browser-only-challenge-request-v2+jwt", alg: "Ed25519" }).sign(pair.privateKey);
+    const issue = new Request(endpoint, { method: "POST", body: challengeRequest, headers: {
+      "x-mcp-connector-role": "browser-only", "x-mcp-browser-only-ingress": token, "content-type": "application/jwt",
+    } });
+    const issuePolicy = await check(issue, "issue");
+    if (!issuePolicy) throw new Error("Expected both protected B challenge gates");
+    const issued = await issueBrowserOnlyChallengeFromRequest(f.storage, issuePolicy, await readBrowserOnlyChallengeWireProof(issue));
+    if (issued.kind !== "issued") throw new Error("Expected the real B challenge issuance");
+    attempt = issued.challenge;
+    const issuedAt = Math.floor(Date.now() / 1000);
+    const expires = Math.floor(Math.min(Date.now() + 30_000, attempt.expiresAtMs) / 1000);
+    leaseExpiresAtMs = expires * 1000;
+    proof = await f.sign({ jti: attempt.attemptId, nonce: attempt.nonce, browserEpoch: attempt.browserEpoch,
+      connectionGeneration: attempt.connectionGeneration, iat: issuedAt, exp: expires });
+    headers.set("x-mcp-browser-only-ingress", token);
+    headers.set("x-mcp-browser-only-attempt", attempt.attemptId);
+    headers.set("x-mcp-browser-only-proof", proof);
+    if (!await check(new Request(endpoint, { headers }), "attach")) throw new Error("Expected both protected B attach gates");
+  } else {
+    proof = await f.sign();
+  }
   const lane = new BrowserOnlyConnectorLane(f.storage, f.config, {
-    readProof: () => ({ attemptId: f.initial.attemptId, proof }),
+    readProof: () => productWire ? null : ({ attemptId: attempt.attemptId, proof }),
     openPair: () => ({ socket, response: new Response(null, { status: 204 }) }),
   });
-  const admission = await lane.accept(new Request(f.initial.audience + "?protocol=3", {
-    headers: { upgrade: "websocket", "x-mcp-connector-role": "browser-only" },
-  }), () => {});
+  const request = new Request(endpoint, { headers });
+  const wire = classifyBrowserOnlyWire(request, new URL(endpoint));
+  if (productWire && wire.kind !== "attach") throw new Error("Expected canonical B possession carrier");
+  const admission = await lane.accept(request, () => {}, wire.kind === "attach" ? wire.possession : undefined);
   if (admission.status !== 204 || !lane.ownsSocket(socket)) throw new Error("Expected real B lease admission");
   const lease = Object.freeze({
-    slotId: "auxiliary" as const, ownerUserId: f.initial.ownerUserId, registrationId: f.initial.registrationId,
-    runtimeId: f.initial.runtimeId, browserEpoch: f.initial.browserEpoch, slotRevision: f.initial.slotRevision,
-    connectionGeneration: f.initial.connectionGeneration, attemptId: f.initial.attemptId, leaseExpiresAtMs: f.signedUntil,
+    slotId: "auxiliary" as const, ownerUserId: attempt.ownerUserId, registrationId: attempt.registrationId,
+    runtimeId: attempt.runtimeId, browserEpoch: attempt.browserEpoch, slotRevision: attempt.slotRevision,
+    connectionGeneration: attempt.connectionGeneration, attemptId: attempt.attemptId, leaseExpiresAtMs,
   });
-  return { storage: f.storage, oauth: f.oauth, oauthFor: f.oauthFor, lane, socket, lease, keyFingerprint: fingerprint };
+  return { storage: f.storage, oauth: f.oauth, oauthFor: f.oauthFor, lane, socket, lease, config: f.config,
+    keyFingerprint: fingerprint };
 }
 
 export async function prepareComposedViewerEdge(origin: string, password: string, taskId: string, tabId: string,
@@ -149,17 +214,27 @@ export async function prepareComposedViewerEdge(origin: string, password: string
   return { ...edge, selection };
 }
 
-/** Use the real public PKCE and token handlers with a throwaway owner/client. */
-export async function fixtureMcpBearer(oauth: EdgeOwnerOAuth, origin: string, password: string): Promise<string> {
-  const uri = "https://chatgpt.com/connector/oauth/test-client";
-  const resource = origin + "/mcp";
+export const fixtureMcpRedirectUri = "https://chatgpt.com/connector/oauth/test-client";
+
+/** Separate registration from token issuance so the owner can pin this client
+ * in the observed site decision before the credential is minted. */
+export async function registerFixtureMcpClient(oauth: EdgeOwnerOAuth, origin: string): Promise<string> {
   const registered = await oauth.handle(new Request(origin + "/register", {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ client_name: "Synthetic MCP Chrome composition", redirect_uris: [uri],
+    body: JSON.stringify({ client_name: "Synthetic MCP Chrome composition", redirect_uris: [fixtureMcpRedirectUri],
       token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }),
   }));
   if (registered?.status !== 201) throw new Error("Fixture PKCE client registration failed");
   const { client_id } = await registered.json() as { client_id: string };
+  return client_id;
+}
+
+/** Use the real public PKCE and token handlers with a throwaway owner/client. */
+export async function fixtureMcpBearer(oauth: EdgeOwnerOAuth, origin: string, password: string,
+  pinnedClient?: string): Promise<string> {
+  const client_id = pinnedClient ?? await registerFixtureMcpClient(oauth, origin);
+  const uri = fixtureMcpRedirectUri;
+  const resource = origin + "/mcp";
   const verifier = crypto.randomUUID() + crypto.randomUUID();
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
   const challenge = Buffer.from(hash).toString("base64url");

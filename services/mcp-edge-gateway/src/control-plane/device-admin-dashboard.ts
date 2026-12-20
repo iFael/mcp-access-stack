@@ -679,6 +679,17 @@ export class DeviceAdminDashboard {
     } catch { return false; }
   }
 
+  /** Transaction-scoped setup authentication, not approval for another capability. */
+  async readBrowserOnlyConnectionOwner(tx: AdminStorage, request: Request, slot: BrowserOnlyEnrollmentSlotPolicy) {
+    if (this.ownerSessionSurface !== "vm2-connection" || request.signal.aborted ||
+        (request.method !== "GET" && request.method !== "POST")) return null;
+    const sessionStorageKey = await this.readOperationSessionKey(request, slot.origin, request.method);
+    const row = sessionStorageKey ? await tx.get<AdminSession>(sessionStorageKey) : null;
+    if (!sessionStorageKey || !row || !await currentVersionedBrowserOnlyOwnerSession(tx, sessionStorageKey,
+      slot.ownerUserId, row.credentialVersion, row.expiresAt) || request.signal.aborted) return null;
+    return { sessionStorageKey, userId: row.userId, credentialVersion: row.credentialVersion, expiresAt: row.expiresAt };
+  }
+
   private readOperationSessionKey(request: Request, origin: string, method: "GET" | "POST" = "POST") {
     return readSlotPreparationSessionKey(request, origin, method, this.ownerSessionSurface);
   }
@@ -1125,13 +1136,13 @@ export class DeviceAdminDashboard {
   }
 }
 
-function dashboardTransaction(storage: AdminStorage): (<T>(action: (tx: AdminStorage) => Promise<T>) => Promise<T>) | null {
+export function dashboardTransaction(storage: AdminStorage): (<T>(action: (tx: AdminStorage) => Promise<T>) => Promise<T>) | null {
   const method = (storage as { transaction?: unknown }).transaction;
   return typeof method === "function" ? method.bind(storage) as
     <T>(action: (tx: AdminStorage) => Promise<T>) => Promise<T> : null;
 }
 
-async function reserveBrowserOnlyPasswordAttempt(tx: AdminStorage, key: string, deadline: number): Promise<boolean> {
+export async function reserveBrowserOnlyPasswordAttempt(tx: AdminStorage, key: string, deadline: number): Promise<boolean> {
   const budget = await tx.get<{ attempts: number; resetAt: number }>(key);
   if (budget !== undefined && (budget === null || !Number.isSafeInteger(budget.resetAt) ||
       !Number.isSafeInteger(budget.attempts) || budget.attempts < 1 ||

@@ -1,7 +1,10 @@
 import WebSocket, { type RawData } from "ws";
 import {
+  createBrowserOnlyPhaseRelay, createBrowserOnlyPhaseWireChannel,
   decodeBrowserOnlyJpeg, encodeBrowserOnlyFrameWire, MAX_BROWSER_ONLY_FRAME_WIRE_BYTES, MAX_BROWSER_ONLY_JPEG_BYTES,
-  parseBrowserOnlySiteOpen, projectBrowserOnlyPassiveTabsBinding, readBrowserOnlyFrameWire, readBrowserOnlyOpenAck,
+  matchBrowserOnlyDesktopBinding, parseBrowserOnlyDesktopWire, parseBrowserOnlySiteOpen,
+  projectBrowserOnlyPassiveTabsBinding, readBrowserOnlyFrameWire, readBrowserOnlyOpenAck,
+  type BrowserOnlyDesktopWireRequest, type BrowserOnlyDesktopWireResult,
   type BrowserOnlyInheritedGrant, type BrowserOnlyOpenAck, type BrowserOnlyOpenCommand,
 } from "@vs-code-gpt/shared";
 import type { launchBrowserOnlyInstalledWorker } from "../browser/browser-only-installed-worker.js";
@@ -9,7 +12,7 @@ import type { BrowserOnlyEarlyMessageDrain } from "./browser-only-wss-transport.
 import { attachBrowserOnlyTabsDriver } from "./browser-only-tabs-driver.js";
 
 type InstalledWorker = NonNullable<Awaited<ReturnType<typeof launchBrowserOnlyInstalledWorker>>>;
-type Worker = Pick<InstalledWorker, "read" | "signal"> & Partial<Pick<InstalledWorker, "listTabs">>;
+type Worker = Pick<InstalledWorker, "read" | "signal"> & Partial<Pick<InstalledWorker, "listTabs" | "observePhase" | "desktopInput">>;
 export type BrowserOnlyPassiveTabsRead = (signal: AbortSignal) => Promise<readonly string[] | null>;
 type PeerHandle = (() => void) & Readonly<{ listTabs: BrowserOnlyPassiveTabsRead }>;
 type Opened = Readonly<{ command: BrowserOnlyOpenCommand; ack: BrowserOnlyOpenAck }>;
@@ -26,6 +29,9 @@ export type BrowserOnlyInheritedPeerContext = Readonly<{
     open(command: BrowserOnlyOpenCommand, signal: AbortSignal): Promise<BrowserOnlyOpenAck | null>;
     cancel(operationId: string): void;
     authorizeFrame(grant: BrowserOnlyInheritedGrant, opened: Opened): boolean;
+    // Protected local authority is an additional veto, not a desktop grant.
+    // Only the admitted Edge B wire can carry the external PoP decision.
+    authorizeDesktop?(request: BrowserOnlyDesktopWireRequest, opened: Opened): boolean;
   }>;
 }>;
 
@@ -74,8 +80,11 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     timeout: ReturnType<typeof setTimeout>; seen: Set<string>; reading: boolean;
   };
   let operation: SiteOperation | undefined;
+  let acting: BrowserOnlyDesktopWireRequest | undefined;
   let active: ActiveView | undefined;
   let tabsDriver: ReturnType<typeof attachBrowserOnlyTabsDriver> | undefined;
+  const phaseChannel = createBrowserOnlyPhaseWireChannel(live, send);
+  let stopPhase: (() => void) | null = null;
   const grants = new Set<string>();
 
   function live(): boolean {
@@ -109,6 +118,7 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     socket.off("message", receive);
     socket.off("close", stop);
     tabsDriver?.();
+    stopPhase?.();
     // Retain the blocking WeakSet entry for this socket, even after disposal.
     if (operation) endSite(operation, false);
     if (active) endView(active, false);
@@ -196,11 +206,56 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
       }))) endView(selected, true);
     })().catch(() => endView(selected, true)).finally(() => { selected.reading = false; });
   }
+  function startDesktop(request: BrowserOnlyDesktopWireRequest) {
+    const selected = operation;
+    const opened = selected?.opened;
+    const apply = worker.desktopInput?.bind(worker);
+    const authorize = site.authorizeDesktop?.bind(site);
+    if (acting || !selected || !opened || !apply || !authorize) return;
+    const { command, ack } = opened;
+    const { originSha256, ownerUserId, registrationId, runtimeId, browserEpoch, operationId, attemptId,
+      sessionId, taskId, slotRevision, connectionGeneration, policyRevision, siteId, leaseExpiresAtMs } = command;
+    if (!originSha256 || !matchBrowserOnlyDesktopBinding(request.binding, {
+      originSha256, ownerUserId, registrationId, runtimeId, browserEpoch, operationId, attemptId,
+      sessionId, taskId, slotRevision, connectionGeneration, policyRevision, siteId, leaseExpiresAtMs,
+      tabId: ack.tabId, selectionRevision: ack.selectionRevision,
+    })) return;
+    const deadline = Date.now();
+    if (deadline < selected.startedAt || deadline >= request.expiresAtMs || deadline >= leaseExpiresAtMs) return;
+    const terminal = AbortSignal.any([lifetime, worker.signal, selected.abort.signal,
+      AbortSignal.timeout(request.expiresAtMs - deadline)]);
+    const current = () => {
+      const now = Date.now();
+      if (terminal.aborted || !live() || operation !== selected || selected.opened !== opened ||
+          now < deadline || now >= request.expiresAtMs || now >= leaseExpiresAtMs) return false;
+      try {
+        return authorize(request, opened) === true && !terminal.aborted && live() &&
+          operation === selected && selected.opened === opened && Date.now() < request.expiresAtMs;
+      } catch { return false; }
+    };
+    if (!current()) return;
+    acting = request;
+    void (async () => {
+      const status = await apply(request, terminal, current);
+      if (!current() || acting !== request || (status !== "applied" && status !== "refused")) return;
+      const reply: BrowserOnlyDesktopWireResult = { type: "desktop-input-result", version: 1,
+        requestId: request.requestId, desktopId: request.desktopId, sequence: request.sequence, status };
+      send(JSON.stringify(reply));
+    })().catch(() => { /* outcome uncertain; never reenact */ }).finally(() => {
+      if (acting === request) acting = undefined;
+    });
+  }
   function receive(raw: RawData, binary: boolean) {
     if (!live()) { stop(); return; }
     if (binary || !Buffer.isBuffer(raw) || raw.byteLength > MAX_INBOUND_BYTES) return;
     let text: string;
     try { text = textDecoder.decode(raw); } catch { return; }
+    if (text.startsWith('{"type":"desktop-input",')) {
+      const packet = parseBrowserOnlyDesktopWire(text);
+      if (packet?.type === "desktop-input") startDesktop(packet);
+      return;
+    }
+    if (phaseChannel.receive(text)) return;
     if (text.startsWith('{"type":"browser-only-tabs",')) {
       tabsDriver?.receive(raw, binary);
       return;
@@ -246,6 +301,24 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
         send,
       },
     });
+  }
+  const observeWorkerPhase = worker.observePhase?.bind(worker);
+  if (observeWorkerPhase) {
+    stopPhase = createBrowserOnlyPhaseRelay(phaseChannel.link, AbortSignal.any([lifetime, worker.signal]),
+      async (requested, signal) => {
+        const current = operation;
+        const opened = current?.opened;
+        if (!current || !opened ||
+            JSON.stringify(requested.binding) !== JSON.stringify(projectBrowserOnlyPassiveTabsBinding(current.command)) ||
+            requested.tabId !== opened.ack.tabId || requested.selectionRevision !== opened.ack.selectionRevision) return null;
+        const terminal = AbortSignal.any([signal, lifetime, worker.signal, current.abort.signal]);
+        const currentSelection = () => !terminal.aborted && live() && operation === current &&
+          current.opened === opened && Date.now() >= current.startedAt && Date.now() < current.command.leaseExpiresAtMs;
+        if (!currentSelection()) return null;
+        const observed = await observeWorkerPhase(requested, terminal, currentSelection);
+        if (!currentSelection()) { observed?.close(); return null; }
+        return observed;
+      });
   }
   socket.on("message", receive);
   socket.once("close", stop);

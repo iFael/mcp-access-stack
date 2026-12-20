@@ -1,1 +1,1 @@
-{"manifest_version":3,"name":"MCP browser-only native group","version":"1.0.0","permissions":["tabGroups"]}
+{"manifest_version":3,"name":"MCP browser-only native group","version":"1.1.0","permissions":["tabGroups","declarativeNetRequest"],"declarative_net_request":{"rule_resources":[{"id":"deny_unless_owned","enabled":true,"path":"default-deny.json"}]}}

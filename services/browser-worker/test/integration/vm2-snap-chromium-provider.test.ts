@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -99,7 +100,7 @@ describe("VM2 Snap Chromium provider", () => {
     };
     const route = jest.fn(async () => {});
     const close = jest.fn(async () => {});
-    const instance = { newPage: jest.fn(async () => diagnostic), route, close } as unknown as BrowserContext;
+    const instance = Object.assign(new EventEmitter(), { newPage: jest.fn(async () => diagnostic), route, close }) as unknown as BrowserContext;
     const requestReap = jest.fn<() => void>();
     const endQuarantine = jest.spyOn(BrowserNetworkGuardProxy.prototype, "endQuarantine");
     const provider = createVm2SnapChromiumProvider({
@@ -118,6 +119,48 @@ describe("VM2 Snap Chromium provider", () => {
     expect(route).not.toHaveBeenCalled();
     expect(endQuarantine).not.toHaveBeenCalled();
     expect(driver.isConnected()).toBe(false);
+    expect(driver.readVm2SnapQualification()).toBeNull();
+  });
+
+  it.each(["lock", "context", "supervisor"] as const)("offers one owner-profile qualification and retires it on %s", async endedBy => {
+    const slot = await profileFixture();
+    const controller = new AbortController();
+    let locked = true;
+    const diagnostic = {
+      goto: jest.fn(async () => null), url: jest.fn(() => "chrome://sandbox/"),
+      locator: jest.fn(() => ({ textContent: async () => "You are adequately sandboxed." })),
+      isClosed: jest.fn(() => false), close: jest.fn(async () => {}),
+    };
+    const localContext = Object.assign(new EventEmitter(), { newPage: jest.fn(async () => diagnostic) });
+    const context = localContext as unknown as BrowserContext;
+    const observeLaunched = jest.fn(async () => ({ ...installed, sandboxed: true, userDataDirectory: slot.userDataDirectory }));
+    const provider = createVm2SnapChromiumProvider({
+      provisioned: slot.provisioned, binding, pin, lifetime: controller.signal, requestReap: () => {},
+      holdsProfileLock: () => locked, readInstalled: async () => installed, observeLaunched,
+    });
+    const driverCancellation = new AbortController();
+    const startup = provider.beginStartup(driverCancellation.signal, 5_000);
+    // Exercise the product method. The two external observations are deliberately synthetic.
+    const qualify = Reflect.get(provider, "qualifyLaunched") as undefined | ((instance: BrowserContext, privateDirectory: string,
+      userDataDirectory: string, signal: AbortSignal) => Promise<{
+        ownerScope: string; slotId: string; ended: AbortSignal; isCurrent(): boolean;
+      }>);
+    const qualified = await qualify?.(context, slot.config.privateDirectory, slot.userDataDirectory, startup);
+    expect(qualified).toMatchObject(binding);
+    expect(diagnostic.goto).toHaveBeenCalledWith("chrome://sandbox/", { waitUntil: "domcontentloaded" });
+    expect(observeLaunched).toHaveBeenCalledWith(context, startup);
+    expect(diagnostic.close).toHaveBeenCalledTimes(1);
+    expect(qualified?.isCurrent()).toBe(true);
+    expect(qualified?.ended).not.toBe(startup);
+    await expect(qualify!(context, slot.config.privateDirectory, slot.userDataDirectory, startup)).rejects.toThrow();
+    if (endedBy === "lock") locked = false;
+    else if (endedBy === "context") localContext.emit("close");
+    else controller.abort();
+    expect(qualified?.isCurrent()).toBe(false);
+    expect(qualified?.ended.aborted).toBe(true);
+    locked = true;
+    expect(qualified?.isCurrent()).toBe(false);
+    expect(localContext.listenerCount("close")).toBe(0);
   });
 
   it("accepts only the fixed internal origin and closes the temporary diagnostic page", async () => {

@@ -55,9 +55,13 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     taskId?: string;
     frameCapture?: (signal: AbortSignal) => Promise<{ data: string; width: number; height: number } | null>;
     nativeGroup?: { ended: AbortSignal; member(remoteTabId: string): AbortSignal | null; viewTabId?: string };
+    siteOrigins?: string[];
   } = {}) {
     const directory = await makeTemporaryDirectory();
     const config = makeConfig(directory);
+    if (options.siteOrigins) config.privateSitePolicies = (config.privateSitePolicies ?? []).map(policy => ({
+      ...policy, allowedOrigins: options.siteOrigins!, loginStrategy: "none",
+    }));
     config.profileMode = "persistent";
     config.taskIdleTtlMs = 120_000;
     const store = new BrowserSessionRegistry(directory);
@@ -155,6 +159,36 @@ describe("BrowserRuntime passive VM2 tabs", () => {
       expect([fake.connectCount, fake.newTabCount, fake.listTabsCount]).toEqual([0, 0, 0]);
       expect(await readFile(store.filePath, "utf8")).toBe(before);
     } finally { await runtime.shutdown(); }
+  });
+
+  it("uses the protected site origin witness only as a pre-navigation veto", async () => {
+    const origin = "https://dev-private.example.test";
+    const hasher = async (value: string) => Array.from(new Uint8Array(await crypto.subtle.digest(
+      "SHA-256", new TextEncoder().encode(value))), byte => byte.toString(16).padStart(2, "0")).join("");
+    for (const localOrigins of [[origin], [origin, "https://other.example.test"]]) {
+      const groupLifetime = new AbortController().signal;
+      const { runtime, binding, frameNewTab, frameConnect } = await prepare({
+        frameCapture: async () => null, nativeGroup: { ended: groupLifetime, member: () => groupLifetime },
+        siteOrigins: localOrigins,
+      });
+      try {
+        const operation = { ownerUserId: binding.ownerScope, taskId: binding.taskId, sessionId: binding.sessionId,
+          operationId: crypto.randomUUID(), siteId: "private-site", registrationId: "fixture-registration",
+          policyRevision: 2, runtimeId: "rt_" + crypto.randomUUID(), browserEpoch: crypto.randomUUID(),
+          connectionGeneration: 1, attemptId: "bca_" + crypto.randomUUID(), slotRevision: 2,
+          expiresAtMs: Date.now() + 2_000, leaseExpiresAtMs: Date.now() + 3_000,
+          originSha256: await hasher("https://not-the-approved-origin.example.test"),
+        };
+        const open = jest.fn(async () => null);
+        await expect(runtime.openBrowserOnlyConfiguredSite(operation, groupLifetime, open)).resolves.toBeNull();
+        expect(open).not.toHaveBeenCalled();
+        await expect(runtime.openBrowserOnlyConfiguredSite({ ...operation, originSha256: await hasher(origin) },
+          groupLifetime, open)).resolves.toBeNull();
+        expect(open).toHaveBeenCalledTimes(localOrigins.length === 1 ? 1 : 0);
+        expect(frameNewTab).not.toHaveBeenCalled();
+        expect(frameConnect).not.toHaveBeenCalled();
+      } finally { await runtime.shutdown(); }
+    }
   });
 
   it("reads only native refs of the exact already registered owner/profile/task with no driver, recovery or checkpoint", async () => {

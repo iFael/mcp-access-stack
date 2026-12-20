@@ -12,6 +12,7 @@ import { cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild, parseBrowserO
 import { createBrowserOnlyInheritedWorkerFrameSource } from "../../../mcp-gateway/src/browser/browser-only-inherited-worker-frame-source.js";
 import { readBrowserOnlyWorkerFrame } from "../../../mcp-gateway/src/browser/browser-only-worker-frame-client.js";
 import { attachBrowserOnlyTabsDriver } from "../../../mcp-gateway/src/edge/browser-only-tabs-driver.js";
+import { serveBrowserOnlyInheritedPeer, type BrowserOnlyInheritedPeerContext } from "../../../mcp-gateway/src/edge/browser-only-inherited-peer.js";
 import { createBrowserOnlyPassiveTabsSender, projectBrowserOnlyPassiveTabsBinding } from
   "../../../../packages/mcp-core/src/browser-only-tabs-ipc.js";
 
@@ -61,6 +62,7 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
   let edgeView: { grantId: string; signal: AbortSignal; stopViewer(): void; canceled(): void } | undefined;
   let afterCapture: (() => Promise<void>) | undefined;
   let receiveNativeFrame: ((text: string) => Promise<void>) | undefined;
+  let productPeer: ReturnType<typeof serveBrowserOnlyInheritedPeer> | undefined;
   let site: { child: ChildProcess; matched(command: BrowserOnlyOpenCommand): boolean } | undefined;
   let siteOpen: { id: string; command: BrowserOnlyOpenCommand; accepted: boolean; abort: AbortController } | undefined;
   const tabsLifetime = new AbortController();
@@ -86,7 +88,7 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
   }
 
   client.on("message", (raw, binary) => {
-    if (binary) return;
+    if (productPeer || binary) return;
     const message = packet(raw, 4_096);
     if (message?.type === "open-cancel") {
       if (siteOpen && message.operationId === siteOpen.id) retireSite();
@@ -135,6 +137,10 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
 
   peer.on("message", (raw, binary) => {
     if (binary) return;
+    if (productPeer && receiveNativeFrame && Buffer.isBuffer(raw)) {
+      void receiveNativeFrame(raw.toString("utf8")).catch(() => peer.close());
+      return;
+    }
     const message = packet(raw, 16_384);
     if (message?.type === "open-result") {
       if (!siteReply || siteReply.id !== message.operationId) return;
@@ -158,6 +164,32 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
   peer.once("close", () => { siteReply?.finish(null); edgeView?.stopViewer(); pending?.finish(null); });
   return Object.freeze({
     edgeSocket,
+    // Keep all application dispatch in the actual Gateway peer. The fixture
+    // supplies only the loopback socket and the already prepared child's scope.
+    async mountProductPeer(context: BrowserOnlyInheritedPeerContext, receive: (text: string) => Promise<void>,
+      lease: Readonly<{ attemptId: string; browserEpoch: string; connectionGeneration: number; slotRevision: number }>) {
+      if (productPeer || source || site || receiveNativeFrame) throw new Error("Already composed");
+      productPeer = serveBrowserOnlyInheritedPeer(client, context);
+      if (!productPeer) throw new Error("Expected the production B Gateway peer");
+      const announced = Promise.withResolvers<void>();
+      const { attemptId, browserEpoch, connectionGeneration, slotRevision } = lease;
+      const ready = JSON.stringify({ type: "scope-ready", ...context.binding,
+        attemptId, browserEpoch, connectionGeneration, slotRevision });
+      receiveNativeFrame = async text => {
+        await receive(text);
+        if (text === ready) announced.resolve();
+      };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        if (!send(client, ready)) throw new Error("Unable to announce the prepared B scope");
+        await Promise.race([announced.promise, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Timed out announcing the prepared B scope")), 2_000);
+        })]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      return productPeer;
+    },
     mountNativeFrames(receive: (text: string) => Promise<void>) {
       if (receiveNativeFrame) throw new Error("Already composed");
       receiveNativeFrame = receive;
@@ -247,6 +279,7 @@ export async function openInheritedBWireFixture(server: Server, origin: string, 
     },
     whenStopped(grantId: string) { return stoppedEvent(grantId).promise; },
     close() {
+      productPeer?.();
       tabsLifetime.abort();
       if (edgeView) edgeView.signal.removeEventListener("abort", edgeView.canceled);
       retireSite();

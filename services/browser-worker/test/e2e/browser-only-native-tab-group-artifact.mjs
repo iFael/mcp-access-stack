@@ -363,7 +363,7 @@ try {
       const address = listener.address();
       assert.ok(address && typeof address === "object");
       const observed = once(process, "message");
-      process.send({ type: "fixture:ready", pid: process.pid, port: address.port, browserScope: scope });
+      process.send({ type: "fixture:ready", pid: process.pid, port: address.port, browserScope: scope, siteOrigin: dnrOrigin });
       const [message] = await within("Pinned B lease", observed);
       assert.equal(message.type, "fixture:site-open:lease");
       assert.equal(message.lease.ownerUserId, scope.ownerScope);

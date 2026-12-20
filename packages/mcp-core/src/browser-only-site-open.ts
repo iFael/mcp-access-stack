@@ -6,6 +6,8 @@ export type BrowserOnlyOpenCommand = Readonly<{
   ownerUserId: string; sessionId: string; taskId: string; policyRevision: number;
   operationId: string; siteId: string; registrationId: string; runtimeId: string; browserEpoch: string;
   slotRevision: number; connectionGeneration: number; attemptId: string; expiresAtMs: number; leaseExpiresAtMs: number;
+  /** Protected policy witness, never a URL or input to site selection. */
+  originSha256?: string;
 }>;
 export type BrowserOnlyOpenAck = Readonly<{ operationId: string; tabId: string; selectionRevision: number; tab: BrowserTab }>;
 type Link = Readonly<{
@@ -20,6 +22,12 @@ const CANCEL = "mcp:browser-only-site-open:cancel";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/u;
 const REF = /^[A-Za-z0-9:_-]{1,128}(?![\s\S])/u;
 const SITE = /^[a-z0-9][a-z0-9-]{0,63}(?![\s\S])/u;
+const ORIGIN_DIGEST = /^[a-f0-9]{64}(?![\s\S])/u;
+export async function hashBrowserOnlySiteOrigin(origin: string): Promise<string> {
+  if (new URL(origin).origin !== origin || !origin.startsWith("https://")) throw new Error("Not a canonical secure origin");
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(origin))),
+    byte => byte.toString(16).padStart(2, "0")).join("");
+}
 const LINK_ENDED = ["disconnect", "error", "exit"] as const;
 const MAX_OPEN_MS = 10_000;
 const MAX_LEASE_MS = 120_000;
@@ -42,7 +50,9 @@ function positive(value: unknown): value is number {
 }
 export function parseBrowserOnlySiteOpen(value: unknown, now = Date.now()): BrowserOnlyOpenCommand | null {
   const v = object(value);
-  if (!v || Object.keys(v).length !== 14 || !uuid(v.operationId) || !uuid(v.sessionId) ||
+  if (!v || Object.keys(v).length !== (Object.hasOwn(v, "originSha256") ? 15 : 14) ||
+      (Object.hasOwn(v, "originSha256") && (typeof v.originSha256 !== "string" || !ORIGIN_DIGEST.test(v.originSha256))) ||
+      !uuid(v.operationId) || !uuid(v.sessionId) ||
       !prefixed(v.taskId, "task-") || !prefixed(v.runtimeId, "rt_") || !prefixed(v.attemptId, "bca_") ||
       !uuid(v.browserEpoch) || typeof v.ownerUserId !== "string" || !REF.test(v.ownerUserId) ||
       v.ownerUserId === "legacy-local" || typeof v.registrationId !== "string" || !REF.test(v.registrationId) ||
@@ -54,6 +64,7 @@ export function parseBrowserOnlySiteOpen(value: unknown, now = Date.now()): Brow
     taskId: v.taskId, runtimeId: v.runtimeId, registrationId: v.registrationId, browserEpoch: v.browserEpoch,
     attemptId: v.attemptId, siteId: v.siteId, slotRevision: v.slotRevision, connectionGeneration: v.connectionGeneration,
     policyRevision: v.policyRevision, expiresAtMs: v.expiresAtMs, leaseExpiresAtMs: v.leaseExpiresAtMs,
+    ...(typeof v.originSha256 === "string" ? { originSha256: v.originSha256 } : {}),
   });
 }
 export function readBrowserOnlyOpenAck(value: unknown): BrowserOnlyOpenAck | null {

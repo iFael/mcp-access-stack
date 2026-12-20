@@ -2,6 +2,7 @@ import {
   DeviceAdminDashboard, hasFormFields, readSlotForm, type AdminDependencies, type AdminStorage,
 } from "./device-admin-dashboard.js";
 import { validateCanonicalBrowserOnlyPublicKey } from "./browser-only-public-pin.js";
+import { BrowserOnlySiteConsent, readBrowserOnlySiteCeiling, type BrowserOnlySiteCeiling } from "./browser-only-site-consent.js";
 import {
   readBrowserOnlyInitialEnrollmentPolicy, type BrowserOnlyInitialEnrollmentPolicy, type EdgeControlPlaneEnv,
 } from "./runtime.js";
@@ -11,12 +12,15 @@ export type BrowserOnlyEnrollmentRouteEnv = EdgeControlPlaneEnv & {
   MCP_BROWSER_ONLY_ENROLLMENT_ROUTE_ENABLED?: string;
   // Public canonical SPKI from the verified VM2 install, never a secret or a browser input.
   MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI?: string;
+  // Separate, optional operator ceiling. It neither grants a site nor changes deployment.
+  MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY?: string;
 };
 
 type RoutePolicy = Readonly<{
   policy: BrowserOnlyInitialEnrollmentPolicy;
   publicSpki: Uint8Array<ArrayBuffer>;
   slotApprovalEnabled: boolean;
+  siteCeiling: BrowserOnlySiteCeiling | null;
 }>;
 export function readBrowserOnlyEnrollmentRoutePolicy(env: BrowserOnlyEnrollmentRouteEnv): RoutePolicy | null {
   if (env.MCP_EDGE_ENABLED !== "true" || env.MCP_BROWSER_ONLY_ENROLLMENT_ROUTE_ENABLED !== "true") return null;
@@ -25,7 +29,8 @@ export function readBrowserOnlyEnrollmentRoutePolicy(env: BrowserOnlyEnrollmentR
   if (!policy || typeof hex !== "string" || hex.length !== 88 || !/^[0-9a-f]{88}$/u.test(hex)) return null;
   const publicSpki = new Uint8Array(44);
   for (let i = 0; i < publicSpki.length; i++) publicSpki[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  return { policy, publicSpki, slotApprovalEnabled: env.MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED === "true" };
+  return { policy, publicSpki, slotApprovalEnabled: env.MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED === "true",
+    siteCeiling: readBrowserOnlySiteCeiling(env.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY) };
 }
 
 const headers = {
@@ -43,7 +48,8 @@ const page = (body: string, status = 200) => new Response('<!doctype html><html 
 });
 const refresh = '<p><a href="' + BROWSER_ONLY_ENROLLMENT_PATH + '">Voltar à conexão</a></p>';
 const password = '<label>Senha da conta <input name="owner_password" type="password" autocomplete="current-password" maxlength="2048" required></label>';
-const form = (action: "login" | "begin_slot" | "approve_slot" | "begin_pin" | "confirm_pin", body: string, label: string) =>
+const form = (action: "login" | "begin_slot" | "approve_slot" | "begin_pin" | "confirm_pin" |
+  "begin_sites" | "confirm_sites" | "begin_sites_revoke" | "confirm_sites_revoke", body: string, label: string) =>
   '<form method="post" action="' + BROWSER_ONLY_ENROLLMENT_PATH + '"><input type="hidden" name="action" value="' +
   action + '">' + body + '<button type="submit">' + label + '</button></form>';
 function redirect(location: string, cookie?: string): Response {
@@ -52,8 +58,12 @@ function redirect(location: string, cookie?: string): Response {
   return new Response(null, { status: 303, headers: values });
 }
 
-function reconciliation(action: "slot" | "pin", operationId: string): Response {
+function reconciliation(action: "slot" | "pin" | "sites", operationId: string): Response {
   return redirect(BROWSER_ONLY_ENROLLMENT_PATH + "?" + new URLSearchParams({ action, operation_id: operationId }));
+}
+
+function textValue(value: string): string {
+  return value.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
 }
 
 function choiceFields(shown: { operationId: string; confirmationDigest: string }): string {
@@ -72,10 +82,17 @@ async function publicFingerprint(bytes: Uint8Array<ArrayBuffer>): Promise<string
  * Neither a page render, valid session, commitment nor reconciliation attaches a host. */
 export class BrowserOnlyEnrollmentRoute {
   private readonly owner: DeviceAdminDashboard;
+  private readonly sites: BrowserOnlySiteConsent;
 
   constructor(storage: AdminStorage, deps: Pick<AdminDependencies, "authenticate" | "credentialVersion" | "runBrowserOnlyAuthorityMutation">,
     private readonly readPolicy: () => RoutePolicy | null) {
     this.owner = new DeviceAdminDashboard(storage, { ...deps, devices: async () => [] }, "vm2-connection");
+    this.sites = new BrowserOnlySiteConsent(storage, this.owner, async () => {
+      const current = this.readPolicy();
+      if (!current?.siteCeiling) return null;
+      const fingerprint = await publicFingerprint(current.publicSpki);
+      return fingerprint ? { policy: current.policy, ceiling: current.siteCeiling, fingerprint } : null;
+    }, commit => deps.runBrowserOnlyAuthorityMutation?.(commit) ?? commit());
   }
 
   async handle(request: Request): Promise<Response> {
@@ -97,6 +114,13 @@ export class BrowserOnlyEnrollmentRoute {
             return state?.currentState === "approved" && state.currentRevision === slot.revision &&
               state.revision === slot.revision ? page("<p>Destino autorizado. Ainda falta vincular a chave pública.</p>" + refresh) : empty(404);
           }
+          if (action === "sites") {
+            const status = await this.sites.status(request, operationId);
+            return status === "approved" ? page("<p>Autorização de navegação registrada. Nenhum site foi aberto.</p>" + refresh)
+              : status === "revoked" ? page("<p>Autorização de navegação revogada.</p>" + refresh)
+              : status === "unconfirmed" ? page("<p>A decisão ainda não foi confirmada. Não reenvie a confirmação.</p>", 503)
+              : empty(404);
+          }
           if (action === "pin") {
             const keyFingerprint = await publicFingerprint(publicSpki);
             if (!keyFingerprint) return empty(404);
@@ -111,7 +135,9 @@ export class BrowserOnlyEnrollmentRoute {
         return session ? page("<p>Autorize o destino auxiliar antes de vincular a chave pública.</p>" +
           (slotApprovalEnabled ? form("begin_slot", "", "Conferir destino") : "") +
           form("begin_pin", '<label>Impressão digital local (SHA-256) <input name="fingerprint" maxlength="64" required></label>',
-            "Conferir chave da VM2")) : page(form("login", password, "Entrar"));
+            "Conferir chave da VM2") + (route.siteCeiling ?
+              form("begin_sites", "", "Conferir autorização de sites") +
+              form("begin_sites_revoke", "", "Revogar autorização de sites") : "")) : page(form("login", password, "Entrar"));
       }
       if (request.method !== "POST") return empty(405);
       if (url.search || request.headers.get("origin") !== slot.origin ||
@@ -142,6 +168,28 @@ export class BrowserOnlyEnrollmentRoute {
         if (!hasFormFields(fields, ["action", "operation_id", "confirmation_digest", "owner_password"]) || !operationId) return empty(400);
         const state = await this.owner.confirmBrowserOnlySlotAuthority(request, slot, operationId, confirmationDigest, passwordInput);
         return state === "denied" ? empty(403) : reconciliation("slot", operationId);
+      }
+      if (action === "begin_sites" || action === "begin_sites_revoke") {
+        if (!route.siteCeiling) return empty(404);
+        if (!hasFormFields(fields, ["action"])) return empty(400);
+        const revoke = action === "begin_sites_revoke";
+        const shown = await this.sites.begin(request, revoke ? "revoke" : "approve");
+        if (!shown) return empty(404);
+        const destinations = shown.ceiling.sites.map(site => "<li><code>" + textValue(site.siteId) +
+          "</code> " + textValue(site.origin) + "</li>").join("");
+        return page((revoke ? "<p>Revogar a autorização de navegação da VM2, mesmo desconectada.</p>" :
+          "<p>Permitir ao cliente MCP registrado <code>" + textValue(shown.ceiling.clientId) +
+          "</code> abrir somente os seguintes sites na VM2 auxiliar. Esta ação não liga o dispositivo, " +
+          "não abre uma aba e não autoriza imagem ou controle.</p><ul>" + destinations + "</ul>") +
+          form(revoke ? "confirm_sites_revoke" : "confirm_sites", choiceFields(shown) + password,
+            revoke ? "Confirmar revogação" : "Autorizar estes sites"));
+      }
+      if (action === "confirm_sites" || action === "confirm_sites_revoke") {
+        if (!route.siteCeiling) return empty(404);
+        if (!hasFormFields(fields, ["action", "operation_id", "confirmation_digest", "owner_password"]) || !operationId) return empty(400);
+        const state = await this.sites.confirm(request, action === "confirm_sites" ? "approve" : "revoke", operationId,
+          confirmationDigest, passwordInput);
+        return state === "denied" ? empty(403) : reconciliation("sites", operationId);
       }
       if (action === "begin_pin") {
         if (!hasFormFields(fields, ["action", "fingerprint"])) return empty(400);

@@ -16,6 +16,7 @@ const edgeProtocolLocation = "node_modules/@mcp-access-stack/edge-protocol";
 export const browserOnlyVm2OffEntrypoints = Object.freeze([
   gateway + "/dist/browser-only-vm2-cli.js",
   "deploy/linux/mcp-vm2-snap-supervisor-preflight.py",
+  "deploy/linux/mcp-vm2-snap-runtime-supervisor.py",
 ]);
 const gatewayRuntimeFiles = [
   "package.json",
@@ -35,7 +36,7 @@ const requiredEntrypoints = [
   "services/browser-worker/dist/browser-only-inherited-server.js",
   edgeProtocolLocation + "/dist/index.js",
   ...gatewayRuntimeFiles,
-  browserOnlyVm2OffEntrypoints[1],
+  ...browserOnlyVm2OffEntrypoints.slice(1),
   ...groupObserverFiles,
 ];
 
@@ -140,7 +141,7 @@ async function readFixtureManifest(release, sourceCommit) {
     if (path.split("/").some(part => browserPayload.test(part))) throw new Error("Browser payload in staged fixture");
     if (path === "package-lock.json" || fixturePackages.some(pkg => isBuilt(path, pkg)) ||
         isBuilt(path, sharedLocation) || isBuilt(path, edgeProtocolLocation) ||
-        gatewayRuntimeFiles.includes(path) || path === browserOnlyVm2OffEntrypoints[1] || groupObserverFiles.includes(path)) continue;
+        gatewayRuntimeFiles.includes(path) || browserOnlyVm2OffEntrypoints.slice(1).includes(path) || groupObserverFiles.includes(path)) continue;
     if (!dependencyLocations.some(pkg => path.startsWith(pkg + "/") &&
         !path.slice(pkg.length + 1).startsWith("node_modules/"))) throw new Error("Unexpected file outside fixture closure");
   }
@@ -174,7 +175,7 @@ export async function verifyBrowserOnlyWorkerFixture(release, { sourceCommit, wo
     const manifest = JSON.parse(await readOwnedFile(release, browserOnlyFixtureManifestName));
     if (!/^[0-9a-f]{64}$/u.test(lockSha256) || manifest?.sourceCommit !== sourceCommit ||
         manifest.workerVersion !== workerVersion || manifest.lockSha256 !== lockSha256) return false;
-    // An edited manifest cannot rebind either OFF entrypoint to modified bytes.
+    // An edited manifest cannot rebind a required OFF entrypoint to modified bytes.
     for (const path of browserOnlyVm2OffEntrypoints) {
       const expected = offEntrypointSha256?.[path];
       if (!/^[0-9a-f]{64}$/u.test(expected) || manifest.files?.[path] !== expected) return false;
@@ -252,11 +253,11 @@ export async function stageBrowserOnlyWorkerArtifact(root, release, { includeGat
   await copyBuiltPackage(root, release, edgeProtocol, edgeProtocolLocation);
   // Exact compiled B closure, not the unrelated legacy Gateway binaries or
   // any per-host enrollment/state. The OS supplies Python, D-Bus and Snap.
-  // Only stage the reviewed three public observer files; this never loads it.
+  // Only stage the reviewed native observer assets; staging never loads them.
   if (!await readBrowserOnlyNativeGroupArtifact(join(root, browserOnlyNativeGroupArtifactPath))) {
     throw new Error("Untrusted source native group observer bytes");
   }
-  for (const file of [...gatewayRuntimeFiles, browserOnlyVm2OffEntrypoints[1], ...groupObserverFiles]) {
+  for (const file of [...gatewayRuntimeFiles, ...browserOnlyVm2OffEntrypoints.slice(1), ...groupObserverFiles]) {
     await copyOwnedArtifactFile(root, release, file);
   }
   for (const [location, record] of dependencyClosure(lockBytes)) await materializeDependency(root, release, location, record);

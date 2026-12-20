@@ -5,6 +5,7 @@ import {
   type EdgeLocalMcpToolHandler,
   type EdgeMcpCatalog,
   type EdgeMcpControlPlane,
+  type EdgeMcpControlPlaneOptions,
   type EdgeToolCallFinisher,
 } from "./mcp-control-plane.js";
 import {
@@ -31,6 +32,9 @@ export interface EdgeControlPlaneEnv {
   MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT?: string;
   /** Optional Cloudflare deployment secret binding. No owner/site authority is created here. */
   MCP_BROWSER_ONLY_PROTECTED_INGRESS?: string;
+  MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY?: string;
+  MCP_BROWSER_ONLY_SITE_OPEN_ENABLED?: string;
+  MCP_BROWSER_ONLY_DESKTOP_CONTROL_ENABLED?: string;
   MCP_OWNER_TOKEN?: string;
   MCP_OWNER_OAUTH_SCOPES?: string;
   MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS?: string;
@@ -300,6 +304,8 @@ export function createEdgeControlPlaneRuntime(
   catalog: EdgeMcpCatalog = EDGE_BUILD_MCP_CATALOG,
   localTools?: EdgeLocalMcpToolHandler,
   finishToolCall?: EdgeToolCallFinisher,
+  browserOnlyOpen?: (owner: EdgeOwnerOAuth, ...args: Parameters<NonNullable<EdgeMcpControlPlaneOptions["browserOnlyOpen"]>>) =>
+    ReturnType<NonNullable<EdgeMcpControlPlaneOptions["browserOnlyOpen"]>>,
 ): EdgeControlPlaneRuntime {
   const publicBaseUrl = parsePublicBaseUrl(requireValue(env.MCP_PUBLIC_BASE_URL, "MCP_PUBLIC_BASE_URL"));
 
@@ -324,6 +330,7 @@ export function createEdgeControlPlaneRuntime(
     serverIdentity: catalog.serverIdentity,
     ...(localTools === undefined ? {} : { localTools }),
     ...(finishToolCall === undefined ? {} : { finishToolCall }),
+    ...(browserOnlyOpen === undefined ? {} : { browserOnlyOpen: (...args) => browserOnlyOpen(owner, ...args) }),
     // The instructions point agents at get_operation_guide, so only a catalog
     // that serves that tool may carry them.
     ...(catalog.manifest.some((tool) => tool.name === "get_operation_guide")

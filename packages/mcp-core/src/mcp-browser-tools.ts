@@ -109,6 +109,28 @@ type Register = (
   ) => Promise<CallToolResult>,
 ) => void;
 
+const browserRuntimeSelectors = {
+  deviceId: deviceIdSchema.optional(),
+  runtimeId: runtimeIdSchema.optional(),
+};
+const localBrowserOpenCatalogSchema = c.browserOpenInputSchema.safeExtend(browserRuntimeSelectors);
+const browserOpenToolInputSchema = z.union([c.browserOpenInputSchema, c.browserOnlyOpenInputSchema]);
+const browserOpenCatalogBranches = z.union([localBrowserOpenCatalogSchema, c.browserOnlyOpenInputSchema]);
+// The MCP SDK publishes top-level object inputs. Preserve that shape and
+// publish the exact alternatives instead of accepting a mixed argument bag.
+const browserOpenCatalogInputSchema = z.object({
+  ...localBrowserOpenCatalogSchema.shape,
+  browserMode: z.enum([...c.browserModeSchema.options, "browser-only"]).optional(),
+  siteId: c.browserOnlyOpenInputSchema.shape.siteId.optional(),
+  operationId: c.browserOnlyOpenInputSchema.shape.operationId.optional(),
+}).strict().refine((value) => browserOpenCatalogBranches.safeParse(value).success)
+  .meta({ anyOf: z.toJSONSchema(browserOpenCatalogBranches, { target: "draft-7", io: "input" }).anyOf });
+
+function requestsBrowserOnlyOpen(input: unknown): boolean {
+  return typeof input === "object" && input !== null && !Array.isArray(input) &&
+    "browserMode" in input && input.browserMode === "browser-only";
+}
+
 const browserUploadToolInputSchema = z
   .object({
     tabId: c.browserUploadInputSchema.shape.tabId,
@@ -291,7 +313,9 @@ export function registerBrowserTools(
       {
         title: TOOL_TITLES[definition.name] ?? definition.name,
         description: definition.description,
-        inputSchema: withBrowserRuntimeSelectors(definition.input),
+        inputSchema: definition.name === "browser_open"
+          ? browserOpenCatalogInputSchema
+          : withBrowserRuntimeSelectors(definition.input),
         outputSchema: definition.output,
         annotations: {
           readOnlyHint: definition.readOnly,
@@ -305,14 +329,18 @@ export function registerBrowserTools(
         const authError = validateAuthentication(options, extra.authInfo);
         if (authError) return authError;
         try {
+          const explicitVm2Open = definition.name === "browser_open" && requestsBrowserOnlyOpen(input);
           const parsedInputResult = definition.input.safeParse(
-            stripBrowserRuntimeSelectors(input),
+            explicitVm2Open ? input : stripBrowserRuntimeSelectors(input),
           );
           if (!parsedInputResult.success) {
             throw new AppError(
               "INVALID_ARGUMENT",
               `Input validation error: Invalid arguments for tool ${definition.name}.`,
             );
+          }
+          if (explicitVm2Open) {
+            throw new AppError("BROWSER_OPERATION_MODE_UNSUPPORTED", "browser-only is available only through the authorized MCP V3 Edge opener.");
           }
           const parsedInput = parsedInputResult.data;
           const perform = async (context?: OperationContext): Promise<unknown> => {
@@ -481,7 +509,7 @@ function definitions(
       () => e.viewport(assumeParsed(v)),
       (activeContext) => e.viewport(assumeParsed(v), activeContext),
     )),
-    d("browser_open", "Opens or safely reuses an MCP-owned browser tab. On the local companion, browserMode defaults to personal and operates in the existing authenticated Chrome profile through the MCP V3 extension; managed mode is unavailable without a managed provider. The selected mode stays bound to the returned tab/task; Personal mode accepts local development HTTP(S) servers, explicit local file URLs with Chrome file permission, and supported Chrome settings pages for navigation only. Managed mode and configured protected origins retain their private-site policy. about:blank is rejected. In personal Chrome every tab belongs to a task and its tab group. Omit taskId to reuse the current conversation's default task when its session is available; always reuse the returned tab.taskId for additional tabs of that task. A new explicit taskId creates a separate task; a task holds at most 20 tabs.", c.browserOpenInputSchema, c.browserTabResultSchema, false, (v, context) => callWithOptionalContext(
+    d("browser_open", "Opens or safely reuses an MCP-owned browser tab. On the local companion, browserMode defaults to personal and operates in the existing authenticated Chrome profile through the MCP V3 extension; managed mode is unavailable without a managed provider. The selected mode stays bound to the returned tab/task; Personal mode accepts local development HTTP(S) servers, explicit local file URLs with Chrome file permission, and supported Chrome settings pages for navigation only. Managed mode and configured protected origins retain their private-site policy. about:blank is rejected. In personal Chrome every tab belongs to a task and its tab group. Omit taskId to reuse the current conversation's default task when its session is available; always reuse the returned tab.taskId for additional tabs of that task. A new explicit taskId creates a separate task; a task holds at most 20 tabs. For the auxiliary VM2 through the authorized Edge opener only, use browserMode=browser-only with a configured siteId and a lowercase UUIDv4 operationId. Reuse that ID only to reconcile the same request. No URL, task, owner, device or runtime override is accepted in this mode, and it does not fall back to a local browser.", browserOpenToolInputSchema, c.browserTabResultSchema, false, (v, context) => callWithOptionalContext(
       context,
       () => e.open(assumeParsed(v)),
       (activeContext) => e.open(assumeParsed(v), activeContext),
@@ -887,10 +915,7 @@ function withBrowserRuntimeSelectors(schema: z.ZodType): z.ZodType {
   if (typeof extendable.safeExtend !== "function") {
     throw new Error("Browser MCP input schema must support safeExtend for runtime routing.");
   }
-  return extendable.safeExtend({
-    deviceId: deviceIdSchema.optional(),
-    runtimeId: runtimeIdSchema.optional(),
-  });
+  return extendable.safeExtend(browserRuntimeSelectors);
 }
 
 function stripBrowserRuntimeSelectors(input: unknown): unknown {

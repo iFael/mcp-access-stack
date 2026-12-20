@@ -212,3 +212,122 @@ export function createBrowserOnlyPhaseReceiver(link: Link, lifetime: AbortSignal
   lifetime.addEventListener("abort", close, { once: true });
   return close;
 }
+
+/** The WebSocket hop carries the same bounded observation messages; neither
+ * adapting the socket nor a positive response creates Viewer authority. */
+const PHASE_WIRE_PREFIX = '{"type":"mcp:browser-only-phase:';
+const PHASE_WIRE_BYTES = 2_048;
+const phaseWireEncoder = new TextEncoder();
+
+export type BrowserOnlyPhaseObservation = Observation;
+
+export function isBrowserOnlyPhaseWireMessage(text: string): boolean {
+  return text.startsWith(PHASE_WIRE_PREFIX);
+}
+
+export function createBrowserOnlyPhaseWireChannel(isConnected: () => boolean,
+  write: (text: string) => boolean) {
+  const callbacks = new Set<(packet: unknown) => void>();
+  const link: Link = Object.freeze({
+    get connected() { return isConnected() === true; },
+    send(value: object) {
+      const text = JSON.stringify(value);
+      return link.connected === true && isBrowserOnlyPhaseWireMessage(text) &&
+        phaseWireEncoder.encode(text).byteLength <= PHASE_WIRE_BYTES && write(text) === true;
+    },
+    on(event, receive) { if (event === "message") callbacks.add(receive); },
+    off(event, receive) { if (event === "message") callbacks.delete(receive); },
+  });
+  return Object.freeze({
+    link,
+    receive(text: string): boolean {
+      if (!isBrowserOnlyPhaseWireMessage(text)) return false;
+      // Reserve the prefix even for malformed phase packets, which must not
+      // retire another pending protocol response on the same connection.
+      if (link.connected !== true || text.length > PHASE_WIRE_BYTES ||
+          phaseWireEncoder.encode(text).byteLength > PHASE_WIRE_BYTES) return true;
+      try {
+        const value: unknown = JSON.parse(text);
+        if (JSON.stringify(value) === text) for (const receive of callbacks) receive(value);
+      } catch { /* Malformed or no longer live. */ }
+      return true;
+    },
+  });
+}
+
+/** Trusted parent only. The producer must open the exact child observation
+ * for an already acknowledged selection. This operation never opens a tab. */
+export function createBrowserOnlyPhaseRelay(link: Link, lifetime: AbortSignal,
+  observe: (scope: BrowserOnlyPhaseRequest, signal: AbortSignal) => Promise<Observation | null>): (() => void) | null {
+  if (receivers.has(link) || lifetime.aborted || link.connected !== true || !link.send) return null;
+  receivers.add(link);
+  const seen = new Set<string>();
+  let stopped = false;
+  let active: { id: string; retire(notify: boolean): void } | undefined;
+  function close() {
+    if (stopped) return;
+    stopped = true;
+    active?.retire(false);
+    lifetime.removeEventListener("abort", close);
+    link.off("message", receive);
+    DISCONNECT.forEach(event => link.off(event, close));
+  }
+  function receive(value: unknown) {
+    const msg = row(value);
+    if (stopped || lifetime.aborted || link.connected !== true || !msg ||
+        typeof msg.requestId !== "string" || !UUID.test(msg.requestId)) return;
+    const id = msg.requestId;
+    if (msg.type === CANCEL && Object.keys(msg).length === 2) {
+      if (active?.id === id) active.retire(false);
+      return;
+    }
+    if (msg.type !== REQUEST || Object.keys(msg).length !== 3 || seen.has(id) || seen.size >= MAX_REQUESTS) return;
+    seen.add(id);
+    const began = Date.now();
+    const scope = request(msg.selection, began);
+    const reject = () => send(link, { type: REPLY, requestId: id, selection: null }, close);
+    if (active || !scope) { reject(); return; }
+    const abort = new AbortController();
+    const signal = AbortSignal.any([abort.signal, lifetime]);
+    let observation: Observation | null = null;
+    let timer = timerAt(Math.min(began + WAIT_MS, scope.binding.leaseExpiresAtMs), end);
+    const entry = { id, retire };
+    function live() { return active === entry && !stopped && !signal.aborted && link.connected === true; }
+    function end() { retire(true); }
+    function retire(notify: boolean) {
+      if (active !== entry) return;
+      active = undefined;
+      clearTimeout(timer);
+      observation?.ended.removeEventListener("abort", end);
+      abort.abort();
+      try { observation?.close(); } catch { /* Local cleanup is terminal. */ }
+      if (notify && !stopped) send(link, { type: END, requestId: id }, close);
+    }
+    active = entry;
+    void (async () => {
+      if (!live()) { retire(false); return; }
+      const found = await observe(scope, signal);
+      if (!live()) { found?.close(); return; }
+      observation = found;
+      const now = Date.now();
+      const selected = found && !found.ended.aborted ? phaseOf(found.current(), scope, now, began) : null;
+      if (!selected || !found || found.ended.aborted || !live() || now < began ||
+          Date.now() >= Math.min(began + WAIT_MS, selected.expiresAtMs)) {
+        retire(false);
+        if (!stopped) reject();
+        return;
+      }
+      found.ended.addEventListener("abort", end, { once: true });
+      clearTimeout(timer);
+      timer = timerAt(selected.expiresAtMs, end);
+      if (found.ended.aborted || !live()) { retire(true); return; }
+      send(link, { type: REPLY, requestId: id, selection: selected }, close);
+    })().catch(() => {
+      if (active === entry) { retire(false); if (!stopped) reject(); }
+    });
+  }
+  link.on("message", receive);
+  DISCONNECT.forEach(event => link.on(event, close));
+  lifetime.addEventListener("abort", close, { once: true });
+  return close;
+}

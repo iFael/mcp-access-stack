@@ -19,7 +19,7 @@ import { readBrowserOnlyNativeGroupArtifact, readInstalledBrowserOnlyNativeGroup
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const mode = "--browser-only-inherited";
 const frameType = "application/vnd.mcp.browser-frame-request-v1+json";
-const observerFiles = ["bind.html", "manifest.json", "observe.html"];
+const observerFiles = ["bind.html", "default-deny.json", "manifest.json", "observe.html"];
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
 async function pinOffEntrypoints(source) {
@@ -102,7 +102,9 @@ test("portable staged browser worker carries only its locked dependency closure 
     const file = browserOnlyNativeGroupArtifactPath + "/" + name;
     await put(file, await readFile(join(root, file)));
   }
-  await put(browserOnlyVm2OffEntrypoints[1], "# Synthetic helper bytes, never executed in this test\n");
+  for (const path of browserOnlyVm2OffEntrypoints.slice(1)) {
+    await put(path, "# Synthetic helper bytes, never executed in this test\n");
+  }
   const packages = {};
   for (const [location, name, dependencies, code] of [
     ["node_modules/zod", "zod", {}, "module.exports = 1;"],
@@ -136,6 +138,19 @@ test("portable staged browser worker carries only its locked dependency closure 
   await assert.rejects(lstat(join(moved, "services/mcp-gateway/dist/edge-connector-cli.js")), { code: "ENOENT" });
   assert.equal((await lstat(join(moved, "node_modules/playwright"))).isSymbolicLink(), false);
   await assert.rejects(lstat(join(moved, "node_modules/unrelated")), { code: "ENOENT" });
+  const supervisor = "deploy/linux/mcp-vm2-snap-runtime-supervisor.py";
+  assert.ok(browserOnlyVm2OffEntrypoints.includes(supervisor));
+  const supervisorStat = await lstat(join(moved, supervisor));
+  assert.equal(supervisorStat.isFile() && supervisorStat.nlink === 1, true);
+  // The executor may impose a stricter umask than 022; require owner read
+  // and deny group/other writes and execution without widening the mode.
+  assert.equal(supervisorStat.mode & (0o400 | 0o133), 0o400);
+  const supervisorBytes = await readFile(join(moved, supervisor));
+  assert.equal(expected.offEntrypointSha256[supervisor], sha256(supervisorBytes));
+  await rm(join(moved, supervisor));
+  assert.equal(await verifyBrowserOnlyWorkerFixture(moved, expected), false,
+    "the additional supervisor remains mandatory even when the stage root is only OFF");
+  await writeFile(join(moved, supervisor), supervisorBytes, { mode: 0o644 });
   const core = join(moved, "node_modules/playwright/node_modules/playwright-core");
   await assert.rejects(lstat(join(core, ".local-browsers")), { code: "ENOENT" });
   const unexpected = join(moved, "unexpected.txt");
@@ -163,7 +178,7 @@ test("portable staged browser worker carries only its locked dependency closure 
   const installedManifest = JSON.parse(manifestBytes);
   const pinned = installedManifest.nativeGroupObserver;
   assert.equal(pinned.mode, "verified-bytes-off");
-  assert.equal(pinned.version, "1.0.0");
+  assert.equal(pinned.version, "1.1.0");
   assert.equal(pinned.identityMode, "canonical-installed-path");
   assert.equal(Object.hasOwn(pinned, "expectedExtensionId"), false);
   assert.equal(Object.hasOwn(pinned, "extensionId"), false);
@@ -188,7 +203,23 @@ test("portable staged browser worker carries only its locked dependency closure 
   const manifestFile = join(observer, "manifest.json");
   const originalObserverManifest = await readFile(manifestFile);
   const changedObserver = JSON.parse(originalObserverManifest);
-  assert.deepEqual(changedObserver.permissions, ["tabGroups"]);
+  assert.deepEqual(changedObserver.permissions, ["tabGroups", "declarativeNetRequest"]);
+  assert.equal(Object.hasOwn(changedObserver, "host_permissions"), false);
+  assert.equal(Object.hasOwn(changedObserver, "externally_connectable"), false);
+  assert.equal(Object.hasOwn(changedObserver, "background"), false);
+  assert.deepEqual(changedObserver.declarative_net_request.rule_resources, [{
+    id: "deny_unless_owned", enabled: true, path: "default-deny.json",
+  }]);
+  const denialPath = join(observer, "default-deny.json");
+  const denialBytes = await readFile(denialPath);
+  const denial = JSON.parse(denialBytes);
+  assert.equal(denial.length, 1);
+  assert.equal(denial[0].action.type, "block");
+  assert.equal(denial[0].condition.resourceTypes.includes("main_frame"), true);
+  await writeFile(denialPath, "[]\n");
+  assert.equal(await readBrowserOnlyNativeGroupArtifact(observer), null,
+    "no default-deny asset substitution becomes a protected browser");
+  await writeFile(denialPath, denialBytes);
   assert.equal(Object.hasOwn(changedObserver, "key"), false);
   for (const forbidden of [{ ...changedObserver, permissions: ["tabGroups", "tabs"] }, { ...changedObserver, key: "" }]) {
     const changedObserverBytes = Buffer.from(JSON.stringify(forbidden) + "\n");
