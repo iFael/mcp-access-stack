@@ -66,3 +66,5 @@ export * from "./workspace-catalog.js";
 export * from "./workspace-executor.js";
 export * from "./windows-credential-broker.js";
 export * from "./mcp-tool-next-steps.js";
+
+export { createOracleProtectedApprovalReader, type OracleApprovalFileIO } from "./oracle-protected-approval-reader.js";

@@ -7,7 +7,7 @@ import {
 
 export interface MutationReceiptIdentity {
   workspaceId: string;
-  operation: SourceControlOperationName | "oracle_release_advance" | "workspace_install_dependencies";
+  operation: SourceControlOperationName | "github_create_validation_branch" | "oracle_release_advance" | "workspace_install_dependencies";
   targetResource: string;
   canonicalArgumentsDigest: string;
   idempotencyKey: string;
@@ -62,6 +62,7 @@ export interface MutationReceiptStore {
 
 export const mutationReceiptOperationSchema = z.union([
   sourceControlOperationNameSchema,
+  z.literal("github_create_validation_branch"),
   z.literal("oracle_release_advance"),
   z.literal("workspace_install_dependencies"),
 ]);

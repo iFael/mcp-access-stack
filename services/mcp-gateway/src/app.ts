@@ -18,11 +18,11 @@ import express, {
 import helmet from "helmet";
 import type { Logger } from "pino";
 import type { GatewayConfig } from "./config.js";
-import type { CredentialHandoff } from "@vs-code-gpt/local-agent";
+import type { CredentialHandoff, LocalAgent } from "@vs-code-gpt/local-agent";
 import { credentialHandoffHandler, requireCredentialInputPrincipal } from "./http/credential-handoff.js";
 import { CREDENTIAL_SERVICE_MAX_WIRE } from "@mcp-access-stack/edge-protocol";
 import { COMPANION_RECEIPT_ORIGIN_SCOPE, COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL } from "@mcp-access-stack/edge-protocol/receipt-origin";
-import { RECEIPT_FENCE_PROBE_SCOPE, INTERNAL_RECEIPT_FENCE_PROBE_TOOL, RECEIPT_SNAPSHOT_PAGE_SCOPE, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL } from "@mcp-access-stack/edge-protocol/receipt-fence";
+import { INTERNAL_VALIDATION_REF_TOOL, VALIDATION_REF_SCOPE, RECEIPT_FENCE_PROBE_SCOPE, INTERNAL_RECEIPT_FENCE_PROBE_TOOL, RECEIPT_SNAPSHOT_PAGE_SCOPE, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL } from "@mcp-access-stack/edge-protocol/receipt-fence";
 import type { CentralMemoryStore } from "./memory/central-memory.js";
 import { BrowserWorkerClient } from "./browser/client.js";
 import { createLogger } from "./logger.js";
@@ -72,6 +72,7 @@ export interface GatewayApplicationDependencies {
   browserViewerControl?: (input: BrowserViewerControlInput, context: { ownerScope: string }) => Promise<void>;
   workspaceExecutor?: WorkspaceExecutor;
   sourceControlExecutor?: SourceControlExecutor;
+  validationRefPort?: LocalAgent["githubCreateValidationBranch"] | undefined;
   repositoryExecutor?: RepositoryExecutor;
   companionRepositoryBinder?: CompanionRepositoryBinder;
   policyAdmin?: PrimaryPolicyAdmin;
@@ -243,6 +244,19 @@ export function createGatewayApplication(
   app.use(config.mcpPath, ...mcpMiddlewares);
 
   app.post(config.mcpPath, async (request: AuthenticatedRequest, response, next) => {
+    const authenticatedUserId = request.auth?.extra?.userId;
+    const validationScope = request.auth?.scopes.includes(VALIDATION_REF_SCOPE) === true;
+    const validationCall = request.body?.method === "tools/call" &&
+      request.body?.params?.name === INTERNAL_VALIDATION_REF_TOOL;
+    const validationPort = dependencies.validationRefPort;
+    const trustedValidation = validationScope && validationCall && validationPort !== undefined &&
+      typeof authenticatedUserId === "string" && request.auth?.token === "edge-trusted" &&
+      request.auth.extra?.ownerScope === "owner" && request.auth.scopes.length === 1 &&
+      request.auth.extra.subject === "validation-ref:" + authenticatedUserId;
+    if ((validationScope || validationCall) && !trustedValidation) {
+      response.status(403).json({ error: "validation_ref_scope_forbidden" });
+      return;
+    }
     request.mcpTransportMode = "stateless";
     const principalKey = createMcpPrincipalKey(request);
     const operationScopeKey = createMcpOperationScopeKey(request, principalKey);
@@ -279,7 +293,6 @@ export function createGatewayApplication(
     }
 
     const requestAbort = bindMcpHttpRequestAbort(request, response);
-    const authenticatedUserId = request.auth?.extra?.userId;
     // The private projection is not callable with the ordinary owner token.
     // Only the Edge's dedicated trusted relay principal may register it.
     const internalReceiptOrigin = typeof authenticatedUserId === "string" &&
@@ -356,6 +369,7 @@ export function createGatewayApplication(
     const server = createMcpServer({
       workspaceExecutor,
       sourceControlExecutor,
+      ...(trustedValidation ? { validationRefPort: validationPort } : {}),
       ...(dependencies.memoryStore === undefined ? {} : { memoryStore:dependencies.memoryStore }),
       ...(typeof authenticatedUserId === "string" ? { memoryUserId:authenticatedUserId } : {}),
       ...(internalReceiptOrigin && typeof authenticatedUserId === "string"

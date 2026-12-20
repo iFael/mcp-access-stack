@@ -150,6 +150,7 @@ import {
   githubClosePullRequestInputSchema,
   githubClosePullRequestResultSchema,
   githubCreateRepositoryInputSchema,
+  validationBranchInputSchema, validationBranchResultSchema, type ValidationBranchInput,
   githubCreateRepositoryResultSchema,
   githubCommitChecksResultSchema,
   githubGetCommitChecksInputSchema,
@@ -307,6 +308,9 @@ import { mcpUpdateInputSchema, mcpUpdateResultSchema, type McpUpdateInput, type 
 import { GitHubActionsArtifactIngestor } from "./source-control/github-actions-artifact-ingestor.js";
 import { GitRepositoryService } from "./source-control/git-repository-service.js";
 
+import { pinValidationInstallation } from "./source-control/github-http-client.js";
+import { previewValidationRef, createGitHubValidationBranchClient, type ValidationBranchAuthority } from "./source-control/github-validation-branch.js";
+
 interface AuditMetadata {
   path?: string;
   query?: string;
@@ -339,6 +343,8 @@ export interface LocalAgentOptions {
   gitRepositoryExecutor?: GitRepositoryExecutor;
   gitOriginResolver?: GitOriginResolver;
   githubExecutor?: GitHubExecutor;
+  /** Host-only enrollment. No ambient CLI credentials or default authority. */
+  validationBranch?: { ownerScope: string; authority: ValidationBranchAuthority; transport?: typeof fetch };
   /** Test seam for http_get; production uses the public-only HTTPS fetcher. */
   httpGetter?: (input: HttpGetInput, context: OperationContext) => Promise<HttpGetResult>;
   workflowClient?: GitHubWorkflowApiClient;
@@ -375,6 +381,7 @@ export class LocalAgent {
   private readonly mcpUpdates: LocalAgentOptions["mcpUpdates"];
   private readonly injectedGitRepositoryExecutor: GitRepositoryExecutor | undefined;
   private readonly injectedGitOriginResolver: GitOriginResolver | undefined;
+  private readonly validationBranch: LocalAgentOptions["validationBranch"];
   private readonly injectedGitHubExecutor: GitHubExecutor | undefined;
   private readonly httpGetter: (input: HttpGetInput, context: OperationContext) => Promise<HttpGetResult>;
   private readonly typedConfirmationRegistry: TypedConfirmationRegistry;
@@ -398,6 +405,7 @@ export class LocalAgent {
     this.injectedGitRepositoryExecutor = options.gitRepositoryExecutor;
     this.injectedGitOriginResolver = options.gitOriginResolver;
     this.injectedGitHubExecutor = options.githubExecutor;
+    this.validationBranch = options.validationBranch;
     this.httpGetter = options.httpGetter ?? ((input, context) => httpGet(input, context));
     this.injectedWorkflowClient = options.workflowClient;
     this.typedConfirmationRegistry = options.typedConfirmationRegistry ?? new TypedConfirmationRegistry();
@@ -2247,6 +2255,100 @@ export class LocalAgent {
     );
   }
 
+  /** Internal entry only. The gateway supplies user:<authenticatedUserId> in context. */
+  async githubCreateValidationBranch(input: ValidationBranchInput, context: OperationContext = {}) {
+    const trustedContext = { ...context };
+    return this.runSourceControlValidatedAudited(
+      "githubCreateValidationBranch", validationBranchInputSchema, input, trustedContext,
+      async (workspace, parsed, active, metadata) => {
+        const host = this.validationBranch;
+        const ownerScope = active.ownerScope;
+        if (!host || !ownerScope || !/^user:[^\s]+$/u.test(ownerScope) || ownerScope !== host.ownerScope ||
+            this.injectedMutationReceiptStore || !this.mutationReceiptStateRoot) {
+          throw new AppError("CAPABILITY_UNSUPPORTED", "Validation branch host binding unavailable.");
+        }
+        const repository = "iFael/mcp-access-stack";
+        const canonical = await this.canonicalGitHubRepository(workspace.id, ".", active.signal);
+        if (canonical !== repository) throw new AppError("INVALID_ARGUMENT", "Canonical origin mismatch.");
+        assertTypedGitBranchMutationAllowed({ operation: "git_push_branch", branch: parsed.branch,
+          protectedBranches: workspace.sourceControl?.protectedBranches });
+        const targetResource = "github:" + repository + ":refs/heads/" + parsed.branch;
+        metadata.sourceControlCapability = "git.remote.push";
+        metadata.targetResource = targetResource;
+        metadata.expectedSha = parsed.commitSha;
+        const operation = "github_create_validation_branch";
+        assertSourceControlCapability({ policy: workspace, capability: "git.remote.push", mutation: true });
+        const snapshot = host.authority.inspect?.(parsed.operationId, active);
+        if (snapshot && !/^[0-9a-f]{64}$/u.test(snapshot.approvalDigest)) {
+          throw new AppError("INVALID_ARGUMENT", "Invalid approval binding.");
+        }
+        const revision = snapshot ? { approvalDigest: snapshot.approvalDigest } : {};
+        const expected = { ...revision, branch: parsed.branch, baseSha: parsed.baseSha, commitSha: parsed.commitSha, treeSha: parsed.treeSha };
+        if (parsed.reconcile) {
+          const key = operation + ":" + parsed.operationId;
+          const receipt = await this.mutationReceiptStoreFor(workspace).get(key);
+          const { reconcile, ...original } = parsed;
+          if (!host.authority.readback || parsed.confirmationId || !receipt ||
+              !["executing", "reconciliation_required"].includes(receipt.state) ||
+              receipt.identity.workspaceId !== workspace.id || receipt.identity.operation !== operation ||
+              receipt.identity.idempotencyKey !== key || receipt.identity.targetResource !== targetResource ||
+              receipt.identity.canonicalArgumentsDigest !== canonicalSourceControlArgumentsDigest({ ...original, ownerScope, ...revision })) {
+            throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "No matching pending operation.");
+          }
+          const grant = await host.authority.readback(parsed.operationId, active, expected);
+          if (grant.mode !== "readback" || grant.branch !== parsed.branch || grant.baseSha !== parsed.baseSha ||
+              grant.commitSha !== parsed.commitSha || grant.treeSha !== parsed.treeSha) {
+            throw new AppError("INVALID_ARGUMENT", "Readback binding mismatch.");
+          }
+          const observe = createGitHubValidationBranchClient({ claim: async () => grant }, (url, init) => {
+            if (init?.method !== "GET" || init.body !== undefined) throw new Error("READ_ONLY_REQUIRED");
+            return (host.transport ?? fetch)(url, init);
+          });
+          return validationBranchResultSchema.parse(await observe(parsed.operationId, active));
+        }
+        return this.executeSourceControlMutation({
+          workspace, operation, confirmableOperation: operation, requireConfirmation: true,
+          capability: "git.remote.push", targetResource, metadata,
+          // Bind both the single-use confirmation and receipt to the authenticated actor.
+          input: { ...parsed, ownerScope, ...revision },
+          resumeValidationReservation: snapshot?.unconsumed === true,
+          context: { ...active, idempotencyKey: operation + ":" + parsed.operationId },
+          resultSchema: validationBranchResultSchema,
+          resultSha: result => result.status === "created" ? result.commitSha : undefined,
+          backend: async reserve => {
+            const client = createGitHubValidationBranchClient({
+              async claim(id, ctx) {
+                let prepared: { repositoryId: number; provider: import("./source-control/github-http-client.js").ValidationInstallation;
+                  pinned: Awaited<ReturnType<typeof pinValidationInstallation>> } | undefined;
+                const grant = await host.authority.claim(id, ctx, expected, async (repositoryId, installation) => {
+                  const pinned = await pinValidationInstallation(installation, ctx);
+                  await previewValidationRef({ ownerScope, repositoryId, installation: pinned }, expected, ctx, host.transport);
+                  await reserve();
+                  prepared = { repositoryId, provider: installation, pinned };
+                });
+                if (grant.branch !== parsed.branch || grant.baseSha !== parsed.baseSha ||
+                    grant.commitSha !== parsed.commitSha || grant.treeSha !== parsed.treeSha) {
+                  throw new AppError("INVALID_ARGUMENT", "Validation branch approval mismatch.");
+                }
+                if (!prepared || prepared.repositoryId !== grant.repositoryId ||
+                    prepared.provider !== grant.installation || grant.mode !== "create") {
+                  throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "No matching preflight.");
+                }
+                return { ...grant, installation: prepared.pinned };
+              },
+            }, host.transport);
+            const result = await client(parsed.operationId, active);
+            if (result.status !== "created") {
+              throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED",
+                "Validation branch status: " + result.status);
+            }
+            return result;
+          },
+        });
+      },
+    );
+  }
+
   async githubCreatePullRequest(
     input: GitHubCreatePullRequestInput,
     context: OperationContext = {},
@@ -2568,7 +2670,7 @@ export class LocalAgent {
   private async executeSourceControlMutation<TInput extends { workspaceId: string }, TResult>(
     options: {
       workspace: ResolvedWorkspace;
-      operation: SourceControlOperationName;
+      operation: SourceControlOperationName | "github_create_validation_branch";
       confirmableOperation?: ConfirmableSourceControlOperationName;
       requireConfirmation?: boolean;
       capability: SourceControlCapability;
@@ -2581,7 +2683,8 @@ export class LocalAgent {
       metadata: AuditMetadata;
       beforeReceipt?: () => void | Promise<void>;
       resultSchema: { parse(value: unknown): TResult };
-      backend: () => Promise<unknown>;
+      resumeValidationReservation?: boolean;
+      backend: (reserve: () => Promise<void>) => Promise<unknown>;
       resultSha?: (result: TResult) => string | undefined;
     },
   ): Promise<TResult> {
@@ -2606,6 +2709,7 @@ export class LocalAgent {
       idempotencyKey,
     };
     const store = this.mutationReceiptStoreFor(options.workspace);
+    let resume = false;
     const existing = await store.get(idempotencyKey);
     if (existing !== undefined) {
       const reservation = await store.reserve(identity);
@@ -2616,7 +2720,10 @@ export class LocalAgent {
         if (resultSha !== undefined) options.metadata.resultSha = resultSha;
         return result;
       }
-      throw new AppError(
+      // reserve() has checked the complete identity, including the approval
+      // digest. Only the protected SQLite CAS can authorize a new dispatch.
+      resume = options.operation === "github_create_validation_branch" && options.resumeValidationReservation === true;
+      if (!resume) throw new AppError(
         "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
         "The source-control mutation requires reconciliation before another backend invocation.",
       );
@@ -2646,26 +2753,43 @@ export class LocalAgent {
       }
     }
 
-    const reservation = await store.reserve(identity);
-    if (reservation.disposition === "replay_completed") {
-      options.metadata.idempotencyOutcome = "completed_replay";
-      return options.resultSchema.parse(reservation.receipt.result);
+    // Only the validation authority can defer reservation until its read-only
+    // preflight succeeds. It must reserve before its atomic consume and POST.
+    let executing = false;
+    const deferred = options.operation === "github_create_validation_branch";
+    const reserve = async () => {
+      if (executing) throw new AppError("INVALID_ARGUMENT", "Duplicate reservation.");
+      const reservation = await store.reserve(identity);
+      if (!deferred && reservation.disposition === "replay_completed") {
+        options.metadata.idempotencyOutcome = "completed_replay";
+        return { result: options.resultSchema.parse(reservation.receipt.result) };
+      }
+      if (resume && reservation.disposition === "reconciliation_required") {
+        if (reservation.receipt.state === "reserved") await store.markExecuting(identity);
+        executing = true;
+        return;
+      }
+      if (resume || reservation.disposition !== "execute") {
+        throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED",
+          "The source-control mutation requires reconciliation before another backend invocation.");
+      }
+      await store.markExecuting(identity);
+      executing = true;
+    };
+    if (!deferred) {
+      const replay = await reserve();
+      if (replay) return replay.result;
     }
-    if (reservation.disposition !== "execute") {
-      throw new AppError(
-        "SOURCE_CONTROL_RECONCILIATION_REQUIRED",
-        "The source-control mutation requires reconciliation before another backend invocation.",
-      );
-    }
-    await store.markExecuting(identity);
     try {
-      const result = options.resultSchema.parse(await options.backend());
+      const result = options.resultSchema.parse(await options.backend(async () => { await reserve(); }));
+      if (!executing) throw new AppError("INVALID_ARGUMENT", "Missing reservation.");
       await store.markCompleted(identity, result);
       options.metadata.idempotencyOutcome = "executed";
       const resultSha = options.resultSha?.(result);
       if (resultSha !== undefined) options.metadata.resultSha = resultSha;
       return result;
     } catch (error) {
+      if (!executing) throw error;
       try {
         await store.markReconciliationRequired(identity);
       } catch {}

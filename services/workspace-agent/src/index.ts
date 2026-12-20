@@ -9,6 +9,7 @@ export type {OracleReleaseGitHubWorkflowPolicy} from "./release/oracle-github-wo
 export type {OracleReleaseGitHubReadConfig} from "./release/oracle-github-read-port.js";
 export { CommandConfirmationRegistry, type CommandConfirmationBinding } from "./shell/confirmation.js";
 export { WindowsElevationBroker, type ElevationBroker, type ElevatedCommandRequest, type WindowsElevationBrokerOptions } from "./shell/elevation-broker.js";
+export type { ValidationBranchAuthority } from "./source-control/github-validation-branch.js";
 export { GitHubCommitChecksWatchManager, type GitHubCommitChecksWatchManagerOptions, type GitHubCommitChecksWatchFinishedEvent } from "./source-control/github-checks-watch-manager.js";
 export {
   BackgroundTaskManager,
@@ -38,3 +39,5 @@ export {
   type CompanionUpdateRequest,
   type CompanionUpdateStatus,
 } from "./mcp-update/companion-update-runner.js";
+
+export { loadValidationRefHost } from "./source-control/validation-ref-host.js";

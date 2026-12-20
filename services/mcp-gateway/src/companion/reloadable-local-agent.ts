@@ -21,6 +21,7 @@ export class ReloadableLocalAgent {
   private current: InProcessWorkspaceExecutor | null = null;
   private currentAgent:LocalAgent|null=null;
   private generation = 0;
+  private validationEpoch = new AbortController();
   private readonly options: LocalAgentOptions;
   readonly workspaceExecutor: WorkspaceExecutor;
   readonly sourceControlExecutor: SourceControlExecutor;
@@ -143,6 +144,18 @@ export class ReloadableLocalAgent {
     };
   }
 
+  /** The gateway supplies the authenticated owner. No fallback across reloads. */
+  validationRefPort(): LocalAgent["githubCreateValidationBranch"] | undefined {
+    if (!this.options.validationBranch) return undefined;
+    return async (input, context = {}) => {
+      const epoch = this.validationEpoch.signal;
+      const signal = context.signal ? AbortSignal.any([epoch, context.signal]) : epoch;
+      const result = await this.localAgent().githubCreateValidationBranch(input, { ...context, signal });
+      if (signal.aborted) throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Validation policy changed.");
+      return result;
+    };
+  }
+
   get ready(): boolean {
     return this.current !== null;
   }
@@ -178,10 +191,13 @@ export class ReloadableLocalAgent {
     // Increment first so generation-bound calls cannot reuse a revoked agent.
     this.currentAgent = null;
     this.current = null;
-    this.generation += 1;
+    this.validationEpoch.abort();
+    this.validationEpoch = new AbortController();
+    const generation = ++this.generation;
     if (!policy) return;
 
     const agent = await LocalAgent.createFromPolicy(policy, this.options);
+    if (generation !== this.generation) return;
     this.currentAgent = agent;
     this.current = new InProcessWorkspaceExecutor(agent);
   }
