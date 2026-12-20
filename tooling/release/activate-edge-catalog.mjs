@@ -212,6 +212,7 @@ export async function deployOnce(input, {
     observed = await readStageInventory({
       accountId: input.accountId, token: input.token,
       operationId: input.stageOperationId, expectedVersionId: input.targetVersion,
+      requiredActiveVersionId: input.activeVersion,
     }, {fetchImpl});
   } catch { deny("STAGE_INVENTORY_UNVERIFIED"); }
   if (observed?.count !== 1 || observed.versionId !== input.targetVersion) deny("STAGE_INVENTORY_UNVERIFIED");

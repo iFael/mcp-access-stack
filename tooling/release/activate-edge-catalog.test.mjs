@@ -465,7 +465,7 @@ test("activation rejects unresolved or ambiguous stage inventory before any Clou
       },
       readStageInventory: async (args) => {
         inventoryReads++;
-        assert.deepEqual(args, {accountId: input.accountId, token: input.token, operationId: STAGE_OP, expectedVersionId: TARGET});
+        assert.deepEqual(args, {accountId: input.accountId, token: input.token, operationId: STAGE_OP, expectedVersionId: TARGET, requiredActiveVersionId: ACTIVE});
         if (scenario instanceof Error) throw scenario;
         return scenario;
       },
@@ -491,7 +491,7 @@ test("activation pins last provenance after inventory and acknowledges only one 
         return response(deployed(), 201);
       },
       readStageInventory: async (args) => {
-        assert.deepEqual(args, {accountId: input.accountId, token: input.token, operationId: STAGE_OP, expectedVersionId: TARGET});
+        assert.deepEqual(args, {accountId: input.accountId, token: input.token, operationId: STAGE_OP, expectedVersionId: TARGET, requiredActiveVersionId: ACTIVE});
         assert.equal(posts, 0);
         return {count: 1, versionId: TARGET};
       },

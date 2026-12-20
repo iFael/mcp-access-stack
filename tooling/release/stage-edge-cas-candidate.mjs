@@ -265,7 +265,8 @@ async function main() {
     }));
     requirePublisherPrerequisites(report, input.expectedDeployment, input.expectedVersion,
       { bundledSecret: true, plannedPlainVarAddition: addition !== undefined });
-    await readCloudflareOperationVersions({ accountId: input.accountId, token: input.token, operationId });
+    await readCloudflareOperationVersions({ accountId: input.accountId, token: input.token, operationId,
+      requiredActiveVersionId: input.expectedVersion });
     const second = await activeSnapshot(input);
     verifyNoTrafficChange(first, second);
     await writeFile(path.join(input.temp, BASELINE), JSON.stringify({
@@ -297,6 +298,7 @@ async function main() {
   }
   await readCloudflareOperationVersions({
     accountId: input.accountId, token: input.token, operationId, expectedVersionId: uploaded,
+    requiredActiveVersionId: input.expectedVersion,
   });
   verifyNoTrafficChange(baseline, await activeSnapshot(input));
   console.log("EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=" + tag + " version_id=" + uploaded);
