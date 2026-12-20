@@ -221,6 +221,7 @@ export const confirmableSourceControlOperationNameSchema = z.enum([
   "git_push_branch",
   "git_publish_tag",
   "github_create_repository",
+  "github_create_validation_branch",
   "github_create_pull_request",
   "github_close_pull_request",
   "github_mark_pull_request_ready",
@@ -243,6 +244,30 @@ export const sourceControlConfirmationRequiredSchema = z
 export type SourceControlConfirmationRequired = z.infer<
   typeof sourceControlConfirmationRequiredSchema
 >;
+
+// Host-only. No credentials, permissions, owner or transport selector in input.
+export const validationBranchInputSchema = z.object({
+  workspaceId: z.literal("mcp-access-stack"),
+  operationId: z.uuid(),
+  branch: z.string().max(100).regex(/^validation\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u)
+    .refine(name => !/(?:^|[-/])(?:19|20)\d{2}(?:-?\d{2}){2}(?=$|-)/u.test(name)),
+  baseSha: gitShaSchema,
+  commitSha: gitShaSchema,
+  treeSha: gitShaSchema,
+  reconcile: z.literal(true).optional(),
+  confirmationId: confirmationIdSchema.optional(),
+}).strict();
+export type ValidationBranchInput = z.input<typeof validationBranchInputSchema>;
+
+export const validationBranchResultSchema = z.union([
+  sourceControlConfirmationRequiredSchema.extend({ operation: z.literal("github_create_validation_branch") }),
+  z.object({
+    status: z.enum(["created", "observed", "conflict", "unknown"]),
+    operationId: z.uuid(),
+    ref: z.string().startsWith("refs/heads/validation/"),
+    commitSha: gitShaSchema,
+  }).strict(),
+]);
 
 export const gitCreateBranchInputSchema = z
   .object({

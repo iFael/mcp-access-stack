@@ -1,5 +1,5 @@
 import { parseAuthenticatedEdgePrincipal, type AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
-import { INTERNAL_RECEIPT_FENCE_PROBE_TOOL, RECEIPT_FENCE_PROBE_SCOPE, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL, RECEIPT_SNAPSHOT_PAGE_SCOPE } from "@mcp-access-stack/edge-protocol/receipt-fence";
+import { INTERNAL_VALIDATION_REF_TOOL, INTERNAL_RECEIPT_FENCE_PROBE_TOOL, RECEIPT_FENCE_PROBE_SCOPE, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL, RECEIPT_SNAPSHOT_PAGE_SCOPE } from "@mcp-access-stack/edge-protocol/receipt-fence";
 import type { StoredMaterialization } from "./account-store.js";
 
 type Inventory = { revision: string; materializations: StoredMaterialization[] };
@@ -11,6 +11,7 @@ const CANONICAL = "ifael/mcp-access-stack";
 // Explicit receipt-writing surface. Read-only inventories, proof/snapshot
 // reads and CI watches remain available during the hold.
 const RECEIPT_WRITER_TOOLS = new Set([
+  INTERNAL_VALIDATION_REF_TOOL,
   "git_create_branch", "git_delete_branch", "git_create_worktree", "git_remove_worktree",
   "git_detach_worktree", "git_stash_paths", "git_stage_paths", "git_unstage_paths", "git_commit",
   "git_commit_paths", "git_merge_branch", "git_sync_branch", "git_push_branch", "git_publish_tag",

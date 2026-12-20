@@ -138,6 +138,36 @@ jobs:
           console.log("PASS: " + expected + " (" + assertions.length + "/" + assertions.length + ", zero skipped)");
           NODE
 
+      - name: Require the Oracle validation-ref authority suite on Linux
+        if: needs.impact.outputs.workspaceAgent == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(id -u)" -ne 0
+          npm run build --workspace @vs-code-gpt/shared
+          npm run build --workspace @vs-code-gpt/local-agent
+          suite="services/workspace-agent/test/integration/source-control/validation-ref-authority.test.ts"
+          report="$(mktemp "$RUNNER_TEMP/validation-ref-authority.XXXXXX")"
+          trap 'rm -f -- "$report"' EXIT
+          npm run test:workspace-agent:integration -- \
+            --runTestsByPath "$suite" --json --outputFile "$report"
+          node --input-type=module - "$report" "$suite" <<'NODE'
+          import { readFileSync } from "node:fs";
+          import { resolve } from "node:path";
+          const report = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          const suite = report.testResults?.[0];
+          const assertions = suite?.assertionResults;
+          if (report.success !== true || report.testResults?.length !== 1 ||
+              suite?.name !== resolve(process.argv[3]) || !Array.isArray(assertions) ||
+              assertions.length !== report.numTotalTests || assertions.length !== report.numPassedTests ||
+              assertions.some(({ status }) => status !== "passed") ||
+              !assertions.some(({ title }) => title === "one dispatch across connections, readback only after restart")) {
+            throw new Error("Oracle validation-ref authority suite must execute fully on Linux without skips.");
+          }
+          console.log(`Oracle validation-ref authority suite: ${assertions.length} passed, zero skipped`);
+          NODE
+
       - name: Validate stage preconditions and frozen bundle (no Cloudflare)
         shell: bash
         run: |

@@ -105,7 +105,7 @@ describe("source-control contracts", () => {
     ]));
   });
 
-  test("publishes typed operation names and eight confirmable operations", () => {
+  test("keeps host-only validation confirmable without publishing it as a tool", () => {
     expect(sourceControlOperationNameSchema.options).toEqual([
       "git_create_branch",
       "git_delete_branch",
@@ -142,6 +142,7 @@ describe("source-control contracts", () => {
       "git_push_branch",
       "git_publish_tag",
       "github_create_repository",
+      "github_create_validation_branch",
       "github_create_pull_request",
       "github_close_pull_request",
       "github_mark_pull_request_ready",

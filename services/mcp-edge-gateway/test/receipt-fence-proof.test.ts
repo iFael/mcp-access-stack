@@ -64,7 +64,7 @@ describe("complete held receipt source set", () => {
 
 describe("receipt dispatch retirement", () => {
   it("classifies receipt writers including facades separately from read-only observations", () => {
-    for (const name of ["git_commit_paths","git_push_branch","github_workflow_operation","github_issue_write","workspace_install_dependencies"]) {
+    for (const name of ["__mcp_v3_internal_validation_ref","git_commit_paths","git_push_branch","github_workflow_operation","github_issue_write","workspace_install_dependencies"]) {
       expect(isReceiptWriterTool(name, {})).toBe(true);
     }
     expect(isReceiptWriterTool("release_orchestrator", { action: "advance_oracle" })).toBe(true);

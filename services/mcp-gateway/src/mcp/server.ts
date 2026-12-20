@@ -1,8 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL } from "@mcp-access-stack/edge-protocol/receipt-origin";
-import { INTERNAL_RECEIPT_FENCE_PROBE_TOOL, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL } from "@mcp-access-stack/edge-protocol/receipt-fence";
+import type { LocalAgent } from "@vs-code-gpt/local-agent";
+import { INTERNAL_VALIDATION_REF_TOOL, INTERNAL_RECEIPT_FENCE_PROBE_TOOL, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL } from "@mcp-access-stack/edge-protocol/receipt-fence";
 import {
   AppError,
+  validationBranchInputSchema, validationBranchResultSchema, withToolOperationContext,
   gitReceiptOriginProbeInputSchema,
   gitReceiptOriginProbeResultSchema,
   gitReceiptFenceProbeInputSchema,
@@ -50,6 +52,7 @@ export interface McpServerAuthOptions {
 export interface McpServerOptions {
   workspaceExecutor: WorkspaceExecutor;
   sourceControlExecutor: SourceControlExecutor;
+  validationRefPort?: LocalAgent["githubCreateValidationBranch"] | undefined;
   repositoryExecutor?: RepositoryExecutor | undefined;
   companionRepositoryBinder?: CompanionRepositoryBinder | undefined;
   browser?: BrowserExecutor | undefined;
@@ -140,6 +143,34 @@ export function createMcpServer(options: McpServerOptions): McpServer {
       ? {}
       : { operationContextFactory: options.operationContextFactory }),
   });
+
+  const validationPort = options.validationRefPort;
+  if (validationPort && options.authenticatedUserId && options.operationContextFactory) {
+    const expectedOwner = "user:" + options.authenticatedUserId;
+    server.registerTool(INTERNAL_VALIDATION_REF_TOOL, {
+      description: "Private owner relay for an independently approved create-only validation ref.",
+      inputSchema: validationBranchInputSchema,
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true, idempotentHint: true },
+    }, async (input, extra) => {
+      try {
+        const result = await withToolOperationContext(options.operationContextFactory, extra, 60_000, async context => {
+          if (context.ownerScope !== expectedOwner || context.signal?.aborted) throw Error("owner");
+          const request = validationBranchInputSchema.parse(input);
+          const reply = validationBranchResultSchema.parse(await validationPort(request, context));
+          if (Boolean(request.reconcile) !== (reply.status !== "confirmation_required" && reply.status !== "created"))
+            throw Error("mode");
+          if (reply.status !== "confirmation_required" && (reply.operationId !== request.operationId ||
+              reply.commitSha !== request.commitSha || reply.ref !== "refs/heads/" + request.branch)) throw Error("binding");
+          if (reply.status === "confirmation_required" &&
+              reply.targetResource !== "github:iFael/mcp-access-stack:refs/heads/" + request.branch) throw Error("target");
+          return reply;
+        });
+        return { content: [{ type: "text", text: result.status }], structuredContent: result };
+      } catch {
+        return { isError: true, content: [{ type: "text", text: "VALIDATION_REF_DENIED_OR_RECONCILE" }] };
+      }
+    });
+  }
 
   if (options.internalReceiptOriginUserId && options.companionRepositoryBinder) {
     const userId = options.internalReceiptOriginUserId;

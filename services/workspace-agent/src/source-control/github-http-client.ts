@@ -5,7 +5,7 @@ import {
   isOracleOnlyReleaseTag,
   type OperationContext,
 } from "@vs-code-gpt/shared";
-import type { GitHubCredentialProvider } from "./github-credential-provider.js";
+import type { GitHubCredential, GitHubCredentialProvider } from "./github-credential-provider.js";
 
 const GITHUB_API_BASE_URL = "https://api.github.com";
 const GITHUB_ACCEPT = "application/vnd.github+json";
@@ -276,6 +276,23 @@ export interface GitHubHttpClientOptions {
   fetchImpl?: typeof fetch;
 }
 
+type UserSource = "gh-cli-user" | "git-credential-user";
+interface UserScopeEvidence {
+  login: "iFael" | null;
+  source: UserSource | null;
+  repository: "iFael/mcp-access-stack" | null;
+  scopes: readonly ("repo" | "workflow")[] | null;
+  push: boolean | null;
+}
+
+function observedScopes(raw: string | null): UserScopeEvidence["scopes"] {
+  if (!raw || raw.length > 4096) return null;
+  const values = raw.split(",").map(value => value.trim());
+  if (values.some(value => !/^[a-z][a-z0-9:_-]*$/u.test(value)) ||
+      new Set(values).size !== values.length) return null;
+  return (["repo", "workflow"] as const).filter(scope => values.includes(scope));
+}
+
 export class GitHubHttpClient implements GitHubApiClient {
   readonly #credentialProvider: GitHubCredentialProvider;
   readonly #fetchImpl: typeof fetch;
@@ -283,6 +300,70 @@ export class GitHubHttpClient implements GitHubApiClient {
   constructor(options: GitHubHttpClientOptions) {
     this.#credentialProvider = options.credentialProvider;
     this.#fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  // Host-only, opt-in read handle. Construction performs no I/O. Each read
+  // must be independently requested. No bearer, writable client or approval
+  // escapes this scope. Evidence never authorizes a later provider lookup.
+  beginUserScopeObservation(context: OperationContext) {
+    const cancel = new AbortController();
+    const signal = AbortSignal.any([AbortSignal.timeout(30_000), cancel.signal]);
+    const active = { ...context, signal: context.signal ? AbortSignal.any([signal, context.signal]) : signal };
+    const unknown: UserScopeEvidence = { login: null, source: null, repository: null, scopes: null, push: null };
+    let pinned: GitHubCredential | undefined;
+    let user: UserScopeEvidence | undefined;
+    let started = false;
+    const clear = () => { pinned = undefined; user = undefined; };
+    const close = () => cancel.abort();
+    active.signal.addEventListener("abort", clear, { once: true });
+    return Object.freeze({
+      close,
+      getCurrentUser: async (): Promise<UserScopeEvidence> => {
+        if (started || active.signal.aborted) return { ...unknown };
+        started = true;
+        try {
+          const { source, token } = await this.#credentialProvider.getCredential(active);
+          if (active.signal.aborted || !token?.trim() ||
+              (source !== "gh-cli-user" && source !== "git-credential-user")) return { ...unknown };
+          const identity = Object.freeze({ source, token });
+          let scopes: UserScopeEvidence["scopes"] = null;
+          const result = await performGitHubRequest<GitHubCurrentUserRecord>(
+            { getCredential: async () => identity }, this.#fetchImpl, {
+              method: "GET", path: "/user", mutation: false, expectedStatus: 200,
+              observeUserScopes: raw => { scopes = observedScopes(raw); },
+            }, active);
+          if (active.signal.aborted || result.login !== "iFael") return { ...unknown };
+          const evidence = { ...unknown, source, login: result.login, scopes } as const;
+          if (scopes) {
+            pinned = identity;
+            user = Object.freeze({ ...evidence, scopes: Object.freeze(scopes) });
+          }
+          return evidence;
+        } catch { return { ...unknown }; }
+      },
+      getRepository: async (): Promise<UserScopeEvidence> => {
+        const identity = pinned;
+        const evidence = user;
+        clear();
+        if (!identity || !evidence || active.signal.aborted) return { ...unknown };
+        let consistent = false;
+        try {
+          const repo = await performGitHubRequest<GitHubRepositoryRecord & { permissions?: { push?: boolean } }>(
+            { getCredential: async () => identity }, this.#fetchImpl, {
+              method: "GET", path: "/repos/iFael/mcp-access-stack", mutation: false,
+              expectedStatus: 200,
+              observeUserScopes: raw => {
+                const current = observedScopes(raw);
+                consistent = current !== null && current.join(",") === evidence.scopes?.join(",");
+              },
+            }, active);
+          if (!consistent || active.signal.aborted || repo.full_name !== "iFael/mcp-access-stack" ||
+              repo.owner?.login !== "iFael" || repo.fork !== false || typeof repo.permissions?.push !== "boolean")
+            return { ...unknown };
+          return { ...evidence, repository: repo.full_name, push: repo.permissions.push };
+        } catch { return { ...unknown }; }
+      },
+    });
   }
 
   getCurrentUser(context?: OperationContext): Promise<GitHubCurrentUserRecord> {
@@ -846,7 +927,72 @@ async function readTail(response: Response, tailBytes: number): Promise<{ text: 
   return { text: new TextDecoder().decode(tail), truncated: total > tail.byteLength };
 }
 
+// Fixed installation-only variant. Keep provider data inside this transport.
+// The general repository helpers cannot pin a credential across requests,
+// require a 201, or distinguish a missing ref from other read failures.
+export class ValidationBranchRejection extends Error {}
+
+export interface ValidationInstallation {
+  // The issuer must return the metadata and credential from ONE existing issuance.
+  // No scope inference from HTTP success, repository metadata or client input.
+  getCredential(context: OperationContext): Promise<GitHubCredential & {
+    issuance: { repositoryId: number; expiresAt: number; permissions: { contents: string; workflows: string } };
+  }>;
+}
+
+// Request-local snapshot. Never re-resolve the provider between preview and dispatch.
+export async function pinValidationInstallation(provider: ValidationInstallation, context: OperationContext): Promise<ValidationInstallation> {
+  const { source, token, issuance } = await provider.getCredential(context);
+  const snapshot = Object.freeze({ source, token, issuance: Object.freeze({
+    repositoryId: issuance.repositoryId, expiresAt: issuance.expiresAt,
+    permissions: Object.freeze({ contents: issuance.permissions.contents, workflows: issuance.permissions.workflows }),
+  }) });
+  return Object.freeze({ getCredential: async () => snapshot });
+}
+
+export async function validationBranchRequests(
+  provider: ValidationInstallation, repositoryId: number, transport: typeof fetch,
+  branch: string, commitSha: string, context: OperationContext,
+) {
+  if (!/^validation\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u.test(branch) || !/^[a-f0-9]{40}$/u.test(commitSha)) {
+    throw new Error("INVALID_VALIDATION_TARGET");
+  }
+  const credential = await provider.getCredential(context);
+  if (credential.source !== "github-app-installation" || !credential.token?.trim()) {
+    throw new Error("INSTALLATION_REQUIRED");
+  }
+  const proof = credential.issuance;
+  if (proof?.repositoryId !== repositoryId || proof.permissions?.contents !== "write" ||
+      proof.permissions.workflows !== "write" || !Number.isSafeInteger(proof.expiresAt)) {
+    throw new Error("INSTALLATION_WRITE_PROOF_REQUIRED");
+  }
+  const expiry = proof.expiresAt;
+  const frozen = { source: credential.source, token: credential.token } as const;
+  const pinned = { getCredential: async () => frozen };
+  const root = "/repos/iFael/mcp-access-stack/git/";
+  const call = (request: FixedRequest) => {
+    if (Date.now() >= expiry) throw new Error("INSTALLATION_EXPIRED");
+    const timeout = AbortSignal.timeout(10_000);
+    const signal = context.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
+    return performGitHubRequest<unknown>(pinned, transport, { ...request, validationBranch: true }, { signal });
+  };
+  function read(path: string, optional = false) {
+    return call({ method: "GET", path, mutation: false, expectedStatus: 200,
+      ...(optional ? { notFoundAsUndefined: true } : {}) });
+  }
+  return {
+    installation: () => read("/installation/repositories?per_page=2"),
+    lookup: () => read(root + "ref/heads/" + branch, true),
+    commit: () => read(root + "commits/" + commitSha),
+    main: () => read(root + "ref/heads/main"),
+    create: () => call({ method: "POST", path: root + "refs", mutation: true,
+      expectedStatus: 201, body: { ref: "refs/heads/" + branch, sha: commitSha } }),
+  };
+}
+
 interface FixedRequest {
+  observeUserScopes?: (raw: string | null) => void;
+  validationBranch?: true;
   method: "GET" | "POST" | "PUT" | "PATCH";
   path: string;
   body?: object;
@@ -879,6 +1025,7 @@ async function performGitHubRequest<T>(
   const init: RequestInit = {
     method: request.method,
     headers,
+    ...(request.validationBranch || request.observeUserScopes ? { redirect: "error" as const, cache: "no-store" as const } : {}),
     ...(request.recognizeRulesPlanUnavailability ? { redirect: "error" as const } : {}),
     ...(signal === undefined ? {} : { signal }),
   };
@@ -905,6 +1052,10 @@ async function performGitHubRequest<T>(
       return RULES_PLAN_UNAVAILABLE as T;
     }
     await discardBody(response);
+    if (request.validationBranch && request.mutation && response.status >= 400 &&
+        response.status < 500 && response.status !== 408) {
+      throw new ValidationBranchRejection("GITHUB_CREATE_" + response.status);
+    }
     if (response.status === 404 && request.method === "GET" && request.notFoundAsUndefined) return undefined as T;
     if (response.status === 401 || response.status === 403) {
       throw new AppError("AUTHENTICATION_FAILED",
@@ -921,7 +1072,12 @@ async function performGitHubRequest<T>(
     await discardBody(response);
     throw unavailableError(request.mutation);
   }
+  if (request.observeUserScopes && response.redirected) {
+    await discardBody(response);
+    throw unavailableError(false);
+  }
   const text = await readResponseTextBounded(response);
+  request.observeUserScopes?.(response.headers.get("x-oauth-scopes"));
   if (text.length === 0) return {} as T;
   try {
     return JSON.parse(text) as T;
