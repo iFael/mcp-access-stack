@@ -423,6 +423,89 @@ function waitForChildMessage(child: ReturnType<typeof fork>, detail: () => strin
   });
 }
 
+const NATIVE_RETIREMENT_TYPE = "fixture:product-exact-page-retired";
+const NATIVE_RETIREMENT_STEPS = new Set([
+  "already-closing", "deny-readback", "native-tab-remove", "playwright-page-close",
+  "native-tab-absence", "dnr-clear-readback", "retirement-proof",
+]);
+const NATIVE_CHILD_CLEANUP_STEPS = new Set([
+  ...NATIVE_RETIREMENT_STEPS, "drain-exact-page", "worker-listener", "fixture-https", "browser-shutdown", "fixture-files",
+]);
+const NATIVE_CHILD_CLEANUP_CODES = new Set(["deadline", "assertion", "failed"]);
+
+class NativeProductRetirementError extends Error {
+  constructor(readonly code: string) { super(code); }
+}
+
+// Observe, never request, retirement on the same IPC Child that opened B.
+function observeNativeProductRetirement(child: ReturnType<typeof fork>) {
+  let revokeStarted = false;
+  let result: string | undefined;
+  const reported = Promise.withResolvers<void>();
+  const record = (outcome: string) => {
+    result = outcome;
+    reported.resolve();
+  };
+  const receive = (message: unknown) => {
+    if (!message || typeof message !== "object" || Array.isArray(message)) return;
+    const packet = message as Record<string, unknown>;
+    if (packet.type !== NATIVE_RETIREMENT_TYPE) return;
+    if (!revokeStarted) { record("retirement-ack-before-revoke"); return; }
+    if (result !== undefined) {
+      if (result === "closed") record("retirement-ack-duplicate");
+      return;
+    }
+    const fields = Object.keys(packet).length;
+    if (fields === 2 && packet.outcome === "closed") { record("closed"); return; }
+    if (fields === 3 && packet.outcome === "failed" && typeof packet.step === "string" &&
+        NATIVE_RETIREMENT_STEPS.has(packet.step)) {
+      record(packet.step);
+      return;
+    }
+    record("retirement-ack-invalid");
+  };
+  const exit = () => {
+    if (result === undefined || result === "closed") record("retirement-child-exited");
+  };
+  child.on("message", receive);
+  child.once("exit", exit);
+  child.once("error", exit);
+  child.once("disconnect", exit);
+  if (!child.connected || child.exitCode !== null || child.signalCode !== null) exit();
+  const requireClosed = () => {
+    if (result !== "closed") throw new NativeProductRetirementError(result ?? "retirement-ack-deadline");
+  };
+  return {
+    beginRevocation() { revokeStarted = true; },
+    async waitForClosed(waitMs: number) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (result === undefined) try {
+        await Promise.race([reported.promise, new Promise<void>(resolve => { timer = setTimeout(resolve, waitMs); })]);
+      } finally { clearTimeout(timer); }
+      requireClosed();
+    },
+    requireClosed,
+    stop() {
+      child.off("message", receive);
+      child.off("exit", exit);
+      child.off("error", exit);
+      child.off("disconnect", exit);
+    },
+  };
+}
+
+function readNativeChildCleanupNote(line: string): Readonly<{ step: string; code: string }> | null {
+  const prefix = "[vm2-native-child-cleanup] ";
+  if (!line.startsWith(prefix) || line.length > 200) return null;
+  try {
+    const note: unknown = JSON.parse(line.slice(prefix.length));
+    if (!note || typeof note !== "object" || Array.isArray(note) || Object.keys(note).length !== 2) return null;
+    const { step, code } = note as Record<string, unknown>;
+    return typeof step === "string" && NATIVE_CHILD_CLEANUP_STEPS.has(step) &&
+      typeof code === "string" && NATIVE_CHILD_CLEANUP_CODES.has(code) ? { step, code } : null;
+  } catch { return null; }
+}
+
 if (!requiresSiteOpen) linuxIt("carries the durable B claim into the same IPC child that captures and serves the native Page",
   () => exerciseNativeViewer(false));
 if (!requiresSiteOpen) linuxIt("closes and reopens a real Chrome tab without renewing the owner sign-in",
@@ -445,6 +528,8 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
   const heldDrained = Promise.withResolvers<void>();
   let chrome: Browser | undefined;
   let child: ReturnType<typeof fork> | undefined;
+  let stopObservingRetirement: (() => void) | undefined;
+  const childCleanupNotes = new Map<string, Readonly<{ step: string; code: string }>>();
   let bridge: Awaited<ReturnType<typeof openInheritedBWireFixture>> | undefined;
   let stopServer = async () => {};
   const phaseLifetime = new AbortController();
@@ -499,7 +584,19 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       });
       child = running.worker = worker;
       let detail = "";
-      worker.stderr?.on("data", data => { detail = (detail + String(data)).slice(-2_000); });
+      let cleanupNoteTail = "";
+      worker.stderr?.on("data", data => {
+        const chunk = String(data);
+        detail = (detail + chunk).slice(-2_000);
+        if (!openFromChat) return;
+        const lines = (cleanupNoteTail + chunk).split("\n");
+        const pending = lines.pop() ?? "";
+        cleanupNoteTail = pending.length <= 200 ? pending : "oversize-cleanup-line";
+        for (const line of lines) {
+          const note = readNativeChildCleanupNote(line);
+          if (note) childCleanupNotes.set(note.step + ":" + note.code, note);
+        }
+      });
       expect(await waitForChildMessage(worker, () => detail)).toEqual({ type: "fixture:awaiting-start" });
       const readiness = waitForChildMessage(worker, () => detail, openFromChat ? 45_000 : 15_000);
       worker.send(openFromChat ? { ownerScope, transport, desktopProbe: true } :
@@ -518,6 +615,8 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       grantId: crypto.randomUUID(), requestId: crypto.randomUUID(), signal: new AbortController().signal, isCurrent: () => true,
     })).toBeNull(); // Worker with IPC open is still OFF without the exact claimed grant.
     if (openFromChat) {
+      const physicalRetirement = observeNativeProductRetirement(worker);
+      stopObservingRetirement = physicalRetirement.stop;
       proofStage = "protected B owner setup";
       const pinned = ready.browserScope;
       if (!pinned || pinned.ownerScope !== approved.ownerUserId || !ready.siteOrigin ||
@@ -564,6 +663,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
           return value;
         };
         const operationId = field("operation_id");
+        if (revoke) physicalRetirement.beginRevocation();
         const confirmation = await postSetup({
           action: revoke ? "confirm_sites_revoke" : "confirm_sites",
           operation_id: operationId, confirmation_digest: field("confirmation_digest"), owner_password: password,
@@ -804,11 +904,18 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       await confirmSite(true);
       expect(await edge.lane.readBrowserOnlyOpenedSite(edge.storage)).toBeNull();
       expect(await watcher.link(receipt!)).toBeNull();
-      await Promise.all(viewers.map(async watchPage => {
-        await watchPage.getByRole("status").filter({ hasText: /^Visualização encerrada$/u })
-          .waitFor({ state: "visible", timeout: 5_000 });
-        expect((await readPixel(watchPage))?.[3]).toBe(0);
-      }));
+      const [surfacesCleared, exactNativePageRetired] = await Promise.allSettled([
+        Promise.all(viewers.map(async watchPage => {
+          await watchPage.getByRole("status").filter({ hasText: /^Visualização encerrada$/u })
+            .waitFor({ state: "visible", timeout: 5_000 });
+          expect((await readPixel(watchPage))?.[3]).toBe(0);
+        })),
+        physicalRetirement.waitForClosed(Math.max(1, Math.min(5_000,
+          Math.floor(nativeCaseDeadline - performance.now()) - 1_000))),
+      ]);
+      if (surfacesCleared.status === "rejected") throw surfacesCleared.reason;
+      if (exactNativePageRetired.status === "rejected") throw exactNativePageRetired.reason;
+      physicalRetirement.requireClosed();
       expect(legacy).toBe(0);
     } else {
     const keySelection = "fixture:actual-child-selection";
@@ -1038,6 +1145,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     if (!openFromChat) throw error;
     const detail = error instanceof ComposedDesktopProofError
       ? { operation: error.operation, code: error.code }
+      : error instanceof NativeProductRetirementError ? { operation: "exact native Page retirement", code: error.code }
       : { operation: proofStage === "revocation clears the same two authorized surfaces" ? "revoke" : "test-gate",
           code: fixtureBoundaryCode(error) };
     process.stderr.write("[vm2-native-proof] " + JSON.stringify({ phase: "primary", stage: proofStage, ...detail }) + "\n");
@@ -1046,6 +1154,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
   } finally {
     release.resolve();
     nextRelease.resolve();
+    stopObservingRetirement?.();
     phaseLifetime.abort();
     bridge?.close();
     const stopChild = async () => {
@@ -1100,6 +1209,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
           const code = error instanceof NativeFixtureWorkerExitError ? error.code : fixtureBoundaryCode(error);
           const workerExit = step === "exact Worker exit" ? {
             childExitCode: child?.exitCode ?? null, childSignal: child?.signalCode ?? null,
+            childCleanup: [...childCleanupNotes.values()],
           } : {};
           const detail = { phase: "cleanup", stage: proofStage, operation: step, code, ...workerExit };
           process.stderr.write("[vm2-native-proof] " + JSON.stringify(detail) + "\n");
