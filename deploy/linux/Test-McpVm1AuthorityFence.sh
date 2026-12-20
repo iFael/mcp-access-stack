@@ -98,7 +98,7 @@ fixture="$inbox/candidate/services/oracle-release-orchestrator/dist"
 src_unit=deploy/linux/mcp-v3-oracle-candidate-smoke.service
 src_worker=tooling/oracle-candidate-smoke-worker.mjs
 test "$(sha256sum "$src_unit" | cut -d ' ' -f1)" = 1e2feba1a6efd3c68e946de89163e3c27b9a794de44f4987e0873fd55bb6ecf2
-test "$(sha256sum "$src_worker" | cut -d ' ' -f1)" = 2c1801005cf75e2a3180f95314774ffd3cc1a8639e831694a4bc4df016077201
+test "$(sha256sum "$src_worker" | cut -d ' ' -f1)" = 3e523f85f04d09e1a2e235f8f23458cc733d0041c54b599b958ee4e92227d835
 test "$(sudo -n systemctl show -p LoadState --value "$smoke_unit")" = not-found
 for reserved in "$unit_file" "$worker_file" "$inbox"; do
   sudo -n test ! -e "$reserved"
@@ -205,7 +205,7 @@ sudo -n install -m 0644 -- "$src_worker" "$worker_file"
 sudo -n install -m 0644 -- "$src_unit" "$unit_file"
 sudo -n cmp -s -- "$src_worker" "$worker_file"
 sudo -n cmp -s -- "$src_unit" "$unit_file"
-test "$(sudo -n sha256sum -- "$worker_file" | cut -d ' ' -f1)" = 2c1801005cf75e2a3180f95314774ffd3cc1a8639e831694a4bc4df016077201
+test "$(sudo -n sha256sum -- "$worker_file" | cut -d ' ' -f1)" = 3e523f85f04d09e1a2e235f8f23458cc733d0041c54b599b958ee4e92227d835
 test "$(sudo -n sha256sum -- "$unit_file" | cut -d ' ' -f1)" = 1e2feba1a6efd3c68e946de89163e3c27b9a794de44f4987e0873fd55bb6ecf2
 sudo -n /usr/bin/systemd-analyze verify "$unit_file"
 stop_actual=1
