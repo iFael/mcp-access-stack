@@ -54,7 +54,8 @@ test("Cloudflare credentials appear only in the single preparation step, fed by 
   const last = steps.at(-1);
   assert.match(last.name, /^Authenticated candidate preparation, no Worker deployment/);
   assert.equal(last.env.MCP_CONTRACT_PREPARE_TOKEN, "${{ secrets.MCP_CONTRACT_PREPARE_TOKEN }}");
-  assert.equal(last.env.CLOUDFLARE_API_TOKEN, "${{ secrets.CLOUDFLARE_API_TOKEN }}");
+  assert.equal(last.env.CLOUDFLARE_API_TOKEN, "${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}");
+  assert.doesNotMatch(workflowSource, /secrets\.CLOUDFLARE_API_TOKEN\b/u);
   for (const key of ["EXPECTED_ACTIVE_DEPLOYMENT_ID", "EXPECTED_ACTIVE_VERSION_ID", "STAGED_VERSION_ID",
     "NEW_DEPLOYMENT_ID", "EDGE_CATALOG_STAGE_RUN_ID", "EDGE_CATALOG_OPERATION_ID"]) {
     assert.match(last.env[key], /^\$\{\{ needs\.preflight\.outputs\.[a-z_]+ \}\}$/, key);
