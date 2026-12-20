@@ -135,6 +135,9 @@ import {
 
 import { BrowserOnlyConnectorLane } from "./control-plane/browser-only-connector.js";
 import { BrowserOnlyReadOnlyViewer } from "./control-plane/browser-only-read-only-viewer.js";
+import { createBrowserOnlyDesktopComposition } from "./control-plane/browser-only-desktop-composition.js";
+import { BROWSER_ONLY_DESKTOP_SETUP_PATH, readBrowserOnlyDesktopSocketScope } from "./control-plane/browser-only-desktop-route.js";
+import { acceptsBrowserOnlyDesktopSetup, readBrowserOnlyDesktopOrigin } from "./control-plane/browser-only-desktop-setup-page.js";
 import { issueBrowserOnlyChallengeFromRequest } from "./control-plane/browser-only-challenge-request.js";
 import {
   authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrowserOnlyIngress, readBrowserOnlyChallengeWireProof,
@@ -230,6 +233,7 @@ type PendingRelay = {
 export class McpSession extends DurableObject<EdgeGatewayEnv> {
   readonly #browserOnlyLane: BrowserOnlyConnectorLane | undefined;
   #browserOnlyWatch: { origin: string; viewer: BrowserOnlyReadOnlyViewer } | undefined;
+  #browserOnlyDesktop: ReturnType<typeof createBrowserOnlyDesktopComposition> | undefined;
   readonly #browserOnlyWireGate: BrowserOnlyProtectedWireGate | undefined;
   private readonly requestEntries = new WeakMap<Request, number>();
   private readonly recordLatency = createBrowserLatencyRecorder(e => console.log(JSON.stringify(e)), "relay");
@@ -944,6 +948,14 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (url.pathname === "/status") {
       return jsonResponse(await this.getStatus());
     }
+    if (url.pathname === BROWSER_ONLY_DESKTOP_SETUP_PATH) {
+      const origin = readBrowserOnlyDesktopOrigin(this.edgeEnv);
+      if (acceptsBrowserOnlyDesktopSetup(request, origin)) {
+        const desktop = this.getBrowserOnlyDesktop();
+        if (desktop?.origin === origin) return desktop.setup(request);
+      }
+      return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    }
     if (url.pathname === BROWSER_ONLY_ENROLLMENT_PATH) return this.handleBrowserOnlyEnrollmentRoute(request);
     if (url.pathname === "/admin" || url.pathname.startsWith("/admin/devices")) {
       return this.handleDeviceAdminDashboard(request);
@@ -1287,7 +1299,41 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     return this.#browserOnlyWatch.viewer;
   }
 
+  private getBrowserOnlyDesktop(): ReturnType<typeof createBrowserOnlyDesktopComposition> | undefined {
+    const origin = readBrowserOnlyDesktopOrigin(this.edgeEnv);
+    const lane = this.#browserOnlyLane;
+    const viewer = this.getBrowserOnlyReadOnlyViewer();
+    if (!origin || !lane || !viewer) return undefined;
+    if (this.#browserOnlyDesktop?.origin === origin) return this.#browserOnlyDesktop;
+    try {
+      const oauth = this.getControlRuntime().oauth;
+      if (!(oauth instanceof EdgeOwnerOAuth)) return undefined;
+      // Reuse only the established VM2-connection credential verifier, not
+      // the old dashboard UI or its A cookie. Desktop gets its own challenge.
+      const setup = new DeviceAdminDashboard(this.ctx.storage, {
+        authenticate: password => oauth.authenticateViewer(password),
+        credentialVersion: () => oauth.viewerCredentialVersion(),
+        devices: async () => [],
+      }, "vm2-connection");
+      return this.#browserOnlyDesktop = createBrowserOnlyDesktopComposition({
+        origin, lane, setup, store: this.ctx.storage,
+        enabled: () => readBrowserOnlyDesktopOrigin(this.edgeEnv) === origin &&
+          this.getBrowserOnlyReadOnlyViewer() === viewer,
+        readWatchEligibility: (tx, viewerRequest, scope) => viewer.readDesktopWatchEligibility(tx, viewerRequest, scope),
+      });
+    } catch { return undefined; }
+  }
+
   private async handleBrowserLiveViewer(request: Request): Promise<Response> {
+    const path = new URL(request.url).pathname;
+    if (path.startsWith("/viewer/runtime/") && path.endsWith("/desktop")) {
+      const desktop = this.getBrowserOnlyDesktop();
+      const scope = desktop && readBrowserOnlyDesktopSocketScope(request, desktop.origin);
+      // Preserve the native 101. Never try the legacy frame/control path
+      // if B setup, exact scope, or desktop PoP is unavailable.
+      return desktop && scope ? desktop.socket(request, scope) :
+        new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    }
     let runtime: EdgeControlPlaneRuntime;
     try {
       runtime = this.getControlRuntime();
@@ -1305,7 +1351,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     const browserOnly = this.getBrowserOnlyReadOnlyViewer();
     const viewer = new BrowserLiveViewer(this.ctx.storage, {
       ...(browserOnly ? {
-        browserOnlyPage: (request, scope) => browserOnly.page(request, scope),
+        browserOnlyPage: (request, scope) => browserOnly.page(request, scope, this.getBrowserOnlyDesktop()?.enabled() === true),
         browserOnlyWireFrame: (request, scope) => browserOnly.frame(request, scope),
       } : {}),
       blockLegacyRuntime: async (scope) => {

@@ -623,7 +623,14 @@ export class BrowserOnlyConnectorLane {
 
   /** Returns a target only, not input authority. Same independently proved
    * B socket and actually opened Page, never a caller URL or inventory tab. */
-  async readBrowserOnlyDesktopTarget(tx: Pick<AccountStorage, "get">, scope?: BrowserOnlyViewerFrameScope) {
+  async readBrowserOnlyDesktopTarget(tx: Pick<AccountStorage, "get">,
+    scope?: BrowserOnlyViewerFrameScope): Promise<Readonly<{
+    receipt: BrowserOnlyOpenReceipt;
+    keyFingerprint: string;
+    slot: BrowserOnlyInitialEnrollmentPolicy["slot"];
+    clientId: string;
+    authorityExpiresAtMs: number;
+  }> | null> {
     const selected = this.#openedByOwner;
     if (this.config.MCP_BROWSER_ONLY_DESKTOP_CONTROL_ENABLED !== "true" || !selected || selected.lease !== this.#lease) {
       return null;

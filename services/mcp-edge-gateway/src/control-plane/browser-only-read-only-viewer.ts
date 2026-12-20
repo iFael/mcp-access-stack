@@ -49,20 +49,24 @@ export class BrowserOnlyReadOnlyViewer {
 
   /** A watch session is not a desktop session. Use this solely to avoid
    * rendering UI or starting a WS for an unauthenticated browser. */
-  async watchEligibility(request: Request, scope: Scope): Promise<boolean> {
+  watchEligibility(request: Request, scope: Scope): Promise<boolean> {
+    return this.ports.storage.transaction(tx => this.readDesktopWatchEligibility(tx, request, scope));
+  }
+
+  /** A transaction-scoped read-only veto: not a desktop credential or a
+   * phase grant. Keep ownership/credential revalidation at the real desktop port. */
+  async readDesktopWatchEligibility(tx: Pick<AccountStorage, "get">, request: Request, scope: Scope): Promise<boolean> {
     const url = new URL(request.url);
     const base = browserOnlyViewerPath(scope);
     if (url.origin !== this.ports.origin || url.search || url.hash || request.method !== "GET" ||
         request.signal.aborted || (url.pathname !== base && (url.pathname !== base + "/desktop" ||
           request.headers.get("origin") !== this.ports.origin || request.headers.get("sec-fetch-site") !== "same-origin"))) return false;
     const canonical = new Request(this.ports.origin + base, { headers: request.headers, signal: request.signal });
-    return this.ports.storage.transaction(async tx => {
-      const target = await this.#readTarget(tx, scope);
-      return !!target && !!await this.#sessions.current(tx, canonical, target.watch);
-    });
+    const target = await this.#readTarget(tx, scope);
+    return !!target && !!await this.#sessions.current(tx, canonical, target.watch) && !request.signal.aborted;
   }
 
-  async page(request: Request, scope: Scope): Promise<Response> {
+  async page(request: Request, scope: Scope, desktopEnabled = false): Promise<Response> {
     const url = new URL(request.url);
     if (url.origin !== this.ports.origin || url.pathname !== browserOnlyViewerPath(scope) ||
         url.search || url.hash || request.signal.aborted) return unavailable();
@@ -73,7 +77,8 @@ export class BrowserOnlyReadOnlyViewer {
       return target ? { session: await this.#sessions.current(tx, request, target.watch) } : null;
     });
     if (!actor || request.signal.aborted) return unavailable();
-    return renderBrowserOnlyWatchPage(actor.session !== null, undefined,
+    return renderBrowserOnlyWatchPage(actor.session !== null,
+      actor.session && desktopEnabled ? { origin: this.ports.origin } : undefined,
       request.headers.get("sec-fetch-site") === "cross-site");
   }
 

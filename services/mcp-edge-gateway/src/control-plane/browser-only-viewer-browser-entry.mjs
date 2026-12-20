@@ -11,6 +11,7 @@ if (canvas && status && context && parts.length === 7 && parts[1] === "viewer" &
   let active;
   let retry;
   const clearCanvas = () => {
+    delete canvas.dataset.mcpVm2FrameCurrent;
     context.clearRect(0, 0, canvas.width, canvas.height);
     status.textContent = "Visualização encerrada";
   };
@@ -37,6 +38,7 @@ if (canvas && status && context && parts.length === 7 && parts[1] === "viewer" &
   }
   function open() {
     if (document.hidden) return;
+    delete canvas.dataset.mcpVm2FrameCurrent;
     const current = ++generation;
     active = new AbortController();
     const signal = active.signal;
@@ -53,6 +55,8 @@ if (canvas && status && context && parts.length === 7 && parts[1] === "viewer" &
           canvas.height = frame.height;
         }
         context.drawImage(frame.drawable, 0, 0);
+        // Pointer UI eligibility only. The server and Child separately reauthorize every input.
+        canvas.dataset.mcpVm2FrameCurrent = "true";
         status.textContent = "Ao vivo · somente visualização";
         painted = true;
         return true;

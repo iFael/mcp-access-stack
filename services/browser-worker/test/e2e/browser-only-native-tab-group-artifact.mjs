@@ -112,7 +112,15 @@ try {
     } else if (request.url === "/allowed") {
       counted.allowed++;
       reply.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><title>DNR fixture</title>" +
-        (siteMode ? "<style>html,body{margin:0;background:#ef1510}</style>" : ""));
+        (siteMode ? "<style>html,body{margin:0;background:#ef1510}</style>" : "") +
+        (siteMode && start?.desktopProbe === true ? `<div id="pc-proof" style="position:fixed;top:16px;left:16px;width:32px;height:32px;background:#e01e1e"></div>
+<input id="pc-input" type="text" aria-label="Synthetic input" style="position:fixed;top:64px;left:32px;width:240px;height:36px">
+<script>
+const box = document.getElementById("pc-input");
+const mark = document.getElementById("pc-proof");
+box.addEventListener("focus", () => { mark.style.background = "#1e1ee0"; });
+box.addEventListener("input", () => { if (box.value === "x") mark.style.background = "#1ee01e"; });
+</script>` : ""));
     } else if (request.url === "/excluded") {
       counted.excluded++;
       reply.writeHead(204).end();
@@ -249,8 +257,19 @@ try {
     };
     let lease;
     let drainOpenedPage;
+    let desktopTarget;
     const inherited = createBrowserOnlyInheritedWorkerData(config, runtime, scope, lifetime.signal, {
       driver, group: localGroup, viewProfileId: "fixture-linux-b",
+      ...(start.desktopProbe === true ? {
+        readOwnedPageForDesktop(remoteId, signal, stillCurrent) {
+          const target = desktopTarget;
+          if (!target || !lease || lifetime.signal.aborted || signal.aborted || !stillCurrent() ||
+              Date.now() >= lease.leaseExpiresAtMs || target.remoteId !== remoteId || pages.get(remoteId) !== target.page ||
+              target.page.isClosed() || target.page.url() !== dnrOrigin + "/allowed" ||
+              group.member(target.page) !== target.membership) return null;
+          return target.page;
+        },
+      } : {}),
       isCurrent(c) {
         return !!lease && c.siteId === dnrSite.siteId && c.policyRevision === 1 && c.ownerUserId === scope.ownerScope &&
           c.sessionId === scope.sessionId && c.taskId === scope.taskId && c.registrationId === lease.registrationId &&
@@ -271,6 +290,7 @@ try {
         let installed = false;
         let cleanup;
         const done = () => cleanup ??= (async () => {
+          if (desktopTarget?.page === page) desktopTarget = undefined;
           driver.disablePrivateOrigin(dnrOrigin);
           const cleanupErrors = [];
           try {
@@ -306,7 +326,7 @@ try {
           }));
           await update([], [block, ...allows], [block, ...allows]);
           installed = true;
-          await page.setViewportSize({ width: 16, height: 16 });
+          await page.setViewportSize(start.desktopProbe === true ? { width: 800, height: 600 } : { width: 16, height: 16 });
           const expires = new Date(lease.leaseExpiresAtMs).toISOString();
           driver.enablePrivateOrigin(dnrOrigin, expires);
           await driver.selectTabByRemoteId(remoteId);
@@ -330,6 +350,7 @@ try {
           // with the independent extension control document now in focus.
           await within("focus neighboring native Page", control.bringToFront());
           if (!current() || signal.aborted) return null;
+          if (start.desktopProbe === true) desktopTarget = Object.freeze({ remoteId, page, membership });
           complete = true;
           return { remote, close: done };
         } catch (error) {

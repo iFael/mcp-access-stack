@@ -1,0 +1,132 @@
+import { readPinnedOwnerCredentialVersion } from "@mcp-access-stack/mcp-owner-auth";
+import type { AccountStorage } from "./account-store.js";
+import type { BrowserOnlyConnectorLane } from "./browser-only-connector.js";
+import { BrowserOnlyDesktopControl, createBrowserOnlyDesktopOwnerPorts,
+  type DesktopControlSnapshot } from "./browser-only-desktop-control.js";
+import { BROWSER_ONLY_DESKTOP_SETUP_PATH, handleBrowserOnlyDesktopSetup, handleBrowserOnlyDesktopSocket,
+  serveBrowserOnlyDesktopSocket, type BrowserOnlyDesktopRoutePorts, type BrowserOnlyDesktopScope } from
+  "./browser-only-desktop-route.js";
+import { acceptsBrowserOnlyDesktopSetup, renderBrowserOnlyDesktopSetupPage } from "./browser-only-desktop-setup-page.js";
+import { browserOnlyViewerPath } from "./browser-only-viewer-sessions.js";
+import { hasFormFields, readSlotForm, type AdminStorage, type DeviceAdminDashboard } from "./device-admin-dashboard.js";
+
+type Store = AdminStorage & { transaction<T>(work: (tx: AdminStorage) => Promise<T>): Promise<T> };
+type Ports = Readonly<{
+  origin: string;
+  enabled(): boolean;
+  store: Store;
+  lane: Pick<BrowserOnlyConnectorLane, "readBrowserOnlyDesktopTarget" | "runAuthorityMutation" |
+    "sendAuthorizedBrowserOnlyDesktopInput">;
+  setup: Pick<DeviceAdminDashboard, "readBrowserOnlyConnectionOwner" | "beginBrowserOnlyConnectionSession">;
+  readWatchEligibility(tx: Pick<AccountStorage, "get">, request: Request, scope: BrowserOnlyDesktopScope): Promise<boolean>;
+}>;
+
+/** Exactly one controller instance per owner DO. Create only from protected
+ * deployment opt-in and the existing authenticated setup and watch surfaces.
+ * It never accepts a general input target, route, bind key or auth fallback. */
+export function createBrowserOnlyDesktopComposition(ports: Ports) {
+  const sockets = new WeakMap<object, Readonly<{ scope: BrowserOnlyDesktopScope; request: Request }>>();
+  const { origin, store, lane } = ports;
+  const enabled = () => ports.enabled() === true;
+  const binding = async (tx: AdminStorage, selection?: BrowserOnlyDesktopScope) => {
+    if (!enabled()) return null;
+    const target = await lane.readBrowserOnlyDesktopTarget(tx, selection);
+    if (!target || target.slot.origin !== origin || !enabled()) return null;
+    const { receipt, slot } = target;
+    const anchor = Object.freeze({
+      origin, ownerUserId: receipt.ownerUserId, clientId: target.clientId,
+      registrationId: receipt.registrationId, runtimeId: receipt.runtimeId, slotRevision: receipt.slotRevision,
+      serverKeyFingerprint: target.keyFingerprint, sitePolicyRevision: receipt.policyRevision,
+      expiresAtMs: target.authorityExpiresAtMs,
+    });
+    return { anchor, receipt, slot };
+  };
+  const readControlScope = async (tx: AdminStorage, socket: object): Promise<DesktopControlSnapshot | null> => {
+    const selected = sockets.get(socket);
+    if (!selected || !enabled() || !await ports.readWatchEligibility(tx, selected.request, selected.scope)) return null;
+    const target = await binding(tx, selected.scope);
+    const credentialVersion = target && await readPinnedOwnerCredentialVersion(tx, target.anchor.ownerUserId);
+    if (!target?.receipt.originSha256 || !credentialVersion || sockets.get(socket) !== selected || !enabled()) return null;
+    const { receipt } = target;
+    const { operationId, attemptId, browserEpoch, connectionGeneration, sessionId, taskId, tabId,
+      selectionRevision, siteId, originSha256, leaseExpiresAtMs } = receipt;
+    if (!originSha256) return null;
+    return Object.freeze({ ...target.anchor, credentialVersion, operationId, attemptId, browserEpoch, connectionGeneration,
+      sessionId, taskId, tabId, selectionRevision, siteId, originSha256, leaseExpiresAtMs });
+  };
+  const authority = new BrowserOnlyDesktopControl({
+    origin, enabled, transact: work => store.transaction(work),
+    runSerialized: work => lane.runAuthorityMutation(work),
+    ...createBrowserOnlyDesktopOwnerPorts(ports.setup, tx => binding(tx)),
+    readCurrentControlScope: readControlScope,
+    async readInputAdmission(tx, snapshot, socket) {
+      // Additional exact-slot/site/tab/owner re-read, not inferred from a
+      // watch page or phase. The receiving trusted Child must independently
+      // check its live DOM/credential phase and Page before every side effect.
+      const current = await readControlScope(tx, socket);
+      return current !== null && JSON.stringify(current) === JSON.stringify(snapshot);
+    },
+  });
+  const route: BrowserOnlyDesktopRoutePorts = {
+    enabled, origin, authority,
+    canWatch: (request, scope) => store.transaction(tx => ports.readWatchEligibility(tx, request, scope)),
+    register(socket, scope, request) {
+      if (sockets.has(socket) || !enabled()) return null;
+      // Retain only the original authenticated watch selection for repeated
+      // transaction checks. The HTTP upgrade request's signal is not a grant;
+      // socket disposal independently destroys the association.
+      const selected = Object.freeze({
+        scope: Object.freeze({ ...scope }),
+        request: new Request(origin + browserOnlyViewerPath(scope) + "/desktop", {
+          headers: new Headers({
+            cookie: request.headers.get("cookie") ?? "",
+            origin: request.headers.get("origin") ?? "",
+            "sec-fetch-site": request.headers.get("sec-fetch-site") ?? "",
+          }),
+        }),
+      });
+      sockets.set(socket, selected);
+      return () => { if (sockets.get(socket) === selected) sockets.delete(socket); };
+    },
+    forward: (command, signal, ticket) => lane.sendAuthorizedBrowserOnlyDesktopInput(command, signal, ticket),
+  };
+  const unavailable = () => new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+  return Object.freeze({
+    origin, enabled,
+    async setup(request: Request): Promise<Response> {
+      if (!acceptsBrowserOnlyDesktopSetup(request, enabled() ? origin : null)) return unavailable();
+      try {
+        if (request.method === "GET") {
+          const ownerSignedIn = await store.transaction(async tx => {
+            const configured = await binding(tx);
+            return !!configured && !!await ports.setup.readBrowserOnlyConnectionOwner(tx, request, configured.slot);
+          });
+          return enabled() && !request.signal.aborted ? renderBrowserOnlyDesktopSetupPage(ownerSignedIn) : unavailable();
+        }
+        const media = request.headers.get("content-type");
+        if (media === "application/json") return handleBrowserOnlyDesktopSetup(request, route);
+        const [formMedia, ...params] = (media ?? "").split(";").map(field => field.trim().toLowerCase());
+        if (formMedia !== "application/x-www-form-urlencoded" ||
+            params.length > 1 || params.length === 1 && params[0] !== "charset=utf-8") return unavailable();
+        const fields = await readSlotForm(request);
+        if (typeof fields === "number" || !hasFormFields(fields, ["action", "owner_password"]) ||
+            fields.get("action") !== "login") return unavailable();
+        const pinned = await store.transaction(tx => binding(tx));
+        if (!pinned || request.signal.aborted || !enabled()) return unavailable();
+        const cookie = await ports.setup.beginBrowserOnlyConnectionSession(request, pinned.slot, fields.get("owner_password"));
+        return cookie && enabled() && !request.signal.aborted ? new Response(null, { status: 303, headers: {
+          "cache-control": "no-store", location: BROWSER_ONLY_DESKTOP_SETUP_PATH, "set-cookie": cookie,
+        } }) : unavailable();
+      } catch { return unavailable(); }
+    },
+    socket(request: Request, scope: BrowserOnlyDesktopScope) {
+      return handleBrowserOnlyDesktopSocket(request, browserOnlyViewerPath(scope), scope, route);
+    },
+    // Internal server socket adapter (the account route owns the client
+    // upgrade). The synthetic boundary test also exercises this exact path.
+    serve(request: Request, scope: BrowserOnlyDesktopScope,
+      socket: Parameters<typeof serveBrowserOnlyDesktopSocket>[3]) {
+      return serveBrowserOnlyDesktopSocket(request, browserOnlyViewerPath(scope), scope, socket, route);
+    },
+  });
+}

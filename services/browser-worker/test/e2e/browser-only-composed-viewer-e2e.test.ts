@@ -13,6 +13,12 @@ import { chromium, type Browser } from "playwright";
 import ts from "typescript";
 
 import { openInheritedBWireFixture } from "./browser-only-inherited-b-wire-fixture.js";
+import { composedDesktopUpgrade, proveComposedDesktop } from "./browser-only-composed-desktop-fixture.js";
+import { createBrowserOnlyDesktopComposition } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-composition.js";
+import { BROWSER_ONLY_DESKTOP_SETUP_PATH } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-route.js";
+import { readBrowserOnlyDesktopOrigin } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-setup-page.js";
+import { DeviceAdminDashboard } from "../../../mcp-edge-gateway/src/control-plane/device-admin-dashboard.js";
+import { createBrowserOnlyDesktopIpcSender } from "../../../../packages/mcp-core/src/browser-only-desktop-ipc.js";
 import { readBrowserOnlyWorkerFrame } from "../../../mcp-gateway/src/browser/browser-only-worker-frame-client.js";
 import { BrowserLiveViewer } from "../../../mcp-edge-gateway/src/control-plane/browser-live-viewer.js";
 import { BrowserOnlyViewerConsentAuthority, type BrowserOnlyViewerConsentGrant } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-consent.js";
@@ -486,7 +492,8 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       worker.stderr?.on("data", data => { detail = (detail + String(data)).slice(-2_000); });
       expect(await waitForChildMessage(worker, () => detail)).toEqual({ type: "fixture:awaiting-start" });
       const readiness = waitForChildMessage(worker, () => detail, openFromChat ? 45_000 : 15_000);
-      worker.send(openFromChat ? { ownerScope, transport } : { directory: join(directory, "worker"), ownerScope, taskId, tabId, transport });
+      worker.send(openFromChat ? { ownerScope, transport, desktopProbe: true } :
+        { directory: join(directory, "worker"), ownerScope, taskId, tabId, transport });
       running.observed = await readiness as Ready;
     }, wire.edgeSocket, openFromChat);
     const { worker, observed: ready } = running;
@@ -591,13 +598,15 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         return !!opened?.ack && matches(opened.command) &&
           JSON.stringify(requested) === JSON.stringify(projectBrowserOnlyPassiveTabsBinding(opened.command));
       });
-      if (!source || !phase || !tabs) throw new Error("Expected actual scoped B child IPC");
+      const desktopInputs = createBrowserOnlyDesktopIpcSender(worker, phaseLifetime.signal);
+      if (!source || !phase || !tabs || !desktopInputs) throw new Error("Expected actual scoped B child IPC");
       phaseLifetime.signal.addEventListener("abort", () => source.close(), { once: true });
       await wire.mountProductPeer({
         lifetime: phaseLifetime.signal, binding,
         worker: { signal: phaseLifetime.signal, read: source.read,
           observePhase: (request, signal, check) => check() ? phase.observe(request, signal) : Promise.resolve(null),
-          listTabs: (request, signal, check) => check() ? tabs.read(request, signal) : Promise.resolve(null) },
+          listTabs: (request, signal, check) => check() ? tabs.read(request, signal) : Promise.resolve(null),
+          desktopInput: async (request, signal, current) => desktopInputs.send(request, signal, current) },
         authorizeTabs: opened => opened.command === accepted?.command && matches(opened.command),
         site: {
           authorizeOpen: matches,
@@ -614,6 +623,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
             cancelBrowserOnlySiteOnChild(worker, operationId);
           },
           authorizeFrame: (_grant, opened) => opened.command === accepted?.command && matches(opened.command),
+          authorizeDesktop: (_request, opened) => opened.command === accepted?.command && matches(opened.command),
         },
       }, message => edge.lane.receiveBrowserOnlyMessage(edge.socket, message), approved);
 
@@ -673,11 +683,34 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       expect(tab.viewerUrl).toBe(url);
 
       proofStage = "canonical Viewer → phase/frames → two Chromium watch sessions";
+      const desktopConfig = Object.assign(edge.config, {
+        MCP_BROWSER_ONLY_DESKTOP_CONTROL_ENABLED: "true",
+        MCP_BROWSER_ONLY_WATCH_ENABLED: "true",
+      });
+      const desktop = createBrowserOnlyDesktopComposition({
+        origin, lane: edge.lane, store: edge.storage,
+        enabled: () => readBrowserOnlyDesktopOrigin(desktopConfig) === origin,
+        setup: new DeviceAdminDashboard(edge.storage, {
+          authenticate: value => edge.oauth.authenticateViewer(value),
+          credentialVersion: () => edge.oauth.viewerCredentialVersion(),
+          devices: async () => [],
+        }, "vm2-connection"),
+        readWatchEligibility: (tx, request, scope) => watcher.readDesktopWatchEligibility(tx, request, scope),
+      });
+      const desktopBridge = composedDesktopUpgrade(desktop);
+      const upgradeDesktop: typeof desktopBridge.upgrade = (req, socket, head) =>
+        desktopBridge.upgrade(req, socket, head);
+      server.on("upgrade", upgradeDesktop);
+      const stopHttps = stopServer;
+      stopServer = async () => {
+        server.off("upgrade", upgradeDesktop);
+        try { await desktopBridge.close(); } finally { await stopHttps(); }
+      };
       const viewer = new BrowserLiveViewer(edge.storage, {
         authenticate: async () => null, credentialVersion: async () => "", registerViewerDevice: async () => "",
         viewerDeviceAuthorized: async () => false, blockLegacyRuntime: async () => true, authorizeSource: async () => false,
         frame: async () => { legacy++; return new Response(null, { status: 404 }); },
-        browserOnlyPage: (request, scope) => watcher.page(request, scope),
+        browserOnlyPage: (request, scope) => watcher.page(request, scope, desktop.enabled()),
         browserOnlyWireFrame: (request, scope) => watcher.frame(request, scope),
       });
       serve = (req, res) => {
@@ -693,9 +726,11 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
               if (Buffer.byteLength(body) > 4096) throw new Error("Fixture request too large");
             }
           }
-          const reply = await viewer.handle(new Request(origin + (req.url ?? "/"), {
+          const request = new Request(origin + (req.url ?? "/"), {
             method, headers: toHeaders(req), signal: requestLifetime.signal, ...(method === "POST" ? { body } : {}),
-          }));
+          });
+          const reply = new URL(request.url).pathname === BROWSER_ONLY_DESKTOP_SETUP_PATH
+            ? await desktop.setup(request) : await viewer.handle(request);
           if (!res.destroyed) await send(reply, res); else await reply.body?.cancel();
         })().catch(() => res.destroy());
       };
@@ -741,6 +776,8 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         context.drawImage(image, 0, 0, 2, 2);
         return preview.toDataURL("image/png");
       });
+      proofStage = "owner-authorized PC click/type → actual B Child → same mobile canvas";
+      await proveComposedDesktop(page, mobilePage, url, password);
       proofStage = "revocation clears the same two authorized surfaces";
       await confirmSite(true);
       expect(await edge.lane.readBrowserOnlyOpenedSite(edge.storage)).toBeNull();
