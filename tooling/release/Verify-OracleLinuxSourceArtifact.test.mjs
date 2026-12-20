@@ -119,6 +119,27 @@ test("typed public signing phase is isolated from Edge mutation and legacy full 
   assert.match(publish,/needs\.edge\.result == 'skipped'/u);
 });
 
+test("only the Edge lane requires the Cloudflare deployment token, without changing other preflights", () => {
+  const release = readFileSync(".github/workflows/release.yml", "utf8").replace(/\r\n/g, "\n");
+  const signing = release.slice(release.indexOf("\n  signing-preflight:"), release.indexOf("\n  metadata:"));
+  const edge = release.slice(release.indexOf("\n  edge:"), release.indexOf("\n  publish:"));
+  const gatedStep = "\n      - name: Require Cloudflare deployment token only for Edge release\n";
+  const existingStep = "\n      - name: Require release secrets before publishing anything\n";
+  const conditional = signing.slice(signing.indexOf(gatedStep), signing.indexOf(existingStep));
+  const existing = signing.slice(signing.indexOf(existingStep));
+  const edgeIf = edge.split("\n").find(line => line.startsWith("    if: "));
+  assert.equal(edgeIf, "    if: ${{ github.event_name != 'workflow_dispatch' || inputs.release_mode != 'build_publish' }}");
+  assert.ok(conditional.includes("\n    " + edgeIf + "\n"));
+  assert.ok(conditional.includes("\n          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}"));
+  assert.ok(conditional.includes('test -n "$CLOUDFLARE_API_TOKEN"'));
+  assert.equal((signing.match(/secrets\.CLOUDFLARE_API_TOKEN\b/gu) ?? []).length, 1);
+  assert.doesNotMatch(existing, /CLOUDFLARE_API_TOKEN|\n        if:/u);
+  assert.ok(existing.includes("\n          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}"));
+  assert.ok(existing.includes("\n          MCP_OWNER_TOKEN: ${{ secrets.MCP_OWNER_TOKEN }}"));
+  assert.ok(existing.includes('test -n "$CLOUDFLARE_ACCOUNT_ID"'));
+  assert.ok(existing.includes('test -n "$MCP_OWNER_TOKEN"'));
+});
+
 test("reserved Oracle-only tags cannot invoke the existing public Edge release jobs", () => {
   const release = readFileSync(".github/workflows/release.yml", "utf8").replace(/\r\n/g, "\n");
   const reserved = "if: " + "$" +
