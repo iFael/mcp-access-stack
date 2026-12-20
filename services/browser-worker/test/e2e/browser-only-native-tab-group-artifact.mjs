@@ -34,6 +34,8 @@ if (siteMode) {
 }
 let driver;
 let runtime;
+let finishOwnedBrowser;
+let disposeOwnedBrowser;
 let dnrUpstream;
 const dnrSockets = new Set();
 const mark = phase => process.stderr.write("DNR fixture: " + phase + "\n");
@@ -217,8 +219,68 @@ box.addEventListener("input", () => { if (box.value === "x") mark.style.backgrou
     [startUrl, '<!doctype html><title>Start</title><h1>Start</h1><a href="/detail">Open details</a>'],
     [detailUrl, '<!doctype html><title>Detail</title><h1>Detail</h1><div style="height: 3200px"></div>'],
   ]);
+  const contextPagesBeforeObserver = siteMode ? new Set(browser.pages()) : null;
   const group = await observeBrowserOnlyNativeGroup(browser, extensionOrigin, lifetime.signal);
   if (!group) throw new Error("Expected the private extension document with site service workers blocked");
+  if (contextPagesBeforeObserver) {
+    const observers = browser.pages().filter(page => !contextPagesBeforeObserver.has(page) &&
+      page.context() === browser && page.url() === extensionOrigin + "/observe.html");
+    assert.equal(observers.length, 1, "Expected one new owned native observer");
+    const [observer] = observers;
+    let signalObserverClose;
+    const observerClosed = new Promise(resolve => { signalObserverClose = resolve; });
+    if (observer.isClosed()) signalObserverClose();
+    else observer.once("close", signalObserverClose);
+
+    let closeAttempts = 0;
+    let closeSettled = false;
+    let closeFulfilled = false;
+    let closeWasEarly = false;
+    let closeObservedInFlight = false;
+    let signalContextClose;
+    const contextClosed = new Promise(resolve => { signalContextClose = resolve; });
+    const onContextClose = () => {
+      closeWasEarly = closeAttempts === 0;
+      closeObservedInFlight = closeAttempts === 1 && !closeSettled;
+      signalContextClose();
+    };
+    browser.once("close", onContextClose);
+    const closeContext = browser.close;
+    const originalCloseDescriptor = Object.getOwnPropertyDescriptor(browser, "close");
+    // Observe the same driver-owned persistent close without changing its return
+    // value, consuming its rejection, or sending a second close.
+    const watchClose = function (...args) {
+      const watching = this === browser && ++closeAttempts === 1;
+      const closing = closeContext.apply(this, args);
+      if (watching) {
+        void closing.then(
+          () => { closeSettled = true; closeFulfilled = true; },
+          () => { closeSettled = true; },
+        );
+      }
+      return closing;
+    };
+    browser.close = watchClose;
+    disposeOwnedBrowser = () => {
+      observer.off("close", signalObserverClose);
+      browser.off("close", onContextClose);
+      if (browser.close === watchClose) {
+        if (originalCloseDescriptor) Object.defineProperty(browser, "close", originalCloseDescriptor);
+        else delete browser.close;
+      }
+    };
+    finishOwnedBrowser = async shutdown => {
+      // Lifetime abort already asked to close this exact observer. Join its
+      // existing close before requesting the whole-context shutdown.
+      await observerClosed;
+      assert.equal(observer.isClosed(), true);
+      mark("owned observer closed before browser shutdown");
+      await shutdown();
+      assert.ok(closeAttempts === 1 && closeFulfilled && !closeWasEarly, "Expected one fulfilled owned persistent Chromium close");
+      await contextClosed;
+      assert.ok(closeObservedInFlight, "Expected the owned persistent context close event during its close");
+    };
+  }
   const pages = new Map();
   // Independent extension control document, never the target renderer. In
   // this fixture Chromium may stop acknowledging a Playwright Page.close
@@ -769,8 +831,20 @@ box.addEventListener("input", () => { if (box.value === "x") mark.style.backgrou
   mark("final cleanup");
   try { await stopFixtureHttps(); }
   catch (error) { reportCleanup("fixture-https", error); cleanupErrors.push(error); }
-  try { await within("browser shutdown", runtime ? runtime.shutdown() : driver?.close()); }
-  catch (error) { reportCleanup("browser-shutdown", error); cleanupErrors.push(error); }
+  let shutdown;
+  const beginShutdown = () => shutdown ??= (runtime ? runtime.shutdown() : driver?.close() ?? Promise.resolve());
+  try {
+    await within("browser shutdown", finishOwnedBrowser ? finishOwnedBrowser(beginShutdown) : beginShutdown());
+  } catch (error) {
+    // A failed/timed-out observer join still leaves normal cleanup responsible
+    // for the browser; initiate it once without extending the failed deadline.
+    void beginShutdown().catch(() => {});
+    reportCleanup("browser-shutdown", error);
+    cleanupErrors.push(error);
+  } finally {
+    try { disposeOwnedBrowser?.(); }
+    catch (error) { reportCleanup("browser-shutdown", error); cleanupErrors.push(error); }
+  }
   try { await rm(directory, { recursive: true, force: true }); }
   catch (error) { reportCleanup("fixture-files", error); cleanupErrors.push(error); }
   if (cleanupErrors.length) {
