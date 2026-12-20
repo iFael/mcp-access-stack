@@ -373,7 +373,7 @@ def installed_matches(path, record, files):
     ensure(seen == set(files), "VM2_OFF_EXISTING_INVENTORY")
 
 
-def stage_and_switch(root, archive, identity, qualify):
+def stage_and_switch(root, archive, identity, qualify, *, require_legacy_writer=None):
     # Caller holds the only installer flock; all dirs are protected in the
     # production entrypoint. Never touch previous/current until all gates pass.
     source, length, digest = identity
@@ -415,12 +415,16 @@ def stage_and_switch(root, archive, identity, qualify):
             with tempfile.TemporaryDirectory(prefix=".switch-", dir=root) as scratch:
                 pointer = Path(scratch) / "next"
                 pointer.symlink_to(wanted)
+                if require_legacy_writer is not None:
+                    require_legacy_writer()
                 os.replace(pointer, root / "current")
                 try:
                     flush_directory(root)
                     ensure(read_current(root) == wanted, "VM2_OFF_CURRENT_READBACK")
                 except (OSError, Refused) as exc:
                     raise Refused("VM2_OFF_SWITCH_OUTCOME_UNKNOWN") from exc
+        if previous == wanted and require_legacy_writer is not None:
+            require_legacy_writer()
         ensure(read_current(root) == wanted, "VM2_OFF_CURRENT_READBACK")
         return version
     finally:
@@ -515,8 +519,10 @@ def prove_unit_inactive():
     prove_persistent_mask()
 
 
-def install_with_maintenance(root, archive, identity, qualify, group):
+def install_with_maintenance(root, archive, identity, qualify, group, *, require_legacy_writer=None):
     with maintenance_lock(root, group):
+        if require_legacy_writer is not None:
+            require_legacy_writer()
         prove_unit_inactive()
         def guarded_qualify(path):
             ready = qualify(path) is True
@@ -524,13 +530,30 @@ def install_with_maintenance(root, archive, identity, qualify, group):
             return ready
         # Hold the same exclusive lock across inspection, OFF check, rename,
         # current swap, fsync and readback. The probe's slot lock is separate.
-        return stage_and_switch(root, archive, identity, guarded_qualify)
+        return stage_and_switch(root, archive, identity, guarded_qualify,
+                                require_legacy_writer=require_legacy_writer)
 
 
 def install(location):
     ensure(sys.platform == "linux" and os.geteuid() == 0, "VM2_OFF_PRIVILEGED_BOOTSTRAP_REQUIRED")
     ensure(os.uname().machine == "x86_64", "VM2_OFF_PLATFORM")
     policy = read_policy(HOST_POLICY)
+
+    def check_writer_mode(value):
+        if "writerMode" in value:
+            ensure(value["writerMode"] == "coordinated", "VM2_OFF_BOOTSTRAP_POLICY")
+            raise Refused("VM2_OFF_COORDINATED_WRITER_REQUIRED")
+
+    check_writer_mode(policy)
+
+    def require_legacy_writer():
+        # Configuration writers must take this same maintenance lock, and
+        # every pointer writer must honor the configured mode. The CLI never
+        # infers private authority from a path or from caller-supplied flags.
+        current_policy = read_policy(HOST_POLICY)
+        check_writer_mode(current_policy)
+        ensure(current_policy == policy, "VM2_OFF_BOOTSTRAP_POLICY_CHANGED")
+
     ensure(set(policy) == {"schemaVersion", "enabled", "machineId", "uid", "gid", "nodeSha256", "verifierSha256"} and
            type(policy["schemaVersion"]) is int and policy["schemaVersion"] == 1 and policy["enabled"] is True and
            scalar(re.compile(r"[0-9a-f]{32}"), policy["machineId"]) and
@@ -578,7 +601,8 @@ def install(location):
                 return False
         return install_with_maintenance(ROOT, copied / archive_name,
                                         (source, proof.get("archiveLength"), proof.get("archiveSha256")),
-                                        qualify, account.pw_gid)
+                                        qualify, account.pw_gid,
+                                        require_legacy_writer=require_legacy_writer)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("install-browser-only-vm2-off.py")
@@ -294,6 +296,191 @@ class InstallerTests(unittest.TestCase):
                 with self.assertRaisesRegex(installer.Refused, "MISSING_RUNTIME"):
                     installer.extract_qualified_archive(archive, stage, SOURCE, archive_tuple(archive))
                 self.assertFalse((base / "current").exists())
+
+class BoundaryTests(unittest.TestCase):
+    source = "a" * 40
+    machine = "b" * 32
+    fixture_uid = 994
+    fixture_gid = os.getegid()
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "releases").mkdir()
+        (self.root / "quarantine").mkdir(mode=0o700)
+        self.lock = self.root / "maintenance.lock"
+        self.lock.touch()
+        self.lock.chmod(0o440)
+        self.archive_name = "mcp-vm2-browser-only-off-" + self.source + ".tar.gz"
+        self.location = self.root / self.archive_name
+        self.policy = {
+            "schemaVersion": 1, "enabled": True, "machineId": self.machine,
+            "uid": self.fixture_uid, "gid": self.fixture_gid,
+            "nodeSha256": "c" * 64, "verifierSha256": "d" * 64,
+        }
+        self.prepare = lambda: None
+        self.proof_status = "verified-off-artifact-only"
+        self.qualify = lambda: None
+        self.reads = 0
+        self.owner_uid = os.geteuid()
+        for obj, name, value in [
+            (installer, "ROOT", self.root),
+            (installer, "MAINTENANCE_UID", self.owner_uid),
+            (installer, "prove_unit_inactive", lambda: None),
+            (installer, "read_policy", self.read_policy),
+            (installer, "protect_path", self.protect_path),
+            (installer, "fixed_file", self.fixed_file),
+            (installer, "copy_hash", self.copy_hash),
+            (installer, "bounded_child", self.child),
+            (installer, "quarantine_input", self.ingest),
+            (installer.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=self.fixture_uid,
+                                                            pw_gid=self.fixture_gid, pw_shell="/sbin/nologin")),
+        ]:
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.original_path = installer.Path
+        def fixture_path(path):
+            if path == "/etc/machine-id":
+                path = self.root / "machine-id"
+            return self.original_path(path)
+        p = mock.patch.object(installer, "Path", fixture_path)
+        p.start()
+        self.addCleanup(p.stop)
+        (self.root / "machine-id").write_text(self.machine + "\n")
+        # Keep installer's actual filesystem ownership checks intact. Elevation
+        # belongs to the real CLI; only its precondition is simulated here.
+        old_ensure = installer.ensure
+        p = mock.patch.object(installer, "ensure", lambda cond, code:
+                              old_ensure(cond or code == "VM2_OFF_PRIVILEGED_BOOTSTRAP_REQUIRED", code))
+        p.start()
+        self.addCleanup(p.stop)
+        self.make_archive()
+
+    def read_policy(self, path):
+        if path == installer.HOST_POLICY:
+            self.reads += 1
+            if self.reads > 1:
+                with self.lock.open("rb") as fd:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(fd.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return self.policy.copy()
+        if path == installer.SLOT_POLICY:
+            return {"slotId": "auxiliary", "uid": self.fixture_uid, "ownerScope": "fixture"}
+        if path == installer.ARTIFACT_POLICY:
+            return {"sourceCommit": self.source}
+        self.fail("Unexpected policy read")
+
+    def protect_path(self, path, file=False):
+        if path == installer.NODE or path == installer.VERIFIER:
+            return None
+        return path.stat()
+
+    plain_open = staticmethod(installer.fixed_file)
+    plain_hash = staticmethod(installer.copy_hash)
+
+    def fixed_file(self, path, directory_fd=None):
+        if path == installer.NODE:
+            f = io.BytesIO()
+            f.fixture_digest = "c" * 64
+            return f
+        if path == installer.VERIFIER:
+            f = io.BytesIO()
+            f.fixture_digest = "d" * 64
+            return f
+        return self.plain_open(path, directory_fd)
+
+    def copy_hash(self, source, maximum, dest=None):
+        if hasattr(source, "fixture_digest"):
+            return 1, source.fixture_digest
+        return self.plain_hash(source, maximum, dest)
+
+    def make_archive(self):
+        files = {entry: b"fixture\n" for entry in installer.REQUIRED}
+        manifest = {"schemaVersion": 4, "kind": "browser-only-worker-ci-fixture", "sourceCommit": self.source,
+                    "vm2Runtime": "off-only-no-authority",
+                    "files": {path: hashlib.sha256(data).hexdigest() for path, data in files.items()}}
+        files[installer.INVENTORY] = json.dumps(manifest).encode()
+        with gzip.open(self.location, "wb") as compressed, tarfile.open(fileobj=compressed, mode="w|") as stream:
+            for path, data in sorted(files.items()):
+                member = tarfile.TarInfo(path)
+                member.size = len(data)
+                stream.addfile(member, io.BytesIO(data))
+
+    def ingest(self, location, copied, name):
+        (copied / name).write_bytes(location.read_bytes())
+
+    def child(self, argv, duration, *scope):
+        if argv[1] == installer.VERIFIER and argv[2] == "verify":
+            self.prepare()
+            data = self.location.read_bytes()
+            return json.dumps({"status": self.proof_status, "schemaVersion": 1,
+                               "kind": "mcp-vm2-browser-only-off", "target": "auxiliary",
+                               "runtime": "browser-only-node-linux-x64", "activation": "off",
+                               "sourceCommit": self.source, "archiveName": self.archive_name,
+                               "archiveLength": len(data), "archiveSha256": hashlib.sha256(data).hexdigest()}).encode()
+        self.assertEqual(argv[2], "--check-installed-slot-off")
+        self.qualify()
+        return b"VM2_BROWSER_ONLY_VERIFIED_OFF\n"
+
+    def test_default_plain_policy_preserves_canonical_install(self):
+        version = installer.install(self.location)
+        self.assertEqual(os.readlink(self.root / "current"), "releases/" + version)
+
+    def test_preconfigured_coordinated_mode_does_not_verify_or_stage(self):
+        self.policy["writerMode"] = "coordinated"
+        self.prepare = lambda: self.fail("must refuse before verifier")
+        with self.assertRaisesRegex(installer.Refused, "VM2_OFF_COORDINATED_WRITER_REQUIRED"):
+            installer.install(self.location)
+        self.assertFalse((self.root / "current").is_symlink())
+
+    def test_change_during_verification_is_seen_under_lock_before_stage(self):
+        self.prepare = lambda: self.policy.update(writerMode="coordinated")
+        self.qualify = lambda: self.fail("must refuse before staging")
+        with self.assertRaisesRegex(installer.Refused, "VM2_OFF_COORDINATED_WRITER_REQUIRED"):
+            installer.install(self.location)
+        self.assertFalse((self.root / "current").is_symlink())
+
+    def test_configured_during_slot_probe_does_not_swap_or_report_success(self):
+        self.qualify = lambda: self.policy.update(writerMode="coordinated")
+        with self.assertRaisesRegex(installer.Refused, "VM2_OFF_COORDINATED_WRITER_REQUIRED"):
+            installer.install(self.location)
+        self.assertFalse((self.root / "current").is_symlink())
+
+    def test_invalid_and_unknown_mode_fail_closed(self):
+        for mode in (None, False, "", "legacy", "COORDINATED", {}):
+            with self.subTest(mode=mode):
+                self.reads = 0
+                self.policy["writerMode"] = mode
+                with self.assertRaisesRegex(installer.Refused, "VM2_OFF_BOOTSTRAP_POLICY"):
+                    installer.install(self.location)
+        self.assertFalse((self.root / "current").is_symlink())
+
+    def test_missing_attestation_does_not_reach_lock_or_stage(self):
+        self.proof_status = "unverified"
+        self.qualify = lambda: self.fail("must not qualify")
+        with self.assertRaisesRegex(installer.Refused, "VM2_OFF_ATTESTATION_REQUIRED"):
+            installer.install(self.location)
+        self.assertEqual(self.reads, 1)
+        self.assertFalse((self.root / "current").is_symlink())
+
+    def test_same_candidate_does_not_report_success_after_mode_change(self):
+        version = installer.install(self.location)
+        inode = (self.root / "current").lstat().st_ino
+        self.reads = 0
+        self.qualify = lambda: self.policy.update(writerMode="coordinated")
+        with self.assertRaisesRegex(installer.Refused, "VM2_OFF_COORDINATED_WRITER_REQUIRED"):
+            installer.install(self.location)
+        self.assertEqual((self.root / "current").lstat().st_ino, inode)
+        self.assertEqual(os.readlink(self.root / "current"), "releases/" + version)
+
+    def test_other_bootstrap_policy_change_refuses_legacy_swap(self):
+        self.qualify = lambda: self.policy.update(enabled=False)
+        with self.assertRaisesRegex(installer.Refused, "VM2_OFF_BOOTSTRAP_POLICY_CHANGED"):
+            installer.install(self.location)
+        self.assertFalse((self.root / "current").is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()
