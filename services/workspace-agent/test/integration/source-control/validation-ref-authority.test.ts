@@ -9,6 +9,9 @@ import type { OracleApprovalFileIO } from "@vs-code-gpt/shared";
 import { LocalAgent } from "../../../src/local-agent.js";
 import { createFixture, makeWorkspacePolicy, writePolicy, type Fixture } from "../../support/helpers.js";
 
+// The production host and file ownership/mode controls require Linux.
+const oracleIt = process.platform === "linux" ? it : it.skip;
+
 const actor = "usr_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const context = { ownerScope: "user:" + actor };
 const input = {
@@ -113,7 +116,7 @@ async function setup() {
   return { state, db, open, provision, authority, claim, status, agent };
 }
 
-for (const remove of [false, true]) it("runs real LocalAgent with synthetic approval, revoke=" + remove, async () => {
+for (const remove of [false, true]) oracleIt("runs real LocalAgent with synthetic approval, revoke=" + remove, async () => {
   const s = await setup();
   const agent = await s.agent();
   const confirm = await agent.githubCreateValidationBranch(input, context);
@@ -127,7 +130,7 @@ for (const remove of [false, true]) it("runs real LocalAgent with synthetic appr
   assert.equal(s.state.posts, remove ? 0 : 1);
 });
 
-it("one dispatch across connections, readback only after restart", async () => {
+oracleIt("one dispatch across connections, readback only after restart", async () => {
   const s = await setup();
   const second = s.open();
   const grants = await Promise.all([s.claim(), s.claim(second)]);
@@ -146,7 +149,7 @@ for (const [name, override] of Object.entries({
   repo: { repositoryId: 41 }, main: { ref: "refs/heads/main" }, tree: { treeSha: "d".repeat(40) },
   parent: { baseSha: "e".repeat(40) }, commit: { commitSha: "f".repeat(40) }, revoked: { decision: "revoked" },
   expired: { expiresAtMs: 1 }, future: { issuedAtMs: Date.now() + 30_000 }, extra: { unrelated: true },
-})) it("denies a matching ledger row for invalid " + name, async () => {
+})) oracleIt("denies a matching ledger row for invalid " + name, async () => {
   const s = await setup();
   Object.assign(s.state.approval, override);
   s.db.exec("DELETE FROM validation_ref_approvals");
@@ -155,7 +158,7 @@ for (const [name, override] of Object.entries({
   assert.equal(s.status(), "approved");
 });
 
-it("rejects missing, untrusted or writable approval files", async () => {
+oracleIt("rejects missing, untrusted or writable approval files", async () => {
   const s = await setup();
   s.state.removed = true;
   await assert.rejects(s.claim());
@@ -166,7 +169,7 @@ it("rejects missing, untrusted or writable approval files", async () => {
   assert.equal(s.status(), "approved");
 });
 
-it("does not create a lost admission or consume a substituted binding", async () => {
+oracleIt("does not create a lost admission or consume a substituted binding", async () => {
   const s = await setup();
   await assert.rejects(s.authority().claim(input.operationId, { ownerScope: "user:other" }, input));
   s.db.exec("UPDATE validation_ref_approvals SET binding='other'");
@@ -177,7 +180,7 @@ it("does not create a lost admission or consume a substituted binding", async ()
   assert.equal(s.status(), undefined);
 });
 
-it("refuses non-durable transactions", async () => {
+oracleIt("refuses non-durable transactions", async () => {
   const s = await setup();
   const authority = s.authority();
   const claim = () => authority.claim(input.operationId, context, input, async () => {});
@@ -188,7 +191,7 @@ it("refuses non-durable transactions", async () => {
   assert.equal(s.status(), "approved");
 });
 
-for (const mode of ["remove", "revision", "ledger"]) it("denies final recheck after " + mode, async () => {
+for (const mode of ["remove", "revision", "ledger"]) oracleIt("denies final recheck after " + mode, async () => {
   const s = await setup();
   const grant = await s.claim();
   if (mode === "remove") s.state.removed = true;
@@ -197,14 +200,14 @@ for (const mode of ["remove", "revision", "ledger"]) it("denies final recheck af
   assert.equal(await grant.stillApproved(), false);
 });
 
-it("denies removal during the final protected read", async () => {
+oracleIt("denies removal during the final protected read", async () => {
   const s = await setup();
   const grant = await s.claim();
   s.state.removeDuringRead = true;
   assert.equal(await grant.stillApproved(), false);
 });
 
-it("rejects a detached database even if its open handle can still read", async () => {
+oracleIt("rejects a detached database even if its open handle can still read", async () => {
   const s = await setup();
   const grant = await s.claim();
   const path = s.db.location()!;
@@ -212,14 +215,14 @@ it("rejects a detached database even if its open handle can still read", async (
   assert.equal(await grant.stillApproved(), false);
 });
 
-it("denies missing consumption storage instead of silently initializing it", async () => {
+oracleIt("denies missing consumption storage instead of silently initializing it", async () => {
   const s = await setup();
   s.db.exec("DROP TABLE validation_ref_approvals");
   await assert.rejects(s.claim());
   assert.equal(s.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table'").get()?.n, 0);
 });
 
-it("does not consume approval on missing remote object", async () => {
+oracleIt("does not consume approval on missing remote object", async () => {
   const s = await setup();
   s.state.missingCommit = true;
   const agent = await s.agent();
@@ -239,7 +242,7 @@ it("does not consume approval on missing remote object", async () => {
   assert.equal(s.state.posts, 1);
 });
 
-it("observes a matching pending operation after restart without another POST", async () => {
+oracleIt("observes a matching pending operation after restart without another POST", async () => {
   const s = await setup();
   s.state.ambiguous = true;
   const agent = await s.agent();
@@ -262,7 +265,7 @@ async function confirmed(agent: LocalAgent) {
 }
 
 for (const phase of ["reserved", "executing", "reconciliation_required"]) {
-  it("resumes " + phase + " only before SQLite consumption, with a fresh confirmation", async () => {
+  oracleIt("resumes " + phase + " only before SQLite consumption, with a fresh confirmation", async () => {
     const s = await setup();
     const agent = await s.agent();
     const request = await confirmed(agent);
@@ -293,7 +296,7 @@ for (const phase of ["reserved", "executing", "reconciliation_required"]) {
   });
 }
 
-it("does not resume against a replacement revision with the same operation and target", async () => {
+oracleIt("does not resume against a replacement revision with the same operation and target", async () => {
   const s = await setup();
   const agent = await s.agent();
   const request = await confirmed(agent);
@@ -308,7 +311,7 @@ it("does not resume against a replacement revision with the same operation and t
   assert.equal(s.state.posts, 0);
 });
 
-it("allows only one POST when the old executor wakes up after recovery on another connection", async () => {
+oracleIt("allows only one POST when the old executor wakes up after recovery on another connection", async () => {
   const s = await setup();
   const first = await s.agent();
   const second = await s.agent(s.open());
@@ -339,7 +342,7 @@ it("allows only one POST when the old executor wakes up after recovery on anothe
   assert.equal((await first.githubCreateValidationBranch(input, context)).status, "created");
 });
 
-it("denies enrollment revocation during preflight and after consumption", async () => {
+oracleIt("denies enrollment revocation during preflight and after consumption", async () => {
   const s = await setup();
   await assert.rejects(s.authority().claim(input.operationId, context, input, async () => {
     s.state.enrolled = false;
