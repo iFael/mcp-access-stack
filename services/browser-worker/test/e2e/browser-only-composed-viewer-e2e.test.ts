@@ -432,6 +432,43 @@ const NATIVE_CHILD_CLEANUP_STEPS = new Set([
   ...NATIVE_RETIREMENT_STEPS, "drain-exact-page", "worker-listener", "fixture-https", "browser-shutdown", "fixture-files",
 ]);
 const NATIVE_CHILD_CLEANUP_CODES = new Set(["deadline", "assertion", "failed"]);
+const NATIVE_RETIREMENT_PROGRESS_PREFIX = "[vm2-native-child-retirement] ";
+const NATIVE_RETIREMENT_PROGRESS_STEPS = ["deny-readback", "native-tab-remove", "playwright-page-close",
+  "native-tab-absence", "dnr-clear-readback"] as const;
+
+function observeNativeRetirementWire() {
+  let operationId: string | undefined;
+  let gatewayCancel = false;
+  let ipcSend: "not-seen" | "send-entered" | "callback-ok" | "callback-error" = "not-seen";
+  let childCancelReceived = false;
+  let runtimeCloseEntered = false;
+  let nativeStage = -1;
+  return {
+    arm(id: string | undefined) { operationId = id; },
+    gatewayCancel(id: string) {
+      if (!operationId || operationId !== id || gatewayCancel) return false;
+      gatewayCancel = true;
+      return true;
+    },
+    recordSend() { ipcSend = "send-entered"; },
+    recordCallback(error: boolean) { ipcSend = error ? "callback-error" : "callback-ok"; },
+    readChildLine(line: string) {
+      if (!operationId || !line.startsWith(NATIVE_RETIREMENT_PROGRESS_PREFIX) || line.length > 120) return;
+      try {
+        const note: unknown = JSON.parse(line.slice(NATIVE_RETIREMENT_PROGRESS_PREFIX.length));
+        if (!note || typeof note !== "object" || Array.isArray(note) || Object.keys(note).length !== 1) return;
+        const { step } = note as Record<string, unknown>;
+        if (step === "child-cancel-received") childCancelReceived = true;
+        else if (step === "runtime-close-entered") runtimeCloseEntered = true;
+        else nativeStage = Math.max(nativeStage, NATIVE_RETIREMENT_PROGRESS_STEPS.findIndex(name => name === step));
+      } catch { /* Diagnostics never change control flow. */ }
+    },
+    snapshot() {
+      return { armed: operationId !== undefined, gatewayCancel, ipcSend, childCancelReceived, runtimeCloseEntered,
+        nativeStep: NATIVE_RETIREMENT_PROGRESS_STEPS[nativeStage] ?? "not-seen" };
+    },
+  };
+}
 
 class NativeProductRetirementError extends Error {
   constructor(readonly code: string) { super(code); }
@@ -529,6 +566,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
   let chrome: Browser | undefined;
   let child: ReturnType<typeof fork> | undefined;
   let stopObservingRetirement: (() => void) | undefined;
+  const retirementWire = observeNativeRetirementWire();
   const childCleanupNotes = new Map<string, Readonly<{ step: string; code: string }>>();
   let bridge: Awaited<ReturnType<typeof openInheritedBWireFixture>> | undefined;
   let stopServer = async () => {};
@@ -593,6 +631,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         const pending = lines.pop() ?? "";
         cleanupNoteTail = pending.length <= 200 ? pending : "oversize-cleanup-line";
         for (const line of lines) {
+          retirementWire.readChildLine(line);
           const note = readNativeChildCleanupNote(line);
           if (note) childCleanupNotes.set(note.step + ":" + note.code, note);
         }
@@ -663,7 +702,10 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
           return value;
         };
         const operationId = field("operation_id");
-        if (revoke) physicalRetirement.beginRevocation();
+        if (revoke) {
+          retirementWire.arm(accepted?.command.operationId);
+          physicalRetirement.beginRevocation();
+        }
         const confirmation = await postSetup({
           action: revoke ? "confirm_sites_revoke" : "confirm_sites",
           operation_id: operationId, confirmation_digest: field("confirmation_digest"), owner_password: password,
@@ -730,7 +772,22 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
           },
           cancel(operationId) {
             if (accepted?.command.operationId === operationId) accepted = undefined;
-            cancelBrowserOnlySiteOnChild(worker, operationId);
+            // Wrap only the first matching real cancellation. The shared
+            // helper keeps the same IPC packet, callback, and return value.
+            const link: Parameters<typeof cancelBrowserOnlySiteOnChild>[0] = retirementWire.gatewayCancel(operationId) ? {
+              get connected() { return worker.connected; },
+              on: (event, listener) => worker.on(event, listener),
+              off: (event, listener) => worker.off(event, listener),
+              send(message, callback) {
+                retirementWire.recordSend();
+                if (!callback) return worker.send(message);
+                return worker.send(message, error => {
+                  retirementWire.recordCallback(!!error);
+                  callback(error);
+                });
+              },
+            } : worker;
+            cancelBrowserOnlySiteOnChild(link, operationId);
           },
           authorizeFrame: (_grant, opened) => opened.command === accepted?.command && matches(opened.command),
           authorizeDesktop: (_request, opened) => opened.command === accepted?.command && matches(opened.command),
@@ -1143,6 +1200,9 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     }
   } catch (error) {
     if (!openFromChat) throw error;
+    if (error instanceof NativeProductRetirementError) {
+      process.stderr.write("[vm2-native-retirement-wire] " + JSON.stringify(retirementWire.snapshot()) + "\n");
+    }
     const detail = error instanceof ComposedDesktopProofError
       ? { operation: error.operation, code: error.code }
       : error instanceof NativeProductRetirementError ? { operation: "exact native Page retirement", code: error.code }

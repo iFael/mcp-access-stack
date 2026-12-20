@@ -276,6 +276,23 @@ box.addEventListener("input", () => { if (box.value === "x") mark.style.backgrou
     let drainOpenedPage;
     let drainOpenedPageStep;
     let desktopTarget;
+    let pinnedOperationId;
+    const observedRetirement = new Set();
+    const traceRetirement = step => {
+      if (start.desktopProbe !== true || lifetime.signal.aborted || observedRetirement.has(step)) return;
+      observedRetirement.add(step);
+      try {
+        process.stderr.write("[vm2-native-child-retirement] " + JSON.stringify({ step }) + "\n", () => {});
+      } catch { /* Diagnostics cannot interfere with the real operation. */ }
+    };
+    const observeCancellation = message => {
+      // Observe the existing correlated IPC packet only after normal receiver
+      // dispatch. Never drive the cancellation or use this as authority.
+      if (pinnedOperationId && message?.type === "mcp:browser-only-site-open:cancel" &&
+          Object.keys(message).length === 2 && message.operationId === pinnedOperationId) {
+        traceRetirement("child-cancel-received");
+      }
+    };
     const inherited = createBrowserOnlyInheritedWorkerData(config, runtime, scope, lifetime.signal, {
       driver, group: localGroup, viewProfileId: "fixture-linux-b",
       ...(start.desktopProbe === true ? {
@@ -289,11 +306,15 @@ box.addEventListener("input", () => { if (box.value === "x") mark.style.backgrou
         },
       } : {}),
       isCurrent(c) {
-        return !!lease && c.siteId === dnrSite.siteId && c.policyRevision === 1 && c.ownerUserId === scope.ownerScope &&
+        const current = !!lease && c.siteId === dnrSite.siteId && c.policyRevision === 1 && c.ownerUserId === scope.ownerScope &&
           c.sessionId === scope.sessionId && c.taskId === scope.taskId && c.registrationId === lease.registrationId &&
           c.runtimeId === lease.runtimeId && c.browserEpoch === lease.browserEpoch && c.attemptId === lease.attemptId &&
           c.slotRevision === lease.slotRevision && c.connectionGeneration === lease.connectionGeneration &&
           c.leaseExpiresAtMs === lease.leaseExpiresAtMs && !lifetime.signal.aborted;
+        // The existing decision is unchanged. Retain only its first exact
+        // operation privately to correlate observational receive evidence.
+        if (start.desktopProbe === true && current) pinnedOperationId ??= c.operationId;
+        return current;
       },
       async open(policy, signal, current) {
         assert.equal(policy.siteId, dnrSite.siteId);
@@ -311,6 +332,11 @@ box.addEventListener("input", () => { if (box.value === "x") mark.style.backgrou
         let failedStep;
         let nativeClosed = false;
         let rulesCleared = false;
+        let runtimeCloseObserved = false;
+        const enterNativeStep = step => {
+          cleanupStep = step;
+          if (runtimeCloseObserved) traceRetirement(step);
+        };
         const done = () => cleanup ??= (async () => {
           if (desktopTarget?.page === page) desktopTarget = undefined;
           driver.disablePrivateOrigin(dnrOrigin);
@@ -322,18 +348,25 @@ box.addEventListener("input", () => { if (box.value === "x") mark.style.backgrou
           };
           try {
             cleanupStep = "deny-readback";
-            if (installed && !page.isClosed()) await update([2, 3, 4], [], [block]);
+            if (installed && !page.isClosed()) {
+              enterNativeStep("deny-readback");
+              await update([2, 3, 4], [], [block]);
+            }
           } catch (error) { record(error); }
           try {
             cleanupStep = "playwright-page-close";
             if (!page.isClosed()) {
               if (native) {
-                nativeClosed = await closeNative(control, page, native, step => { cleanupStep = step; });
-              } else await within("close unbound new Page", page.close());
+                nativeClosed = await closeNative(control, page, native, enterNativeStep);
+              } else {
+                enterNativeStep("playwright-page-close");
+                await within("close unbound new Page", page.close());
+              }
             }
             pages.delete(remoteId);
             cleanupStep = "dnr-clear-readback";
             if (installed && page.isClosed()) {
+              enterNativeStep("dnr-clear-readback");
               await update([1, 2, 3, 4], [], []);
               rulesCleared = true;
             }
@@ -343,10 +376,10 @@ box.addEventListener("input", () => { if (box.value === "x") mark.style.backgrou
         // Only the product's returned close callback can acknowledge retirement.
         // Opening cancellation, manual close and process cleanup share done()
         // but may not originate this evidence.
-        let runtimeCloseObserved = false;
         const closeByRuntime = () => {
           if (runtimeCloseObserved) return done();
           runtimeCloseObserved = true;
+          traceRetirement("runtime-close-entered");
           const startedHere = !cleanup && installed && !!native && !page.isClosed() &&
             !lifetime.signal.aborted && process.connected;
           const retirement = done();
@@ -445,12 +478,14 @@ box.addEventListener("input", () => { if (box.value === "x") mark.style.backgrou
       assert.ok(Date.now() < message.lease.leaseExpiresAtMs);
       lease = Object.freeze(message.lease);
       process.on("message", closeFixtureTab);
+      if (start.desktopProbe === true) process.on("message", observeCancellation);
       process.send({ type: "fixture:site-open:bound" });
       if (!lifetime.signal.aborted) await once(lifetime.signal, "abort");
     } catch (error) {
       siteFailure = error;
       throw error;
     } finally {
+      process.off("message", observeCancellation);
       process.off("message", closeFixtureTab);
       const errors = [];
       try {
