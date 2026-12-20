@@ -462,6 +462,7 @@ describe("explicit VM2 browser_open catalog and execution boundary", () => {
     try {
       await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
       const [tool] = (await client.listTools()).tools;
+      if (!tool) throw new Error("Expected browser_open in the actual tools/list response");
       expect(tool.name).toBe("browser_open");
       expect(tool.inputSchema.type).toBe("object");
       const branches = (tool.inputSchema.anyOf ?? []) as Array<{
@@ -469,7 +470,10 @@ describe("explicit VM2 browser_open catalog and execution boundary", () => {
         required?: string[];
         additionalProperties?: boolean;
       }>;
-      const explicit = branches.find((branch) => branch.properties?.browserMode.const === "browser-only");
+      const explicit = branches.find((branch) => {
+        const mode = branch.properties?.browserMode;
+        return mode !== undefined && mode.const === "browser-only";
+      });
       expect(Object.keys(explicit?.properties ?? {}).sort()).toEqual(["browserMode", "operationId", "siteId"]);
       expect([...(explicit?.required ?? [])].sort()).toEqual(["browserMode", "operationId", "siteId"]);
       expect(explicit?.additionalProperties).toBe(false);

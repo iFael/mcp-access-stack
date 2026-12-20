@@ -546,14 +546,19 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
           if (!value) throw new Error("Expected setup decision field " + name);
           return value;
         };
+        const operationId = field("operation_id");
         const confirmation = await postSetup({
           action: revoke ? "confirm_sites_revoke" : "confirm_sites",
-          operation_id: field("operation_id"), confirmation_digest: field("confirmation_digest"), owner_password: password,
+          operation_id: operationId, confirmation_digest: field("confirmation_digest"), owner_password: password,
         });
         expect(confirmation.status).toBe(303);
         const observed = confirmation.headers.get("location");
-        if (!observed || !observed.startsWith(setupPath + "?")) throw new Error("Expected exact site-decision readback");
-        const readback = await setup.handle(new Request(origin + observed, { headers: { cookie: setupCookie } }));
+        const expected = setupPath + "?" + new URLSearchParams({ action: "sites", operation_id: operationId });
+        if (observed !== expected) throw new Error("Expected exact site-decision readback");
+        // Models the browser following a relative 303 from the same-origin setup form.
+        const readback = await setup.handle(new Request(origin + observed, {
+          headers: { "sec-fetch-site": "same-origin", cookie: setupCookie },
+        }));
         expect(readback.status).toBe(200);
         expect(await readback.text()).toContain(revoke ? "Autorização de navegação revogada" : "Autorização de navegação registrada");
       };
