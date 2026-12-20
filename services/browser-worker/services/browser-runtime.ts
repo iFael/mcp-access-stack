@@ -828,25 +828,52 @@ export class BrowserRuntime implements BrowserExecutor {
         const created = await open(policy, lifetime, stillAuthorized);
         if (!created) return null;
         const remote = created.remote;
+        const reservedRemoteId = remote.id ? remoteTabIdFor("direct", remote) : undefined;
         let tabId: string | undefined;
         let cleanup: Promise<void> | undefined;
         let newPage = false;
         const retire = () => cleanup ??= (async () => {
-          if (tabId && this.#browserOnlyOpenedTab === tabId) this.#browserOnlyOpenedTab = undefined;
-          if (tabId) {
-            this.tabsRegistry.remove(tabId);
-            this.bindings.delete(tabId);
-            this.unifiedTabs.delete(tabId);
-            this.taskRegistry.detachTab(tabId);
-            this.interactionContext.discardReferences(tabId);
+          try {
+            if (tabId && this.#browserOnlyOpenedTab === tabId) this.#browserOnlyOpenedTab = undefined;
+            if (tabId) {
+              const registered = this.tabsRegistry.assertMcpOwned(tabId);
+              const ownerTask = this.taskRegistry.snapshot().find(task => task.taskId === scope.taskId);
+              const attachedTask = this.taskRegistry.taskIdForTab(tabId);
+              const bound = this.bindings.get(tabId);
+              if (!newPage || !reservedRemoteId || registered.lifecycle !== "task-scoped" ||
+                  !registered.protected || !registered.sticky || registered.taskId !== scope.taskId ||
+                  registered.purpose !== claim.siteId || ownerTask?.ownerScopeHash !== hashOwnerScope(scope.ownerScope) ||
+                  (attachedTask !== undefined && attachedTask !== scope.taskId) ||
+                  (promoted && (!bound || attachedTask !== scope.taskId || !ownerTask?.tabIds.includes(tabId))) ||
+                  (bound && (bound.tabId !== tabId || bound.driver !== "direct" ||
+                    bound.remoteTabId !== reservedRemoteId || bound.sessionId !== scope.sessionId))) {
+                throw new AppError("TAB_NOT_OWNED", "The dedicated site tab no longer matches its reservation.");
+              }
+              // This is internal revocation of this operation's own protected
+              // tab, not the public close path (which must refuse it).
+              this.tabsRegistry.discard(tabId);
+              this.bindings.delete(tabId);
+              this.unifiedTabs.delete(tabId);
+              this.taskRegistry.detachTab(tabId);
+              this.interactionContext.discardReferences(tabId);
+            }
+          } catch (error) {
+            this.telemetry?.record({ event: "browser_only_site_retirement", status: "error",
+              reason: "LOCAL_RETIREMENT_FAILED", failureLayer: "browser_context" });
+            throw error;
+          } finally {
+            try { if (newPage) await created.close(); }
+            catch (error) {
+              this.telemetry?.record({ event: "browser_only_site_retirement", status: "error",
+                reason: "NATIVE_CLOSE_FAILED", failureLayer: "browser_context" });
+              throw error;
+            } finally { if (tabId && !this.shutdownRequested) await this.checkpoint(); }
           }
-          try { if (newPage) await created.close(); }
-          finally { if (tabId && !this.shutdownRequested) await this.checkpoint(); }
         })();
         let promoted = false;
         try {
-          if (!remote.id) return null;
-          const remoteId = remoteTabIdFor("direct", remote);
+          if (!reservedRemoteId) return null;
+          const remoteId = reservedRemoteId;
           if ([...this.bindings.values()].some(candidate => candidate.remoteTabId === remoteId)) return null;
           newPage = true;
           const membership = this.readBrowserOnlyGroupMember(remoteId);

@@ -191,6 +191,59 @@ describe("BrowserRuntime passive VM2 tabs", () => {
     }
   });
 
+  it("retires only the exact protected B tab when its admitted operation is cancelled", async () => {
+    const origin = "https://dev-private.example.test";
+    const transport = new AbortController();
+    const group = new AbortController();
+    const newMember = new AbortController();
+    const originalMember = new AbortController();
+    const document = new AbortController();
+    const remote: BrowserDriverTab = {
+      id: "exact-new-B-page", index: 5, current: true, title: "Synthetic report",
+      url: origin + "/app", crashed: false,
+    };
+    const f = await prepare({
+      frameCapture: async () => null,
+      nativeGroup: {
+        ended: group.signal,
+        member: id => id === "direct:page:exact-new-B-page" ? newMember.signal :
+          id === "fixture-page-0" ? originalMember.signal : null,
+      },
+      siteOrigins: [origin],
+    });
+    f.frameReader?.mockReturnValue({ ended: document.signal, isCurrent: () => !document.signal.aborted, read: async () => null });
+    const retireExact = jest.fn(async () => {});
+    try {
+      const now = Date.now();
+      const opened = await f.runtime.openBrowserOnlyConfiguredSite({
+        ownerUserId: f.binding.ownerScope, sessionId: f.binding.sessionId, taskId: f.binding.taskId,
+        operationId: crypto.randomUUID(), siteId: "private-site", registrationId: "fixture-registration",
+        policyRevision: 1, runtimeId: "rt_" + crypto.randomUUID(), browserEpoch: crypto.randomUUID(),
+        connectionGeneration: 1, attemptId: "bca_" + crypto.randomUUID(), slotRevision: 2,
+        expiresAtMs: now + 5_000, leaseExpiresAtMs: now + 20_000,
+      }, transport.signal, async () => ({ remote, close: retireExact }));
+      if (!opened) throw new Error("Expected the exact authorized B opening before cancellation");
+      expect(opened.result.tab).toMatchObject({ protected: true, sticky: true, ownership: "mcp" });
+      expect(f.runtime.readPassiveBrowserOnlyTabRefs(f.context)).toEqual(expect.arrayContaining([tabId, opened.result.tab.tabId]));
+      await expect(f.runtime.closeTab({ tabId: opened.result.tab.tabId })).rejects.toMatchObject({ code: "TAB_PROTECTED" });
+      expect(retireExact).not.toHaveBeenCalled();
+
+      transport.abort();
+      expect(opened.selection.ended.aborted).toBe(true);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(retireExact).toHaveBeenCalledTimes(1);
+      expect(f.runtime.readPassiveBrowserOnlyTabRefs(f.context)).toEqual([tabId]);
+      expect(f.runtime.readBrowserOnlyOpenedSitePage()).toBeNull();
+      newMember.abort();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(retireExact).toHaveBeenCalledTimes(1);
+      expect(f.frameConnect).not.toHaveBeenCalled();
+    } finally {
+      transport.abort();
+      await f.runtime.shutdown();
+    }
+  });
+
   it("reads only native refs of the exact already registered owner/profile/task with no driver, recovery or checkpoint", async () => {
     const fixture = await prepare();
     const { runtime, store, fake, context, binding } = fixture;
