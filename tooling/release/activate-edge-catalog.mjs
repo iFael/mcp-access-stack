@@ -2,6 +2,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { compareWorkerVersions } from "./compare-cloudflare-worker-versions.mjs";
+import { readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
 
 const REVISION = /^[a-f0-9]{64}$/u;
 const TOOL = /^[a-z][a-z0-9_]{0,63}$/u;
@@ -72,6 +73,7 @@ export function parseInput(env, mode) {
       env.GITHUB_RUN_ATTEMPT !== "1" ||
       typeof env.CLOUDFLARE_API_TOKEN !== "string" ||
       env.CLOUDFLARE_API_TOKEN.length < 12) deny("INPUT_INVALID");
+  if (mode === "deploy" && (!UUID.test(env.EDGE_CATALOG_STAGE_OPERATION_ID ?? "") || env.EDGE_CATALOG_STAGE_OPERATION_ID === env.EDGE_CATALOG_OPERATION_ID)) deny("STAGE_OPERATION_INVALID");
   if (mode === "prepare" &&
       (!UUID.test(env.NEW_DEPLOYMENT_ID ?? "") ||
        typeof env.MCP_CONTRACT_PREPARE_TOKEN !== "string" ||
@@ -84,6 +86,7 @@ export function parseInput(env, mode) {
     activeVersion: env.EXPECTED_ACTIVE_VERSION_ID,
     targetVersion: env.STAGED_VERSION_ID,
     stageRunId: env.EDGE_CATALOG_STAGE_RUN_ID,
+    stageOperationId: env.EDGE_CATALOG_STAGE_OPERATION_ID,
     runId: env.GITHUB_RUN_ID,
     operationId: env.EDGE_CATALOG_OPERATION_ID,
     newDeployment: env.NEW_DEPLOYMENT_ID,
@@ -196,8 +199,26 @@ export async function preflight(input, {compare = compareWorkerVersions, fetchIm
   return "fresh";
 }
 
-export async function deployOnce(input, {compare = compareWorkerVersions, fetchImpl = fetch, sleep = sleepDefault, codeOnly = false} = {}) {
-  if (await preflight(input, {compare, fetchImpl, codeOnly}) === "deployed") {
+export async function deployOnce(input, {
+  compare = compareWorkerVersions, fetchImpl = fetch, sleep = sleepDefault, codeOnly = false,
+  readStageInventory = readCloudflareOperationVersions, onWriteAcknowledged = () => {},
+} = {}) {
+  if (!UUID.test(input.stageOperationId ?? "") || input.stageOperationId === input.operationId) {
+    deny("STAGE_OPERATION_INVALID");
+  }
+  const phase = await preflight(input, {compare, fetchImpl, codeOnly});
+  let observed;
+  try {
+    observed = await readStageInventory({
+      accountId: input.accountId, token: input.token,
+      operationId: input.stageOperationId, expectedVersionId: input.targetVersion,
+    }, {fetchImpl});
+  } catch { deny("STAGE_INVENTORY_UNVERIFIED"); }
+  if (observed?.count !== 1 || observed.versionId !== input.targetVersion) deny("STAGE_INVENTORY_UNVERIFIED");
+  // The bounded inventory read takes time; check the active CAS again before a write.
+  verifyProvenance(await provenance(input, compare), input,
+    phase === "deployed" ? "after" : "before", phase === "deployed" ? input.deployment : undefined);
+  if (phase === "deployed") {
     console.error("EDGE_CATALOG_ALREADY_DEPLOYED id=" + input.deployment);
     return input.deployment;
   }
@@ -232,6 +253,7 @@ export async function deployOnce(input, {compare = compareWorkerVersions, fetchI
   if (!await observeDeployment(input, receipt, compare, fetchImpl, sleep, codeOnly)) {
     deny("DEPLOYMENT_OUTCOME_UNKNOWN_VERIFY");
   }
+  onWriteAcknowledged(receipt);
   return receipt;
 }
 
@@ -337,7 +359,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
       await preflight(input, { codeOnly: CATALOG.mode === "code-only" });
       console.log("EDGE_CATALOG_PREFLIGHT_VERIFIED");
     } else if (mode === "deploy") {
-      const receipt = await deployOnce(input, { codeOnly: CATALOG.mode === "code-only" });
+      const receipt = await deployOnce(input, {codeOnly: CATALOG.mode === "code-only", onWriteAcknowledged: id => console.log("EDGE_CATALOG_DEPLOYMENT_WRITE_ACK id=" + id)});
       if (!process.env.GITHUB_OUTPUT) deny("GITHUB_OUTPUT_MISSING");
       appendFileSync(process.env.GITHUB_OUTPUT, "deployment_id=" + receipt + "\n");
       console.log("EDGE_CATALOG_DEPLOYMENT_VERIFIED id=" + receipt);

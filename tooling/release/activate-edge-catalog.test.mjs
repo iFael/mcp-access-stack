@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import {
   CATALOG, loadCatalogRollout, requireExactSource, parseInput, verifyProvenance, verifyHealth, verifyCodeOnlyHealth,
-  verifyDeploymentReceipt, verifyPrepareReceipt, preflight, deployOnce, prepareOnce,
+  verifyDeploymentReceipt, verifyPrepareReceipt, preflight, deployOnce as deployWithInventory, prepareOnce,
 } from "./activate-edge-catalog.mjs";
 
 const root = path.resolve(fileURLToPath(new URL("../../", import.meta.url)));
@@ -18,10 +18,14 @@ const ACTIVE = "7b536d5f-8afb-4da0-927e-44cf6e23b6d6";
 const TARGET = "562c6fc3-78c7-4365-9c47-cc307f8c755e";
 const RECEIPT = "7d2b9560-f0d8-4c6d-8a4f-f93cf0fc1380";
 const OP = "8f02a2a4-2f1f-45de-b127-d11253aaa0d5";
+const STAGE_OP = "ff20a2a4-2f1f-45de-b127-d11253aaa0d5";
+const deployOnce = (input, options) => deployWithInventory(input, {
+  readStageInventory: async () => ({count: 1, versionId: TARGET}), ...options,
+});
 const input = {
   accountId: "a".repeat(32), token: "t".repeat(64),
   deployment: DEPLOY, activeVersion: ACTIVE, targetVersion: TARGET,
-  stageRunId: "38490000000", runId: "38490000001", operationId: OP,
+  stageRunId: "38490000000", stageOperationId: STAGE_OP, runId: "38490000001", operationId: OP,
   newDeployment: RECEIPT, prepareToken: "p".repeat(64),
 };
 const env = {
@@ -29,6 +33,7 @@ const env = {
   EXPECTED_ACTIVE_DEPLOYMENT_ID: DEPLOY, EXPECTED_ACTIVE_VERSION_ID: ACTIVE,
   STAGED_VERSION_ID: TARGET, EDGE_CATALOG_OPERATION_ID: OP,
   EDGE_CATALOG_STAGE_RUN_ID: input.stageRunId,
+  EDGE_CATALOG_STAGE_OPERATION_ID: STAGE_OP,
   GITHUB_RUN_ID: input.runId, GITHUB_RUN_ATTEMPT: "1",
   NEW_DEPLOYMENT_ID: RECEIPT, MCP_CONTRACT_PREPARE_TOKEN: input.prepareToken,
 };
@@ -110,6 +115,12 @@ test("rollout config is strict and the source must match its target catalog", ()
   ]) assert.throws(() => requireExactSource(source), /EDGE_CATALOG_SOURCE_MISMATCH/);
   assert.equal(parseInput(env, "preflight").stageRunId, input.stageRunId);
   assert.equal(parseInput(env, "prepare").operationId, OP);
+  assert.equal(parseInput(env, "deploy").stageOperationId, STAGE_OP);
+  for (const stageOperationId of ["", OP, "invalid"]) {
+    assert.throws(() => parseInput({...env, EDGE_CATALOG_STAGE_OPERATION_ID: stageOperationId}, "deploy"),
+      /EDGE_CATALOG_STAGE_OPERATION_INVALID/u);
+  }
+  assert.equal(parseInput({...env, EDGE_CATALOG_STAGE_OPERATION_ID: ""}, "prepare").operationId, OP);
   for (const value of [
     { GITHUB_RUN_ATTEMPT: "2" }, { EDGE_CATALOG_OPERATION_ID: "invalid" },
     { STAGED_VERSION_ID: ACTIVE }, { EDGE_CATALOG_STAGE_RUN_ID: "invalid" },
@@ -191,7 +202,7 @@ test("Cloudflare and Durable Object receipts must match exact CAS", () => {
 
 test("successful deployment sends exactly ONE POST then checks GET-only after state", async () => {
   let post = 0, reads = 0;
-  const compare = async () => ++reads <= 2 ? provenance() : provenance("after");
+  const compare = async () => ++reads <= 3 ? provenance() : provenance("after");
   const fetchImpl = async (url, request) => {
     if (request.method === "GET") return response(health(post ? "deployed" : "before"));
     post++;
@@ -202,7 +213,7 @@ test("successful deployment sends exactly ONE POST then checks GET-only after st
   };
   assert.equal(await deployOnce(input,{compare,fetchImpl,sleep:async()=>{}}),RECEIPT);
   assert.equal(post,1);
-  assert.equal(reads,3);
+  assert.equal(reads,4);
 });
 
 test("timeout and non-200 POST never retry, even when CF may have committed", async () => {
@@ -222,8 +233,8 @@ test("timeout and non-200 POST never retry, even when CF may have committed", as
 
 test("an applied deployment with an unknown POST outcome is reconciled read-only, never re-posted", async () => {
   for (const failure of ["throw", "http", "receipt"]) {
-    let posts=0, reads=0;
-    const compare=async()=>++reads<=2?provenance():provenance("after");
+    let posts=0, reads=0, acks=0;
+    const compare=async()=>++reads<=3?provenance():provenance("after");
     const fetchImpl=async(_url,init)=>{
       if(init.method==="GET")return response(health(posts?"deployed":"before"));
       posts++;
@@ -231,14 +242,15 @@ test("an applied deployment with an unknown POST outcome is reconciled read-only
       if(failure==="http")return response({errors:[{code:10000}]},502);
       return response({success:true,result:{id:RECEIPT,strategy:"percentage",versions:[]}},200);
     };
-    assert.equal(await deployOnce(input,{compare,fetchImpl,sleep:async()=>{}}),RECEIPT);
+    assert.equal(await deployOnce(input,{compare,fetchImpl,sleep:async()=>{},onWriteAcknowledged:()=>acks++}),RECEIPT);
     assert.equal(posts,1);
+    assert.equal(acks,0);
   }
 });
 
 test("reconciliation never accepts the CAS-pinned previous deployment or another version", async () => {
   let posts=0, reads=0;
-  const compare=async()=>++reads<=2?provenance():{...provenance("after"),activeVersionId:ACTIVE};
+  const compare=async()=>++reads<=3?provenance():{...provenance("after"),activeVersionId:ACTIVE};
   const fetchImpl=async(_url,init)=>{
     if(init.method==="GET")return response(health(posts?"deployed":"before"));
     posts++;
@@ -251,7 +263,7 @@ test("reconciliation never accepts the CAS-pinned previous deployment or another
 
 test("an activation whose code is already live under the pinned deployment only prepares", async () => {
   const live = {...provenance("after"), activeDeploymentId: DEPLOY, activeVersionId: ACTIVE};
-  let posts = 0, prepares = 0;
+  let posts = 0, prepares = 0, acks = 0;
   const fetchImpl = async (url, request) => {
     if (request.method === "GET") return response(health(prepares ? "prepared" : "deployed"));
     if (String(url).includes("/deployments")) posts++;
@@ -259,8 +271,9 @@ test("an activation whose code is already live under the pinned deployment only 
     return response(prepared());
   };
   assert.equal(await preflight(input, {compare: async () => live, fetchImpl}), "deployed");
-  assert.equal(await deployOnce(input, {compare: async () => live, fetchImpl, sleep: async () => {}}), DEPLOY);
+  assert.equal(await deployOnce(input, {compare: async () => live, fetchImpl, sleep: async () => {}, onWriteAcknowledged: () => acks++}), DEPLOY);
   assert.equal(posts, 0);
+  assert.equal(acks, 0);
   assert.equal(await prepareOnce({...input, newDeployment: DEPLOY}, {compare: async () => live, fetchImpl}), true);
   assert.equal(prepares, 1);
 
@@ -378,7 +391,7 @@ test("code-only mode keeps the existing tool contract and never prepares the Dur
     return response(deployed(), 201);
   };
   let reads = 0;
-  const compare = async () => ++reads <= 2 ? provenance() : provenance("after");
+  const compare = async () => ++reads <= 3 ? provenance() : provenance("after");
   assert.equal(await deployOnce(input, { compare, fetchImpl, codeOnly: true, sleep: async () => {} }), RECEIPT);
   assert.equal(posts, 1);
   assert.equal(await prepareOnce(input, { compare: async () => provenance("after"), fetchImpl, codeOnly: true }), true);
@@ -420,6 +433,10 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
   assert.equal(steps[prep].env.MCP_CONTRACT_PREPARE_TOKEN,
     "${{ secrets.MCP_CONTRACT_PREPARE_TOKEN }}");
   assert.equal(steps[deploy].env.MCP_CONTRACT_PREPARE_TOKEN,undefined);
+  assert.equal(steps[deploy].env.EDGE_CATALOG_STAGE_OPERATION_ID,"${{ needs.preflight.outputs.stage_operation_id }}");
+  assert.match(source,/EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=/u);
+  assert.doesNotMatch(source,/secrets\.CLOUDFLARE_API_TOKEN\b/u);
+  for(const step of [steps[pre],steps[deploy],steps[prep]]) assert.equal(step.env.CLOUDFLARE_API_TOKEN,"${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}");
   assert.doesNotMatch(source,/wrangler deploy|wrangler secret put|release-tag-bootstrap|\/_internal\/contract-rollout\/promote/);
   // Cloudflare pins default to the ones the stage run verified; explicit ones must agree.
   for (const name of ["expected_active_deployment_id","expected_active_version_id"]) {
@@ -430,5 +447,64 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
   for (const step of [steps[pre],steps[deploy],steps[prep]]) {
     assert.equal(step.env.EXPECTED_ACTIVE_DEPLOYMENT_ID,"${{ needs.preflight.outputs.active_deployment_id }}");
     assert.equal(step.env.EXPECTED_ACTIVE_VERSION_ID,"${{ needs.preflight.outputs.active_version_id }}");
+  }
+});
+
+test("activation rejects unresolved or ambiguous stage inventory before any Cloudflare POST", async () => {
+  const scenarios = [
+    {count: 0}, {count: 2, versionId: TARGET}, {count: 1, versionId: ACTIVE}, new Error("inventory forbidden"),
+  ];
+  for (const scenario of scenarios) {
+    let posts = 0, acks = 0, inventoryReads = 0;
+    await assert.rejects(deployOnce(input, {
+      compare: async () => provenance(),
+      fetchImpl: async (_url, request) => {
+        if (request.method === "GET") return response(health());
+        posts++;
+        return response(deployed(), 201);
+      },
+      readStageInventory: async (args) => {
+        inventoryReads++;
+        assert.deepEqual(args, {accountId: input.accountId, token: input.token, operationId: STAGE_OP, expectedVersionId: TARGET});
+        if (scenario instanceof Error) throw scenario;
+        return scenario;
+      },
+      onWriteAcknowledged: () => acks++,
+    }), /EDGE_CATALOG_STAGE_INVENTORY_UNVERIFIED/u);
+    assert.equal(inventoryReads, 1);
+    assert.equal(posts, 0);
+    assert.equal(acks, 0);
+  }
+});
+
+test("activation pins last provenance after inventory and acknowledges only one verified write", async () => {
+  for (const moves of [true, false]) {
+    let reads = 0, posts = 0;
+    const acks = [];
+    const op = deployOnce(input, {
+      compare: async () => (++reads <= 2 ? provenance() :
+        (moves ? {...provenance(), activeDeploymentId: RECEIPT} :
+          (posts ? provenance("after") : provenance()))),
+      fetchImpl: async (_url, request) => {
+        if (request.method === "GET") return response(health(posts ? "deployed" : "before"));
+        posts++;
+        return response(deployed(), 201);
+      },
+      readStageInventory: async (args) => {
+        assert.deepEqual(args, {accountId: input.accountId, token: input.token, operationId: STAGE_OP, expectedVersionId: TARGET});
+        assert.equal(posts, 0);
+        return {count: 1, versionId: TARGET};
+      },
+      onWriteAcknowledged: id => acks.push(id),
+    });
+    if(moves) {
+      await assert.rejects(op, /EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/u);
+      assert.equal(posts, 0);
+      assert.deepEqual(acks, []);
+    } else {
+      assert.equal(await op, RECEIPT);
+      assert.equal(posts, 1);
+      assert.deepEqual(acks, [RECEIPT]);
+    }
   }
 });

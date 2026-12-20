@@ -43,6 +43,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       staged_version_id: ${{ steps.stage.outputs.version_id }}
+      stage_operation_id: ${{ steps.stage.outputs.operation_id }}
       active_deployment_id: ${{ steps.stage.outputs.active_deployment_id }}
       active_version_id: ${{ steps.stage.outputs.active_version_id }}
     steps:
@@ -82,35 +83,40 @@ jobs:
           [[ "$existing" == "1" ]]
 
           stage="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGE_RUN_ID" \
-            --jq '[.head_sha,.head_branch,.event,.status,.conclusion,.run_attempt,.path] | @tsv')"
-          IFS=$'\t' read -r stage_sha stage_branch stage_event stage_status stage_conclusion stage_attempt stage_path <<< "$stage"
+            --jq '[.head_sha,.head_branch,.event,.status,.conclusion,.run_attempt,.path,.head_repository.full_name,.display_title] | @tsv')"
+          IFS=$'\t' read -r stage_sha stage_branch stage_event stage_status stage_conclusion stage_attempt stage_path stage_repo stage_title <<< "$stage"
           # The staged Worker must be built from the exact main being activated.
           [[ "$stage_sha" == "$EXPECTED_MAIN_SHA" ]]
           [[ "$stage_branch" == "main" && "$stage_event" == "workflow_dispatch" ]]
           [[ "$stage_status" == "completed" && "$stage_conclusion" == "success" && "$stage_attempt" == "1" ]]
           [[ "$stage_path" == ".github/workflows/edge-cas-candidate-stage.yml" ]]
+          [[ "$stage_repo" == "$GITHUB_REPOSITORY" && "$stage_title" == mcp-edge-stage-* ]]
+          stage_operation_id="${stage_title#mcp-edge-stage-}"
+          [[ "$stage_operation_id" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]]
+          [[ "$stage_operation_id" != "$OPERATION_ID" ]]
           stage_log="$(gh run view "$STAGE_RUN_ID" --repo "$GITHUB_REPOSITORY" --log)"
           receipts="$(grep -oE 'EDGE_CAS_STAGE_UPLOADED_NO_TRAFFIC version_id=[a-f0-9-]+' <<< "$stage_log" || true)"
           [[ "$(printf '%s\n' "$receipts" | grep -c '^EDGE_CAS_STAGE_UPLOADED_NO_TRAFFIC version_id=' || true)" == "1" ]]
           version_id="${receipts##*=}"
           [[ "$version_id" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]]
+          tagged="$(awk 'match($0, /EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=/) { print substr($0,RSTART) }' <<< "$stage_log")"
+          [[ "$tagged" == "EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=mcp-edge-stage-$stage_operation_id version_id=$version_id" ]] || { echo "::error::EDGE_CATALOG_STAGE_TAG_RECEIPT_UNVERIFIED"; exit 1; }
 
           # The Cloudflare pins the stage verified; explicit inputs must agree with them.
           pinned="$(grep -oE 'EDGE_CAS_STAGE_PINNED_ACTIVE deployment_id=[a-f0-9-]+ version_id=[a-f0-9-]+' <<< "$stage_log" | sort -u || true)"
-          if [[ -n "$pinned" ]]; then
-            [[ "$(grep -c . <<< "$pinned")" == "1" ]]
-            pinned_deployment="$(sed -E 's/.*deployment_id=([a-f0-9-]+) .*/\1/' <<< "$pinned")"
-            pinned_version="${pinned##*version_id=}"
-            [[ -z "$EXPECTED_ACTIVE_DEPLOYMENT_ID" || "$EXPECTED_ACTIVE_DEPLOYMENT_ID" == "$pinned_deployment" ]]
-            [[ -z "$EXPECTED_ACTIVE_VERSION_ID" || "$EXPECTED_ACTIVE_VERSION_ID" == "$pinned_version" ]]
-            EXPECTED_ACTIVE_DEPLOYMENT_ID="$pinned_deployment"
-            EXPECTED_ACTIVE_VERSION_ID="$pinned_version"
-          fi
+          [[ "$(grep -c . <<< "$pinned")" == "1" ]]
+          pinned_deployment="$(sed -E 's/.*deployment_id=([a-f0-9-]+) .*/\1/' <<< "$pinned")"
+          pinned_version="${pinned##*version_id=}"
+          [[ -z "$EXPECTED_ACTIVE_DEPLOYMENT_ID" || "$EXPECTED_ACTIVE_DEPLOYMENT_ID" == "$pinned_deployment" ]]
+          [[ -z "$EXPECTED_ACTIVE_VERSION_ID" || "$EXPECTED_ACTIVE_VERSION_ID" == "$pinned_version" ]]
+          EXPECTED_ACTIVE_DEPLOYMENT_ID="$pinned_deployment"
+          EXPECTED_ACTIVE_VERSION_ID="$pinned_version"
           [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid ]]
           [[ "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]]
           [[ "$version_id" != "$EXPECTED_ACTIVE_VERSION_ID" ]]
           {
             echo "version_id=$version_id"
+            echo "operation_id=$stage_operation_id"
             echo "active_deployment_id=$EXPECTED_ACTIVE_DEPLOYMENT_ID"
             echo "active_version_id=$EXPECTED_ACTIVE_VERSION_ID"
           } >> "$GITHUB_OUTPUT"
@@ -160,7 +166,7 @@ jobs:
         shell: bash
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ needs.preflight.outputs.active_deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ needs.preflight.outputs.active_version_id }}
           STAGED_VERSION_ID: ${{ needs.preflight.outputs.staged_version_id }}
@@ -173,8 +179,11 @@ jobs:
         id: deploy
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          EDGE_CATALOG_STAGE_OPERATION_ID: ${{ needs.preflight.outputs.stage_operation_id }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ needs.preflight.outputs.active_deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ needs.preflight.outputs.active_version_id }}
           STAGED_VERSION_ID: ${{ needs.preflight.outputs.staged_version_id }}
@@ -182,12 +191,15 @@ jobs:
           EDGE_CATALOG_OPERATION_ID: ${{ inputs.operation_id }}
         run: |
           set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_MAIN_SHA" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
+          unset GH_TOKEN
           node tooling/release/activate-edge-catalog.mjs deploy
       - name: ONE authenticated candidate preparation after verified deployment
         shell: bash
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           MCP_CONTRACT_PREPARE_TOKEN: ${{ secrets.MCP_CONTRACT_PREPARE_TOKEN }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ needs.preflight.outputs.active_deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ needs.preflight.outputs.active_version_id }}

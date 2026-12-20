@@ -1,6 +1,6 @@
 name: Stage current Edge CAS candidate (no traffic)
 
-run-name: mcp-edge-stage-${{ inputs.operation_id || github.run_id }}
+run-name: mcp-edge-stage-${{ inputs.operation_id }}
 
 on:
   workflow_dispatch:
@@ -26,8 +26,7 @@ on:
         type: string
       operation_id:
         description: Stable UUID identifying this one-shot stage (set by github_workflow_operation)
-        required: false
-        default: ""
+        required: true
         type: string
 
 permissions:
@@ -66,14 +65,12 @@ jobs:
             [[ "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]]
           fi
           [[ -z "$EXPECTED_CONTRACT_REVISION" || "$EXPECTED_CONTRACT_REVISION" =~ ^[a-f0-9]{64}$ ]]
-          if [[ -n "$OPERATION_ID" ]]; then
-            [[ "$OPERATION_ID" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]]
-            # Never reuse this operationId across multiple dispatches, even after failure.
-            existing="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow edge-cas-candidate-stage.yml \
-              --limit 100 --json databaseId,displayTitle \
-              --jq '[.[] | select(.displayTitle == ("mcp-edge-stage-" + env.OPERATION_ID))] | length')"
-            [[ "$existing" == "1" ]] || { echo "::error::EDGE_STAGE_OPERATION_NOT_UNIQUE"; exit 1; }
-          fi
+          [[ "$OPERATION_ID" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]]
+          # Never reuse this operationId across multiple dispatches, even after failure.
+          existing="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow edge-cas-candidate-stage.yml \
+            --limit 100 --json databaseId,displayTitle \
+            --jq '[.[] | select(.displayTitle == ("mcp-edge-stage-" + env.OPERATION_ID))] | length')"
+          [[ "$existing" == "1" ]] || { echo "::error::EDGE_STAGE_OPERATION_NOT_UNIQUE"; exit 1; }
           [[ "$(gh api repos/iFael/mcp-access-stack/git/ref/heads/main --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
           ci_count="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
             --commit "$EXPECTED_MAIN_SHA" --event push --limit 100 \
@@ -154,6 +151,7 @@ jobs:
       - name: GET-only Cloudflare CAS and secret prerequisites before upload
         shell: bash
         env:
+          EDGE_CAS_STAGE_OPERATION_ID: ${{ inputs.operation_id }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ steps.pins.outputs.deployment_id }}
@@ -163,10 +161,11 @@ jobs:
           set -euo pipefail
           node tooling/release/stage-edge-cas-candidate.mjs before
 
-      - name: Upload ONE immutable CAS Worker version without moving traffic
+      - name: Upload tagged CAS Worker candidate without moving traffic
         id: upload
         shell: bash
         env:
+          EDGE_CAS_STAGE_OPERATION_ID: ${{ inputs.operation_id }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           MCP_CONTRACT_PREPARE_TOKEN: ${{ secrets.MCP_CONTRACT_PREPARE_TOKEN }}
@@ -181,6 +180,7 @@ jobs:
           node tooling/release/stage-edge-cas-candidate.mjs secret-file
           unset MCP_CONTRACT_PREPARE_TOKEN
           if ! npx wrangler versions upload --strict --keep-vars \
+            --tag "mcp-edge-stage-$EDGE_CAS_STAGE_OPERATION_ID" \
             --secrets-file "$RUNNER_TEMP/edge-cas-candidate-secrets.json" \
             --config services/mcp-edge-gateway/wrangler.jsonc \
             > "$RUNNER_TEMP/edge-cas-candidate-upload.log" 2>&1; then
@@ -193,6 +193,7 @@ jobs:
         id: verify
         shell: bash
         env:
+          EDGE_CAS_STAGE_OPERATION_ID: ${{ inputs.operation_id }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ steps.pins.outputs.deployment_id }}
