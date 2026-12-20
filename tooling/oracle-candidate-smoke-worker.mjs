@@ -54,6 +54,20 @@ function trustedFile(info, directory) {
 }
 
 const PSI_ENV = new Set(["MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE"]);
+const LOCALE_ENV = new Set(["LANGUAGE", "LC_ADDRESS", "LC_COLLATE", "LC_IDENTIFICATION",
+  "LC_MEASUREMENT", "LC_MESSAGES", "LC_MONETARY", "LC_NAME", "LC_NUMERIC",
+  "LC_PAPER", "LC_TELEPHONE", "LC_TIME"]);
+
+// Fixed refusal categories for the disposable runner. Do not accept any of
+// these variables or emit their names, values, counts or ordering.
+function unexpectedEnvironmentStatus(outside) {
+  if (!outside) return 41;
+  if (outside.every((name) => PSI_ENV.has(name))) return 42;
+  if (!outside.some((name) => LOCALE_ENV.has(name))) return 41;
+  const pressure = outside.some((name) => PSI_ENV.has(name));
+  const other = outside.some((name) => !LOCALE_ENV.has(name) && !PSI_ENV.has(name));
+  return 53 + Number(pressure) + 2 * Number(other);
+}
 
 class SmokeRefusal extends Error {
   constructor(exitStatus, message) {
@@ -81,7 +95,7 @@ export async function runOracleCandidateSmoke(runtime) {
     const outside = Array.isArray(names) ? names.filter((v) => !SAFE_ENV.has(v)) : null;
     const validInvocation = typeof r.invocationId === "string" && /^[a-f0-9]{32}$/u.test(r.invocationId);
     if (!outside || outside.length !== 0 || !validInvocation) {
-      exitStatus = !validInvocation ? 40 : outside?.every((v) => PSI_ENV.has(v)) ? 42 : 41;
+      exitStatus = !validInvocation ? 40 : unexpectedEnvironmentStatus(outside);
       message = bootstrap; throw new Error();
     }
     exitStatus = 43; message = "Missing non-root kernel containment evidence.";
