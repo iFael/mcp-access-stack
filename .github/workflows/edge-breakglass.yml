@@ -3,16 +3,21 @@ name: Edge break-glass provisioning
 on:
   workflow_dispatch:
     inputs:
+      expected_main_sha:
+        description: Exact approved current main commit (40 lowercase hexadecimal characters)
+        required: true
+        type: string
       operation:
-        description: Protected administrative operation
+        description: Verify public health, explicitly sync the owner secret, or migrate the owner
         required: true
         default: verify
         type: choice
         options:
           - verify
+          - sync-owner-secret
           - migrate-single-user
       confirmation:
-        description: Type MIGRATE_OWNER_TO_RAFAEL only for the migration operation
+        description: Leave empty for verify. Otherwise type SYNC_EDGE_OWNER_SECRET or MIGRATE_OWNER_TO_RAFAEL.
         required: false
         default: ""
         type: string
@@ -20,19 +25,70 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: edge-breakglass-provision
-  cancel-in-progress: false
-
 jobs:
-  provision:
+  preflight:
     runs-on: ubuntu-latest
-    environment: public-release
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.dispatch.outputs.mode }}
     steps:
-      - name: Checkout main
+      - name: Verify exact main, workflow identity and requested operation without production secrets
+        id: dispatch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          OPERATION: ${{ inputs.operation }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == "iFael/mcp-access-stack" ]]
+          [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]
+          [[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_RUN_ATTEMPT" == "1" ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "iFael/mcp-access-stack/.github/workflows/edge-breakglass.yml@refs/heads/main" ]]
+          [[ "$EXPECTED_MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_SHA" == "$EXPECTED_MAIN_SHA" && "$GITHUB_WORKFLOW_SHA" == "$EXPECTED_MAIN_SHA" ]]
+          case "$OPERATION" in
+            verify) [[ -z "$CONFIRMATION" ]] ;;
+            sync-owner-secret) [[ "$CONFIRMATION" == "SYNC_EDGE_OWNER_SECRET" ]] ;;
+            migrate-single-user) [[ "$CONFIRMATION" == "MIGRATE_OWNER_TO_RAFAEL" ]] ;;
+            *) echo "::error::EDGE_BREAKGLASS_OPERATION_INVALID"; exit 1 ;;
+          esac
+          [[ "$(gh api repos/iFael/mcp-access-stack/git/ref/heads/main --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
+          printf 'mode=%s\n' "$OPERATION" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: preflight
+    if: ${{ needs.preflight.outputs.mode == 'verify' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify canonical public Edge health only
+        shell: bash
+        run: |
+          set -euo pipefail
+          status="$(curl --disable --fail --silent --show-error --proto '=https' --max-time 15 --max-redirs 0 \
+            --output "$RUNNER_TEMP/edge-breakglass-health.json" --write-out '%{http_code}' \
+            --request GET 'https://mcp-access-stack.rafaeldamasio77.workers.dev/health')"
+          [[ "$status" == "200" ]]
+          jq -e '.status == "ok"' "$RUNNER_TEMP/edge-breakglass-health.json" >/dev/null 2>&1
+          echo 'EDGE_BREAKGLASS_HEALTH_OK_OWNER_AUTH_NOT_VERIFIED'
+
+  provision:
+    needs: preflight
+    if: ${{ needs.preflight.outputs.mode == 'sync-owner-secret' || needs.preflight.outputs.mode == 'migrate-single-user' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: public-release
+    concurrency:
+      group: public-release-edge
+      cancel-in-progress: false
+    steps:
+      - name: Checkout exact approved main source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: main
+          ref: ${{ inputs.expected_main_sha }}
           persist-credentials: false
 
       - name: Set up Node.js
@@ -45,7 +101,18 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Require break-glass secrets
+      - name: Reconcile main immediately before secret sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_MAIN_SHA" ]]
+          [[ "$(gh api repos/iFael/mcp-access-stack/git/ref/heads/main --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
+          grep -Eq '^[[:space:]]*"name":[[:space:]]*"mcp-access-stack",' services/mcp-edge-gateway/wrangler.jsonc
+
+      - name: Sync Edge break-glass secret
         shell: bash
         env:
           MCP_OWNER_TOKEN: ${{ secrets.MCP_OWNER_TOKEN }}
@@ -56,15 +123,6 @@ jobs:
           test -n "$MCP_OWNER_TOKEN"
           test -n "$CLOUDFLARE_API_TOKEN"
           test -n "$CLOUDFLARE_ACCOUNT_ID"
-
-      - name: Sync Edge break-glass secret
-        shell: bash
-        env:
-          MCP_OWNER_TOKEN: ${{ secrets.MCP_OWNER_TOKEN }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          set -euo pipefail
           printf '%s' "$MCP_OWNER_TOKEN" | npx wrangler secret put MCP_OWNER_TOKEN --config services/mcp-edge-gateway/wrangler.jsonc
 
       - name: Verify authenticated break-glass gate without mutation
@@ -73,35 +131,37 @@ jobs:
           MCP_OWNER_TOKEN: ${{ secrets.MCP_OWNER_TOKEN }}
         run: |
           set -euo pipefail
-          EDGE_BASE_URL="$(sed -nE 's/.*"MCP_PUBLIC_BASE_URL"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' services/mcp-edge-gateway/wrangler.jsonc | head -n 1)"
           status=''
           error=''
           for attempt in $(seq 1 15); do
-            status="$(curl --silent --show-error               --output "$RUNNER_TEMP/edge-breakglass-probe.json"               --write-out '%{http_code}'               -X POST               -H "Authorization: Bearer $MCP_OWNER_TOKEN"               -H "Content-Type: text/plain"               --data 'probe'               "${EDGE_BASE_URL%/}/_internal/owner-oauth/recover-access")"
-            error="$(jq -r '.error // empty' "$RUNNER_TEMP/edge-breakglass-probe.json")"
+            status="$(printf 'Authorization: Bearer %s\n' "$MCP_OWNER_TOKEN" | \
+            curl --disable --silent --show-error --proto '=https' --max-time 10 --max-redirs 0 \
+              --output "$RUNNER_TEMP/edge-breakglass-probe.json" --write-out '%{http_code}' \
+              --request POST --header @- \
+              --header 'Content-Type: text/plain' --data 'probe' \
+              'https://mcp-access-stack.rafaeldamasio77.workers.dev/_internal/owner-oauth/recover-access')"
+            error="$(jq -r '.error // empty' "$RUNNER_TEMP/edge-breakglass-probe.json" 2>/dev/null || true)"
             if [[ "$status" == "415" && "$error" == "invalid_owner_recovery_content_type" ]]; then
               echo "Edge break-glass route authenticated and rejected the non-mutating probe as expected."
               exit 0
             fi
             if [[ "$attempt" -lt 15 ]]; then sleep 2; fi
           done
-          echo "Break-glass verification failed after propagation retries: HTTP $status / $error" >&2
+          echo "::error::Edge break-glass verification failed after propagation retries: HTTP $status"
           exit 1
 
       - name: Migrate synthetic Owner to historical Rafael identity
-        if: ${{ inputs.operation == 'migrate-single-user' }}
+        if: ${{ needs.preflight.outputs.mode == 'migrate-single-user' }}
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
           MCP_OWNER_TOKEN: ${{ secrets.MCP_OWNER_TOKEN }}
-          CONFIRMATION: ${{ inputs.confirmation }}
         run: |
           set -euo pipefail
-          if [[ "$CONFIRMATION" != "MIGRATE_OWNER_TO_RAFAEL" ]]; then
-            echo "Migration confirmation did not match the required phrase." >&2
-            exit 1
-          fi
-
-          EDGE_BASE_URL="$(sed -nE 's/.*"MCP_PUBLIC_BASE_URL"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' services/mcp-edge-gateway/wrangler.jsonc | head -n 1)"
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_MAIN_SHA" ]]
+          [[ "$(gh api repos/iFael/mcp-access-stack/git/ref/heads/main --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
+          unset GH_TOKEN
           payload="$(jq -nc '{
             fromUserId: "usr_54135447-1418-4a47-a300-3720970e4731",
             toUser: {
@@ -111,10 +171,14 @@ jobs:
             }
           }')"
 
-          status="$(curl --silent --show-error             --output "$RUNNER_TEMP/single-user-migration.json"             --write-out '%{http_code}'             -X POST             -H "Authorization: Bearer $MCP_OWNER_TOKEN"             -H "Content-Type: application/json"             --data "$payload"             "${EDGE_BASE_URL%/}/_internal/single-user/migrate")"
+          status="$(printf 'Authorization: Bearer %s\n' "$MCP_OWNER_TOKEN" | \
+            curl --disable --silent --show-error --proto '=https' --max-time 15 --max-redirs 0 \
+            --output "$RUNNER_TEMP/single-user-migration.json" --write-out '%{http_code}' \
+            --request POST --header @- \
+            --header 'Content-Type: application/json' --data "$payload" \
+            'https://mcp-access-stack.rafaeldamasio77.workers.dev/_internal/single-user/migrate')"
           if [[ "$status" != "200" ]]; then
-            echo "Single-user migration failed with HTTP $status." >&2
-            cat "$RUNNER_TEMP/single-user-migration.json" >&2
+            echo "::error::Single-user migration not verified: HTTP $status"
             exit 1
           fi
 
@@ -125,6 +189,6 @@ jobs:
             .repositoryCount == 2 and
             .deviceCount == 1 and
             .materializationCount == 3
-          ' "$RUNNER_TEMP/single-user-migration.json" >/dev/null
+          ' "$RUNNER_TEMP/single-user-migration.json" >/dev/null 2>&1
 
           echo "Single-user migration completed and preserved the expected production topology."
