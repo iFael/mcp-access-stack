@@ -33,6 +33,7 @@ jobs:
       branch_policy_id: ${{ vars.MCP_VM2_OFF_BRANCH_POLICY_ID }}
       reviewer_id: ${{ vars.MCP_VM2_OFF_REVIEWER_ID }}
       ci_run_id: ${{ steps.ci.outputs.run_id }}
+      ci_run_attempt: ${{ steps.ci.outputs.run_attempt }}
       environment_name: ${{ steps.authorize_reference.outputs.name }}
     env:
       EXPECTED_REPOSITORY_ID: ${{ vars.MCP_VM2_OFF_REPOSITORY_ID }}
@@ -103,6 +104,10 @@ jobs:
                 id="$(jq -er 'select(.conclusion == "success") | .id' <<< "$run")"
                 [[ "$id" =~ ^[1-9][0-9]{0,14}$ ]]
                 echo "run_id=$id" >> "$GITHUB_OUTPUT"
+                if run_attempt="$(jq -er '.run_attempt | select(type == "number" and . > 0 and floor == .)' <<< "$run")" &&
+                  [[ "$run_attempt" =~ ^[1-9][0-9]{0,14}$ ]]; then
+                  echo "run_attempt=$run_attempt" >> "$GITHUB_OUTPUT"
+                fi
                 exit 0
               fi
             fi
@@ -215,12 +220,14 @@ jobs:
       - name: Check exact project manifest and archive bytes without unarchiving or executing
         id: artifact_check
         shell: bash
+        env:
+          VM2_CI_BINDING_ENABLED: ${{ vars.MCP_VM2_CI_BINDING_ENABLED }}
         run: |
           set -euo pipefail
           node --input-type=module <<'NODE'
           import assert from "node:assert/strict";
           import { createHash } from "node:crypto";
-          import { lstat, readdir, readFile } from "node:fs/promises";
+          import { appendFile, lstat, readdir, readFile } from "node:fs/promises";
           import { createReadStream } from "node:fs";
           import { join } from "node:path";
 
@@ -244,13 +251,99 @@ jobs:
             runtime: "browser-only-node-linux-x64", activation: "off", sourceCommit: sha,
             archiveName, archiveLength: archiveInfo.size, archiveSha256: hash.digest("hex"),
           };
-          assert.ok(Buffer.from(JSON.stringify(expected) + "\n").equals(await readFile(manifest)), "Unexpected manifest/bytes.");
+          const manifestBytes = await readFile(manifest);
+          assert.ok(Buffer.from(JSON.stringify(expected) + "\n").equals(manifestBytes), "Unexpected manifest/bytes.");
+          if (process.env.VM2_CI_BINDING_ENABLED === "true") {
+            const manifestSha = createHash("sha256").update(manifestBytes).digest("hex");
+            await appendFile(process.env.GITHUB_OUTPUT,
+              "manifest_sha=" + manifestSha + "\narchive_sha=" + expected.archiveSha256 +
+              "\narchive_bytes=" + expected.archiveLength + "\n");
+          }
+          NODE
+      - name: Prepare the optional CI binding for the verified manifest
+        if: ${{ vars.MCP_VM2_CI_BINDING_ENABLED == 'true' }}
+        id: binding_predicate
+        shell: bash
+        env:
+          CI_RUN_ID: ${{ needs.preflight.outputs.ci_run_id }}
+          CI_RUN_ATTEMPT: ${{ needs.preflight.outputs.ci_run_attempt }}
+          VERIFIED_MANIFEST_SHA: ${{ steps.artifact_check.outputs.manifest_sha }}
+          VERIFIED_ARCHIVE_SHA: ${{ steps.artifact_check.outputs.archive_sha }}
+          VERIFIED_ARCHIVE_BYTES: ${{ steps.artifact_check.outputs.archive_bytes }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          import { appendFile, mkdtemp, writeFile } from "node:fs/promises";
+          import { join } from "node:path";
+
+          const e = process.env;
+          const number = raw => {
+            assert.match(raw, /^[1-9][0-9]{0,14}$/u);
+            const n = Number(raw);
+            assert.ok(Number.isSafeInteger(n));
+            return n;
+          };
+          assert.match(e.GITHUB_SHA, /^[a-f0-9]{40}$/u);
+          assert.equal(e.GITHUB_REF, "refs/heads/main");
+          assert.equal(e.GITHUB_EVENT_NAME, "push");
+          assert.equal(e.EXPECTED_REPOSITORY_ID, "1379020190");
+          assert.match(e.VERIFIED_MANIFEST_SHA, /^[a-f0-9]{64}$/u);
+          assert.match(e.VERIFIED_ARCHIVE_SHA, /^[a-f0-9]{64}$/u);
+          const archiveBytes = number(e.VERIFIED_ARCHIVE_BYTES);
+          assert.ok(archiveBytes <= 128 * 1024 * 1024);
+          const manifestSha = e.VERIFIED_MANIFEST_SHA;
+          const dir = await mkdtemp(join(e.RUNNER_TEMP, "vm2-ci-binding-"));
+          const predicatePath = join(dir, "predicate.json");
+          const predicate = {
+            version: 1, repoId: 1379020190, ciWorkflowId: 363022257,
+            ciRun: number(e.CI_RUN_ID), ciAttempt: number(e.CI_RUN_ATTEMPT),
+            signerRun: number(e.GITHUB_RUN_ID), signerAttempt: number(e.GITHUB_RUN_ATTEMPT),
+            sha: e.GITHUB_SHA, manifestSha, archiveSha: e.VERIFIED_ARCHIVE_SHA, archiveBytes,
+            ref: e.GITHUB_REF, event: e.GITHUB_EVENT_NAME, runtime: "browser-only-node-linux-x64", mode: "off", target: "auxiliary",
+          };
+          assert.notEqual(predicate.ciRun, predicate.signerRun);
+          await writeFile(predicatePath, JSON.stringify(predicate) + "\n", { flag: "wx", mode: 0o400 });
+          await appendFile(e.GITHUB_OUTPUT, "predicate_path=" + predicatePath + "\nmanifest_sha=" + manifestSha + "\n");
           NODE
       - name: Attest only the OFF manifest, no release or rollout
         id: signature
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/vm2-off-in/mcp-vm2-browser-only-off.manifest.json
+          create-storage-record: false
+      - name: Recheck exact CI attempt for optional CI binding
+        if: ${{ vars.MCP_VM2_CI_BINDING_ENABLED == 'true' }}
+        id: binding_ci
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ needs.preflight.outputs.ci_run_id }}
+          CI_RUN_ATTEMPT: ${{ needs.preflight.outputs.ci_run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ "$CI_RUN_ID" =~ ^[1-9][0-9]{0,14}$ && "$CI_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,14}$ ]]
+          [[ "$EXPECTED_REPOSITORY_ID" == 1379020190 ]]
+          api() { gh api --hostname github.com -H 'X-GitHub-Api-Version: 2026-03-10' "$1"; }
+          path="repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID"
+          for endpoint in "$path/attempts/$CI_RUN_ATTEMPT" "$path"; do
+            api "$endpoint" | jq -e --arg id "$EXPECTED_REPOSITORY_ID" --arg sha "$GITHUB_SHA" \
+              --arg run "$CI_RUN_ID" --arg attempt "$CI_RUN_ATTEMPT" '
+                (.id|tostring)==$run and (.run_attempt|tostring)==$attempt and .workflow_id==363022257 and
+                (.repository.id|tostring)==$id and (.head_repository.id|tostring)==$id and
+                .head_sha==$sha and .head_branch=="main" and .event=="push" and
+                .status=="completed" and .conclusion=="success"
+              ' >/dev/null
+          done
+      - name: Attest the optional exact CI binding
+        if: ${{ vars.MCP_VM2_CI_BINDING_ENABLED == 'true' }}
+        id: ci_binding_signature
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: mcp-vm2-browser-only-off.manifest.json
+          subject-digest: sha256:${{ steps.binding_predicate.outputs.manifest_sha }}
+          predicate-type: urn:mcp-access-stack:vm2:ci-package-binding:v1
+          predicate-path: ${{ steps.binding_predicate.outputs.predicate_path }}
           create-storage-record: false
       - name: Assemble the signed OFF artifact for offline verification
         shell: bash
@@ -264,6 +357,37 @@ jobs:
           dst="$RUNNER_TEMP/vm2-off-in/mcp-vm2-browser-only-off.manifest.bundle.json"
           [[ ! -e "$dst" && ! -L "$dst" ]]
           cp -- "$BUNDLE_PATH" "$dst"
+      - name: Check the optional binding bundle and the stock subject before upload
+        if: ${{ vars.MCP_VM2_CI_BINDING_ENABLED == 'true' }}
+        id: binding_bundle
+        shell: bash
+        env:
+          BUNDLE_PATH: ${{ steps.ci_binding_signature.outputs.bundle-path }}
+          EXPECTED_MANIFEST_SHA: ${{ steps.binding_predicate.outputs.manifest_sha }}
+          EXPECTED_ARCHIVE_SHA: ${{ steps.artifact_check.outputs.archive_sha }}
+          EXPECTED_ARCHIVE_BYTES: ${{ steps.artifact_check.outputs.archive_bytes }}
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/vm2-off-in/mcp-vm2-browser-only-off.manifest.json"
+          [[ -f "$manifest" && ! -L "$manifest" && "$(sha256sum "$manifest" | cut -d' ' -f1)" == "$EXPECTED_MANIFEST_SHA" ]]
+          archive="$RUNNER_TEMP/vm2-off-in/mcp-vm2-browser-only-off-$GITHUB_SHA.tar.gz"
+          [[ -f "$archive" && ! -L "$archive" && "$(wc -c < "$archive")" == "$EXPECTED_ARCHIVE_BYTES" ]]
+          [[ "$(sha256sum "$archive" | cut -d' ' -f1)" == "$EXPECTED_ARCHIVE_SHA" ]]
+          [[ -n "$BUNDLE_PATH" && -f "$BUNDLE_PATH" && ! -L "$BUNDLE_PATH" ]]
+          [[ "$(realpath "$BUNDLE_PATH")" == "$RUNNER_TEMP/"* ]]
+          [[ "$(wc -c < "$BUNDLE_PATH")" -gt 0 && "$(wc -c < "$BUNDLE_PATH")" -le 262144 ]]
+          dir="$(mktemp -d "$RUNNER_TEMP/vm2-ci-binding-out.XXXXXXXX")"
+          cp -- "$BUNDLE_PATH" "$dir/ci-binding.bundle.json"
+          printf 'path=%s\n' "$dir/ci-binding.bundle.json" >> "$GITHUB_OUTPUT"
+      - name: Upload optional CI binding without changing the stock package
+        if: ${{ vars.MCP_VM2_CI_BINDING_ENABLED == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mcp-vm2-browser-only-off-ci-binding-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.binding_bundle.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mcp-vm2-browser-only-off-signed-${{ github.sha }}

@@ -30,8 +30,11 @@ test("only the protected signing job can write an attestation, after a default-o
   assert.match(preflight.steps.at(-1).run, /name=vm2-off-attestation/u);
   assert.deepEqual(attest.permissions, { actions: "read", contents: "read", "id-token": "write", attestations: "write" });
   assert.deepEqual(attest.needs, ["preflight", "bundle"]);
-  assert.deepEqual(attest.steps.filter(step => step.uses).map(step => step.uses.split("@")[0]),
+  const optional = "${{ vars.MCP_VM2_CI_BINDING_ENABLED == 'true' }}";
+  assert.deepEqual(attest.steps.filter(step => step.uses && step.if !== optional).map(step => step.uses.split("@")[0]),
     ["actions/download-artifact", "actions/attest", "actions/upload-artifact"]);
+  assert.deepEqual(attest.steps.filter(step => step.uses && step.if === optional).map(step => step.uses.split("@")[0]),
+    ["actions/attest", "actions/upload-artifact"]);
   assert.match(attest.steps[0].run, /environments\/vm2-off-attestation/u);
   const approvals = attest.steps.findIndex(step => step.id === "owner_approval");
   const validation = attest.steps.findIndex(step => step.id === "artifact_check");
@@ -166,4 +169,39 @@ test("observing the right live environment is not enough without exact CI and re
     { FAKE_CI: JSON.stringify({ ...validCi, event: "pull_request" }) },
     { FAKE_CI: JSON.stringify({ ...validCi, conclusion: "failure" }) },
   ]) assert.notEqual(checkGate(step, change).status, 0);
+});
+
+test("optional CI binding keeps stock transport separate and follows the protected admission checks", async () => {
+  const { jobs } = await workflow();
+  const steps = jobs.attest.steps;
+  const optional = "${{ vars.MCP_VM2_CI_BINDING_ENABLED == 'true' }}";
+  const at = id => steps.findIndex(step => step.id === id);
+  const arrange = ["owner_approval", "artifact_check", "binding_predicate", "signature",
+    "binding_ci", "ci_binding_signature", "binding_bundle"];
+  const pos = arrange.map(at);
+  assert.ok(pos.every((i, k) => i >= 0 && (!k || i > pos[k - 1])));
+  for (const id of ["binding_predicate", "binding_ci", "ci_binding_signature", "binding_bundle"]) {
+    assert.equal(steps[at(id)].if, optional);
+  }
+  assert.equal(at("ci_binding_signature"), at("binding_ci") + 1);
+  assert.match(steps[at("binding_ci")].run, /"\$path\/attempts\/\$CI_RUN_ATTEMPT" "\$path"/u);
+  assert.match(steps[at("binding_ci")].run, /\.run_attempt\|tostring/u);
+  const subject = steps[at("ci_binding_signature")].with;
+  assert.equal(subject["predicate-type"], "urn:mcp-access-stack:vm2:ci-package-binding:v1");
+  assert.equal(subject["subject-name"], "mcp-vm2-browser-only-off.manifest.json");
+  assert.match(subject["subject-digest"], /^sha256:\$\{\{ steps\.binding_predicate\.outputs\.manifest_sha \}\}$/u);
+  assert.equal(subject["create-storage-record"], false);
+  assert.equal(subject["subject-path"], undefined);
+  const artifact = steps[at("artifact_check")].run;
+  assert.ok(artifact.indexOf(".equals(manifestBytes)") < artifact.indexOf('.update(manifestBytes)'));
+  assert.match(steps[at("binding_predicate")].env.VERIFIED_ARCHIVE_SHA, /steps\.artifact_check\.outputs\.archive_sha/u);
+  assert.match(steps[at("binding_bundle")].run, /sha256sum "\$manifest"/u);
+  assert.match(steps[at("binding_bundle")].run, /sha256sum "\$archive"/u);
+  const extra = steps.find(s => s.name === "Upload optional CI binding without changing the stock package");
+  assert.equal(extra.if, optional);
+  assert.match(extra.with.name, /github\.run_id.*github\.run_attempt/u);
+  assert.match(extra.with.path, /steps\.binding_bundle\.outputs\.path/u);
+  const stock = steps.find(s => s.with?.name?.startsWith("mcp-vm2-browser-only-off-signed-"));
+  assert.match(stock.with.path, /\/vm2-off-in$/u);
+  assert.ok(steps.indexOf(extra) < steps.indexOf(stock));
 });
