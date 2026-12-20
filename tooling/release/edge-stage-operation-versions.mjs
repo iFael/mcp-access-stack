@@ -5,53 +5,79 @@ function fail(code){throw Error("EDGE_CAS_STAGE_OPERATION_"+code);}
 const isObject=o=>o!==null&&typeof o==="object"&&!Array.isArray(o);
 export function operationTag(id){if(typeof id!=="string"||!UUID.test(id))fail("ID_INVALID");return "mcp-edge-stage-"+id;}
 function safeInt(value){return Number.isSafeInteger(value)&&value>=0;}
-export async function verifyOperationVersions({accountId,operationId,expectedVersionId=null,perPage=20,maxPages=128,readPage,settle=async()=>{}}){
+export async function verifyOperationVersions({accountId,operationId,requiredActiveVersionId,expectedVersionId=null,
+  perPage=20,maxPages=128,readPage,settle=async()=>{}}){
   if(typeof accountId!=="string"||!ACCOUNT.test(accountId)||typeof readPage!=="function"||typeof settle!=="function"||
     !safeInt(perPage)||perPage<1||perPage>100||!safeInt(maxPages)||maxPages<1||maxPages>128||
+    typeof requiredActiveVersionId!=="string"||!UUID.test(requiredActiveVersionId)||
     (expectedVersionId!==null&&(typeof expectedVersionId!=="string"||!UUID.test(expectedVersionId)))) fail("INPUT_INVALID");
   const tag=operationTag(operationId);
   const base="https://api.cloudflare.com/client/v4/accounts/"+accountId+"/workers/workers/"+WORKER+"/versions";
   async function pageData(page) {
-    // Production caller must use bounded JSON and GET with no redirects; do not log provider payloads.
     const datum=await readPage(base+"?page="+page+"&per_page="+perPage);
-    const meta=datum?.result_info;
-    if(datum?.success!==true||!Array.isArray(datum.result)||!isObject(meta)||meta.page!==page||meta.per_page!==perPage||
-        !safeInt(meta.total_count)||!safeInt(meta.total_pages)||
-        meta.total_pages!==Math.max(1,Math.ceil(meta.total_count/perPage))||meta.total_pages>maxPages) fail("INVENTORY_INCOMPLETE");
-    const expected=Math.min(perPage,Math.max(0,meta.total_count-(page-1)*perPage));
-    if(datum.result.length!==expected) fail("INVENTORY_PAGE_LENGTH");
+    if(datum?.success!==true||!Array.isArray(datum.result)) fail("INVENTORY_FORMAT_INVALID");
+    if("result_info" in datum&&!isObject(datum.result_info)) fail("INVENTORY_METADATA_INVALID");
+    const meta=datum.result_info??{};
+    for(const key of ["page","per_page","count","total_count","total_pages"]){
+      if(key in meta&&!safeInt(meta[key])) fail("INVENTORY_METADATA_INVALID");
+    }
+    if(("page" in meta&&meta.page!==page)||("per_page" in meta&&(meta.per_page<1||meta.per_page>perPage)))
+      fail("INVENTORY_METADATA_INVALID");
+    if("total_pages" in meta&&meta.total_pages>maxPages) fail("INVENTORY_CAP");
+    if(datum.result.length>(meta.per_page??perPage)||("count" in meta&&meta.count!==datum.result.length))
+      fail("INVENTORY_PAGE_LENGTH");
     const items=datum.result.map(entry=>{
       if(typeof entry?.id!=="string"||!UUID.test(entry.id)||("annotations" in entry&&!isObject(entry.annotations))) fail("VERSION_INVALID");
       const t=entry.annotations?.["workers/tag"];
-      if(t!==undefined&&(typeof t!=="string"||t.length>100))fail("TAG_INVALID");
+      if(t!==undefined&&(typeof t!=="string"||t.length>100)) fail("TAG_INVALID");
       return [entry.id,t===tag];
     });
-    return {totals:[meta.total_count,meta.total_pages],items};
+    return {meta,items};
   }
   async function sweep(){
-    const hits=[];
-    const seen=new Set();
-    let totals;
-    let firstFingerprint;
-    for(let page=1;!totals||page<=totals[1];page++){
-      const scan=await pageData(page);
-      if(!totals){totals=scan.totals;firstFingerprint=JSON.stringify(scan.items);}
-      else if(scan.totals[0]!==totals[0]||scan.totals[1]!==totals[1])fail("INVENTORY_MOVED");
-      for(const [id,tagged] of scan.items){if(seen.has(id))fail("DUPLICATE_ID");seen.add(id);if(tagged)hits.push(id);}
+    const hits=[],seen=new Set(),coverage={};
+    function mergeMetadata(meta){
+      for(const key of ["per_page","total_count","total_pages"]){
+        if(!(key in meta)) continue;
+        if(key in coverage&&coverage[key]!==meta[key]) fail("INVENTORY_MOVED");
+        coverage[key]=meta[key];
+      }
     }
-    const renewed=await pageData(1);
-    if(seen.size!==totals[0]||renewed.totals[0]!==totals[0]||renewed.totals[1]!==totals[1]||
-     JSON.stringify(renewed.items)!==firstFingerprint)fail("INVENTORY_MOVED");
-    return {hits:hits.sort(), ids:[...seen].sort()};
+    let firstFingerprint;
+    // Cloudflare's V4PagePaginationArray increments the page until result:[].
+    // A short page or missing result_info is not evidence of exhaustion.
+    for(let page=1;page<=maxPages+1;page++){
+      const {meta,items}=await pageData(page);
+      mergeMetadata(meta);
+      if(items.length>(coverage.per_page??perPage)) fail("INVENTORY_PAGE_LENGTH");
+      if(page===1) firstFingerprint=JSON.stringify(items);
+      if(items.length===0){
+        if(page===1) fail("INVENTORY_EMPTY");
+        if(!seen.has(requiredActiveVersionId)) fail("ACTIVE_VERSION_NOT_OBSERVED");
+        const renewed=await pageData(1);
+        mergeMetadata(renewed.meta);
+        if(JSON.stringify(renewed.items)!==firstFingerprint) fail("INVENTORY_MOVED");
+        if(("total_count" in coverage&&coverage.total_count!==seen.size)||
+          ("total_pages" in coverage&&coverage.total_pages!==page-1)) fail("INVENTORY_TOTAL_MISMATCH");
+        return {hits:hits.sort(),ids:[...seen].sort(),pages:page-1,
+          coverage:[coverage.per_page??null,coverage.total_count??null,coverage.total_pages??null]};
+      }
+      if(page>maxPages) fail("INVENTORY_CAP");
+      for(const [id,tagged] of items){
+        if(seen.has(id)) fail("DUPLICATE_ID");
+        seen.add(id);if(tagged) hits.push(id);
+      }
+    }
+    fail("INVENTORY_CAP");
   }
   const a=await sweep();
   await settle();
   const b=await sweep();
-  if(JSON.stringify(a)!==JSON.stringify(b))fail("INVENTORY_MOVED");
+  if(JSON.stringify(a)!==JSON.stringify(b)) fail("INVENTORY_MOVED");
   const hits=b.hits;
-  if(expectedVersionId===null){if(hits.length!==0)fail("TAG_ALREADY_USED");return {count:0};}
-  if(hits.length!==1)fail(hits.length===0?"CANDIDATE_NOT_OBSERVED":"MULTIPLE_CANDIDATES");
-  if(hits[0]!==expectedVersionId)fail("RECEIPT_MISMATCH");
+  if(expectedVersionId===null){if(hits.length!==0) fail("TAG_ALREADY_USED");return {count:0};}
+  if(hits.length!==1) fail(hits.length===0?"CANDIDATE_NOT_OBSERVED":"MULTIPLE_CANDIDATES");
+  if(hits[0]!==expectedVersionId) fail("RECEIPT_MISMATCH");
   return {count:1,versionId:hits[0]};
 }
 

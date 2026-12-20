@@ -371,6 +371,7 @@ const operationId="12345678-1234-4abc-8def-1234567890ab",tag=operationTag(operat
 const v=(n,t)=>({id:"abcdef12-1234-4abc-8def-"+String(n).padStart(12,"0"),...(t?{annotations:{"workers/tag":t}}:{})});
 const unrelated=v(2,"ordinary"),alias={...v(3),preview_alias:tag,annotations:{"workers/message":tag}},wanted=v(4,tag),duplicate=v(5,tag);
 const read=(items)=>async url=>{if(!url.startsWith("https://api.cloudflare.com/client/v4/accounts/"+"e".repeat(32)+"/workers/workers/mcp-access-stack/versions?"))throw Error("URL unexpected");const m=url.match(/page=(\d+)&per_page=(\d+)$/),page=+m[1],per_page=+m[2];return {success:true,result:items.slice((page-1)*per_page,page*per_page),result_info:{page,per_page,total_count:items.length,total_pages:Math.max(1,Math.ceil(items.length/per_page))}};};
+const noMetadata=f=>async url=>{const data=await f(url);delete data.result_info;return data;};
 const cases=[
  ["before/0, alias and message ignored",[unrelated,alias],null,null],
  ["unrelated write and candidate on page 2",[unrelated,alias,wanted],wanted.id,null],
@@ -379,19 +380,38 @@ const cases=[
  ["receipt ID disagrees",[unrelated,alias,wanted],duplicate.id,"RECEIPT_MISMATCH"],
  ["before tag already exists",[unrelated,wanted],null,"TAG_ALREADY_USED"],
  ["duplicate provider page rows",[unrelated,alias,wanted,unrelated],wanted.id,"DUPLICATE_ID"],
- ["list cap exceeded",[unrelated,alias,wanted,duplicate,v(6)],wanted.id,"INVENTORY_INCOMPLETE"],
- ["no pagination proof",[unrelated,alias,wanted],wanted.id,"INVENTORY_INCOMPLETE",f=>async url=>{const data=await f(url);delete data.result_info;return data;}],
+ ["list cap exceeded",[unrelated,alias,wanted,duplicate,v(6)],wanted.id,"INVENTORY_CAP"],
+ ["metadata-free pagination reaches explicit sentinel",[unrelated,alias,wanted],wanted.id,null,noMetadata],
+ ["partial metadata with no total_pages",[unrelated,alias,wanted],wanted.id,null,f=>async url=>{const data=await f(url);delete data.result_info.total_pages;return data;}],
+ ["initial empty page is not evidence for the active Worker",[],null,"INVENTORY_EMPTY",noMetadata],
+ ["active version absent from otherwise stable inventory",[alias,wanted],wanted.id,"ACTIVE_VERSION_NOT_OBSERVED",noMetadata],
+ ["metadata-free list cap",[unrelated,alias,wanted,duplicate,v(6)],null,"INVENTORY_CAP",noMetadata],
+ ["metadata-free repeated page",[unrelated,alias,wanted],wanted.id,"DUPLICATE_ID",f=>async url=>noMetadata(f)(url.replace(/page=\d+&/u,"page=1&"))],
+ ["optional reported totals must agree with observed inventory",[unrelated,alias,wanted],wanted.id,"INVENTORY_TOTAL_MISMATCH",f=>async url=>{const data=await f(url);data.result_info.total_count=6;return data;}],
+ ["metadata-free short page is not termination",[unrelated,alias,wanted],wanted.id,null,f=>async url=>{
+   const page=Number(url.match(/page=(\d+)&/u)[1]);const pages=[[unrelated],[alias,wanted],[]];
+   return {success:true,result:pages[page-1]};
+ }],
+ ["reported page must match request",[unrelated,alias,wanted],wanted.id,"INVENTORY_METADATA_INVALID",f=>async url=>{
+   const data=await f(url);data.result_info.page=999;return data;
+ }],
+ ["reported page total must be numeric",[unrelated,alias,wanted],wanted.id,"INVENTORY_METADATA_INVALID",f=>async url=>{
+   const data=await f(url);data.result_info.total_count="3";return data;
+ }],
+ ["missing result is not an empty sentinel",[unrelated,alias,wanted],wanted.id,"INVENTORY_FORMAT_INVALID",f=>async url=>{
+   const data=await noMetadata(f)(url);if(data.result.length===0) delete data.result;return data;
+ }],
  ["page totals move mid-scan",[unrelated,alias,wanted],wanted.id,"INVENTORY_MOVED",f=>async url=>url.includes("?page=2&")?read([unrelated,alias,wanted,duplicate])(url):f(url)],
  ["first page changes during scan",[unrelated,alias,wanted],wanted.id,"INVENTORY_MOVED",f=>{let times=0;return async url=>{const data=await f(url);if(url.includes("?page=1&")&&++times===2)data.result=[duplicate,alias];return data;};}],
- ["busy legacy result.items shape rejected",[wanted],wanted.id,"INVENTORY_INCOMPLETE",f=>async url=>{const data=await f(url);data.result={items:data.result};return data;}],
- ["invalid page length",[unrelated,alias,wanted],wanted.id,"INVENTORY_PAGE_LENGTH",f=>async url=>{const data=await f(url);data.result.pop();return data;}],
+ ["busy legacy result.items shape rejected",[wanted],wanted.id,"INVENTORY_FORMAT_INVALID",f=>async url=>{const data=await f(url);data.result={items:data.result};return data;}],
+ ["invalid page length",[unrelated,alias,wanted],wanted.id,"INVENTORY_PAGE_LENGTH",f=>async url=>{const data=await f(url);data.result_info.count=data.result.length+1;return data;}],
  ["late duplicate after initially stable full sweep",[wanted,alias,unrelated],wanted.id,"INVENTORY_MOVED",f=>{let page1=0;return async url=>{if(url.includes("?page=1&"))page1++;return page1>2?read([wanted,alias,unrelated,duplicate])(url):f(url);};}],
  ["prefix is not exact tag",[unrelated,v(9,tag+"-suffix")],wanted.id,"CANDIDATE_NOT_OBSERVED"],
 ];
 
 for(const [name,items,expectId,expectedError,mangle] of cases) {
   test("operation tag: "+name, async () => {
-    const args={accountId:"e".repeat(32),operationId,expectedVersionId:expectId,perPage:2,maxPages:2,readPage:mangle?mangle(read(items)):read(items)};
+    const args={accountId:"e".repeat(32),operationId,requiredActiveVersionId:unrelated.id,expectedVersionId:expectId,perPage:2,maxPages:2,readPage:mangle?mangle(read(items)):read(items)};
     if(expectedError!==null) {
       await assert.rejects(verifyOperationVersions(args), {message:"EDGE_CAS_STAGE_OPERATION_"+expectedError});
     } else {
@@ -401,9 +421,9 @@ for(const [name,items,expectId,expectedError,mangle] of cases) {
 }
 test("operation tag transport only sends GET to the fixed Worker path and projects safe identity", async () => {
   const token="fixture-token-not-a-secret";
-  const mock=read([wanted]);
+  const mock=read([unrelated,wanted]);
   let calls=0;
-  const result=await readCloudflareOperationVersions({accountId:"e".repeat(32),token,operationId,expectedVersionId:wanted.id},
+  const result=await readCloudflareOperationVersions({accountId:"e".repeat(32),token,operationId,requiredActiveVersionId:unrelated.id,expectedVersionId:wanted.id},
     {sleep:async()=>{},fetchImpl:async (url,opts)=>{
       calls++; assert.equal(opts.method,"GET"); assert.equal(opts.redirect,"error");
       assert.equal(opts.headers.authorization,"Bearer "+token);
@@ -412,10 +432,10 @@ test("operation tag transport only sends GET to the fixed Worker path and projec
       return Response.json(response);
     }});
   assert.deepEqual(result,{count:1,versionId:wanted.id});
-  assert.equal(calls,4);
+  assert.equal(calls,6);
 });
 test("operation tag transport refuses forbidden and malformed without including provider data", async () => {
-  const args={accountId:"e".repeat(32),token:"fixture-token-not-a-secret",operationId,expectedVersionId:wanted.id};
+  const args={accountId:"e".repeat(32),token:"fixture-token-not-a-secret",operationId,requiredActiveVersionId:unrelated.id,expectedVersionId:wanted.id};
   await assert.rejects(readCloudflareOperationVersions(args,{fetchImpl:async()=>new Response("service-data-not-for-logs",{status:403})}),
     {message:"EDGE_CAS_STAGE_OPERATION_INVENTORY_FORBIDDEN"});
   await assert.rejects(readCloudflareOperationVersions(args,{fetchImpl:async()=>new Response("service-data-not-for-logs")}),
