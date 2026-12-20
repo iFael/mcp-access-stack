@@ -53,65 +53,89 @@ function trustedFile(info, directory) {
     && (directory ? info.isDirectory() : info.isFile() && info.nlink === 1);
 }
 
+const PSI_ENV = new Set(["MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE"]);
+
+class SmokeRefusal extends Error {
+  constructor(exitStatus, message) {
+    super(message);
+    this.exitStatus = exitStatus;
+  }
+}
+
 // Internal diagnostic/test seam. A passing observation is not a receipt or an
 // authorization. CI/archive contents cannot supply any adapter in the CLI.
 export async function runOracleCandidateSmoke(runtime) {
   const r = runtime;
-  if (r?.platform !== "linux" || r?.nodePath !== NODE ||
-      typeof r?.nodeVersion !== "string" || !/^\d+\.\d+\.\d+$/u.test(r.nodeVersion) ||
-      Number(r.nodeVersion.split(".")[0]) < 26 ||
-      !Number.isSafeInteger(r.uid) || r.uid < 1 || r.uid !== r.euid ||
-      r.argvCount !== 2 || !Array.isArray(r.execArgv) || r.execArgv.length !== 0 ||
-      !Array.isArray(r.environmentNames) || !r.environmentNames.every((v) => SAFE_ENV.has(v)) ||
-      typeof r.invocationId !== "string" || !/^[a-f0-9]{32}$/u.test(r.invocationId)) {
-    throw new Error("Isolated smoke bootstrap refused.");
-  }
-  if (!goodKernelStatus(await r.readFlag("/proc/self/status"), r.uid)) {
-    throw new Error("Missing non-root kernel containment evidence.");
-  }
-  if (!hasReadOnlyCandidateMount(await r.readFlag("/proc/self/mountinfo"))) {
-    throw new Error("Missing read-only candidate mount evidence.");
-  }
-  // These runtime observations are supplemental. They do not attest the
-  // content of a systemd unit, its syscall policy, or the mount's producer.
-  let cursor = ROOT;
-  for (const part of ["", ...PARENT.split("/")]) {
-    if (part !== "") cursor += "/" + part;
-    if (!trustedFile(await r.lstat(cursor), true)) {
-      throw new Error("Unsafe candidate directory.");
+  let exitStatus = 52;
+  let message = "Isolated worker failed.";
+  try {
+    const bootstrap = "Isolated smoke bootstrap refused.";
+    if (r?.platform !== "linux" || r?.nodePath !== NODE ||
+        typeof r?.nodeVersion !== "string" || !/^\d+\.\d+\.\d+$/u.test(r.nodeVersion) ||
+        Number(r.nodeVersion.split(".")[0]) < 26 ||
+        !Number.isSafeInteger(r.uid) || r.uid < 1 || r.uid !== r.euid ||
+        r.argvCount !== 2 || !Array.isArray(r.execArgv) || r.execArgv.length !== 0) {
+      exitStatus = 40; message = bootstrap; throw new Error();
     }
-  }
-  const files = TARGETS.map((entry) => cursor + "/" + entry);
-  for (const file of files) {
-    if (!trustedFile(await r.lstat(file), false)) {
-      throw new Error("Unsafe candidate entrypoint.");
+    const names = r.environmentNames;
+    const outside = Array.isArray(names) ? names.filter((v) => !SAFE_ENV.has(v)) : null;
+    const validInvocation = typeof r.invocationId === "string" && /^[a-f0-9]{32}$/u.test(r.invocationId);
+    if (!outside || outside.length !== 0 || !validInvocation) {
+      exitStatus = !validInvocation ? 40 : outside?.every((v) => PSI_ENV.has(v)) ? 42 : 41;
+      message = bootstrap; throw new Error();
     }
-  }
-  const run = (args, timeout) => {
-    const result = r.spawn(NODE, args, {
-      cwd: ROOT, env: { ...CHILD_ENV }, stdio: "ignore", shell: false, timeout,
-      killSignal: "SIGKILL",
-    });
-    if (result?.error || result?.signal || result?.status !== 0) {
-      throw new Error("Isolated candidate import smoke failed.");
+    exitStatus = 43; message = "Missing non-root kernel containment evidence.";
+    if (!goodKernelStatus(await r.readFlag("/proc/self/status"), r.uid)) throw new Error();
+    exitStatus = 44; message = "Missing read-only candidate mount evidence.";
+    if (!hasReadOnlyCandidateMount(await r.readFlag("/proc/self/mountinfo"))) throw new Error();
+    // These runtime observations are supplemental. They do not attest the
+    // content of a systemd unit, its syscall policy, or the mount's producer.
+    exitStatus = 45; message = "Unsafe candidate directory.";
+    let cursor = ROOT;
+    for (const part of ["", ...PARENT.split("/")]) {
+      if (part !== "") cursor += "/" + part;
+      if (!trustedFile(await r.lstat(cursor), true)) throw new Error();
     }
-  };
-  for (const file of files) {
-    run(["--no-addons", "--check", file], 5000);
-    run(["--no-addons", "--input-type=module", "--eval", SCRIPT, pathToFileURL(file).href], 10000);
+    const files = TARGETS.map((entry) => cursor + "/" + entry);
+    exitStatus = 46; message = "Unsafe candidate entrypoint.";
+    for (const [index, file] of files.entries()) {
+      let info;
+      try {
+        info = await r.lstat(file);
+      } catch (error) {
+        if (index === 1 && error?.code === "ENOENT") exitStatus = 47;
+        throw new Error();
+      }
+      if (!trustedFile(info, false)) throw new Error();
+    }
+    const run = (args, timeout) => {
+      const result = r.spawn(NODE, args, {
+        cwd: ROOT, env: { ...CHILD_ENV }, stdio: "ignore", shell: false, timeout,
+        killSignal: "SIGKILL",
+      });
+      if (result?.error || result?.signal || result?.status !== 0) throw new Error();
+    };
+    message = "Isolated candidate import smoke failed.";
+    for (const [index, file] of files.entries()) {
+      exitStatus = 48 + 2 * index;
+      run(["--no-addons", "--check", file], 5000);
+      exitStatus += 1;
+      run(["--no-addons", "--input-type=module", "--eval", SCRIPT, pathToFileURL(file).href], 10000);
+    }
+    // Exit zero is a liveness signal only; the imported code is not a trusted
+    // observer and can exit early. No file/FD/stdout is used to prove authorization.
+    return Object.freeze({ status: "smoke_completed", permitsMaintenance: false });
+  } catch {
+    throw new SmokeRefusal(exitStatus, message);
   }
-  // Exit zero is a liveness signal only; the imported code is not a trusted
-  // observer and can exit early. No file/FD/stdout is used to prove authorization.
-  return Object.freeze({ status: "smoke_completed", permitsMaintenance: false });
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const ok = await runOracleCandidateSmoke({
+  process.exitCode = await runOracleCandidateSmoke({
     platform: process.platform, nodeVersion: process.versions.node, nodePath: process.execPath,
     uid: process.getuid?.(), euid: process.geteuid?.(), argvCount: process.argv.length,
     execArgv: process.execArgv, environmentNames: Object.keys(process.env),
     invocationId: process.env.INVOCATION_ID,
     readFlag: (name) => readFile(name, "utf8"), lstat, spawn: spawnSync,
-  }).then(() => true, () => false);
-  if (!ok) process.exitCode = 1;
+  }).then(() => 0, (failure) => failure instanceof SmokeRefusal ? failure.exitStatus : 52);
 }
