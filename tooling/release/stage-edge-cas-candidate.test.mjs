@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
+import { operationTag, verifyOperationVersions, readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
@@ -291,10 +292,11 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
     "expected_contract_revision", "operation_id",
   ]);
   for (const name of ["expected_active_deployment_id", "expected_active_version_id",
-    "expected_contract_revision", "operation_id"]) {
+    "expected_contract_revision"]) {
     assert.equal(yaml.on.workflow_dispatch.inputs[name].required, false, name);
   }
-  assert.equal(yaml["run-name"], "mcp-edge-stage-${{ inputs.operation_id || github.run_id }}");
+  assert.equal(yaml.on.workflow_dispatch.inputs.operation_id.required, true);
+  assert.equal(yaml["run-name"], "mcp-edge-stage-${{ inputs.operation_id }}");
   assert.match(workflow, /"mcp-edge-stage-" \+ env\.OPERATION_ID/u);
   assert.equal(yaml.concurrency.group, "public-release-edge");
   assert.equal(yaml.concurrency["cancel-in-progress"], false);
@@ -318,6 +320,11 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   }
   assert.equal((workflow.match(/wrangler versions upload/gu) ?? []).length, 1);
   assert.match(steps[upload].run, /wrangler versions upload --strict --keep-vars/u);
+  assert.ok(steps[upload].run.includes('--tag "mcp-edge-stage-$EDGE_CAS_STAGE_OPERATION_ID"'));
+  assert.doesNotMatch(steps[upload].run, /--preview-alias/u);
+  for (const step of [steps[pre], steps[upload], steps[verify]]) {
+    assert.equal(step.env.EDGE_CAS_STAGE_OPERATION_ID, "${{ inputs.operation_id }}");
+  }
   assert.match(steps[upload].run, /--secrets-file ["']?\$RUNNER_TEMP\/edge-cas-candidate-secrets\.json/u);
   assert.match(steps[upload].run, /stage-edge-cas-candidate\.mjs secret-file/u);
   assert.match(steps[upload].run, /trap .*rm -f.*edge-cas-candidate-secrets\.json/u);
@@ -358,4 +365,59 @@ test("pins: explicit pins pass through, empty pins are read from Cloudflare, nev
   await assert.rejects(resolvePins({}, { read }), /EDGE_CAS_STAGE_READ_CREDENTIAL_UNAVAILABLE/u);
   await assert.rejects(resolvePins(creds, { read: async () => { throw new Error("cf body"); } }),
     /EDGE_CAS_STAGE_PIN_READ_FAILED/u);
+});
+
+const operationId="12345678-1234-4abc-8def-1234567890ab",tag=operationTag(operationId);
+const v=(n,t)=>({id:"abcdef12-1234-4abc-8def-"+String(n).padStart(12,"0"),...(t?{annotations:{"workers/tag":t}}:{})});
+const unrelated=v(2,"ordinary"),alias={...v(3),preview_alias:tag,annotations:{"workers/message":tag}},wanted=v(4,tag),duplicate=v(5,tag);
+const read=(items)=>async url=>{if(!url.startsWith("https://api.cloudflare.com/client/v4/accounts/"+"e".repeat(32)+"/workers/workers/mcp-access-stack/versions?"))throw Error("URL unexpected");const m=url.match(/page=(\d+)&per_page=(\d+)$/),page=+m[1],per_page=+m[2];return {success:true,result:items.slice((page-1)*per_page,page*per_page),result_info:{page,per_page,total_count:items.length,total_pages:Math.max(1,Math.ceil(items.length/per_page))}};};
+const cases=[
+ ["before/0, alias and message ignored",[unrelated,alias],null,null],
+ ["unrelated write and candidate on page 2",[unrelated,alias,wanted],wanted.id,null],
+ ["zero after upload",[unrelated,alias],wanted.id,"CANDIDATE_NOT_OBSERVED"],
+ ["two same-tag versions across pages",[wanted,alias,unrelated,duplicate],wanted.id,"MULTIPLE_CANDIDATES"],
+ ["receipt ID disagrees",[unrelated,alias,wanted],duplicate.id,"RECEIPT_MISMATCH"],
+ ["before tag already exists",[unrelated,wanted],null,"TAG_ALREADY_USED"],
+ ["duplicate provider page rows",[unrelated,alias,wanted,unrelated],wanted.id,"DUPLICATE_ID"],
+ ["list cap exceeded",[unrelated,alias,wanted,duplicate,v(6)],wanted.id,"INVENTORY_INCOMPLETE"],
+ ["no pagination proof",[unrelated,alias,wanted],wanted.id,"INVENTORY_INCOMPLETE",f=>async url=>{const data=await f(url);delete data.result_info;return data;}],
+ ["page totals move mid-scan",[unrelated,alias,wanted],wanted.id,"INVENTORY_MOVED",f=>async url=>url.includes("?page=2&")?read([unrelated,alias,wanted,duplicate])(url):f(url)],
+ ["first page changes during scan",[unrelated,alias,wanted],wanted.id,"INVENTORY_MOVED",f=>{let times=0;return async url=>{const data=await f(url);if(url.includes("?page=1&")&&++times===2)data.result=[duplicate,alias];return data;};}],
+ ["busy legacy result.items shape rejected",[wanted],wanted.id,"INVENTORY_INCOMPLETE",f=>async url=>{const data=await f(url);data.result={items:data.result};return data;}],
+ ["invalid page length",[unrelated,alias,wanted],wanted.id,"INVENTORY_PAGE_LENGTH",f=>async url=>{const data=await f(url);data.result.pop();return data;}],
+ ["late duplicate after initially stable full sweep",[wanted,alias,unrelated],wanted.id,"INVENTORY_MOVED",f=>{let page1=0;return async url=>{if(url.includes("?page=1&"))page1++;return page1>2?read([wanted,alias,unrelated,duplicate])(url):f(url);};}],
+ ["prefix is not exact tag",[unrelated,v(9,tag+"-suffix")],wanted.id,"CANDIDATE_NOT_OBSERVED"],
+];
+
+for(const [name,items,expectId,expectedError,mangle] of cases) {
+  test("operation tag: "+name, async () => {
+    const args={accountId:"e".repeat(32),operationId,expectedVersionId:expectId,perPage:2,maxPages:2,readPage:mangle?mangle(read(items)):read(items)};
+    if(expectedError!==null) {
+      await assert.rejects(verifyOperationVersions(args), {message:"EDGE_CAS_STAGE_OPERATION_"+expectedError});
+    } else {
+      assert.deepEqual(await verifyOperationVersions(args), expectId===null?{count:0}:{count:1,versionId:expectId});
+    }
+  });
+}
+test("operation tag transport only sends GET to the fixed Worker path and projects safe identity", async () => {
+  const token="fixture-token-not-a-secret";
+  const mock=read([wanted]);
+  let calls=0;
+  const result=await readCloudflareOperationVersions({accountId:"e".repeat(32),token,operationId,expectedVersionId:wanted.id},
+    {sleep:async()=>{},fetchImpl:async (url,opts)=>{
+      calls++; assert.equal(opts.method,"GET"); assert.equal(opts.redirect,"error");
+      assert.equal(opts.headers.authorization,"Bearer "+token);
+      assert.match(url,/\/workers\/workers\/mcp-access-stack\/versions\?/u);
+      const response=await mock(url);
+      return Response.json(response);
+    }});
+  assert.deepEqual(result,{count:1,versionId:wanted.id});
+  assert.equal(calls,4);
+});
+test("operation tag transport refuses forbidden and malformed without including provider data", async () => {
+  const args={accountId:"e".repeat(32),token:"fixture-token-not-a-secret",operationId,expectedVersionId:wanted.id};
+  await assert.rejects(readCloudflareOperationVersions(args,{fetchImpl:async()=>new Response("service-data-not-for-logs",{status:403})}),
+    {message:"EDGE_CAS_STAGE_OPERATION_INVENTORY_FORBIDDEN"});
+  await assert.rejects(readCloudflareOperationVersions(args,{fetchImpl:async()=>new Response("service-data-not-for-logs")}),
+    {message:"EDGE_CAS_STAGE_OPERATION_INVENTORY_INVALID_JSON"});
 });

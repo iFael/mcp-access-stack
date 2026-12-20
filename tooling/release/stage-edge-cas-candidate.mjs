@@ -6,6 +6,7 @@ import { inspectPublisherReadOnly } from "./inspect-cloudflare-publisher-policy.
 import { validateActiveProvenance, readUploadedVersionId, verifyUploadedVersion } from "./stage-edge-beta84-bridge-guard.mjs";
 import { classifyUploadLogFile } from "./diagnose-edge-beta84-stage-upload.mjs";
 import { CATALOG } from "./activate-edge-catalog.mjs";
+import { operationTag, readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const HEX32 = /^[a-f0-9]{32}$/u;
@@ -243,6 +244,8 @@ async function main() {
     console.log("EDGE_CAS_STAGE_LOCAL_CONTRACT_VERIFIED");
     return;
   }
+  const operationId = process.env.EDGE_CAS_STAGE_OPERATION_ID;
+  const tag = operationTag(operationId);
   if (mode === "before") {
     const first = await activeSnapshot(input);
     const report = await inspectPublisherReadOnly({
@@ -262,16 +265,17 @@ async function main() {
     }));
     requirePublisherPrerequisites(report, input.expectedDeployment, input.expectedVersion,
       { bundledSecret: true, plannedPlainVarAddition: addition !== undefined });
+    await readCloudflareOperationVersions({ accountId: input.accountId, token: input.token, operationId });
     const second = await activeSnapshot(input);
     verifyNoTrafficChange(first, second);
     await writeFile(path.join(input.temp, BASELINE), JSON.stringify({
-      ...first, revision: input.expectedRevision,
+      ...first, revision: input.expectedRevision, operationId,
     }), { flag: "wx", mode: 0o600 });
     console.log("EDGE_CAS_STAGE_SAFE_BASELINE_VERIFIED");
     return;
   }
   const baseline = JSON.parse(await readFile(path.join(input.temp, BASELINE), "utf8"));
-  if (baseline.revision !== input.expectedRevision ||
+  if (baseline.operationId !== operationId || baseline.revision !== input.expectedRevision ||
       baseline.deploymentId !== input.expectedDeployment ||
       baseline.activeVersionId !== input.expectedVersion) deny("BASELINE_MISMATCH");
   const uploadLog = await readFile(path.join(input.temp, LOG), "utf8");
@@ -291,7 +295,11 @@ async function main() {
     if (comparison.plannedPlainVarAddition !== "added") deny("PLAIN_VAR_ADDITION_UNVERIFIED");
     console.log("EDGE_CAS_STAGE_PLANNED_PLAIN_VAR_ADDITION_VERIFIED");
   }
+  await readCloudflareOperationVersions({
+    accountId: input.accountId, token: input.token, operationId, expectedVersionId: uploaded,
+  });
   verifyNoTrafficChange(baseline, await activeSnapshot(input));
+  console.log("EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=" + tag + " version_id=" + uploaded);
   if (!process.env.GITHUB_OUTPUT) deny("OUTPUT_UNAVAILABLE");
   await appendFile(process.env.GITHUB_OUTPUT, "version_id=" + uploaded + "\n", "utf8");
   console.log("EDGE_CAS_STAGE_UPLOADED_NO_TRAFFIC version_id=" + uploaded);
