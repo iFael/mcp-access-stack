@@ -1,5 +1,6 @@
 import type { AccountStorage } from "./account-store.js";
 import type { BrowserOnlyConnectorLane } from "./browser-only-connector.js";
+import { readBrowserOnlyDesktopSocketScope } from "./browser-only-desktop-route.js";
 import type { BrowserOnlyViewerConsentGrant } from "./browser-only-viewer-consent.js";
 import { createBrowserOnlyWatchFanout } from "./browser-only-viewer-fanout.js";
 import { BrowserOnlyViewerSessions, browserOnlyViewerPath } from "./browser-only-viewer-sessions.js";
@@ -59,8 +60,11 @@ export class BrowserOnlyReadOnlyViewer {
     const url = new URL(request.url);
     const base = browserOnlyViewerPath(scope);
     if (url.origin !== this.ports.origin || url.search || url.hash || request.method !== "GET" ||
-        request.signal.aborted || (url.pathname !== base && (url.pathname !== base + "/desktop" ||
-          request.headers.get("origin") !== this.ports.origin || request.headers.get("sec-fetch-site") !== "same-origin"))) return false;
+        request.signal.aborted) return false;
+    if (url.pathname !== base) {
+      const desktopScope = readBrowserOnlyDesktopSocketScope(request, this.ports.origin);
+      if (!desktopScope || browserOnlyViewerPath(desktopScope) !== base) return false;
+    }
     const canonical = new Request(this.ports.origin + base, { headers: request.headers, signal: request.signal });
     const target = await this.#readTarget(tx, scope);
     return !!target && !!await this.#sessions.current(tx, canonical, target.watch) && !request.signal.aborted;

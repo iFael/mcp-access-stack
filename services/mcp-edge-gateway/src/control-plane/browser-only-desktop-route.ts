@@ -36,9 +36,14 @@ export type BrowserOnlyDesktopScope = Readonly<{ runtimeId: string; browserEpoch
  * are normalized exactly the same way as the canonical Viewer link. */
 export function readBrowserOnlyDesktopSocketScope(request: Request, origin: string): BrowserOnlyDesktopScope | null {
   const url = originOf(request, origin);
+  // Chromium's native WebSocket handshake may omit Fetch Metadata (crbug.com/40922285).
+  // Only WSS accepts absence; a supplied token must be exactly same-origin.
+  // This is a routing check, not authority: exact Origin, watch/session and
+  // receipt-bound device proof are independently required below.
+  const fetchSite = request.headers.get("sec-fetch-site");
   if (!url || url.hash || request.method !== "GET" || request.headers.has("authorization") ||
       request.headers.get("upgrade")?.toLowerCase() !== "websocket" ||
-      request.headers.get("sec-fetch-site") !== "same-origin") return null;
+      (fetchSite !== null && fetchSite !== "same-origin")) return null;
   const parts = url.pathname.split("/");
   if (parts.length !== 8 || parts[0] !== "" || parts[1] !== "viewer" ||
       parts[2] !== "runtime" || parts[7] !== "desktop") return null;
@@ -152,11 +157,17 @@ function project(s: DesktopControlSnapshot) {
     originSha256, siteId, tabId, selectionRevision, leaseExpiresAtMs });
 }
 
+function isCanonicalDesktopUpgrader(request: Request, pagePath: string, scope: BrowserOnlyDesktopScope,
+  ports: BrowserOnlyDesktopRoutePorts): boolean {
+  if (!ports.enabled() || pagePath !== browserOnlyViewerPath(scope)) return false;
+  const canonical = readBrowserOnlyDesktopSocketScope(request, ports.origin);
+  return canonical !== null && browserOnlyViewerPath(canonical) === pagePath;
+}
+
 export async function serveBrowserOnlyDesktopSocket(
   request: Request, pagePath: string, scope: BrowserOnlyDesktopScope, socket: Socket, ports: BrowserOnlyDesktopRoutePorts,
 ): Promise<boolean> {
-  if (!ports.enabled() || request.method !== "GET" || request.headers.get("upgrade")?.toLowerCase() !== "websocket" ||
-      originOf(request, ports.origin)?.pathname !== pagePath + "/desktop") return false;
+  if (!isCanonicalDesktopUpgrader(request, pagePath, scope, ports)) return false;
   let release: (() => void) | null = null;
   let closed = false;
   let processing = false;
@@ -240,8 +251,7 @@ export async function serveBrowserOnlyDesktopSocket(
 export async function handleBrowserOnlyDesktopSocket(
   request: Request, pagePath: string, scope: BrowserOnlyDesktopScope, ports: BrowserOnlyDesktopRoutePorts,
 ): Promise<Response> {
-  if (!ports.enabled() || request.method !== "GET" || request.headers.get("upgrade")?.toLowerCase() !== "websocket" ||
-      originOf(request, ports.origin)?.pathname !== pagePath + "/desktop") return deny();
+  if (!isCanonicalDesktopUpgrader(request, pagePath, scope, ports)) return deny();
   try {
     const host = globalThis as typeof globalThis & {
       WebSocketPair?: new () => Readonly<{ 0: WebSocket; 1: Socket }>;

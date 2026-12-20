@@ -75,15 +75,14 @@ export function createBrowserOnlyDesktopComposition(ports: Ports) {
       // Retain only the original authenticated watch selection for repeated
       // transaction checks. The HTTP upgrade request's signal is not a grant;
       // socket disposal independently destroys the association.
+      const retained = new Headers();
+      for (const field of ["cookie", "origin", "upgrade", "sec-fetch-site"] as const) {
+        const value = request.headers.get(field);
+        if (value !== null) retained.set(field, value);
+      }
       const selected = Object.freeze({
         scope: Object.freeze({ ...scope }),
-        request: new Request(origin + browserOnlyViewerPath(scope) + "/desktop", {
-          headers: new Headers({
-            cookie: request.headers.get("cookie") ?? "",
-            origin: request.headers.get("origin") ?? "",
-            "sec-fetch-site": request.headers.get("sec-fetch-site") ?? "",
-          }),
-        }),
+        request: new Request(origin + browserOnlyViewerPath(scope) + "/desktop", { headers: retained }),
       });
       sockets.set(socket, selected);
       return () => { if (sockets.get(socket) === selected) sockets.delete(socket); };

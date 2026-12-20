@@ -19,7 +19,7 @@ type WebSocketClose = 1000 | 1001 | 1002 | 1003 | 1005 | 1006 | 1007 | 1008 | 10
 export function createComposedDesktopWireEvidence() {
   return {
     upgrade: "not-seen" as UpgradeBoundary,
-    exactOrigin: null as boolean | null, sameOriginFetch: null as boolean | null,
+    exactOrigin: null as boolean | null, fetchSite: "not-seen" as "not-seen" | "absent" | "same-origin" | "other",
     watch: "not-observed" as "not-observed" | "allowed" | "denied",
     challengeSent: false, proofReceived: false, readySent: false,
     serverClose: null as WebSocketClose | null,
@@ -89,7 +89,8 @@ export function composedDesktopUpgrade(fixture: Desktop, evidence: WireEvidence)
     const url = new URL(incoming.url ?? "/", origin);
     if (!url.pathname.startsWith("/viewer/runtime/") || !url.pathname.endsWith("/desktop")) return false;
     evidence.exactOrigin = incoming.headers.origin === origin.origin;
-    evidence.sameOriginFetch = incoming.headers["sec-fetch-site"] === "same-origin";
+    const fetchSite = incoming.headers["sec-fetch-site"];
+    evidence.fetchSite = fetchSite === undefined ? "absent" : fetchSite === "same-origin" ? "same-origin" : "other";
     if (url.origin !== origin.origin) { evidence.upgrade = "path-or-headers-rejected"; absent(raw); return true; }
     const lifecycle = new AbortController();
     raw.once("close", () => lifecycle.abort());
@@ -106,10 +107,12 @@ export function composedDesktopUpgrade(fixture: Desktop, evidence: WireEvidence)
     const socket: SocketPort = {
       accept() {
         if (lifecycle.signal.aborted || raw.destroyed || ws) throw new Error("Fixture desktop upgrade is not live");
-        server.handleUpgrade(incoming, raw, head, accepted => { ws = accepted; });
+        server.handleUpgrade(incoming, raw, head, accepted => {
+          ws = accepted;
+          evidence.upgrade = "accepted";
+          accepted.on("close", code => { evidence.serverClose = closeCategory(code); });
+        });
         if (!ws) { evidence.upgrade = "upgrade-adapter-failed"; throw new Error("Fixture desktop upgrade was not accepted"); }
-        evidence.upgrade = "accepted";
-        ws.on("close", code => { evidence.serverClose = closeCategory(code); });
       },
       close(code, reason) { ws?.close(code, reason); },
       send(text) {
@@ -314,16 +317,17 @@ export async function proveComposedDesktop(pc: Page, iphone: Page, link: string,
     await desktopOperation("desktop-channel-ready", async () =>
       requireUiOutcome(pc, "desktop-channel-ready", "Controle ativo neste PC. Selecione a imagem para usar o teclado.",
         "Controle encerrado. O acompanhamento continua.", "transport-closed"));
+    process.stderr.write("[vm2-desktop-channel] " + JSON.stringify({ stage: "ready", fetchSite: channel.wire.fetchSite }) + "\n");
   } catch (error) {
     // Snapshot synchronously at failure. A browser read here could obscure
     // the original error or let the lease expire before it is observed.
     const { leaseCurrent, connectorCurrent, nativeIpcConnected } = channel.live();
     const { observed, challengeReceived, proofSent, readyReceived, closed, error: browserError } = browser.state;
-    const { upgrade, exactOrigin, sameOriginFetch, watch, challengeSent, proofReceived, readySent, serverClose } = channel.wire;
+    const { upgrade, exactOrigin, fetchSite, watch, challengeSent, proofReceived, readySent, serverClose } = channel.wire;
     process.stderr.write("[vm2-desktop-channel] " + JSON.stringify({
       stage: "pre-input-handshake", leaseCurrent, connectorCurrent, nativeIpcConnected,
       browser: { observed, challengeReceived, proofSent, readyReceived, closed, error: browserError },
-      server: { upgrade, exactOrigin, sameOriginFetch, watch, challengeSent, proofReceived, readySent, serverClose },
+      server: { upgrade, exactOrigin, fetchSite, watch, challengeSent, proofReceived, readySent, serverClose },
     }) + "\n");
     throw error;
   } finally {

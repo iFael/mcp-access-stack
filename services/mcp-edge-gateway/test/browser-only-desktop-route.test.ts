@@ -1,15 +1,13 @@
 import { describe, expect, it, jest } from "@jest/globals";
-import { handleBrowserOnlyDesktopSetup, serveBrowserOnlyDesktopSocket,
+import { handleBrowserOnlyDesktopSetup, readBrowserOnlyDesktopSocketScope, serveBrowserOnlyDesktopSocket,
   type BrowserOnlyDesktopRoutePorts } from "../src/control-plane/browser-only-desktop-route.js";
 import type { DesktopControlSnapshot } from "../src/control-plane/browser-only-desktop-control.js";
 
 const origin = "https://edge.example";
 const id = "c7ec3885-e60c-4077-aaed-b23bf79b8c7c";
-const pagePath = "/viewer/runtime/rt_runtime/" + id + "/task-" + id + "/direct%3Atab";
+const baseScope = { tabId: id, runtimeId: "rt_" + id, browserEpoch: id, taskId: "task-" + id };
+const pagePath = "/viewer/runtime/" + [baseScope.runtimeId, baseScope.browserEpoch, baseScope.taskId, baseScope.tabId].join("/");
 const endpoint = pagePath + "/desktop";
-const baseScope = {
-  tabId: "direct:tab", runtimeId: "rt_runtime", browserEpoch: id, taskId: "task-" + id,
-};
 const snapshot = {
   ...baseScope, origin, expiresAtMs: Date.now() + 60_000, ownerUserId: "usr_owner", clientId: "client-owner",
   credentialVersion: "v1", registrationId: "brg_registration", slotRevision: 1, serverKeyFingerprint: "a".repeat(64),
@@ -62,6 +60,45 @@ function fixture(authorized = true, enabled = true) {
 }
 
 describe("protected VM2 desktop HTTP/socket entry seam", () => {
+  it("accepts absent or sole same-origin WSS metadata, never contradictory or malformed metadata", async () => {
+    for (const values of [[], ["same-origin"], [""], ["same-origin", "same-origin"],
+      ["same-site"], ["cross-site"], ["none"], ["unknown"], ["same-origin, cross-site"]]) {
+      const f = fixture();
+      const request = f.request();
+      for (const value of values) request.headers.append("sec-fetch-site", value);
+      const allowed = values.length === 0 || values.length === 1 && values[0] === "same-origin";
+      expect(readBrowserOnlyDesktopSocketScope(request, origin)).toEqual(allowed ? baseScope : null);
+      expect(await serveBrowserOnlyDesktopSocket(request, pagePath, baseScope, f.socket, f.ports)).toBe(allowed);
+      expect(f.socket.accepted).toBe(allowed);
+      expect(f.beginControl).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      if (allowed) {
+        expect(f.forward).not.toHaveBeenCalled();
+        await f.socket.input({ type: "input", sequence: 1, event: { kind: "key", key: "ArrowDown" } });
+      }
+    }
+  });
+
+  it("requires exact allowed Origin and canonical scope even without WS Fetch Metadata", async () => {
+    const f = fixture();
+    const noOrigin = f.request();
+    noOrigin.headers.delete("origin");
+    const unexpectedOrigin = f.request(endpoint, "https://another.edge.example");
+    const opaqueOrigin = f.request(endpoint, "null");
+    const bearer = f.request();
+    bearer.headers.set("authorization", "Bearer fixture");
+    const query = f.request(endpoint + "?extra=fixture");
+    const alternateTab = { ...baseScope, tabId: "12000000-2000-4000-8000-000000000021" };
+    for (const request of [noOrigin, unexpectedOrigin, opaqueOrigin, bearer, query]) {
+      expect(readBrowserOnlyDesktopSocketScope(request, origin)).toBeNull();
+      expect(await serveBrowserOnlyDesktopSocket(request, pagePath, baseScope, f.socket, f.ports)).toBe(false);
+    }
+    expect(await serveBrowserOnlyDesktopSocket(f.request(), pagePath, alternateTab, f.socket, f.ports)).toBe(false);
+    const unauthenticated = fixture(false);
+    expect(await serveBrowserOnlyDesktopSocket(unauthenticated.request(), pagePath, baseScope,
+      unauthenticated.socket, unauthenticated.ports)).toBe(false);
+    expect(f.beginControl).not.toHaveBeenCalled();
+    expect(unauthenticated.beginControl).not.toHaveBeenCalled();
+  });
   it("keeps the view cookie insufficient; accepted socket needs its independent proof before input", async () => {
     const f = fixture();
     expect(await serveBrowserOnlyDesktopSocket(f.request(), pagePath, baseScope, f.socket, f.ports)).toBe(true);
@@ -102,6 +139,9 @@ describe("protected VM2 desktop HTTP/socket entry seam", () => {
       .toBe(404);
     expect((await handleBrowserOnlyDesktopSetup(f.setup({ action: "begin", publicKey }, "https://other.example"), f.ports)).status)
       .toBe(404);
+    const missing = f.setup({ action: "begin", publicKey });
+    missing.headers.delete("sec-fetch-site");
+    expect((await handleBrowserOnlyDesktopSetup(missing, f.ports)).status).toBe(404);
     expect(f.beginPairing).not.toHaveBeenCalled();
     expect((await handleBrowserOnlyDesktopSetup(f.setup({ action: "begin", publicKey }), f.ports)).status).toBe(200);
     expect(f.beginPairing).toHaveBeenCalledTimes(1);

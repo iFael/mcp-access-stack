@@ -150,6 +150,7 @@ async function fixture() {
     originSha256: "a".repeat(64), expiresAtMs: now + 4500, leaseExpiresAtMs: now + 45_000 };
   let current = receipt;
   let eligible = true;
+  const observedMetadata: Array<string | null> = [];
   const applied: Array<Parameters<BrowserOnlyDesktopRoutePorts["forward"]>[0]> = [];
   let queue = Promise.resolve<unknown>(null);
   const desktop = createBrowserOnlyDesktopComposition({
@@ -172,17 +173,21 @@ async function fixture() {
           ? { sessionStorageKey: "fixture:setup", userId: slot.ownerUserId, credentialVersion, expiresAt: now + 45_000 } : null,
       beginBrowserOnlyConnectionSession: async () => null,
     },
-    readWatchEligibility: async (_tx, request, target) =>
-      eligible && browserOnlyViewerPath(target) === path && request.headers.get("cookie") === "watch=fixture",
+    readWatchEligibility: async (_tx, request, target) => {
+      observedMetadata.push(request.headers.get("sec-fetch-site"));
+      return eligible && browserOnlyViewerPath(target) === path && request.headers.get("origin") === origin &&
+        request.headers.get("upgrade") === "websocket" && request.headers.get("cookie") === "watch=fixture";
+    },
   });
   const setup = (body: unknown, cookie = "setup=fixture") => desktop.setup(new Request(origin + "/setup/vm2/desktop", {
     method: "POST", headers: { origin, cookie, "sec-fetch-site": "same-origin", "content-type": "application/json" },
     body: JSON.stringify(body),
   }));
-  const attach = (socket: ClientSocket) => desktop.serve(new Request(origin + path + "/desktop", {
-    headers: { origin, cookie: "watch=fixture", upgrade: "websocket", "sec-fetch-site": "same-origin", "user-agent": "Chromium desktop" },
+  const attach = (socket: ClientSocket, fetchSite?: "same-origin") => desktop.serve(new Request(origin + path + "/desktop", {
+    headers: { origin, cookie: "watch=fixture", upgrade: "websocket", "user-agent": "Chromium desktop",
+      ...(fetchSite ? { "sec-fetch-site": fetchSite } : {}) },
   }), scope, socket);
-  return { attach, setup, applied, rotate: () => { current = { ...current, selectionRevision: 10 }; },
+  return { attach, setup, applied, observedMetadata, rotate: () => { current = { ...current, selectionRevision: 10 }; },
     stopWatching: () => { eligible = false; } };
 }
 async function sign(pair: CryptoKeyPair, statement: unknown) {
@@ -205,14 +210,16 @@ test("separate desktop proof on the same Viewer URL, before effects and after ex
   expect((await f.setup(confirmation)).status).toBe(200);
   expect((await f.setup(confirmation)).status).toBe(404);
   const pc = new ClientSocket(), noKey = new ClientSocket(), stale = new ClientSocket(), reordered = new ClientSocket();
-  const authorize = async (socket: ClientSocket) => {
-    expect(await f.attach(socket)).toBe(true);
+  const authorize = async (socket: ClientSocket, site?: "same-origin") => {
+    expect(await f.attach(socket, site)).toBe(true);
     const { id: challengeId, statement } = socket.sent[0] ?? {};
     await socket.receive({ type: "proof", id: challengeId, signature: await sign(key, statement) });
     expect(socket.sent[1]).toEqual({ type: "ready" });
   };
   try {
     await authorize(pc);
+    expect(f.observedMetadata.length).toBeGreaterThan(1);
+    expect(f.observedMetadata.every(value => value === null)).toBe(true);
     expect(await f.attach(noKey)).toBe(true);
     const click = input(1, { kind: "click", x: 18, y: 22, width: 800, height: 600 });
     await noKey.receive(click);
@@ -222,7 +229,10 @@ test("separate desktop proof on the same Viewer URL, before effects and after ex
     await pc.receive(input(2, { kind: "text", text: "VM2 fixture" }));
     expect(pc.sent.slice(2)).toEqual([{ type: "applied", sequence: 1 }, { type: "applied", sequence: 2 }]);
     expect(f.applied.map(row => row.binding.tabId)).toEqual([scope.tabId, scope.tabId]);
-    await authorize(reordered);
+    const metadataBefore = f.observedMetadata.length;
+    await authorize(reordered, "same-origin");
+    expect(f.observedMetadata.slice(metadataBefore).length).toBeGreaterThan(1);
+    expect(f.observedMetadata.slice(metadataBefore).every(value => value === "same-origin")).toBe(true);
     await reordered.receive(input(2, { kind: "text", text: "too early" }));
     expect(reordered.closed).toBe(true);
     await authorize(stale);
