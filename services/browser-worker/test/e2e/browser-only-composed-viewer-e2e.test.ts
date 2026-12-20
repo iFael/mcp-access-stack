@@ -13,7 +13,9 @@ import { chromium, type Browser } from "playwright";
 import ts from "typescript";
 
 import { openInheritedBWireFixture } from "./browser-only-inherited-b-wire-fixture.js";
-import { composedDesktopUpgrade, proveComposedDesktop } from "./browser-only-composed-desktop-fixture.js";
+import {
+  ComposedDesktopProofError, composedDesktopUpgrade, fixtureBoundaryCode, proveComposedDesktop,
+} from "./browser-only-composed-desktop-fixture.js";
 import { createBrowserOnlyDesktopComposition } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-composition.js";
 import { BROWSER_ONLY_DESKTOP_SETUP_PATH } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-route.js";
 import { readBrowserOnlyDesktopOrigin } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-setup-page.js";
@@ -444,7 +446,8 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
   let stopServer = async () => {};
   const phaseLifetime = new AbortController();
   let proofStage = "fixture startup";
-  let primaryFailure: unknown;
+  class NativeFixtureWorkerExitError extends Error {}
+  let primaryFailure: Error | undefined;
   const previewDirectory = openFromChat ? process.env.MCP_TEST_NATIVE_VIEWER_PREVIEW_DIR : undefined;
   let previewPng: string | null = null;
   try {
@@ -1013,8 +1016,14 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     expect(legacy).toBe(0);
     }
   } catch (error) {
-    primaryFailure = error;
-    throw error;
+    if (!openFromChat) throw error;
+    const detail = error instanceof ComposedDesktopProofError
+      ? { operation: error.operation, code: error.code }
+      : { operation: proofStage === "revocation clears the same two authorized surfaces" ? "revoke" : "test-gate",
+          code: fixtureBoundaryCode(error) };
+    process.stderr.write("[vm2-native-proof] " + JSON.stringify({ phase: "primary", stage: proofStage, ...detail }) + "\n");
+    primaryFailure = new Error("Native B proof failed (" + proofStage + "; " + detail.operation + ": " + detail.code + ")");
+    throw primaryFailure;
   } finally {
     release.resolve();
     nextRelease.resolve();
@@ -1031,7 +1040,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         try { await done; } finally { clearTimeout(killTimer); }
       }
       if (openFromChat && (worker.exitCode !== 0 || worker.signalCode !== null)) {
-        throw new Error("Native B child cleanup was not clean (exit=" + worker.exitCode + ", signal=" + worker.signalCode + ")");
+        throw new NativeFixtureWorkerExitError();
       }
     };
     if (openFromChat) {
@@ -1041,7 +1050,16 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         ["exact Worker exit", stopChild], ["viewer browser close", async () => { await chrome?.close(); }],
         ["fixture HTTPS close", stopServer], ["temporary fixture removal", () => rm(directory, { recursive: true, force: true })],
       ] as const) {
-        try { await cleanup(); } catch (error) { cleanupErrors.push(error); failedSteps.push(step); }
+        try { await cleanup(); } catch (error) {
+          const code = error instanceof NativeFixtureWorkerExitError ? "child-exit-not-clean" : fixtureBoundaryCode(error);
+          const workerExit = step === "exact Worker exit" ? {
+            childExitCode: child?.exitCode ?? null, childSignal: child?.signalCode ?? null,
+          } : {};
+          const detail = { phase: "cleanup", stage: proofStage, operation: step, code, ...workerExit };
+          process.stderr.write("[vm2-native-proof] " + JSON.stringify(detail) + "\n");
+          cleanupErrors.push(new Error("Native B cleanup failed (" + step + ": " + code + ")"));
+          failedSteps.push(step);
+        }
       }
       if (cleanupErrors.length) throw new AggregateError(
         primaryFailure ? [primaryFailure, ...cleanupErrors] : cleanupErrors,

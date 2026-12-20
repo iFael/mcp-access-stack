@@ -96,7 +96,8 @@ it("does not dial from the protected mode without an exact, current scope from t
   const connect = jest.fn(async () => null);
   for (const localScope of [undefined, { ...f.scope, ownerUserId: "usr_" + randomUUID() },
     { ...f.scope, taskId: "not-local" }, f.scope]) {
-    const prepareOwnedWorker = jest.fn(async () => ({ ...f.prepared, ...(localScope ? { localScope } : {}) }));
+    const prepareOwnedWorker = jest.fn(async (_ownerUserId: string, _lifetime: AbortSignal) =>
+      ({ ...f.prepared, ...(localScope ? { localScope } : {}) }));
     await expect(runBrowserOnlyVm2Service({
       ...base, prepareOwnedWorker, isCurrentScope: () => localScope !== f.scope,
     }, connect)).resolves.toBe("blocked");

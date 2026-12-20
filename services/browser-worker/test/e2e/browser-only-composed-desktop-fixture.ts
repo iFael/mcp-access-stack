@@ -88,66 +88,149 @@ const toggle = "[data-mcp-vm2-control]";
 const pairLink = "[data-mcp-vm2-desktop-link]";
 const canvas = "canvas[data-mcp-vm2-frame]";
 
-async function expectColor(page: Page, channel: 0 | 1 | 2) {
-  // Poll outside the page: waitForFunction evaluates a string in the
-  // document, which the product's nonce-only CSP correctly rejects.
-  const image = page.locator(canvas);
-  const deadline = performance.now() + 4000;
-  while (performance.now() < deadline) {
-    const live = await image.evaluate((node, wantedChannel) => {
-      const CanvasElement = node.ownerDocument.defaultView?.HTMLCanvasElement;
-      if (!CanvasElement || !(node instanceof CanvasElement) ||
-          node.dataset.mcpVm2FrameCurrent !== "true") return false;
-      const rgb = node.getContext("2d")?.getImageData(22, 22, 1, 1).data;
-      return !!rgb && (rgb[wantedChannel] ?? 0) > 135 &&
-        [0, 1, 2].every(i => i === wantedChannel || (rgb[i] ?? 255) < 100);
-    }, channel, { timeout: Math.max(1, Math.ceil(deadline - performance.now())) });
-    if (live && performance.now() <= deadline) return;
-    const rest = deadline - performance.now();
-    if (rest > 0) await new Promise<void>(resolve => setTimeout(resolve, Math.min(40, rest)));
+type ColorChannel = 0 | 1 | 2;
+type ColorAction = "initial" | "after-click" | "after-typing";
+type WatchSurface = "PC" | "mobile";
+type DesktopOperation = "separate-watch-sessions" | "pairing-page" | "owner-sign-in" |
+  "pairing-proof-of-possession" | "pairing-page-close" | "PC-front" | "control-toggle" |
+  "desktop-channel-ready" | "PC-click" | "PC-idle" | "PC-typing" | "mobile-view-only" |
+  `${WatchSurface}-canvas-${ColorAction}`;
+type BoundaryCode = "deadline-exceeded" | "assertion-failed" | "transport-closed" |
+  "transport-failed" | "operation-failed";
+type DesktopCode = BoundaryCode | "watch-scope-or-mode-mismatch" | "pairing-rejected" |
+  "watch-hidden" | "no-current-frame" | "unexpected-frame-color";
+
+export class ComposedDesktopProofError extends Error {
+  constructor(readonly operation: DesktopOperation, readonly code: DesktopCode) {
+    super(operation + ": " + code);
   }
-  throw new Error(`Viewer did not display expected current color channel ${channel}`);
+}
+
+/** Keep browser/runner diagnostics useful without copying locator details,
+ * page contents, connection addresses or credential material into CI logs. */
+export function fixtureBoundaryCode(error: unknown): BoundaryCode {
+  if (!(error instanceof Error)) return "operation-failed";
+  if (error.name === "TimeoutError") return "deadline-exceeded";
+  if (error.name === "TargetClosedError" ||
+      error.message.includes("Target page, context or browser has been closed")) return "transport-closed";
+  if (error.name === "AssertionError" || "matcherResult" in error) return "assertion-failed";
+  if (/net::ERR_|ECONNRESET|ECONNREFUSED|EPIPE/u.test(error.message)) return "transport-failed";
+  return "operation-failed";
+}
+
+async function desktopOperation<T>(operation: DesktopOperation, work: () => Promise<T>): Promise<T> {
+  try { return await work(); }
+  catch (error) {
+    if (error instanceof ComposedDesktopProofError) throw error;
+    throw new ComposedDesktopProofError(operation, fixtureBoundaryCode(error));
+  }
+}
+
+async function expectColor(page: Page, wanted: ColorChannel, surface: WatchSurface, action: ColorAction) {
+  return desktopOperation(`${surface}-canvas-${action}`, async () => {
+    // Poll outside the page: waitForFunction evaluates a string in the
+    // document, which the product's nonce-only CSP correctly rejects.
+    const image = page.locator(canvas);
+    const deadline = performance.now() + 4000;
+    let last: "watch-hidden" | "no-current-frame" | "unexpected-frame-color" = "no-current-frame";
+    while (performance.now() < deadline) {
+      const state = await image.evaluate((node, wantedChannel) => {
+        const CanvasElement = node.ownerDocument.defaultView?.HTMLCanvasElement;
+        if (!CanvasElement || !(node instanceof CanvasElement) ||
+            node.dataset.mcpVm2FrameCurrent !== "true") {
+          return node.ownerDocument.visibilityState === "hidden" ? "watch-hidden" : "no-current-frame";
+        }
+        const rgb = node.getContext("2d")?.getImageData(22, 22, 1, 1).data;
+        return !!rgb && (rgb[wantedChannel] ?? 0) > 135 &&
+          [0, 1, 2].every(i => i === wantedChannel || (rgb[i] ?? 255) < 100)
+          ? "expected-frame" : "unexpected-frame-color";
+      }, wanted, { timeout: Math.max(1, Math.ceil(deadline - performance.now())) });
+      if (state === "expected-frame" && performance.now() <= deadline) return;
+      if (state !== "expected-frame") last = state;
+      const rest = deadline - performance.now();
+      if (rest > 0) await new Promise<void>(resolve => setTimeout(resolve, Math.min(40, rest)));
+    }
+    throw new ComposedDesktopProofError(`${surface}-canvas-${action}`, last);
+  });
+}
+
+async function requireUiOutcome(
+  page: Page, operation: "pairing-proof-of-possession" | "desktop-channel-ready",
+  expected: string, refusal: string, refusalCode: "pairing-rejected" | "transport-closed",
+) {
+  const outcome = await page.getByText(expected, { exact: true })
+    .or(page.getByText(refusal, { exact: true })).waitFor({ timeout: 4000 }).then(() =>
+      page.getByText(expected, { exact: true }).isVisible());
+  if (!outcome) throw new ComposedDesktopProofError(operation, refusalCode);
 }
 
 /** Both authentic Viewer sessions already watch the exact native child
  * URL; caller must install the real desktop route, never a mock input echo. */
 export async function proveComposedDesktop(pc: Page, iphone: Page, link: string, password: string) {
-  if (pc.context() === iphone.context() || pc.url() !== link || iphone.url() !== link ||
-      await iphone.locator(toggle).isVisible() || await iphone.locator(pairLink).isVisible()) {
-    throw new Error("Different Viewer scope or desktop UI visible on the iPhone watcher");
-  }
-  const setup = await pc.context().newPage();
-  try {
-    await setup.goto(new URL("/setup/vm2/desktop", link).href, { referer: link });
-    const login = setup.getByRole("button", { name: "Entrar", exact: true });
-    const approval = setup.getByRole("button", { name: "Autorizar este navegador", exact: true });
-    if (await login.isVisible()) {
-      await setup.getByLabel("Senha do proprietário").fill(password);
-      await login.click();
+  await desktopOperation("separate-watch-sessions", async () => {
+    if (pc.context() === iphone.context() || pc.url() !== link || iphone.url() !== link ||
+        await iphone.locator(toggle).isVisible() || await iphone.locator(pairLink).isVisible()) {
+      throw new ComposedDesktopProofError("separate-watch-sessions", "watch-scope-or-mode-mismatch");
     }
-    await approval.waitFor({ timeout: 4000 });
-    await setup.getByLabel("Senha do proprietário").fill(password);
-    await approval.click();
-    await setup.getByText("Controle autorizado neste navegador.", { exact: true }).waitFor({ timeout: 4000 });
-  } finally { await setup.close(); }
-
-  await pc.bringToFront();
-  await Promise.all([expectColor(pc, 0), expectColor(iphone, 0)]);
-  await pc.locator(toggle).click({ timeout: 4000 });
-  await pc.getByText("Controle ativo neste PC. Selecione a imagem para usar o teclado.", { exact: true })
-    .waitFor({ timeout: 4000 });
-  const image = pc.locator(canvas);
-  const position = await image.evaluate(node => {
-    const view = node as unknown as { width: number; height: number; getBoundingClientRect(): { width: number; height: number } };
-    const box = view.getBoundingClientRect();
-    return { x: 60 * box.width / view.width, y: 75 * box.height / view.height };
   });
-  await image.click({ position, timeout: 4000 });
-  await Promise.all([expectColor(pc, 2), expectColor(iphone, 2)]);
-  await pc.locator('[data-mcp-vm2-control-idle="true"]').waitFor({ timeout: 4000 });
-  await pc.keyboard.press("x");
-  await Promise.all([expectColor(pc, 1), expectColor(iphone, 1)]);
-  if (await iphone.locator(toggle).isVisible() || iphone.url() !== link) {
-    throw new Error("iPhone unexpectedly acquired control or navigated to a second link");
+  const setup = await desktopOperation("pairing-page", async () => pc.context().newPage());
+  let pairingFailure: unknown;
+  try {
+    await desktopOperation("owner-sign-in", async () => {
+      await setup.goto(new URL("/setup/vm2/desktop", link).href, { referer: link });
+      const login = setup.getByRole("button", { name: "Entrar", exact: true });
+      if (await login.isVisible()) {
+        await setup.getByLabel("Senha do proprietário").fill(password);
+        await login.click();
+      }
+    });
+    await desktopOperation("pairing-proof-of-possession", async () => {
+      const approval = setup.getByRole("button", { name: "Autorizar este navegador", exact: true });
+      await approval.waitFor({ timeout: 4000 });
+      await setup.getByLabel("Senha do proprietário").fill(password);
+      await approval.click();
+      await requireUiOutcome(setup, "pairing-proof-of-possession", "Controle autorizado neste navegador.",
+        "Não foi possível confirmar o controle neste navegador.", "pairing-rejected");
+    });
+  } catch (error) {
+    pairingFailure = error;
+    throw error;
+  } finally {
+    try { await desktopOperation("pairing-page-close", async () => setup.close()); }
+    catch (cleanup) {
+      if (!pairingFailure) throw cleanup;
+      // The parent gate reports the primary separately. Keep this diagnostic
+      // independent so closing the fixture tab cannot mask rejected pairing.
+      const code = cleanup instanceof ComposedDesktopProofError ? cleanup.code : fixtureBoundaryCode(cleanup);
+      process.stderr.write("[vm2-native-proof] " + JSON.stringify({
+        phase: "cleanup", stage: "desktop-pairing", operation: "pairing-page-close", code,
+      }) + "\n");
+    }
   }
+
+  await desktopOperation("PC-front", async () => pc.bringToFront());
+  await Promise.all([expectColor(pc, 0, "PC", "initial"), expectColor(iphone, 0, "mobile", "initial")]);
+  await desktopOperation("control-toggle", async () => pc.locator(toggle).click({ timeout: 4000 }));
+  await desktopOperation("desktop-channel-ready", async () =>
+    requireUiOutcome(pc, "desktop-channel-ready", "Controle ativo neste PC. Selecione a imagem para usar o teclado.",
+      "Controle encerrado. O acompanhamento continua.", "transport-closed"));
+  const image = pc.locator(canvas);
+  await desktopOperation("PC-click", async () => {
+    const position = await image.evaluate(node => {
+      const view = node as unknown as { width: number; height: number; getBoundingClientRect(): { width: number; height: number } };
+      const box = view.getBoundingClientRect();
+      return { x: 60 * box.width / view.width, y: 75 * box.height / view.height };
+    });
+    await image.click({ position, timeout: 4000 });
+  });
+  await Promise.all([expectColor(pc, 2, "PC", "after-click"), expectColor(iphone, 2, "mobile", "after-click")]);
+  await desktopOperation("PC-idle", async () =>
+    pc.locator('[data-mcp-vm2-control-idle="true"]').waitFor({ timeout: 4000 }));
+  await desktopOperation("PC-typing", async () => pc.keyboard.press("x"));
+  await Promise.all([expectColor(pc, 1, "PC", "after-typing"), expectColor(iphone, 1, "mobile", "after-typing")]);
+  await desktopOperation("mobile-view-only", async () => {
+    if (await iphone.locator(toggle).isVisible() || iphone.url() !== link) {
+      throw new ComposedDesktopProofError("mobile-view-only", "watch-scope-or-mode-mismatch");
+    }
+  });
 }
