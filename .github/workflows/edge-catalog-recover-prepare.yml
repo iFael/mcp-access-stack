@@ -186,7 +186,7 @@ jobs:
         shell: bash
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           MCP_CONTRACT_PREPARE_TOKEN: ${{ secrets.MCP_CONTRACT_PREPARE_TOKEN }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ needs.preflight.outputs.expected_active_deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ needs.preflight.outputs.expected_active_version_id }}
