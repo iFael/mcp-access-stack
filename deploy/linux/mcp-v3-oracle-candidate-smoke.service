@@ -1,0 +1,49 @@
+[Unit]
+Description=MCP V3 isolated Oracle candidate smoke (diagnostic only)
+AssertPathIsDirectory=/var/lib/mcp-v3-oracle-candidate-smoke-inbox/candidate
+
+[Service]
+Type=oneshot
+User=mcp-v3-oracle-smoke
+DynamicUser=yes
+ExecStart=/usr/local/bin/node /usr/local/libexec/mcp-v3-oracle-candidate-smoke-worker.mjs
+WorkingDirectory=/
+TimeoutStartSec=35s
+TimeoutStopSec=5s
+KillMode=control-group
+Restart=no
+UMask=0077
+LimitCORE=0
+TasksMax=48
+MemoryMax=256M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=none
+SystemCallArchitectures=native
+SystemCallFilter=~@network-io io_uring_setup io_uring_enter io_uring_register
+SystemCallErrorNumber=EPERM
+TemporaryFileSystem=/run:ro /tmp:ro /var/tmp:ro
+BindReadOnlyPaths=/var/lib/mcp-v3-oracle-candidate-smoke-inbox/candidate:/run/mcp-v3-oracle-smoke-candidate
+InaccessiblePaths=-/etc/mcp-access-stack -/opt/mcp-access-stack -/var/lib/mcp-access-stack -/var/lib/private -/etc/mcp-vm2-release-authority -/var/lib/mcp-vm2-release-authority -/usr/local/libexec/mcp-vm2-release-authority
+StandardInput=null
+StandardOutput=null
+StandardError=null
+NotifyAccess=none
+FileDescriptorStoreMax=0
+Environment=PATH=/usr/bin:/bin LANG=C LC_ALL=C
+UnsetEnvironment=NODE_OPTIONS NODE_PATH CREDENTIALS_DIRECTORY LISTEN_PID LISTEN_FDS LISTEN_FDNAMES NOTIFY_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS

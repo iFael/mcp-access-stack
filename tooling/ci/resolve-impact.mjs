@@ -142,7 +142,11 @@ function classifyPath(repositoryPath, impact) {
     impact.operationsTooling = true;
     return;
   }
-  if (projectPath.startsWith("deploy/linux/") || projectPath.startsWith("config/linux-")) {
+  if (
+    projectPath === "tooling/oracle-candidate-smoke-worker.mjs" ||
+    projectPath.startsWith("deploy/linux/") ||
+    projectPath.startsWith("config/linux-")
+  ) {
     impact.linuxRuntime = true;
     impact.operationsTooling = true;
     return;
