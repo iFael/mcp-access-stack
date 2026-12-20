@@ -3,6 +3,7 @@ import {
   parseBrowserOnlyDesktopClient, type BrowserOnlyDesktopWireRequest,
 } from "@vs-code-gpt/shared";
 import type { BrowserOnlyDesktopControl, DesktopControlSnapshot } from "./browser-only-desktop-control.js";
+import { browserOnlyViewerPath } from "./browser-only-viewer-sessions.js";
 
 const ticketBrand: unique symbol = Symbol();
 export type BrowserOnlyDesktopDispatchTicket = Readonly<{ [ticketBrand]: true }>;
@@ -31,6 +32,26 @@ const json = (value: unknown) => new Response(JSON.stringify(value), {
 });
 
 export type BrowserOnlyDesktopScope = Readonly<{ runtimeId: string; browserEpoch: string; taskId: string; tabId: string }>;
+/** Resolve only the B-only desktop subroute, never legacy control. Paths
+ * are normalized exactly the same way as the canonical Viewer link. */
+export function readBrowserOnlyDesktopSocketScope(request: Request, origin: string): BrowserOnlyDesktopScope | null {
+  const url = originOf(request, origin);
+  if (!url || url.hash || request.method !== "GET" || request.headers.has("authorization") ||
+      request.headers.get("upgrade")?.toLowerCase() !== "websocket" ||
+      request.headers.get("sec-fetch-site") !== "same-origin") return null;
+  const parts = url.pathname.split("/");
+  if (parts.length !== 8 || parts[0] !== "" || parts[1] !== "viewer" ||
+      parts[2] !== "runtime" || parts[7] !== "desktop") return null;
+  try {
+    const [runtimeId, browserEpoch, taskId, tabId] = parts.slice(3, 7).map(decodeURIComponent);
+    if (!runtimeId || !browserEpoch || !taskId || !tabId ||
+        !runtimeId.startsWith("rt_") ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(runtimeId.slice(3)) ||
+        !UUID.test(browserEpoch) || !taskId.startsWith("task-") || !UUID.test(taskId.slice(5)) || !UUID.test(tabId)) return null;
+    const scope = Object.freeze({ runtimeId, browserEpoch, taskId, tabId });
+    return url.pathname === browserOnlyViewerPath(scope) + "/desktop" ? scope : null;
+  } catch { return null; }
+}
 type Socket = {
   accept(): void;
   close(code?: number, reason?: string): void;
@@ -222,9 +243,15 @@ export async function handleBrowserOnlyDesktopSocket(
   if (!ports.enabled() || request.method !== "GET" || request.headers.get("upgrade")?.toLowerCase() !== "websocket" ||
       originOf(request, ports.origin)?.pathname !== pagePath + "/desktop") return deny();
   try {
-    const pair = new WebSocketPair();
-    return await serveBrowserOnlyDesktopSocket(request, pagePath, scope, pair[1], ports)
-      ? new Response(null, { status: 101, webSocket: pair[0] })
-      : deny();
+    const host = globalThis as typeof globalThis & {
+      WebSocketPair?: new () => Readonly<{ 0: WebSocket; 1: Socket }>;
+    };
+    if (typeof host.WebSocketPair !== "function") return deny();
+    const pair = new host.WebSocketPair();
+    if (!await serveBrowserOnlyDesktopSocket(request, pagePath, scope, pair[1], ports)) return deny();
+    // Preserve the Worker-specific upgrade capability, without making shared
+    // Node/Jammy builds depend on ambient Cloudflare WebSocket types.
+    const upgrade: ResponseInit & { webSocket: WebSocket } = { status: 101, webSocket: pair[0] };
+    return new Response(null, upgrade);
   } catch { return deny(); }
 }

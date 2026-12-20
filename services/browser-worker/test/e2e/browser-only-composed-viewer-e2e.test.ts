@@ -702,10 +702,12 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       const mobile = await chrome.newContext({ viewport: { width: 393, height: 852 }, hasTouch: true, isMobile: true });
       const mobilePage = await mobile.newPage();
       const viewers = [page, mobilePage];
-      const pixel = `(() => {
-        const c = document.querySelector("#vm2-image");
-        return c?.getContext("2d")?.getImageData(0, 0, 1, 1).data;
-      })()`;
+      const readPixel = (watchPage: typeof page) => watchPage.locator("#vm2-image").evaluate(canvas => {
+        const CanvasElement = canvas.ownerDocument.defaultView?.HTMLCanvasElement;
+        if (!CanvasElement || !(canvas instanceof CanvasElement)) return null;
+        const context = canvas.getContext("2d");
+        return context ? Array.from(context.getImageData(0, 0, 1, 1).data) : null;
+      });
       const signIn = async (watchPage: typeof page) => {
         await watchPage.goto(url);
         await watchPage.locator('input[name="owner_password"]').fill(password);
@@ -713,30 +715,41 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         await watchPage.getByRole("button", { name: "Acompanhar ao vivo" }).click();
         expect((await submitted).status()).toBe(303);
         expect(watchPage.url()).toBe(url);
-        await watchPage.waitForFunction(`(() => { const p = ${pixel}; return p && p[0] > 155 && p[2] < 85; })()`, null, { timeout: 8_000 });
+        await watchPage.getByRole("status").filter({ hasText: /^Ao vivo · somente visualização$/u })
+          .waitFor({ state: "visible", timeout: 8_000 });
+        const pixel = await readPixel(watchPage);
+        expect(pixel?.[0]).toBeGreaterThan(155);
+        expect(pixel?.[2]).toBeLessThan(85);
       };
       // Avoid a racing second sign-in against the owner's persistent attempt
       // budget. Both independently authenticated surfaces remain open together.
       await signIn(page);
       await signIn(mobilePage);
-      expect(await mobilePage.evaluate(async () => {
-        const response = await fetch(location.pathname + "/desktop", { method: "POST" });
+      const mobileControlUrl = new URL(mobilePage.url());
+      mobileControlUrl.pathname += "/desktop";
+      expect(await mobilePage.evaluate(async endpoint => {
+        const response = await fetch(endpoint, { method: "POST" });
         return response.status;
-      })).toBe(404);
-      if (previewDirectory) previewPng = await page.evaluate<string | null>(`(() => {
-        const image = document.querySelector("#vm2-image");
-        if (!image) return null;
-        const preview = document.createElement("canvas");
+      }, mobileControlUrl.href)).toBe(404);
+      if (previewDirectory) previewPng = await page.locator("#vm2-image").evaluate(image => {
+        const CanvasElement = image.ownerDocument.defaultView?.HTMLCanvasElement;
+        if (!CanvasElement || !(image instanceof CanvasElement)) return null;
+        const preview = image.ownerDocument.createElement("canvas");
         preview.width = preview.height = 2;
-        preview.getContext("2d").drawImage(image, 0, 0, 2, 2);
+        const context = preview.getContext("2d");
+        if (!context) return null;
+        context.drawImage(image, 0, 0, 2, 2);
         return preview.toDataURL("image/png");
-      })()`);
+      });
       proofStage = "revocation clears the same two authorized surfaces";
       await confirmSite(true);
       expect(await edge.lane.readBrowserOnlyOpenedSite(edge.storage)).toBeNull();
       expect(await watcher.link(receipt!)).toBeNull();
-      await Promise.all(viewers.map(watchPage =>
-        watchPage.waitForFunction(`(${pixel})?.[3] === 0`, null, { timeout: 5_000 })));
+      await Promise.all(viewers.map(async watchPage => {
+        await watchPage.getByRole("status").filter({ hasText: /^Visualização encerrada$/u })
+          .waitFor({ state: "visible", timeout: 5_000 });
+        expect((await readPixel(watchPage))?.[3]).toBe(0);
+      }));
       expect(legacy).toBe(0);
     } else {
     const keySelection = "fixture:actual-child-selection";

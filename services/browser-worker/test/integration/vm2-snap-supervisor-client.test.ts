@@ -1,3 +1,4 @@
+import { describe, expect, it } from "@jest/globals";
 import { prepareInstalledVm2SnapSupervisor, readVm2SnapSupervisorRecord } from "../../services/vm2-snap-supervisor-client.js";
 
 const record = {

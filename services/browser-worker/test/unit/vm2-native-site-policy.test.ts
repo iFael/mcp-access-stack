@@ -42,7 +42,8 @@ describe("VM2 protected native HTTP request authority", () => {
   });
 
   it("does not issue native authority for unsupported mandatory local restrictions", () => {
-    const [rule] = site.requestPolicy!.rules;
+    const rule = site.requestPolicy?.rules[0];
+    if (!rule) throw new Error("Expected the initial request rule in the VM2 policy fixture");
     expect(compileBrowserOnlyNativeAllows({ ...site, loginStrategy: "credential-broker" }, 37)).toBeNull();
     expect(compileBrowserOnlyNativeAllows({ ...site, allowedOrigins: [...site.allowedOrigins, "https://alternate.fixture.test"] }, 37)).toBeNull();
     expect(compileBrowserOnlyNativeAllows({ ...site, deniedOrigins: site.allowedOrigins }, 37)).toBeNull();

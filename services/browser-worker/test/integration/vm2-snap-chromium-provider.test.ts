@@ -127,13 +127,15 @@ describe("VM2 Snap Chromium provider", () => {
     const controller = new AbortController();
     let locked = true;
     const diagnostic = {
-      goto: jest.fn(async () => null), url: jest.fn(() => "chrome://sandbox/"),
+      goto: jest.fn<Page["goto"]>(async () => null), url: jest.fn(() => "chrome://sandbox/"),
       locator: jest.fn(() => ({ textContent: async () => "You are adequately sandboxed." })),
       isClosed: jest.fn(() => false), close: jest.fn(async () => {}),
     };
     const localContext = Object.assign(new EventEmitter(), { newPage: jest.fn(async () => diagnostic) });
     const context = localContext as unknown as BrowserContext;
-    const observeLaunched = jest.fn(async () => ({ ...installed, sandboxed: true, userDataDirectory: slot.userDataDirectory }));
+    const observeLaunched = jest.fn<Parameters<typeof createVm2SnapChromiumProvider>[0]["observeLaunched"]>(
+      async () => ({ ...installed, sandboxed: true, userDataDirectory: slot.userDataDirectory }),
+    );
     const provider = createVm2SnapChromiumProvider({
       provisioned: slot.provisioned, binding, pin, lifetime: controller.signal, requestReap: () => {},
       holdsProfileLock: () => locked, readInstalled: async () => installed, observeLaunched,
