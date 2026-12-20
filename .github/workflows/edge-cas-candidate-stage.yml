@@ -129,12 +129,13 @@ jobs:
         shell: bash
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           INPUT_ACTIVE_DEPLOYMENT_ID: ${{ inputs.expected_active_deployment_id }}
           INPUT_ACTIVE_VERSION_ID: ${{ inputs.expected_active_version_id }}
           INPUT_CONTRACT_REVISION: ${{ inputs.expected_contract_revision }}
         run: |
           set -euo pipefail
+          [[ -n "$CLOUDFLARE_API_TOKEN" ]] || { echo "::error::SCOPED_CLOUDFLARE_DEPLOY_TOKEN_MISSING"; exit 1; }
           node tooling/release/stage-edge-cas-candidate.mjs pins
 
       - name: Validate exact CAS candidate source without network
@@ -154,7 +155,7 @@ jobs:
         shell: bash
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ steps.pins.outputs.deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ steps.pins.outputs.version_id }}
           EXPECTED_CONTRACT_REVISION: ${{ steps.pins.outputs.revision }}
@@ -167,7 +168,7 @@ jobs:
         shell: bash
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           MCP_CONTRACT_PREPARE_TOKEN: ${{ secrets.MCP_CONTRACT_PREPARE_TOKEN }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ steps.pins.outputs.deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ steps.pins.outputs.version_id }}
@@ -193,7 +194,7 @@ jobs:
         shell: bash
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ steps.pins.outputs.deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ steps.pins.outputs.version_id }}
           EXPECTED_CONTRACT_REVISION: ${{ steps.pins.outputs.revision }}
