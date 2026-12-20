@@ -429,10 +429,12 @@ if (!requiresSiteOpen) linuxIt("closes and reopens a real Chrome tab without ren
 
 // The one official Jammy artifact supplies the source Chrome and the real
 // native group. All other jobs keep their existing viewer proofs unchanged.
+const NATIVE_COMPOSED_CASE_MS = 95_000;
 if (requiresSiteOpen) it("opens the permitted B site from the authenticated MCP request and paints the same live tab",
-  () => exerciseNativeViewer(false, true), 95_000);
+  () => exerciseNativeViewer(false, true), NATIVE_COMPOSED_CASE_MS);
 
 async function exerciseNativeViewer(automatic: boolean, openFromChat = false): Promise<void> {
+  const nativeCaseDeadline = performance.now() + NATIVE_COMPOSED_CASE_MS;
   const directory = await mkdtemp(join(tmpdir(), "viewer-inherited-e2e-"));
   const keyPath = join(directory, "key.pem"), certPath = join(directory, "cert.pem");
   const held = Promise.withResolvers<void>();
@@ -446,7 +448,11 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
   let stopServer = async () => {};
   const phaseLifetime = new AbortController();
   let proofStage = "fixture startup";
-  class NativeFixtureWorkerExitError extends Error {}
+  class NativeFixtureWorkerExitError extends Error {
+    constructor(readonly code: "child-exit-not-clean" | "child-cleanup-deadline-exceeded" | "child-exit-unconfirmed") {
+      super(code);
+    }
+  }
   let primaryFailure: Error | undefined;
   const previewDirectory = openFromChat ? process.env.MCP_TEST_NATIVE_VIEWER_PREVIEW_DIR : undefined;
   let previewPng: string | null = null;
@@ -1032,15 +1038,42 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
     const stopChild = async () => {
       if (!child) return;
       const worker = child;
+      let forced = false;
       if (worker.exitCode === null && worker.signalCode === null) {
-        const done = once(worker, "exit");
-        if (!openFromChat) worker.kill();
-        else if (worker.connected) worker.disconnect();
-        const killTimer = setTimeout(() => worker.kill("SIGKILL"), 2_000);
-        try { await done; } finally { clearTimeout(killTimer); }
+        if (!openFromChat) {
+          const done = once(worker, "exit");
+          worker.kill();
+          const killTimer = setTimeout(() => worker.kill("SIGKILL"), 2_000);
+          try { await done; } finally { clearTimeout(killTimer); }
+          return;
+        }
+        // The site-mode artifact gives each of Page/DNR drain, Worker listener,
+        // fixture HTTPS, and Chromium shutdown up to 5s. Reserve 2s for its
+        // final filesystem cleanup and 2s to observe a forced exit. Do not
+        // extend the enclosing case, or any active authority or lease.
+        const forceExitAckMs = 2_000;
+        const exitBudgetMs = Math.max(1, Math.min(4 * 5_000 + 2_000 + forceExitAckMs,
+          Math.floor(nativeCaseDeadline - performance.now()) - 1_000));
+        const done = once(worker, "exit", { signal: AbortSignal.timeout(exitBudgetMs) }).then(() => true, () => false);
+        const forceStop = () => {
+          forced = true;
+          try { worker.kill("SIGKILL"); } catch { /* A signal attempt never confirms an exit. */ }
+        };
+        const killTimer = setTimeout(forceStop, Math.max(0, exitBudgetMs - forceExitAckMs));
+        try {
+          if (worker.connected) worker.disconnect();
+          if (!await done) {
+            if (!forced) forceStop();
+            throw new NativeFixtureWorkerExitError("child-exit-unconfirmed");
+          }
+        } catch (error) {
+          if (!forced && worker.exitCode === null && worker.signalCode === null) forceStop();
+          throw error;
+        } finally { clearTimeout(killTimer); }
       }
+      if (openFromChat && forced) throw new NativeFixtureWorkerExitError("child-cleanup-deadline-exceeded");
       if (openFromChat && (worker.exitCode !== 0 || worker.signalCode !== null)) {
-        throw new NativeFixtureWorkerExitError();
+        throw new NativeFixtureWorkerExitError("child-exit-not-clean");
       }
     };
     if (openFromChat) {
@@ -1051,7 +1084,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         ["fixture HTTPS close", stopServer], ["temporary fixture removal", () => rm(directory, { recursive: true, force: true })],
       ] as const) {
         try { await cleanup(); } catch (error) {
-          const code = error instanceof NativeFixtureWorkerExitError ? "child-exit-not-clean" : fixtureBoundaryCode(error);
+          const code = error instanceof NativeFixtureWorkerExitError ? error.code : fixtureBoundaryCode(error);
           const workerExit = step === "exact Worker exit" ? {
             childExitCode: child?.exitCode ?? null, childSignal: child?.signalCode ?? null,
           } : {};

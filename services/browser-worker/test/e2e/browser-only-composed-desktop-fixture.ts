@@ -92,13 +92,15 @@ type ColorChannel = 0 | 1 | 2;
 type ColorAction = "initial" | "after-click" | "after-typing";
 type WatchSurface = "PC" | "mobile";
 type DesktopOperation = "separate-watch-sessions" | "pairing-page" | "owner-sign-in" |
-  "pairing-proof-of-possession" | "pairing-page-close" | "PC-front" | "control-toggle" |
+  "pairing-proof-of-possession" | "pairing-page-close" | "watch-client-ready" | "paired-toggle-ready" |
+  "PC-front" | "control-toggle" |
   "desktop-channel-ready" | "PC-click" | "PC-idle" | "PC-typing" | "mobile-view-only" |
   `${WatchSurface}-canvas-${ColorAction}`;
 type BoundaryCode = "deadline-exceeded" | "assertion-failed" | "transport-closed" |
   "transport-failed" | "operation-failed";
 type DesktopCode = BoundaryCode | "watch-scope-or-mode-mismatch" | "pairing-rejected" |
-  "watch-hidden" | "no-current-frame" | "unexpected-frame-color";
+  "watch-hidden" | "no-current-frame" | "unexpected-frame-color" |
+  "watch-toolbar-missing" | "watch-pointer-not-fine";
 
 export class ComposedDesktopProofError extends Error {
   constructor(readonly operation: DesktopOperation, readonly code: DesktopCode) {
@@ -173,6 +175,15 @@ export async function proveComposedDesktop(pc: Page, iphone: Page, link: string,
       throw new ComposedDesktopProofError("separate-watch-sessions", "watch-scope-or-mode-mismatch");
     }
   });
+  await desktopOperation("watch-client-ready", async () => {
+    const state = await pc.locator(toggle).evaluateAll(nodes => {
+      if (nodes.length !== 1) return "watch-toolbar-missing";
+      return nodes[0].ownerDocument.defaultView?.matchMedia("(pointer:fine)").matches
+        ? "ready" : "watch-pointer-not-fine";
+    });
+    if (state !== "ready") throw new ComposedDesktopProofError("watch-client-ready", state);
+    await pc.locator(pairLink).waitFor({ state: "visible", timeout: 4000 });
+  });
   const setup = await desktopOperation("pairing-page", async () => pc.context().newPage());
   let pairingFailure: unknown;
   try {
@@ -208,6 +219,10 @@ export async function proveComposedDesktop(pc: Page, iphone: Page, link: string,
     }
   }
 
+  // The already-open canonical Viewer must discover pairing on its own.
+  // Check before explicitly focusing it; no reload/focus can make this pass.
+  await desktopOperation("paired-toggle-ready", async () =>
+    pc.locator(toggle).waitFor({ state: "visible", timeout: 4000 }));
   await desktopOperation("PC-front", async () => pc.bringToFront());
   await Promise.all([expectColor(pc, 0, "PC", "initial"), expectColor(iphone, 0, "mobile", "initial")]);
   await desktopOperation("control-toggle", async () => pc.locator(toggle).click({ timeout: 4000 }));

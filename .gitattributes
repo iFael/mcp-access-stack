@@ -5,3 +5,4 @@ tooling/oracle-admin-issuer.py text eol=lf
 tooling/oracle-host-admin.py text eol=lf
 tooling/remote-host-admin.py text eol=lf
 tooling/remote-host-enrollment.py text eol=lf
+services/mcp-edge-gateway/src/control-plane/browser-only-viewer-browser-bundle.ts text eol=lf

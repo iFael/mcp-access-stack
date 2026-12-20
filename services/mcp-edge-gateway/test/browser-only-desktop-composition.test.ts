@@ -1,3 +1,7 @@
+import { runInNewContext } from "node:vm";
+import {
+  browserOnlyDesktopSetupClient, browserOnlyDesktopWatchClient,
+} from "../src/control-plane/browser-only-desktop-client.js";
 import { expect, test } from "@jest/globals";
 import { createBrowserOnlyDesktopComposition } from "../src/control-plane/browser-only-desktop-composition.js";
 import { consumeBrowserOnlyDesktopDispatchTicket, type BrowserOnlyDesktopRoutePorts } from "../src/control-plane/browser-only-desktop-route.js";
@@ -7,6 +11,82 @@ import type { AdminStorage } from "../src/control-plane/device-admin-dashboard.j
 import { acceptsBrowserOnlyDesktopSetup, renderBrowserOnlyDesktopSetupPage } from
   "../src/control-plane/browser-only-desktop-setup-page.js";
 import { renderBrowserOnlyWatchPage } from "../src/control-plane/browser-only-viewer-watch-page.js";
+
+test("an already-open desktop re-reads local pairing without focus; hints never grant control", async () => {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+  const authorized = { ...pair, revision: 1 };
+  let record: typeof authorized | undefined;
+  let sockets = 0;
+  let lookups = 0;
+  const events: Array<(event: { data: unknown }) => void> = [];
+  class Element {
+    hidden = true;
+    addEventListener() {}
+  }
+  class Button extends Element {}
+  class Anchor extends Element {}
+  class Canvas extends Element {}
+  const toggle = new Button();
+  const pairing = new Anchor();
+  const selectors = new Map<string, Element>([
+    ["[data-mcp-vm2-control]", toggle], ["[data-mcp-vm2-desktop-link]", pairing],
+    ["canvas[data-mcp-vm2-frame]", new Canvas()], ["[data-mcp-vm2-control-status]", new Element()],
+  ]);
+  class FixtureBroadcastChannel {
+    constructor(topic: string) { expect(topic).toBe("mcp-vm2-desktop-credential-v1"); }
+    addEventListener(type: string, listener: (event: { data: unknown }) => void) {
+      expect(type).toBe("message");
+      events.push(listener);
+    }
+  }
+  const indexedDB = {
+    open() {
+      ++lookups;
+      const tx = { oncomplete: () => {}, objectStore: () => ({ get: () => ({ result: record }) }) };
+      const req = { onsuccess: () => {}, result: {
+        transaction() { queueMicrotask(() => tx.oncomplete()); return tx; },
+        close() {},
+      } };
+      queueMicrotask(() => req.onsuccess());
+      return req;
+    },
+  };
+  const inject = (fine: boolean) => runInNewContext(browserOnlyDesktopWatchClient, {
+    document: { querySelector: (name: string) => selectors.get(name), addEventListener() {} },
+    window: { addEventListener() {} }, isSecureContext: true, indexedDB, crypto,
+    matchMedia: () => ({ matches: fine }), HTMLButtonElement: Button, HTMLAnchorElement: Anchor,
+    HTMLCanvasElement: Canvas, BroadcastChannel: FixtureBroadcastChannel, WebSocket: class { constructor() { ++sockets; } },
+  });
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const publish = (data: unknown) => { for (const observe of events) observe({ data }); };
+  inject(false);
+  expect(events).toHaveLength(0);
+  expect(lookups).toBe(0);
+  inject(true);
+  await flush();
+  expect(events).toHaveLength(1);
+  expect(toggle.hidden).toBe(true);
+  expect(pairing.hidden).toBe(false);
+  publish("refresh");
+  await flush();
+  expect(toggle.hidden).toBe(true);
+  record = authorized;
+  publish({ type: "refresh", approved: true });
+  await flush();
+  expect(toggle.hidden).toBe(true);
+  publish("refresh");
+  await flush();
+  expect(toggle.hidden).toBe(false);
+  expect(pairing.hidden).toBe(true);
+  record = undefined;
+  publish("refresh");
+  await flush();
+  expect(toggle.hidden).toBe(true);
+  expect(pairing.hidden).toBe(false);
+  expect(sockets).toBe(0);
+  expect(browserOnlyDesktopSetupClient).toMatch(/await writeDesktop\(\{[^\n]+\}\);\s+announceLocalCredentialChanged\(\);\s+say\("Controle autorizado neste navegador\."\)/u);
+  expect(browserOnlyDesktopSetupClient).toMatch(/await deleteDesktop\(\);\s+announceLocalCredentialChanged\(\);\s+say\("Controle revogado\."\)/u);
+});
 
 test("mounted setup receives only exact owner requests and hides desktop affordances without approval", async () => {
   const origin = "https://vm2.example";

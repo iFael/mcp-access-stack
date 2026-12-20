@@ -5,6 +5,13 @@ const keyStore = String.raw`
 const desktopDb = "mcp-vm2-desktop-v1";
 const desktopStore = "credential";
 const desktopKey = "auxiliary";
+const desktopUpdateTopic = "mcp-vm2-desktop-credential-v1";
+const refreshLocalCredential = "refresh";
+function desktopUpdates() {
+  try {
+    return typeof BroadcastChannel === "function" ? new BroadcastChannel(desktopUpdateTopic) : null;
+  } catch { return null; }
+}
 const toHex = bytes => Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2,"0")).join("");
 const localCryptoOK = () => isSecureContext && typeof indexedDB === "object" && typeof crypto.subtle === "object";
 const keyOK = key => Boolean(key && key.privateKey?.type === "private" && key.privateKey.extractable === false &&
@@ -140,16 +147,24 @@ canvas.addEventListener("keydown", event => {
     if (offer({ kind:"text", text:event.key })) event.preventDefault();
   }
 });
+let refreshSerial = 0;
 const refreshDevice = () => {
-  readDesktop().then(value => {
+  const refresh = ++refreshSerial;
+  const useLocalRecord = value => {
+    if (refresh !== refreshSerial) return;
     const paired = keyOK(value) && Number.isSafeInteger(value.revision) && value.revision > 0;
+    if (!paired || (device && value.revision !== device.revision)) stop();
     device = paired ? value : undefined;
     toggle.hidden = !paired;
     if (pairing instanceof HTMLAnchorElement) pairing.hidden = paired;
-    if (!paired) stop();
-  }).catch(() => { stop(); });
+  };
+  void readDesktop().then(useLocalRecord, () => useLocalRecord(null));
 };
-window.addEventListener("pagehide", stop);
+const updates = desktopUpdates();
+updates?.addEventListener("message", event => {
+  if (event.data === refreshLocalCredential) refreshDevice();
+});
+window.addEventListener("pagehide", () => { ++refreshSerial; updates?.close(); stop(); });
 window.addEventListener("focus", refreshDevice);
 document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); else refreshDevice(); });
 refreshDevice();
@@ -169,6 +184,12 @@ if (!(passwordInput instanceof HTMLInputElement)) return;
 const setup = "/setup/vm2/desktop";
 let busy = false;
 const say = value => { info.textContent = value; };
+function announceLocalCredentialChanged() {
+  const updates = desktopUpdates();
+  // This is only a same-origin prompt to re-read local state. It carries no
+  // credential, session identifier, permission decision or command.
+  try { updates?.postMessage(refreshLocalCredential); } catch {} finally { updates?.close(); }
+}
 async function post(value) {
   const response = await fetch(setup, { method:"POST", credentials:"same-origin", redirect:"error", cache:"no-store",
     headers:{ "content-type":"application/json" }, body:JSON.stringify(value) });
@@ -190,6 +211,7 @@ form.addEventListener("submit", async event => {
       const result = await post({action:"revoke", expectedRevision:key.revision, choice:"revoke-this-desktop", password});
       if (result.revoked !== true) throw Error();
       await deleteDesktop();
+      announceLocalCredentialChanged();
       say("Controle revogado.");
       return;
     }
@@ -207,6 +229,7 @@ form.addEventListener("submit", async event => {
     const result = await post({ action:"confirm", id:next.id, signature, choice:"approve-this-desktop", password });
     if (result.approved !== true) throw Error();
     await writeDesktop({publicKey:key.publicKey,privateKey:key.privateKey,revision:next.nextRevision});
+    announceLocalCredentialChanged();
     say("Controle autorizado neste navegador.");
   } catch { say("Não foi possível confirmar o controle neste navegador."); }
   finally { password = ""; busy = false; }
