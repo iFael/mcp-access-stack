@@ -98,7 +98,7 @@ fixture="$inbox/candidate/services/oracle-release-orchestrator/dist"
 src_unit=deploy/linux/mcp-v3-oracle-candidate-smoke.service
 src_worker=tooling/oracle-candidate-smoke-worker.mjs
 test "$(sha256sum "$src_unit" | cut -d ' ' -f1)" = 1e2feba1a6efd3c68e946de89163e3c27b9a794de44f4987e0873fd55bb6ecf2
-test "$(sha256sum "$src_worker" | cut -d ' ' -f1)" = 70682bb9daa0296c5c90939df4b307fe181bd25d9ea4488e50ac6b38dbf96f97
+test "$(sha256sum "$src_worker" | cut -d ' ' -f1)" = 2c1801005cf75e2a3180f95314774ffd3cc1a8639e831694a4bc4df016077201
 test "$(sudo -n systemctl show -p LoadState --value "$smoke_unit")" = not-found
 for reserved in "$unit_file" "$worker_file" "$inbox"; do
   sudo -n test ! -e "$reserved"
@@ -205,7 +205,7 @@ sudo -n install -m 0644 -- "$src_worker" "$worker_file"
 sudo -n install -m 0644 -- "$src_unit" "$unit_file"
 sudo -n cmp -s -- "$src_worker" "$worker_file"
 sudo -n cmp -s -- "$src_unit" "$unit_file"
-test "$(sudo -n sha256sum -- "$worker_file" | cut -d ' ' -f1)" = 70682bb9daa0296c5c90939df4b307fe181bd25d9ea4488e50ac6b38dbf96f97
+test "$(sudo -n sha256sum -- "$worker_file" | cut -d ' ' -f1)" = 2c1801005cf75e2a3180f95314774ffd3cc1a8639e831694a4bc4df016077201
 test "$(sudo -n sha256sum -- "$unit_file" | cut -d ' ' -f1)" = 1e2feba1a6efd3c68e946de89163e3c27b9a794de44f4987e0873fd55bb6ecf2
 sudo -n /usr/bin/systemd-analyze verify "$unit_file"
 stop_actual=1
@@ -225,7 +225,51 @@ expect_property StandardError null
 expect_property FileDescriptorStoreMax 0
 expect_property NotifyAccess none
 expect_property NoNewPrivileges yes
-sudo -n systemctl start "$smoke_unit"
+# Print one bounded line of enumerated PID 1 metadata before cleanup.
+# Never print job stderr, the raw property response, or the candidate's output.
+capture_smoke_start_failure() {
+  local phase="$1" rc="$2" raw key value result= code= status= active=
+  case "$phase" in first-positive|missing-entry|restored-positive) ;; *) return 2 ;; esac
+  [[ "$rc" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( rc <= 255 )) || return 2
+  if raw="$(sudo -n timeout 5s systemctl show \
+    --property=Result,ExecMainCode,ExecMainStatus,ActiveState "$smoke_unit" \
+    2>/dev/null | LC_ALL=C head -c 513)" && (( ${#raw} <= 512 )); then
+    while IFS='=' read -r key value; do
+      case "$key" in
+        Result)
+          [[ -z "$result" && "$value" =~ ^(success|resources|protocol|timeout|exit-code|signal|core-dump|watchdog|start-limit-hit|oom-kill|exec-condition|assert|dependency|skip-condition)$ ]] || { result=; break; }
+          result="$value" ;;
+        ExecMainCode)
+          [[ -z "$code" && "$value" =~ ^(0|[1-9][0-9]{0,2})$ ]] || { result=; break; }
+          code="$value" ;;
+        ExecMainStatus)
+          [[ -z "$status" && "$value" =~ ^(0|[1-9][0-9]{0,2})$ ]] || { result=; break; }
+          status="$value" ;;
+        ActiveState)
+          [[ -z "$active" && "$value" =~ ^(active|inactive|failed|activating|deactivating|reloading|maintenance|refreshing)$ ]] || { result=; break; }
+          active="$value" ;;
+        *) result=; break ;;
+      esac
+    done <<< "$raw"
+  fi
+  if [[ -n "$result" && -n "$code" && -n "$status" && -n "$active" ]]; then
+    printf 'VM1_REAL_SMOKE_DIAGNOSTIC phase=%s start_rc=%s result=%s exec_code=%s exec_status=%s active=%s\n' \
+      "$phase" "$rc" "$result" "$code" "$status" "$active" >&2
+  else
+    printf 'VM1_REAL_SMOKE_DIAGNOSTIC phase=%s start_rc=%s unit_state=unavailable\n' "$phase" "$rc" >&2
+  fi
+}
+start_smoke() {
+  local phase="$1" rc
+  if sudo -n systemctl start "$smoke_unit" >/dev/null 2>&1; then
+    return 0
+  else
+    rc=$?
+    capture_smoke_start_failure "$phase" "$rc"
+    return "$rc"
+  fi
+}
+start_smoke first-positive
 expect_property Result success
 expect_property ExecMainCode 1
 expect_property ExecMainStatus 0
@@ -234,20 +278,20 @@ expect_property ActiveState inactive
 # not AssertPath, timeout or process-launch failure.
 sudo -n rm -- "$fixture/oracle-channel-connector-server.js"
 sudo -n test -d "$inbox/candidate"
-if sudo -n systemctl start "$smoke_unit"; then
+if start_smoke missing-entry; then
   echo 'VM1_REAL_SMOKE_ACCEPTED_MISSING_ENTRY' >&2
   exit 1
 fi
 expect_property Result exit-code
 expect_property ExecMainCode 1
-expect_property ExecMainStatus 1
+expect_property ExecMainStatus 47
 expect_property ActiveState failed
 sudo -n systemctl reset-failed "$smoke_unit"
 sudo -n install -m 0644 -- "$work/module.cjs" "$fixture/oracle-channel-connector-server.js"
 sudo -n cmp -s -- "$work/module.cjs" "$fixture/oracle-channel-connector-server.js"
-sudo -n systemctl start "$smoke_unit"
+start_smoke restored-positive
 expect_property Result success
 expect_property ExecMainCode 1
 expect_property ExecMainStatus 0
 expect_property ActiveState inactive
-printf 'VM1_REAL_SMOKE_PROOF: exit0, missing-entry exit1, restored exit0, fixture-only\n'
+printf 'VM1_REAL_SMOKE_PROOF: exit0, missing-entry exit47, restored exit0, fixture-only\n'
