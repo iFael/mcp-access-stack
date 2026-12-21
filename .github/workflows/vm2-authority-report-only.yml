@@ -1,0 +1,17 @@
+name: VM2 Authority Report Only
+
+on:
+  push:
+    branches: [validation/vm2-authority-report-only]
+    paths: [.github/workflows/vm2-authority-report-only.yml]
+
+permissions: {}
+
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    environment: vm2-authority-report-only
+    steps:
+      - name: Stop if the report-only gate did not hold the job
+        run: exit 1
