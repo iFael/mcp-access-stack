@@ -1,5 +1,7 @@
 """One private Unix request. No listener, elevation, or live registration here."""
 import json
+from pathlib import Path
+import stat
 import socket
 import struct
 
@@ -40,3 +42,25 @@ def serve_request(peer, *, expected_uid, perform):
     except (ValueError, OSError, RecursionError, struct.error):
         return "blocked"
     return perform(request, peer_uid=uid)
+
+def serve_bound_request(peer, *, path, expected_gid, expected_uid, perform):
+    """Check a trusted supervisor's named Unix endpoint before reading a request."""
+    if (type(expected_gid) is not int or expected_gid<=0 or type(expected_uid) is not int
+            or expected_uid<=0 or not isinstance(path, Path) or not path.is_absolute()
+            or ".." in path.parts):
+        return "blocked"
+    try:
+        if peer.family!=socket.AF_UNIX or peer.getsockname()!=str(path):
+            return "blocked"
+        # Only root may replace the endpoint, through every ancestor.
+        for parent in path.parents:
+            info=parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or (info.st_mode&0o022)!=0:
+                return "blocked"
+        endpoint=path.lstat()
+        if (not stat.S_ISSOCK(endpoint.st_mode) or (endpoint.st_uid,endpoint.st_gid,endpoint.st_nlink)
+                !=(0,expected_gid,1) or stat.S_IMODE(endpoint.st_mode)!=0o660):
+            return "blocked"
+    except (OSError, ValueError):
+        return "blocked"
+    return serve_request(peer,expected_uid=expected_uid,perform=perform)
