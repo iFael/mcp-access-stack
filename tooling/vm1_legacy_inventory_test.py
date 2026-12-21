@@ -106,6 +106,35 @@ class ReportTest(unittest.TestCase):
     def test_observer_missing_data_blocks_without_counts(self):
         self.assertNotIn("counts", self.report(lambda: {"active_count": 0}))
 
+    def test_prepared_transitions_are_opt_in_and_group_identical_pairs(self):
+        ids=(ID,"00000002-0000-4000-8000-000000000000")
+        for op in ids:
+            self.file(op+".json",json.dumps(dict(PLAN,operationId=op,status="succeeded",
+                                                  phase="prepared",snapshotSha256="e"*64)),0o640)
+        self.assertNotIn("prepared_transitions",self.report())
+        report=drain.inspect_legacy_inventory(self.state,self.gid,seen,clock=lambda:100,
+                                              include_prepared_transitions=True)
+        self.assertEqual(report["prepared_transitions"],[
+            {"from_source_commit":"d"*40,"to_source_commit":"c"*40,"count":2}])
+        self.assertIs(report["activation_enabled"],False)
+        for forbidden in (*ids,PLAN["planSha256"],PLAN["artifactSha256"],"e"*64):
+            self.assertNotIn(forbidden,json.dumps(report))
+
+    def test_unstable_inventory_never_emits_transitions(self):
+        before=dict(PLAN,status="succeeded",phase="prepared",snapshotSha256="e"*64)
+        self.file(ID+".json",json.dumps(before),0o640)
+        hits=0
+        def observe():
+            nonlocal hits
+            hits+=1
+            if hits==2:
+                self.file(ID+".json",json.dumps(dict(before,sourceCommitSha="5"*40)),0o640)
+            return seen()
+        report=drain.inspect_legacy_inventory(self.state,self.gid,observe,clock=lambda:100,
+                                              include_prepared_transitions=True)
+        self.assertEqual(report["reason"],"snapshot_changed")
+        self.assertNotIn("prepared_transitions",report)
+
     def test_archive_symlink_blocks(self):
         (self.state/"enrollments").symlink_to(self.state, target_is_directory=True)
         self.assertEqual(self.report()["status"], "blocked")

@@ -16,7 +16,7 @@ HOST = "mcp-access-stack"
 STATE = Path("/var/lib/mcp-v3-oracle-runtime-maintenance")
 CONFIG = Path("/etc/mcp-access-stack/remote-host-admin/oracle-runtime-maintenance.json")
 INSTALLED_PARENT = Path("/usr/local/libexec/mcp-vm1-admin-inventory")
-COLLECTOR_PIN = "ee95f20393383a4f8529e564024c968d417c7b9ae343de3399743ec57053bd11"
+COLLECTOR_PIN = "45749d76c059d3aa15129bf6452a4d3ed1358a45216c22446f42f093cdf86a6a"
 PREFIX = r"mcp-v3-oracle-(?:runtime-maintenance|admin-issuer)@"
 UNIT = re.compile(PREFIX+r"[a-f0-9]{64}\.service")
 PATTERNS = ("mcp-v3-oracle-runtime-maintenance@*.service","mcp-v3-oracle-admin-issuer@*.service")
@@ -114,7 +114,7 @@ def approval_category(raw, now):
     return "unexpired" if now<p["expiresAtUnixSeconds"] else "expired"
 
 
-def collect(state, gid, command, boot_id, approval_bytes, clock, *, inspect=None):
+def collect(state, gid, command, boot_id, approval_bytes, clock, *, inspect=None, include_prepared_transitions=False):
     """Collect simultaneous evidence while legacy lock is held by the adapter."""
     if inspect is None:
         from vm1_legacy_drain import inspect_legacy_inventory
@@ -136,7 +136,8 @@ def collect(state, gid, command, boot_id, approval_bytes, clock, *, inspect=None
         return {"inventory_complete":True,"scheduling_closed":False,"active_count":active,
                 "queued_count":queued,"anchor":(boot.replace("-",""),digest)}
     try:
-        report=inspect(state,gid,observe,clock=clock)
+        report=inspect(state,gid,observe,clock=clock,
+                       include_prepared_transitions=include_prepared_transitions)
         if report.get("status")!="report_only":
             return report
         if len(categories)!=2 or categories[0]!=categories[1]:
@@ -193,11 +194,8 @@ def systemd_query(args):
     return bounded_command(("/usr/bin/systemctl","--no-pager","--no-legend","--plain","--full",*args))
 
 
-def main(args):
-    # External approval and hash verification of this entry point is mandatory
-    # before running it. No caller-controlled input is accepted.
-    if args or os.geteuid()!=0 or socket.gethostname()!=HOST:
-        return blocked("wrong_host_or_arguments")
+def runtime_report(*, include_prepared_transitions):
+    # External approval and hash verification of this entry point is mandatory.
     try:
         if Path(__file__)!=INSTALLED_PARENT/"vm1_admin_inventory_report.py":
             return blocked("untrusted_entrypoint_location")
@@ -209,9 +207,16 @@ def main(args):
         exec(compile(raw,"vm1_legacy_drain.py","exec"),scope)
         return collect(STATE,grp.getgrnam("mcp-v3-host-admin").gr_gid,systemd_query,boot_identity,
                        lambda:trusted_read(CONFIG,permissions={0o644},size=4096,optional=True),
-                       lambda:int(time.time()),inspect=scope["inspect_legacy_inventory"])
+                       lambda:int(time.time()),inspect=scope["inspect_legacy_inventory"],
+                       include_prepared_transitions=include_prepared_transitions)
     except (OSError,ValueError,KeyError):
         return blocked("observation_unavailable")
+
+
+def main(args):
+    if args not in ([],["--prepared-transitions"]) or os.geteuid()!=0 or socket.gethostname()!=HOST:
+        return blocked("wrong_host_or_arguments")
+    return runtime_report(include_prepared_transitions=bool(args))
 
 
 if __name__=="__main__":

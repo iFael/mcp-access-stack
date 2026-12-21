@@ -77,6 +77,31 @@ class EntryPointTests(unittest.TestCase):
                 r.systemd_query(("restart",U))
             self.assertEqual(run.call_count,1)
 
+    def test_entrypoint_wiring_emits_only_commit_pair(self):
+        with TemporaryDirectory() as d:
+            state=Path(d)
+            state.chmod(0o750)
+            (state/"maintenance.lock").touch(mode=0o600)
+            receipt=state/(PLAN["operationId"]+".json")
+            receipt.write_text(json.dumps(dict(PLAN,planSha256="a"*64,snapshotSha256="e"*64,
+                                               status="succeeded",phase="prepared")))
+            receipt.chmod(0o640)
+            v=r.collect(state,state.stat().st_gid,lambda _:"",lambda:BOOT,
+                        lambda:None,lambda:100,include_prepared_transitions=True)
+            self.assertEqual(v["prepared_transitions"],[
+                {"from_source_commit":"c"*40,"to_source_commit":"b"*40,"count":1}])
+            self.assertNotIn(PLAN["operationId"],json.dumps(v))
+            self.assertIs(v["activation_enabled"],False)
+
+    def test_command_line_flag_calls_only_the_report(self):
+        with patch.object(r,"runtime_report",return_value={"status":"report_only"}) as report, \
+             patch.object(r.socket,"gethostname",return_value=r.HOST), \
+             patch.object(r.os,"geteuid",return_value=0):
+            self.assertEqual(r.main(["--prepared-transitions"])["status"],"report_only")
+            report.assert_called_once_with(include_prepared_transitions=True)
+            self.assertEqual(r.main(["--prepared-transitions","extra"])["status"],"blocked")
+            self.assertEqual(report.call_count,1)
+
     def test_main_rejects_wrong_host_and_arguments(self):
         with patch.object(r.socket,"gethostname",return_value="wrong"), patch.object(r.os,"geteuid",return_value=0), patch.object(r,"collect") as collect:
             self.assertEqual(r.main([])["status"],"blocked")

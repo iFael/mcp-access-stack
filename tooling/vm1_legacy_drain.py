@@ -171,6 +171,7 @@ def legacy_inventory_snapshot(root_fd, uid, now):
     counts=dict.fromkeys(("settled_receipts","prepared_receipts","uncertain_receipts",
                           "live_reservations","temporary_entries"),0)
     entries={}
+    transitions={}
     visited=0
 
     def scan(fd, area):
@@ -220,6 +221,8 @@ def legacy_inventory_snapshot(root_fd, uid, now):
                         counts["settled_receipts"]+=1
                     elif (status,phase)==("succeeded","prepared"):
                         counts["prepared_receipts"]+=1
+                        pair=(plan["expectedCurrentSha"],plan["sourceCommitSha"])
+                        transitions[pair]=transitions.get(pair,0)+1
                     elif status in ("running","outcome_unknown") and phase in LEGACY_IN_FLIGHT:
                         counts["uncertain_receipts"]+=1
                     else:
@@ -232,14 +235,14 @@ def legacy_inventory_snapshot(root_fd, uid, now):
                     raise ValueError("unknown journal layout")
 
     scan(root_fd,"")
-    return entries,counts
+    return entries,counts,transitions
 
 
-def inspect_legacy_inventory(state, expected_gid, observe, *, clock):
+def inspect_legacy_inventory(state, expected_gid, observe, *, clock, include_prepared_transitions=False):
     """Bounded in-journal report only. No external approval or dispatch verification."""
     uid=os.geteuid()
     try:
-        if (type(expected_gid) is not int or expected_gid<0 or not isinstance(state,Path)
+        if (type(include_prepared_transitions) is not bool or type(expected_gid) is not int or expected_gid<0 or not isinstance(state,Path)
             or not state.is_absolute() or state.resolve(strict=True)!=state):
             return outcome("state_untrusted")
         fd=os.open(state,os.O_RDONLY|os.O_NOFOLLOW|os.O_DIRECTORY)
@@ -261,18 +264,25 @@ def inspect_legacy_inventory(state, expected_gid, observe, *, clock):
                 start=clock()
                 if type(start) is not int or start<=0:
                     return outcome("clock_untrusted")
-                first,counts=legacy_inventory_snapshot(fd,uid,start)
+                first,counts,transitions=legacy_inventory_snapshot(fd,uid,start)
                 after=observation(observe)
                 finish=clock()
                 if type(finish) is not int or finish<start:
                     return outcome("clock_untrusted")
-                second,after_counts=legacy_inventory_snapshot(fd,uid,finish)
-                if (first!=second or counts!=after_counts or before!=after
+                second,after_counts,after_transitions=legacy_inventory_snapshot(fd,uid,finish)
+                if (first!=second or counts!=after_counts or transitions!=after_transitions or before!=after
                     or stamp(meta)!=stamp(state.lstat()) or
                     stamp(lock)!=stamp(os.stat("maintenance.lock",dir_fd=fd,follow_symlinks=False))):
                     return outcome("snapshot_changed")
                 counts.update(active_jobs=after["active_count"],queued_jobs=after["queued_count"])
-                return {"status":"report_only","activation_enabled":False,"counts":counts}
+                report={"status":"report_only","activation_enabled":False,"counts":counts}
+                if include_prepared_transitions:
+                    # Report source commits only; never receipt IDs, plan digests or artifacts.
+                    report["prepared_transitions"]=[
+                        {"from_source_commit":old,"to_source_commit":new,"count":n}
+                        for (old,new),n in sorted(transitions.items())
+                    ]
+                return report
             finally:
                 os.close(lock_fd)
         finally:
