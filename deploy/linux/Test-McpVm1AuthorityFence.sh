@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # This harness never runs on the product. It occupies fixed names on a fresh PR runner.
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
    "${GITHUB_EVENT_NAME:-}" == pull_request && "${RUNNER_OS:-}" == Linux &&
@@ -92,6 +92,8 @@ trial(){
     [[ "$result" == success && "$rc" == 0 && "$state" == active && "$(prop SubState)" == exited ]]
   else
     [[ "$result" == exit-code && "$rc" != 0 && "$state" == failed ]]
+    # A proven negative leaves a failed unit; clear only this exact fixture.
+    sudo -n /usr/bin/systemctl reset-failed -- "$unit"
   fi
   sudo -n systemctl stop -- "$unit"
   idle
