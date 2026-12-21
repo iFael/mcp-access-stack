@@ -1,4 +1,5 @@
 """Hosted-runner integration only. No product service or deployment command."""
+from contextlib import contextmanager
 import hashlib
 import os
 import pwd
@@ -11,7 +12,7 @@ import tempfile
 import time
 import uuid
 
-from maintenance_with_sealed_slot import read_pointer_record, run_maintenance
+from maintenance_with_sealed_slot import PausePreconditionChanged, read_pointer_record, run_maintenance
 from sealed_pid1 import SealedPID1, fixed_systemctl
 from sealed_slot import SealedSlot
 from sealed_admin_ci import exercise
@@ -53,15 +54,114 @@ def run_stage(work, artifact, node, nodepin, account):
     return p.stdout
 
 
+READER_UNIT="mcp-v3-oracle-stage-ci-reader.service"
+READER_UNIT_PATH=Path("/run/systemd/system")/READER_UNIT
+READER_CONTENT=b"""[Unit]
+Description=MCP isolated CI reader witness
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+TimeoutStartSec=10s
+TimeoutStopSec=10s
+"""
+READER_FACTS=("LoadState","FragmentPath","DropInPaths","ActiveState","SubState","InvocationID","MainPID","Result")
+
+
+def reader_systemctl(*args):
+    return subprocess.run(("/usr/bin/systemctl",*args),env={"PATH":"/usr/bin:/bin","LC_ALL":"C"},
+                          stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                          timeout=15,check=True,text=True).stdout
+
+
+class ReaderFixture:
+    def observe(self):
+        raw=reader_systemctl("show","--no-pager",*("-p"+p for p in READER_FACTS),"--",READER_UNIT)
+        pairs=[line.split("=",1) for line in raw.splitlines()]
+        if any(len(p)!=2 for p in pairs) or len(pairs)!=len(READER_FACTS):
+            raise ValueError("untrusted fixture state")
+        facts=dict(pairs)
+        if set(facts)!=set(READER_FACTS):
+            raise ValueError("incomplete fixture state")
+        return facts
+
+    def verify(self):
+        st=READER_UNIT_PATH.lstat()
+        if (not stat.S_ISREG(st.st_mode) or (st.st_uid,st.st_gid,st.st_nlink)!=(0,0,1)
+                or stat.S_IMODE(st.st_mode)!=0o644 or (st.st_dev,st.st_ino)!=self.identity
+                or READER_UNIT_PATH.read_bytes()!=READER_CONTENT):
+            raise ValueError("fixture definition changed")
+        facts=self.observe()
+        if facts["LoadState"]!="loaded" or facts["FragmentPath"]!=str(READER_UNIT_PATH) or facts["DropInPaths"]:
+            raise ValueError("fixture loading changed")
+        return facts
+
+    def active(self):
+        status=self.verify()
+        invocation=status["InvocationID"]
+        if ((status["ActiveState"],status["SubState"],status["Result"],status["MainPID"])
+               !=("active","exited","success","0") or not re.fullmatch(r"[a-f0-9]{32}",invocation)
+                or invocation=="0"*32):
+            raise ValueError("fixture not active")
+        return invocation
+
+    def idle(self):
+        status=self.verify()
+        if (status["ActiveState"],status["SubState"],status["MainPID"])!=("inactive","dead","0"):
+            raise ValueError("fixture not idle")
+
+    def start(self):
+        self.idle()
+        reader_systemctl("start","--",READER_UNIT)
+        return self.active()
+
+    def stop(self,expected):
+        if self.active()!=expected:
+            raise PausePreconditionChanged("fixture invocation changed")
+        reader_systemctl("stop","--",READER_UNIT)
+        self.idle()
+
+
+@contextmanager
+def fixture_reader():
+    reader=ReaderFixture()
+    if reader.observe()["LoadState"]!="not-found":
+        raise ValueError("fixture name occupied")
+    fd=os.open(READER_UNIT_PATH,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644)
+    with os.fdopen(fd,"wb") as stream:
+        os.fchmod(stream.fileno(),0o644)
+        stream.write(READER_CONTENT)
+        stream.flush()
+        st=os.fstat(stream.fileno())
+        reader.identity=(st.st_dev,st.st_ino)
+    reader_systemctl("daemon-reload")
+    reader.start()
+    yield reader
+    reader.stop(reader.active())
+    READER_UNIT_PATH.unlink()
+    reader_systemctl("daemon-reload")
+    if reader.observe()["LoadState"]!="not-found" or READER_UNIT_PATH.exists() or READER_UNIT_PATH.is_symlink():
+        raise ValueError("fixture cleanup not confirmed")
+
+
 class Fixture:
-    def __init__(self,state,source,pins,revoke,commit,artifact,stage):
+    def __init__(self,state,source,pins,revoke,commit,artifact,stage,reader):
         self.state,self.source,self.pins,self.revoke=state,source,pins,revoke
-        self.commit,self.artifact,self.stage=commit,artifact,stage
+        self.commit,self.artifact,self.stage,self.reader=commit,artifact,stage,reader
         self.revoked=False
         self.stage_count=0
         self.pause_observed=False
         self.restore_observed=False
-    def preflight(self,plan):return False
+    def preflight(self,plan):
+        self.prior_invocation=self.reader.active()
+        return True
     def qualify_sealed(self,plan,digest,lease):
         inputs=SealedSlot(INBOX,self.source,self.pins,lease)
         result=SealedPID1(fixed_systemctl,inputs.assert_pins,inputs.stage,inputs.recheck,
@@ -76,20 +176,26 @@ class Fixture:
         print("VM1_UNPRIVILEGED_STAGE_FULL_PROOF")
         return proof
     def pause(self,plan,channel_was_active):
-        if channel_was_active is not False or list(INBOX.iterdir()):
+        if channel_was_active is not True or list(INBOX.iterdir()):
             raise ValueError()
         readback=read_pointer_record(self.state/(plan["operationId"]+".json"))
         if readback.get("phase")!="pausing" or not re.fullmatch(r"[a-f0-9]{32}",readback.get("sealedInvocationId","")):
             raise ValueError()
+        if self.reader.active()!=self.prior_invocation:
+            raise PausePreconditionChanged("fixture invocation changed")
+        self.reader.stop(self.prior_invocation)
         self.pause_observed=True
     def snapshot(self,_):
         if not self.pause_observed:
             raise ValueError("fixture did not reach pause")
-        raise ValueError("fixture snapshot fault; no product effect")
+        raise ValueError("injected fixture snapshot fault")
     def prepare_qualified(self,*_):raise ValueError()
     def restore_previous(self,plan,channel_was_active):
         readback=read_pointer_record(self.state/(plan["operationId"]+".json"))
-        self.restore_observed=(channel_was_active is False and readback.get("phase")=="paused")
+        if channel_was_active is not True or not self.pause_observed or readback.get("phase")!="paused":
+            return False
+        restored=self.reader.start()
+        self.restore_observed=restored!=self.prior_invocation
         return self.restore_observed
 
 def main():
@@ -125,29 +231,33 @@ def main():
         WORKER/"preparer-contract.mjs":"df5a17874c650258c295ab7cbff9e75bb386a9e891b8548607c7275edeba6d0f",
         WORKER/"node":nodepin,
     }
-    for revoke in (False,True):
-        state=Path(tempfile.mkdtemp(dir=work,prefix="sealed-maintenance-"))
-        plan=dict(operationId=str(uuid.uuid4()),expectedCurrentSha="1"*40,sourceCommitSha=source_commit,
-                  artifactSha256=pin,expiresAtUnixSeconds=int(time.time())+90)
-        digest=hashlib.sha256(repr(sorted(plan.items())).encode()).hexdigest()
-        runtime=Fixture(state,work/"maintenance-fixture.tar.gz",pins,revoke,source_commit,pin,
-                        lambda: run_stage(work,pin,node,nodepin,account))
-        done=run_maintenance(plan,digest,state,runtime,lambda:not runtime.revoked)
-        expected=("blocked","reserved",0,False,False) if revoke else ("failed","reader_restored",1,True,True)
-        observed=(done.get("status"),done.get("phase"),runtime.stage_count,
-                  runtime.pause_observed,runtime.restore_observed)
-        if (observed!=expected or list(INBOX.iterdir())
-            or not re.fullmatch(r"[a-f0-9]{32}",done.get("sealedInvocationId",""))
-            or run_maintenance(plan,digest,state,runtime,lambda:not runtime.revoked)!=done
-            or runtime.stage_count!=expected[2]):
-            raise ValueError()
-        for name in (plan["operationId"]+".json","maintenance.lock"):
-            (state/name).unlink()
-        if not revoke:
-            (state/"snapshots").rmdir()
-        state.rmdir()
+    with fixture_reader() as reader:
+        for revoke in (False,True):
+            state=Path(tempfile.mkdtemp(dir=work,prefix="sealed-maintenance-"))
+            plan=dict(operationId=str(uuid.uuid4()),expectedCurrentSha="1"*40,sourceCommitSha=source_commit,
+                      artifactSha256=pin,pauseChannel=True,expiresAtUnixSeconds=int(time.time())+90)
+            digest=hashlib.sha256(repr(sorted(plan.items())).encode()).hexdigest()
+            before=reader.active()
+            runtime=Fixture(state,work/"maintenance-fixture.tar.gz",pins,revoke,source_commit,pin,
+                            lambda: run_stage(work,pin,node,nodepin,account),reader)
+            done=run_maintenance(plan,digest,state,runtime,lambda:not runtime.revoked)
+            after=reader.active()
+            expected=("blocked","reserved",0,False,False) if revoke else ("failed","reader_restored",1,True,True)
+            observed=(done.get("status"),done.get("phase"),runtime.stage_count,
+                      runtime.pause_observed,runtime.restore_observed)
+            if (observed!=expected or list(INBOX.iterdir())
+                or not re.fullmatch(r"[a-f0-9]{32}",done.get("sealedInvocationId",""))
+                or run_maintenance(plan,digest,state,runtime,lambda:not runtime.revoked)!=done
+                or runtime.stage_count!=expected[2] or reader.active()!=after
+                or (after==before) is not revoke):
+                raise ValueError()
+            for name in (plan["operationId"]+".json","maintenance.lock"):
+                (state/name).unlink()
+            if not revoke:
+                (state/"snapshots").rmdir()
+            state.rmdir()
     exercise(work, work/"maintenance-fixture.tar.gz", pins, plan)
-    print("VM1_SEALED_MAINTENANCE_PROOF: real PID1 receipts and unprivileged staging, simulated rollback, revocation and replay blocked")
+    print("VM1_SEALED_MAINTENANCE_PROOF: real PID1 receipts and unprivileged staging, synthetic reader stopped/restored with fresh invocation after injected snapshot fault, revocation and replay blocked")
 
 if __name__=="__main__":
     try:main()
