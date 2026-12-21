@@ -1,7 +1,7 @@
 name: VM2 browser-only OFF attestation
 
-# PRs cannot trigger this workflow. main stays disabled until the owner
-# provisions the distinct signing environment and pins its IDs.
+# PRs cannot trigger this workflow. The unsigned bundle requires protected main
+# and canonical CI. Attestation also requires the independently provisioned gate.
 on:
   push:
     branches: [main]
@@ -17,11 +17,126 @@ jobs:
     if: >-
       vars.MCP_VM2_OFF_ENABLED == 'true' &&
       vars.MCP_VM2_OFF_REPOSITORY_ID != '' &&
+      github.repository == 'iFael/mcp-access-stack' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      repository_id: ${{ vars.MCP_VM2_OFF_REPOSITORY_ID }}
+      ci_run_id: ${{ steps.ci.outputs.run_id }}
+      ci_run_attempt: ${{ steps.ci.outputs.run_attempt }}
+    env:
+      EXPECTED_REPOSITORY_ID: ${{ vars.MCP_VM2_OFF_REPOSITORY_ID }}
+    steps:
+      - name: Require the protected source without granting signing authority
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == iFael/mcp-access-stack && "$GITHUB_SERVER_URL" == https://github.com ]]
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_TYPE" == branch && "$GITHUB_REF_PROTECTED" == true ]]
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/vm2-browser-only-off.yml@refs/heads/main" ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          for id in "$EXPECTED_REPOSITORY_ID"; do
+            [[ "$id" =~ ^[1-9][0-9]{0,14}$ ]]
+          done
+          [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPOSITORY_ID" ]]
+          api() { gh api --hostname github.com -H 'X-GitHub-Api-Version: 2026-03-10' "$1"; }
+          api "repos/$GITHUB_REPOSITORY" | jq -e --arg id "$EXPECTED_REPOSITORY_ID" \
+            '.full_name == "iFael/mcp-access-stack" and (.id|tostring) == $id' >/dev/null
+          api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" | jq -e --arg sha "$GITHUB_SHA" \
+            '.ref == "refs/heads/main" and .object.type == "commit" and .object.sha == $sha' >/dev/null
+
+      - name: Wait for canonical CI on that exact main push
+        id: ci
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api() { gh api --hostname github.com -H 'X-GitHub-Api-Version: 2026-03-10' "$1"; }
+          workflow="$(api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" |
+            jq -er 'select(.path == ".github/workflows/ci.yml" and .state == "active") | .id')"
+          [[ "$workflow" =~ ^[1-9][0-9]{0,14}$ ]]
+          for ((attempt=0; attempt<60; attempt++)); do
+            runs="$(api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=2")"
+            count="$(jq -er '.total_count | select(. == 0 or . == 1)' <<< "$runs")"
+            if [[ "$count" == 1 ]]; then
+              run="$(jq -cer --arg id "$EXPECTED_REPOSITORY_ID" --arg sha "$GITHUB_SHA" --arg wf "$workflow" '
+                .workflow_runs | select(length == 1) | .[0] |
+                select(.head_branch == "main" and .event == "push" and .head_sha == $sha and
+                  (.workflow_id|tostring) == $wf and (.repository.id|tostring) == $id and (.head_repository.id|tostring) == $id)
+              ' <<< "$runs")"
+              if [[ "$(jq -er '.status' <<< "$run")" == completed ]]; then
+                id="$(jq -er 'select(.conclusion == "success") | .id' <<< "$run")"
+                [[ "$id" =~ ^[1-9][0-9]{0,14}$ ]]
+                echo "run_id=$id" >> "$GITHUB_OUTPUT"
+                if run_attempt="$(jq -er '.run_attempt | select(type == "number" and . > 0 and floor == .)' <<< "$run")" &&
+                  [[ "$run_attempt" =~ ^[1-9][0-9]{0,14}$ ]]; then
+                  echo "run_attempt=$run_attempt" >> "$GITHUB_OUTPUT"
+                fi
+                exit 0
+              fi
+            fi
+            sleep 10
+          done
+          echo "Exact canonical main CI did not complete within the gate." >&2
+          exit 1
+  bundle:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.unsigned.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - name: Build the Linux auxiliary OFF runtime, without starting it
+        shell: bash
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && -z "$(git status --porcelain --untracked-files=all)" ]]
+          npm ci
+          npm run build --workspace @mcp-access-stack/update-control-contract
+          npm run build --workspace @vs-code-gpt/local-agent
+          npm run build --workspace @vs-code-gpt/remote-mcp-gateway
+          npm run build --workspace @vs-code-gpt/browser-worker
+          git diff --quiet HEAD --
+          node deploy/linux/browser-only-vm2-off-artifact.mjs build . "$RUNNER_TEMP/vm2-off-out" "$GITHUB_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: unsigned
+        with:
+          name: mcp-vm2-browser-only-off-unsigned-${{ github.sha }}
+          path: ${{ runner.temp }}/vm2-off-out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  authorize_attestation:
+    if: >-
+      vars.MCP_VM2_OFF_ENABLED == 'true' &&
+      vars.MCP_VM2_OFF_REPOSITORY_ID != '' &&
       vars.MCP_VM2_OFF_ENVIRONMENT_ID != '' &&
       vars.MCP_VM2_OFF_BRANCH_POLICY_ID != '' &&
       vars.MCP_VM2_OFF_REVIEWER_ID != '' &&
       github.repository == 'iFael/mcp-access-stack' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
+    needs: [preflight, bundle]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -32,8 +147,6 @@ jobs:
       environment_id: ${{ vars.MCP_VM2_OFF_ENVIRONMENT_ID }}
       branch_policy_id: ${{ vars.MCP_VM2_OFF_BRANCH_POLICY_ID }}
       reviewer_id: ${{ vars.MCP_VM2_OFF_REVIEWER_ID }}
-      ci_run_id: ${{ steps.ci.outputs.run_id }}
-      ci_run_attempt: ${{ steps.ci.outputs.run_attempt }}
       environment_name: ${{ steps.authorize_reference.outputs.name }}
     env:
       EXPECTED_REPOSITORY_ID: ${{ vars.MCP_VM2_OFF_REPOSITORY_ID }}
@@ -80,93 +193,18 @@ jobs:
             (.branch_policies[0].id|tostring) == $rule and
             .branch_policies[0].name == "main" and (.branch_policies[0].type // "branch") == "branch"
           ' >/dev/null
-      - name: Wait for canonical CI on that exact main push
-        id: ci
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          api() { gh api --hostname github.com -H 'X-GitHub-Api-Version: 2026-03-10' "$1"; }
-          workflow="$(api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" |
-            jq -er 'select(.path == ".github/workflows/ci.yml" and .state == "active") | .id')"
-          [[ "$workflow" =~ ^[1-9][0-9]{0,14}$ ]]
-          for ((attempt=0; attempt<60; attempt++)); do
-            runs="$(api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=2")"
-            count="$(jq -er '.total_count | select(. == 0 or . == 1)' <<< "$runs")"
-            if [[ "$count" == 1 ]]; then
-              run="$(jq -cer --arg id "$EXPECTED_REPOSITORY_ID" --arg sha "$GITHUB_SHA" --arg wf "$workflow" '
-                .workflow_runs | select(length == 1) | .[0] |
-                select(.head_branch == "main" and .event == "push" and .head_sha == $sha and
-                  (.workflow_id|tostring) == $wf and (.repository.id|tostring) == $id and (.head_repository.id|tostring) == $id)
-              ' <<< "$runs")"
-              if [[ "$(jq -er '.status' <<< "$run")" == completed ]]; then
-                id="$(jq -er 'select(.conclusion == "success") | .id' <<< "$run")"
-                [[ "$id" =~ ^[1-9][0-9]{0,14}$ ]]
-                echo "run_id=$id" >> "$GITHUB_OUTPUT"
-                if run_attempt="$(jq -er '.run_attempt | select(type == "number" and . > 0 and floor == .)' <<< "$run")" &&
-                  [[ "$run_attempt" =~ ^[1-9][0-9]{0,14}$ ]]; then
-                  echo "run_attempt=$run_attempt" >> "$GITHUB_OUTPUT"
-                fi
-                exit 0
-              fi
-            fi
-            sleep 10
-          done
-          echo "Exact canonical main CI did not complete within the gate." >&2
-          exit 1
       - name: Allow the signing job to reference this existing environment
         id: authorize_reference
         shell: bash
         run: printf '%s\n' 'name=vm2-off-attestation' >> "$GITHUB_OUTPUT"
 
-  bundle:
-    needs: preflight
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    outputs:
-      artifact_id: ${{ steps.unsigned.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
-        with:
-          node-version: 26
-          package-manager-cache: false
-      - name: Build the Linux auxiliary OFF runtime, without starting it
-        shell: bash
-        env:
-          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
-        run: |
-          set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && -z "$(git status --porcelain --untracked-files=all)" ]]
-          npm ci
-          npm run build --workspace @mcp-access-stack/update-control-contract
-          npm run build --workspace @vs-code-gpt/local-agent
-          npm run build --workspace @vs-code-gpt/remote-mcp-gateway
-          npm run build --workspace @vs-code-gpt/browser-worker
-          git diff --quiet HEAD --
-          node deploy/linux/browser-only-vm2-off-artifact.mjs build . "$RUNNER_TEMP/vm2-off-out" "$GITHUB_SHA"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        id: unsigned
-        with:
-          name: mcp-vm2-browser-only-off-unsigned-${{ github.sha }}
-          path: ${{ runner.temp }}/vm2-off-out
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
-
   attest:
-    needs: [preflight, bundle]
+    needs: [preflight, bundle, authorize_attestation]
     # The owner configures selected main, required reviewer, and admin
     # bypass OFF. The actual per-run approval must also be observed below.
-    if: needs.preflight.outputs.environment_name == 'vm2-off-attestation'
+    if: needs.authorize_attestation.outputs.environment_name == 'vm2-off-attestation'
     environment:
-      name: ${{ needs.preflight.outputs.environment_name }}
+      name: ${{ needs.authorize_attestation.outputs.environment_name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -175,10 +213,10 @@ jobs:
       id-token: write
       attestations: write
     env:
-      EXPECTED_REPOSITORY_ID: ${{ needs.preflight.outputs.repository_id }}
-      EXPECTED_ENVIRONMENT_ID: ${{ needs.preflight.outputs.environment_id }}
-      EXPECTED_BRANCH_POLICY_ID: ${{ needs.preflight.outputs.branch_policy_id }}
-      EXPECTED_REVIEWER_ID: ${{ needs.preflight.outputs.reviewer_id }}
+      EXPECTED_REPOSITORY_ID: ${{ needs.authorize_attestation.outputs.repository_id }}
+      EXPECTED_ENVIRONMENT_ID: ${{ needs.authorize_attestation.outputs.environment_id }}
+      EXPECTED_BRANCH_POLICY_ID: ${{ needs.authorize_attestation.outputs.branch_policy_id }}
+      EXPECTED_REVIEWER_ID: ${{ needs.authorize_attestation.outputs.reviewer_id }}
     steps:
       - *require_lane
       - name: Read back the exact CI and actual owner approval for this run
