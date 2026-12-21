@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pwd
 import socket
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -39,6 +40,60 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
         sys.exit(0 if e.errno in (errno.EACCES,errno.EPERM) else 2)
 sys.exit(1)
 """
+
+
+PRIVATE_DENIED_CLIENT = """
+import errno, os, sys
+
+def require_denied(target, flags):
+    try:
+        fd=os.open(target,flags|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
+    except OSError as e:
+        if e.errno in (errno.EACCES,errno.EPERM): return
+        raise
+    os.close(fd)
+    raise ValueError("private fixture operation unexpectedly permitted")
+
+uid,control,policy,receipt,create=sys.argv[1:]
+if os.getuid()!=int(uid) or os.geteuid()!=int(uid) or int(uid)<=0:
+    raise ValueError("wrong fixture identity")
+with open(control,"rb") as f:
+    if f.read(64)!=b"mcp-synthetic-dac-control":
+        raise ValueError("positive traversal not proven")
+for target in (policy,receipt):
+    require_denied(target,os.O_RDONLY)
+    require_denied(target,os.O_WRONLY)
+require_denied(create,os.O_WRONLY|os.O_CREAT|os.O_EXCL)
+"""
+
+
+def verify_private_boundary(private, state, policy, receipt, identities):
+    st=state.lstat()
+    require(stat.S_ISDIR(st.st_mode) and (st.st_uid,st.st_gid,stat.S_IMODE(st.st_mode))==(0,0,0o700),
+            "private state ownership")
+    def observe(path, expected_mode):
+        st=path.lstat()
+        require(stat.S_ISREG(st.st_mode) and (st.st_uid,st.st_gid,st.st_nlink)==(0,0,1)
+                and stat.S_IMODE(st.st_mode)==expected_mode and 0<st.st_size<=4096,"private file ownership")
+        return (st.st_dev,st.st_ino,hashlib.sha256(path.read_bytes()).digest())
+
+    before=(observe(policy,0o400),observe(receipt,0o640))
+    probe=state/"forbidden-create-fixture"
+    require(not probe.exists() and not probe.is_symlink(),"unexpected probe file")
+    control=private/"public-dac-control"
+    with control.open("xb") as f:
+        f.write(b"mcp-synthetic-dac-control")
+        os.fchmod(f.fileno(),0o444)
+    for identity,user_id in identities:
+        p=subprocess.run(("/usr/sbin/runuser","-u",identity,"--","/usr/bin/python3","-I","-c",
+                          PRIVATE_DENIED_CLIENT,str(user_id),str(control),str(policy),str(receipt),str(probe)),
+                         stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                         timeout=6,check=False)
+        require(p.returncode==0,"private state denial not proven")
+    require(not probe.exists() and not probe.is_symlink() and
+            before==(observe(policy,0o400),observe(receipt,0o640)),"private state changed")
+    control.unlink()
+    print("VM1_COORDINATOR_PRIVATE_STATE_PROOF: producer and controller denied, positive traversal and intact bytes")
 
 
 def require(condition, name):
@@ -83,9 +138,13 @@ def exercise(work, source, pins, release_plan):
     plan = {**release_plan, "operationId":str(uuid.uuid4())}
     digest = hashlib.sha256(repr(sorted(plan.items())).encode()).hexdigest()
     intent = pointer_intent(plan, digest)
-    state = Path(tempfile.mkdtemp(dir=work, prefix="sealed-admin-"))
+    state = Path(tempfile.mkdtemp(dir=LOCK, prefix="sealed-admin-"))
     receipt = state / (plan["operationId"] + ".json")
     save_receipt(receipt, {**intent, "status":"running", "phase":"reserved"})
+    private_policy=state/"policy-fixture"
+    with private_policy.open("xb") as f:
+        f.write(b"synthetic authority policy, no credentials")
+        os.fchmod(f.fileno(),0o400)
     request = {k:intent[k] for k in ("operationId", "planSha256")}
     authorized = True
     calls = []
@@ -121,6 +180,8 @@ def exercise(work, source, pins, release_plan):
         LOCK.chmod(0o711)
         try:
             Path(private).chmod(0o711)
+            verify_private_boundary(Path(private),state,private_policy,receipt,
+                                    ((wrong,producer.pw_uid),(caller,uid)))
             with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
                 listener.bind(str(path))
                 os.chown(path,0,group)
@@ -158,6 +219,7 @@ def exercise(work, source, pins, release_plan):
                 require(calls == [("start","--",UNIT), ("stop","--",UNIT)], "exact effects")
         finally:
             LOCK.chmod(0o700)
+    private_policy.unlink()
     receipt.unlink()
     (state / "maintenance.lock").unlink()
     state.rmdir()
