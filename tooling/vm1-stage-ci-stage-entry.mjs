@@ -26,9 +26,11 @@ async function sealedPlan(){
   }finally{await fd.close();}
 }
 
+let phase=61;
 try{
   if(process.platform!=="linux" || process.argv.length!==2 || process.versions.node.split(".")[0]!=="26")
     throw Error("Invalid stage launch.");
+  phase=62;
   let inheritedSocket=false;
   for(const fd of await readdir("/proc/self/fd")){
     try{if((await readlink("/proc/self/fd/"+fd)).startsWith("socket:"))inheritedSocket=true;}
@@ -37,20 +39,28 @@ try{
   checkStageFence({uid:process.getuid(),status:await readFile("/proc/self/status","utf8"),
     mounts:await readFile("/proc/self/mountinfo","utf8"),inheritedSocket});
   // CI creates harmless witnesses; there are no real credential paths in probes.
+  phase=66;
   await mustNotOpen("/etc/mcp-vm2-release-authority/runner-fixture",constants.O_RDONLY);
   await mustNotOpen("/run/systemd/system/mcp-vm1-stage-write-witness",constants.O_WRONLY);
   await mustNotOpen("/etc/systemd/system/mcp-vm1-stage-write-witness",constants.O_WRONLY);
+  phase=67;
   assertEmpty(await readdir(OUTPUT));
+  phase=68;
   const plan=await sealedPlan();
   const archive=SEALED_INPUT+"/archive.tar.gz";
   const info=await lstat(archive);
   if(!info.isFile()||info.uid!==0||info.gid!==0||info.nlink!==1||info.size<1||
      info.size>64*1024*1024||(info.mode&0o7022)!==0)throw Error("Untrusted stage package.");
+  phase=69;
   const result=await stageUnprivileged({archive,inbox:OUTPUT,plan:{...plan}});
+  phase=70;
   const proof=await open(OUTPUT+"/receipt.json",constants.O_WRONLY|constants.O_CREAT|
                          constants.O_EXCL|constants.O_NOFOLLOW,0o600);
   try{await proof.writeFile(JSON.stringify(result)+"\n");await proof.sync();}
   finally{await proof.close();}
   const dir=await open(OUTPUT,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
   try{await dir.sync();}finally{await dir.close();}
-}catch { process.exitCode=1; }
+}catch(e) {
+  const fence=e?.stageCode;
+  process.exitCode=phase===62 && [62,63,64,65].includes(fence) ? fence : phase;
+}

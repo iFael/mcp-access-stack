@@ -47,7 +47,18 @@ sudo -n systemctl daemon-reload
 [[ "$(prop FragmentPath)" == "$uf" && -z "$(prop DropInPaths)" && "$(prop DynamicUser)" == yes ]]
 printf '{"sourceCommit":"%s","artifactSha256":"%s"}\n' "$EXPECTED_HEAD_SHA" "$digest" > "$work/stage-ci-plan.json"
 sudo -n install -m 0444 -- "$work/stage-ci-plan.json" "$inbox/plan.json"
-sudo -n systemctl start -- "$unit"
+if ! sudo -n systemctl start -- "$unit"; then
+  outcome="$(prop Result || true)"
+  code="$(prop ExecMainCode || true)"
+  status="$(prop ExecMainStatus || true)"
+  active="$(prop ActiveState || true)"
+  case "$outcome" in success|exit-code|signal|timeout|resources|protocol|start-limit-hit) ;; *) outcome=unknown ;; esac
+  case "$code" in 0|1|2|3) ;; *) code=unknown ;; esac
+  [[ "$status" =~ ^[0-9]{1,3}$ ]] || status=unknown
+  case "$active" in inactive|active|failed|activating|deactivating) ;; *) active=unknown ;; esac
+  printf 'VM1_STAGE_CI_DIAGNOSTIC result=%s code=%s status=%s active=%s\n' "$outcome" "$code" "$status" "$active"
+  exit 1
+fi
 [[ "$(prop ActiveState)" == active && "$(prop SubState)" == exited && "$(prop ExecMainStatus)" == 0 ]]
 sudo -n /usr/bin/python3 -I -B "$tooling/vm1-stage-ci-verify-stage-fixture.py" "$fixture" "$state" "$EXPECTED_HEAD_SHA" "$digest"
 sudo -n cmp -s -- "$authority" "$work/witness"
