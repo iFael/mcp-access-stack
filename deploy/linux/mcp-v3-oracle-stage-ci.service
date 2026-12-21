@@ -33,10 +33,11 @@ RestrictAddressFamilies=none
 SystemCallArchitectures=native
 SystemCallFilter=~@network-io io_uring_setup io_uring_enter io_uring_register
 SystemCallErrorNumber=EPERM
+# A private /run hides the host manager; the worker verifies the effective mounts.
 TemporaryFileSystem=/run:ro /tmp:ro /var/tmp:ro
 BindReadOnlyPaths=/var/lib/mcp-vm1-sealed-input/archive.tar.gz:/run/mcp-vm1-sealed-input/archive.tar.gz
 BindReadOnlyPaths=/var/lib/mcp-vm1-sealed-input/plan.json:/run/mcp-vm1-sealed-input/plan.json
-InaccessiblePaths=-/run/systemd -/etc/systemd/system -/etc/mcp-access-stack -/opt/mcp-access-stack -/var/lib/mcp-access-stack -/var/lib/private -/etc/mcp-vm2-release-authority -/var/lib/mcp-vm2-release-authority -/usr/local/libexec/mcp-vm2-release-authority -/run/mcp-vm2-release-authority
+InaccessiblePaths=-/etc/systemd/system -/etc/mcp-access-stack -/opt/mcp-access-stack -/var/lib/mcp-access-stack -/var/lib/private -/etc/mcp-vm2-release-authority -/var/lib/mcp-vm2-release-authority -/usr/local/libexec/mcp-vm2-release-authority -/run/mcp-vm2-release-authority
 StandardInput=null
 StandardOutput=null
 StandardError=null

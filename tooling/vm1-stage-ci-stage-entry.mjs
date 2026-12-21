@@ -13,6 +13,12 @@ async function mustNotOpen(target, flags){
   throw Error("Protected CI witness was accessible.");
 }
 
+async function mustNotExist(target){
+  try{await lstat(target);}
+  catch(e){if(e?.code==="ENOENT")return;throw e;}
+  throw Error("Systemd runtime path was visible.");
+}
+
 async function sealedPlan(){
   const fd=await open(SEALED_INPUT+"/plan.json",constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try{
@@ -41,6 +47,8 @@ try{
   // CI creates harmless witnesses; there are no real credential paths in probes.
   phase=66;
   await mustNotOpen("/etc/mcp-vm2-release-authority/runner-fixture",constants.O_RDONLY);
+  await mustNotExist("/run/systemd");
+  await mustNotExist("/var/run/systemd");
   await mustNotOpen("/run/systemd/system/mcp-vm1-stage-write-witness",constants.O_WRONLY);
   await mustNotOpen("/etc/systemd/system/mcp-vm1-stage-write-witness",constants.O_WRONLY);
   phase=67;
@@ -62,5 +70,5 @@ try{
   try{await dir.sync();}finally{await dir.close();}
 }catch(e) {
   const fence=e?.stageCode;
-  process.exitCode=phase===62 && [62,63,64,65].includes(fence) ? fence : phase;
+  process.exitCode=phase===62 && [62,63,64,65,71].includes(fence) ? fence : phase;
 }

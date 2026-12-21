@@ -1,12 +1,18 @@
-import {checkPreparerFence} from "./preparer-contract.mjs";
+import {checkPreparerFence,SEALED_INPUT} from "./preparer-contract.mjs";
 
 export const OUTPUT="/run/mcp-vm1-stage-ci";
+const privateRunMounts=new Set([OUTPUT,SEALED_INPUT+"/archive.tar.gz",SEALED_INPUT+"/plan.json"]);
 const protectedRoots=["/etc","/home","/opt","/root","/run","/tmp","/usr","/var"];
 export function checkStageFence(facts){
   try { checkPreparerFence(facts); } catch { refuse(62); }
   const entries=facts.mounts.split("\n").filter(Boolean).map(row=>row.split(" "));
   const flags=entry=>entry[5]?.split(",")??[];
   const at=target=>entries.filter(row=>row[4]===target);
+  const run=at("/run");
+  // An exact, fresh read-only tmpfs must hide the whole host /run.
+  if(run.length!==1 || run[0][3]!=="/" || !flags(run[0]).includes("ro") ||
+     run[0][run[0].indexOf("-",6)+1]!=="tmpfs") refuse(71);
+  if(entries.some(row=>row[4]?.startsWith("/run/")&&!privateRunMounts.has(row[4]))) refuse(71);
   const output=at(OUTPUT);
   if(at("/").length!==1 || !flags(at("/")[0]).includes("ro")) refuse(63);
   if(output.length!==1 || !flags(output[0]).includes("rw")) refuse(64);
