@@ -24,6 +24,45 @@ fixture="$work/maintenance-fixture.tar.gz"
 check_absent(){ sudo -n test ! -e "$1" && sudo -n test ! -L "$1"; }
 prop(){ sudo -n /usr/bin/systemctl show --no-pager -p "$1" --value -- "$unit"; }
 sha(){ sha256sum -- "$1" | cut -d ' ' -f1; }
+namespace_category() {
+  local line rest path errno scope pair found=
+  while IFS= read -r line; do
+    [[ "$line" == *"Failed to set up mount namespacing: "* ]] || continue
+    rest="${line#*Failed to set up mount namespacing: }"
+    case "${rest##*: }" in
+      "Read-only file system") errno=EROFS ;;
+      "No such file or directory") errno=ENOENT ;;
+      "Invalid argument") errno=EINVAL ;;
+      "Operation not permitted") errno=EPERM ;;
+      "Permission denied") errno=EACCES ;;
+      "Not a directory") errno=ENOTDIR ;;
+      *) errno=unknown ;;
+    esac
+    scope=undisclosed
+    if [[ "$errno" != unknown && "$rest" == /*": "* ]]; then
+      path="${rest%: *}"
+      path="${path#/run/systemd/unit-root}"
+      case "$path" in
+        /run/mcp-vm1-sealed-input|/run/mcp-vm1-sealed-input/plan.json|/run/mcp-vm1-sealed-input/archive.tar.gz) scope=runtime-input ;;
+        /run/mcp-vm1-stage-ci|/run/private/mcp-vm1-stage-ci|/run/private) scope=runtime-output ;;
+        /run) scope=run-overlay ;;
+        /tmp|/var/tmp) scope=private-tmp ;;
+        /run/systemd|/etc/systemd/system|/etc/mcp-vm2-release-authority|/var/lib/mcp-vm2-release-authority|/usr/local/libexec/mcp-vm2-release-authority|/run/mcp-vm2-release-authority|/var/lib/private|/etc/mcp-access-stack|/opt/mcp-access-stack|/var/lib/mcp-access-stack) scope=protected-path ;;
+      esac
+    fi
+    pair="$scope $errno"
+    if [[ -n "$found" && "$found" != "$pair" ]]; then
+      found='ambiguous unknown'
+    else
+      found="$pair"
+    fi
+  done
+  if [[ -n "$found" ]]; then
+    printf 'mount %s\n' "$found"
+  else
+    printf '%s\n' 'unavailable undisclosed unknown'
+  fi
+}
 for x in "$uf" "$uf.d" "$state" "$lib" "$w1" "$w2" "$inbox/plan.json" "$inbox/archive.tar.gz"; do
   check_absent "$x"
 done
@@ -47,6 +86,8 @@ sudo -n systemctl daemon-reload
 [[ "$(prop FragmentPath)" == "$uf" && -z "$(prop DropInPaths)" && "$(prop DynamicUser)" == yes ]]
 printf '{"sourceCommit":"%s","artifactSha256":"%s"}\n' "$EXPECTED_HEAD_SHA" "$digest" > "$work/stage-ci-plan.json"
 sudo -n install -m 0444 -- "$work/stage-ci-plan.json" "$inbox/plan.json"
+# Capture the time before the single start; never print journal records.
+started="$(date +%s)"
 if ! sudo -n systemctl start -- "$unit"; then
   outcome="$(prop Result || true)"
   code="$(prop ExecMainCode || true)"
@@ -57,6 +98,20 @@ if ! sudo -n systemctl start -- "$unit"; then
   [[ "$status" =~ ^[0-9]{1,3}$ ]] || status=unknown
   case "$active" in inactive|active|failed|activating|deactivating) ;; *) active=unknown ;; esac
   printf 'VM1_STAGE_CI_DIAGNOSTIC result=%s code=%s status=%s active=%s\n' "$outcome" "$code" "$status" "$active"
+  if [[ "$status" == 226 ]]; then
+    # Only inspect the failed executor, never the full runner journal.
+    pid="$(prop ExecMainPID || true)"
+    diagnostic='unavailable undisclosed unknown'
+    if [[ "$pid" =~ ^[1-9][0-9]{0,9}$ && "$started" =~ ^[0-9]{1,12}$ ]]; then
+      if ! diagnostic="$(sudo -n /usr/bin/timeout 5 /usr/bin/journalctl --boot --unit="$unit" \
+           --since="@$started" --lines=24 --no-pager --quiet --output=cat \
+           "_PID=$pid" "_UID=0" 2>/dev/null | namespace_category)"; then
+        diagnostic='unavailable undisclosed unknown'
+      fi
+    fi
+    read -r phase scope reason <<< "$diagnostic"
+    printf 'VM1_STAGE_CI_NAMESPACE phase=%s scope=%s reason=%s\n' "$phase" "$scope" "$reason"
+  fi
   exit 1
 fi
 [[ "$(prop ActiveState)" == active && "$(prop SubState)" == exited && "$(prop ExecMainStatus)" == 0 ]]
