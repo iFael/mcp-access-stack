@@ -5,7 +5,7 @@ umask 077
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
    "${GITHUB_EVENT_NAME:-}" == pull_request && "${RUNNER_OS:-}" == Linux &&
    "${GITHUB_REPOSITORY:-}" == iFael/mcp-access-stack && "${GITHUB_BASE_REF:-}" == main &&
-   "${GITHUB_HEAD_REF:-}" == validation/vm1-sealed-preparer && "$(id -u)" != 0 ]]
+   "${GITHUB_HEAD_REF:-}" == validation/vm1-sealed-maintenance && "$(id -u)" != 0 ]]
 [[ "${EXPECTED_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$EXPECTED_HEAD_SHA" ]]
 test "$(cat /proc/1/comm)" = systemd
 test -f /sys/fs/cgroup/cgroup.controllers
@@ -101,15 +101,31 @@ trial(){
 trial "$good" 0
 trial "$(printf '%064d' 0)" 47
 trial "$good" 0
+# The previous shell trials are complete; the integration controller owns the
+# fixed input files only after the unit is confirmed idle and the inbox emptied.
+idle
+sudo -n rm -- "$sealed/archive.tar.gz" "$sealed/plan.json"
+sudo -n install -m 0444 -- "$tar" "$work/maintenance-fixture.tar.gz"
+sudo -n /usr/bin/env -i "PATH=/usr/bin:/bin" "LANG=C" "LC_ALL=C" \
+  "GITHUB_ACTIONS=true" "RUNNER_ENVIRONMENT=github-hosted" "RUNNER_OS=Linux" \
+  "GITHUB_EVENT_NAME=pull_request" "GITHUB_REPOSITORY=iFael/mcp-access-stack" "GITHUB_BASE_REF=main" \
+  "GITHUB_HEAD_REF=$GITHUB_HEAD_REF" "EXPECTED_HEAD_SHA=$EXPECTED_HEAD_SHA" \
+  /usr/bin/python3 -B -E -s tooling/disposable-sealed-maintenance.py "$work" "$good" "$(file_sha "$node_bin")"
+idle
+sudo -n test ! -e "$sealed/archive.tar.gz"
+sudo -n test ! -L "$sealed/archive.tar.gz"
+sudo -n test ! -e "$sealed/plan.json"
+sudo -n test ! -L "$sealed/plan.json"
+sudo -n cmp -s -- "$tar" "$work/maintenance-fixture.tar.gz"
 sudo -n cmp -s -- "$work/witness" "$authority/runner-fixture"
-sudo -n cmp -s -- "$tar" "$sealed/archive.tar.gz"
+
 for p in "$sealed" "$worker" "$authority"; do
   sudo -n stat -c '%d:%i:%u:%g:%a' -- "$p"
 done > "$work/identity-after"
 cmp -s -- "$work/identity" "$work/identity-after"
 sudo -n cmp -s -- "$source_unit" "$uf"
 sudo -n rm -- "$uf" "$worker/node" "$worker/preparer-worker.mjs" "$worker/preparer-contract.mjs" \
-  "$sealed/archive.tar.gz" "$sealed/plan.json" "$authority/runner-fixture"
+  "$work/maintenance-fixture.tar.gz" "$authority/runner-fixture"
 sudo -n rmdir -- "$worker" "$sealed" "$authority"
 if [[ "$created_libexec" == 1 ]]; then sudo -n rmdir -- "$libexec"; fi
 sudo -n systemctl daemon-reload
@@ -118,4 +134,4 @@ sudo -n systemctl daemon-reload
 sudo -n rmdir -- "$lock"
 rm -- "$tar" "$work/witness" "$work/plan.json" "$work/identity" "$work/identity-after"
 rmdir -- "$work"
-printf 'VM1_SEALED_PREPARER_FULL_PROOF: confined hash 0/47/0, inaccessible witness, verified cleanup\n'
+printf 'VM1_SEALED_MAINTENANCE_FULL_PROOF: verifier, locked integration, simulated pause and verified cleanup\n'
