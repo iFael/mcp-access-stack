@@ -8,8 +8,9 @@ umask 077
    "${GITHUB_HEAD_REF:-}" == validation/vm1-unprivileged-stage &&
    "${EXPECTED_HEAD_SHA:-}" =~ ^[a-f0-9]{40}$ &&
    "$(git rev-parse HEAD)" == "$EXPECTED_HEAD_SHA" && "$(cat /proc/1/comm)" == systemd ]]
-[[ $# == 3 && "$1" == "${RUNNER_TEMP:?}"/mcp-sealed-fixture.* &&
-   "$2" =~ ^[a-f0-9]{64}$ && "$3" == "$(readlink -f "$(command -v node)")" ]]
+[[ $# == 4 && "$1" == "${RUNNER_TEMP:?}"/mcp-sealed-fixture.* &&
+   "$2" =~ ^[a-f0-9]{64}$ && "$4" =~ ^[a-f0-9]{64}$ &&
+   "$3" == /* && "$3" == "$(readlink -f -- "$3")" ]]
 work="$1"; digest="$2"; node_bin="$3"
 unit=mcp-v3-oracle-stage-ci.service
 uf="/run/systemd/system/$unit"
@@ -68,7 +69,7 @@ for x in "$uf" "$uf.d" "$state" "$lib" "$w1" "$w2" "$inbox/plan.json" "$inbox/ar
 done
 [[ "$(prop LoadState)" == not-found ]]
 sudo -n cmp -s -- "$authority" "$work/witness"
-[[ "$(sha "$fixture")" == "$digest" ]]
+[[ "$(sha "$fixture")" == "$digest" && "$(sha "$node_bin")" == "$4" ]]
 sudo -n test -d /run/mcp-vm1-controller-ci.lock
 sudo -n mkdir -m 0755 -- "$lib"
 parts=(stage-tar.mjs stage-entry.mjs stage-fence.mjs unprivileged-stager.mjs preparer-contract.mjs qualified-runtime-files.mjs qualification-stager.mjs)
@@ -115,7 +116,8 @@ if ! sudo -n systemctl start -- "$unit"; then
   exit 1
 fi
 [[ "$(prop ActiveState)" == active && "$(prop SubState)" == exited && "$(prop ExecMainStatus)" == 0 ]]
-sudo -n /usr/bin/python3 -I -B "$tooling/vm1-stage-ci-verify-stage-fixture.py" "$fixture" "$state" "$EXPECTED_HEAD_SHA" "$digest"
+fingerprint="$(sudo -n /usr/bin/python3 -I -B "$tooling/vm1-stage-ci-verify-stage-fixture.py" "$fixture" "$state" "$EXPECTED_HEAD_SHA" "$digest")"
+[[ "$fingerprint" =~ ^[a-f0-9]{64}$ ]]
 sudo -n cmp -s -- "$authority" "$work/witness"
 sudo -n cmp -s -- "$w1" "$work/witness"
 sudo -n cmp -s -- "$w2" "$work/witness"
@@ -127,4 +129,5 @@ sudo -n rmdir -- "$lib"
 sudo -n systemctl daemon-reload
 [[ "$(prop LoadState)" == not-found ]]
 rm -- "$work/stage-ci-plan.json"
+printf 'VM1_STAGE_CI_VERIFIED_FINGERPRINT %s\n' "$fingerprint"
 printf '%s\n' VM1_UNPRIVILEGED_STAGE_FULL_PROOF

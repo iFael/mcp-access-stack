@@ -46,3 +46,13 @@ with tarfile.open(archive, mode="r:gz") as package:
         files[rel] = True
     if set(files) != set(members):
         raise ValueError("incomplete stage")
+
+after=candidate.lstat()
+if (after.st_dev,after.st_ino,after.st_ctime_ns)!=(c.st_dev,c.st_ino,c.st_ctime_ns):
+    raise ValueError("candidate identity changed")
+identity=json.dumps(["oracle-runtime-qualification-v1",commit,digest,
+                     str(c.st_dev),str(c.st_ino),str(c.st_ctime_ns)],separators=(",",":")).encode("ascii")
+fingerprint=hashlib.sha256(identity).hexdigest()
+if fingerprint!=r["stageFingerprint"]:
+    raise ValueError("receipt fingerprint mismatch")
+print(fingerprint)

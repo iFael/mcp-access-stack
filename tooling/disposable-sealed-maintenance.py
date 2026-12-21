@@ -1,15 +1,17 @@
 """Hosted-runner integration only. No product service or deployment command."""
 import hashlib
 import os
+import pwd
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 import uuid
 
-from maintenance_with_sealed_slot import PausePreconditionChanged, read_pointer_record, run_maintenance
+from maintenance_with_sealed_slot import read_pointer_record, run_maintenance
 from sealed_pid1 import SealedPID1, fixed_systemctl
 from sealed_slot import SealedSlot
 from sealed_admin_ci import exercise
@@ -21,11 +23,44 @@ INBOX=Path("/var/lib/mcp-vm1-sealed-input")
 WORKER=Path("/usr/local/libexec/mcp-vm1-sealed-preparer")
 LOCK=Path("/run/mcp-vm1-controller-ci.lock")
 
+def stage_evidence(plan, digest, commit, artifact, output):
+    if plan["sourceCommitSha"]!=commit or plan["artifactSha256"]!=artifact:
+        raise ValueError("wrong fixture binding")
+    match=re.fullmatch(rb"VM1_STAGE_CI_VERIFIED_FINGERPRINT ([a-f0-9]{64})\nVM1_UNPRIVILEGED_STAGE_FULL_PROOF\n",output)
+    if not match:
+        raise ValueError("unconfirmed disposable stage")
+    return {**plan,"planSha256":digest,"status":"passed","cleanupConfirmed":True,
+            "stageFingerprint":match[1].decode("ascii")}
+
+
+def run_stage(work, artifact, node, nodepin, account):
+    runner=Path(__file__).resolve().parent
+    repo=runner.parent
+    # The child has the original CI runner identity, not the supervisor's UID.
+    env={**ENV,"PATH":"/usr/bin:/bin",
+         "EXPECTED_HEAD_SHA":os.environ["EXPECTED_HEAD_SHA"],"RUNNER_TEMP":str(work.parent)}
+    p=subprocess.run(("/usr/bin/bash",str(runner/"vm1-stage-ci-run-stage-proof.sh"),
+                      str(work),artifact,str(node),nodepin),cwd=repo,env=env,
+                     user=account.pw_uid,group=account.pw_gid,
+                     extra_groups=os.getgrouplist(account.pw_name,account.pw_gid),
+                     stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                     timeout=65,check=False)
+    if p.returncode!=0:
+        for line in p.stdout.splitlines()[:12]:
+            if re.fullmatch(rb"VM1_STAGE_CI_DIAGNOSTIC result=[a-z-]+ code=[0-9a-z]+ status=[0-9a-z]+ active=[a-z]+",line):
+                print(line.decode("ascii"),flush=True)
+        raise ValueError("disposable stage failed")
+    return p.stdout
+
+
 class Fixture:
-    def __init__(self,state,source,pins,revoke):
+    def __init__(self,state,source,pins,revoke,commit,artifact,stage):
         self.state,self.source,self.pins,self.revoke=state,source,pins,revoke
+        self.commit,self.artifact,self.stage=commit,artifact,stage
         self.revoked=False
+        self.stage_count=0
         self.pause_observed=False
+        self.restore_observed=False
     def preflight(self,plan):return False
     def qualify_sealed(self,plan,digest,lease):
         inputs=SealedSlot(INBOX,self.source,self.pins,lease)
@@ -34,7 +69,12 @@ class Fixture:
         self.revoked=self.revoke
         return result
     def qualify(self,plan,digest):
-        return {**plan,"planSha256":digest,"status":"passed","cleanupConfirmed":True,"stageFingerprint":"1"*64}
+        if self.stage_count or self.revoked or plan["sourceCommitSha"]!=self.commit or plan["artifactSha256"]!=self.artifact:
+            raise ValueError("invalid fixture stage request")
+        self.stage_count+=1
+        proof=stage_evidence(plan,digest,self.commit,self.artifact,self.stage())
+        print("VM1_UNPRIVILEGED_STAGE_FULL_PROOF")
+        return proof
     def pause(self,plan,channel_was_active):
         if channel_was_active is not False or list(INBOX.iterdir()):
             raise ValueError()
@@ -42,19 +82,36 @@ class Fixture:
         if readback.get("phase")!="pausing" or not re.fullmatch(r"[a-f0-9]{32}",readback.get("sealedInvocationId","")):
             raise ValueError()
         self.pause_observed=True
-        raise PausePreconditionChanged("fixture: would pause, no service effect")
+    def snapshot(self,_):
+        if not self.pause_observed:
+            raise ValueError("fixture did not reach pause")
+        raise ValueError("fixture snapshot fault; no product effect")
     def prepare_qualified(self,*_):raise ValueError()
-    def restore_previous(self,*_):return False
+    def restore_previous(self,plan,channel_was_active):
+        readback=read_pointer_record(self.state/(plan["operationId"]+".json"))
+        self.restore_observed=(channel_was_active is False and readback.get("phase")=="paused")
+        return self.restore_observed
 
 def main():
     if os.geteuid()!=0 or any(os.environ.get(k)!=v for k,v in ENV.items()) or (
         Path("/proc/1/comm").read_text()!="systemd\n"
     ):
         raise ValueError()
-    work,pin,nodepin=sys.argv[1:]
+    work,pin,nodepin,nodearg=sys.argv[1:]
     work=Path(work)
     if (work.resolve(strict=True)!=work or not re.fullmatch(r"mcp-sealed-fixture\.[A-Za-z0-9]{8}",work.name)
         or not all(re.fullmatch(r"[a-f0-9]{64}",x) for x in (pin,nodepin))):
+        raise ValueError()
+    runner=work.lstat()
+    if not stat.S_ISDIR(runner.st_mode) or runner.st_uid==0 or stat.S_IMODE(runner.st_mode)!=0o700:
+        raise ValueError()
+    account=pwd.getpwuid(runner.st_uid)
+    if account.pw_gid==0:
+        raise ValueError()
+    node=Path(nodearg)
+    if not node.is_absolute() or node.resolve(strict=True)!=node or (
+        hashlib.sha256(node.read_bytes()).hexdigest()!=nodepin
+    ):
         raise ValueError()
     held=LOCK.lstat()
     if not stat.S_ISDIR(held.st_mode) or held.st_uid!=0 or stat.S_IMODE(held.st_mode)!=0o700:
@@ -73,16 +130,24 @@ def main():
         plan=dict(operationId=str(uuid.uuid4()),expectedCurrentSha="1"*40,sourceCommitSha=source_commit,
                   artifactSha256=pin,expiresAtUnixSeconds=int(time.time())+90)
         digest=hashlib.sha256(repr(sorted(plan.items())).encode()).hexdigest()
-        runtime=Fixture(state,work/"maintenance-fixture.tar.gz",pins,revoke)
+        runtime=Fixture(state,work/"maintenance-fixture.tar.gz",pins,revoke,source_commit,pin,
+                        lambda: run_stage(work,pin,node,nodepin,account))
         done=run_maintenance(plan,digest,state,runtime,lambda:not runtime.revoked)
-        if (done.get("status")!="blocked" or done.get("phase")!="reserved" or list(INBOX.iterdir())
-            or runtime.pause_observed==revoke or not re.fullmatch(r"[a-f0-9]{32}",done.get("sealedInvocationId",""))):
+        expected=("blocked","reserved",0,False,False) if revoke else ("failed","reader_restored",1,True,True)
+        observed=(done.get("status"),done.get("phase"),runtime.stage_count,
+                  runtime.pause_observed,runtime.restore_observed)
+        if (observed!=expected or list(INBOX.iterdir())
+            or not re.fullmatch(r"[a-f0-9]{32}",done.get("sealedInvocationId",""))
+            or run_maintenance(plan,digest,state,runtime,lambda:not runtime.revoked)!=done
+            or runtime.stage_count!=expected[2]):
             raise ValueError()
         for name in (plan["operationId"]+".json","maintenance.lock"):
             (state/name).unlink()
+        if not revoke:
+            (state/"snapshots").rmdir()
         state.rmdir()
     exercise(work, work/"maintenance-fixture.tar.gz", pins, plan)
-    print("VM1_SEALED_MAINTENANCE_PROOF: real PID1 receipts, owned cleanup, simulated pause, revocation blocked")
+    print("VM1_SEALED_MAINTENANCE_PROOF: real PID1 receipts and unprivileged staging, simulated rollback, revocation and replay blocked")
 
 if __name__=="__main__":
     try:main()
