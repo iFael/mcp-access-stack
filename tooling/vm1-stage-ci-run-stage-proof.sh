@@ -65,23 +65,28 @@ namespace_category() {
 }
 render_namespace_probe() {
   local profile="$1" source="$2"
-  case "$profile" in baseline|no-run-overlay|no-input-binds|no-runtime-directory) ;; *) return 1 ;; esac
+  case "$profile" in sealed-control|sealed-with-mask|stage-without-mask) ;; *) return 1 ;; esac
   awk -v profile="$profile" '
     /^ExecStart=/ { print "ExecStart=/usr/bin/true"; starts++; next }
-    /^RuntimeDirectory=/ {
-      if (profile != "no-runtime-directory") print "RuntimeDirectory=mcp-vm1-stage-mount-probe"
-      dirs++; next
-    }
+    /^RuntimeDirectory=/ { print "RuntimeDirectory=mcp-vm1-stage-mount-probe"; dirs++; next }
     /^BindReadOnlyPaths=/ {
-      if (profile == "no-input-binds") next
-      sub(/:\/run\/mcp-vm1-sealed-input\//, ":/run/mcp-vm1-stage-mount-probe-input/")
+      if (!sub(/:\/run\/mcp-vm1-sealed-input\//, ":/run/mcp-vm1-stage-mount-probe-input/")) unsupported++
     }
     /^Exec/ { unsupported++ }
-    /^TemporaryFileSystem=\/run:ro / && profile == "no-run-overlay" {
-      sub(/=\/run:ro /, "=")
+    /^InaccessiblePaths=/ {
+      if ($0 ~ /(^|[= ])-?\/run\/systemd([ ]|$)/) masked++
+      if (profile == "sealed-with-mask") sub(/^InaccessiblePaths=/, "InaccessiblePaths=-/run/systemd ")
+      if (profile == "stage-without-mask" && !sub(/^InaccessiblePaths=-\/run\/systemd /, "InaccessiblePaths=")) unsupported++
+      masks++
     }
-    { print }
-    END { if (starts != 1 || dirs != 1 || unsupported) exit 1 }
+    {
+      if ($0 ~ /\\[[:space:]]*$/) unsupported++
+      print
+    }
+    END {
+      expected = profile == "stage-without-mask" ? 1 : 0
+      if (starts != 1 || masks != 1 || dirs+0 != expected || masked+0 != expected || unsupported) exit 1
+    }
   ' "$source"
 }
 
@@ -89,7 +94,14 @@ namespace_probe() (
   local profile="$1" probe=mcp-v3-oracle-stage-mount-probe.service
   local target="/run/systemd/system/$probe" source="$work/$probe"
   local probe_state=/run/mcp-vm1-stage-mount-probe probe_input=/run/mcp-vm1-stage-mount-probe-input
-  local name result status=unknown cleaned=no rc
+  local name result status=unknown cleaned=no rc template="$uf"
+  case "$profile" in
+    sealed-control|sealed-with-mask)
+      template=/run/systemd/system/mcp-v3-oracle-sealed-preparer.service
+      sudo -n cmp -s -- "$template" deploy/linux/mcp-v3-oracle-sealed-preparer.service || exit 1 ;;
+    stage-without-mask) ;;
+    *) exit 1 ;;
+  esac
   for name in "$target" "$target.d" "$probe_state" /run/private/mcp-vm1-stage-mount-probe "$probe_input" "$source"; do
     check_absent "$name" || exit 1
   done
@@ -116,7 +128,7 @@ namespace_probe() (
   }
   trap finish_probe EXIT
   # The temporary unit executes only a fixed inert binary, never any package code.
-  render_namespace_probe "$profile" "$uf" > "$source" || exit 1
+  render_namespace_probe "$profile" "$template" > "$source" || exit 1
   sudo -n /usr/bin/systemd-analyze verify "$source" >/dev/null 2>&1 || exit 1
   sudo -n install -m 0644 -- "$source" "$target" || exit 1
   sudo -n systemctl daemon-reload || exit 1
@@ -190,10 +202,10 @@ if ! sudo -n systemctl start -- "$unit"; then
     read -r phase scope reason <<< "$diagnostic"
     printf 'VM1_STAGE_CI_NAMESPACE phase=%s scope=%s reason=%s\n' "$phase" "$scope" "$reason"
     if [[ "$phase" != mount || "$scope" == ambiguous || "$scope" == undisclosed ]]; then
-      if baseline="$(namespace_probe baseline)"; then
-        printf '%s\n' "$baseline"
-        if [[ "$baseline" == 'VM1_STAGE_CI_MOUNT_PROBE profile=baseline result=failed status=226 cleanup=ok' ]]; then
-          for profile in no-run-overlay no-input-binds no-runtime-directory; do
+      if control="$(namespace_probe sealed-control)"; then
+        printf '%s\n' "$control"
+        if [[ "$control" == 'VM1_STAGE_CI_MOUNT_PROBE profile=sealed-control result=started status=0 cleanup=ok' ]]; then
+          for profile in sealed-with-mask stage-without-mask; do
             if ! namespace_probe "$profile"; then
               printf 'VM1_STAGE_CI_MOUNT_PROBE profile=%s result=inconclusive status=unknown cleanup=unverified\n' "$profile"
               break
@@ -201,7 +213,7 @@ if ! sudo -n systemctl start -- "$unit"; then
           done
         fi
       else
-        printf '%s\n' 'VM1_STAGE_CI_MOUNT_PROBE profile=baseline result=inconclusive status=unknown cleanup=unverified'
+        printf '%s\n' 'VM1_STAGE_CI_MOUNT_PROBE profile=sealed-control result=inconclusive status=unknown cleanup=unverified'
       fi
     fi
   fi
