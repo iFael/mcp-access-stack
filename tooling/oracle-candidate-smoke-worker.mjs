@@ -99,7 +99,7 @@ const digestName = (salt, name) => createHmac("sha256", salt).update(name).diges
 
 // The harness gets this snapshot immediately before starting the stock unit.
 // Retain only ephemeral keyed digests in the disposable, read-only fixture.
-export function makeManagerNameSample(text) {
+function parseManagerNames(text) {
   const names = text.trimEnd().split("\n").filter(Boolean).map((row) => {
     const assignment = row.indexOf("=");
     return assignment > 0 ? row.slice(0, assignment) : "";
@@ -107,6 +107,16 @@ export function makeManagerNameSample(text) {
   if (names.length > MAX_MANAGER_NAMES || names.some((name) => !ENV_NAME.test(name))) {
     throw new Error("Manager environment sample unavailable.");
   }
+  return [...new Set(names)];
+}
+
+export function makeTrialEnvironmentDropIn(text) {
+  const denied = parseManagerNames(text).filter((name) => !SAFE_ENV.has(name));
+  return denied.length ? "[Service]\nUnsetEnvironment=" + denied.join(" ") + "\n" : undefined;
+}
+
+export function makeManagerNameSample(text) {
+  const names = parseManagerNames(text);
   const salt = randomBytes(32).toString("hex");
   return JSON.stringify({ salt, names: [...new Set(names.map((name) => digestName(salt, name)))] });
 }

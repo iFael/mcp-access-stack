@@ -26,7 +26,7 @@ cleanup() {
     if sudo -n test -d "$base/authority"; then sudo -n rmdir -- "$base/authority"; fi
     sudo -n rmdir -- "$base"
   fi
-  rm -f -- "$work/probe.cjs" "$work/sentinel" "$work/module.cjs" "$work/manager-environment.fixture.json"
+  rm -f -- "$work/probe.cjs" "$work/sentinel" "$work/module.cjs" "$work/manager-environment.fixture.json" "$work/trial-env.conf"
   rmdir -- "$work"
 }
 trap cleanup EXIT
@@ -98,9 +98,12 @@ fixture="$inbox/candidate/services/oracle-release-orchestrator/dist"
 src_unit=deploy/linux/mcp-v3-oracle-candidate-smoke.service
 src_worker=tooling/oracle-candidate-smoke-worker.mjs
 test "$(sha256sum "$src_unit" | cut -d ' ' -f1)" = 4e80470db0d6e12af976af24e14c1697a41424effc51da15c05357a948f49114
-test "$(sha256sum "$src_worker" | cut -d ' ' -f1)" = 0d5ed737d1017881d56cda3a6dd99526bf1c4411c51575ee7d4d7ef58c415f2b
+test "$(sha256sum "$src_worker" | cut -d ' ' -f1)" = 24ea291306366917ea279891442a3ff1fc4caa76956430680dbde13e8e95a15a
 test "$(sudo -n systemctl show -p LoadState --value "$smoke_unit")" = not-found
-for reserved in "$unit_file" "$worker_file" "$inbox"; do
+trial_directory="$unit_file.d"
+trial_file="$trial_directory/90-runner-environment-trial.conf"
+trial_created=0
+for reserved in "$unit_file" "$worker_file" "$inbox" "$trial_directory"; do
   sudo -n test ! -e "$reserved"
   sudo -n test ! -L "$reserved"
 done
@@ -143,6 +146,7 @@ cleanup_exact() {
     test "$(sudo -n systemctl show -p Job --value "$smoke_unit")" = 0
   fi
   for item in "${created_paths[@]}"; do sudo -n rm -f -- "$item"; done
+  if [[ "$trial_created" == 1 ]]; then sudo -n rmdir -- "$trial_directory"; fi
   if [[ "${created_inbox:-0}" = 1 ]]; then
     for directory in "$fixture" "${fixture%/dist}" "$inbox/candidate/services" "$inbox/candidate" "$inbox"; do
       sudo -n rmdir -- "$directory" || true
@@ -205,7 +209,7 @@ sudo -n install -m 0644 -- "$src_worker" "$worker_file"
 sudo -n install -m 0644 -- "$src_unit" "$unit_file"
 sudo -n cmp -s -- "$src_worker" "$worker_file"
 sudo -n cmp -s -- "$src_unit" "$unit_file"
-test "$(sudo -n sha256sum -- "$worker_file" | cut -d ' ' -f1)" = 0d5ed737d1017881d56cda3a6dd99526bf1c4411c51575ee7d4d7ef58c415f2b
+test "$(sudo -n sha256sum -- "$worker_file" | cut -d ' ' -f1)" = 24ea291306366917ea279891442a3ff1fc4caa76956430680dbde13e8e95a15a
 test "$(sudo -n sha256sum -- "$unit_file" | cut -d ' ' -f1)" = 4e80470db0d6e12af976af24e14c1697a41424effc51da15c05357a948f49114
 sudo -n /usr/bin/systemd-analyze verify "$unit_file"
 stop_actual=1
@@ -229,7 +233,7 @@ expect_property NoNewPrivileges yes
 # Never print job stderr, the raw property response, or the candidate's output.
 capture_smoke_start_failure() {
   local phase="$1" rc="$2" raw key value result= code= status= active=
-  case "$phase" in first-positive|missing-entry|restored-positive) ;; *) return 2 ;; esac
+  case "$phase" in first-positive|trial-positive|restored-stock|missing-entry|restored-positive) ;; *) return 2 ;; esac
   [[ "$rc" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( rc <= 255 )) || return 2
   if raw="$(sudo -n timeout 5s systemctl show \
     --property=Result,ExecMainCode,ExecMainStatus,ActiveState "$smoke_unit" \
@@ -274,16 +278,22 @@ start_smoke() {
 manager_fixture="$inbox/candidate/manager-environment.fixture.json"
 if sudo -n timeout 5s systemctl show-environment 2>/dev/null |
   "$node_bin" --input-type=module -e '
-    import { makeManagerNameSample } from "./tooling/oracle-candidate-smoke-worker.mjs";
+    import { writeFileSync } from "node:fs";
+    import { makeManagerNameSample, makeTrialEnvironmentDropIn } from "./tooling/oracle-candidate-smoke-worker.mjs";
     let source = "";
     process.stdin.setEncoding("utf8");
     for await (const chunk of process.stdin) {
       source += chunk;
       if (Buffer.byteLength(source) > 128 * 1024) process.exit(1);
     }
-    try { process.stdout.write(makeManagerNameSample(source)); }
+    try {
+      const sample = makeManagerNameSample(source);
+      const trial = makeTrialEnvironmentDropIn(source);
+      if (trial) writeFileSync(process.argv[1], trial, { flag: "wx", mode: 0o600 });
+      process.stdout.write(sample);
+    }
     catch { process.exitCode = 1; }
-  ' > "$work/manager-environment.fixture.json" 2>/dev/null; then
+  ' "$work/trial-env.conf" > "$work/manager-environment.fixture.json" 2>/dev/null; then
   created_paths+=("$manager_fixture")
   sudo -n install -m 0444 -- "$work/manager-environment.fixture.json" "$manager_fixture"
   test "$(sudo -n stat -c '%u:%g:%a:%h' -- "$manager_fixture")" = 0:0:444:1
@@ -291,7 +301,26 @@ if sudo -n timeout 5s systemctl show-environment 2>/dev/null |
 else
   echo 'VM1_MANAGER_ENV_SAMPLE_UNAVAILABLE' >&2
 fi
-start_smoke first-positive
+trial_used=0
+if ! start_smoke first-positive; then
+  # Only the reviewed disposable runner can reach here. Trial B changes just
+  # this unit, removing extra names from the very same manager sample as A.
+  expect_property Result exit-code
+  expect_property ExecMainCode 1
+  expect_property ExecMainStatus 72
+  test -s "$work/trial-env.conf"
+  sudo -n mkdir -m 0755 -- "$trial_directory"
+  trial_created=1
+  created_paths+=("$trial_file")
+  sudo -n install -m 0644 -- "$work/trial-env.conf" "$trial_file"
+  sudo -n cmp -s -- "$trial_file" "$work/trial-env.conf"
+  sudo -n systemctl daemon-reload
+  expect_property FragmentPath "$unit_file"
+  expect_property DropInPaths "$trial_file"
+  sudo -n systemctl reset-failed "$smoke_unit"
+  trial_used=1
+  start_smoke trial-positive
+fi
 expect_property Result success
 expect_property ExecMainCode 1
 expect_property ExecMainStatus 0
@@ -316,4 +345,21 @@ expect_property Result success
 expect_property ExecMainCode 1
 expect_property ExecMainStatus 0
 expect_property ActiveState inactive
+if [[ "$trial_used" == 1 ]]; then
+  sudo -n rm -- "$trial_file"
+  sudo -n rmdir -- "$trial_directory"
+  trial_created=0
+  sudo -n systemctl daemon-reload
+  expect_property DropInPaths ""
+  if start_smoke restored-stock; then
+    echo 'VM1_MANAGER_ENV_TRIAL_DID_NOT_REPRODUCE' >&2
+    exit 1
+  fi
+  expect_property Result exit-code
+  expect_property ExecMainCode 1
+  expect_property ExecMainStatus 72
+  printf 'VM1_MANAGER_ENV_TRIAL_PROOF: stock exit72, trial 0/47/0, restored stock exit72; runner only\n'
+  # The experiment does not satisfy the original stock-unit gate.
+  exit 1
+fi
 printf 'VM1_REAL_SMOKE_PROOF: exit0, missing-entry exit47, restored exit0, fixture-only\n'
