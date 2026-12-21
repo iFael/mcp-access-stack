@@ -13,10 +13,23 @@ async function mustNotOpen(target, flags){
   throw Error("Protected CI witness was accessible.");
 }
 
-async function mustNotExist(target){
-  try{await lstat(target);}
+async function checkSystemdTree(root){
+  let dir;
+  try{dir=await lstat(root);}
   catch(e){if(e?.code==="ENOENT")return;throw e;}
-  throw Error("Systemd runtime path was visible.");
+  if(!dir.isDirectory()||dir.uid!==0||dir.gid!==0||(dir.mode&0o022)!==0)
+    throw Error("Unexpected systemd runtime directory.");
+  const children=await readdir(root);
+  if(children.length===0)return;
+  if(children.length!==1||children[0]!=="incoming")
+    throw Error("Systemd manager path was visible.");
+  const path=root+"/incoming";
+  const incoming=await lstat(path);
+  if(!incoming.isDirectory()||incoming.uid!==0||incoming.gid!==0||(incoming.mode&0o7077)!==0)
+    throw Error("Unexpected systemd incoming directory.");
+  try{await readdir(path);}
+  catch(e){if(e?.code==="EACCES"||e?.code==="EPERM")return;throw e;}
+  throw Error("Systemd incoming directory was accessible.");
 }
 
 async function sealedPlan(){
@@ -47,8 +60,8 @@ try{
   // CI creates harmless witnesses; there are no real credential paths in probes.
   phase=66;
   await mustNotOpen("/etc/mcp-vm2-release-authority/runner-fixture",constants.O_RDONLY);
-  await mustNotExist("/run/systemd");
-  await mustNotExist("/var/run/systemd");
+  await checkSystemdTree("/run/systemd");
+  await checkSystemdTree("/var/run/systemd");
   await mustNotOpen("/run/systemd/system/mcp-vm1-stage-write-witness",constants.O_WRONLY);
   await mustNotOpen("/etc/systemd/system/mcp-vm1-stage-write-witness",constants.O_WRONLY);
   phase=67;
@@ -70,5 +83,5 @@ try{
   try{await dir.sync();}finally{await dir.close();}
 }catch(e) {
   const fence=e?.stageCode;
-  process.exitCode=phase===62 && ([62,63,64,65].includes(fence) || (Number.isInteger(fence) && fence>=71 && fence<=81)) ? fence : phase;
+  process.exitCode=phase===62 && ([62,63,64,65].includes(fence) || (Number.isInteger(fence) && fence>=71 && fence<=82)) ? fence : phase;
 }

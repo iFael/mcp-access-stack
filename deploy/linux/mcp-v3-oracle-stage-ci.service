@@ -17,6 +17,8 @@ PrivateNetwork=yes
 PrivateDevices=yes
 PrivateTmp=yes
 PrivateMounts=yes
+# This disposable worker never needs mount propagation from the runner.
+MountFlags=private
 CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
