@@ -140,7 +140,17 @@ cleanup_exact() {
       inactive|failed) ;;
       *) echo 'VM1_FIXTURE_UNIT_STOP_UNCONFIRMED' >&2; return 1 ;;
     esac
-    test "$(sudo -n systemctl show -p Job --value "$smoke_unit")" = 0
+    # No job is rendered as an empty property by systemd, not necessarily 0.
+    # Require the named field to distinguish that state from failed readback.
+    local job
+    if ! job="$(sudo -n timeout 5s systemctl show --all --property=Job -- "$smoke_unit" 2>/dev/null)"; then
+      echo 'VM1_FIXTURE_UNIT_JOB_READBACK_FAILED' >&2
+      return 1
+    fi
+    case "$job" in
+      Job=|Job=0) ;;
+      *) echo 'VM1_FIXTURE_UNIT_JOB_UNCONFIRMED' >&2; return 1 ;;
+    esac
   fi
   for item in "${created_paths[@]}"; do sudo -n rm -f -- "$item"; done
   if [[ "${created_inbox:-0}" = 1 ]]; then
