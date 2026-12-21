@@ -26,7 +26,7 @@ cleanup() {
     if sudo -n test -d "$base/authority"; then sudo -n rmdir -- "$base/authority"; fi
     sudo -n rmdir -- "$base"
   fi
-  rm -f -- "$work/probe.cjs" "$work/sentinel" "$work/module.cjs" "$work/manager-environment.fixture.json" "$work/trial-env.conf"
+  rm -f -- "$work/probe.cjs" "$work/sentinel" "$work/module.cjs"
   rmdir -- "$work"
 }
 trap cleanup EXIT
@@ -97,13 +97,10 @@ inbox=/var/lib/mcp-v3-oracle-candidate-smoke-inbox
 fixture="$inbox/candidate/services/oracle-release-orchestrator/dist"
 src_unit=deploy/linux/mcp-v3-oracle-candidate-smoke.service
 src_worker=tooling/oracle-candidate-smoke-worker.mjs
-test "$(sha256sum "$src_unit" | cut -d ' ' -f1)" = 4e80470db0d6e12af976af24e14c1697a41424effc51da15c05357a948f49114
+test "$(sha256sum "$src_unit" | cut -d ' ' -f1)" = fa958e86a132a46b1c4e574f1337cf333b736db58cfaace71b9b15bd32c475be
 test "$(sha256sum "$src_worker" | cut -d ' ' -f1)" = 24ea291306366917ea279891442a3ff1fc4caa76956430680dbde13e8e95a15a
 test "$(sudo -n systemctl show -p LoadState --value "$smoke_unit")" = not-found
-trial_directory="$unit_file.d"
-trial_file="$trial_directory/90-runner-environment-trial.conf"
-trial_created=0
-for reserved in "$unit_file" "$worker_file" "$inbox" "$trial_directory"; do
+for reserved in "$unit_file" "$worker_file" "$inbox" "$unit_file.d"; do
   sudo -n test ! -e "$reserved"
   sudo -n test ! -L "$reserved"
 done
@@ -146,7 +143,6 @@ cleanup_exact() {
     test "$(sudo -n systemctl show -p Job --value "$smoke_unit")" = 0
   fi
   for item in "${created_paths[@]}"; do sudo -n rm -f -- "$item"; done
-  if [[ "$trial_created" == 1 ]]; then sudo -n rmdir -- "$trial_directory"; fi
   if [[ "${created_inbox:-0}" = 1 ]]; then
     for directory in "$fixture" "${fixture%/dist}" "$inbox/candidate/services" "$inbox/candidate" "$inbox"; do
       sudo -n rmdir -- "$directory" || true
@@ -210,7 +206,7 @@ sudo -n install -m 0644 -- "$src_unit" "$unit_file"
 sudo -n cmp -s -- "$src_worker" "$worker_file"
 sudo -n cmp -s -- "$src_unit" "$unit_file"
 test "$(sudo -n sha256sum -- "$worker_file" | cut -d ' ' -f1)" = 24ea291306366917ea279891442a3ff1fc4caa76956430680dbde13e8e95a15a
-test "$(sudo -n sha256sum -- "$unit_file" | cut -d ' ' -f1)" = 4e80470db0d6e12af976af24e14c1697a41424effc51da15c05357a948f49114
+test "$(sudo -n sha256sum -- "$unit_file" | cut -d ' ' -f1)" = fa958e86a132a46b1c4e574f1337cf333b736db58cfaace71b9b15bd32c475be
 sudo -n /usr/bin/systemd-analyze verify "$unit_file"
 stop_actual=1
 sudo -n systemctl daemon-reload
@@ -233,7 +229,7 @@ expect_property NoNewPrivileges yes
 # Never print job stderr, the raw property response, or the candidate's output.
 capture_smoke_start_failure() {
   local phase="$1" rc="$2" raw key value result= code= status= active=
-  case "$phase" in first-positive|trial-positive|restored-stock|missing-entry|restored-positive) ;; *) return 2 ;; esac
+  case "$phase" in first-positive|missing-entry|restored-positive) ;; *) return 2 ;; esac
   [[ "$rc" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( rc <= 255 )) || return 2
   if raw="$(sudo -n timeout 5s systemctl show \
     --property=Result,ExecMainCode,ExecMainStatus,ActiveState "$smoke_unit" \
@@ -273,123 +269,31 @@ start_smoke() {
     return "$rc"
   fi
 }
-# Keep the manager's raw response in a private pipe. Only keyed name digests
-# go in the read-only runner fixture; neither values nor variable names are logged.
-manager_fixture="$inbox/candidate/manager-environment.fixture.json"
-if sudo -n timeout 5s systemctl show-environment 2>/dev/null |
-  "$node_bin" --input-type=module -e '
-    import { writeFileSync } from "node:fs";
-    import { makeManagerNameSample, makeTrialEnvironmentDropIn } from "./tooling/oracle-candidate-smoke-worker.mjs";
-    let source = "";
-    process.stdin.setEncoding("utf8");
-    for await (const chunk of process.stdin) {
-      source += chunk;
-      if (Buffer.byteLength(source) > 128 * 1024) process.exit(1);
-    }
-    try {
-      const sample = makeManagerNameSample(source);
-      const trial = makeTrialEnvironmentDropIn(source);
-      // Retain the runner-only oneshot exit properties until the harness
-      // reads them and explicitly stops the service. No process is kept alive.
-      if (trial) writeFileSync(process.argv[1], trial + "RemainAfterExit=yes\n", { flag: "wx", mode: 0o600 });
-      process.stdout.write(sample);
-    }
-    catch { process.exitCode = 1; }
-  ' "$work/trial-env.conf" > "$work/manager-environment.fixture.json" 2>/dev/null; then
-  created_paths+=("$manager_fixture")
-  sudo -n install -m 0444 -- "$work/manager-environment.fixture.json" "$manager_fixture"
-  test "$(sudo -n stat -c '%u:%g:%a:%h' -- "$manager_fixture")" = 0:0:444:1
-  sudo -n cmp -s -- "$work/manager-environment.fixture.json" "$manager_fixture"
-else
-  echo 'VM1_MANAGER_ENV_SAMPLE_UNAVAILABLE' >&2
-fi
-# Report the first setup failure without logging systemd property values,
-# the trial rule, or command output from a failed operation.
-trial_step() {
-  local stage="$1"
-  shift
-  case "$stage" in
-    sample|mkdir|install|compare|reload|fragment|drop-in|result|exec-code|exec-status|inactive|failed|retained|substate|main-pid|stop|restored-drop-in|stock-result|stock-exec-code|stock-exec-status) ;;
-    *) return 2 ;;
-  esac
-  if ! "$@" >/dev/null 2>&1; then
-    printf 'VM1_MANAGER_ENV_TRIAL_SETUP_FAILED stage=%s\n' "$stage" >&2
-    return 1
-  fi
+# Exercise the installed unit without a trial drop-in. A successful oneshot
+# may unload before systemd preserves ExecMainStatus, so use synchronous start
+# plus inactivity and no live PID; the negative case must report exit 47.
+positive_smoke() {
+  expect_property ActiveState inactive
+  expect_property MainPID 0
+  start_smoke "$1"
+  expect_property ActiveState inactive
+  expect_property MainPID 0
+  expect_property Result success
+  expect_property DropInPaths ""
 }
-trial_used=0
-if [[ -s "$work/trial-env.conf" ]]; then
-  # Run B before A so a stock refusal cannot end the experiment early.
-  # B only subtracts names from the same manager snapshot used for readback.
-  printf 'VM1_MANAGER_ENV_TRIAL_BEGIN lane=isolated-runner\n'
-  trial_step sample test -s "$work/trial-env.conf"
-  trial_step mkdir sudo -n mkdir -m 0755 -- "$trial_directory"
-  trial_created=1
-  created_paths+=("$trial_file")
-  trial_step install sudo -n install -m 0644 -- "$work/trial-env.conf" "$trial_file"
-  trial_step compare sudo -n cmp -s -- "$trial_file" "$work/trial-env.conf"
-  trial_step reload sudo -n systemctl daemon-reload
-  trial_step fragment expect_property FragmentPath "$unit_file"
-  trial_step drop-in expect_property DropInPaths "$trial_file"
-  trial_used=1
-  printf 'VM1_MANAGER_ENV_TRIAL_SETUP_OK\n'
-  start_smoke trial-positive
-  printf 'VM1_MANAGER_ENV_TRIAL_START_OK\n'
-else
-  start_smoke first-positive
-fi
-trial_step result expect_property Result success
-trial_step exec-code expect_property ExecMainCode 1
-trial_step exec-status expect_property ExecMainStatus 0
-if [[ "$trial_used" == 1 ]]; then
-  trial_step retained expect_property ActiveState active
-  trial_step substate expect_property SubState exited
-  trial_step main-pid expect_property MainPID 0
-  trial_step stop sudo -n systemctl stop "$smoke_unit"
-fi
-trial_step inactive expect_property ActiveState inactive
-# Check only the disposable fixture: missing second entry must fail via worker,
-# not AssertPath, timeout or process-launch failure.
+positive_smoke first-positive
 sudo -n rm -- "$fixture/oracle-channel-connector-server.js"
 sudo -n test -d "$inbox/candidate"
 if start_smoke missing-entry; then
   echo 'VM1_REAL_SMOKE_ACCEPTED_MISSING_ENTRY' >&2
   exit 1
 fi
-trial_step result expect_property Result exit-code
-trial_step exec-code expect_property ExecMainCode 1
-trial_step exec-status expect_property ExecMainStatus 47
-trial_step failed expect_property ActiveState failed
+expect_property Result exit-code
+expect_property ExecMainCode 1
+expect_property ExecMainStatus 47
+expect_property ActiveState failed
 sudo -n systemctl reset-failed "$smoke_unit"
 sudo -n install -m 0644 -- "$work/module.cjs" "$fixture/oracle-channel-connector-server.js"
 sudo -n cmp -s -- "$work/module.cjs" "$fixture/oracle-channel-connector-server.js"
-start_smoke restored-positive
-trial_step result expect_property Result success
-trial_step exec-code expect_property ExecMainCode 1
-trial_step exec-status expect_property ExecMainStatus 0
-if [[ "$trial_used" == 1 ]]; then
-  trial_step retained expect_property ActiveState active
-  trial_step substate expect_property SubState exited
-  trial_step main-pid expect_property MainPID 0
-  trial_step stop sudo -n systemctl stop "$smoke_unit"
-fi
-trial_step inactive expect_property ActiveState inactive
-if [[ "$trial_used" == 1 ]]; then
-  sudo -n rm -- "$trial_file"
-  sudo -n rmdir -- "$trial_directory"
-  trial_created=0
-  sudo -n systemctl daemon-reload
-  trial_step restored-drop-in expect_property DropInPaths ""
-  printf 'VM1_MANAGER_ENV_TRIAL_0_47_0_OK\n'
-  if start_smoke restored-stock; then
-    echo 'VM1_MANAGER_ENV_TRIAL_DID_NOT_REPRODUCE' >&2
-    exit 1
-  fi
-  expect_property Result exit-code
-  expect_property ExecMainCode 1
-  expect_property ExecMainStatus 72
-  printf 'VM1_MANAGER_ENV_TRIAL_PROOF: stock exit72, trial 0/47/0, restored stock exit72; runner only\n'
-  # The experiment does not satisfy the stock-unit gate.
-  exit 1
-fi
+positive_smoke restored-positive
 printf 'VM1_REAL_SMOKE_PROOF: exit0, missing-entry exit47, restored exit0, fixture-only\n'
