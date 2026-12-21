@@ -6,7 +6,9 @@ AssertPathIsDirectory=/var/lib/mcp-v3-oracle-candidate-smoke-inbox/candidate
 Type=oneshot
 User=mcp-v3-oracle-smoke
 DynamicUser=yes
-ExecStart=/usr/local/bin/node /usr/local/libexec/mcp-v3-oracle-candidate-smoke-worker.mjs
+# Pass only the fixed worker environment across the trusted launcher.
+# The worker still rejects unexpected variables and invalid invocation IDs.
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C INVOCATION_ID=${INVOCATION_ID} /usr/local/bin/node /usr/local/libexec/mcp-v3-oracle-candidate-smoke-worker.mjs
 WorkingDirectory=/
 TimeoutStartSec=35s
 TimeoutStopSec=5s
@@ -46,4 +48,4 @@ StandardError=null
 NotifyAccess=none
 FileDescriptorStoreMax=0
 Environment=PATH=/usr/bin:/bin LANG=C LC_ALL=C
-UnsetEnvironment=NODE_OPTIONS NODE_PATH CREDENTIALS_DIRECTORY LISTEN_PID LISTEN_FDS LISTEN_FDNAMES NOTIFY_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS MEMORY_PRESSURE_WATCH MEMORY_PRESSURE_WRITE
+UnsetEnvironment=NODE_OPTIONS NODE_PATH CREDENTIALS_DIRECTORY LISTEN_PID LISTEN_FDS LISTEN_FDNAMES NOTIFY_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_SYSTEM_BUS_ADDRESS MEMORY_PRESSURE_WATCH MEMORY_PRESSURE_WRITE LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH LD_DEBUG LD_DEBUG_OUTPUT LD_PROFILE LD_PROFILE_OUTPUT GLIBC_TUNABLES GCONV_PATH LOCPATH MALLOC_TRACE
