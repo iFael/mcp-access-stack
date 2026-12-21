@@ -8,7 +8,7 @@ import sys
 import uuid
 from qualification_pipe import QualificationPipe
 
-BRANCH="validation/vm1-qualification-pipe"
+BRANCH="validation/vm1-pointer-recovery"
 PINS={"GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted","GITHUB_EVENT_NAME":"pull_request",
       "RUNNER_OS":"Linux","GITHUB_REPOSITORY":"iFael/mcp-access-stack","GITHUB_BASE_REF":"main",
       "GITHUB_HEAD_REF":BRANCH}
