@@ -12,6 +12,11 @@ node -e 'if (+process.versions.node.split(".")[0] < 26) process.exit(1)'
 sudo -n true
 node_bin=$(readlink -f "$(command -v node)")
 # An immutable runner fixture, not the real deployment and never loaded with live credentials.
+# One runner-wide exclusion for the fixed unit and fixture paths.
+runner_lock=/run/mcp-vm1-controller-ci.lock
+sudo -n mkdir -m 0700 -- "$runner_lock"
+runner_lock_identity="$(sudo -n stat -c '%d:%i:%u:%g:%a' -- "$runner_lock")"
+[[ "$runner_lock_identity" =~ ^[0-9]+:[0-9]+:0:0:700$ ]]
 work=$(mktemp -d "${RUNNER_TEMP:?}/mcp-vm1-fence.XXXXXXXX")
 runid=${work##*.}
 [[ "$runid" =~ ^[A-Za-z0-9]{8}$ ]]
@@ -28,6 +33,9 @@ cleanup() {
   fi
   rm -f -- "$work/probe.cjs" "$work/sentinel" "$work/module.cjs"
   rmdir -- "$work"
+  sudo -n test ! -L "$runner_lock"
+  test "$(sudo -n stat -c '%d:%i:%u:%g:%a' -- "$runner_lock")" = "$runner_lock_identity"
+  sudo -n rmdir -- "$runner_lock"
 }
 trap cleanup EXIT
 sudo -n mkdir -m 0755 -- "$base"
@@ -134,6 +142,12 @@ cleanup_node_bind() {
   fi
 }
 cleanup_exact() {
+  # The inner lock means preparation or stop was uncertain. Retain both
+  # exclusion layers and all files rather than treating that run as clean.
+  if [[ -e "$work/vm1-controller.lock" || -L "$work/vm1-controller.lock" ]]; then
+    echo 'VM1_CONTROLLER_FIXTURE_RETAINED' >&2
+    return 1
+  fi
   if [[ "$stop_actual" = 1 ]]; then
     sudo -n systemctl stop "$smoke_unit"
     case "$(sudo -n systemctl show -p ActiveState --value "$smoke_unit")" in
@@ -159,8 +173,21 @@ cleanup_exact() {
     done
   fi
   cleanup_node_bind
-  if [[ "$created_libexec" = 1 ]]; then sudo -n rmdir -- /usr/local/libexec || true; fi
-  if [[ "$stop_actual" = 1 ]]; then sudo -n systemctl daemon-reload || true; fi
+  if [[ "$created_libexec" = 1 ]]; then
+    sudo -n rmdir -- /usr/local/libexec
+    sudo -n test ! -e /usr/local/libexec
+    sudo -n test ! -L /usr/local/libexec
+  fi
+  sudo -n test ! -e "$worker_file"
+  sudo -n test ! -L "$worker_file"
+  sudo -n test ! -e "$inbox"
+  sudo -n test ! -L "$inbox"
+  sudo -n test ! -e "$unit_file"
+  sudo -n test ! -L "$unit_file"
+  if [[ "$stop_actual" = 1 ]]; then
+    sudo -n systemctl daemon-reload
+    test "$(sudo -n systemctl show -p LoadState --value "$smoke_unit")" = not-found
+  fi
   cleanup
 }
 trap cleanup_exact EXIT
@@ -307,3 +334,28 @@ sudo -n install -m 0644 -- "$work/module.cjs" "$fixture/oracle-channel-connector
 sudo -n cmp -s -- "$work/module.cjs" "$fixture/oracle-channel-connector-server.js"
 positive_smoke restored-positive
 printf 'VM1_REAL_SMOKE_PROOF: exit0, missing-entry exit47, restored exit0, fixture-only\n'
+
+# Additional controller proof only on the separate disposable validation lane.
+# Keep the original 0/47/0 stock proof above; retention permits fresh PID1 readback.
+expect_property ActiveState inactive
+expect_property MainPID 0
+expect_property DropInPaths ""
+retained_unit="$work/controller-retained.service"
+sed '/^Type=oneshot$/a RemainAfterExit=yes' "$src_unit" > "$retained_unit"
+retained_pin=3597be0000c0678300709b33254af8b9f85644432e62e260b2717bc4d7b10e61
+test "$(sha256sum "$retained_unit" | cut -d ' ' -f1)" = "$retained_pin"
+sudo -n install -m 0644 -- "$retained_unit" "$unit_file"
+sudo -n cmp -s -- "$retained_unit" "$unit_file"
+sudo -n /usr/bin/systemd-analyze verify "$unit_file"
+sudo -n systemctl daemon-reload
+expect_property RemainAfterExit yes
+expect_property DropInPaths ""
+rm -- "$retained_unit"
+"$node_bin" tooling/vm1-controller-driver.mjs "$work" "$retained_pin" 24ea291306366917ea279891442a3ff1fc4caa76956430680dbde13e8e95a15a
+expect_property ActiveState inactive
+expect_property MainPID 0
+test ! -e "$work/vm1-controller.lock"
+test ! -L "$work/vm1-controller.lock"
+trap - EXIT
+cleanup_exact
+printf 'VM1_CONTROLLER_FULL_PROOF: reviewed fixture, fresh invocation, verified cleanup\n'
