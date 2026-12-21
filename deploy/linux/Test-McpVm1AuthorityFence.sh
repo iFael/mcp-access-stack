@@ -301,23 +301,36 @@ if sudo -n timeout 5s systemctl show-environment 2>/dev/null |
 else
   echo 'VM1_MANAGER_ENV_SAMPLE_UNAVAILABLE' >&2
 fi
+# Report the first setup failure without logging systemd property values,
+# the trial rule, or command output from a failed operation.
+trial_step() {
+  local stage="$1"
+  shift
+  case "$stage" in
+    stock-result|stock-exec-code|stock-exec-status|sample|mkdir|install|compare|reload|fragment|drop-in|reset) ;;
+    *) return 2 ;;
+  esac
+  if ! "$@" >/dev/null 2>&1; then
+    printf 'VM1_MANAGER_ENV_TRIAL_SETUP_FAILED stage=%s\n' "$stage" >&2
+    return 1
+  fi
+}
 trial_used=0
 if ! start_smoke first-positive; then
-  # Only the reviewed disposable runner can reach here. Trial B changes just
-  # this unit, removing extra names from the very same manager sample as A.
-  expect_property Result exit-code
-  expect_property ExecMainCode 1
-  expect_property ExecMainStatus 72
-  test -s "$work/trial-env.conf"
-  sudo -n mkdir -m 0755 -- "$trial_directory"
+  # Trial B removes extra names from the very same manager sample as A.
+  trial_step stock-result expect_property Result exit-code
+  trial_step stock-exec-code expect_property ExecMainCode 1
+  trial_step stock-exec-status expect_property ExecMainStatus 72
+  trial_step sample test -s "$work/trial-env.conf"
+  trial_step mkdir sudo -n mkdir -m 0755 -- "$trial_directory"
   trial_created=1
   created_paths+=("$trial_file")
-  sudo -n install -m 0644 -- "$work/trial-env.conf" "$trial_file"
-  sudo -n cmp -s -- "$trial_file" "$work/trial-env.conf"
-  sudo -n systemctl daemon-reload
-  expect_property FragmentPath "$unit_file"
-  expect_property DropInPaths "$trial_file"
-  sudo -n systemctl reset-failed "$smoke_unit"
+  trial_step install sudo -n install -m 0644 -- "$work/trial-env.conf" "$trial_file"
+  trial_step compare sudo -n cmp -s -- "$trial_file" "$work/trial-env.conf"
+  trial_step reload sudo -n systemctl daemon-reload
+  trial_step fragment expect_property FragmentPath "$unit_file"
+  trial_step drop-in expect_property DropInPaths "$trial_file"
+  trial_step reset sudo -n systemctl reset-failed "$smoke_unit"
   trial_used=1
   start_smoke trial-positive
 fi
