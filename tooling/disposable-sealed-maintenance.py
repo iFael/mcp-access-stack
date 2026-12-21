@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 
-from maintenance_with_sealed_slot import PausePreconditionChanged, read_pointer_record, run_maintenance
+from maintenance_with_sealed_slot import PausePreconditionChanged, read_pointer_record, run_with_coordinator
 from sealed_pid1 import SealedPID1, fixed_systemctl
 from sealed_slot import SealedSlot
 from sealed_admin_ci import exercise
@@ -190,6 +190,7 @@ class Fixture:
             raise ValueError("fixture did not reach pause")
         raise ValueError("injected fixture snapshot fault")
     def prepare_qualified(self,*_):raise ValueError()
+    def verify_prepared(self,*_):raise ValueError()
     def restore_previous(self,plan,channel_was_active):
         readback=read_pointer_record(self.state/(plan["operationId"]+".json"))
         if channel_was_active is not True or not self.pause_observed or readback.get("phase")!="paused":
@@ -240,14 +241,14 @@ def main():
             before=reader.active()
             runtime=Fixture(state,work/"maintenance-fixture.tar.gz",pins,revoke,source_commit,pin,
                             lambda: run_stage(work,pin,node,nodepin,account),reader)
-            done=run_maintenance(plan,digest,state,runtime,lambda:not runtime.revoked)
+            done=run_with_coordinator(plan,digest,state,runtime,lambda:not runtime.revoked)
             after=reader.active()
             expected=("blocked","reserved",0,False,False) if revoke else ("failed","reader_restored",1,True,True)
             observed=(done.get("status"),done.get("phase"),runtime.stage_count,
                       runtime.pause_observed,runtime.restore_observed)
             if (observed!=expected or list(INBOX.iterdir())
                 or not re.fullmatch(r"[a-f0-9]{32}",done.get("sealedInvocationId",""))
-                or run_maintenance(plan,digest,state,runtime,lambda:not runtime.revoked)!=done
+                or run_with_coordinator(plan,digest,state,runtime,lambda:not runtime.revoked)!=done
                 or runtime.stage_count!=expected[2] or reader.active()!=after
                 or (after==before) is not revoke):
                 raise ValueError()
@@ -257,7 +258,7 @@ def main():
                 (state/"snapshots").rmdir()
             state.rmdir()
     exercise(work, work/"maintenance-fixture.tar.gz", pins, plan)
-    print("VM1_SEALED_MAINTENANCE_PROOF: real PID1 receipts and unprivileged staging, synthetic reader stopped/restored with fresh invocation after injected snapshot fault, revocation and replay blocked")
+    print("VM1_SEALED_MAINTENANCE_PROOF: real PID1 receipts and unprivileged staging, synthetic reader stopped/restored with fresh invocation after injected snapshot fault, revocation and replay blocked; explicit coordinator binding")
 
 if __name__=="__main__":
     try:main()

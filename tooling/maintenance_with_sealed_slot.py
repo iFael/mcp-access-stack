@@ -23,7 +23,6 @@ MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 RUNTIME = Path("/opt/mcp-access-stack/update-control")
 LEDGER = Path("/var/lib/mcp-access-stack-update-control/orchestrator.sqlite")
 PRIVATE_LEDGER = Path("/var/lib/private/mcp-access-stack-update-control/orchestrator.sqlite")
-STAGER = Path("/usr/local/libexec/mcp-v3-update-control-oracle-runtime.mjs")
 API = "mcp-v3-oracle-read-api.service"
 CHANNEL = "mcp-v3-update-control-oracle-channel.service"
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -482,95 +481,72 @@ def artifact_path(plan):
 
 
 class InstalledRuntime:
+    """Fixed coordinator boundary. The unwired entry point cannot mutate the host.
+
+    The coordinator is a host-provisioned capability, never selected by a plan,
+    package, environment variable, or CLI argument. This adapter does not
+    establish its process identity or grant it permission.
+    """
+    __slots__ = ("_ops",)
+    _required = (
+        "preflight", "qualify_sealed", "qualify", "pause", "snapshot",
+        "prepare_qualified", "verify_prepared", "restore_previous",
+    )
+
+    def __init__(self, coordinator=None):
+        self._ops = {}
+        if coordinator is not None:
+            candidates = {name: getattr(coordinator, name, None) for name in self._required}
+            if all(callable(op) for op in candidates.values()):
+                self._ops = candidates
+
+    @property
+    def is_bound(self):
+        return bool(self._ops)
+
+    def _require_bound(self):
+        if not self._ops:
+            raise ValueError("isolated maintenance coordinator unavailable")
+
     def preflight(self, plan):
-        channel_was_active = observe_unit(CHANNEL) == "active"
-        if (not current_is(plan["expectedCurrentSha"])
-                or observe_unit(API) != "active"
-                or (channel_was_active and not plan.get("pauseChannel", False))):
-            raise ValueError("runtime state changed or channel pause not approved")
-        if not self.previous_units_match(plan):
-            raise ValueError("installed unit templates differ from current release")
-        artifact = artifact_path(plan)
-        info = trusted(artifact)
-        if not 0 < info.st_size <= 64 * 1024 * 1024 or sha256(artifact) != plan["artifactSha256"]:
-            raise ValueError("artifact mismatch")
-        trusted(STAGER)
-        with closing(read_only_db(known_ledger())) as ledger:
-            assert_settled(ledger)
-        return channel_was_active
+        self._require_bound()
+        return self._ops["preflight"](plan)
+
+    def qualify_sealed(self, plan, digest, lease):
+        self._require_bound()
+        return self._ops["qualify_sealed"](plan, digest, lease)
+
+    def qualify(self, plan, digest):
+        self._require_bound()
+        return self._ops["qualify"](plan, digest)
 
     def pause(self, plan, channel_was_active):
-        expected_channel = "active" if channel_was_active else "inactive"
-        # A mismatch before the first stop must not trigger recovery starts
-        # for services this operation never stopped.
-        try:
-            ready = (current_is(plan["expectedCurrentSha"])
-                     and observe_unit(API) == "active" and observe_unit(CHANNEL) == expected_channel
-                     and self.previous_units_match(plan)
-                     and (not channel_was_active or plan.get("pauseChannel", False)))
-        except Exception as error:
-            raise PausePreconditionChanged("runtime observation unavailable") from error
-        if not ready:
-            raise PausePreconditionChanged("runtime state changed or channel pause not approved")
-        if channel_was_active:
-            unit_command("stop", CHANNEL)
-        if (not current_is(plan["expectedCurrentSha"]) or observe_unit(CHANNEL) != "inactive"
-                or observe_unit(API) != "active"):
-            raise ValueError("runtime state changed while pausing channel")
-        unit_command("stop", API)
-        self.assert_inactive()
+        self._require_bound()
+        return self._ops["pause"](plan, channel_was_active)
 
     def snapshot(self, destination):
-        self.assert_inactive()
-        return verified_snapshot(known_ledger(), destination, offline=True)
+        self._require_bound()
+        return self._ops["snapshot"](destination)
 
-    def prepare(self, plan):
-        self.assert_inactive()
-        if not current_is(plan["expectedCurrentSha"]):
-            raise ValueError("current release changed")
-        subprocess.run(
-            ["/usr/bin/env", "node", str(STAGER), "prepare", "--artifact", str(artifact_path(plan)),
-             "--source-commit", plan["sourceCommitSha"], "--artifact-sha256", plan["artifactSha256"]],
-            cwd="/", env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=240, check=True,
-        )
+    def prepare_qualified(self, plan, proof, journal):
+        self._require_bound()
+        return self._ops["prepare_qualified"](plan, proof, journal)
 
     def verify_prepared(self, plan):
-        self.assert_inactive()
-        if not current_is(plan["sourceCommitSha"]):
-            raise ValueError("installation unconfirmed")
-
-    @staticmethod
-    def assert_inactive():
-        if observe_unit(API) != "inactive" or observe_unit(CHANNEL) != "inactive":
-            raise ValueError("runtime still active")
-
-    @staticmethod
-    def previous_units_match(plan):
-        # A partial prepare may have replaced systemd templates even when
-        # current still points to the old runtime. Never start mixed versions.
-        for unit in (API, CHANNEL):
-            installed = Path("/etc/systemd/system") / unit
-            expected = RUNTIME / "releases" / plan["expectedCurrentSha"] / "deploy/linux" / unit
-            for item in (installed, expected):
-                if trusted(item).st_size > 65536:
-                    return False
-            if installed.read_bytes() != expected.read_bytes():
-                return False
-        return True
+        self._require_bound()
+        return self._ops["verify_prepared"](plan)
 
     def restore_previous(self, plan, channel_was_active):
-        if (not current_is(plan["expectedCurrentSha"]) or not self.previous_units_match(plan)
-                or (not channel_was_active and observe_unit(CHANNEL) != "inactive")):
+        if not self._ops:
             return False
-        if observe_unit(API) == "inactive":
-            unit_command("start", API)
-        if observe_unit(API) != "active" or not current_is(plan["expectedCurrentSha"]):
-            return False
-        if channel_was_active and observe_unit(CHANNEL) == "inactive":
-            unit_command("start", CHANNEL)
-        expected_channel = "active" if channel_was_active else "inactive"
-        return observe_unit(API) == "active" and observe_unit(CHANNEL) == expected_channel
+        return self._ops["restore_previous"](plan, channel_was_active) is True
+
+
+def run_with_coordinator(plan, digest, state, coordinator, authorized):
+    runtime = InstalledRuntime(coordinator)
+    if not runtime.is_bound:
+        return {"status": "blocked"}
+    return run_maintenance(plan, digest, state, runtime, authorized)
 
 
 def maintenance_details(plan, digest, phase=None):
@@ -667,7 +643,7 @@ def broker_request(request):
     unit, state = maintenance_unit_state(digest)
     details = maintenance_details(plan, digest)
     if action == "inspect":
-        return {"status": "ready", "maintenance": details}
+        return {"status": "blocked", "maintenance": details}
     if state == "running":
         return {"status": "running", "maintenance": {**details, "phase": "queued"}}
     if state == "failed":
@@ -675,8 +651,8 @@ def broker_request(request):
     if action == "status":
         return {"status": "not_found"}
 
-    unit_command("--no-block", "--no-ask-password", "start", unit)
-    return {"status": "running", "maintenance": {**details, "phase": "queued"}}
+    # The legacy unit name remains readable for reconciliation, never dispatch.
+    return {"status": "blocked", "maintenance": details}
 
 
 def artifact_group():
@@ -762,8 +738,11 @@ def read_enrollment(path, mode=0o644):
     return raw, parse_approval(raw, digest, expires - 1), digest
 
 
-def enroll_plan(raw, fingerprint):
-    """Root-only staging of an independently approved exact plan; never submits it."""
+def enroll_plan(raw, fingerprint, *, coordinator=None):
+    """Only an independently bound coordinator can stage enrollment; never submits."""
+    runtime = InstalledRuntime(coordinator)
+    if not runtime.is_bound:
+        return {"status": "blocked"}
     now = int(time.time())
     plan = parse_approval(raw, fingerprint, now)
     if plan["expiresAtUnixSeconds"] > now + 2700:
@@ -821,7 +800,7 @@ def enroll_plan(raw, fingerprint):
                 raise ValueError("other enrollment pending")
         stage_enrollment_artifact(plan)
         # Do not approve a package if the service/ledger preconditions have drifted.
-        InstalledRuntime().preflight(plan)
+        runtime.preflight(plan)
         if parse_approval(raw, fingerprint, int(time.time())) != plan:
             raise ValueError("approval drift")
         preserve_enrollment(binding, raw)
@@ -857,27 +836,15 @@ def approve_plan(raw, fingerprint, reader, writer):
 
 
 def main(args):
-    if len(args) == 2 and args[0] == "approve" and os.geteuid() == 0 and matches(DIGEST, args[1]):
-        raw = sys.stdin.buffer.read(4097)
-        # The plan may arrive via stdin, but the consent never does.
-        with open("/dev/tty", "r", encoding="ascii") as reader, \
-                open("/dev/tty", "w", encoding="ascii") as writer:
-            result = approve_plan(raw, args[1], reader, writer)
-        print(json.dumps(result, separators=(",", ":")))
-        return 0 if result["status"] == "enrolled" else 1
-    if len(args) == 2 and args[0] == "enroll" and os.geteuid() == 0 and matches(DIGEST, args[1]):
-        result = enroll_plan(sys.stdin.buffer.read(4097), args[1])
-        print(json.dumps(result, separators=(",", ":")))
-        return 0 if result["status"] == "enrolled" else 1
-    if len(args) != 1 or os.geteuid() != 0 or not matches(DIGEST, args[0]):
-        return 2
-    trusted(STATE, directory=True)
-    fingerprint = args[0]
-    plan = load_approval(fingerprint)
-    result = run_maintenance(
-        plan, fingerprint, STATE, InstalledRuntime(), lambda: load_approval(fingerprint) == plan
+    # No installed binding exists in this candidate. Do not use root legacy
+    # commands or touch enrollment/journal state from the unbound CLI.
+    valid = (len(args) == 1 and matches(DIGEST, args[0])) or (
+        len(args) == 2 and args[0] in ("approve", "enroll") and matches(DIGEST, args[1])
     )
-    return 0 if result["status"] == "succeeded" else 1
+    if os.geteuid() != 0 or not valid:
+        return 2
+    print('{"status":"blocked","reason":"isolated_coordinator_unavailable"}')
+    return 1
 
 
 if __name__ == "__main__":
