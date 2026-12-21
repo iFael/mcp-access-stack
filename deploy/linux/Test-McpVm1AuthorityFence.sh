@@ -11,6 +11,8 @@ test "$(cat /proc/1/comm)" = systemd
 test -f /sys/fs/cgroup/cgroup.controllers
 /usr/bin/python3 -B -E -s tooling/vm1_coordinator_admission_test.py
 printf '%s\n' VM1_COORDINATOR_ADMISSION_REPORT_PROOF
+/usr/bin/python3 -B -E -s tooling/vm1_legacy_drain_test.py
+printf '%s\n' VM1_COORDINATOR_DRAIN_REPORT_PROOF
 node -e 'if (+process.versions.node.split(".")[0] !== 26) process.exit(1)'
 node_bin="$(readlink -f "$(command -v node)")"
 unit=mcp-v3-oracle-sealed-preparer.service
