@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Disposable hosted PR runner only, called by the existing PID1 fixture.
+set -Eeuo pipefail
+umask 077
+[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
+   "${GITHUB_EVENT_NAME:-}" == pull_request && "${RUNNER_OS:-}" == Linux &&
+   "${GITHUB_REPOSITORY:-}" == iFael/mcp-access-stack && "${GITHUB_BASE_REF:-}" == main &&
+   "${GITHUB_HEAD_REF:-}" == validation/vm1-unprivileged-stage &&
+   "${EXPECTED_HEAD_SHA:-}" =~ ^[a-f0-9]{40}$ &&
+   "$(git rev-parse HEAD)" == "$EXPECTED_HEAD_SHA" && "$(cat /proc/1/comm)" == systemd ]]
+[[ $# == 3 && "$1" == "${RUNNER_TEMP:?}"/mcp-sealed-fixture.* &&
+   "$2" =~ ^[a-f0-9]{64}$ && "$3" == "$(readlink -f "$(command -v node)")" ]]
+work="$1"; digest="$2"; node_bin="$3"
+unit=mcp-v3-oracle-stage-ci.service
+uf="/run/systemd/system/$unit"
+tooling="tooling"
+lib=/usr/local/libexec/mcp-vm1-stage-ci
+state=/run/mcp-vm1-stage-ci
+inbox=/var/lib/mcp-vm1-sealed-input
+authority=/etc/mcp-vm2-release-authority/runner-fixture
+w1=/etc/systemd/system/mcp-vm1-stage-write-witness
+w2=/run/systemd/system/mcp-vm1-stage-write-witness
+fixture="$work/maintenance-fixture.tar.gz"
+check_absent(){ sudo -n test ! -e "$1" && sudo -n test ! -L "$1"; }
+prop(){ sudo -n /usr/bin/systemctl show --no-pager -p "$1" --value -- "$unit"; }
+sha(){ sha256sum -- "$1" | cut -d ' ' -f1; }
+for x in "$uf" "$uf.d" "$state" "$lib" "$w1" "$w2" "$inbox/plan.json" "$inbox/archive.tar.gz"; do
+  check_absent "$x"
+done
+[[ "$(prop LoadState)" == not-found ]]
+sudo -n cmp -s -- "$authority" "$work/witness"
+[[ "$(sha "$fixture")" == "$digest" ]]
+sudo -n test -d /run/mcp-vm1-controller-ci.lock
+sudo -n mkdir -m 0755 -- "$lib"
+parts=(stage-tar.mjs stage-entry.mjs stage-fence.mjs unprivileged-stager.mjs preparer-contract.mjs qualified-runtime-files.mjs qualification-stager.mjs)
+sudo -n install -m 0555 -- "$node_bin" "$lib/node"
+for item in "${parts[@]}"; do
+  sudo -n install -m 0444 -- "$tooling/vm1-stage-ci-$item" "$lib/$item"
+  sudo -n cmp -s -- "$tooling/vm1-stage-ci-$item" "$lib/$item"
+done
+sudo -n install -m 0644 -- "deploy/linux/$unit" "$uf"
+sudo -n /usr/bin/systemd-analyze verify "$uf"
+sudo -n install -m 0666 -- "$work/witness" "$w1"
+sudo -n install -m 0666 -- "$work/witness" "$w2"
+sudo -n install -m 0444 -- "$fixture" "$inbox/archive.tar.gz"
+sudo -n systemctl daemon-reload
+[[ "$(prop FragmentPath)" == "$uf" && -z "$(prop DropInPaths)" && "$(prop DynamicUser)" == yes ]]
+printf '{"sourceCommit":"%s","artifactSha256":"%s"}\n' "$EXPECTED_HEAD_SHA" "$digest" > "$work/stage-ci-plan.json"
+sudo -n install -m 0444 -- "$work/stage-ci-plan.json" "$inbox/plan.json"
+sudo -n systemctl start -- "$unit"
+[[ "$(prop ActiveState)" == active && "$(prop SubState)" == exited && "$(prop ExecMainStatus)" == 0 ]]
+sudo -n /usr/bin/python3 -I -B "$tooling/vm1-stage-ci-verify-stage-fixture.py" "$fixture" "$state" "$EXPECTED_HEAD_SHA" "$digest"
+sudo -n cmp -s -- "$authority" "$work/witness"
+sudo -n cmp -s -- "$w1" "$work/witness"
+sudo -n cmp -s -- "$w2" "$work/witness"
+sudo -n systemctl stop -- "$unit"
+check_absent "$state"
+sudo -n rm -- "$uf" "$w1" "$w2" "$lib/node" "$inbox/plan.json" "$inbox/archive.tar.gz"
+for item in "${parts[@]}"; do sudo -n rm -- "$lib/$item"; done
+sudo -n rmdir -- "$lib"
+sudo -n systemctl daemon-reload
+[[ "$(prop LoadState)" == not-found ]]
+rm -- "$work/stage-ci-plan.json"
+printf '%s\n' VM1_UNPRIVILEGED_STAGE_FULL_PROOF
