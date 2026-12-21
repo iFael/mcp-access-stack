@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { lstat, readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -90,6 +91,48 @@ function unexpectedEnvironmentStatus(outside) {
   return 53 + Number(pressure) + 2 * Number(other);
 }
 
+const MANAGER_SAMPLE = ROOT + "/manager-environment.fixture.json";
+const MAX_MANAGER_BYTES = 32 * 1024;
+const MAX_MANAGER_NAMES = 256;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+const digestName = (salt, name) => createHmac("sha256", salt).update(name).digest("hex");
+
+// The harness gets this snapshot immediately before starting the stock unit.
+// Retain only ephemeral keyed digests in the disposable, read-only fixture.
+export function makeManagerNameSample(text) {
+  const names = text.trimEnd().split("\n").filter(Boolean).map((row) => {
+    const assignment = row.indexOf("=");
+    return assignment > 0 ? row.slice(0, assignment) : "";
+  });
+  if (names.length > MAX_MANAGER_NAMES || names.some((name) => !ENV_NAME.test(name))) {
+    throw new Error("Manager environment sample unavailable.");
+  }
+  const salt = randomBytes(32).toString("hex");
+  return JSON.stringify({ salt, names: [...new Set(names.map((name) => digestName(salt, name)))] });
+}
+
+async function compareManagerNames(runtime, outside) {
+  try {
+    const info = await runtime.lstat(MANAGER_SAMPLE);
+    if (!trustedFile(info, false) || (info.mode & 0o777) !== 0o444 ||
+        info.size < 1 || info.size > MAX_MANAGER_BYTES || outside.length === 0) return 41;
+    const text = await runtime.readFlag(MANAGER_SAMPLE);
+    if (typeof text !== "string" || Buffer.byteLength(text) !== info.size) return 41;
+    const { salt, names } = JSON.parse(text);
+    const sha256 = /^[a-f0-9]{64}$/u;
+    if (typeof salt !== "string" || !sha256.test(salt) || !Array.isArray(names) ||
+        names.length > MAX_MANAGER_NAMES ||
+        names.some((hash) => typeof hash !== "string" || !sha256.test(hash))) return 41;
+    const digests = new Set(names);
+    const matches = outside.map((name) => digests.has(digestName(salt, name)));
+    // These codes never authorize continuation. They are PID 1 readback only.
+    if (matches.every(Boolean)) return 72;
+    return matches.some(Boolean) ? 71 : 70;
+  } catch {
+    return 41;
+  }
+}
+
 class SmokeRefusal extends Error {
   constructor(exitStatus, message) {
     super(message);
@@ -117,6 +160,9 @@ export async function runOracleCandidateSmoke(runtime) {
     const validInvocation = typeof r.invocationId === "string" && /^[a-f0-9]{32}$/u.test(r.invocationId);
     if (!outside || outside.length !== 0 || !validInvocation) {
       exitStatus = !validInvocation ? 40 : unexpectedEnvironmentStatus(outside);
+      if (exitStatus === 41 && outside?.length) {
+        exitStatus = await compareManagerNames(r, outside);
+      }
       message = bootstrap; throw new Error();
     }
     exitStatus = 43; message = "Missing non-root kernel containment evidence.";

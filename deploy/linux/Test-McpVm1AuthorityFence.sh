@@ -26,7 +26,7 @@ cleanup() {
     if sudo -n test -d "$base/authority"; then sudo -n rmdir -- "$base/authority"; fi
     sudo -n rmdir -- "$base"
   fi
-  rm -f -- "$work/probe.cjs" "$work/sentinel" "$work/module.cjs"
+  rm -f -- "$work/probe.cjs" "$work/sentinel" "$work/module.cjs" "$work/manager-environment.fixture.json"
   rmdir -- "$work"
 }
 trap cleanup EXIT
@@ -98,7 +98,7 @@ fixture="$inbox/candidate/services/oracle-release-orchestrator/dist"
 src_unit=deploy/linux/mcp-v3-oracle-candidate-smoke.service
 src_worker=tooling/oracle-candidate-smoke-worker.mjs
 test "$(sha256sum "$src_unit" | cut -d ' ' -f1)" = 1e2feba1a6efd3c68e946de89163e3c27b9a794de44f4987e0873fd55bb6ecf2
-test "$(sha256sum "$src_worker" | cut -d ' ' -f1)" = 64b05a2f2a81e865beaac813a4115e76e5639f197fb0deaed1a0b0299b866ccf
+test "$(sha256sum "$src_worker" | cut -d ' ' -f1)" = 0d5ed737d1017881d56cda3a6dd99526bf1c4411c51575ee7d4d7ef58c415f2b
 test "$(sudo -n systemctl show -p LoadState --value "$smoke_unit")" = not-found
 for reserved in "$unit_file" "$worker_file" "$inbox"; do
   sudo -n test ! -e "$reserved"
@@ -205,7 +205,7 @@ sudo -n install -m 0644 -- "$src_worker" "$worker_file"
 sudo -n install -m 0644 -- "$src_unit" "$unit_file"
 sudo -n cmp -s -- "$src_worker" "$worker_file"
 sudo -n cmp -s -- "$src_unit" "$unit_file"
-test "$(sudo -n sha256sum -- "$worker_file" | cut -d ' ' -f1)" = 64b05a2f2a81e865beaac813a4115e76e5639f197fb0deaed1a0b0299b866ccf
+test "$(sudo -n sha256sum -- "$worker_file" | cut -d ' ' -f1)" = 0d5ed737d1017881d56cda3a6dd99526bf1c4411c51575ee7d4d7ef58c415f2b
 test "$(sudo -n sha256sum -- "$unit_file" | cut -d ' ' -f1)" = 1e2feba1a6efd3c68e946de89163e3c27b9a794de44f4987e0873fd55bb6ecf2
 sudo -n /usr/bin/systemd-analyze verify "$unit_file"
 stop_actual=1
@@ -269,6 +269,28 @@ start_smoke() {
     return "$rc"
   fi
 }
+# Keep the manager's raw response in a private pipe. Only keyed name digests
+# go in the read-only runner fixture; neither values nor variable names are logged.
+manager_fixture="$inbox/candidate/manager-environment.fixture.json"
+if sudo -n timeout 5s systemctl show-environment 2>/dev/null |
+  "$node_bin" --input-type=module -e '
+    import { makeManagerNameSample } from "./tooling/oracle-candidate-smoke-worker.mjs";
+    let source = "";
+    process.stdin.setEncoding("utf8");
+    for await (const chunk of process.stdin) {
+      source += chunk;
+      if (Buffer.byteLength(source) > 128 * 1024) process.exit(1);
+    }
+    try { process.stdout.write(makeManagerNameSample(source)); }
+    catch { process.exitCode = 1; }
+  ' > "$work/manager-environment.fixture.json" 2>/dev/null; then
+  created_paths+=("$manager_fixture")
+  sudo -n install -m 0444 -- "$work/manager-environment.fixture.json" "$manager_fixture"
+  test "$(sudo -n stat -c '%u:%g:%a:%h' -- "$manager_fixture")" = 0:0:444:1
+  sudo -n cmp -s -- "$work/manager-environment.fixture.json" "$manager_fixture"
+else
+  echo 'VM1_MANAGER_ENV_SAMPLE_UNAVAILABLE' >&2
+fi
 start_smoke first-positive
 expect_property Result success
 expect_property ExecMainCode 1
