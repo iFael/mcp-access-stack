@@ -289,7 +289,9 @@ if sudo -n timeout 5s systemctl show-environment 2>/dev/null |
     try {
       const sample = makeManagerNameSample(source);
       const trial = makeTrialEnvironmentDropIn(source);
-      if (trial) writeFileSync(process.argv[1], trial, { flag: "wx", mode: 0o600 });
+      // Retain the runner-only oneshot exit properties until the harness
+      // reads them and explicitly stops the service. No process is kept alive.
+      if (trial) writeFileSync(process.argv[1], trial + "RemainAfterExit=yes\n", { flag: "wx", mode: 0o600 });
       process.stdout.write(sample);
     }
     catch { process.exitCode = 1; }
@@ -307,7 +309,7 @@ trial_step() {
   local stage="$1"
   shift
   case "$stage" in
-    sample|mkdir|install|compare|reload|fragment|drop-in|result|exec-code|exec-status|inactive|failed|restored-drop-in|stock-result|stock-exec-code|stock-exec-status) ;;
+    sample|mkdir|install|compare|reload|fragment|drop-in|result|exec-code|exec-status|inactive|failed|retained|substate|main-pid|stop|restored-drop-in|stock-result|stock-exec-code|stock-exec-status) ;;
     *) return 2 ;;
   esac
   if ! "$@" >/dev/null 2>&1; then
@@ -339,6 +341,12 @@ fi
 trial_step result expect_property Result success
 trial_step exec-code expect_property ExecMainCode 1
 trial_step exec-status expect_property ExecMainStatus 0
+if [[ "$trial_used" == 1 ]]; then
+  trial_step retained expect_property ActiveState active
+  trial_step substate expect_property SubState exited
+  trial_step main-pid expect_property MainPID 0
+  trial_step stop sudo -n systemctl stop "$smoke_unit"
+fi
 trial_step inactive expect_property ActiveState inactive
 # Check only the disposable fixture: missing second entry must fail via worker,
 # not AssertPath, timeout or process-launch failure.
@@ -359,6 +367,12 @@ start_smoke restored-positive
 trial_step result expect_property Result success
 trial_step exec-code expect_property ExecMainCode 1
 trial_step exec-status expect_property ExecMainStatus 0
+if [[ "$trial_used" == 1 ]]; then
+  trial_step retained expect_property ActiveState active
+  trial_step substate expect_property SubState exited
+  trial_step main-pid expect_property MainPID 0
+  trial_step stop sudo -n systemctl stop "$smoke_unit"
+fi
 trial_step inactive expect_property ActiveState inactive
 if [[ "$trial_used" == 1 ]]; then
   sudo -n rm -- "$trial_file"
