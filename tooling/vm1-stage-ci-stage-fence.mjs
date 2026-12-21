@@ -18,7 +18,14 @@ export function checkStageFence(facts){
   if(unexpected){
     // Only fixed exit codes cross the CI boundary; no mount paths or options.
     switch(unexpected[4].split("/")[2]){
-      case "systemd": refuse(76); break;
+      case "systemd": {
+        if(unexpected[4]!=="/run/systemd/incoming") refuse(76);
+        const expectedRoot="/systemd/propagate/mcp-v3-oracle-stage-ci.service";
+        const fs=unexpected[unexpected.indexOf("-",6)+1];
+        refuse((unexpected[3]===expectedRoot || unexpected[3]==="/run"+expectedRoot) &&
+               fs==="tmpfs" && flags(unexpected).includes("ro") ? 80 : 81);
+        break;
+      }
       case "private": refuse(77); break;
       case "credentials": refuse(78); break;
       case "mcp-vm1-sealed-input": refuse(79); break;
