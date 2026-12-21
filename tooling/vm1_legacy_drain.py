@@ -132,3 +132,150 @@ def inspect_drain(state, observe):
             os.close(state_fd)
     except (OSError,ValueError,RuntimeError):
         return outcome("state_untrusted")
+
+
+# This adapter inventories the journal in a 0750 fixture separately from the
+# migration gate; it never represents a complete host/approval observation.
+LEGACY_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+LEGACY_SHA = re.compile(r"[0-9a-f]{40}")
+JOURNAL_DIRS = {"enrollments", "artifacts", "snapshots"}
+ATOMIC_PREFIXES = (".receipt-", ".enrollment-", ".snapshot-")
+LEGACY_PLAN_FIELDS = {"operationId", "sourceCommitSha", "expectedCurrentSha",
+                      "artifactSha256", "expiresAtUnixSeconds"}
+LEGACY_IN_FLIGHT = {"reserved", "pausing", "paused", "snapshot_verified", "installing"}
+
+
+def legacy_json(fd, name, info, mode):
+    if stat.S_IMODE(info.st_mode)!=mode or not 0<info.st_size<=4096:
+        raise ValueError("invalid journal metadata")
+    file_fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+    with os.fdopen(file_fd,"rb") as stream:
+        if os.fstat(stream.fileno())!=info:
+            raise ValueError("changed journal entry")
+        raw=stream.read(4097)
+        if len(raw)!=info.st_size or stamp(os.fstat(stream.fileno()))!=stamp(info):
+            raise ValueError("changed journal length or stamp")
+    plan=json.loads(raw,object_pairs_hook=unique_fields)
+    if (type(plan) is not dict or not LEGACY_PLAN_FIELDS<=set(plan)
+        or plan["operationId"]!=name[:-5] or type(plan["expiresAtUnixSeconds"]) is not int
+        or plan["expiresAtUnixSeconds"]<=0 or type(plan.get("pauseChannel",False)) is not bool
+        or not all(type(plan[k]) is str and LEGACY_SHA.fullmatch(plan[k])
+                   for k in ("sourceCommitSha","expectedCurrentSha"))
+        or plan["sourceCommitSha"]==plan["expectedCurrentSha"]
+        or type(plan["artifactSha256"]) is not str or not HEX64.fullmatch(plan["artifactSha256"])):
+        raise ValueError("invalid journal plan")
+    return plan,hashlib.sha256(raw).digest()
+
+
+def legacy_inventory_snapshot(root_fd, uid, now):
+    counts=dict.fromkeys(("settled_receipts","prepared_receipts","uncertain_receipts",
+                          "live_reservations","temporary_entries"),0)
+    entries={}
+    visited=0
+
+    def scan(fd, area):
+        nonlocal visited
+        with os.scandir(fd) as members:
+            for item in members:
+                visited+=1
+                if visited>MAX_ENTRIES:
+                    raise ValueError("journal limit")
+                name=item.name
+                meta=os.stat(name,dir_fd=fd,follow_symlinks=False)
+                if meta.st_uid!=uid or meta.st_mode&0o022:
+                    raise ValueError("untrusted journal metadata")
+                key=(area,name)
+                entries[key]=stamp(meta)
+                if area=="" and name in JOURNAL_DIRS:
+                    child=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+                    try:
+                        if stamp(os.fstat(child))!=stamp(meta):
+                            raise ValueError("journal directory changed")
+                        scan(child,name)
+                    finally:
+                        os.close(child)
+                    continue
+                if not stat.S_ISREG(meta.st_mode) or meta.st_nlink!=1:
+                    raise ValueError("unexpected journal entry")
+                if name.startswith(ATOMIC_PREFIXES):
+                    counts["temporary_entries"]+=1
+                elif area=="" and name=="maintenance.lock":
+                    continue
+                elif area in ("","enrollments") and name.endswith(".json") and LEGACY_ID.fullmatch(name[:-5]):
+                    plan,digest=legacy_json(fd,name,meta,0o600 if area else 0o640)
+                    entries[key]=(stamp(meta),digest)
+                    if area:
+                        if not set(plan)<=LEGACY_PLAN_FIELDS|{"pauseChannel"}:
+                            raise ValueError("unexpected reservation field")
+                        counts["live_reservations"]+=plan["expiresAtUnixSeconds"]>now
+                        continue
+                    status,phase,plan_digest=plan.get("status"),plan.get("phase"),plan.get("planSha256")
+                    snapshot=plan.get("snapshotSha256")
+                    if (not all(type(v) is str for v in (status,phase,plan_digest))
+                        or not HEX64.fullmatch(plan_digest) or
+                        (phase in ("snapshot_verified","installing","prepared")
+                         and (type(snapshot) is not str or not HEX64.fullmatch(snapshot)))):
+                        raise ValueError("invalid receipt")
+                    if (status,phase) in SETTLED:
+                        counts["settled_receipts"]+=1
+                    elif (status,phase)==("succeeded","prepared"):
+                        counts["prepared_receipts"]+=1
+                    elif status in ("running","outcome_unknown") and phase in LEGACY_IN_FLIGHT:
+                        counts["uncertain_receipts"]+=1
+                    else:
+                        raise ValueError("unknown journal status")
+                elif area=="snapshots" and name.endswith(".sqlite") and LEGACY_ID.fullmatch(name[:-7]):
+                    continue
+                elif area=="artifacts" and name.endswith(".tar.gz") and LEGACY_SHA.fullmatch(name[:-7]):
+                    continue
+                else:
+                    raise ValueError("unknown journal layout")
+
+    scan(root_fd,"")
+    return entries,counts
+
+
+def inspect_legacy_inventory(state, expected_gid, observe, *, clock):
+    """Bounded in-journal report only. No external approval or dispatch verification."""
+    uid=os.geteuid()
+    try:
+        if (type(expected_gid) is not int or expected_gid<0 or not isinstance(state,Path)
+            or not state.is_absolute() or state.resolve(strict=True)!=state):
+            return outcome("state_untrusted")
+        fd=os.open(state,os.O_RDONLY|os.O_NOFOLLOW|os.O_DIRECTORY)
+        try:
+            meta=os.fstat(fd)
+            if (meta.st_uid!=uid or meta.st_gid!=expected_gid or stat.S_IMODE(meta.st_mode)!=0o750):
+                return outcome("state_untrusted")
+            lock_fd=os.open("maintenance.lock",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+            try:
+                lock=os.fstat(lock_fd)
+                if (not stat.S_ISREG(lock.st_mode) or lock.st_uid!=uid or lock.st_nlink!=1
+                    or stat.S_IMODE(lock.st_mode)!=0o600):
+                    return outcome("state_untrusted")
+                try:
+                    fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return outcome("maintenance_busy")
+                before=observation(observe)
+                start=clock()
+                if type(start) is not int or start<=0:
+                    return outcome("clock_untrusted")
+                first,counts=legacy_inventory_snapshot(fd,uid,start)
+                after=observation(observe)
+                finish=clock()
+                if type(finish) is not int or finish<start:
+                    return outcome("clock_untrusted")
+                second,after_counts=legacy_inventory_snapshot(fd,uid,finish)
+                if (first!=second or counts!=after_counts or before!=after
+                    or stamp(meta)!=stamp(state.lstat()) or
+                    stamp(lock)!=stamp(os.stat("maintenance.lock",dir_fd=fd,follow_symlinks=False))):
+                    return outcome("snapshot_changed")
+                counts.update(active_jobs=after["active_count"],queued_jobs=after["queued_count"])
+                return {"status":"report_only","activation_enabled":False,"counts":counts}
+            finally:
+                os.close(lock_fd)
+        finally:
+            os.close(fd)
+    except (OSError,ValueError,RuntimeError,TypeError,OverflowError):
+        return outcome("state_untrusted")
