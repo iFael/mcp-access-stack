@@ -58,11 +58,32 @@ const LOCALE_ENV = new Set(["LANGUAGE", "LC_ADDRESS", "LC_COLLATE", "LC_IDENTIFI
   "LC_MEASUREMENT", "LC_MESSAGES", "LC_MONETARY", "LC_NAME", "LC_NUMERIC",
   "LC_PAPER", "LC_TELEPHONE", "LC_TIME"]);
 
+// Documented systemd exec metadata and its internal NSS flag. The map is
+// diagnostic only. Unknown environment names never reach an output.
+const SYSTEMD_DIAGNOSTIC = new Map([
+  ["SYSTEMD_NSS_DYNAMIC_BYPASS", 57],
+  ["JOURNAL_STREAM", 58], ["LOG_NAMESPACE", 58],
+  ["MANAGERPID", 59], ["MAINPID", 59], ["FDSTORE", 59],
+  ["XDG_RUNTIME_DIR", 60], ["XDG_SESSION_ID", 60], ["XDG_SESSION_TYPE", 60],
+  ["RUNTIME_DIRECTORY", 61], ["STATE_DIRECTORY", 61], ["CACHE_DIRECTORY", 61],
+  ["LOGS_DIRECTORY", 61], ["CONFIGURATION_DIRECTORY", 61],
+  ["WATCHDOG_PID", 62], ["WATCHDOG_USEC", 62], ["CREDENTIALS_DIRECTORY", 62],
+]);
+
 // Fixed refusal categories for the disposable runner. Do not accept any of
 // these variables or emit their names, values, counts or ordering.
 function unexpectedEnvironmentStatus(outside) {
   if (!outside) return 41;
   if (outside.every((name) => PSI_ENV.has(name))) return 42;
+  const categories = new Set(outside.flatMap((name) => {
+    const category = SYSTEMD_DIAGNOSTIC.get(name);
+    return category === undefined ? [] : [category];
+  }));
+  if (categories.size > 0) {
+    const category = categories.size === 1 ? categories.values().next().value : 63;
+    const mixed = outside.some((name) => !SYSTEMD_DIAGNOSTIC.has(name) && !PSI_ENV.has(name));
+    return category + (mixed ? 64 : 0);
+  }
   if (!outside.some((name) => LOCALE_ENV.has(name))) return 41;
   const pressure = outside.some((name) => PSI_ENV.has(name));
   const other = outside.some((name) => !LOCALE_ENV.has(name) && !PSI_ENV.has(name));
