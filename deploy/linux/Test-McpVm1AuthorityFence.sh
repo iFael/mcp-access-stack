@@ -307,7 +307,7 @@ trial_step() {
   local stage="$1"
   shift
   case "$stage" in
-    stock-result|stock-exec-code|stock-exec-status|sample|mkdir|install|compare|reload|fragment|drop-in|reset) ;;
+    sample|mkdir|install|compare|reload|fragment|drop-in|result|exec-code|exec-status|inactive|failed|restored-drop-in|stock-result|stock-exec-code|stock-exec-status) ;;
     *) return 2 ;;
   esac
   if ! "$@" >/dev/null 2>&1; then
@@ -316,11 +316,10 @@ trial_step() {
   fi
 }
 trial_used=0
-if ! start_smoke first-positive; then
-  # Trial B removes extra names from the very same manager sample as A.
-  trial_step stock-result expect_property Result exit-code
-  trial_step stock-exec-code expect_property ExecMainCode 1
-  trial_step stock-exec-status expect_property ExecMainStatus 72
+if [[ -s "$work/trial-env.conf" ]]; then
+  # Run B before A so a stock refusal cannot end the experiment early.
+  # B only subtracts names from the same manager snapshot used for readback.
+  printf 'VM1_MANAGER_ENV_TRIAL_BEGIN lane=isolated-runner\n'
   trial_step sample test -s "$work/trial-env.conf"
   trial_step mkdir sudo -n mkdir -m 0755 -- "$trial_directory"
   trial_created=1
@@ -330,14 +329,17 @@ if ! start_smoke first-positive; then
   trial_step reload sudo -n systemctl daemon-reload
   trial_step fragment expect_property FragmentPath "$unit_file"
   trial_step drop-in expect_property DropInPaths "$trial_file"
-  trial_step reset sudo -n systemctl reset-failed "$smoke_unit"
   trial_used=1
+  printf 'VM1_MANAGER_ENV_TRIAL_SETUP_OK\n'
   start_smoke trial-positive
+  printf 'VM1_MANAGER_ENV_TRIAL_START_OK\n'
+else
+  start_smoke first-positive
 fi
-expect_property Result success
-expect_property ExecMainCode 1
-expect_property ExecMainStatus 0
-expect_property ActiveState inactive
+trial_step result expect_property Result success
+trial_step exec-code expect_property ExecMainCode 1
+trial_step exec-status expect_property ExecMainStatus 0
+trial_step inactive expect_property ActiveState inactive
 # Check only the disposable fixture: missing second entry must fail via worker,
 # not AssertPath, timeout or process-launch failure.
 sudo -n rm -- "$fixture/oracle-channel-connector-server.js"
@@ -346,24 +348,25 @@ if start_smoke missing-entry; then
   echo 'VM1_REAL_SMOKE_ACCEPTED_MISSING_ENTRY' >&2
   exit 1
 fi
-expect_property Result exit-code
-expect_property ExecMainCode 1
-expect_property ExecMainStatus 47
-expect_property ActiveState failed
+trial_step result expect_property Result exit-code
+trial_step exec-code expect_property ExecMainCode 1
+trial_step exec-status expect_property ExecMainStatus 47
+trial_step failed expect_property ActiveState failed
 sudo -n systemctl reset-failed "$smoke_unit"
 sudo -n install -m 0644 -- "$work/module.cjs" "$fixture/oracle-channel-connector-server.js"
 sudo -n cmp -s -- "$work/module.cjs" "$fixture/oracle-channel-connector-server.js"
 start_smoke restored-positive
-expect_property Result success
-expect_property ExecMainCode 1
-expect_property ExecMainStatus 0
-expect_property ActiveState inactive
+trial_step result expect_property Result success
+trial_step exec-code expect_property ExecMainCode 1
+trial_step exec-status expect_property ExecMainStatus 0
+trial_step inactive expect_property ActiveState inactive
 if [[ "$trial_used" == 1 ]]; then
   sudo -n rm -- "$trial_file"
   sudo -n rmdir -- "$trial_directory"
   trial_created=0
   sudo -n systemctl daemon-reload
-  expect_property DropInPaths ""
+  trial_step restored-drop-in expect_property DropInPaths ""
+  printf 'VM1_MANAGER_ENV_TRIAL_0_47_0_OK\n'
   if start_smoke restored-stock; then
     echo 'VM1_MANAGER_ENV_TRIAL_DID_NOT_REPRODUCE' >&2
     exit 1
@@ -372,7 +375,7 @@ if [[ "$trial_used" == 1 ]]; then
   expect_property ExecMainCode 1
   expect_property ExecMainStatus 72
   printf 'VM1_MANAGER_ENV_TRIAL_PROOF: stock exit72, trial 0/47/0, restored stock exit72; runner only\n'
-  # The experiment does not satisfy the original stock-unit gate.
+  # The experiment does not satisfy the stock-unit gate.
   exit 1
 fi
 printf 'VM1_REAL_SMOKE_PROOF: exit0, missing-entry exit47, restored exit0, fixture-only\n'
