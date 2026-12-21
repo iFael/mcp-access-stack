@@ -144,7 +144,8 @@ cleanup_node_bind() {
 cleanup_exact() {
   # The inner lock means preparation or stop was uncertain. Retain both
   # exclusion layers and all files rather than treating that run as clean.
-  if [[ -e "$work/vm1-controller.lock" || -L "$work/vm1-controller.lock" ]]; then
+  if [[ -e "$work/vm1-controller.lock" || -L "$work/vm1-controller.lock" ||
+        -e "$work/vm1-qualification-uncertain" || -L "$work/vm1-qualification-uncertain" ]]; then
     echo 'VM1_CONTROLLER_FIXTURE_RETAINED' >&2
     return 1
   fi
@@ -356,6 +357,30 @@ expect_property ActiveState inactive
 expect_property MainPID 0
 test ! -e "$work/vm1-controller.lock"
 test ! -L "$work/vm1-controller.lock"
+# Additional package-backed proof, only in its own approved validation branch.
+[[ "${GITHUB_HEAD_REF:-}" == validation/vm1-package-qualification ]]
+"$node_bin" tooling/vm1-package-fixture-builder.mjs "$work" "$EXPECTED_HEAD_SHA"
+archive="$work/vm1-qualification-fixture.tar.gz"
+archive_pin="$(sha256sum "$archive" | cut -d ' ' -f1)"
+spool=/var/lib/mcp-v3-oracle-candidate-qualification
+sudo -n test ! -e "$spool"
+sudo -n test ! -L "$spool"
+printf '%s\n' pending > "$work/vm1-qualification-uncertain"
+# The initial fixture has stopped. Empty only the two files and the fixed
+# child directories that this job created, leaving the slot itself intact.
+sudo -n rm -- "$fixture/server.js" "$fixture/oracle-channel-connector-server.js"
+sudo -n rmdir -- "$fixture" "${fixture%/dist}" "$inbox/candidate/services"
+sudo -n mkdir -m 0700 -- "$spool"
+sudo -n /usr/bin/env -i "PATH=/usr/bin:/bin" "LANG=C" "LC_ALL=C" \
+  "GITHUB_ACTIONS=true" "RUNNER_ENVIRONMENT=github-hosted" "RUNNER_OS=Linux" \
+  "GITHUB_EVENT_NAME=pull_request" "GITHUB_REPOSITORY=iFael/mcp-access-stack" "GITHUB_BASE_REF=main" \
+  "GITHUB_HEAD_REF=$GITHUB_HEAD_REF" "EXPECTED_HEAD_SHA=$EXPECTED_HEAD_SHA" \
+  "$node_bin" tooling/vm1-package-qualification-driver.mjs "$archive" "$archive_pin" "$retained_pin" \
+  24ea291306366917ea279891442a3ff1fc4caa76956430680dbde13e8e95a15a
+sudo -n rmdir -- "$spool"
+sudo -n test ! -e "$spool"
+sudo -n test ! -L "$spool"
+rm -- "$archive" "$work/vm1-qualification-uncertain"
 trap - EXIT
 cleanup_exact
-printf 'VM1_CONTROLLER_FULL_PROOF: reviewed fixture, fresh invocation, verified cleanup\n'
+printf 'VM1_PACKAGE_FULL_PROOF: verified fixture, read-only mount, fresh systemd invocation, cleanup\n'

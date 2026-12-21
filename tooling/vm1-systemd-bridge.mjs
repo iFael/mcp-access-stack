@@ -70,12 +70,14 @@ async function hashPinnedRegularFile(path) {
   } finally { await fd.close(); }
 }
 
-export async function connectDisposableSystemd() {
-  if (process.platform !== "linux" || process.geteuid?.() === 0 ||
+export async function connectDisposableSystemd({qualificationRoot=false}={}) {
+  const elevated=process.geteuid?.()===0;
+  if (process.platform !== "linux" || elevated!==qualificationRoot ||
       !disposableRunnerContext(process.env, await readFile("/proc/1/comm","utf8"))) return refuse();
   async function run(args, timeout) {
     try {
-      const {stdout} = await exec("/usr/bin/sudo", ["-n","--","/usr/bin/systemctl",...args], {
+      const {stdout} = await exec(elevated?"/usr/bin/systemctl":"/usr/bin/sudo",
+        elevated?args:["-n","--","/usr/bin/systemctl",...args], {
         encoding:"utf8", timeout, maxBuffer:8192, cwd:"/",
         env:{PATH:"/usr/bin:/bin",LANG:"C",LC_ALL:"C"},
       });
@@ -95,4 +97,3 @@ export async function connectDisposableSystemd() {
     async stopAndWait() { await run(["stop","--",FIXTURE_UNIT],12000); },
   });
 }
-
