@@ -16,20 +16,32 @@ test("only the protected signing job can write an attestation, after a default-o
   const lane = await workflow();
   assert.deepEqual(lane.on, { push: { branches: ["main"] } });
   assert.deepEqual(lane.permissions, {});
-  assert.deepEqual(Object.keys(lane.jobs), ["preflight", "bundle", "attest"]);
-  const { preflight, bundle, attest } = lane.jobs;
+  assert.deepEqual(Object.keys(lane.jobs), ["preflight", "bundle", "authorize_attestation", "attest"]);
+  const { preflight, bundle, authorize_attestation, attest } = lane.jobs;
+  assert.deepEqual(preflight.permissions, { actions: "read", contents: "read" });
   assert.equal(preflight.environment, undefined);
-  for (const pin of ["MCP_VM2_OFF_ENABLED", "MCP_VM2_OFF_REPOSITORY_ID", "MCP_VM2_OFF_ENVIRONMENT_ID",
-    "MCP_VM2_OFF_BRANCH_POLICY_ID", "MCP_VM2_OFF_REVIEWER_ID"]) assert.match(preflight.if, new RegExp("vars." + pin, "u"));
+  for (const pin of ["MCP_VM2_OFF_ENABLED", "MCP_VM2_OFF_REPOSITORY_ID"]) {
+    assert.match(preflight.if, new RegExp("vars[.]" + pin, "u"));
+  }
+  for (const pin of ["MCP_VM2_OFF_ENVIRONMENT_ID", "MCP_VM2_OFF_BRANCH_POLICY_ID", "MCP_VM2_OFF_REVIEWER_ID"]) {
+    assert.doesNotMatch(preflight.if, new RegExp("vars[.]" + pin, "u"));
+    assert.match(authorize_attestation.if, new RegExp("vars[.]" + pin, "u"));
+  }
+  assert.equal(preflight.outputs.environment_name, undefined);
+  assert.equal(preflight.steps.at(-1).id, "ci");
+  assert.deepEqual(bundle.needs, "preflight");
   assert.deepEqual(bundle.permissions, { contents: "read" });
   assert.equal(bundle.environment, undefined);
-  assert.deepEqual(attest.environment, { name: "${{ needs.preflight.outputs.environment_name }}" });
-  assert.equal(attest.if, "needs.preflight.outputs.environment_name == 'vm2-off-attestation'");
-  assert.equal(preflight.outputs.environment_name, "${{ steps.authorize_reference.outputs.name }}");
-  assert.equal(preflight.steps.at(-1).id, "authorize_reference");
-  assert.match(preflight.steps.at(-1).run, /name=vm2-off-attestation/u);
+  assert.deepEqual(authorize_attestation.needs, ["preflight", "bundle"]);
+  assert.deepEqual(authorize_attestation.permissions, { actions: "read", contents: "read" });
+  assert.equal(authorize_attestation.environment, undefined);
+  assert.deepEqual(attest.environment, { name: "${{ needs.authorize_attestation.outputs.environment_name }}" });
+  assert.equal(attest.if, "needs.authorize_attestation.outputs.environment_name == 'vm2-off-attestation'");
+  assert.equal(authorize_attestation.outputs.environment_name, "${{ steps.authorize_reference.outputs.name }}");
+  assert.equal(authorize_attestation.steps.at(-1).id, "authorize_reference");
+  assert.match(authorize_attestation.steps.at(-1).run, /name=vm2-off-attestation/u);
   assert.deepEqual(attest.permissions, { actions: "read", contents: "read", "id-token": "write", attestations: "write" });
-  assert.deepEqual(attest.needs, ["preflight", "bundle"]);
+  assert.deepEqual(attest.needs, ["preflight", "bundle", "authorize_attestation"]);
   const optional = "${{ vars.MCP_VM2_CI_BINDING_ENABLED == 'true' }}";
   assert.deepEqual(attest.steps.filter(step => step.uses && step.if !== optional).map(step => step.uses.split("@")[0]),
     ["actions/download-artifact", "actions/attest", "actions/upload-artifact"]);
@@ -139,10 +151,10 @@ function checkGate(step, replace = {}) {
   });
 }
 
-test("first gate and post-review gate reject unconfigured or substituted environments and refs", async () => {
+test("signing gates reject unconfigured or substituted environments and refs", async () => {
   const { jobs } = await workflow();
-  assert.equal(jobs.preflight.steps[0].run, jobs.attest.steps[0].run);
-  const step = jobs.preflight.steps[0];
+  assert.equal(jobs.authorize_attestation.steps[0].run, jobs.attest.steps[0].run);
+  const step = jobs.authorize_attestation.steps[0];
   const pass = checkGate(step);
   assert.equal(pass.status, 0, pass.stderr);
   for (const change of [
