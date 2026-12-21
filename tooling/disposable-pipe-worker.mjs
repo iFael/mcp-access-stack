@@ -5,7 +5,7 @@ import {createFixedInboxHandoff} from "./fixed-inbox-handoff.mjs";
 import {runQualificationPipe} from "./qualification-pipe.mjs";
 import {connectStaticInboxFixture,FIXED_INBOX} from "./static-inbox-systemd.mjs";
 
-const branch="validation/vm1-qualification-pipe";
+const branch="validation/vm1-pointer-recovery";
 const lock="/run/mcp-vm1-controller-ci.lock";
 const unitSha256="3597be0000c0678300709b33254af8b9f85644432e62e260b2717bc4d7b10e61";
 const workerSha256="24ea291306366917ea279891442a3ff1fc4caa76956430680dbde13e8e95a15a";

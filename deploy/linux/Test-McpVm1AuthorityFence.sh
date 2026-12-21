@@ -2,6 +2,7 @@
 # Run only from the pr-linux-runtime job on a disposable GitHub-hosted Linux VM.
 set -euo pipefail
 umask 077
+[[ "${GITHUB_HEAD_REF:-}" == validation/vm1-pointer-recovery ]]
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
    "${GITHUB_EVENT_NAME:-}" == pull_request && "${RUNNER_OS:-}" == Linux && "$(id -u)" -ne 0 &&
    "${GITHUB_REPOSITORY:-}" == iFael/mcp-access-stack && "${GITHUB_BASE_REF:-}" == main ]]
@@ -358,7 +359,7 @@ expect_property MainPID 0
 test ! -e "$work/vm1-controller.lock"
 test ! -L "$work/vm1-controller.lock"
 # Integrated transport only on the separate validation branch, after stock and controller proofs.
-[[ "${GITHUB_HEAD_REF:-}" == validation/vm1-qualification-pipe ]]
+[[ "${GITHUB_HEAD_REF:-}" == validation/vm1-pointer-recovery ]]
 "$node_bin" tooling/vm1-package-fixture-builder.mjs "$work" "$EXPECTED_HEAD_SHA"
 archive="$work/vm1-qualification-fixture.tar.gz"
 archive_pin="$(sha256sum "$archive" | cut -d ' ' -f1)"
@@ -374,6 +375,13 @@ sudo -n /usr/bin/env -i "PATH=/usr/bin:/bin" "LANG=C" "LC_ALL=C" \
   /usr/bin/python3 -B -E -s tooling/disposable-pipe-runner.py "$node_bin" "$archive" "$archive_pin"
 sudo -n test ! -e "$inbox/candidate"
 sudo -n test ! -L "$inbox/candidate"
+sudo -n /usr/bin/env -i "PATH=/usr/bin:/bin" "LANG=C" "LC_ALL=C" \
+  "GITHUB_ACTIONS=true" "RUNNER_ENVIRONMENT=github-hosted" "RUNNER_OS=Linux" \
+  "GITHUB_EVENT_NAME=pull_request" "GITHUB_REPOSITORY=iFael/mcp-access-stack" "GITHUB_BASE_REF=main" \
+  "GITHUB_HEAD_REF=$GITHUB_HEAD_REF" "EXPECTED_HEAD_SHA=$EXPECTED_HEAD_SHA" \
+  /usr/bin/python3 -B -E -s tooling/disposable-recovery-runner.py "$node_bin" "$work" "$archive_pin"
+sudo -n test ! -e "$work/pointer-recovery"
+sudo -n test ! -L "$work/pointer-recovery"
 rm -- "$archive" "$work/vm1-qualification-uncertain"
 trap - EXIT
 cleanup_exact
