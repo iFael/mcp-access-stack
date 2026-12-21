@@ -70,5 +70,5 @@ try{
   try{await dir.sync();}finally{await dir.close();}
 }catch(e) {
   const fence=e?.stageCode;
-  process.exitCode=phase===62 && [62,63,64,65,71].includes(fence) ? fence : phase;
+  process.exitCode=phase===62 && ([62,63,64,65].includes(fence) || (Number.isInteger(fence) && fence>=71 && fence<=79)) ? fence : phase;
 }

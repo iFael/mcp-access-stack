@@ -10,9 +10,21 @@ export function checkStageFence(facts){
   const at=target=>entries.filter(row=>row[4]===target);
   const run=at("/run");
   // An exact, fresh read-only tmpfs must hide the whole host /run.
-  if(run.length!==1 || run[0][3]!=="/" || !flags(run[0]).includes("ro") ||
-     run[0][run[0].indexOf("-",6)+1]!=="tmpfs") refuse(71);
-  if(entries.some(row=>row[4]?.startsWith("/run/")&&!privateRunMounts.has(row[4]))) refuse(71);
+  if(run.length!==1) refuse(71);
+  if(run[0][3]!=="/") refuse(72);
+  if(!flags(run[0]).includes("ro")) refuse(73);
+  if(run[0][run[0].indexOf("-",6)+1]!=="tmpfs") refuse(74);
+  const unexpected=entries.find(row=>row[4]?.startsWith("/run/")&&!privateRunMounts.has(row[4]));
+  if(unexpected){
+    // Only fixed exit codes cross the CI boundary; no mount paths or options.
+    switch(unexpected[4].split("/")[2]){
+      case "systemd": refuse(76); break;
+      case "private": refuse(77); break;
+      case "credentials": refuse(78); break;
+      case "mcp-vm1-sealed-input": refuse(79); break;
+      default: refuse(75);
+    }
+  }
   const output=at(OUTPUT);
   if(at("/").length!==1 || !flags(at("/")[0]).includes("ro")) refuse(63);
   if(output.length!==1 || !flags(output[0]).includes("rw")) refuse(64);
