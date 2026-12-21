@@ -63,6 +63,84 @@ namespace_category() {
     printf '%s\n' 'unavailable undisclosed unknown'
   fi
 }
+render_namespace_probe() {
+  local profile="$1" source="$2"
+  case "$profile" in baseline|no-run-overlay|no-input-binds|no-runtime-directory) ;; *) return 1 ;; esac
+  awk -v profile="$profile" '
+    /^ExecStart=/ { print "ExecStart=/usr/bin/true"; starts++; next }
+    /^RuntimeDirectory=/ {
+      if (profile != "no-runtime-directory") print "RuntimeDirectory=mcp-vm1-stage-mount-probe"
+      dirs++; next
+    }
+    /^BindReadOnlyPaths=/ {
+      if (profile == "no-input-binds") next
+      sub(/:\/run\/mcp-vm1-sealed-input\//, ":/run/mcp-vm1-stage-mount-probe-input/")
+    }
+    /^Exec/ { unsupported++ }
+    /^TemporaryFileSystem=\/run:ro / && profile == "no-run-overlay" {
+      sub(/=\/run:ro /, "=")
+    }
+    { print }
+    END { if (starts != 1 || dirs != 1 || unsupported) exit 1 }
+  ' "$source"
+}
+
+namespace_probe() (
+  local profile="$1" probe=mcp-v3-oracle-stage-mount-probe.service
+  local target="/run/systemd/system/$probe" source="$work/$probe"
+  local probe_state=/run/mcp-vm1-stage-mount-probe probe_input=/run/mcp-vm1-stage-mount-probe-input
+  local name result status=unknown cleaned=no rc
+  for name in "$target" "$target.d" "$probe_state" /run/private/mcp-vm1-stage-mount-probe "$probe_input" "$source"; do
+    check_absent "$name" || exit 1
+  done
+  [[ "$(sudo -n systemctl show -p LoadState --value -- "$probe")" == not-found ]] || exit 1
+  remove_probe_input() {
+    if check_absent "$probe_input"; then return 0; fi
+    sudo -n test -d "$probe_input" && sudo -n test ! -L "$probe_input" || return 1
+    sudo -n rm -f -- "$probe_input/plan.json" "$probe_input/archive.tar.gz" || return 1
+    sudo -n rmdir -- "$probe_input" && check_absent "$probe_input"
+  }
+  finish_probe() {
+    rc=$?
+    trap - EXIT
+    if [[ "$cleaned" == yes ]]; then exit "$rc"; fi
+    if ! check_absent "$target"; then
+      sudo -n systemctl stop -- "$probe" >/dev/null 2>&1 || rc=1
+      sudo -n systemctl reset-failed -- "$probe" >/dev/null 2>&1 || true
+      sudo -n rm -f -- "$target" || rc=1
+      sudo -n systemctl daemon-reload || rc=1
+    fi
+    remove_probe_input || rc=1
+    rm -f -- "$source" || rc=1
+    exit "$rc"
+  }
+  trap finish_probe EXIT
+  # The temporary unit executes only a fixed inert binary, never any package code.
+  render_namespace_probe "$profile" "$uf" > "$source" || exit 1
+  sudo -n /usr/bin/systemd-analyze verify "$source" >/dev/null 2>&1 || exit 1
+  sudo -n install -m 0644 -- "$source" "$target" || exit 1
+  sudo -n systemctl daemon-reload || exit 1
+  [[ "$(sudo -n systemctl show -p FragmentPath --value -- "$probe")" == "$target" &&
+     -z "$(sudo -n systemctl show -p DropInPaths --value -- "$probe")" ]] || exit 1
+  if sudo -n systemctl start -- "$probe" >/dev/null 2>&1; then
+    result=started
+  else
+    result=failed
+  fi
+  status="$(sudo -n systemctl show -p ExecMainStatus --value -- "$probe")" || exit 1
+  [[ "$status" =~ ^[0-9]{1,3}$ ]] || status=unknown
+  sudo -n systemctl stop -- "$probe" >/dev/null 2>&1 || exit 1
+  sudo -n systemctl reset-failed -- "$probe" >/dev/null 2>&1 || true
+  sudo -n rm -- "$target" || exit 1
+  sudo -n systemctl daemon-reload || exit 1
+  remove_probe_input || exit 1
+  rm -- "$source" || exit 1
+  check_absent "$probe_state" && check_absent /run/private/mcp-vm1-stage-mount-probe || exit 1
+  [[ "$(sudo -n systemctl show -p LoadState --value -- "$probe")" == not-found ]] || exit 1
+  cleaned=yes
+  printf 'VM1_STAGE_CI_MOUNT_PROBE profile=%s result=%s status=%s cleanup=ok\n' "$profile" "$result" "$status"
+)
+
 for x in "$uf" "$uf.d" "$state" "$lib" "$w1" "$w2" "$inbox/plan.json" "$inbox/archive.tar.gz"; do
   check_absent "$x"
 done
@@ -111,6 +189,21 @@ if ! sudo -n systemctl start -- "$unit"; then
     fi
     read -r phase scope reason <<< "$diagnostic"
     printf 'VM1_STAGE_CI_NAMESPACE phase=%s scope=%s reason=%s\n' "$phase" "$scope" "$reason"
+    if [[ "$phase" != mount || "$scope" == ambiguous || "$scope" == undisclosed ]]; then
+      if baseline="$(namespace_probe baseline)"; then
+        printf '%s\n' "$baseline"
+        if [[ "$baseline" == 'VM1_STAGE_CI_MOUNT_PROBE profile=baseline result=failed status=226 cleanup=ok' ]]; then
+          for profile in no-run-overlay no-input-binds no-runtime-directory; do
+            if ! namespace_probe "$profile"; then
+              printf 'VM1_STAGE_CI_MOUNT_PROBE profile=%s result=inconclusive status=unknown cleanup=unverified\n' "$profile"
+              break
+            fi
+          done
+        fi
+      else
+        printf '%s\n' 'VM1_STAGE_CI_MOUNT_PROBE profile=baseline result=inconclusive status=unknown cleanup=unverified'
+      fi
+    fi
   fi
   exit 1
 fi
