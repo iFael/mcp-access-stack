@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
+import { test } from "@jest/globals";
 import type { BrowserContext, Page } from "playwright";
 import { observeBrowserOnlyNativeGroup } from "../../drivers/direct/browser-only-native-group.js";
 import { compileBrowserOnlyNativeAllows, type BrowserOnlyNativeAllowRule } from "../../services/vm2-native-site-policy.js";
@@ -25,10 +26,11 @@ test("commits two exact native members in one group and removes only the first m
     let closed = false;
     const entry = { id, windowId: 1, groupId: -1 };
     rowById.set(id, entry);
-    return Object.assign(new EventEmitter(), {
+    const pageEvents = new EventEmitter();
+    return Object.assign(pageEvents, {
       context: () => context, url: () => url, isClosed: () => closed,
       async goto(target: string) { url = target; }, async exposeBinding() {},
-      async close() { closed = true; rowById.delete(id); this.emit("close"); },
+      async close() { closed = true; rowById.delete(id); pageEvents.emit("close"); },
       async evaluate<T>(f: (arg: unknown) => T | Promise<T>, arg?: unknown) {
         const chrome = {
           runtime: { id: extensionOrigin.slice("chrome-extension://".length) },

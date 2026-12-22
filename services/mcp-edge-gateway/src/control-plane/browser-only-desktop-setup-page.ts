@@ -1,9 +1,10 @@
 import { browserOnlyDesktopSetupClient } from "./browser-only-desktop-client.js";
 import { BROWSER_ONLY_DESKTOP_SETUP_PATH } from "./browser-only-desktop-route.js";
 import { readBrowserOnlyEnrollmentRoutePolicy, type BrowserOnlyEnrollmentRouteEnv } from "./browser-only-enrollment-route.js";
+import type { BrowserOnlyEnrollmentSlotPolicy } from "./runtime.js";
 
 type DesktopEnvironment = BrowserOnlyEnrollmentRouteEnv & { MCP_BROWSER_ONLY_WATCH_ENABLED?: string };
-export function readBrowserOnlyDesktopSetupSlot(env: DesktopEnvironment) {
+export function readBrowserOnlyDesktopSetupSlot(env: DesktopEnvironment): BrowserOnlyEnrollmentSlotPolicy | null {
   if (env.MCP_BROWSER_ONLY_DESKTOP_CONTROL_ENABLED !== "true" ||
       env.MCP_BROWSER_ONLY_WATCH_ENABLED !== "true" || env.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED !== "true") return null;
   const enrollment = readBrowserOnlyEnrollmentRoutePolicy(env);

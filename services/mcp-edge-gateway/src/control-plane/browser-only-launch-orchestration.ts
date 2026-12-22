@@ -89,7 +89,9 @@ export function matchesVm2HostOff(expected: Vm2LaunchBinding, policyRevision: nu
 
 /** Only a distinct deployment service binding can sign. No URL/token from
  * the owner request, no public fallback, and no presumption of authority. */
-export async function signVm2LaunchThroughBinding(binding: Pick<Fetcher, "fetch"> | undefined,
+export async function signVm2LaunchThroughBinding(binding: {
+  fetch(input: string, init: RequestInit): Promise<Response>;
+} | undefined,
   token: string | undefined, prepared: Vm2ReservedLaunch, signal: AbortSignal): Promise<string | null> {
   if (!binding || typeof token !== "string" || token.length < 43 || token.length > 128 ||
       !/^[A-Za-z0-9_-]+$/u.test(token) || signal.aborted) return null;
