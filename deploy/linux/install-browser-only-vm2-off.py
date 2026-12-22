@@ -545,28 +545,106 @@ def install_with_maintenance(root, archive, identity, qualify, group, *, require
                                 require_legacy_writer=require_legacy_writer)
 
 
-def install(location):
-    ensure(sys.platform == "linux" and os.geteuid() == 0, "VM2_OFF_PRIVILEGED_BOOTSTRAP_REQUIRED")
+ONCE_PENDING = HOST_POLICY.with_name("off-install-once.pending.json")
+ONCE_GRANT = HOST_POLICY.with_name("off-install-once.v1.json")
+ONCE_JOURNAL = ROOT / "off-install-journal"
+ONCE_ID = re.compile(r"[1-9][0-9]{0,19}")
+ONCE_CANDIDATE = re.compile(r"candidate-[a-z0-9][a-z0-9-]{0,62}")
+ONCE_BIND = {"machineId", "uid", "gid", "slotId", "ownerScope", "repositoryId", "sourceCommit"}
+ONCE_KEYS = ONCE_BIND | {"schemaVersion", "candidate", "expectedCurrent", "archiveLength",
+                        "archiveSha256", "manifestSha256", "bundleSha256", "runId", "runAttempt",
+                        "artifactId", "issuedAt", "expiresAt"}
+
+
+def check_once_grant(grant, expected, now):
+    ensure(isinstance(grant, dict) and grant.keys() == ONCE_KEYS and set(expected) == ONCE_BIND
+           and all(type(grant[k]) is type(expected[k]) and grant[k] == expected[k] for k in ONCE_BIND)
+           and type(grant["schemaVersion"]) is int and grant["schemaVersion"] == 1
+           and scalar(ONCE_CANDIDATE, grant["candidate"])
+           and type(grant["archiveLength"]) is int and 0 < grant["archiveLength"] <= MAX_COMPRESSED
+           and all(scalar(DIGEST, grant[key]) for key in ("archiveSha256", "manifestSha256", "bundleSha256"))
+           and scalar(ONCE_ID, grant["runId"]) and scalar(ONCE_ID, grant["artifactId"])
+           and type(grant["runAttempt"]) is int and grant["runAttempt"] == 1,
+           "VM2_OFF_ONCE_GRANT_INVALID")
+    start, end = grant["issuedAt"], grant["expiresAt"]
+    ensure(type(start) is int and type(end) is int and 0 < start <= now < end
+           and end - start <= 600, "VM2_OFF_ONCE_GRANT_EXPIRED")
+    previous = grant["expectedCurrent"]
+    ensure(previous is None or (type(previous) is str and previous.startswith("releases/")
+           and scalar(VERSION, previous.removeprefix("releases/"))), "VM2_OFF_ONCE_CURRENT_INVALID")
+    return grant
+
+
+def read_once_file(path):
+    info = protect_path(path, file=True)
+    ensure(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o400, "VM2_OFF_ONCE_FILE_UNTRUSTED")
+    return read_policy(path)
+
+
+def check_once_release(grant, proof, actual, current):
+    ensure(all(grant[key] == proof.get(key) for key in ("archiveLength", "archiveSha256"))
+           and all(grant[key] == actual.get(key) for key in ("manifestSha256", "bundleSha256")),
+           "VM2_OFF_ONCE_ARTIFACT_MISMATCH")
+    ensure(grant["expectedCurrent"] == current, "VM2_OFF_ONCE_CURRENT_CHANGED")
+
+
+def once_key(grant):
+    # Candidate identity, never a grant UUID, transport ID, or expiry.
+    subject = [grant[key] for key in ("machineId", "slotId", "repositoryId", "sourceCommit", "archiveSha256")]
+    return hashlib.sha256(json.dumps(subject, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def once_journal():
+    info = protect_path(ONCE_JOURNAL)
+    ensure(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o700
+           and info.st_dev == protect_path(ROOT).st_dev, "VM2_OFF_ONCE_JOURNAL_UNTRUSTED")
+    return ONCE_JOURNAL
+
+
+def once_record(path, value):
+    # All production writers hold the maintenance flock. Never replace a prior record.
+    fd, temporary = tempfile.mkstemp(prefix=".once-record-", dir=path.parent)
+    staged = Path(temporary)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o400)
+            handle.write(json.dumps(value, separators=(",", ":")).encode("ascii"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        ensure(not os.path.lexists(path), "VM2_OFF_ONCE_RECORD_ALREADY_PRESENT")
+        os.replace(staged, path)
+        flush_directory(path.parent)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def reserve_once(journal, grant, state):
+    entry = journal / once_key(grant)
+    try:
+        entry.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise Refused("VM2_OFF_ONCE_ALREADY_RESERVED") from exc
+    # Durable reservation before mutation; incomplete entries also forbid replay.
+    flush_directory(journal)
+    once_record(entry / "claim.json", {"state": state, "grant": grant})
+    return entry
+
+
+def check_writer_mode(value):
+    if "writerMode" in value:
+        ensure(value["writerMode"] == "coordinated", "VM2_OFF_BOOTSTRAP_POLICY")
+        raise Refused("VM2_OFF_COORDINATED_WRITER_REQUIRED")
+
+
+def host_context(once):
+    ensure(sys.platform == "linux" and os.geteuid() == 0 and (not once or os.getegid() == 0),
+           "VM2_OFF_PRIVILEGED_BOOTSTRAP_REQUIRED")
     ensure(os.uname().machine == "x86_64", "VM2_OFF_PLATFORM")
     policy = read_policy(HOST_POLICY)
-
-    def check_writer_mode(value):
-        if "writerMode" in value:
-            ensure(value["writerMode"] == "coordinated", "VM2_OFF_BOOTSTRAP_POLICY")
-            raise Refused("VM2_OFF_COORDINATED_WRITER_REQUIRED")
-
     check_writer_mode(policy)
-
-    def require_legacy_writer():
-        # Configuration writers must take this same maintenance lock, and
-        # every pointer writer must honor the configured mode. The CLI never
-        # infers private authority from a path or from caller-supplied flags.
-        current_policy = read_policy(HOST_POLICY)
-        check_writer_mode(current_policy)
-        ensure(current_policy == policy, "VM2_OFF_BOOTSTRAP_POLICY_CHANGED")
-
     ensure(set(policy) == {"schemaVersion", "enabled", "machineId", "uid", "gid", "nodeSha256", "verifierSha256"} and
-           type(policy["schemaVersion"]) is int and policy["schemaVersion"] == 1 and policy["enabled"] is True and
+           type(policy["schemaVersion"]) is int and policy["schemaVersion"] == 1 and
+           (policy["enabled"] is False if once else policy["enabled"] is True) and
            scalar(re.compile(r"[0-9a-f]{32}"), policy["machineId"]) and
            scalar(DIGEST, policy["nodeSha256"]) and scalar(DIGEST, policy["verifierSha256"]),
            "VM2_OFF_BOOTSTRAP_POLICY")
@@ -581,8 +659,151 @@ def install(location):
     owner = slot.get("ownerScope")
     ensure(slot.get("slotId") == "auxiliary" and slot.get("uid") == account.pw_uid and
            scalar(re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}"), owner), "VM2_OFF_SLOT_POLICY")
-    source = read_policy(ARTIFACT_POLICY).get("sourceCommit")
-    ensure(scalar(SHA, source), "VM2_OFF_SOURCE_POLICY")
+    artifact = read_policy(ARTIFACT_POLICY)
+    ensure(scalar(SHA, artifact.get("sourceCommit")), "VM2_OFF_SOURCE_POLICY")
+    if once:
+        ensure(set(artifact) == {"repositoryId", "sourceCommit"} and scalar(ONCE_ID, artifact["repositoryId"]),
+               "VM2_OFF_ONCE_REPOSITORY")
+    return policy, slot, artifact, account
+
+
+def once_binding(policy, slot, artifact):
+    return {**{k: policy[k] for k in ("machineId", "uid", "gid")},
+            **{k: slot[k] for k in ("slotId", "ownerScope")}, **artifact}
+
+
+def grant_digest(grant):
+    # The transport key binds the WHOLE grant, not just the anti-replay candidate identity.
+    canonical = json.dumps(grant, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def once_admin_state(key, exact, expected, journal):
+    # Called only under the maintenance flock. No grant values or paths enter the response.
+    try:
+        entry = journal / key
+        if os.path.lexists(entry):
+            info = protect_path(entry)
+            ensure(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o700, "VM2_OFF_ONCE_RECEIPT_INVALID")
+            claim = read_once_file(entry / "claim.json")
+            ensure(isinstance(claim, dict) and set(claim) == {"state", "grant"}
+                   and claim["state"] in ("revoked", "claimed"), "VM2_OFF_ONCE_RECEIPT_INVALID")
+            grant = claim["grant"]
+            # Historical receipts remain recognizable after the verified source pin advances.
+            historical = {**expected, "sourceCommit": grant["sourceCommit"]}
+            ensure(scalar(SHA, historical["sourceCommit"]), "VM2_OFF_ONCE_RECEIPT_INVALID")
+            check_once_grant(grant, historical, grant["issuedAt"])
+            ensure(once_key(grant) == key and grant_digest(grant) == exact, "VM2_OFF_ONCE_RECEIPT_INVALID")
+            if claim["state"] == "revoked":
+                return "revoked"
+            identity = {"schemaVersion": 1, "sourceCommit": grant["sourceCommit"],
+                        "archiveLength": grant["archiveLength"], "archiveSha256": grant["archiveSha256"]}
+            target = "releases/release-" + grant["sourceCommit"] + "-" + grant["archiveSha256"]
+            current = read_current(ROOT)
+            settled = os.path.lexists(entry / "settled.json")
+            if settled:
+                ensure(read_once_file(entry / "settled.json") == identity, "VM2_OFF_ONCE_RECEIPT_INVALID")
+                if current != target:
+                    return "settled_not_current"
+            if current == target:
+                ensure(read_policy(ROOT / target / RECORD) == identity, "VM2_OFF_ONCE_RECEIPT_INVALID")
+                return "installed_off" if settled else "current_matches_claim"
+            # A claim never authorizes retries, even if no release pointer has appeared.
+            return "claimed" if current == grant["expectedCurrent"] else "reconciliation_required"
+
+        matches = {}
+        for name, path in (("published", ONCE_GRANT), ("pending", ONCE_PENDING)):
+            if not os.path.lexists(path):
+                continue
+            grant = read_once_file(path)
+            # A pinned source may advance between issuance and revocation. The
+            # old grant is recognizable, but never eligible for installation.
+            ensure(scalar(SHA, grant.get("sourceCommit")), "VM2_OFF_ONCE_GRANT_INVALID")
+            check_once_grant(grant, {**expected, "sourceCommit": grant["sourceCommit"]}, grant["issuedAt"])
+            if once_key(grant) == key:
+                ensure(grant_digest(grant) == exact, "VM2_OFF_ONCE_GRANT_CONFLICT")
+                matches[name] = grant
+        for name, active in (("published", "published_unclaimed"), ("pending", "pending_unpublished")):
+            if name in matches:
+                now = int(time.time())
+                ensure(now >= matches[name]["issuedAt"], "VM2_OFF_ONCE_CLOCK_UNKNOWN")
+                grant = matches[name]
+                if grant["sourceCommit"] != expected["sourceCommit"] or grant["expectedCurrent"] != read_current(ROOT):
+                    return name + "_binding_changed"
+                return name + "_expired" if now >= grant["expiresAt"] else active
+        return "not_reserved"
+    except (Refused, OSError, KeyError, TypeError, ValueError):
+        return "reconciliation_required"
+
+
+def once_admin(operation, key, exact):
+    ensure(scalar(DIGEST, key) and scalar(DIGEST, exact), "VM2_OFF_ONCE_RECEIPT_INVALID")
+    original = host_context(True)
+    policy, slot, artifact, account = original
+    with maintenance_lock(ROOT, account.pw_gid):
+        ensure(host_context(True) == original, "VM2_OFF_ONCE_CONTEXT_CHANGED")
+        prove_unit_inactive()
+        journal = once_journal()
+        expected = once_binding(policy, slot, artifact)
+        if operation == "publish":
+            state = once_admin_state(key, exact, expected, journal)
+            # Root's pending grant must already bind independently verified GitHub
+            # run/attempt/artifact evidence; this API does not query GitHub or grant IAM.
+            if state in ("published_unclaimed", "published_expired", "revoked", "claimed",
+                         "current_matches_claim", "installed_off", "settled_not_current"):
+                return state
+            ensure(state != "pending_expired", "VM2_OFF_ONCE_GRANT_EXPIRED")
+            ensure(state == "pending_unpublished", "VM2_OFF_ONCE_PUBLISH_UNCONFIRMED")
+            grant = check_once_grant(read_once_file(ONCE_PENDING), expected, int(time.time()))
+            ensure(once_key(grant) == key and grant_digest(grant) == exact
+                   and read_current(ROOT) == grant["expectedCurrent"], "VM2_OFF_ONCE_CURRENT_CHANGED")
+            ensure(not os.path.lexists(ONCE_GRANT) and not os.path.lexists(journal / key),
+                   "VM2_OFF_ONCE_ALREADY_RESERVED")
+            os.replace(ONCE_PENDING, ONCE_GRANT)
+            flush_directory(ONCE_GRANT.parent)
+            return "published_unclaimed"
+
+        ensure(operation == "revoke", "VM2_OFF_ONCE_RECEIPT_INVALID")
+        # Pending is not the authority to act. A conflicting pending file must
+        # neither keep the EXACT active grant armed nor be silently removed.
+        active = read_once_file(ONCE_GRANT) if os.path.lexists(ONCE_GRANT) else None
+        matches = active is not None and once_key(active) == key and grant_digest(active) == exact
+        if matches and not os.path.lexists(journal / key):
+            ensure(scalar(SHA, active.get("sourceCommit")), "VM2_OFF_ONCE_GRANT_INVALID")
+            check_once_grant(active, {**expected, "sourceCommit": active["sourceCommit"]}, active["issuedAt"])
+            reserve_once(journal, active, "revoked")
+            state = "revoked"
+        else:
+            # For an earlier terminal action, inspect the immutable reservation.
+            # Maintenance contention means BUSY, never cancellation of an effect.
+            state = once_admin_state(key, exact, expected, journal)
+        ensure(state in ("revoked", "installed_off", "settled_not_current"), "VM2_OFF_ONCE_REVOKE_UNCONFIRMED")
+        if matches:
+            ONCE_GRANT.unlink()
+            flush_directory(ONCE_GRANT.parent)
+        return state
+
+
+def inspect_once(key, exact):
+    ensure(scalar(DIGEST, key) and scalar(DIGEST, exact), "VM2_OFF_ONCE_RECEIPT_INVALID")
+    original = host_context(True)
+    with maintenance_lock(ROOT, original[3].pw_gid):
+        ensure(host_context(True) == original, "VM2_OFF_ONCE_CONTEXT_CHANGED")
+        prove_unit_inactive()
+        return {"state": once_admin_state(key, exact, once_binding(*original[:3]), once_journal())}
+
+
+def install(location=None, *, once=False):
+    original = host_context(once)
+    policy, slot, artifact, account = original
+    owner, source = slot["ownerScope"], artifact["sourceCommit"]
+
+    def require_legacy_writer():
+        # The legacy entry continues to share its final lock with configuration writers.
+        current_policy = read_policy(HOST_POLICY)
+        check_writer_mode(current_policy)
+        ensure(current_policy == policy, "VM2_OFF_BOOTSTRAP_POLICY_CHANGED")
+
     for tool, expected, maximum in [(NODE, policy["nodeSha256"], 192 * 1024 * 1024),
                                     (VERIFIER, policy["verifierSha256"], 512 * 1024)]:
         protect_path(tool, file=True)
@@ -593,34 +814,91 @@ def install(location):
            stat.S_IMODE(protect_path(ROOT / "quarantine").st_mode) == 0o700 and
            (ROOT / "quarantine").stat().st_dev == root_dev, "VM2_OFF_ROOT_LAYOUT")
     archive_name = "mcp-vm2-browser-only-off-" + source + ".tar.gz"
-    with tempfile.TemporaryDirectory(prefix="off-", dir=ROOT / "quarantine") as temp:
-        copied = Path(temp)
-        quarantine_input(location, copied, archive_name)
-        proof = parse_json(bounded_child([NODE, VERIFIER, "verify", copied], 30))
-        ensure(proof.get("status") == "verified-off-artifact-only" and proof.get("schemaVersion") == 1 and
-               proof.get("kind") == "mcp-vm2-browser-only-off" and proof.get("target") == "auxiliary" and
-               proof.get("runtime") == "browser-only-node-linux-x64" and proof.get("activation") == "off" and
-               proof.get("sourceCommit") == source and proof.get("archiveName") == archive_name,
-               "VM2_OFF_ATTESTATION_REQUIRED")
-        def qualify(path):
-            # No sudo, session creation or service action. The existing UID's
-            # manager/snapd/pin/state must already allow the genuine OFF check.
-            try:
-                return bounded_child([NODE, path / ENTRY, "--check-installed-slot-off"], 10, owner,
-                                     account.pw_uid, account.pw_gid) == b"VM2_BROWSER_ONLY_VERIFIED_OFF\n"
-            except (OSError, Refused, subprocess.SubprocessError):
-                return False
-        return install_with_maintenance(ROOT, copied / archive_name,
-                                        (source, proof.get("archiveLength"), proof.get("archiveSha256")),
-                                        qualify, account.pw_gid,
-                                        require_legacy_writer=require_legacy_writer)
+    def install_signed(input_path, grant=None):
+        with tempfile.TemporaryDirectory(prefix="off-", dir=ROOT / "quarantine") as temp:
+            copied = Path(temp)
+            quarantine_input(input_path, copied, archive_name)
+            proof = parse_json(bounded_child([NODE, VERIFIER, "verify", copied], 30))
+            ensure(proof.get("status") == "verified-off-artifact-only" and proof.get("schemaVersion") == 1 and
+                   proof.get("kind") == "mcp-vm2-browser-only-off" and proof.get("target") == "auxiliary" and
+                   proof.get("runtime") == "browser-only-node-linux-x64" and proof.get("activation") == "off" and
+                   proof.get("sourceCommit") == source and proof.get("archiveName") == archive_name,
+                   "VM2_OFF_ATTESTATION_REQUIRED")
+            def qualify(path):
+                # No sudo, session creation or service action. The existing UID's
+                # manager/snapd/pin/state must already allow the genuine OFF check.
+                try:
+                    return bounded_child([NODE, path / ENTRY, "--check-installed-slot-off"], 10, owner,
+                                         account.pw_uid, account.pw_gid) == b"VM2_BROWSER_ONLY_VERIFIED_OFF\n"
+                except (OSError, Refused, subprocess.SubprocessError):
+                    return False
+
+            identity = (source, proof.get("archiveLength"), proof.get("archiveSha256"))
+            if grant is None:
+                return install_with_maintenance(ROOT, copied / archive_name, identity, qualify, account.pw_gid,
+                                                require_legacy_writer=require_legacy_writer)
+
+            def require_once_writer():
+                ensure(host_context(True) == original and read_once_file(ONCE_GRANT) == grant,
+                       "VM2_OFF_ONCE_CONTEXT_CHANGED")
+                check_once_grant(grant, once_binding(policy, slot, artifact), int(time.time()))
+                ensure(read_current(ROOT) == grant["expectedCurrent"], "VM2_OFF_ONCE_CURRENT_CHANGED")
+
+            hashes = {}
+            for key, name in (("manifestSha256", MANIFEST), ("bundleSha256", BUNDLE)):
+                with fixed_file(copied / name) as handle:
+                    hashes[key] = copy_hash(handle, 256 * 1024)[1]
+            check_once_release(grant, proof, hashes, read_current(ROOT))
+            require_once_writer()
+            prove_unit_inactive()
+            entry = reserve_once(once_journal(), grant, "claimed")
+
+            def guarded_qualify(path):
+                verdict = qualify(path)
+                prove_unit_inactive()
+                return verdict
+
+            result = stage_and_switch(ROOT, copied / archive_name, identity, guarded_qualify,
+                                      require_legacy_writer=require_once_writer)
+            once_record(entry / "settled.json", {"schemaVersion": 1, "sourceCommit": identity[0],
+                        "archiveLength": identity[1], "archiveSha256": identity[2]})
+            ONCE_GRANT.unlink()
+            flush_directory(ONCE_GRANT.parent)
+            return result
+
+    if not once:
+        return install_signed(location)
+    with maintenance_lock(ROOT, account.pw_gid):
+        ensure(host_context(True) == original, "VM2_OFF_ONCE_CONTEXT_CHANGED")
+        prove_unit_inactive()
+        current = read_current(ROOT)
+        grant = check_once_grant(read_once_file(ONCE_GRANT), once_binding(policy, slot, artifact), int(time.time()))
+        ensure(current == grant["expectedCurrent"], "VM2_OFF_ONCE_CURRENT_CHANGED")
+        ensure(current != "releases/release-" + source + "-" + grant["archiveSha256"],
+               "VM2_OFF_ONCE_CURRENT_ALREADY_INSTALLED")
+        journal = once_journal()
+        ensure(not os.path.lexists(journal / once_key(grant)), "VM2_OFF_ONCE_ALREADY_RESERVED")
+        candidate = ROOT / "quarantine" / grant["candidate"]
+        meta = protect_path(candidate)
+        ensure(meta.st_gid == 0 and stat.S_IMODE(meta.st_mode) == 0o700 and meta.st_dev == root_dev,
+               "VM2_OFF_ONCE_CANDIDATE_UNTRUSTED")
+        return install_signed(str(candidate), grant)
 
 
 if __name__ == "__main__":
     try:
-        ensure(len(sys.argv) == 3 and sys.argv[1] == "--install-verified-off", "VM2_OFF_EXPLICIT_INSTALL_REQUIRED")
-        print("VM2_RELEASE_INSTALLED_OFF:" + install(sys.argv[2]))
-    except (Refused, OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+        args = sys.argv[1:]
+        if args == ["--install-verified-off-once"]:
+            print("VM2_RELEASE_INSTALLED_OFF:" + install(once=True))
+        elif len(args) == 3 and args[0] in ("--publish-off-once-grant", "--revoke-off-once-grant"):
+            operation = "publish" if args[0] == "--publish-off-once-grant" else "revoke"
+            print(json.dumps({"state": once_admin(operation, *args[1:])}, separators=(",", ":")))
+        elif len(args) == 3 and args[0] == "--inspect-off-once":
+            print(json.dumps(inspect_once(*args[1:]), separators=(",", ":")))
+        else:
+            ensure(len(args) == 2 and args[0] == "--install-verified-off", "VM2_OFF_EXPLICIT_INSTALL_REQUIRED")
+            print("VM2_RELEASE_INSTALLED_OFF:" + install(args[1]))
+    except (Refused, OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         code = str(error) if isinstance(error, Refused) else "VM2_OFF_INSTALL_UNVERIFIED"
         print(code, file=sys.stderr)
         sys.exit(1)
