@@ -12,6 +12,20 @@ on:
         description: Exact approved main SHA for a read-only inventory
         required: true
         type: string
+      read_kind:
+        description: Read inventory (legacy default) or VM2 metadata commitments
+        type: choice
+        options: [inventory, vm2-witness]
+        default: inventory
+      witness_plan_sha:
+        description: SHA-256 of independent exact proof plan (VM2 mode only)
+        type: string
+        default: ''
+      witness_stage:
+        description: Metadata evidence stage (VM2 mode only)
+        type: choice
+        options: [none, before, after]
+        default: none
 
 permissions:
   contents: read
@@ -34,6 +48,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
           OPERATION_ID: ${{ inputs.operation_id }}
+          READ_KIND: ${{ inputs.read_kind }}
+          WITNESS_PLAN_SHA: ${{ inputs.witness_plan_sha }}
+          WITNESS_STAGE: ${{ inputs.witness_stage }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "iFael/mcp-access-stack" ]]
@@ -42,6 +59,14 @@ jobs:
           [[ "$EXPECTED_MAIN_SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$GITHUB_SHA" == "$EXPECTED_MAIN_SHA" ]]
           [[ "$(gh api repos/iFael/mcp-access-stack/git/ref/heads/main --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
+          if [[ "$READ_KIND" == "vm2-witness" ]]; then
+            [[ "$GITHUB_REF_PROTECTED" == "true" ]]
+            [[ "$OPERATION_ID" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]]
+            [[ "$WITNESS_PLAN_SHA" =~ ^[a-f0-9]{64}$ ]]
+            [[ "$WITNESS_STAGE" == "before" || "$WITNESS_STAGE" == "after" ]]
+          else
+            [[ "$READ_KIND" == "inventory" && -z "$WITNESS_PLAN_SHA" && "$WITNESS_STAGE" == "none" ]]
+          fi
 
   inventory:
     needs: preflight
@@ -51,6 +76,8 @@ jobs:
     environment: cloudflare-observability
     permissions:
       contents: read
+    outputs:
+      vm2_witness: ${{ steps.vm2_witness.outputs.payload }}
     steps:
       - name: Checkout exact SHA without persisted credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -75,6 +102,7 @@ jobs:
           [[ "$(gh api repos/iFael/mcp-access-stack/git/ref/heads/main --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
 
       - name: Inventory up to 100 immutable Worker versions with GET only
+        if: ${{ inputs.read_kind == 'inventory' }}
         shell: bash
         env:
           CF_PROVENANCE_READ_TOKEN: ${{ secrets.CF_PROVENANCE_READ_TOKEN }}
@@ -82,3 +110,72 @@ jobs:
         run: |
           set -euo pipefail
           node tooling/release/list-cloudflare-worker-versions.mjs
+
+      - name: Collect bound read-only production witness
+        id: vm2_witness
+        if: ${{ inputs.read_kind == 'vm2-witness' }}
+        shell: bash
+        env:
+          CF_PROVENANCE_READ_TOKEN: ${{ secrets.CF_PROVENANCE_READ_TOKEN }}
+          CF_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          OPERATION_ID: ${{ inputs.operation_id }}
+          WITNESS_PLAN_SHA: ${{ inputs.witness_plan_sha }}
+          WITNESS_STAGE: ${{ inputs.witness_stage }}
+        run: |
+          set -euo pipefail
+          payload="$(node tooling/release/cloudflare-vm2-prod-witness.mjs)"
+          [[ -n "$payload" && "${#payload}" -lt 8192 && "$payload" != *$'\n'* && "$payload" != *$'\r'* ]]
+          printf 'payload=%s\n' "$payload" >> "$GITHUB_OUTPUT"
+
+  vm2-witness-attestation:
+    needs: [preflight, inventory]
+    if: ${{ inputs.read_kind == 'vm2-witness' && needs.preflight.result == 'success' && needs.inventory.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    # First-party GitHub attestation only, for these JSON bytes; no Cloudflare env/token.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Verify main and prepare only public-safe witness
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          OPERATION_ID: ${{ inputs.operation_id }}
+          WITNESS_PLAN_SHA: ${{ inputs.witness_plan_sha }}
+          WITNESS_STAGE: ${{ inputs.witness_stage }}
+          VM2_WITNESS_PAYLOAD: ${{ needs.inventory.outputs.vm2_witness }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_PROTECTED" == "true" && "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_RUN_ATTEMPT" == "1" ]]
+          [[ "$GITHUB_SHA" == "$EXPECTED_MAIN_SHA" ]]
+          [[ "$(gh api repos/iFael/mcp-access-stack/git/ref/heads/main --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
+          node --input-type=module - <<'NODE'
+          import {writeFileSync} from 'node:fs';
+          const e=process.env;
+          const p=JSON.parse(e.VM2_WITNESS_PAYLOAD);
+          const exact=(j,ks)=>Object.keys(j).sort().join(',')===[...ks].sort().join(',');
+          if(!exact(p,['schema','planSha','stage','nonce','headSha','capturedAtMs','commitments']) ||
+            p.schema!=='vm2-prod-metadata-commitments/v1' || p.planSha!==e.WITNESS_PLAN_SHA ||
+            p.stage!==e.WITNESS_STAGE || p.nonce!==e.OPERATION_ID || p.headSha!==e.EXPECTED_MAIN_SHA ||
+            !Number.isSafeInteger(p.capturedAtMs) || Date.now()-p.capturedAtMs>180000 ||
+            p.capturedAtMs>Date.now()+1000 ||
+            !exact(p.commitments,['worker','deployment','version','namespace','runtime','subdomain']) ||
+            !Object.values(p.commitments).every(x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x)))
+            throw Error('WITNESS_OUTBOUND_SCOPE_INVALID');
+          writeFileSync(e.RUNNER_TEMP+'/receipt.json', JSON.stringify(p)+'\n', {mode:0o600, flag:'wx'});
+          NODE
+      - name: Attest exact witness bytes
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/receipt.json
+      - name: Upload only sanitized commitments
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vm2-prod-witness-${{ inputs.operation_id }}
+          path: ${{ runner.temp }}/receipt.json
+          if-no-files-found: error
+          retention-days: 1
