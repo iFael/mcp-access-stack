@@ -214,7 +214,41 @@ test("inventory workflow is isolated, main-pinned, read-only, and has no release
   const audit = JSON.stringify(flow);
   assert.ok(audit.includes("CF_PROVENANCE_READ_TOKEN"));
   assert.ok(audit.includes("list-cloudflare-worker-versions.mjs"));
-  for (const forbidden of ["wrangler versions upload", "wrangler deploy", "CLOUDFLARE_API_TOKEN", "actions/upload-artifact@"]) {
+  for (const forbidden of ["wrangler versions upload", "wrangler deploy", "CLOUDFLARE_API_TOKEN"]) {
     assert.ok(!audit.includes(forbidden), forbidden);
   }
+
+  // The legacy inventory still cannot upload; only the protected witness has an exception.
+  assert.deepEqual(Object.keys(flow.on), ["workflow_dispatch"]);
+  assert.deepEqual(Object.keys(flow.jobs), ["preflight", "inventory", "vm2-witness-attestation"]);
+  assert.equal(flow.env, undefined);
+  assert.equal(flow.jobs.preflight.if, "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}");
+  assert.deepEqual(flow.jobs.preflight.permissions, { contents: "read" });
+  assert.deepEqual(flow.jobs.inventory.permissions, { contents: "read" });
+  const witness = flow.jobs["vm2-witness-attestation"];
+  assert.deepEqual(witness.needs, ["preflight", "inventory"]);
+  assert.equal(witness.if, "${{ inputs.read_kind == 'vm2-witness' && needs.preflight.result == 'success' && needs.inventory.result == 'success' }}");
+  assert.deepEqual(witness.permissions, { contents: "read", "id-token": "write", attestations: "write" });
+  assert.equal(witness.environment, undefined);
+  assert.equal(witness.env, undefined);
+  assert.doesNotMatch(JSON.stringify(witness), /\b(?:secrets|CF_PROVENANCE_READ_TOKEN|CF_ACCOUNT_ID|CLOUDFLARE_ACCOUNT_ID)\b/iu);
+  assert.deepEqual(witness.steps.map(step => step.uses ?? null), [
+    null, "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6",
+    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+  ]);
+  assert.match(witness.steps[0].run, /WITNESS_OUTBOUND_SCOPE_INVALID/u);
+  assert.match(witness.steps[0].run, /writeFileSync\(e\.RUNNER_TEMP\+'\/receipt\.json'/u);
+  const receipt = "${{ runner.temp }}/receipt.json";
+  assert.deepEqual(witness.steps[1].with, { "subject-path": receipt });
+  const uploads = Object.entries(flow.jobs).flatMap(([job, config]) => config.steps
+    .filter(step => /^actions\/upload-artifact(?:@|$)/iu.test(step.uses ?? ""))
+    .map(step => ({ job, step })));
+  assert.deepEqual(uploads, [{ job: "vm2-witness-attestation", step: {
+    name: "Upload only sanitized commitments",
+    uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+    with: {
+      name: "vm2-prod-witness-${{ inputs.operation_id }}", path: receipt,
+      "if-no-files-found": "error", "retention-days": 1,
+    },
+  } }]);
 });
