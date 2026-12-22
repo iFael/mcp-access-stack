@@ -1,5 +1,7 @@
+import { readCurrentNativeBrowserProviderConsent } from "./native-browser-provider-authority.js";
 import type { AccountStorage } from "./account-store.js";
 import {
+  capBrowserOnlyProofDeadline, hasVerifiedNativeAdmission, sameNativeProofAdmission,
   BROWSER_ONLY_CHALLENGE_REQUEST_MAX_LIVE_JTIS,
   browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, browserOnlyInitialProofChallengeKey,
   isBrowserOnlyChallengeRequestId, matchesBrowserOnlyChallengeRequestCursor, planBrowserOnlyAuthenticatedProofChallenge,
@@ -80,7 +82,7 @@ async function takeBudget(storage: Storage): Promise<boolean> {
 async function verifyChallengeRequest(proof: string, enrollment: PendingBrowserOnlyEnrollment): Promise<RequestApproval | null> {
   const { ownerUserId, registrationId, runtimeId, audience, slotRevision } = enrollment.binding;
   const { keyVersion, keyFingerprint } = enrollment.pin;
-  const grantExpiry = Date.parse(enrollment.grant.expiresAt);
+  const grantExpiry = capBrowserOnlyProofDeadline(enrollment,Date.now()+REQUEST_TTL_SECONDS*1000);
   const observedAtMs = enrollment.commitObservation?.observedAtMs;
   const startedAtMs = Date.now();
   if (observedAtMs === undefined || !timely(startedAtMs, observedAtMs, grantExpiry)) return null;
@@ -112,13 +114,20 @@ async function verifyChallengeRequest(proof: string, enrollment: PendingBrowserO
  * nonce from a previous response. A readback never returns a challenge. */
 export async function issueBrowserOnlyChallengeFromRequest(
   storage: Storage, policy: BrowserOnlyInitialEnrollmentPolicy | null, proof: unknown,
+  canIssueNative?:()=>boolean,
 ): Promise<RequestOutcome> {
-  if (!isBoundedBrowserOnlyJws(proof) || !isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ||
+  const nativeConfigured=policy?.nativeProvider?.stillConfigured()&&policy.deploymentIngress?.stillConfigured();
+  const bootstrapCurrent:boolean=isCurrentBrowserOnlyInitialEnrollmentPolicy(policy);
+  if (!isBoundedBrowserOnlyJws(proof) || !policy || (!bootstrapCurrent&&!nativeConfigured) ||
       typeof storage?.transaction !== "function") return { kind: "denied" };
   let attempted = false;
+  const mayIssue=()=>!policy.nativeProvider||canIssueNative?.()===true;
   try {
-    if (!await takeBudget(storage)) return { kind: "denied" };
-    const expected = await storage.transaction(tx => readCurrentObservedBrowserOnlyEnrollment(tx, policy));
+    if (!mayIssue()||!await takeBudget(storage)) return { kind: "denied" };
+    const expected = await storage.transaction(async tx => {
+      const e=await readCurrentObservedBrowserOnlyEnrollment(tx,policy);
+      return e&&(!policy.nativeProvider||await readCurrentNativeBrowserProviderConsent(tx,policy,e))?e:null;
+    });
     if (!expected) return { kind: "denied" };
     const approved = await verifyChallengeRequest(proof, expected);
     if (!approved) return { kind: "denied" };
@@ -126,8 +135,10 @@ export async function issueBrowserOnlyChallengeFromRequest(
     const ledgerKey = browserOnlyChallengeRequestLedgerKey(registrationId);
     const challengeKey = browserOnlyAuthenticatedProofChallengeKey(registrationId);
     const decision = await storage.transaction(async tx => {
+      if(!mayIssue())return null;
       const current = await readCurrentObservedBrowserOnlyEnrollment(tx, policy);
-      if (!current || !sameObservedBrowserOnlyEnrollment(current, expected)) return null;
+      if (!current || !sameObservedBrowserOnlyEnrollment(current, expected) || !sameNativeProofAdmission(current,expected) ||
+          (policy.nativeProvider&&!await readCurrentNativeBrowserProviderConsent(tx,policy,current))) return null;
       const storedLedger = await tx.get<unknown>(ledgerKey);
       const hostPrevious = await tx.get<unknown>(challengeKey);
       const hasHostState = storedLedger !== undefined || hostPrevious !== undefined;
@@ -143,8 +154,9 @@ export async function issueBrowserOnlyChallengeFromRequest(
       const uses = ledger === null ? [] : ledger.uses.filter(use => decidedAt < use.expiresAtMs);
       if (uses.length >= BROWSER_ONLY_CHALLENGE_REQUEST_MAX_LIVE_JTIS ||
           uses.some(use => use.requestId === approved.requestId)) return null;
-      const challenge = planBrowserOnlyAuthenticatedProofChallenge(current, previous, decidedAt, Date.parse(policy.expiresAt));
+      const challenge = planBrowserOnlyAuthenticatedProofChallenge(current, previous, decidedAt, hasVerifiedNativeAdmission(current)?decidedAt+60_000:Date.parse(policy.expiresAt));
       if (!challenge) return null;
+      if(!mayIssue())return null;
       attempted = true;
       await tx.put(ledgerKey, {
         version: 2, slotRevision, enrollmentOperationId: current.operationId,
@@ -154,7 +166,7 @@ export async function issueBrowserOnlyChallengeFromRequest(
       await tx.put(challengeKey, challenge);
       const afterWrite = Date.now();
       const deadline = Math.min(challenge.expiresAtMs, approved.validUntilMs);
-      if (!timely(afterWrite, decidedAt, deadline)) throw new Error("Browser challenge request window ended");
+      if (!mayIssue()||!timely(afterWrite, decidedAt, deadline)) throw new Error("Browser challenge request window ended");
       return { challenge, afterWrite, deadline };
     });
     if (!decision) return { kind: "denied" };

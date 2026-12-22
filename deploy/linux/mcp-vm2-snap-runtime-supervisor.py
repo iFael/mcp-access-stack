@@ -35,6 +35,9 @@ MAX_TREE = 192
 MAX_THREADS = 384
 STARTUP_SECONDS = 40
 LIVE_SECONDS = 90
+NATIVE_LEASE_MAX_SECONDS = 60
+NATIVE_LEASE_LINE = re.compile(rb"renew ([1-9][0-9]{0,15}) ([1-9][0-9]{9,15})\n")
+MAX_SAFE_INTEGER = 9007199254740991
 
 
 class Refused(Exception):
@@ -359,7 +362,38 @@ class SelectedScope:
         self.handles.close()
 
 
-def supervise(lease, receive, report, observe, current, reap):
+def native_lease_loop(receive, active, report, now=time.time, monotonic=time.monotonic):
+    """A renewal is a bounded ACK from the sealed Gateway over its private
+    parent pipe; first and subsequent deadlines cannot be resurrected.
+    Scope/lock/pidfd checks remain independent of the peer lease."""
+    until = monotonic() + NATIVE_LEASE_MAX_SECONDS
+    revision = 0
+    prior_expiry_ms = 0
+    while active():
+        remaining = until - monotonic()
+        if remaining <= 0:
+            return
+        raw = receive(remaining)
+        if raw is None or raw == b"retire\n":
+            return
+        match = NATIVE_LEASE_LINE.fullmatch(raw)
+        # Invalid input terminates the attempt; never accept a second guess.
+        if not match or not active() or monotonic() >= until:
+            return
+        next_revision, expires_ms = map(int, match.groups())
+        duration = expires_ms - int(now() * 1000)
+        if (next_revision != revision + 1 or next_revision > MAX_SAFE_INTEGER or expires_ms <= prior_expiry_ms or
+                not 0 < duration <= NATIVE_LEASE_MAX_SECONDS * 1000):
+            return
+        revision = next_revision
+        prior_expiry_ms = expires_ms
+        until = monotonic() + duration / 1000
+        if not active() or monotonic() >= until:
+            return
+        report(revision, expires_ms)
+
+
+def supervise(lease, receive, report, observe, current, reap, native_lifetime=None):
     selected = None
     try:
         require(lease.current(), "slot_changed")
@@ -372,7 +406,10 @@ def supervise(lease, receive, report, observe, current, reap):
         report("observed")
         # EOF, parent death, expiry, this fixed verb, or anything malformed
         # all retire this one attempt; none can reselect a different scope.
-        receive(LIVE_SECONDS)
+        if native_lifetime is None:
+            receive(LIVE_SECONDS)
+        else:
+            native_lifetime(lambda: lease.current() and current(selected))
         return True
     finally:
         if selected is not None:
@@ -405,6 +442,20 @@ def read_pipe(seconds, parent_fd, limit, current=None):
     return None
 
 
+def exact_parent(release, arguments):
+    # Same dedicated service/slot/supervisor. Neither arbitrary scripts nor
+    # a sibling daemon can launch another provider on the protected profile.
+    allowed = (
+        ("services/browser-worker/dist/server.js", b"--browser-only-supervised"),
+        ("services/mcp-gateway/dist/browser-only-vm2-cli.js", b"--run-protected-installed"),
+    )
+    if arguments.split(b"\0")[1:] == [os.fsencode(release / allowed[0][0]), allowed[0][1], b""]:
+        return "inherited-worker"
+    if arguments.split(b"\0")[1:] == [os.fsencode(release / allowed[1][0]), allowed[1][1], b""]:
+        return "native-gateway"
+    return None
+
+
 def main():
     require(sys.platform == "linux" and os.geteuid() > 0 and len(sys.argv) == 1
             and hasattr(signal, "pidfd_send_signal")
@@ -424,14 +475,14 @@ def main():
         require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022, "protected_helper")
     official = runpy.run_path(str(offline))
     parent, uid = os.getppid(), os.geteuid()
-    entry = release / "services/browser-worker/dist/server.js"
     node = Path("/usr/bin/node").resolve(strict=True)
     with closing_fd(os.pidfd_open(parent)) as parent_fd, maintenance(official) as still_installed:
         require(not official["pid_exited"](parent_fd) and same_user(parent, uid)
                 and official["proc_cgroup"](parent) == official["proc_cgroup"](os.getpid()) == SERVICE
-                and Path(os.readlink(proc(parent) / "exe")) == node
-                and read_bounded(proc(parent) / "cmdline", 1024).split(b"\0")[1:] ==
-                    [os.fsencode(entry), b"--browser-only-supervised", b""], "private_worker_parent")
+                and Path(os.readlink(proc(parent) / "exe")) == node,
+                "private_worker_parent")
+        placement = exact_parent(release, read_bounded(proc(parent) / "cmdline", 1024))
+        require(placement is not None, "private_worker_parent")
         raw = read_pipe(5, parent_fd, 161)
         require(raw is not None and OWNER.fullmatch(raw), "owner_selector")
         owner = raw[:-1].decode("ascii")
@@ -486,9 +537,22 @@ def main():
                 current = (lambda: lease.current() and still_installed() and scout.os_live()) if seconds == LIVE_SECONDS else None
                 return read_pipe(seconds, parent_fd, 8, current)
 
+            def native_lifetime(current):
+                def receive_lease(seconds):
+                    return read_pipe(seconds, parent_fd, 64,
+                                     lambda: lease.current() and still_installed() and scout.os_live())
+
+                def report_lease(revision, expires_ms):
+                    require(scout.current_parent() and current(), "native_lease_scope_changed")
+                    print(json.dumps(dict(state="renewed", leaseRevision=revision, leaseExpiresAtMs=expires_ms),
+                                     separators=(",", ":")), flush=True)
+
+                native_lease_loop(receive_lease, current, report_lease)
+
             complete = supervise(lease, receive, report, observe,
                                  lambda selected: still_installed() and selected.read_live(),
-                                 lambda selected: selected.reap())
+                                 lambda selected: selected.reap(),
+                                 native_lifetime if placement == "native-gateway" else None)
             require(complete and lease.marker is None, "runtime_reconciliation_required")
         print('{"state":"reaped"}', flush=True)
 

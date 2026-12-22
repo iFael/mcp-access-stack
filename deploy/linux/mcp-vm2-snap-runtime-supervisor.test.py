@@ -14,6 +14,53 @@ spec.loader.exec_module(mod)
 
 
 class SupervisorTest(unittest.TestCase):
+    def test_selected_parents_are_exact_installed_modes(self):
+        release = Path("/opt/mcp-vm2-browser-only/releases/release-code")
+        worker = os.fsencode(release / "services/browser-worker/dist/server.js")
+        gateway = os.fsencode(release / "services/mcp-gateway/dist/browser-only-vm2-cli.js")
+        argv = lambda entry, *args: b"\0".join([b"/usr/bin/node", entry, *args, b""])
+        self.assertTrue(mod.exact_parent(release, argv(worker, b"--browser-only-supervised")))
+        self.assertTrue(mod.exact_parent(release, argv(gateway, b"--run-protected-installed")))
+        self.assertFalse(mod.exact_parent(release, argv(gateway, b"--check-installed-slot-off")))
+        self.assertFalse(mod.exact_parent(release, argv(gateway, b"--run-protected-installed", b"extra")))
+        self.assertFalse(mod.exact_parent(release, argv(b"/tmp/browser-only-vm2-cli.js", b"--run-protected-installed")))
+
+    def test_native_lease_ack_rejects_nonsequential_time_and_late_input(self):
+        age = [1.0]
+        now_wall = lambda: 1_800_000_000 + age[0]
+        now_mono = lambda: age[0]
+        observed = []
+        def frame(rev, delta):
+            return f"renew {rev} {int(now_wall() * 1000) + delta}\n".encode("ascii")
+        def receive(remaining):
+            self.assertLessEqual(remaining, 60)
+            if not observed:
+                return frame(1, 30_000)
+            if len(observed) == 1:
+                age[0] += 10
+                return frame(2, 30_000)
+            age[0] += remaining
+            return frame(3, 30_000)  # exact prior expiry is too late
+        mod.native_lease_loop(receive, lambda: True, lambda *ack: observed.append(ack), now_wall, now_mono)
+        self.assertEqual([ack[0] for ack in observed], [1, 2])
+        for invalid in (b"heartbeat\n", frame(1, 60_001), frame(1, 0)):
+            mod.native_lease_loop(lambda _: invalid, lambda: True, lambda *ack: observed.append(ack), now_wall, now_mono)
+        commands = iter((frame(1, 5_000), frame(1, 30_000)))
+        duplicate = []
+        mod.native_lease_loop(lambda _: next(commands), lambda: True, lambda *ack: duplicate.append(ack), now_wall, now_mono)
+        self.assertEqual([ack[0] for ack in duplicate], [1])
+        for bad in (frame(3, 30_000), frame(2, 4_999), frame(2, 5_000)):
+            commands = iter((frame(1, 5_000), bad))
+            next_expected = []
+            mod.native_lease_loop(lambda _: next(commands), lambda: True,
+                                  lambda *ack: next_expected.append(ack), now_wall, now_mono)
+            self.assertEqual([ack[0] for ack in next_expected], [1])
+        first_skip = []
+        mod.native_lease_loop(lambda _: frame(2, 5_000), lambda: True,
+                              lambda *ack: first_skip.append(ack), now_wall, now_mono)
+        self.assertEqual(first_skip, [])
+        self.assertEqual(len(observed), 2)
+
     def test_durable_marker_survives_unknown_exit_and_refuses_next_attempt(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -184,13 +184,21 @@ export async function prepareVm2OffArtifact(checkout, outputDirectory, sourceCom
 // commit and current official Sigstore trust root independently of downloads.
 // This command authenticates immutable bytes only. It has no extract/exec,
 // enrollment, install or service action and no alternate verification path.
-export async function verifyVm2OffArtifact(candidateDirectory) {
+export async function verifyVm2OffArtifact(candidateDirectory, next = null) {
   try {
     const policyPath = join(policyRoot, "policy.v1.json");
     const trustedRoot = join(policyRoot, trustRootName);
     await Promise.all([assertRootOwned(policyPath), assertRootOwned(trustedRoot), assertRootOwned(ghPath)]);
     const policy = JSON.parse(await readSmallFile(policyPath, 4096));
     if (!pinnedPolicy(policy)) fail("VM2_OFF_POLICY_INVALID");
+    // Only the authenticated root maintenance wrapper may select another
+    // signed source; the trust root/repository/signer/ref are never replaced.
+    if (next !== null) {
+      if (process.getuid?.() !== 0 || !sha.test(next.prior) || !sha.test(next.source) ||
+          policy.repositoryId !== "1379020190" || policy.sourceCommit !== next.prior || next.source === next.prior)
+        fail("VM2_OFF_POLICY_INVALID");
+      policy.sourceCommit = next.source;
+    }
     const directory = resolve(candidateDirectory);
     const manifestBytes = await readSmallFile(join(directory, manifestName), 4096);
     const manifest = assertVm2OffManifest(manifestBytes, policy.sourceCommit);
@@ -229,7 +237,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const args = process.argv.slice(2);
     const result = args[0] === "build" && args.length === 4 ?
       await prepareVm2OffArtifact(args[1], args[2], args[3]) :
-      args[0] === "verify" && args.length === 2 ? await verifyVm2OffArtifact(args[1]) : fail("VM2_OFF_ARGS_INVALID");
+      args[0] === "verify" && args.length === 2 ? await verifyVm2OffArtifact(args[1]) :
+      args[0] === "verify-next" && args.length === 4 ?
+        await verifyVm2OffArtifact(args[1], { prior: args[2], source: args[3] }) : fail("VM2_OFF_ARGS_INVALID");
     console.log(JSON.stringify(result));
   } catch {
     console.error("VM2_OFF_ARTIFACT_OPERATION_REFUSED");

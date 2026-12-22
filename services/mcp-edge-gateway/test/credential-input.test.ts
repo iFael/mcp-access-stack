@@ -298,3 +298,14 @@ describe("owner synthetic credential qualification", () => {
     expect(commands).toHaveLength(terminalCount);
   });
 });
+
+it("never exposes the private native signer rotation reader through the public Worker",async()=>{
+  const {default:worker}=await import("../src/index.js");
+  const get=jest.fn(()=>{throw new Error("private DO must not be resolved");});
+  const env={MCP_EDGE_ENABLED:"true",MCP_SESSION:{idFromName:()=>"primary",get}};
+  const reply=await worker.fetch(new Request(origin+"/v1/native-signer-rotation",{
+    method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+"A".repeat(43)},body:"{}",
+  }),env as never);
+  expect(reply.status).toBe(404);expect(reply.headers.get("cache-control")).toBe("no-store");
+  expect(get).not.toHaveBeenCalled();
+});

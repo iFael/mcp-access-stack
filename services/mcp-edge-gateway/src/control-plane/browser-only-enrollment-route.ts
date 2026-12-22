@@ -1,10 +1,11 @@
+import { BrowserOnlyNativeProviderConsent } from "./browser-only-native-provider-consent.js";
 import {
   DeviceAdminDashboard, hasFormFields, readSlotForm, type AdminDependencies, type AdminStorage,
 } from "./device-admin-dashboard.js";
 import { validateCanonicalBrowserOnlyPublicKey } from "./browser-only-public-pin.js";
 import { BrowserOnlySiteConsent, readBrowserOnlySiteCeiling, type BrowserOnlySiteCeiling } from "./browser-only-site-consent.js";
 import {
-  readBrowserOnlyInitialEnrollmentPolicy, type BrowserOnlyInitialEnrollmentPolicy, type EdgeControlPlaneEnv,
+  readBrowserOnlyInitialEnrollmentPolicy, readBrowserOnlyNativeEnrollmentPolicy, isCurrentBrowserOnlyInitialEnrollmentPolicy, type BrowserOnlyInitialEnrollmentPolicy, type EdgeControlPlaneEnv,
 } from "./runtime.js";
 
 export const BROWSER_ONLY_ENROLLMENT_PATH = "/setup/vm2";
@@ -24,13 +25,18 @@ type RoutePolicy = Readonly<{
 }>;
 export function readBrowserOnlyEnrollmentRoutePolicy(env: BrowserOnlyEnrollmentRouteEnv): RoutePolicy | null {
   if (env.MCP_EDGE_ENABLED !== "true" || env.MCP_BROWSER_ONLY_ENROLLMENT_ROUTE_ENABLED !== "true") return null;
-  const policy = readBrowserOnlyInitialEnrollmentPolicy(env);
+  const native = readBrowserOnlyNativeEnrollmentPolicy(env);
+  if (env.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY) {
+    try { if (JSON.parse(env.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY)?.version===2&&!native) return null; }
+    catch { return null; }
+  }
+  const policy = native ?? readBrowserOnlyInitialEnrollmentPolicy(env);
   const hex = env.MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI;
   if (!policy || typeof hex !== "string" || hex.length !== 88 || !/^[0-9a-f]{88}$/u.test(hex)) return null;
   const publicSpki = new Uint8Array(44);
   for (let i = 0; i < publicSpki.length; i++) publicSpki[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   return { policy, publicSpki, slotApprovalEnabled: env.MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED === "true",
-    siteCeiling: readBrowserOnlySiteCeiling(env.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY) };
+    siteCeiling: native ? null : readBrowserOnlySiteCeiling(env.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY) };
 }
 
 const headers = {
@@ -49,7 +55,8 @@ const page = (body: string, status = 200) => new Response('<!doctype html><html 
 const refresh = '<p><a href="' + BROWSER_ONLY_ENROLLMENT_PATH + '">Voltar à conexão</a></p>';
 const password = '<label>Senha da conta <input name="owner_password" type="password" autocomplete="current-password" maxlength="2048" required></label>';
 const form = (action: "login" | "begin_slot" | "approve_slot" | "begin_pin" | "confirm_pin" |
-  "begin_sites" | "confirm_sites" | "begin_sites_revoke" | "confirm_sites_revoke", body: string, label: string) =>
+  "begin_sites" | "confirm_sites" | "begin_sites_revoke" | "confirm_sites_revoke" |
+  "begin_native" | "confirm_native" | "begin_native_revoke" | "confirm_native_revoke", body: string, label: string) =>
   '<form method="post" action="' + BROWSER_ONLY_ENROLLMENT_PATH + '"><input type="hidden" name="action" value="' +
   action + '">' + body + '<button type="submit">' + label + '</button></form>';
 function redirect(location: string, cookie?: string): Response {
@@ -83,10 +90,14 @@ async function publicFingerprint(bytes: Uint8Array<ArrayBuffer>): Promise<string
 export class BrowserOnlyEnrollmentRoute {
   private readonly owner: DeviceAdminDashboard;
   private readonly sites: BrowserOnlySiteConsent;
+  private readonly native: BrowserOnlyNativeProviderConsent;
 
   constructor(storage: AdminStorage, deps: Pick<AdminDependencies, "authenticate" | "credentialVersion" | "runBrowserOnlyAuthorityMutation">,
     private readonly readPolicy: () => RoutePolicy | null) {
     this.owner = new DeviceAdminDashboard(storage, { ...deps, devices: async () => [] }, "vm2-connection");
+    this.native = new BrowserOnlyNativeProviderConsent(storage,this.owner,()=>this.readPolicy()?.policy??null,
+      commit=>{if(!deps.runBrowserOnlyAuthorityMutation)throw new Error("native_authority_mutation_unavailable");
+        return deps.runBrowserOnlyAuthorityMutation(commit);});
     this.sites = new BrowserOnlySiteConsent(storage, this.owner, async () => {
       const current = this.readPolicy();
       if (!current?.siteCeiling) return null;
@@ -133,9 +144,11 @@ export class BrowserOnlyEnrollmentRoute {
           return empty(404);
         }
         return session ? page("<p>Autorize o destino auxiliar antes de vincular a chave pública.</p>" +
-          (slotApprovalEnabled ? form("begin_slot", "", "Conferir destino") : "") +
-          form("begin_pin", '<label>Impressão digital local (SHA-256) <input name="fingerprint" maxlength="64" required></label>',
-            "Conferir chave da VM2") + (route.siteCeiling ?
+          (slotApprovalEnabled && isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ? form("begin_slot", "", "Conferir destino") : "") +
+          (isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ? form("begin_pin", '<label>Impressão digital local (SHA-256) <input name="fingerprint" maxlength="64" required></label>',
+            "Conferir chave da VM2") : "") + (policy.nativeProvider ?
+              (isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ? form("begin_native","","Conferir autorização do navegador") : "") +
+              form("begin_native_revoke","","Revogar autorização do navegador") : "") + (route.siteCeiling ?
               form("begin_sites", "", "Conferir autorização de sites") +
               form("begin_sites_revoke", "", "Revogar autorização de sites") : "")) : page(form("login", password, "Entrar"));
       }
@@ -155,6 +168,8 @@ export class BrowserOnlyEnrollmentRoute {
       if (!(await this.owner.hasBrowserOnlyConnectionSession(request, slot))) return empty(404);
       const operationId = fields.get("operation_id");
       const confirmationDigest = fields.get("confirmation_digest");
+      if ((action === "begin_slot" || action === "approve_slot" || action === "begin_pin" || action === "confirm_pin") &&
+          !isCurrentBrowserOnlyInitialEnrollmentPolicy(policy)) return empty(404);
       if (action === "begin_slot") {
         if (!slotApprovalEnabled) return empty(404);
         if (!hasFormFields(fields, ["action"])) return empty(400);
@@ -168,6 +183,21 @@ export class BrowserOnlyEnrollmentRoute {
         if (!hasFormFields(fields, ["action", "operation_id", "confirmation_digest", "owner_password"]) || !operationId) return empty(400);
         const state = await this.owner.confirmBrowserOnlySlotAuthority(request, slot, operationId, confirmationDigest, passwordInput);
         return state === "denied" ? empty(403) : reconciliation("slot", operationId);
+      }
+      if (action === "begin_native" || action === "begin_native_revoke") {
+        if (!policy.nativeProvider || !hasFormFields(fields, ["action"])) return empty(404);
+        const revoke=action==="begin_native_revoke";
+        const shown=await this.native.begin(request,revoke?"revoke":"approve");
+        if (!shown) return empty(404);
+        return page((revoke?"<p>Revogar o navegador VM2 para o cliente autorizado.":"<p>Vincular o navegador nativo VM2 somente à conta, ao cliente e ao perfil confirmados. Permite usar as mesmas operações nativas de navegação pública sem cadastrar sites individualmente. Não autoriza acesso ao PC, arquivos, terminal ou outros recursos. O vínculo pode ser revogado.")+
+          "</p><p>Cliente: <code>"+textValue(shown.facts.clientId)+"</code>; perfil: <code>"+textValue(shown.facts.profileId)+"</code>.</p>"+
+          form(revoke?"confirm_native_revoke":"confirm_native",choiceFields(shown)+password,revoke?"Revogar navegador VM2":"Autorizar navegador VM2"));
+      }
+      if (action === "confirm_native" || action === "confirm_native_revoke") {
+        if (!policy.nativeProvider || !hasFormFields(fields,["action","operation_id","confirmation_digest","owner_password"])||!operationId) return empty(400);
+        const state=await this.native.confirm(request,action==="confirm_native"?"approve":"revoke",operationId,confirmationDigest,passwordInput);
+        return state==="recorded"?page("<p>Decisão registrada. Nenhum navegador foi ativado.</p>"+refresh):
+          state==="unconfirmed"?page("<p>Decisão ainda não confirmada. Não reenvie.</p>",503):empty(403);
       }
       if (action === "begin_sites" || action === "begin_sites_revoke") {
         if (!route.siteCeiling) return empty(404);

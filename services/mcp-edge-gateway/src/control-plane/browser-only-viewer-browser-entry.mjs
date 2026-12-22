@@ -12,6 +12,7 @@ if (canvas && status && context && parts.length === 7 && parts[1] === "viewer" &
   let retry;
   const clearCanvas = () => {
     delete canvas.dataset.mcpVm2FrameCurrent;
+    delete canvas.dataset.mcpVm2FrameDigest;
     context.clearRect(0, 0, canvas.width, canvas.height);
     status.textContent = "Visualização encerrada";
   };
@@ -22,16 +23,17 @@ if (canvas && status && context && parts.length === 7 && parts[1] === "viewer" &
     clearCanvas();
   }
   async function decode(bytes) {
+    const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),value=>value.toString(16).padStart(2,"0")).join("");
     const blob = new Blob([bytes], { type: "image/jpeg" });
     if (typeof createImageBitmap === "function") {
       const drawable = await createImageBitmap(blob);
-      return { drawable, width: drawable.width, height: drawable.height, close: () => drawable.close() };
+      return { drawable, width: drawable.width, height: drawable.height, digest, close: () => drawable.close() };
     }
     return new Promise((resolve, reject) => {
       const image = new Image();
       const url = URL.createObjectURL(blob);
       const close = () => URL.revokeObjectURL(url);
-      image.onload = () => resolve({ drawable: image, width: image.naturalWidth, height: image.naturalHeight, close });
+      image.onload = () => resolve({ drawable: image, width: image.naturalWidth, height: image.naturalHeight, digest, close });
       image.onerror = () => { close(); reject(new Error("invalid JPEG")); };
       image.src = url;
     });
@@ -39,6 +41,7 @@ if (canvas && status && context && parts.length === 7 && parts[1] === "viewer" &
   function open() {
     if (document.hidden) return;
     delete canvas.dataset.mcpVm2FrameCurrent;
+    delete canvas.dataset.mcpVm2FrameDigest;
     const current = ++generation;
     active = new AbortController();
     const signal = active.signal;
@@ -56,6 +59,7 @@ if (canvas && status && context && parts.length === 7 && parts[1] === "viewer" &
         }
         context.drawImage(frame.drawable, 0, 0);
         // Pointer UI eligibility only. The server and Child separately reauthorize every input.
+        canvas.dataset.mcpVm2FrameDigest=frame.digest;
         canvas.dataset.mcpVm2FrameCurrent = "true";
         status.textContent = "Ao vivo · somente visualização";
         painted = true;

@@ -1,3 +1,4 @@
+import { isNativeSignerRotationRequest,handleNativeSignerRotationRequest } from "./control-plane/vm2-launch-authority-protocol.js";
 import { DurableObject } from "cloudflare:workers";
 import { parseCompanionToEdgeMessage, type CompanionUpdateStatus } from "@mcp-access-stack/edge-protocol/companion-update-attempt";
 import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, COMPANION_RECEIPT_ORIGIN_SCOPE } from "@mcp-access-stack/edge-protocol/receipt-origin";
@@ -29,6 +30,15 @@ import {
   type CompanionWorkspace,
   type ConnectorRuntimeIdentity,
 } from "@mcp-access-stack/edge-protocol";
+import { prepareNativeBrowserProviderRequest, runNativeBrowserProvider } from "./control-plane/browser-native-provider.js";
+import { createNativeBrowserProviderComposition } from "./control-plane/native-browser-provider-composition.js";
+import { isNativeVm2RotationReceiptRequest, serveNativeVm2RotationReceipt,
+  isNativeArtifactAcquireRequest, serveNativeArtifactAcquire } from "./control-plane/native-browser-rotation-receipt.js";
+import { NativeBrowserViewerWire, readNativeViewerObservation } from "./control-plane/native-browser-viewer-wire.js";
+import { NativeBrowserMemberAuthority, nativeMemberRequestedOrigin, readNativeMemberObservation,
+  type NativeMemberActor, type NativeMemberObservation } from "./control-plane/native-browser-member-authority.js";
+import { isNativeBrowserTabRef, projectNativeBrowserProviderResult, readNativeBrowserTabRef } from
+  "./control-plane/browser-native-provider-tab-ref.js";
 import { EdgeAuthenticationError } from "./control-plane/auth.js";
 import {
   isCompanionEligibleForUser,
@@ -136,13 +146,17 @@ import {
   type EdgeHttpRequestMessage,
 } from "./protocol.js";
 
-import { BrowserOnlyConnectorLane, hasReservedBrowserOnlyNativeTab, type BrowserOnlyHostLaunchPort } from
+import { BrowserOnlyConnectorLane, hasReservedBrowserOnlyNativeTab, type BrowserOnlyHostLaunchPort, type BrowserOnlyNativeProviderPort } from
   "./control-plane/browser-only-connector.js";
 import { BrowserOnlyLaunchRelay, isBrowserOnlyLaunchRelayRequest } from "./control-plane/browser-only-launch-relay.js";
 import { signVm2LaunchThroughBinding } from "./control-plane/browser-only-launch-orchestration.js";
-import { handleVm2LaunchAuthorityRequest, isVm2LaunchAuthorityRequest } from
+import { handleVm2LaunchAuthorityRequest, isVm2LaunchAuthorityRequest, handleVm2OffInstallAuthorityRequest,
+  isVm2OffInstallAuthorityRequest, isVm2OffAcquireAuthorityRequest, handleVm2OffAcquireAuthorityRequest,
+  isVm2OffPrepareAuthorityRequest, handleVm2OffPrepareAuthorityRequest } from
   "./control-plane/vm2-launch-authority-protocol.js";
 import { BrowserOnlyReadOnlyViewer } from "./control-plane/browser-only-read-only-viewer.js";
+import { createNativeBrowserViewerEdge, type NativeBrowserViewerEdgePorts } from "./control-plane/native-browser-viewer-edge.js";
+import { selectsNativeBrowserViewer } from "./control-plane/native-browser-viewer-wire.js";
 import { createBrowserOnlyDesktopComposition } from "./control-plane/browser-only-desktop-composition.js";
 import { BROWSER_ONLY_DESKTOP_SETUP_PATH, readBrowserOnlyDesktopSocketScope } from "./control-plane/browser-only-desktop-route.js";
 import { acceptsBrowserOnlyDesktopSetup, readBrowserOnlyDesktopOrigin, readBrowserOnlyDesktopSetupSlot } from
@@ -188,6 +202,8 @@ export type EdgeGatewayEnv = EdgeControlPlaneEnv & ReceiptReaderEnv & BrowserOnl
   MCP_BROWSER_ONLY_WATCH_PROFILE_ID?: string;
   // All are separate protected deployment bindings. Unconfigured means no host launch.
   MCP_VM2_HOST_LAUNCH_POLICY?: string;
+  MCP_VM2_OFF_INSTALL_AUTOMATION_ENABLED?: string;
+  MCP_VM2_NATIVE_ARTIFACT_ACQUIRE_ENABLED?: string;
   MCP_VM2_LAUNCH_RELAY_ENABLED?: string;
   MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256?: string;
   MCP_VM2_LAUNCH_SIGNER?: Fetcher;
@@ -236,12 +252,20 @@ type CompanionAttachment = {
   pendingUserMessages?: number;
 };
 
+type ViewerObservation = NonNullable<ReturnType<typeof readNativeViewerObservation>>;
+type NativeMemberCapture = Readonly<{ expected: Readonly<{ taskId: string; nativeTabId?: string; origin: string }>;
+  complete(member: NativeMemberObservation, viewer?: ViewerObservation): void }>;
+type NativeProviderRelayMetadata = Readonly<{ internalSessionId: string; memberCapture?: NativeMemberCapture }>;
 type PendingRelay = {
   resolve: (response: Response) => void;
   timeout: ReturnType<typeof setTimeout>;
   releaseAbort: () => void;
   observeResponseBytes?: (bytes: number) => void;
   receiptDispatch?: true;
+  nativeBrowserRpcId?: string | number;
+  nativeMemberCapture?: NativeMemberCapture;
+  nativeMemberObserved?: NativeMemberObservation;
+  nativeViewerObserved?: ViewerObservation;
   unavailableResponse?: (() => Response) | undefined;
   connector: WebSocket;
 };
@@ -249,9 +273,22 @@ type PendingRelay = {
 export class McpSession extends DurableObject<EdgeGatewayEnv> {
   readonly #browserOnlyLane: BrowserOnlyConnectorLane | undefined;
   readonly #vm2LaunchRelay: BrowserOnlyLaunchRelay;
-  #browserOnlyWatch: { origin: string; viewer: BrowserOnlyReadOnlyViewer } | undefined;
+  readonly #nativeBrowserMembers: NativeBrowserMemberAuthority;
+  readonly #nativeViewerWire: NativeBrowserViewerWire;
+  readonly #pendingNativeMemberAcks = new Map<string, Readonly<{ socket: WebSocket; complete: Promise<void>; expires: number }>>();
+  readonly #readNativeSignerRotation: ReturnType<typeof createNativeBrowserProviderComposition>["readSignerRotation"] | undefined;
+  readonly #readNativeRotationOnce: ReturnType<typeof createNativeBrowserProviderComposition>["readRotationOnce"] | undefined;
+  readonly #readReservedNativeOffInstall: ReturnType<typeof createNativeBrowserProviderComposition>["readReservedOffInstall"] | undefined;
+  readonly #readNativeAcquireOnce: ReturnType<typeof createNativeBrowserProviderComposition>["readNativeAcquireOnce"] | undefined;
+  readonly #readReservedNativeOffAcquire: ReturnType<typeof createNativeBrowserProviderComposition>["readReservedOffAcquire"] | undefined;
+  readonly #readReservedNativeOffPrepare: ReturnType<typeof createNativeBrowserProviderComposition>["readReservedOffPrepare"] | undefined;
+  readonly #wakeVerifiedNativeMaintenance: ReturnType<typeof createNativeBrowserProviderComposition>["wakeVerifiedNativeMaintenance"] | undefined;
+  #nativeBrowserViewerEdge: { ports: NativeBrowserViewerEdgePorts; lane: ReturnType<typeof createNativeBrowserViewerEdge> } | undefined;
+  #browserOnlyWatch: { origin: string; lane: BrowserOnlyConnectorLane | ReturnType<typeof createNativeBrowserViewerEdge>; viewer: BrowserOnlyReadOnlyViewer } | undefined;
   #browserOnlyDesktop: ReturnType<typeof createBrowserOnlyDesktopComposition> | undefined;
+  #browserOnlyDesktopViewer: BrowserOnlyReadOnlyViewer | undefined;
   readonly #browserOnlyWireGate: BrowserOnlyProtectedWireGate | undefined;
+  readonly #canIssueNativeBrowserChallenge: (() => boolean) | undefined;
   private readonly requestEntries = new WeakMap<Request, number>();
   private readonly recordLatency = createBrowserLatencyRecorder(e => console.log(JSON.stringify(e)), "relay");
   private readonly pending = new Map<string, PendingRelay>();
@@ -271,6 +308,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   constructor(
     ctx: DurableObjectState, private readonly edgeEnv: EdgeGatewayEnv,
     browserOnlyLane?: BrowserOnlyConnectorLane, browserOnlyWireGate?: BrowserOnlyProtectedWireGate,
+    nativeBrowserProvider?: BrowserOnlyNativeProviderPort,
   ) {
     super(ctx, edgeEnv);
     // Default remains OFF without the exact protected deployment binding.
@@ -279,13 +317,32 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     const deployment = browserOnlyLane || browserOnlyWireGate ? null
       : createDeploymentBrowserOnlyIngress(edgeEnv, { stage: "durable-object", storage: this.ctx.storage });
     const gate = browserOnlyWireGate ?? deployment?.gate;
+    let native: ReturnType<typeof createNativeBrowserProviderComposition> | undefined;
     const relay = new BrowserOnlyLaunchRelay(this.ctx.storage, edgeEnv, (intent, sha, tx) =>
-      this.#browserOnlyLane?.authorizeVm2LaunchClaim(intent, sha, tx) ?? Promise.resolve(false));
+      this.#browserOnlyLane?.authorizeVm2LaunchClaim(intent, sha, tx) ?? Promise.resolve(false),
+      (query, tx, phase?: "settled" | "preinstall") => native?.authorizeReleaseObservation(query, tx, phase) ?? Promise.resolve(false),
+      (work,tx,step) => native?.authorizeOffInstallRelay(work,tx,step) ?? Promise.resolve(false),
+      (tx,plan,digest,step,result) => native?.authorizeAcquireRelay(tx,plan,digest,step,result) ?? Promise.resolve(false));
     this.#vm2LaunchRelay = relay;
+    native = deployment ? createNativeBrowserProviderComposition(this.ctx.storage, edgeEnv, relay,
+      () => {
+        const revision = this.activeMcpCatalog?.catalogMetadata.contractRevision;
+        return typeof revision === "string" ? revision : null;
+      }) : undefined;
+    this.#readNativeRotationOnce = native?.readRotationOnce;
+    this.#readNativeSignerRotation=native?.readSignerRotation;
+    this.#readReservedNativeOffInstall = native?.readReservedOffInstall;
+    this.#readNativeAcquireOnce = native?.readNativeAcquireOnce;
+    this.#readReservedNativeOffAcquire = native?.readReservedOffAcquire;
+    this.#readReservedNativeOffPrepare = native?.readReservedOffPrepare;
+    this.#wakeVerifiedNativeMaintenance = native?.wakeVerifiedNativeMaintenance;
+    this.#canIssueNativeBrowserChallenge = native?.canIssueNative;
+    const provider = nativeBrowserProvider ?? native?.port;
     const selectedLane = browserOnlyLane ?? (gate === undefined ? undefined :
       new BrowserOnlyConnectorLane(this.ctx.storage, edgeEnv, {
         readProof: () => null, // Only the protected, existing wire carrier is allowed.
         ...(deployment ? { readPolicy: deployment.readPolicy } : {}),
+        ...(deployment && provider ? { nativeProvider: provider } : {}),
         ...(deployment && edgeEnv.MCP_VM2_LAUNCH_RELAY_ENABLED === "true" && edgeEnv.MCP_VM2_LAUNCH_SIGNER ? {
           hostLaunch: {
             policy: () => {
@@ -307,6 +364,17 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       }));
     this.#browserOnlyLane = selectedLane?.ownsAuthority(this.ctx.storage, edgeEnv) ? selectedLane : undefined;
     this.#browserOnlyWireGate = this.#browserOnlyLane ? gate : undefined;
+    this.#nativeBrowserMembers = new NativeBrowserMemberAuthority(this.ctx.storage, {
+      peer: socket => this.#browserOnlyLane?.nativeMemberPeer(socket) ?? null,
+      current: (tx, socket) => this.#browserOnlyLane?.readCurrentNativeMemberPeer(tx, socket) ?? Promise.resolve(false),
+      checkAffinity: async (tx, row) => {
+        const ref = await readNativeBrowserTabRef(tx, row.ownerUserId, row.alias);
+        return ref?.runtimeId === row.runtimeId && ref.browserEpoch === row.browserEpoch &&
+          ref.taskId === row.member.taskId && ref.nativeTabId === row.member.nativeTabId;
+      },
+    });
+    this.#nativeViewerWire = new NativeBrowserViewerWire(this.ctx.storage, edgeEnv,
+      () => this.#browserOnlyLane, this.#nativeBrowserMembers);
     this.connectorTelemetry = new ConnectorTelemetryStore(this.ctx.storage);
     this.accountStore = new EdgeAccountStore(this.ctx.storage);
     this.progressPlans = new ProgressPlans(this.ctx.storage);
@@ -925,7 +993,35 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   override async fetch(request: Request): Promise<Response> {
-    if (isBrowserOnlyLaunchRelayRequest(request)) return this.#vm2LaunchRelay.fetch(request);
+    if (isNativeArtifactAcquireRequest(request)) {
+      return serveNativeArtifactAcquire(request,this.edgeEnv,(auth,signal) =>
+        this.#readNativeAcquireOnce?.(auth,signal,()=>this.#browserOnlyLane?.isNativeProviderQuiescent()===true) ?? Promise.resolve(null));
+    }
+    if (isNativeVm2RotationReceiptRequest(request)) {
+      return serveNativeVm2RotationReceipt(request, this.edgeEnv, (auth, signal) =>
+        this.#readNativeRotationOnce?.(auth, signal, () =>
+          this.#browserOnlyLane?.isNativeProviderQuiescent() === true) ?? Promise.resolve(null));
+    }
+    if (isBrowserOnlyLaunchRelayRequest(request)) return this.#vm2LaunchRelay.fetch(request,()=>{
+      const work=this.#wakeVerifiedNativeMaintenance?.(()=>this.#browserOnlyLane?.isNativeProviderQuiescent()===true);
+      if(work)this.ctx.waitUntil(work);
+    });
+    if(isNativeSignerRotationRequest(request)){
+      return handleNativeSignerRotationRequest(request,this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
+        q=>this.#readNativeSignerRotation?.(q)??Promise.resolve(null));
+    }
+    if (isVm2OffPrepareAuthorityRequest(request)) {
+      return handleVm2OffPrepareAuthorityRequest(request,this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
+        (intent,digest) => this.#readReservedNativeOffPrepare?.(intent,digest) ?? Promise.resolve(false));
+    }
+    if (isVm2OffAcquireAuthorityRequest(request)) {
+      return handleVm2OffAcquireAuthorityRequest(request,this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
+        (plan,digest) => this.#readReservedNativeOffAcquire?.(plan,digest) ?? Promise.resolve(false));
+    }
+    if (isVm2OffInstallAuthorityRequest(request)) {
+      return handleVm2OffInstallAuthorityRequest(request,this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
+        (intent,digest) => this.#readReservedNativeOffInstall?.(intent,digest) ?? Promise.resolve(false));
+    }
     if (isVm2LaunchAuthorityRequest(request)) {
       return handleVm2LaunchAuthorityRequest(request, this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
         (intent, sha) => this.#browserOnlyLane?.authorizeVm2LaunchClaim(intent, sha) ?? Promise.resolve(false));
@@ -975,7 +1071,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       }
       const proof = await readBrowserOnlyChallengeWireProof(request);
       if (proof === null || request.signal.aborted) return browserOnlyConnectorUnavailable();
-      const result = await issueBrowserOnlyChallengeFromRequest(this.ctx.storage, policy, proof);
+      const result = await issueBrowserOnlyChallengeFromRequest(this.ctx.storage, policy, proof,
+        () => !!this.#browserOnlyLane && !this.#browserOnlyLane.hasLiveNativeBrowserProvider() &&
+          this.#canIssueNativeBrowserChallenge?.() === true);
       if (result.kind === "issued") return jsonResponse(result);
       return result.kind === "unconfirmed"
         ? jsonResponse({ error: "connector_unavailable" }, 503) : browserOnlyConnectorUnavailable();
@@ -1321,28 +1419,45 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
   }
 
+  private getBrowserOnlyViewerLane(): BrowserOnlyConnectorLane | ReturnType<typeof createNativeBrowserViewerEdge> | undefined {
+    if (!selectsNativeBrowserViewer(this.edgeEnv)) {
+      this.#nativeBrowserViewerEdge = undefined;
+      return this.#browserOnlyLane;
+    }
+    // An explicit protected native dialect never falls back to the legacy
+    // configured-site connector if its current authenticated port is absent.
+    const ports = this.#nativeViewerWire?.ports;
+    if (!ports) return undefined;
+    if (this.#nativeBrowserViewerEdge?.ports !== ports) this.#nativeBrowserViewerEdge = {
+      ports, lane: createNativeBrowserViewerEdge(ports),
+    };
+    return this.#nativeBrowserViewerEdge.lane;
+  }
+
   private getBrowserOnlyReadOnlyViewer(): BrowserOnlyReadOnlyViewer | undefined {
-    const lane = this.#browserOnlyLane;
+    const lane = this.getBrowserOnlyViewerLane();
     const origin = readBrowserOnlyEnrollmentSlotPolicy(this.edgeEnv)?.origin;
     if (!lane || !origin) return undefined;
     const readProfile = () => {
       const profile = this.edgeEnv.MCP_BROWSER_ONLY_WATCH_PROFILE_ID;
       return this.edgeEnv.MCP_EDGE_ENABLED === "true" && this.edgeEnv.MCP_BROWSER_ONLY_WATCH_ENABLED === "true" &&
         readBrowserOnlyEnrollmentSlotPolicy(this.edgeEnv)?.origin === origin &&
+        this.getBrowserOnlyViewerLane() === lane &&
         typeof profile === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(profile) ? profile : null;
     };
     if (readProfile() === null) return undefined;
-    if (this.#browserOnlyWatch?.origin !== origin) this.#browserOnlyWatch = { origin,
-      viewer: new BrowserOnlyReadOnlyViewer({ origin, storage: this.ctx.storage, lane, readProfile }) };
+    if (this.#browserOnlyWatch?.origin !== origin || this.#browserOnlyWatch.lane !== lane) this.#browserOnlyWatch = {
+      origin, lane, viewer: new BrowserOnlyReadOnlyViewer({ origin, storage: this.ctx.storage, lane, readProfile }),
+    };
     return this.#browserOnlyWatch.viewer;
   }
 
   private getBrowserOnlyDesktop(): ReturnType<typeof createBrowserOnlyDesktopComposition> | undefined {
     const origin = readBrowserOnlyDesktopOrigin(this.edgeEnv);
-    const lane = this.#browserOnlyLane;
+    const lane = this.getBrowserOnlyViewerLane();
     const viewer = this.getBrowserOnlyReadOnlyViewer();
     if (!origin || !lane || !viewer) return undefined;
-    if (this.#browserOnlyDesktop?.origin === origin) return this.#browserOnlyDesktop;
+    if (this.#browserOnlyDesktop?.origin === origin && this.#browserOnlyDesktopViewer === viewer) return this.#browserOnlyDesktop;
     try {
       const oauth = this.getControlRuntime().oauth;
       if (!(oauth instanceof EdgeOwnerOAuth)) return undefined;
@@ -1353,6 +1468,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         credentialVersion: () => oauth.viewerCredentialVersion(),
         devices: async () => [],
       }, "vm2-connection");
+      this.#browserOnlyDesktopViewer = viewer;
       return this.#browserOnlyDesktop = createBrowserOnlyDesktopComposition({
         origin, lane, setup, store: this.ctx.storage,
         readProtectedSetupSlot: () => readBrowserOnlyDesktopSetupSlot(this.edgeEnv),
@@ -1544,6 +1660,99 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   override webSocketMessage(webSocket: WebSocket, message: string | ArrayBuffer): void {
     const browserOnlyLane = this.#browserOnlyLane;
     if (browserOnlyLane?.ownsSocket(webSocket)) {
+      if (typeof message === "string" && this.#nativeViewerWire.receive(webSocket,message)) return;
+      if (typeof message === "string" && (message.startsWith('{"type":"native-member-') ||
+          message.startsWith('{"type":"native-viewer-observed",')) && message.length <= 4096) {
+        const peer = browserOnlyLane.nativeMemberPeer(webSocket);
+        if (!peer) return;
+        let frame: unknown;
+        try { frame = JSON.parse(message); } catch { return; }
+        if (!isRecord(frame) || JSON.stringify(frame) !== message) return;
+        if (frame.type === "native-member-renew-confirmed" || frame.type === "native-member-retire-confirmed") {
+          const id = frame.authorizationId;
+          const known = frame.type === "native-member-renew-confirmed" && typeof id === "string" &&
+            this.#nativeBrowserMembers.hasPendingRenewalConfirmation(webSocket,id);
+          const complete = this.#nativeBrowserMembers.confirmed(webSocket, frame);
+          if (known && typeof id === "string") {
+            const now = Date.now();
+            for (const [k,v] of this.#pendingNativeMemberAcks) if (v.expires <= now) this.#pendingNativeMemberAcks.delete(k);
+            if (this.#pendingNativeMemberAcks.size < 20 && !this.#pendingNativeMemberAcks.has(id))
+              this.#pendingNativeMemberAcks.set(id,{socket:webSocket,complete,expires:now+5000});
+          }
+          this.ctx.waitUntil(complete);
+        } else if (frame.type === "native-viewer-observed") {
+          const observed = readNativeViewerObservation(frame,webSocket,peer);
+          if (!observed) return;
+          const pending = this.pending.get(observed.requestId);
+          if (pending?.connector === webSocket && pending.nativeMemberCapture &&
+              pending.nativeMemberObserved?.grantId === observed.receipt.operationId) {
+            if (!pending.nativeViewerObserved) pending.nativeViewerObserved = observed;
+            else { delete pending.nativeViewerObserved; delete pending.nativeMemberCapture; delete pending.nativeMemberObserved; }
+            return;
+          }
+          const done = this.#pendingNativeMemberAcks.get(observed.requestId);
+          if (done?.socket === webSocket && done.expires > Date.now()) {
+            this.#pendingNativeMemberAcks.delete(observed.requestId);
+            this.ctx.waitUntil(done.complete.then(() => this.#nativeViewerWire.observeRefresh(observed)));
+          }
+        } else if (frame.type === "native-member-observed" && typeof frame.requestId === "string") {
+          const pending = this.pending.get(frame.requestId);
+          const capture = pending?.nativeMemberCapture;
+          if (!pending || pending.connector !== webSocket || pending.nativeBrowserRpcId === undefined || !capture) return;
+          const observed = readNativeMemberObservation(frame, peer, frame.requestId, capture.expected);
+          // An unsolicited/duplicate/mismatched member may not become an
+          // authorization source even if the provider posts a success later.
+          if (!observed || pending.nativeMemberObserved) {
+            delete pending.nativeMemberObserved;
+            delete pending.nativeMemberCapture;
+            return;
+          }
+          pending.nativeMemberObserved = observed;
+        }
+        return;
+      }
+      if (typeof message === "string" && message.includes('"http-response"') &&
+          browserOnlyLane.isNativeBrowserProviderSocket(webSocket)) {
+        if (utf8ByteLength(message) > MAX_EDGE_RESPONSE_BODY_BYTES + 64 * 1024) {
+          this.failPendingRequestsForConnector(webSocket, "browser_provider_response_too_large");
+          webSocket.close(1009, "Browser provider response too large");
+          return;
+        }
+        const reply = parseConnectorToEdgeMessage(message);
+        if (reply?.type === "http-response") {
+          const pending = this.pending.get(reply.requestId);
+          if (pending?.nativeBrowserRpcId === undefined || pending.connector !== webSocket) return;
+          this.pending.delete(reply.requestId);
+          clearTimeout(pending.timeout);
+          pending.releaseAbort();
+          const bytes = utf8ByteLength(reply.body);
+          pending.observeResponseBytes?.(bytes);
+          if (bytes > MAX_EDGE_RESPONSE_BODY_BYTES) {
+            pending.resolve(jsonResponse({ error: "browser_provider_response_too_large" }, 502));
+            return;
+          }
+          let rpc: unknown;
+          try { rpc = JSON.parse(reply.body); } catch { /* Failed exact response below. */ }
+          const success = reply.status >= 200 && reply.status < 300 && ![204, 205].includes(reply.status);
+          const normalProviderError = [502, 503, 504].includes(reply.status) && isRecord(rpc) && isRecord(rpc.error);
+          if (!isRecord(rpc) || JSON.stringify(rpc) !== reply.body || Object.keys(rpc).length !== 3 ||
+              rpc.jsonrpc !== "2.0" || rpc.id !== pending.nativeBrowserRpcId ||
+              Object.hasOwn(rpc, "result") === Object.hasOwn(rpc, "error") ||
+              (!success && !normalProviderError)) {
+            pending.resolve(jsonResponse({ error: "browser_provider_response_unconfirmed" }, 502));
+            webSocket.close(1008, "Browser provider response mismatch");
+            return;
+          }
+          if (success && isRecord(rpc.result) && rpc.result.isError !== true && pending.nativeMemberObserved) {
+            pending.nativeMemberCapture?.complete(pending.nativeMemberObserved,pending.nativeViewerObserved);
+          }
+          // This provider does not own the client's OAuth, session or HTTP
+          // controls, even when replying to a correlated native tool call.
+          pending.resolve(new Response(reply.body, { status: reply.status,
+            headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } }));
+          return;
+        }
+      }
       this.ctx.waitUntil(browserOnlyLane.receiveBrowserOnlyMessage(webSocket, message));
       return;
     }
@@ -1658,13 +1867,25 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   override webSocketClose(webSocket: WebSocket, code: number, _reason: string, wasClean: boolean): void {
-    if (this.#browserOnlyLane?.forget(webSocket)) return;
+    if (this.#browserOnlyLane?.forget(webSocket)) {
+      this.#nativeBrowserMembers.forget(webSocket);
+      this.#nativeViewerWire.forget(webSocket);
+      for (const [id,ack] of this.#pendingNativeMemberAcks) if (ack.socket === webSocket) this.#pendingNativeMemberAcks.delete(id);
+      this.failPendingRequestsForConnector(webSocket, "browser_provider_disconnected");
+      return;
+    }
     this.recordConnectorDisconnect(webSocket, { source: "close", closeCode: code, wasClean });
     this.failPendingRequestsForConnector(webSocket, "connector_disconnected");
   }
 
   override webSocketError(webSocket: WebSocket, _error: unknown): void {
-    if (this.#browserOnlyLane?.forget(webSocket)) return;
+    if (this.#browserOnlyLane?.forget(webSocket)) {
+      this.#nativeBrowserMembers.forget(webSocket);
+      this.#nativeViewerWire.forget(webSocket);
+      for (const [id,ack] of this.#pendingNativeMemberAcks) if (ack.socket === webSocket) this.#pendingNativeMemberAcks.delete(id);
+      this.failPendingRequestsForConnector(webSocket, "browser_provider_disconnected");
+      return;
+    }
     this.recordConnectorDisconnect(webSocket, { source: "error" });
     this.failPendingRequestsForConnector(webSocket, "connector_error");
   }
@@ -2632,21 +2853,40 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     const tabId = typeof invocation.arguments.tabId === "string"
       ? invocation.arguments.tabId
       : undefined;
+    const auxiliarySlot = readBrowserOnlyEnrollmentSlotPolicy(this.edgeEnv);
+    const explicitAuxiliary = auxiliarySlot?.runtimeId !== undefined && requestedRuntimeId === auxiliarySlot.runtimeId;
+    const auxiliaryRefRequested = tabId !== undefined && isNativeBrowserTabRef(tabId);
+    if (auxiliaryRefRequested && (invocation.name === "browser_open" || invocation.name === "browser_tabs" ||
+        invocation.name === "browser_finish_task")) {
+      return mcpToolError(body, "INVALID_ARGUMENT", "This browser operation takes a task context, not a tab reference.");
+    }
+    const auxiliaryRef = tabId && auxiliaryRefRequested && principal.ownerScope === "owner"
+      ? await this.ctx.storage.transaction(tx => readNativeBrowserTabRef(tx, principal.userId, tabId)).catch(() => null)
+      : null;
+    if (auxiliaryRefRequested && (!auxiliaryRef || auxiliaryRef.runtimeId !== auxiliarySlot?.runtimeId ||
+        typeof invocation.arguments.taskId === "string" && invocation.arguments.taskId !== auxiliaryRef.taskId)) {
+      return mcpToolError(body, "BROWSER_SESSION_STALE", "The bound cloud-browser tab is unavailable. No operation was dispatched.");
+    }
     // An omitted taskId is scoped to the originating conversation, never to
     // the owner or the currently focused Chrome window. Explicit task IDs
     // remain independent and remote/managed browser semantics are unchanged.
-    const defaultTaskId = invocation.arguments.taskId === undefined &&
-        requestedRuntimeId === undefined &&
+    const conversationTaskId = invocation.arguments.taskId === undefined &&
+        (requestedRuntimeId === undefined || explicitAuxiliary) &&
         (invocation.arguments.browserMode === undefined || invocation.arguments.browserMode === "personal") &&
         (invocation.name === "browser_open" || invocation.name === "browser_finish_task")
-      ? await personalBrowserSessionTaskId(request, body, principal.userId)
+      ? await personalBrowserSessionTaskId(request, body, principal.userId,
+        explicitAuxiliary ? auxiliarySlot?.runtimeId : undefined)
       : undefined;
+    // A new unbound native open may create its own task even when the
+    // caller has no conversation metadata. Discovery never invents a task.
+    const defaultTaskId = conversationTaskId ?? (explicitAuxiliary && invocation.name === "browser_open" &&
+      invocation.arguments.taskId === undefined ? "task-" + crypto.randomUUID() : undefined);
     const taskId = typeof invocation.arguments.taskId === "string"
       ? invocation.arguments.taskId
-      : defaultTaskId;
+      : auxiliaryRef?.taskId ?? defaultTaskId;
 
     const affinityDeviceIds = new Set<string>();
-    let affinityRuntime: BrowserRuntimeAffinity | undefined;
+    let affinityRuntime: BrowserRuntimeAffinity | undefined = auxiliaryRef ?? undefined;
     for (const [kind, id] of [["tab", tabId], ["task", taskId]] as const) {
       if (!id) continue;
       const [deviceId, storedRuntimeAffinity] = await Promise.all([
@@ -2688,6 +2928,32 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     const remoteAttachment = remoteConnector
       ? this.readConnectorAttachment(remoteConnector)
       : null;
+    const wantsAuxiliary = auxiliarySlot !== null &&
+      (explicitAuxiliary || affinityRuntime?.runtimeId === auxiliarySlot.runtimeId);
+    const lane = wantsAuxiliary ? this.#browserOnlyLane : undefined;
+    const nativeOAuth = lane ? this.getControlRuntime().oauth : undefined;
+    const explicitMemberOrigin = (invocation.name === "browser_open" || invocation.name === "browser_navigate")
+      ? nativeMemberRequestedOrigin(invocation.arguments.url) : null;
+    let nativeMemberActor: NativeMemberActor | undefined;
+    const verifyNativeClient = nativeOAuth instanceof EdgeOwnerOAuth && lane
+      ? (async (tx, expected) => {
+          const proof = await nativeOAuth.authenticatePinnedBrowserOnlyClient(request, tx, expected, !!(explicitMemberOrigin || auxiliaryRef));
+          nativeMemberActor = proof?.nativeMemberSession;
+          return proof;
+        }) satisfies Parameters<typeof lane.authorizeNativeBrowserProvider>[4]
+      : null;
+    const canStartNative = auxiliarySlot !== null && explicitAuxiliary && invocation.name === "browser_open" && !tabId &&
+      !affinityRuntime && !affinityDeviceIds.size && typeof invocation.arguments.url === "string" &&
+      prepareNativeBrowserProviderRequest(body, auxiliarySlot.runtimeId, defaultTaskId) !== null;
+    const auxiliary = wantsAuxiliary && principal.ownerScope === "owner" && auxiliarySlot.ownerUserId === principal.userId &&
+      lane && verifyNativeClient
+      ? await lane.describeNativeBrowserProvider(auxiliarySlot.runtimeId, canStartNative, principal, verifyNativeClient)
+      : null;
+    // An exact target is never handed to the primary/Companion if the native
+    // policy or provider is absent or an old reference cannot be proved.
+    if (wantsAuxiliary && !auxiliary) {
+      return mcpToolError(body, "RUNTIME_UNAVAILABLE", "The authorized cloud browser provider is unavailable. No operation was dispatched.");
+    }
     const remoteRuntimeId = await this.getOrCreatePrimaryRuntimeId();
     const route = selectBrowserExecutionRoute({
       ...(requestedDeviceId === undefined ? {} : { requestedDeviceId }),
@@ -2704,9 +2970,123 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           : { browserEpoch: remoteAttachment.runtime.browserEpoch }),
       },
       companionDeviceIds: browserCompanions.map((candidate) => candidate.deviceId),
+      ...(auxiliary === null ? {} : { auxiliary }),
     });
     if (route.kind === "error") {
       return mcpToolError(body, route.code, route.message);
+    }
+    if (route.kind === "auxiliary") {
+      const denied = () => mcpToolError(body, "RUNTIME_UNAVAILABLE",
+        "The authorized cloud browser provider is unavailable. Do not retry an unconfirmed action.");
+      const providerBody = auxiliaryRef && isRecord(body) && isRecord(body.params)
+        ? { ...body, params: { ...body.params, arguments: { ...invocation.arguments, tabId: auxiliaryRef.nativeTabId } } }
+        : body;
+      if (!auxiliary || !lane || !verifyNativeClient ||
+          prepareNativeBrowserProviderRequest(providerBody, auxiliary.runtimeId, defaultTaskId) === null ||
+          (tabId !== undefined && !auxiliaryRef) ||
+          ((invocation.name === "browser_open" || invocation.name === "browser_finish_task") && !taskId) ||
+          (invocation.name === "browser_finish_task" && !affinityRuntime)) return denied();
+      const target = await lane.authorizeNativeBrowserProvider(auxiliary.runtimeId, route.state === "start",
+        request.signal, principal, verifyNativeClient);
+      if (!target || request.signal.aborted) return denied();
+      // A selector and frame arrival are not authority. Admission uses the
+      // current authenticated native owner request and its actual tab effect.
+      const conversation = await personalBrowserSessionTaskId(request, body, principal.userId, target.runtimeId);
+      const memberSession = conversation ?? taskId;
+      const requestedSession = request.headers.get("mcp-session-id");
+      if (requestedSession !== null && !/^[\x21-\x7e]{1,256}$/u.test(requestedSession)) return denied();
+      const matchedSession = (auxiliaryRef || invocation.name === "browser_finish_task" || invocation.name === "browser_tabs")
+        ? await this.ctx.storage.transaction(tx => this.#nativeBrowserMembers.readBoundNativeSession(tx,target.socket,principal.userId,{
+            ...(auxiliaryRef ? {alias:auxiliaryRef.alias} : {}), ...(taskId ? {taskId} : {}),
+            ...(conversation ? {session:conversation} : {}),
+          })).catch(() => null) : null;
+      if ((auxiliaryRef || invocation.name === "browser_finish_task") && !matchedSession) return denied();
+      // A tab-addressed action can only use its already-held server session.
+      // Opening/discovery can establish its own ordinary native conversation.
+      const relaySession = matchedSession ?? requestedSession ?? memberSession ?? "native-discovery-" + crypto.randomUUID();
+      let observedMember: NativeMemberObservation | undefined, observedViewer: ViewerObservation | undefined;
+      const nativeCapture: NativeMemberCapture | undefined = explicitMemberOrigin && taskId && memberSession
+        ? { expected: { taskId, origin: explicitMemberOrigin, ...(auxiliaryRef ? {nativeTabId: auxiliaryRef.nativeTabId} : {}) },
+            complete: (member,viewer) => { observedMember = member; observedViewer = viewer; } } : undefined;
+      if (explicitMemberOrigin && (!nativeCapture || !nativeMemberActor ||
+          nativeMemberActor.expiresAtMs - Date.now() < 60_000)) return denied();
+      if (auxiliaryRef && memberSession && nativeMemberActor && invocation.name !== "browser_close_tab") {
+        await this.#nativeBrowserMembers.refreshActor(target.socket, principal.userId, auxiliaryRef.alias,
+          memberSession, nativeMemberActor, request.signal);
+      }
+      const response = await runNativeBrowserProvider({
+        body: providerBody, target, runtimeId: auxiliary.runtimeId,
+        ...(affinityRuntime ? { browserEpoch: affinityRuntime.browserEpoch } : {}),
+        ...(defaultTaskId ? { defaultTaskId } : {}),
+        signal: request.signal,
+        send: async wire => {
+          if (tabId && auxiliaryRef) {
+            const ref = await this.ctx.storage.transaction(tx => readNativeBrowserTabRef(tx, principal.userId, tabId));
+            if (!ref || ref.runtimeId !== target.runtimeId || ref.browserEpoch !== target.browserEpoch ||
+                ref.nativeTabId !== auxiliaryRef.nativeTabId || ref.taskId !== auxiliaryRef.taskId ||
+                !await target.check()) return denied();
+          }
+          return this.relayAuthenticatedRequestTo(request, wire, principal, target.socket,
+            EDGE_PROTOCOL_VERSION, denied, EDGE_RELAY_TIMEOUT_MS,
+            { internalSessionId: relaySession, ...(nativeCapture ? {memberCapture:nativeCapture} : {}) });
+        },
+      });
+      if (!response || !await target.check()) return denied();
+      if (!response.ok) return response;
+      const rpc: unknown = await response.clone().json().catch(() => null);
+      if (!isRecord(rpc) || !isRecord(rpc.result)) return denied();
+      if (rpc.result.isError === true) return await target.check() ? response : denied();
+      const translated = await this.ctx.storage.transaction(async tx => {
+        if (invocation.name === "browser_open" && taskId &&
+            await tx.get(browserAffinityKey(principal.userId, "task", taskId)) !== undefined) return null;
+        const projected = await projectNativeBrowserProviderResult(tx, rpc, {
+          owner: principal.userId, operation: invocation.name,
+          binding: { version: 3, runtimeId: target.runtimeId, browserEpoch: target.browserEpoch },
+          ...(taskId ? { taskId } : {}),
+          ...(auxiliaryRef ? { selected: auxiliaryRef } : {}),
+          live: () => !request.signal.aborted && lane.isNativeBrowserProviderSocket(target.socket) &&
+            target.socket.readyState === 1,
+        });
+        if (!projected) return null;
+        const projectedResult = projected.result;
+        const source = isRecord(projectedResult) ? projectedResult.structuredContent : null;
+        const closed = isRecord(source) && source.completed === true
+          ? invocation.name === "browser_close_tab" && auxiliaryRef ? [auxiliaryRef.alias]
+            : invocation.name === "browser_finish_task" ? readClosedBrowserTabIds(source) : []
+          : [];
+        if (closed.length) await this.#nativeBrowserMembers.recordClosed(tx, target.socket, principal.userId, closed);
+        if (!nativeCapture) return { projected, member: null, actor: undefined, closed };
+        const alias = auxiliaryRef?.alias ?? (isRecord(source) && isRecord(source.tab) ? source.tab.tabId : null);
+        const actor = nativeMemberActor;
+        if (typeof alias !== "string" || !actor || !memberSession || !observedMember)
+          throw Error("The native browser did not confirm the authorized member");
+        const member = await this.#nativeBrowserMembers.admit(tx, target.socket, alias, memberSession, actor, observedMember,
+          request.signal);
+        if (!member) throw Error("The native browser member is not current");
+        return { projected, member, actor, closed };
+      }).catch(() => null);
+      if (!translated || !await target.check() ||
+          (translated.member && (!translated.actor ||
+            !this.#nativeBrowserMembers.arm(translated.member, translated.actor, target.socket, relaySession)))) return denied();
+      if (translated.closed.length) {
+        this.#nativeBrowserMembers.forgetClosed(target.socket, principal.userId, translated.closed);
+        this.#nativeViewerWire.forgetClosed(target.socket, principal.userId, translated.closed);
+      }
+      let result = translated.projected;
+      if (translated.member && observedViewer &&
+          await this.#nativeViewerWire.installOpened(observedViewer,principal.userId,translated.member.alias,invocation.name === "browser_open")) {
+        if (invocation.name === "browser_open") {
+          const targetReceipt = await this.#nativeViewerWire.readForOpen(target.socket,principal.userId,translated.member.alias);
+          const viewerUrl = targetReceipt ? await this.getBrowserOnlyReadOnlyViewer()?.link(targetReceipt).catch(() => null) : null;
+          const envelope = result.result;
+          if (viewerUrl && isRecord(envelope) && isRecord(envelope.structuredContent) && isRecord(envelope.structuredContent.tab)) {
+            result = { ...result, result: { ...envelope, structuredContent: { ...envelope.structuredContent,
+              tab: { ...envelope.structuredContent.tab, viewerUrl } } } };
+          }
+        }
+      }
+      if (!await target.check()) return denied();
+      return new Response(JSON.stringify(result), { status: response.status, headers: response.headers });
     }
     if (route.kind === "remote" || route.kind === "primary-default") {
       return null;
@@ -4520,9 +4900,14 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     protocolVersion: typeof EDGE_PROTOCOL_VERSION | typeof COMPANION_PROTOCOL_VERSION,
     unavailableResponse?: () => Response,
     timeoutMs = EDGE_RELAY_TIMEOUT_MS,
+    nativeBrowserProvider?: NativeProviderRelayMetadata,
   ): Promise<Response> {
     const url = new URL(request.url);
     const path = `${url.pathname}${url.search}`;
+    if (nativeBrowserProvider && (request.method !== "POST" || path !== "/mcp" ||
+        !this.#browserOnlyLane?.isNativeBrowserProviderSocket(connector) || request.signal.aborted)) {
+      return unavailableResponse?.() ?? jsonResponse({ error: "browser_provider_unavailable" }, 503);
+    }
     if (!isAllowedEdgeRequest(request.method, path)) {
       return jsonResponse({ error: "edge_route_not_allowed" }, 404);
     }
@@ -4535,6 +4920,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     let parsedBody: unknown;
     try { parsedBody = JSON.parse(body); } catch { /* Other protocol requests are unchanged. */ }
     const invocation = readMcpToolInvocation(parsedBody);
+    if (nativeBrowserProvider && (invocation?.id === null || invocation?.id === undefined))
+      return unavailableResponse?.() ?? jsonResponse({ error: "browser_provider_unavailable" }, 503);
     const writerBatch = Array.isArray(parsedBody) && parsedBody.some(entry => {
       const call = readMcpToolInvocation(entry);
       return call && isReceiptWriterTool(call.name, call.arguments);
@@ -4588,7 +4975,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       requestId,
       method: request.method as EdgeHttpRequestMessage["method"],
       path,
-      headers: { ...collectAllowedRequestHeaders(request.headers), [BROWSER_LATENCY_ID_HEADER]: rootId },
+      headers: { ...collectAllowedRequestHeaders(request.headers),
+        ...(nativeBrowserProvider ? { "mcp-session-id": nativeBrowserProvider.internalSessionId } : {}),
+        [BROWSER_LATENCY_ID_HEADER]: rootId },
       body,
       principal,
     };
@@ -4626,14 +5015,18 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         releaseAbort,
         observeResponseBytes: bytes => { responseBytes = bytes; },
         ...(receiptBinding === undefined ? {} : { receiptDispatch: true as const }),
+        ...(nativeBrowserProvider && invocation?.id != null ? { nativeBrowserRpcId: invocation.id } : {}),
+        ...(nativeBrowserProvider?.memberCapture ? { nativeMemberCapture: nativeBrowserProvider.memberCapture } : {}),
         connector,
         ...(unavailableResponse === undefined ? {} : { unavailableResponse }),
       });
 
-      if (protocolVersion === EDGE_PROTOCOL_VERSION) {
+      if (protocolVersion === EDGE_PROTOCOL_VERSION && !nativeBrowserProvider) {
         this.updateConnectorTelemetry({ type: "request", at: new Date().toISOString(), requestId });
       }
       try {
+        if (nativeBrowserProvider && (request.signal.aborted ||
+            !this.#browserOnlyLane?.isNativeBrowserProviderSocket(connector))) throw new Error("Native browser closed");
         connector.send(JSON.stringify(envelope));
       } catch {
         clearTimeout(timeout);
@@ -5040,14 +5433,17 @@ async function readMcpStructuredContent(
   return body.result.structuredContent;
 }
 
-async function personalBrowserSessionTaskId(request: Request, body: unknown, userId: string): Promise<string | undefined> {
+async function personalBrowserSessionTaskId(request: Request, body: unknown, userId: string,
+  nativeProvider?: string): Promise<string | undefined> {
   const session = progressSession(body);
   const header = request.headers.get("x-openai-session")?.trim();
   const source = session ? ["conversation", session]
     : header && header.length <= 200 ? ["openai-session", header] : undefined;
   // With no originating session, do not guess from another agent's active task.
   if (!source) return undefined;
-  const bytes = new TextEncoder().encode(JSON.stringify(["personal-browser-task:v1", userId, ...source]));
+  const bytes = new TextEncoder().encode(JSON.stringify(nativeProvider
+    ? ["personal-browser-task:v1", userId, "provider", nativeProvider, ...source]
+    : ["personal-browser-task:v1", userId, ...source]));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return "task-session-" + Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }

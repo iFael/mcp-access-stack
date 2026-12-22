@@ -1,8 +1,9 @@
 import { EDGE_PROTOCOL_VERSION } from "../protocol.js";
 import { isBoundedBrowserOnlyJws, MAX_BROWSER_ONLY_WIRE_PROOF_CHARS } from "./browser-only-challenge-request.js";
 import { isBrowserOnlyInitialProofAttemptId, readCurrentObservedBrowserOnlyEnrollment } from "./browser-only-pending-enrollment.js";
+import { readCurrentNativeBrowserProviderConsent } from "./native-browser-provider-authority.js";
 import type { AccountStorage } from "./account-store.js";
-import { isCurrentBrowserOnlyInitialEnrollmentPolicy, readBrowserOnlyInitialEnrollmentPolicy,
+import { isCurrentBrowserOnlyInitialEnrollmentPolicy, readBrowserOnlyInitialEnrollmentPolicy, readBrowserOnlyNativeEnrollmentPolicy,
   type BrowserOnlyInitialEnrollmentPolicy, type EdgeControlPlaneEnv } from "./runtime.js";
 
 const roleHeader = "x-mcp-connector-role";
@@ -84,6 +85,30 @@ type DeploymentWireEndpoint = { stage: "worker" } | { stage: "durable-object"; s
   transaction<T>(work: (tx: Pick<AccountStorage, "get">) => Promise<T>): Promise<T>;
 } };
 
+function readWirePolicy(env:EdgeControlPlaneEnv):BrowserOnlyInitialEnrollmentPolicy|null{
+  const raw=env.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY;
+  if(raw!==undefined){
+    try {
+      const version=JSON.parse(raw)?.version;
+      if(version===2)return readBrowserOnlyNativeEnrollmentPolicy(env);
+      if(version!==1)return null;
+    }catch{return null;}
+  }
+  return readBrowserOnlyInitialEnrollmentPolicy(env);
+}
+function currentWirePolicy(policy:BrowserOnlyInitialEnrollmentPolicy):boolean{
+  return policy.nativeProvider?
+    !!(policy.nativeProvider.stillConfigured()&&policy.deploymentIngress?.stillConfigured()):
+    isCurrentBrowserOnlyInitialEnrollmentPolicy(policy);
+}
+function sameNativeConfig(a:BrowserOnlyInitialEnrollmentPolicy,b:BrowserOnlyInitialEnrollmentPolicy):boolean{
+  const x=a.nativeProvider,y=b.nativeProvider;
+  if(!x||!y)return !x&&!y;
+  return x.version===y.version&&x.scope===y.scope&&x.revision===y.revision&&x.clientId===y.clientId&&
+    x.redirectUri===y.redirectUri&&x.profileId===y.profileId&&x.sourceCommit===y.sourceCommit&&
+    x.archiveSha256===y.archiveSha256&&x.catalogContractRevision===y.catalogContractRevision&&
+    JSON.stringify(x.approvedArtifact??null)===JSON.stringify(y.approvedArtifact??null)&&x.installGrantSha256===y.installGrantSha256;
+}
 /** Pin this composition to the exact opt-in configuration. Worker ingress
  * precedes DO resolution; only the DO checks independently persisted consent. */
 export function createDeploymentBrowserOnlyIngress(env: DeploymentWireEnv, endpoint: DeploymentWireEndpoint): Readonly<{
@@ -91,15 +116,15 @@ export function createDeploymentBrowserOnlyIngress(env: DeploymentWireEnv, endpo
   readPolicy(): BrowserOnlyInitialEnrollmentPolicy | null;
 }> | null {
   if (env.MCP_EDGE_ENABLED !== "true") return null;
-  const policy = readBrowserOnlyInitialEnrollmentPolicy(env);
+  const policy = readWirePolicy(env);
   const expected = policy?.deploymentIngress;
-  if (!policy || !expected || !isCurrentBrowserOnlyInitialEnrollmentPolicy(policy)) return null;
+  if (!policy || !expected || !currentWirePolicy(policy)) return null;
   const digest = new Uint8Array(32);
   for (let index = 0; index < digest.length; index++) {
     digest[index] = Number.parseInt(expected.ingressSha256.slice(index * 2, index * 2 + 2), 16);
   }
   const checkIngress = createBrowserOnlyIngressGate(digest);
-  const readPolicy = () => env.MCP_EDGE_ENABLED === "true" && isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ? policy : null;
+  const readPolicy = () => env.MCP_EDGE_ENABLED === "true" && currentWirePolicy(policy) ? policy : null;
   const gate: BrowserOnlyProtectedWireGate = async (request, stage, mode) => {
     if (endpoint.stage !== stage || !readPolicy() || request.signal.aborted) return false;
     try {
@@ -109,8 +134,11 @@ export function createDeploymentBrowserOnlyIngress(env: DeploymentWireEnv, endpo
           !readPolicy() || request.signal.aborted) return false;
       if (endpoint.stage === "durable-object") {
         const storage = endpoint.storage;
-        const observed = await storage.transaction(tx => !request.signal.aborted && readPolicy()
-          ? readCurrentObservedBrowserOnlyEnrollment(tx, policy) : Promise.resolve(null));
+        const observed = await storage.transaction(async tx => {
+          if(request.signal.aborted||!readPolicy())return null;
+          const e=await readCurrentObservedBrowserOnlyEnrollment(tx,policy);
+          return e&&(!policy.nativeProvider||await readCurrentNativeBrowserProviderConsent(tx,policy,e))?e:null;
+        });
         if (!observed) return false;
       }
       return !!readPolicy() && !request.signal.aborted;
@@ -132,10 +160,10 @@ export async function authorizeBrowserOnlyWire(
 ): Promise<BrowserOnlyInitialEnrollmentPolicy | null> {
   if (!gate || env.MCP_EDGE_ENABLED !== "true" || request.signal.aborted) return null;
   try {
-    const policy = readBrowserOnlyInitialEnrollmentPolicy(env);
+    const policy = readWirePolicy(env);
     if (!policy || policy.slot.origin !== url.origin || !await gate(request, stage, mode) || request.signal.aborted) return null;
-    const current = readBrowserOnlyInitialEnrollmentPolicy(env);
-    return current && isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) &&
+    const current = readWirePolicy(env);
+    return current && currentWirePolicy(policy) && sameNativeConfig(policy,current) &&
         current.deploymentIngress?.enrollmentOperationId === policy.deploymentIngress?.enrollmentOperationId &&
         current.deploymentIngress?.keyFingerprint === policy.deploymentIngress?.keyFingerprint &&
         current.deploymentIngress?.ingressSha256 === policy.deploymentIngress?.ingressSha256 &&

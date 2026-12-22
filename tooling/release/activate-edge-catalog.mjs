@@ -1,9 +1,11 @@
+import {readVm2AutomationBindings,vm2AutomationCommitment} from "./edge-vm2-launch-rollout.mjs";
 import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { compareWorkerVersions, validRequestSignalRollout } from "./compare-cloudflare-worker-versions.mjs";
 import { readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
-import { vm2RolloutLane } from "./edge-vm2-launch-rollout.mjs";
+import { vm2NativeRotation, vm2RolloutLane } from "./edge-vm2-launch-rollout.mjs";
+import { assertActivationNativeRotationWitness } from "./vm2-native-rotation-witness.mjs";
 
 const REVISION = /^[a-f0-9]{64}$/u;
 const TOOL = /^[a-z][a-z0-9_]{0,63}$/u;
@@ -86,6 +88,8 @@ export function parseInput(env, mode) {
       env.CLOUDFLARE_API_TOKEN.length < 12) deny("INPUT_INVALID");
   if (mode === "deploy" && (!UUID.test(env.EDGE_CATALOG_STAGE_OPERATION_ID ?? "") || env.EDGE_CATALOG_STAGE_OPERATION_ID === env.EDGE_CATALOG_OPERATION_ID)) deny("STAGE_OPERATION_INVALID");
   const vm2Lane = vm2RolloutLane(env);
+  const vm2Automation=readVm2AutomationBindings(env);
+  if(vm2AutomationCommitment(vm2Automation)!==(env.VM2_STAGE_AUTOMATION_SHA256??""))deny("VM2_AUTOMATION_STAGE_MISMATCH");
   if (mode === "prepare" &&
       (!UUID.test(env.NEW_DEPLOYMENT_ID ?? "") ||
        vm2Lane === "none" && (typeof env.MCP_CONTRACT_PREPARE_TOKEN !== "string" ||
@@ -94,7 +98,7 @@ export function parseInput(env, mode) {
   return {
     accountId: env.CLOUDFLARE_ACCOUNT_ID,
     token: env.CLOUDFLARE_API_TOKEN,
-    vm2Lane,
+    vm2Lane, vm2Rotation: vm2NativeRotation(env),vm2Automation,
     deployment: env.EXPECTED_ACTIVE_DEPLOYMENT_ID,
     activeVersion: env.EXPECTED_ACTIVE_VERSION_ID,
     targetVersion: env.STAGED_VERSION_ID,
@@ -108,7 +112,7 @@ export function parseInput(env, mode) {
 }
 export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
   const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch";
-  const bindingParity = vm2 ? p?.vm2BindingDelta === (phase === "before" ? "added" : "unchanged") :
+  const bindingParity = vm2 ? p?.vm2BindingDelta === (phase === "before" && !input.vm2Rotation ? "added" : "unchanged") :
     catalog.plannedPlainVarAddition === undefined
     ? ["matching", "unverified"].includes(p?.bindingMetadataParity)
     : p?.plannedPlainVarAddition === (phase === "before" ? "added" : "unchanged");
@@ -133,8 +137,11 @@ export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
       p.referenceBindingInspection?.type !== "secret_text" ||
       !runtimeMatches ||
       !bindingParity ||
-      p.status !== (!vm2 && phase === "before" ? "different_script" : "matching_script") ||
-      p.scriptEtagEqual !== (vm2 || phase !== "before")) deny("DEPLOYMENT_CAS_MISMATCH");
+      (input.vm2Rotation && phase === "before" ?
+        typeof p.scriptEtagEqual !== "boolean" ||
+          p.status !== (p.scriptEtagEqual ? "matching_script" : "different_script") :
+        p.status !== (!vm2 && phase === "before" ? "different_script" : "matching_script") ||
+          p.scriptEtagEqual !== (vm2 || phase !== "before"))) deny("DEPLOYMENT_CAS_MISMATCH");
   return true;
 }
 export function verifyHealth(health, phase) {
@@ -206,7 +213,7 @@ async function health(fetchImpl) {
 }
 const provenance = (input, compare) =>
   compare({ accountId: input.accountId, token: input.token, referenceVersionId: input.targetVersion,
-    ...(!input.vm2Lane || input.vm2Lane === "none" ? {} : { vm2Lane: input.vm2Lane }),
+    ...(!input.vm2Lane || input.vm2Lane === "none" ? {} : { vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation === true,vm2Automation:input.vm2Automation??null }),
     ...(CATALOG.plannedPlainVarAddition === undefined ? {} : { plannedPlainVarAddition: CATALOG.plannedPlainVarAddition }),
     ...(CATALOG.plannedRequestSignalOptIn === undefined ? {} : { plannedRequestSignalOptIn: CATALOG.plannedRequestSignalOptIn }) });
 const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -232,7 +239,7 @@ export async function preflight(input, {compare = compareWorkerVersions, fetchIm
 
 export async function deployOnce(input, {
   compare = compareWorkerVersions, fetchImpl = fetch, sleep = sleepDefault, codeOnly = false,
-  readStageInventory = readCloudflareOperationVersions, onWriteAcknowledged = () => {},
+  readStageInventory = readCloudflareOperationVersions, onWriteAcknowledged = () => {}, verifyRotation,
 } = {}) {
   if (!UUID.test(input.stageOperationId ?? "") || input.stageOperationId === input.operationId) {
     deny("STAGE_OPERATION_INVALID");
@@ -248,7 +255,11 @@ export async function deployOnce(input, {
     }, {fetchImpl});
   } catch { deny("STAGE_INVENTORY_UNVERIFIED"); }
   if (observed?.count !== 1 || observed.versionId !== input.targetVersion) deny("STAGE_INVENTORY_UNVERIFIED");
-  // The bounded inventory read takes time; check the active CAS again before a write.
+  if (input.vm2Rotation && phase !== "deployed") {
+    if (typeof verifyRotation !== "function") deny("VM2_ROTATION_WITNESS_UNVERIFIED");
+    try { await verifyRotation(); } catch { deny("VM2_ROTATION_WITNESS_UNVERIFIED"); }
+  }
+  // The bounded inventory/authority read takes time; check the active CAS again before a write.
   verifyProvenance(await provenance(input, compare), input,
     phase === "deployed" ? "after" : "before", phase === "deployed" ? input.deployment : undefined);
   if (phase === "deployed") {
@@ -394,7 +405,15 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
       await preflight(input, { codeOnly: CATALOG.mode === "code-only" || input.vm2Lane !== "none" });
       console.log("EDGE_CATALOG_PREFLIGHT_VERIFIED");
     } else if (mode === "deploy") {
-      const receipt = await deployOnce(input, {codeOnly: CATALOG.mode === "code-only" || input.vm2Lane !== "none", onWriteAcknowledged: id => console.log("EDGE_CATALOG_DEPLOYMENT_WRITE_ACK id=" + id)});
+      const receipt = await deployOnce(input, {codeOnly: CATALOG.mode === "code-only" || input.vm2Lane !== "none", onWriteAcknowledged: id => console.log("EDGE_CATALOG_DEPLOYMENT_WRITE_ACK id=" + id),
+        verifyRotation: async () => {
+          try { await assertActivationNativeRotationWitness(process.env); }
+          finally {
+            delete process.env.GH_TOKEN;
+            delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+            delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+          }
+        }});
       if (!process.env.GITHUB_OUTPUT) deny("GITHUB_OUTPUT_MISSING");
       appendFileSync(process.env.GITHUB_OUTPUT, "deployment_id=" + receipt + "\n");
       console.log("EDGE_CATALOG_DEPLOYMENT_VERIFIED id=" + receipt);

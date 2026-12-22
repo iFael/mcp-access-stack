@@ -289,7 +289,7 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   const yaml = parsed.toJS();
   assert.deepEqual(Object.keys(yaml.on.workflow_dispatch.inputs), [
     "expected_main_sha", "expected_active_deployment_id", "expected_active_version_id",
-    "expected_contract_revision", "vm2_rollout_lane", "operation_id",
+    "expected_contract_revision", "vm2_rollout_lane", "vm2_native_rotation", "vm2_acquire_only", "operation_id",
   ]);
   for (const name of ["expected_active_deployment_id", "expected_active_version_id",
     "expected_contract_revision"]) {
@@ -298,6 +298,10 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   assert.deepEqual(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch"]);
   assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
   assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.required, false);
+  const acquisitionInput=yaml.on.workflow_dispatch.inputs.vm2_acquire_only;
+  assert.equal(acquisitionInput.required,false);
+  assert.equal(acquisitionInput.default,false);
+  assert.equal(acquisitionInput.type,"boolean");
   assert.equal(yaml.on.workflow_dispatch.inputs.operation_id.required, true);
   assert.equal(yaml["run-name"], "mcp-edge-stage-${{ inputs.operation_id }}");
   assert.match(workflow, /"mcp-edge-stage-" \+ env\.OPERATION_ID/u);
@@ -315,7 +319,20 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   const upload = steps.findIndex(s => s.id === "upload");
   const verify = steps.findIndex(s => s.id === "verify");
   const pins = steps.findIndex(s => s.id === "pins");
-  assert.ok(build >= 0 && build < pins && pins < check && check < pre && pre < upload && upload < verify);
+  const acquire=steps.findIndex(s=>s.name==="Acquire official signed artifact without Edge write or installation");
+  assert.ok(build >= 0 && build < pins && pins < check && check < pre && pre < acquire && acquire < upload && upload < verify);
+  assert.equal(steps[acquire].if,"${{ inputs.vm2_acquire_only }}");
+  assert.equal(steps[upload].if,"${{ !inputs.vm2_acquire_only }}");
+  assert.equal(steps[verify].if,"${{ !inputs.vm2_acquire_only }}");
+  assert.equal(steps.find(s=>s.name==="Return immutable version ID, NOT a traffic deployment").if,
+    "${{ steps.verify.outcome == 'success' }}");
+  assert.match(steps[acquire].run,/await acquireStageNativeArtifact\(process.env\)/u);
+  assert.doesNotMatch(steps[acquire].run,/wrangler|secret-file|--install|systemctl|sudo/u);
+  assert.ok(!Object.values(steps[acquire].env).some(v=>/secrets\.MCP_/u.test(v)));
+  const guard=yaml.jobs.preflight.steps.find(s=>s.env?.EDGE_VM2_ACQUIRE_ONLY);
+  assert.ok(guard);
+  assert.equal(guard.env.EDGE_VM2_ACQUIRE_ONLY,"${{ inputs.vm2_acquire_only }}");
+  assert.ok(guard.run.includes('[[ "$EDGE_VM2_ACQUIRE_ONLY" == false || ( "$EDGE_VM2_ACQUIRE_ONLY" == true && "$EDGE_VM2_NATIVE_ROTATION" == true && "$EDGE_VM2_ROLLOUT_LANE" == native ) ]]'));
   assert.match(steps[pins].run, /stage-edge-cas-candidate\.mjs pins/u);
   for (const step of [steps[check], steps[pre], steps[upload], steps[verify]]) {
     assert.equal(step.env.EXPECTED_ACTIVE_DEPLOYMENT_ID, "${{ steps.pins.outputs.deployment_id }}");
@@ -477,4 +494,237 @@ test("candidate runtime must match the exact configured request signal opt-in lo
   ]) await assert.rejects(read(bad), /EDGE_CAS_STAGE_VERSION_RUNTIME_UNVERIFIED/u);
   assert.throws(() => verifyLocalCandidate({ ...config, ...runtime, compatibility_flags: [] },
     source, runtimePlan.targetRevision, catalog), /EDGE_CAS_STAGE_CONFIG_DRIFT/u);
+});
+
+import { generateKeyPairSync, createHash } from "node:crypto";
+import { readVm2NativeStageSecrets, readVm2LaunchStageSecrets, readVm2NativeRotationStageSecrets } from "./edge-vm2-launch-rollout.mjs";
+const vm2Now = 1797970000000;
+const vm2Source = "1".repeat(40), vm2Archive = "2".repeat(64), vm2Catalog = "3".repeat(64);
+function nativeVm2Fixture() {
+  const spki = generateKeyPairSync("ed25519").publicKey.export({type:"spki",format:"der"});
+  const fingerprint = createHash("sha256").update(spki).digest("hex");
+  const slot = {
+    version:1, revision:1, ownerUserId:"usr_00000000-0000-4000-8000-000000000001",
+    registrationId:"brg_00000000-0000-4000-8000-000000000002",
+    runtimeId:"rt_00000000-0000-4000-8000-000000000003"
+  };
+  const expires = new Date(vm2Now + 120000).toISOString();
+  const ingress = {
+    version:1, enabled:true, slotId:"auxiliary", purpose:"browser-only", slotRevision:slot.revision,
+    ownerUserId:slot.ownerUserId, registrationId:slot.registrationId, runtimeId:slot.runtimeId,
+    audience:"https://mcp-access-stack.rafaeldamasio77.workers.dev/connector",
+    enrollmentOperationId:"00000000-0000-4000-8000-000000000004", keyVersion:1,
+    keyFingerprint:fingerprint, ingressSha256:"4".repeat(64), expiresAt:expires
+  };
+  const policy = {version:2,scope:"personal-public-https-v1",revision:1,
+    clientId:"test-native-client",redirectUri:"https://example.com/oauth",profileId:"test-profile",
+    sourceCommit:vm2Source,archiveSha256:vm2Archive,catalogContractRevision:vm2Catalog};
+  const env = {GITHUB_SHA:vm2Source,MCP_BROWSER_ONLY_AUX_SLOT:JSON.stringify(slot),
+    MCP_BROWSER_ONLY_PROTECTED_INGRESS:JSON.stringify(ingress),
+    MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT:expires,
+    MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI:spki.toString("hex"),
+    MCP_BROWSER_ONLY_WATCH_PROFILE_ID:policy.profileId,
+    MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:JSON.stringify(policy)};
+  const options={clock:()=>vm2Now,readClient:()=>true,expectedCatalogRevision:vm2Catalog};
+  return {env,policy,options};
+}
+test("native VM2 rollout accepts exact V2 owner scope without legacy sites", async () => {
+  const {env,policy,options}=nativeVm2Fixture();
+  const result=await readVm2NativeStageSecrets(env,options);
+  assert.equal(Object.keys(result).length,6);
+  assert.equal(result.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY,JSON.stringify(policy));
+  for(const mutant of [{...policy,sites:[]},{...policy,profileId:"wrong"},{...policy,sourceCommit:"a".repeat(40)},
+    {...policy,catalogContractRevision:"a".repeat(64)},{...policy,installGrantSha256:"f".repeat(64)}]){
+    await assert.rejects(readVm2NativeStageSecrets({...env,MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:JSON.stringify(mutant)},options));
+  }
+  // The V1 contract and explicit site rules are unaffected.
+  const old={version:1,revision:1,clientId:policy.clientId,redirectUri:policy.redirectUri,
+    sites:[{siteId:"wiki",origin:"https://example.com"}]};
+  assert.equal((await readVm2NativeStageSecrets({...env,MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:JSON.stringify(old)},options))
+    .MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY,JSON.stringify(old));
+});
+test("native release transition requires independently authenticated exact signed package and install grant evidence", async () => {
+  const {env,policy,options}=nativeVm2Fixture();
+  const artifact={repositoryId:"1379020190",sourceCommit:vm2Source,archiveLength:12,archiveSha256:vm2Archive,
+    manifestSha256:"5".repeat(64),bundleSha256:"6".repeat(64),runId:"123",runAttempt:1,artifactId:"456"};
+  const installGrantSha256="7".repeat(64);
+  const next={...policy,approvedArtifact:artifact,installGrantSha256};
+  const e={...env,MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:JSON.stringify(next)};
+  await assert.rejects(readVm2NativeStageSecrets(e,options),/NATIVE_RELEASE_WITNESS_UNVERIFIED/u);
+  await assert.rejects(readVm2NativeStageSecrets(e,{...options,readReleaseWitness:()=>({approvedArtifact:{...artifact,artifactId:"999"},installGrantSha256})}),/NATIVE_RELEASE_WITNESS_UNVERIFIED/u);
+  assert.equal((await readVm2NativeStageSecrets(e,{...options,readReleaseWitness:()=>({approvedArtifact:artifact,installGrantSha256})}))
+    .MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY,JSON.stringify(next));
+  await assert.rejects(readVm2NativeStageSecrets({...e,MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:JSON.stringify({...next,approvedArtifact:{...artifact,runAttempt:2}})},
+    {...options,readReleaseWitness:()=>({approvedArtifact:artifact,installGrantSha256})}));
+});
+test("native launch V2 pins source and positive consent time without an expiry field; V1 still expires", async () => {
+  const binding={sourceCommit:vm2Source,browserProfile:"personal-public-https-v1"};
+  const policy={version:2,enabled:true,policyRevision:1,binding,notBeforeMs:vm2Now-1000};
+  const env={GITHUB_SHA:vm2Source, MCP_VM2_HOST_LAUNCH_POLICY:JSON.stringify(policy),
+    MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256:"a".repeat(64),
+    MCP_VM2_LAUNCH_SIGNER_TOKEN:"A".repeat(43),MCP_VM2_LAUNCH_AUTHORITY_TOKEN:"B".repeat(43)};
+  const readBootAuthority=value=>value.version===2?value:null;
+  const readAuthority=value=>value.version===1?value:null;
+  const opts={clock:()=>vm2Now,readBootAuthority,readAuthority};
+  assert.equal((await readVm2LaunchStageSecrets(env,opts)).MCP_VM2_HOST_LAUNCH_POLICY,JSON.stringify(policy));
+  for(const mutant of [{...policy,notBeforeMs:vm2Now+1},{...policy,notBeforeMs:0},
+    {...policy,expiresAtMs:vm2Now+100000},{...policy,binding:{...binding,sourceCommit:"a".repeat(40)}}]){
+    await assert.rejects(readVm2LaunchStageSecrets({...env,MCP_VM2_HOST_LAUNCH_POLICY:JSON.stringify(mutant)},opts));
+  }
+  const legacy={...policy,version:1,expiresAtMs:vm2Now+120000};
+  assert.equal((await readVm2LaunchStageSecrets({...env,MCP_VM2_HOST_LAUNCH_POLICY:JSON.stringify(legacy)},opts))
+    .MCP_VM2_HOST_LAUNCH_POLICY,JSON.stringify(legacy));
+  await assert.rejects(readVm2LaunchStageSecrets({...env,MCP_VM2_HOST_LAUNCH_POLICY:JSON.stringify({...legacy,expiresAtMs:vm2Now+60000})},opts));
+});
+
+test("rotation reads both protected policies together from independently verified authority and exact install binding", async () => {
+  const {env,policy,options}=nativeVm2Fixture();
+  const slot=JSON.parse(env.MCP_BROWSER_ONLY_AUX_SLOT);
+  const ingress=JSON.parse(env.MCP_BROWSER_ONLY_PROTECTED_INGRESS);
+  const artifact={repositoryId:"1379020190",sourceCommit:vm2Source,archiveLength:12,archiveSha256:vm2Archive,
+    manifestSha256:"5".repeat(64),bundleSha256:"6".repeat(64),runId:"123",runAttempt:1,artifactId:"456"};
+  const installGrantSha256="7".repeat(64);
+  const next={...policy,approvedArtifact:artifact,installGrantSha256};
+  const binding={slotId:"auxiliary",slotRevision:slot.revision,ownerUserId:slot.ownerUserId,
+    registrationId:slot.registrationId,runtimeId:slot.runtimeId,keyFingerprint:ingress.keyFingerprint,
+    mcpClientId:policy.clientId,profileId:policy.profileId,sourceCommit:vm2Source,archiveSha256:vm2Archive,
+    launcherSha256:"8".repeat(64),unitSha256:"9".repeat(64),browserProfile:"personal-public-https-v1"};
+  const boot={version:2,enabled:true,policyRevision:policy.revision,binding,notBeforeMs:vm2Now-1000};
+  const stage={...env,MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:JSON.stringify(next),
+    MCP_VM2_HOST_LAUNCH_POLICY:JSON.stringify(boot),MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256:"a".repeat(64),
+    MCP_VM2_LAUNCH_SIGNER_TOKEN:"A".repeat(43),MCP_VM2_LAUNCH_AUTHORITY_TOKEN:"B".repeat(43),
+    EXPECTED_ACTIVE_DEPLOYMENT_ID:"00000000-0000-4000-8000-000000000005",
+    EXPECTED_ACTIVE_VERSION_ID:"00000000-0000-4000-8000-000000000006"};
+  const consent={version:1,state:"approved",operationId:"00000000-0000-4000-8000-000000000007",revision:2,
+    facts:{ownerUserId:slot.ownerUserId,registrationId:slot.registrationId,runtimeId:slot.runtimeId,
+      slotRevision:slot.revision,keyFingerprint:ingress.keyFingerprint,enrollmentOperationId:ingress.enrollmentOperationId,
+      credentialVersion:"01",clientId:policy.clientId,redirectUri:policy.redirectUri,profileId:policy.profileId,
+      scope:policy.scope,policyRevision:policy.revision},decidedAtMs:vm2Now-2000,observedAtMs:boot.notBeforeMs};
+  const witness={approvedArtifact:artifact,installGrantSha256,catalogContractRevision:vm2Catalog,
+    installedBinding:binding,consent,activeDeploymentId:stage.EXPECTED_ACTIVE_DEPLOYMENT_ID,
+    activeVersionId:stage.EXPECTED_ACTIVE_VERSION_ID};
+  const baseOpts={...options,readBootAuthority:v=>v.version===2?v:null};
+  await assert.rejects(readVm2NativeRotationStageSecrets(stage,baseOpts),/ROTATION_WITNESS_UNVERIFIED/u);
+  const result=await readVm2NativeRotationStageSecrets(stage,{...baseOpts,readRotationWitness:()=>witness});
+  assert.equal(Object.keys(result).length,10);
+  const priorSource="a".repeat(40),priorArchive="b".repeat(64);
+  const prior={...stage,MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:JSON.stringify({...policy,
+    sourceCommit:priorSource,archiveSha256:priorArchive,catalogContractRevision:"c".repeat(64)}),
+    MCP_VM2_HOST_LAUNCH_POLICY:JSON.stringify({...boot,binding:{...binding,sourceCommit:priorSource,
+      archiveSha256:priorArchive,launcherSha256:"d".repeat(64),unitSha256:"e".repeat(64)}})};
+  const derived=await readVm2NativeRotationStageSecrets(prior,{...baseOpts,readRotationWitness:locator=>{
+    assert.equal(locator.sourceCommit,vm2Source);
+    assert.equal(locator.artifactId,undefined);
+    return witness;
+  }});
+  assert.equal(derived.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY,JSON.stringify(next));
+  assert.equal(derived.MCP_VM2_HOST_LAUNCH_POLICY,JSON.stringify(boot));
+  await assert.rejects(readVm2NativeRotationStageSecrets(prior,{...baseOpts,readRotationWitness:()=>({...witness,
+    installedBinding:{...binding,ownerUserId:"usr_other"}})}));
+  for(const invalid of [{...witness,activeVersionId:stage.EXPECTED_ACTIVE_DEPLOYMENT_ID},
+    {...witness,consent:{...consent,observedAtMs:vm2Now-1}},
+    {...witness,consent:{...consent,state:"revoked"}},
+    {...witness,installedBinding:{...binding,launcherSha256:"0".repeat(64)}},
+    {...witness,approvedArtifact:{...artifact,artifactId:"999"}}]){
+    await assert.rejects(readVm2NativeRotationStageSecrets(stage,{...baseOpts,readRotationWitness:()=>invalid}));
+  }
+});
+
+import { guardedVm2LaunchConfig, observeVm2LaunchBindingDelta, observeVm2LaunchSourceBindings, vm2NativeRotation } from "./edge-vm2-launch-rollout.mjs";
+import { rotationReceiptRequest, readRotationReceipt, witnessCommitment } from "./vm2-native-rotation-witness.mjs";
+
+test("rotation is an explicit native-only mode with both complete binding sets and no metadata drift", () => {
+  assert.equal(vm2NativeRotation({EDGE_VM2_ROLLOUT_LANE:"native",EDGE_VM2_NATIVE_ROTATION:"true"}),true);
+  assert.equal(vm2NativeRotation({EDGE_VM2_ROLLOUT_LANE:"native"}),false);
+  assert.throws(()=>vm2NativeRotation({EDGE_VM2_ROLLOUT_LANE:"launch",EDGE_VM2_NATIVE_ROTATION:"true"}));
+  const base={main:"src/index.ts",vars:{base:"yes"},secrets:{required:["MCP_CONTRACT_PREPARE_TOKEN"]}};
+  const cfg=guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","native",true);
+  assert.equal(cfg.secrets.required.length,11);
+  assert.equal(cfg.services[0].service,"mcp-vm2-launch-signer");
+  const bindings=Object.fromEntries(cfg.secrets.required.map(name=>[name,{type:"secret_text"}]));
+  for(const [name,text] of Object.entries(cfg.vars)) bindings[name]={type:"plain_text",text};
+  bindings.MCP_VM2_LAUNCH_SIGNER={type:"service",service:"mcp-vm2-launch-signer"};
+  assert.equal(observeVm2LaunchSourceBindings(bindings,"native",true),"ready");
+  assert.equal(observeVm2LaunchBindingDelta(bindings,bindings,"native",true),"unchanged");
+  assert.equal(observeVm2LaunchSourceBindings(bindings,"native"),"unverified");
+  const missing={...bindings};delete missing.MCP_VM2_HOST_LAUNCH_POLICY;
+  assert.equal(observeVm2LaunchBindingDelta(bindings,missing,"native",true),"unverified");
+  assert.equal(observeVm2LaunchBindingDelta(bindings,{...bindings,base:{type:"plain_text",text:"bad"}},"native",true),"different");
+});
+
+test("rotation OIDC request binds exact protected workflow, operation and artifact locators; no redirect or mismatched receipt", async () => {
+  const env={GITHUB_REPOSITORY:"iFael/mcp-access-stack",GITHUB_REPOSITORY_ID:"1379020190",
+    GITHUB_REF:"refs/heads/main",GITHUB_REF_PROTECTED:"true",GITHUB_RUN_ATTEMPT:"1",
+    GITHUB_EVENT_NAME:"workflow_dispatch",GITHUB_WORKFLOW_SHA:vm2Source,GITHUB_SHA:vm2Source,
+    GITHUB_WORKFLOW_REF:"iFael/mcp-access-stack/.github/workflows/edge-cas-candidate-stage.yml@refs/heads/main",
+    GITHUB_RUN_ID:"111",EDGE_CAS_STAGE_OPERATION_ID:"00000000-0000-4000-8000-000000000001",
+    EXPECTED_ACTIVE_DEPLOYMENT_ID:"00000000-0000-4000-8000-000000000002",
+    EXPECTED_ACTIVE_VERSION_ID:"00000000-0000-4000-8000-000000000003",
+    ACTIONS_ID_TOKEN_REQUEST_URL:"https://pipelines.actions.githubusercontent.com/request",
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN:"r".repeat(40)};
+  const locator={sourceCommit:vm2Source,runId:"222",artifactId:"333",
+    activeDeploymentId:env.EXPECTED_ACTIVE_DEPLOYMENT_ID,activeVersionId:env.EXPECTED_ACTIVE_VERSION_ID};
+  const nonce="00000000-0000-4000-8000-000000000004";
+  const evidence={deploymentObservation:{activeDeploymentId:locator.activeDeploymentId,activeVersionId:locator.activeVersionId,
+    candidateVersionId:null,observedAtMs:Date.now(),apiEvidenceSha256:"a".repeat(64)}};
+  const expected=rotationReceiptRequest(env,locator,"stage",nonce,evidence);
+  assert.throws(()=>rotationReceiptRequest(env,{...locator,artifactId:locator.artifactId+"!"},"stage",nonce,evidence));
+  assert.throws(()=>rotationReceiptRequest(env,locator,"stage",nonce));
+  assert.throws(()=>rotationReceiptRequest(env,locator,"stage",nonce,{deploymentObservation:{...evidence.deploymentObservation,observedAtMs:Date.now()-61000}}));
+  assert.throws(()=>rotationReceiptRequest(env,locator,"stage",nonce,{deploymentObservation:{...evidence.deploymentObservation,activeVersionId:nonce}}));
+  const witness={approvedArtifact:{},installGrantSha256:"x",catalogContractRevision:"y",installedBinding:{},consent:{},
+    activeDeploymentId:locator.activeDeploymentId,activeVersionId:locator.activeVersionId};
+  const responses = [];
+  const fetchImpl=async(url,opts)=>{
+    assert.equal(opts.redirect,"error");
+    responses.push(String(url));
+    if (responses.length===1) {
+      const audience=new URL(url).searchParams.get("audience");
+      assert.equal(audience,"mcp-vm2-native-rotation-receipt:v1:"+createHash("sha256").update(JSON.stringify(expected)).digest("hex"));
+      return Response.json({value:"t".repeat(40)});
+    }
+    assert.equal(String(url),"https://mcp-access-stack.rafaeldamasio77.workers.dev/internal/vm2-native/v1/rotation-receipt");
+    assert.equal(opts.body,JSON.stringify(expected));
+    return Response.json({version:1,request:expected,witness});
+  };
+  assert.deepEqual(await readRotationReceipt(env,locator,"stage",{fetchImpl,nonce,evidence}),witness);
+  assert.equal(responses.length,2);
+  assert.equal(witnessCommitment(witness),witnessCommitment({...witness,approvedArtifact:{}}));
+  await assert.rejects(readRotationReceipt({...env,GITHUB_REF_PROTECTED:"false"},locator,"stage",{
+    fetchImpl:()=>{throw new Error("must not make network request")},nonce,evidence}));
+  let count=0;
+  await assert.rejects(readRotationReceipt(env,locator,"stage",{nonce,evidence,fetchImpl:async()=>++count===1?
+    Response.json({value:"t".repeat(40)}):Response.json({version:1,request:{...expected,nonce:"wrong"},witness})}));
+});
+
+import {readVm2AutomationBindings,vm2AutomationCommitment} from "./edge-vm2-launch-rollout.mjs";
+test("one-time protected launch adds exact automation policy; rotation only preserves",()=>{
+  const env={EDGE_VM2_ROLLOUT_LANE:"launch",MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED:"true",
+    MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT:"repo:iFael@185357494/mcp-access-stack@1379020190:environment:public-release",
+    MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID:"EN_fixture",MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS:"123"};
+  assert.equal(readVm2AutomationBindings({EDGE_VM2_ROLLOUT_LANE:"launch"}),null);
+  assert.throws(()=>readVm2AutomationBindings({...env,EDGE_VM2_ROLLOUT_LANE:"native"}));
+  assert.throws(()=>readVm2AutomationBindings({...env,MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS:"123,123"}));
+  assert.throws(()=>readVm2AutomationBindings({...env,MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT:"repo:other"}));
+  assert.throws(()=>readVm2AutomationBindings({...env,MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID:"x\n"}));
+  const policy=readVm2AutomationBindings(env);
+  assert.equal(Object.keys(policy).length,6);
+  assert.match(vm2AutomationCommitment(policy),/^[0-9a-f]{64}$/u);
+  const base={main:"src/index.ts",vars:{base:"yes"},secrets:{required:["MCP_CONTRACT_PREPARE_TOKEN"]}};
+  const toBindings=cfg=>{
+    const bindings=Object.fromEntries(cfg.secrets.required.map(name=>[name,{type:"secret_text"}]));
+    for(const [name,text] of Object.entries(cfg.vars))bindings[name]={type:"plain_text",text};
+    if(cfg.services)bindings.MCP_VM2_LAUNCH_SIGNER={type:"service",service:"mcp-vm2-launch-signer"};
+    return bindings;
+  };
+  const prior=toBindings(guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","native"));
+  const next=toBindings(guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","native",true,policy));
+  assert.equal(observeVm2LaunchSourceBindings(prior,"launch",false,policy),"ready");
+  assert.equal(observeVm2LaunchBindingDelta(prior,next,"launch",false,policy),"added");
+  assert.equal(observeVm2LaunchBindingDelta(next,next,"launch",false,policy),"unchanged");
+  assert.equal(observeVm2LaunchBindingDelta(next,next,"native",true,policy),"unchanged");
+  assert.notEqual(observeVm2LaunchBindingDelta(prior,next,"launch",false,null),"added");
+  const wrong={...next,MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS:{type:"plain_text",text:"999"}};
+  assert.notEqual(observeVm2LaunchBindingDelta(prior,wrong,"launch",false,policy),"added");
+  assert.notEqual(observeVm2LaunchBindingDelta(next,wrong,"native",true,policy),"unchanged");
 });

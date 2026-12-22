@@ -22,7 +22,9 @@ type Lease = Readonly<{
   revision: string;
   version: string;
 }>;
-type Receipt = Lease | Readonly<{ state: "observed" | "reaped" }>;
+export type Vm2SnapNativeLease = Readonly<{ leaseRevision: number; leaseExpiresAtMs: number }>;
+type Renewed = Readonly<{ state: "renewed" }> & Vm2SnapNativeLease;
+type Receipt = Lease | Renewed | Readonly<{ state: "observed" | "reaped" }>;
 export type InstalledVm2SnapSupervisor = Readonly<{
   provider: Vm2SnapChromiumProvider;
   releaseRoot: string;
@@ -30,6 +32,8 @@ export type InstalledVm2SnapSupervisor = Readonly<{
   userDataDirectory: string;
   ended: AbortSignal;
   close(): Promise<boolean>;
+  acceptNativeLease(lease: Vm2SnapNativeLease, signal: AbortSignal): Promise<boolean>;
+  currentNativeLease(): Vm2SnapNativeLease | null;
 }>;
 
 /** Exact records from a selected child's stdout, not bearer data, PIDs, paths
@@ -41,6 +45,13 @@ export function readVm2SnapSupervisorRecord(source: string): Receipt | null {
     if (!value || typeof value !== "object" || Array.isArray(value) || JSON.stringify(value) !== source || !("state" in value)) return null;
     if (value.state === "observed" || value.state === "reaped") {
       return Object.keys(value).length === 1 ? { state: value.state } : null;
+    }
+    if (value.state === "renewed") {
+      if (Object.keys(value).length !== 3 || !("leaseRevision" in value) || !("leaseExpiresAtMs" in value) ||
+          typeof value.leaseRevision !== "number" || !Number.isSafeInteger(value.leaseRevision) || value.leaseRevision <= 0 ||
+          typeof value.leaseExpiresAtMs !== "number" || !Number.isSafeInteger(value.leaseExpiresAtMs) ||
+          value.leaseExpiresAtMs <= 0) return null;
+      return Object.freeze({ state: "renewed", leaseRevision: value.leaseRevision, leaseExpiresAtMs: value.leaseExpiresAtMs });
     }
     if (value.state !== "leased" || Object.keys(value).length !== 5 ||
         !("slotId" in value) || value.slotId !== "auxiliary" ||
@@ -72,12 +83,16 @@ async function installedHelper(): Promise<{ releaseRoot: string; helper: string 
 /** No test or environment supplies a provider. Open a single fixed helper in
  * the same dedicated Worker which owns the native Chromium context. */
 export async function prepareInstalledVm2SnapSupervisor(
-  ownerScope: string, lifetime: AbortSignal,
+  ownerScope: string, lifetime: AbortSignal, placement: "inherited-worker" | "native-gateway" = "inherited-worker",
 ): Promise<InstalledVm2SnapSupervisor | null> {
   if (!(lifetime instanceof AbortSignal) || lifetime.aborted || typeof ownerScope !== "string" ||
-      !OWNER.test(ownerScope) || process.argv[2] !== "--browser-only-supervised" || process.argv.length !== 3) return null;
+      !OWNER.test(ownerScope) || process.argv.length !== 3) return null;
   const entry = await installedHelper();
   if (!entry || lifetime.aborted) return null;
+  const native = placement === "native-gateway";
+  const ownerEntry = native ? "services/mcp-gateway/dist/browser-only-vm2-cli.js" : "services/browser-worker/dist/server.js";
+  const ownerArg = native ? "--run-protected-installed" : "--browser-only-supervised";
+  if (process.argv[1] !== join(entry.releaseRoot, ownerEntry) || process.argv[2] !== ownerArg) return null;
   const slotId = "auxiliary";
   const home = userInfo().homedir;
   if (dirname(home) !== "/home" || !/^[A-Za-z0-9_-]+$/u.test(basename(home))) return null;
@@ -98,6 +113,8 @@ export async function prepareInstalledVm2SnapSupervisor(
   let killTimer: NodeJS.Timeout | undefined;
   let pending: Buffer = Buffer.alloc(0);
   let proof = false;
+  let physicalLease: Vm2SnapNativeLease | undefined;
+  let pendingLease: Readonly<{ value: Vm2SnapNativeLease; settle(accepted: boolean): void }> | undefined;
   let pidEnded = false;
   const started = setTimeout(retire, LEASE_TIMEOUT);
   started.unref();
@@ -105,6 +122,8 @@ export async function prepareInstalledVm2SnapSupervisor(
     (current.state === "leased" || current.state === "observing" || current.state === "observed");
   function retire() {
     ended.abort();
+    pendingLease?.settle(false);
+    physicalLease = undefined;
     clearTimeout(started);
     leaseReady.resolve(null);
     observed.resolve(false);
@@ -128,7 +147,52 @@ export async function prepareInstalledVm2SnapSupervisor(
     retire();
     return reaped.promise;
   }
+  function currentNativeLease(): Vm2SnapNativeLease | null {
+    return native && current.state === "observed" && active() && physicalLease !== undefined &&
+      Date.now() < physicalLease.leaseExpiresAtMs ? physicalLease : null;
+  }
+  /** Only called by an authenticated native Edge lease ACK. Return true
+   * after the same exact child confirms it; never continue on a queued write. */
+  async function acceptNativeLease(value: Vm2SnapNativeLease, signal: AbortSignal): Promise<boolean> {
+    if (!native || current.state !== "observed" || !active() || signal.aborted || pendingLease ||
+        !Number.isSafeInteger(value.leaseRevision) || value.leaseRevision !== (physicalLease?.leaseRevision ?? 0) + 1 ||
+        !Number.isSafeInteger(value.leaseExpiresAtMs) || value.leaseExpiresAtMs <= (physicalLease?.leaseExpiresAtMs ?? 0)) return false;
+    const now = Date.now();
+    const remaining = value.leaseExpiresAtMs - now;
+    if (!(remaining > 0 && remaining <= 60_000) ||
+        (physicalLease && now >= physicalLease.leaseExpiresAtMs) || child.stdin.destroyed || !child.stdin.writable) return false;
+    const done = Promise.withResolvers<boolean>();
+    const exact = Object.freeze({ leaseRevision: value.leaseRevision, leaseExpiresAtMs: value.leaseExpiresAtMs });
+    const until = Math.min(now + 2_000, exact.leaseExpiresAtMs, physicalLease?.leaseExpiresAtMs ?? Number.POSITIVE_INFINITY);
+    const fail = () => { holder.settle(false); retire(); };
+    let timer: NodeJS.Timeout;
+    const holder = Object.freeze({ value: exact, settle(accepted: boolean) {
+      if (pendingLease !== holder) return;
+      pendingLease = undefined;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", fail);
+      const valid = accepted && !signal.aborted && active() && Date.now() < until;
+      if (valid) physicalLease = exact;
+      done.resolve(valid);
+      if (accepted && !valid) retire();
+    } });
+    pendingLease = holder;
+    timer = setTimeout(fail, Math.max(0, until - Date.now()));
+    timer.unref();
+    signal.addEventListener("abort", fail, { once: true });
+    try {
+      if (signal.aborted || Date.now() >= until ||
+          !child.stdin.write(`renew ${exact.leaseRevision} ${exact.leaseExpiresAtMs}\n`, "ascii", error => { if (error) fail(); })) fail();
+    } catch { fail(); }
+    return await done.promise;
+  }
   function receive(record: Receipt) {
+    if (record.state === "renewed" && native && current.state === "observed" && pendingLease && active() &&
+        record.leaseRevision === pendingLease.value.leaseRevision &&
+        record.leaseExpiresAtMs === pendingLease.value.leaseExpiresAtMs) {
+      pendingLease.settle(true);
+      return;
+    }
     if (current.state === "starting" && record.state === "leased") {
       current.state = "leased";
       clearTimeout(started);
@@ -173,6 +237,8 @@ export async function prepareInstalledVm2SnapSupervisor(
     clearTimeout(killTimer);
     lifetime.removeEventListener("abort", retire);
     ended.abort();
+    pendingLease?.settle(false);
+    physicalLease = undefined;
     leaseReady.resolve(null);
     observed.resolve(false);
     reaped.resolve(code === 0 && proof && pending.length === 0);
@@ -209,5 +275,5 @@ export async function prepareInstalledVm2SnapSupervisor(
     requestReap: retire,
   });
   return Object.freeze({ provider, privateDirectory, userDataDirectory, releaseRoot: entry.releaseRoot,
-    ended: ended.signal, close });
+    ended: ended.signal, close, acceptNativeLease, currentNativeLease });
 }

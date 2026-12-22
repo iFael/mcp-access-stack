@@ -1,0 +1,3 @@
+# Inert provisioning template; apply only with the reviewed qualifier.
+d /run/mcp-vm2-native-egress 0755 root root -
+f /run/mcp-vm2-native-egress/qualification.lock 0600 root root -

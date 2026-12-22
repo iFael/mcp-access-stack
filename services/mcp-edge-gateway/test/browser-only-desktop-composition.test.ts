@@ -25,7 +25,7 @@ test("an already-open desktop re-reads local pairing without focus; hints never 
   }
   class Button extends Element {}
   class Anchor extends Element {}
-  class Canvas extends Element {}
+  class Canvas extends Element { dataset: Record<string, string> = {}; tabIndex = -1; }
   const toggle = new Button();
   const pairing = new Anchor();
   const selectors = new Map<string, Element>([
@@ -53,7 +53,7 @@ test("an already-open desktop re-reads local pairing without focus; hints never 
   };
   const inject = (fine: boolean) => runInNewContext(browserOnlyDesktopWatchClient, {
     document: { querySelector: (name: string) => selectors.get(name), addEventListener() {} },
-    window: { addEventListener() {} }, isSecureContext: true, indexedDB, crypto,
+    window: { addEventListener() {} }, isSecureContext: true, indexedDB, crypto, setTimeout, clearTimeout,
     matchMedia: () => ({ matches: fine }), HTMLButtonElement: Button, HTMLAnchorElement: Anchor,
     HTMLCanvasElement: Canvas, BroadcastChannel: FixtureBroadcastChannel, WebSocket: class { constructor() { ++sockets; } },
   });
@@ -239,7 +239,7 @@ test("separate desktop proof on the same Viewer URL, before effects and after ex
     expect(await f.attach(socket, site)).toBe(true);
     const { id: challengeId, statement } = socket.sent[0] ?? {};
     await socket.receive({ type: "proof", id: challengeId, signature: await sign(key, statement) });
-    expect(socket.sent[1]).toEqual({ type: "ready" });
+    expect(socket.sent[1]).toEqual({ type: "ready", frameDigestRequired: false });
   };
   try {
     await authorize(pc);
@@ -297,7 +297,7 @@ test("the owner can revoke an already paired desktop with two open Pages and no 
     expect(f.viewerSelections).toHaveLength(0);
     const { id: controlId, statement } = connected.sent[0] ?? {};
     await connected.receive({ type: "proof", id: controlId, signature: await sign(key, statement) });
-    expect(connected.sent[1]).toEqual({ type: "ready" });
+    expect(connected.sent[1]).toEqual({ type: "ready", frameDigestRequired: false });
     const revoke = { action: "revoke", expectedRevision: pairing.nextRevision, choice: "revoke-this-desktop", password: pass };
     expect((await f.setup(revoke, "watch=fixture")).status).toBe(404);
     expect((await f.setup({ ...revoke, expectedRevision: pairing.nextRevision + 1 })).status).toBe(404);
@@ -310,7 +310,7 @@ test("the owner can revoke an already paired desktop with two open Pages and no 
     expect(f.viewerSelections).toEqual([scope.tabId]); // Neither GET nor challenge selected the sibling.
     const { id: siblingId, statement: siblingStatement } = sibling.sent[0] ?? {};
     await sibling.receive({ type: "proof", id: siblingId, signature: await sign(key, siblingStatement) });
-    expect(sibling.sent[1]).toEqual({ type: "ready" });
+    expect(sibling.sent[1]).toEqual({ type: "ready", frameDigestRequired: false });
     expect(f.viewerSelections).toEqual([scope.tabId, f.secondScope.tabId]);
 
     const revoked = await f.setup(revoke);

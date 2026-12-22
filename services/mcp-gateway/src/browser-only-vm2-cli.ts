@@ -10,6 +10,11 @@ import {
   checkBrowserOnlyVm2InstalledSlotOff, launchBrowserOnlyInstalledWorker,
 } from "./browser/browser-only-installed-worker.js";
 import type { BrowserOnlyAttachmentReceipt } from "./edge/browser-only-bootstrap.js";
+import { prepareVm2NativeBrowser, type ProtectedNativeBrowser } from "./browser/vm2-native-browser-bootstrap.js";
+import { prepareVerifiedNativeVm2Egress, readProtectedNativeVm2Config } from "./browser/vm2-native-egress-witness.js";
+import { serveNativeBrowserProviderPeer } from "./edge/native-browser-provider-peer.js";
+import { createNativeBrowserProviderDispatch } from "./edge/native-browser-provider-dispatch.js";
+import { createProtectedNativeBrowserControl } from "./browser/vm2-native-browser-control.js";
 import { prepareBrowserOnlyChallengeRequest, type BrowserOnlySignerBinding } from "./edge/browser-only-initial-proof-signer.js";
 import { connectBrowserOnlyVm2Wss, type BrowserOnlyEarlyMessageDrain } from "./edge/browser-only-wss-transport.js";
 import {
@@ -73,6 +78,7 @@ const BINDING_FIELDS = [
   "ownerUserId", "registrationId", "runtimeId", "audience", "purpose", "slotRevision",
   "keyVersion", "keyFingerprint", "grantExpiresAtMs",
 ] as const;
+const NATIVE_BINDING_FIELDS = ["schemaVersion", ...BINDING_FIELDS] as const;
 
 function singleLine(bytes: Uint8Array): string {
   const text = utf8.decode(bytes);
@@ -125,15 +131,21 @@ export async function prepareBrowserOnlyVm2Identity(
   try {
     if (lifetime.aborted || descriptor.byteLength > 2_048 || pkcs8.byteLength < 32 ||
         pkcs8.byteLength > 256 || ingress.byteLength < 43 || ingress.byteLength > 44) return null;
-    const draft = strictRecord(descriptor, BINDING_FIELDS, 2_048);
+    // Versioned native enrollment is not a relaxation of the old sealed
+    // descriptor. V1 accepts only the original fields; V2 is exact and
+    // needs the independently authorized native connection path.
+    const initial = strictRecord(descriptor, BINDING_FIELDS, 2_048);
+    const native = !initial ? strictRecord(descriptor, NATIVE_BINDING_FIELDS, 2_048) : null;
+    const draft = initial ?? (native?.schemaVersion === 2 ? native : null);
     if (!draft) return null;
     const { ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision, keyVersion, keyFingerprint, grantExpiresAtMs } = draft;
     if (typeof ownerUserId !== "string" || typeof registrationId !== "string" || typeof runtimeId !== "string" ||
         typeof audience !== "string" || purpose !== "browser-only" || typeof slotRevision !== "number" ||
         keyVersion !== 1 || typeof keyFingerprint !== "string" || typeof grantExpiresAtMs !== "number") return null;
-    const binding: BrowserOnlySignerBinding = Object.freeze({
+    const fields = Object.freeze({
       ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision, keyVersion, keyFingerprint, grantExpiresAtMs,
     });
+    const binding: BrowserOnlySignerBinding = native ? Object.freeze({ ...fields, schemaVersion: 2 as const }) : fields;
     if (!prepareBrowserOnlyChallengeRequest(binding, "bcr_" + randomUUID(), now)) return null;
     const token = singleLine(ingress);
     if (!INGRESS_TOKEN.test(token)) return null;
@@ -230,6 +242,128 @@ const connectEnrolled: Connect = async (enrollment, signal) => {
   return { socket: result.socket, drainEarly: result.drainEarly, receipt: result.receipt };
 };
 
+type ProtectedNativeSetup = Omit<Parameters<typeof prepareVm2NativeBrowser>[0],
+  "ownerUserId" | "boot" | "lifetime" | "authorizeOrigin" | "verifyMemberRenewal"> & Readonly<{
+  sourceCommit: string;
+  archiveSha256: string;
+  catalogContractRevision: string;
+  viewerPolicyRevision: number;
+  isCurrent(): boolean;
+}>;
+
+/** The protected entrypoint must supply the local pinned native deployment
+ * and real host egress authority. This composition is never borrowed by A,
+ * the static-site path, the OFF probe, or any public runtime argument. */
+export async function runProtectedNativeVm2Service(
+  input: Readonly<{ enrollment: Enrollment; lifetime: AbortSignal; setup: ProtectedNativeSetup }>,
+  connect: Connect = connectEnrolled,
+): Promise<Result> {
+  const { enrollment, setup } = input;
+  const { binding } = enrollment;
+  if (binding.schemaVersion !== 2 || input.lifetime.aborted || enrollment.protectedIngress.lifetime.aborted ||
+      setup.releaseRoot !== "/opt/mcp-vm2-browser-only/releases/release-" + setup.sourceCommit + "-" + setup.archiveSha256 ||
+      !/^[0-9a-f]{40}$/u.test(setup.sourceCommit) || !/^[0-9a-f]{64}$/u.test(setup.archiveSha256) ||
+      !/^[0-9a-f]{64}$/u.test(setup.catalogContractRevision) ||
+      !Number.isSafeInteger(setup.viewerPolicyRevision) || setup.viewerPolicyRevision < 1) return "blocked";
+  const stop = new AbortController();
+  const active = AbortSignal.any([input.lifetime, enrollment.protectedIngress.lifetime, stop.signal]);
+  let socket: WebSocket | undefined;
+  let provider: ProtectedNativeBrowser | null = null;
+  let peer: ReturnType<typeof serveNativeBrowserProviderPeer> = null;
+  let dispatch: ReturnType<typeof createNativeBrowserProviderDispatch> | undefined;
+  let result: Result = "blocked";
+  const retire = () => { provider?.revoke(); stop.abort(); };
+  const localCurrent = () => {
+    if (active.aborted) return false;
+    try { return setup.isCurrent() === true && !active.aborted; } catch { return false; }
+  };
+  try {
+    if (!localCurrent()) return "blocked";
+    const connected = await connect(enrollment, active);
+    if (!connected) return "blocked";
+    socket = connected.socket;
+    socket.once("close", retire);
+    socket.once("error", retire);
+    const receipt = connected.receipt;
+    const delay = receipt.leaseCeilingAtMs - Date.now();
+    if (!localCurrent() || socket.readyState !== 1 || !(delay > 0 && delay <= 60_000) ||
+        receipt.ownerUserId !== binding.ownerUserId || receipt.registrationId !== binding.registrationId ||
+        receipt.runtimeId !== binding.runtimeId || receipt.audience !== binding.audience ||
+        receipt.slotRevision !== binding.slotRevision || receipt.keyVersion !== binding.keyVersion ||
+        receipt.keyFingerprint !== binding.keyFingerprint) return "blocked";
+    const browserControl = createProtectedNativeBrowserControl({receipt, viewerPolicyRevision:setup.viewerPolicyRevision,
+      provider:()=>provider, current:()=>localCurrent()&&peer?.isCurrent()===true, lifetime:active});
+    peer = serveNativeBrowserProviderPeer(socket, {
+      receipt, expected: Object.freeze({
+        ...receipt,
+        ownerUserId: binding.ownerUserId, registrationId: binding.registrationId, runtimeId: binding.runtimeId,
+        audience: binding.audience, slotRevision: binding.slotRevision, keyVersion: binding.keyVersion,
+        keyFingerprint: binding.keyFingerprint, sourceCommit: setup.sourceCommit, archiveSha256: setup.archiveSha256,
+        catalogContractRevision: setup.catalogContractRevision,
+      }),
+      lifetime: active, requiredScope: "workspaces:read", isCurrent: localCurrent,
+      isNativeReady: () => provider?.isCurrent() === true,
+      onAuthenticatedLease: (value, signal) => provider?.acceptLease(value, signal) ?? Promise.resolve(false),
+      revoke: retire,
+      openViewer:browserControl.openViewer,
+      memberCommand:browserControl.command,
+      async dispatch(body, principal, signal, trustedContext) {
+        const mcpSessionId=trustedContext?.mcpSessionId;
+        if (!dispatch || !provider?.currentLease() || !peer?.isCurrent() || signal.aborted || !mcpSessionId) {
+          throw new Error("native_browser_session_forbidden");
+        }
+        const reply=await dispatch(body,principal,signal,trustedContext);
+        if(signal.aborted||!provider?.currentLease()||!peer?.isCurrent()) throw new Error("native_browser_session_forbidden");
+        const observed=reply.status===200?browserControl.observe(body,reply.body,mcpSessionId):null;
+        return observed?{...reply,observed}:reply;
+      },
+    }, connected.drainEarly);
+    if (!peer || !peer.isCurrent()) return "blocked";
+    const native = peer;
+    provider = await prepareVm2NativeBrowser({
+      ...setup, ownerUserId: binding.ownerUserId, lifetime: active,
+      verifyMemberRenewal:browserControl.verifyMemberRenewal,
+      protectedOrigins: [...new Set([new URL(binding.audience).origin, ...setup.protectedOrigins])],
+      boot: Object.freeze({ signal: active, expiresAtMs: receipt.leaseCeilingAtMs, isCurrent: () => native.isCurrent() }),
+      async authorizeOrigin(request) {
+        // The native bridge calls this only for the exact origin in the
+        // outstanding owner-authenticated open/navigate request, never for
+        // redirects, browser traffic, or a WebSocket keepalive.
+        const physical = provider?.currentLease();
+        if (!physical || request.signal.aborted || request.context.signal?.aborted ||
+            request.context.ownerScope !== "user:" + binding.ownerUserId || !native.isCurrent() ||
+            !localCurrent()) return null;
+        const expiresAtMs = physical.leaseExpiresAtMs;
+        if (Date.now() >= expiresAtMs) return null;
+        // Pin this member's deadline once. Later transport ACKs cannot
+        // extend it. Retirement of an individual member remains local to
+        // its exact native tab and proxy release callback.
+        return Object.freeze({ expiresAtMs, signal: active,
+          isCurrent: () => localCurrent() && native.isCurrent() && Date.now() < expiresAtMs });
+      },
+    });
+    if (!provider || !provider.isCurrent() || !native.isCurrent()) return "blocked";
+    provider.ended.addEventListener("abort", retire, { once: true });
+    dispatch = createNativeBrowserProviderDispatch({
+      browser: provider.bridge, ownerUserId: binding.ownerUserId, requiredScope: "workspaces:read", lifetime: active,
+      isCurrent: () => localCurrent() && !!provider?.currentLease() && native.isCurrent(),
+    });
+    if (!dispatch || !native.publishReady()) return "blocked";
+    await new Promise<void>(resolve => {
+      active.addEventListener("abort", () => resolve(), { once: true });
+      if (active.aborted) resolve();
+    });
+    result = "closed";
+  } catch { result = "blocked"; }
+  finally {
+    retire();
+    try { peer?.retire(); } catch { result = "blocked"; }
+    try { socket?.terminate(); } catch { result = "blocked"; }
+    if (provider && await provider.close().catch(() => false) !== true) result = "blocked";
+  }
+  return result;
+}
+
 /** Single selected B deployment lifetime. Does not reconnect, reuse the A
  * connector, or promote an IPC-ready worker to an admitted site. */
 export async function runBrowserOnlyVm2Service(input?: Composition | SupervisedComposition, connect: Connect = connectEnrolled): Promise<Result> {
@@ -252,7 +386,7 @@ export async function runBrowserOnlyVm2Service(input?: Composition | SupervisedC
     const validScope = (candidate: typeof scope) => candidate !== null &&
       binding.ownerUserId === candidate.ownerUserId && typeof candidate.sessionId === "string" && UUID_V4.test(candidate.sessionId) &&
       typeof candidate.taskId === "string" && candidate.taskId.startsWith("task-") && UUID_V4.test(candidate.taskId.slice(5));
-    if (!(lifetime instanceof AbortSignal) || lifetime.aborted ||
+    if (binding.schemaVersion === 2 || !(lifetime instanceof AbortSignal) || lifetime.aborted ||
         !(protectedIngress.lifetime instanceof AbortSignal) || protectedIngress.lifetime.aborted ||
         protectedIngress.audience !== binding.audience || typeof protectedIngress.token !== "string" ||
         (!installed && !validScope(scope)) ||
@@ -587,7 +721,23 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         const enrollment = await readVm2ServiceIdentity(controller.signal);
         if (!enrollment || !await currentMaintenance()) return "VM2_BROWSER_ONLY_BLOCKED";
         const root = resolve(fileURLToPath(new URL("../../../", import.meta.url)));
-        const status = await runBrowserOnlyVm2Service(protectedInstalledComposition(enrollment, controller.signal, root));
+        let status: Result;
+        if (enrollment.binding.schemaVersion === 2) {
+          const uid = process.getuid?.();
+          if (!uid) return "VM2_BROWSER_ONLY_BLOCKED";
+          const descriptor = await readServiceCredential("vm2-native-runtime", 4096, uid);
+          const config = readProtectedNativeVm2Config(descriptor);
+          if (!config || !await currentMaintenance()) return "VM2_BROWSER_ONLY_BLOCKED";
+          status = await runProtectedNativeVm2Service({
+            enrollment, lifetime: controller.signal, setup: {
+              ...config, releaseRoot: root,
+              prepareEgressFence: (ports, controls) => prepareVerifiedNativeVm2Egress(config, ports, controls),
+              isCurrent: () => !controller.signal.aborted,
+            },
+          });
+        } else {
+          status = await runBrowserOnlyVm2Service(protectedInstalledComposition(enrollment, controller.signal, root));
+        }
         return status === "closed" ? "VM2_BROWSER_ONLY_CLOSED" : "VM2_BROWSER_ONLY_BLOCKED";
       } finally {
         process.off("SIGTERM", retire);

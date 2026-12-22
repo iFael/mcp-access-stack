@@ -414,7 +414,7 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
   const workflow=parsed.toJS();
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs),[
     "expected_main_sha","stage_run_id","expected_active_deployment_id",
-    "expected_active_version_id","vm2_rollout_lane", "operation_id",
+    "expected_active_version_id","vm2_rollout_lane", "vm2_native_rotation", "operation_id",
   ]);
   assert.deepEqual(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch"]);
   assert.equal(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
@@ -542,4 +542,20 @@ test("catalog CAS permits only the revision-bound request signal opt-in before a
   }
   assert.throws(() => verifyProvenance(planned("before"), input, "before", undefined,
     { ...catalog, plannedRequestSignalOptIn: undefined }), /EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/u);
+});
+
+test("native rotation requires current authenticated witness before any deployment POST", async () => {
+  const rotating={...input,vm2Lane:"native",vm2Rotation:true};
+  const compare=async()=>({...provenance(),vm2BindingDelta:"unchanged",runtimeMetadataParity:"matching",
+    ...(CATALOG.plannedRequestSignalOptIn ? {plannedRequestSignalOptIn:{activePrevious:false,activeTarget:true,referenceTarget:true}} : {})});
+  assert.equal(verifyProvenance(await compare(),rotating,"before"),true);
+  assert.throws(()=>verifyProvenance({...provenance(),vm2BindingDelta:"added"},rotating,"before"));
+  for(const verifyRotation of [undefined,async()=>{throw Error("revoked")}]) {
+    let posts=0;
+    await assert.rejects(deployOnce(rotating,{compare,codeOnly:true,verifyRotation,
+      fetchImpl:async(_url,request)=>{if(request.method==="POST")posts++;return response({...health("deployed"),
+        activeContractRevision:CATALOG.targetRevision,runtime:{catalogContractRevision:CATALOG.targetRevision,toolCount:CATALOG.targetToolCount}});}
+    }),/EDGE_CATALOG_VM2_ROTATION_WITNESS_UNVERIFIED/u);
+    assert.equal(posts,0);
+  }
 });

@@ -16,6 +16,9 @@
       "@mcp-access-stack/edge-protocol": [
         "./packages/edge-protocol/src/index.ts"
       ],
+      "@mcp-access-stack/edge-protocol/browser-provider-tools": [
+        "./packages/edge-protocol/src/browser-provider-tools.ts"
+      ],
       "@mcp-access-stack/update-control-contract": [
         "./packages/update-control-contract/src/index.ts"
       ],

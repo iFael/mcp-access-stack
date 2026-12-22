@@ -1,3 +1,4 @@
+import {readVm2AutomationBindings,vm2AutomationCommitment} from "./edge-vm2-launch-rollout.mjs";
 import { readFile, writeFile, appendFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,8 +10,9 @@ import { validateActiveProvenance, readUploadedVersionId, verifyUploadedVersion 
 import { classifyUploadLogFile } from "./diagnose-edge-beta84-stage-upload.mjs";
 import { CATALOG } from "./activate-edge-catalog.mjs";
 import { guardedVm2LaunchConfig, readVm2LaunchStageSecrets, readVm2NativeStageSecrets,
-  vm2RolloutLane, VM2_LAUNCH_STAGE_CONFIG } from "./edge-vm2-launch-rollout.mjs";
+  readVm2NativeRotationStageSecrets, vm2NativeRotation, vm2RolloutLane, VM2_LAUNCH_STAGE_CONFIG } from "./edge-vm2-launch-rollout.mjs";
 import { operationTag, readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
+import { readStageNativeRotationWitness, witnessCommitment } from "./vm2-native-rotation-witness.mjs";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const HEX32 = /^[a-f0-9]{32}$/u;
@@ -66,16 +68,17 @@ export function requirePublisherPrerequisites(report, expectedDeployment, expect
   // GET-only token introspection cannot prove effective WRITE access.
   return true;
 }
-export async function writeStageSecretFile(rawSecret, runnerTemp, { lane = "none", env = process.env } = {}) {
+export async function writeStageSecretFile(rawSecret, runnerTemp, { lane = "none", rotation = false, env = process.env, readRotationWitness } = {}) {
   // The GH environment secret is injected only into the upload step; no output
   // includes the secret, and this path is outside the checkout/artifacts.
   if (lane === "none" && (typeof rawSecret !== "string" ||
       !/^[A-Za-z0-9+/_=-]{43,256}$/u.test(rawSecret)) ||
-      !["none", "native", "launch"].includes(lane) ||
+      rotation && lane !== "native" || !["none", "native", "launch"].includes(lane) ||
       typeof runnerTemp !== "string" || !path.isAbsolute(runnerTemp)) {
     deny("SECRET_INVALID");
   }
-  const extra = lane === "launch" ? await readVm2LaunchStageSecrets(env) :
+  const extra = rotation ? await readVm2NativeRotationStageSecrets(env, { readRotationWitness }) :
+    lane === "launch" ? await readVm2LaunchStageSecrets(env) :
     lane === "native" ? await readVm2NativeStageSecrets(env) : {};
   const filepath = path.join(runnerTemp, SECRET_FILE);
   await writeFile(filepath, JSON.stringify({
@@ -157,7 +160,8 @@ export function parseInput(mode, env) {
     expectedDeployment: env.EXPECTED_ACTIVE_DEPLOYMENT_ID,
     expectedVersion: env.EXPECTED_ACTIVE_VERSION_ID,
     expectedRevision: env.EXPECTED_CONTRACT_REVISION,
-    temp: env.RUNNER_TEMP, vm2Lane: vm2RolloutLane(env),
+    temp: env.RUNNER_TEMP, vm2Lane: vm2RolloutLane(env), vm2Rotation: vm2NativeRotation(env),
+    vm2Automation:readVm2AutomationBindings(env),
   };
 }
 async function validateLocal(expectedRevision) {
@@ -171,7 +175,7 @@ async function activeSnapshot(input) {
   const comparison = await compareWorkerVersions({
     accountId: input.accountId, token: input.token,
     referenceVersionId: input.expectedVersion,
-    ...(input.vm2Lane === "none" ? {} : { vm2Lane: input.vm2Lane }),
+    ...(input.vm2Lane === "none" ? {} : { vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation,vm2Automation:input.vm2Automation }),
     ...(runtimePlan === undefined ? {} : { plannedRequestSignalOptIn: runtimePlan }),
   });
   const baseline = validateActiveProvenance(comparison, input.expectedDeployment, input.expectedVersion);
@@ -265,14 +269,25 @@ async function main() {
   const vm2 = input.vm2Lane !== "none";
   const addition = vm2 ? undefined : CATALOG.plannedPlainVarAddition;
   if (mode === "secret-file") {
-    await writeStageSecretFile(process.env.MCP_CONTRACT_PREPARE_TOKEN, input.temp, { lane: input.vm2Lane });
+    let verified;
+    await writeStageSecretFile(process.env.MCP_CONTRACT_PREPARE_TOKEN, input.temp, { lane: input.vm2Lane,
+      rotation: input.vm2Rotation, readRotationWitness: async locator => {
+        verified = await readStageNativeRotationWitness(process.env, locator);
+        return verified;
+      } });
+    if (input.vm2Rotation) {
+      if (!verified) deny("VM2_ROTATION_WITNESS_UNVERIFIED");
+      console.log("EDGE_CAS_STAGE_VM2_ROTATION_WITNESS_VERIFIED operation_id=" + process.env.EDGE_CAS_STAGE_OPERATION_ID +
+        " signer_run_id=" + verified.approvedArtifact.runId + " signed_artifact_id=" + verified.approvedArtifact.artifactId +
+        " witness_sha256=" + witnessCommitment(verified));
+    }
     console.log("EDGE_CAS_STAGE_PROTECTED_SECRET_FILE_READY");
     return;
   }
   if (mode === "preflight") {
     if (vm2) {
       const file = path.join(path.dirname(path.join(ROOT, WRANGLER_CONFIG)), VM2_LAUNCH_STAGE_CONFIG);
-      await writeFile(file, JSON.stringify(guardedVm2LaunchConfig(config, path.join(ROOT, WRANGLER_CONFIG), input.vm2Lane)),
+      await writeFile(file, JSON.stringify(guardedVm2LaunchConfig(config, path.join(ROOT, WRANGLER_CONFIG), input.vm2Lane, input.vm2Rotation,input.vm2Automation)),
         { flag: "wx", mode: 0o600 });
     }
     console.log("EDGE_CAS_STAGE_LOCAL_CONTRACT_VERIFIED");
@@ -304,7 +319,8 @@ async function main() {
     const second = await activeSnapshot(input);
     verifyNoTrafficChange(first, second);
     await writeFile(path.join(input.temp, BASELINE), JSON.stringify({
-      ...first, revision: input.expectedRevision, operationId, vm2Lane: input.vm2Lane,
+      ...first, revision: input.expectedRevision, operationId, vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation,
+      vm2AutomationSha256:vm2AutomationCommitment(input.vm2Automation),
     }), { flag: "wx", mode: 0o600 });
     console.log("EDGE_CAS_STAGE_SAFE_BASELINE_VERIFIED");
     return;
@@ -312,7 +328,9 @@ async function main() {
   const baseline = JSON.parse(await readFile(path.join(input.temp, BASELINE), "utf8"));
   if (baseline.operationId !== operationId || baseline.revision !== input.expectedRevision ||
       baseline.deploymentId !== input.expectedDeployment ||
-      baseline.activeVersionId !== input.expectedVersion || baseline.vm2Lane !== input.vm2Lane) deny("BASELINE_MISMATCH");
+      baseline.activeVersionId !== input.expectedVersion || baseline.vm2Lane !== input.vm2Lane ||
+      baseline.vm2Rotation !== input.vm2Rotation ||
+      baseline.vm2AutomationSha256!==vm2AutomationCommitment(input.vm2Automation)) deny("BASELINE_MISMATCH");
   const uploadLog = await readFile(path.join(input.temp, LOG), "utf8");
   const uploaded = readUploadedVersionId(uploadLog, input.expectedVersion);
   // An immutable version ID is not a secret; keep it in sanitized CI output so
@@ -321,12 +339,16 @@ async function main() {
   await immutableVersion(input, uploaded, { runtimePlan: CATALOG.plannedRequestSignalOptIn });
   if (vm2) {
     const comparison = await compareWorkerVersions({ accountId: input.accountId, token: input.token,
-      referenceVersionId: uploaded, vm2Lane: input.vm2Lane });
+      referenceVersionId: uploaded, vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation,vm2Automation:input.vm2Automation });
     verifyNoTrafficChange(baseline, { deploymentId: comparison.activeDeploymentId, activeVersionId: comparison.activeVersionId });
-    if (comparison.vm2BindingDelta !== "added" || comparison.runtimeMetadataParity !== "matching" ||
-        comparison.scriptEtagEqual !== true || comparison.status !== "matching_script")
+    if (comparison.vm2BindingDelta !== (input.vm2Rotation ? "unchanged" : "added") || comparison.runtimeMetadataParity !== "matching" ||
+        (input.vm2Rotation ? typeof comparison.scriptEtagEqual !== "boolean" ||
+          comparison.status !== (comparison.scriptEtagEqual ? "matching_script" : "different_script") :
+          comparison.scriptEtagEqual !== true || comparison.status !== "matching_script"))
       deny("VM2_ADDITIVE_CONFIG_UNVERIFIED");
-    console.log("EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=" + input.vm2Lane + " version_id=" + uploaded);
+    if(input.vm2Automation)console.log("EDGE_CAS_STAGE_VM2_AUTOMATION_VERIFIED sha256="+vm2AutomationCommitment(input.vm2Automation));
+    console.log("EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=" + input.vm2Lane +
+      (input.vm2Rotation ? " rotation=true" : "") + " version_id=" + uploaded);
   }
   if (addition !== undefined) {
     const comparison = await compareWorkerVersions({

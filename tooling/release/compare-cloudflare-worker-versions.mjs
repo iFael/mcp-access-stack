@@ -349,8 +349,8 @@ export async function compareWorkerVersions(input, fetchImpl = fetch) {
       plannedPlainVarAddition: plannedPlainVarAdditionStatus(active.bindings, reference.bindings, input.plannedPlainVarAddition),
     }),
     ...(input.vm2Lane === undefined ? {} : {
-      vm2BindingDelta: observeVm2LaunchBindingDelta(active.bindings, reference.bindings, input.vm2Lane),
-      vm2SourceBindings: observeVm2LaunchSourceBindings(active.bindings, input.vm2Lane),
+      vm2BindingDelta: observeVm2LaunchBindingDelta(active.bindings, reference.bindings, input.vm2Lane, input.vm2Rotation === true,input.vm2Automation??null),
+      vm2SourceBindings: observeVm2LaunchSourceBindings(active.bindings, input.vm2Lane, input.vm2Rotation === true,input.vm2Automation??null),
     }),
     referenceBindingInspection: reference.bindingInspection,
     secretValueParity: "unverified",

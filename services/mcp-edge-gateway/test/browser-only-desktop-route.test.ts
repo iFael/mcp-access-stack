@@ -28,7 +28,7 @@ class Socket {
   }
   async input(value: unknown) { await this.listeners.get("message")?.({ data: JSON.stringify(value) } as MessageEvent); }
 }
-function fixture(authorized = true, enabled = true) {
+function fixture(authorized = true, enabled = true, nativeProvider = false) {
   const socket = new Socket();
   const forward = jest.fn<BrowserOnlyDesktopRoutePorts["forward"]>(async () => "applied");
   const beginControl = jest.fn(async () => ({ id, statement: "fixture proof", expiresAtMs: Date.now() + 60_000 }));
@@ -44,7 +44,8 @@ function fixture(authorized = true, enabled = true) {
     register: () => release,
     authority: {
       beginControl, confirmControl, closeConnection, beginPairing, confirmPairing, revoke,
-      dispatchControl: async (_socket, send) => authorized && send(snapshot),
+      controlFrameDigestRequired: () => authorized ? nativeProvider : null,
+      dispatchControl: async (_socket, send) => authorized && send(nativeProvider ? {...snapshot, nativeProvider: true} : snapshot),
     },
     forward,
   };
@@ -60,6 +61,21 @@ function fixture(authorized = true, enabled = true) {
 }
 
 describe("protected VM2 desktop HTTP/socket entry seam", () => {
+  it("requires a frame digest only on the independently confirmed native provider", async () => {
+    const f = fixture(true, true, true);
+    await serveBrowserOnlyDesktopSocket(f.request(), pagePath, baseScope, f.socket, f.ports);
+    await f.socket.input({ type: "proof", id, signature: "a".repeat(128) });
+    expect(JSON.parse(f.socket.sent[1]!)).toEqual({ type: "ready", frameDigestRequired: true });
+    await f.socket.input({ type: "input", sequence: 1, event: { kind: "key", key: "ArrowDown" } });
+    expect(f.forward).not.toHaveBeenCalled();
+    expect(f.socket.closed).toBe(true);
+    const allowed = fixture(true, true, true);
+    await serveBrowserOnlyDesktopSocket(allowed.request(), pagePath, baseScope, allowed.socket, allowed.ports);
+    await allowed.socket.input({ type: "proof", id, signature: "a".repeat(128) });
+    await allowed.socket.input({ type: "input", sequence: 1, event: { kind: "key", key: "ArrowDown", frameDigest: "c".repeat(64) } });
+    expect(allowed.forward).toHaveBeenCalledTimes(1);
+    expect(allowed.forward.mock.calls[0]?.[0].event.frameDigest).toBe("c".repeat(64));
+  });
   it("accepts absent or sole same-origin WSS metadata, never contradictory or malformed metadata", async () => {
     for (const values of [[], ["same-origin"], [""], ["same-origin", "same-origin"],
       ["same-site"], ["cross-site"], ["none"], ["unknown"], ["same-origin, cross-site"]]) {
@@ -115,7 +131,7 @@ describe("protected VM2 desktop HTTP/socket entry seam", () => {
     const event = { type: "input", sequence: 1, event: { kind: "key", key: "ArrowDown" } };
     await serveBrowserOnlyDesktopSocket(f.request(), pagePath, baseScope, f.socket, f.ports);
     await f.socket.input({ type: "proof", id, signature: "a".repeat(128) });
-    expect(JSON.parse(f.socket.sent[1]!).type).toBe("ready");
+    expect(JSON.parse(f.socket.sent[1]!)).toEqual({ type: "ready", frameDigestRequired: false });
     await f.socket.input(event);
     expect(f.forward).toHaveBeenCalledTimes(1);
     expect(f.forward.mock.calls[0]?.[0].binding.tabId).toBe(baseScope.tabId);

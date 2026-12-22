@@ -19,6 +19,8 @@ import { authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrow
   type BrowserOnlyProtectedWireGate } from "./control-plane/browser-only-wire.js";
 
 import { authorizeBrowserOnlyLaunchRelay, isBrowserOnlyLaunchRelayRequest } from "./control-plane/browser-only-launch-relay.js";
+import { authorizeNativeVm2RotationReceipt, isNativeVm2RotationReceiptRequest,
+  authorizeNativeArtifactAcquire, isNativeArtifactAcquireRequest } from "./control-plane/native-browser-rotation-receipt.js";
 
 export { McpSession };
 export { Vm2LaunchAuthority } from "./vm2-launch-authority.js";
@@ -36,8 +38,24 @@ export default createEdgeWorker();
 async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOnlyGate?: BrowserOnlyProtectedWireGate): Promise<Response> {
     const latencyEntry = { monotonic: performance.now(), wall: Date.now() };
     const url = new URL(request.url);
-    if (url.pathname === "/v1/reserved") {
+    if (url.pathname === "/v1/reserved" || url.pathname === "/v1/install-off-reserved" ||
+        url.pathname === "/v1/acquire-artifact-reserved" || url.pathname === "/v1/prepare-off-grant-reserved" || url.pathname === "/v1/native-signer-rotation") {
       return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    }
+    if (isNativeArtifactAcquireRequest(request)) {
+      // Exact protected producer audience. Do not give this request to
+      // telemetry, generic browser routing or the install authority.
+      if(!await authorizeNativeArtifactAcquire(request.clone(),env))
+        return new Response(null,{status:404,headers:{"cache-control":"no-store"}});
+      return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
+    }
+    if (isNativeVm2RotationReceiptRequest(request)) {
+      if (!await authorizeNativeVm2RotationReceipt(request.clone(), env)) {
+        return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+      }
+      // The singleton verifies the OIDC proof independently and owns nonce,
+      // journal, native consent and exact root OFF evidence consumption.
+      return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
     }
     if (isBrowserOnlyLaunchRelayRequest(request)) {
       if (!(await authorizeBrowserOnlyLaunchRelay(request, env))) {

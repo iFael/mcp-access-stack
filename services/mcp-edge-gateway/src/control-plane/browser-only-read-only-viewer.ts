@@ -4,13 +4,18 @@ import { browserVm2TabRef } from "../../../../packages/mcp-core/src/browser-only
 import { readBrowserOnlyDesktopSocketScope } from "./browser-only-desktop-route.js";
 import type { BrowserOnlyViewerConsentGrant } from "./browser-only-viewer-consent.js";
 import { createBrowserOnlyWatchFanout } from "./browser-only-viewer-fanout.js";
-import { BrowserOnlyViewerSessions, browserOnlyViewerPath } from "./browser-only-viewer-sessions.js";
+import { BrowserOnlyViewerSessions, browserOnlyViewerPath, type BrowserOnlyWatchReceipt } from "./browser-only-viewer-sessions.js";
 import { BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER } from "./browser-only-viewer-wire-protocol.js";
 import { renderBrowserOnlyWatchPage } from "./browser-only-viewer-watch-page.js";
 
 type Store = AccountStorage & { transaction<T>(work: (tx: AccountStorage) => Promise<T>): Promise<T> };
 type Scope = Readonly<{ runtimeId: string; browserEpoch: string; taskId: string; tabId: string }>;
-type Observed = NonNullable<Awaited<ReturnType<BrowserOnlyConnectorLane["readBrowserOnlyViewerTarget"]>>>;
+type ViewerLane = Pick<BrowserOnlyConnectorLane, "readBrowserOnlyViewerTarget" | "runAuthorityMutation" |
+  "isBrowserOnlyViewerScopeSelected" | "requestBrowserOnlyViewerPhase" | "requestBrowserOnlyViewerFrame"> & Readonly<{
+    readBrowserOnlyViewerRetryTarget?(tx: Pick<AccountStorage,"get">,scope:Scope,expectedProfile:string):
+      Promise<Readonly<{watch:BrowserOnlyWatchReceipt;retryAfterMs:number}>|null>;
+  }>;
+type Observed = NonNullable<Awaited<ReturnType<ViewerLane["readBrowserOnlyViewerTarget"]>>>;
 type Actor = NonNullable<Awaited<ReturnType<BrowserOnlyViewerSessions["current"]>>>;
 type Fanout = NonNullable<ReturnType<typeof createBrowserOnlyWatchFanout>>;
 const CAPTURE = "browser-only:viewer-capture:v2:current";
@@ -26,13 +31,22 @@ function retry(ms: number) {
  * cannot inherit control, A fallback, a site grant or owner credentials. */
 export class BrowserOnlyReadOnlyViewer {
   readonly #sessions: BrowserOnlyViewerSessions;
+  readonly #retrySessions: BrowserOnlyViewerSessions;
   #currentCapture: { key: string; abort: AbortController; open: Promise<Fanout | null> } | undefined;
   constructor(private readonly ports: Readonly<{
-    origin: string; storage: Store; lane: BrowserOnlyConnectorLane; readProfile(): string | null;
+    origin: string; storage: Store; lane: ViewerLane; readProfile(): string | null;
   }>) {
     this.#sessions = new BrowserOnlyViewerSessions({
       origin: ports.origin, storage: ports.storage, readBoundReceipt: async (tx, scope) =>
         (await this.#readTarget(tx, scope))?.watch ?? null,
+      mutate: work => ports.lane.runAuthorityMutation(work),
+    });
+    // Only used to authenticate a retry response. Never signs in or mints
+    // a grant/phase from an old member. Existing cookie requires stable exact
+    // identity and current owner credential, even during a verified renewal.
+    this.#retrySessions = new BrowserOnlyViewerSessions({
+      origin: ports.origin, storage: ports.storage, readBoundReceipt: async (tx, scope) =>
+        (await this.#readTarget(tx,scope))?.watch ?? (await this.#readRetryTarget(tx,scope))?.watch ?? null,
       mutate: work => ports.lane.runAuthorityMutation(work),
     });
   }
@@ -42,6 +56,13 @@ export class BrowserOnlyReadOnlyViewer {
     if (!profile) return null;
     const result = await this.ports.lane.readBrowserOnlyViewerTarget(tx, scope, profile);
     return this.ports.readProfile() === profile ? result : null;
+  }
+
+  async #readRetryTarget(tx:Pick<AccountStorage,"get">, scope:Scope){
+    const profile=this.ports.readProfile();
+    if(!profile || !this.ports.lane.readBrowserOnlyViewerRetryTarget)return null;
+    const target=await this.ports.lane.readBrowserOnlyViewerRetryTarget(tx,scope,profile);
+    return this.ports.readProfile()===profile ? target:null;
   }
 
   async link(receipt: Scope & Readonly<{ operationId: string }>): Promise<string | null> {
@@ -95,7 +116,18 @@ export class BrowserOnlyReadOnlyViewer {
       const actor = target && await this.#sessions.current(tx, request, target.watch);
       return target && actor ? { target, actor } : null;
     });
-    if (!selected || request.signal.aborted) return unavailable();
+    if (request.signal.aborted) return unavailable();
+    if (!selected) {
+      // Genuine pending renewal only, on the same exact authenticated watch
+      // session. This produces no image or grant. The existing wire client
+      // may wait once and request a fresh current selection.
+      const wait=await this.ports.storage.transaction(async tx=>{
+        const pending=await this.#readRetryTarget(tx,scope);
+        if(!pending || !await this.#retrySessions.current(tx,request,pending.watch) || request.signal.aborted) return null;
+        return pending.retryAfterMs;
+      });
+      return wait===null || request.signal.aborted ? unavailable():retry(wait);
+    }
     if (!this.ports.lane.isBrowserOnlyViewerScopeSelected(selected.target.selection)) return retry(250);
     const key = JSON.stringify(selected.target.selection);
     let capture = this.#currentCapture;

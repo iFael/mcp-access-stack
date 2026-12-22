@@ -63,24 +63,49 @@ let socket;
 let ready = false;
 let pending = false;
 let sequence = 0;
+let lastFrameDigest;
+let frameDigestRequired;
+let armed;
+let refreshTimer;
 const status = value => { info.textContent = value; };
-const stop = () => {
-  if (!socket) return;
+// This is only a local, previously explicit control gesture. Every refresh
+// still requires the server's actual current owner/watch/paired-key PoP.
+const canContinue = expected => armed === expected && !!expected && !document.hidden &&
+  keyOK(device) && keyOK(expected.paired) && device.revision === expected.revision &&
+  Date.now() < expected.until && matchMedia("(pointer:fine)").matches;
+const clearSocket = () => {
   const current = socket;
-  socket = null; ready = false; pending = false; sequence = 0;
-  try { current.close(); } catch {}
+  socket = null; ready = false; pending = false; sequence = 0; lastFrameDigest = undefined; frameDigestRequired = undefined;
+  try { current?.close(); } catch {}
   canvas.tabIndex = -1;
-  toggle.textContent = "Controlar e exibir esta aba";
   delete canvas.dataset.mcpVm2ControlIdle;
+};
+const stop = () => {
+  clearTimeout(refreshTimer);
+  refreshTimer = undefined;
+  armed = undefined;
+  clearSocket();
+  toggle.textContent = "Controlar e exibir esta aba";
   status("Controle encerrado. O acompanhamento continua.");
 };
 function offer(event) {
-  if (document.hidden || !ready || pending || !socket || socket.readyState !== WebSocket.OPEN ||
+  if (!canContinue(armed) || !ready || pending || !socket || socket.readyState !== WebSocket.OPEN ||
       canvas.dataset.mcpVm2FrameCurrent !== "true") return false;
   if (sequence >= 65535) { stop(); return false; }
+  // Only the authenticated native control handshake requires the newly
+  // stamped, one-use frame witness. Legacy B JPEGs can legitimately repeat
+  // byte-for-byte while the page is idle; its existing input gate remains.
+  if (typeof frameDigestRequired !== "boolean") return false;
+  let input=event;
+  if (frameDigestRequired) {
+    const digest=canvas.dataset.mcpVm2FrameDigest;
+    if(typeof digest!=="string" || !/^[a-f0-9]{64}$/u.test(digest) || digest===lastFrameDigest) return false;
+    lastFrameDigest=digest;
+    input={...event,frameDigest:digest};
+  }
   pending = true;
   delete canvas.dataset.mcpVm2ControlIdle;
-  try { socket.send(JSON.stringify({ type:"input", sequence:++sequence, event })); return true; }
+  try { socket.send(JSON.stringify({ type:"input", sequence:++sequence, event:input })); return true; }
   catch { stop(); return false; }
 }
 function point(event) {
@@ -92,16 +117,33 @@ function point(event) {
   return x >= 0 && x < width && y >= 0 && y < height ? { x, y, width, height } : null;
 }
 const unmodified = event => !event.altKey && !event.ctrlKey && !event.metaKey;
-toggle.addEventListener("click", event => {
-  if (!event.isTrusted || !keyOK(device)) return;
-  if (socket) { stop(); return; }
+function startControl(expected) {
+  if (!canContinue(expected) || socket) { stop(); return; }
   const endpoint = new URL(location.pathname + "/desktop", location.origin);
   endpoint.protocol = "wss:";
-  const current = new WebSocket(endpoint);
+  let current;
+  try { current = new WebSocket(endpoint); } catch { stop(); return; }
   socket = current;
+  const paired = expected.paired;
   let pendingProof = false;
+  toggle.textContent = "Encerrar o controle";
   status("Verificando o controle deste PC…");
-  current.addEventListener("close", () => { if (socket === current) stop(); });
+  current.addEventListener("close", event => {
+    if (socket !== current) return;
+    // Only the authenticated server's planned native expiry, while no input
+    // is outstanding, may prompt a fresh handshake on the same paired key.
+    // No retries after a refusal, uncertain input, failed proof or error.
+    const cleanRefresh = event.wasClean && event.code === 4001 && event.reason === "refresh control" &&
+      ready && !pending && canContinue(expected);
+    if (!cleanRefresh) { stop(); return; }
+    clearSocket();
+    status("Renovando o controle autorizado deste PC…");
+    refreshTimer = setTimeout(() => {
+      refreshTimer = undefined;
+      if (canContinue(expected)) startControl(expected);
+      else stop();
+    }, 500);
+  });
   current.addEventListener("error", () => { if (socket === current) stop(); });
   current.addEventListener("message", async message => {
     if (socket !== current) return;
@@ -111,11 +153,17 @@ toggle.addEventListener("click", event => {
       if (m.type === "challenge" && !ready && !pendingProof && typeof m.id === "string" &&
           Number.isSafeInteger(m.expiresAtMs) && Date.now() < m.expiresAtMs) {
         pendingProof = true;
-        const signature = await signDesktop(device, m.statement, "control", m.id, m.expiresAtMs);
+        if (!canContinue(expected)) { stop(); return; }
+        const signature = await signDesktop(paired, m.statement, "control", m.id, m.expiresAtMs);
         if (socket !== current) return;
-        if (Date.now() >= m.expiresAtMs || current.readyState !== WebSocket.OPEN) { stop(); return; }
+        if (!canContinue(expected) || Date.now() >= m.expiresAtMs || current.readyState !== WebSocket.OPEN) { stop(); return; }
         current.send(JSON.stringify({ type:"proof", id:m.id, signature }));
       } else if (m.type === "ready" && !ready && pendingProof) {
+        if (!canContinue(expected) || typeof m.frameDigestRequired !== "boolean") { stop(); return; }
+        frameDigestRequired = m.frameDigestRequired;
+        // Native requires a fresh painted witness after each proof. Legacy
+        // remains on the independently authorized current-page input gate.
+        lastFrameDigest = frameDigestRequired ? canvas.dataset.mcpVm2FrameDigest : undefined;
         ready = true; canvas.tabIndex = 0;
         toggle.textContent = "Encerrar o controle";
         canvas.dataset.mcpVm2ControlIdle = "true";
@@ -126,6 +174,14 @@ toggle.addEventListener("click", event => {
       } else stop();
     } catch { if (socket === current) stop(); }
   });
+}
+toggle.addEventListener("click", event => {
+  if (!event.isTrusted || !keyOK(device) || document.hidden) return;
+  if (armed) { stop(); return; }
+  // A watch-only session never starts control or creates a paired key.
+  armed = Object.freeze({ revision:device.revision, paired:device,
+    until:Date.now()+60*60*1000 });
+  startControl(armed);
 });
 canvas.addEventListener("click", event => {
   if (!event.isTrusted || !unmodified(event) || event.shiftKey || event.button !== 0) return;

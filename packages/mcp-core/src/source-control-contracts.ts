@@ -1013,6 +1013,34 @@ export function isOracleOnlyReleaseTag(tag: string): boolean {
     && !tag.includes("-companion.") && tag.indexOf("-oracle.") === tag.lastIndexOf("-oracle.");
 }
 
+// Only the canonical repository's existing Edge stage/activation workflows
+// may receive these guarded VM2 parameters. Keep the lane and pins in the
+// operation receipt identity; no arbitrary workflow inputs or payloads.
+export function validVm2WorkflowRollout(input: {
+  workspaceId: string; owner: string; repository: string; workflow: string;
+  vm2RolloutLane?: unknown; vm2NativeRotation?: unknown; vm2AcquireOnly?: unknown;
+  expectedActiveDeploymentId?: unknown; expectedActiveVersionId?: unknown;
+  expectedContractRevision?: unknown; stageRunId?: unknown;
+}): boolean {
+  const { vm2RolloutLane: lane, vm2NativeRotation: rotation, vm2AcquireOnly: acquire,
+    expectedActiveDeploymentId: deployment, expectedActiveVersionId: version,
+    expectedContractRevision: revision } = input;
+  if (lane === undefined && rotation === undefined && acquire === undefined && deployment === undefined &&
+      version === undefined && revision === undefined) return true;
+  const stage = input.workflow === "edge-cas-candidate-stage.yml";
+  const activation = input.workflow === "edge-catalog-activate.yml";
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\s\S])/u;
+  return input.workspaceId === "mcp-access-stack" && input.owner === "iFael" &&
+    input.repository === "mcp-access-stack" && (stage || activation) &&
+    (lane === "native" || lane === "launch") &&
+    (rotation === undefined || (rotation === true && lane === "native")) &&
+    (acquire === undefined || (acquire === true && stage && rotation === true && lane === "native")) &&
+    typeof deployment === "string" && uuid.test(deployment) &&
+    typeof version === "string" && uuid.test(version) &&
+    (stage ? typeof revision === "string" && /^[0-9a-f]{64}(?![\s\S])/u.test(revision) && input.stageRunId === undefined :
+      revision === undefined && typeof input.stageRunId === "number" && Number.isSafeInteger(input.stageRunId) && input.stageRunId > 0 && input.stageRunId <= 999_999_999_999_999);
+}
+
 export const githubWorkflowOperationInputSchema = z.object({
   workspaceId: workspaceIdSchema,
   root: rootSchema.optional(),
@@ -1026,7 +1054,14 @@ export const githubWorkflowOperationInputSchema = z.object({
   bootstrapOperationId: z.uuid().optional(),
   stageRunId: z.number().int().positive().optional(),
   ciRunId: z.number().int().positive().optional(),
+  vm2RolloutLane: z.enum(["native", "launch"]).optional(),
+  vm2NativeRotation: z.literal(true).optional(),
+  vm2AcquireOnly: z.literal(true).optional(),
+  expectedActiveDeploymentId: z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\s\S])/u).optional(),
+  expectedActiveVersionId: z.string().regex(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\s\S])/u).optional(),
+  expectedContractRevision: z.string().regex(/^[0-9a-f]{64}(?![\s\S])/u).optional(),
 }).strict().superRefine((input,ctx)=>{
+  if (!validVm2WorkflowRollout(input)) ctx.addIssue({code:"custom",message:"Guarded VM2 rollout requires canonical Edge stage or activation, exact active deployment/version pins, stage catalog revision, and native-only rotation."});
   if(input.workflow==="github-credential-qualification.yml" &&
       (input.workspaceId!=="mcp-access-stack" || input.owner!=="iFael" || input.repository!=="mcp-access-stack")) {
     ctx.addIssue({code:"custom",message:"Credential qualification is restricted to the canonical MCP V3 repository."});

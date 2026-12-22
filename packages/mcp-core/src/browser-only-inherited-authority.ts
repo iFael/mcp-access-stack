@@ -51,6 +51,13 @@ function ref(value: unknown): value is string {
 function positive(value: unknown): value is number {
   return Number.isSafeInteger(value) && typeof value === "number" && value > 0;
 }
+/** Structural task identifier for the existing viewer wire only. The native
+ * owner-scoped default task has a server-derived session hash; accepting this
+ * shape proves no authority. Every use must still bind the exact task/member. */
+export function isBrowserOnlyViewerTaskId(value: unknown): value is string {
+  return typeof value === "string" && (value.startsWith("task-") && uuid(value.slice(5)) ||
+    /^task-session-[a-f0-9]{64}(?![\s\S])/u.test(value));
+}
 function prefixed(value: unknown, prefix: string): value is string {
   return typeof value === "string" && value.startsWith(prefix) && uuid(value.slice(prefix.length));
 }
@@ -59,7 +66,7 @@ export function readBrowserOnlyInheritedGrant(value: unknown, now: number): Brow
   if (!b || Object.keys(b).length !== 16 || b.purpose !== "view-frame" || b.slotId !== "auxiliary" ||
       !uuid(b.grantId) || !ref(b.sessionRef) || !ref(b.ownerUserId) || !ref(b.registrationId) ||
       !positive(b.slotRevision) || !prefixed(b.runtimeId, "rt_") || !uuid(b.browserEpoch) ||
-      !prefixed(b.taskId, "task-") || !ref(b.tabId) || !positive(b.selectionRevision) ||
+      !isBrowserOnlyViewerTaskId(b.taskId) || !ref(b.tabId) || !positive(b.selectionRevision) ||
       !positive(b.connectionGeneration) || !prefixed(b.attemptId, "bca_") ||
       !positive(b.expiresAtMs) || !positive(b.leaseExpiresAtMs) || !(now < b.expiresAtMs) ||
       b.expiresAtMs > b.leaseExpiresAtMs || b.expiresAtMs - now > MAX_GRANT_MS) return null;

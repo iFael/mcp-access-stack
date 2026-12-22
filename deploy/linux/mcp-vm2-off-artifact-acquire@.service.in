@@ -1,0 +1,30 @@
+# Inert fixed per-connection acquisition only, no installer or general root.
+[Unit]
+Description=MCP VM2 signed official OFF artifact acquisition
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I -S -B /opt/mcp-vm2-browser-only/bootstrap/mcp-vm2-off-artifact-acquire.py
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+WorkingDirectory=/
+UMask=0077
+TimeoutStartSec=90s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectSystem=strict
+# Atomic mask and policy CAS require their exact parent directories writable.
+# Fixed signed helper is the only root entry, no generic path or shell.
+ReadWritePaths=/opt/mcp-vm2-browser-only/quarantine /var/lib/mcp-vm2-launch-broker/off-acquisition-operations /etc/systemd/system /etc/mcp-vm2/off-artifact-verifier
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+PrivateTmp=yes
+MemoryMax=384M
+UnsetEnvironment=http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY

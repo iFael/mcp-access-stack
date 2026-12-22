@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  AppError, isOracleOnlyReleaseTag, type MutationReceiptIdentity, type MutationReceiptStore, type OperationContext,
+  AppError, isOracleOnlyReleaseTag, validVm2WorkflowRollout, type MutationReceiptIdentity, type MutationReceiptStore, type OperationContext,
 } from "@vs-code-gpt/shared";
 import type { GitHubWorkflowApiClient, GitHubWorkflowRunRecord } from "./github-http-client.js";
 
@@ -43,6 +43,12 @@ export interface GitHubReleaseWorkflowInput {
   bootstrapOperationId?: string | undefined;
   stageRunId?: number | undefined;
   ciRunId?: number | undefined;
+  vm2RolloutLane?: "native" | "launch" | undefined;
+  vm2NativeRotation?: true | undefined;
+  vm2AcquireOnly?: true | undefined;
+  expectedActiveDeploymentId?: string | undefined;
+  expectedActiveVersionId?: string | undefined;
+  expectedContractRevision?: string | undefined;
 }
 export type GitHubReleaseWorkflowObservation =
   | { status: "submitted" | "outcome_unknown"; operationId: string }
@@ -108,7 +114,13 @@ export class GitHubReleaseWorkflowOperation {
         input.expectedMainSha,{operation_id:input.operationId,
           ...(input.tag===undefined?{}:{tag:input.tag}),
           ...(input.stageRunId===undefined?{}:{stage_run_id:String(input.stageRunId)}),
-          ...(input.ciRunId===undefined?{}:{ci_run_id:String(input.ciRunId)})},context);
+          ...(input.ciRunId===undefined?{}:{ci_run_id:String(input.ciRunId)}),
+          ...(input.vm2RolloutLane===undefined?{}:{vm2_rollout_lane:input.vm2RolloutLane}),
+          ...(input.vm2NativeRotation===undefined?{}:{vm2_native_rotation:"true"}),
+          ...(input.vm2AcquireOnly===undefined?{}:{vm2_acquire_only:"true"}),
+          ...(input.expectedActiveDeploymentId===undefined?{}:{expected_active_deployment_id:input.expectedActiveDeploymentId}),
+          ...(input.expectedActiveVersionId===undefined?{}:{expected_active_version_id:input.expectedActiveVersionId}),
+          ...(input.expectedContractRevision===undefined?{}:{expected_contract_revision:input.expectedContractRevision})},context);
       await this.options.receipts.markCompleted(identity,{status:"submitted",operationId:input.operationId});
       return {status:"submitted",operationId:input.operationId};
     } catch {
@@ -126,7 +138,7 @@ export class GitHubReleaseWorkflowOperation {
     const receipt = await this.options.receipts.get(identity.idempotencyKey);
     // Oracle-only reconciliation must preserve all original inputs, including
     // CI/bootstrap identity; a run title alone cannot establish their receipt.
-    if (input.workflow===ORACLE_ONLY && receipt===undefined)
+    if ((input.workflow===ORACLE_ONLY || input.vm2RolloutLane!==undefined) && receipt===undefined)
       return {status:"outcome_unknown",operationId:input.operationId};
     if (receipt !== undefined) await this.options.receipts.reserve(identity);
     try {
@@ -261,7 +273,7 @@ export class GitHubReleaseWorkflowOperation {
   private identity(input:GitHubReleaseWorkflowInput,context:OperationContext):MutationReceiptIdentity {
     if(!input.workspaceId || !/^[a-zA-Z0-9-]{1,100}$/.test(input.owner) ||
       !/^[a-zA-Z0-9_.-]{1,100}$/.test(input.repository) ||
-      !WORKFLOWS.includes(input.workflow) ||
+      !WORKFLOWS.includes(input.workflow) || !validVm2WorkflowRollout(input) ||
       (input.workflow===GITHUB_CREDENTIAL_QUALIFICATION &&
         (input.workspaceId!=="mcp-access-stack" || input.owner!=="iFael" || input.repository!=="mcp-access-stack")) ||
       (input.workflow===PUBLIC_RELEASE || input.workflow===TAG_BOOTSTRAP || input.workflow===ORACLE_ONLY
@@ -291,6 +303,12 @@ export class GitHubReleaseWorkflowOperation {
       operationId:input.operationId,bootstrapOperationId:input.bootstrapOperationId??null,
       ...(input.stageRunId===undefined?{}:{stageRunId:input.stageRunId}),
       ...(input.ciRunId===undefined?{}:{ciRunId:input.ciRunId}),
+      ...(input.vm2RolloutLane===undefined?{}:{vm2RolloutLane:input.vm2RolloutLane}),
+      ...(input.vm2NativeRotation===undefined?{}:{vm2NativeRotation:input.vm2NativeRotation}),
+      ...(input.vm2AcquireOnly===undefined?{}:{vm2AcquireOnly:input.vm2AcquireOnly}),
+      ...(input.expectedActiveDeploymentId===undefined?{}:{expectedActiveDeploymentId:input.expectedActiveDeploymentId}),
+      ...(input.expectedActiveVersionId===undefined?{}:{expectedActiveVersionId:input.expectedActiveVersionId}),
+      ...(input.expectedContractRevision===undefined?{}:{expectedContractRevision:input.expectedContractRevision}),
       ownerScopeDigest:createHash("sha256").update(context.ownerScope).digest("hex"),
     })).digest("hex");
     return {workspaceId:input.workspaceId,operation:"github_workflow_operation",

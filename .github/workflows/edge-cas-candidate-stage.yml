@@ -33,6 +33,16 @@ on:
           - none
           - native
           - launch
+      vm2_native_rotation:
+        description: Atomic rotation of existing V2 native + launch policy after authenticated OFF/owner witness
+        required: false
+        default: false
+        type: boolean
+      vm2_acquire_only:
+        description: Acquire one verified official OFF candidate; never upload an Edge version
+        required: false
+        default: false
+        type: boolean
       operation_id:
         description: Stable UUID identifying this one-shot stage (set by github_workflow_operation)
         required: true
@@ -62,6 +72,8 @@ jobs:
           EXPECTED_CONTRACT_REVISION: ${{ inputs.expected_contract_revision }}
           OPERATION_ID: ${{ inputs.operation_id }}
           EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
+          EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
+          EDGE_VM2_ACQUIRE_ONLY: ${{ inputs.vm2_acquire_only }}
         run: |
           set -euo pipefail
           uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
@@ -79,6 +91,8 @@ jobs:
             native|launch) [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid && "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]] ;;
             *) exit 1 ;;
           esac
+          [[ "$EDGE_VM2_NATIVE_ROTATION" == false || ( "$EDGE_VM2_NATIVE_ROTATION" == true && "$EDGE_VM2_ROLLOUT_LANE" == native ) ]]
+          [[ "$EDGE_VM2_ACQUIRE_ONLY" == false || ( "$EDGE_VM2_ACQUIRE_ONLY" == true && "$EDGE_VM2_NATIVE_ROTATION" == true && "$EDGE_VM2_ROLLOUT_LANE" == native ) ]]
           [[ -z "$EXPECTED_CONTRACT_REVISION" || "$EXPECTED_CONTRACT_REVISION" =~ ^[a-f0-9]{64}$ ]]
           [[ "$OPERATION_ID" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]]
           # Never reuse this operationId across multiple dispatches, even after failure.
@@ -101,8 +115,16 @@ jobs:
     environment: public-release
     env:
       EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
+      EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
+      EDGE_VM2_ACQUIRE_ONLY: ${{ inputs.vm2_acquire_only }}
+      MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
+      MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS || '' }}
     permissions:
       contents: read
+      actions: read
+      id-token: write
     steps:
       - name: Checkout pinned main without persisted GitHub credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -162,6 +184,7 @@ jobs:
           EXPECTED_CONTRACT_REVISION: ${{ steps.pins.outputs.revision }}
         run: |
           set -euo pipefail
+          node --input-type=module -e 'import {verifyVm2AutomationJob} from "./tooling/release/vm2-native-rotation-witness.mjs"; await verifyVm2AutomationJob(process.env,"stage")'
           node tooling/release/stage-edge-cas-candidate.mjs preflight
           config="services/mcp-edge-gateway/wrangler.jsonc"
           if [[ "$EDGE_VM2_ROLLOUT_LANE" == "native" || "$EDGE_VM2_ROLLOUT_LANE" == "launch" ]]; then
@@ -183,7 +206,58 @@ jobs:
           set -euo pipefail
           node tooling/release/stage-edge-cas-candidate.mjs before
 
+      - name: Prepare pinned public trust anchor for final VM2 artifact verification
+        if: ${{ inputs.vm2_native_rotation }}
+        shell: bash
+        env:
+          MCP_VM2_PUBLISHER_TRUSTED_ROOT_JSONL: ${{ vars.MCP_VM2_PUBLISHER_TRUSTED_ROOT_JSONL }}
+          MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256: ${{ vars.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256 }}
+          MCP_VM2_PUBLISHER_GH_SHA256: ${{ vars.MCP_VM2_PUBLISHER_GH_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/vm2-publisher-trust.XXXXXXXX")"
+          trap 'rm -f "$dir/trusted_root.jsonl"; rmdir "$dir"' EXIT
+          TRUST_FILE="$dir/trusted_root.jsonl" node --input-type=module <<'NODE'
+          import { createHash } from "node:crypto";
+          import { writeFile } from "node:fs/promises";
+          const e=process.env;
+          const bytes=Buffer.from(e.MCP_VM2_PUBLISHER_TRUSTED_ROOT_JSONL ?? "", "utf8");
+          if (!/^[a-f0-9]{64}$/u.test(e.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256 ?? "") ||
+              !/^[a-f0-9]{64}$/u.test(e.MCP_VM2_PUBLISHER_GH_SHA256 ?? "") ||
+              !bytes.length || bytes.length>4*1024*1024 ||
+              createHash("sha256").update(bytes).digest("hex")!==e.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256)
+            throw new Error("VM2_PUBLISHER_TRUST_PIN_UNAVAILABLE");
+          await writeFile(e.TRUST_FILE, bytes, {flag:"wx",mode:0o400});
+          NODE
+          # The GitHub-hosted runner is ephemeral. Never replace an existing
+          # trust directory or borrow VM2's root policy or credentials.
+          sudo -n mkdir -m 0755 -- /etc/mcp-vm2-publisher
+          sudo -n install -o root -g root -m 0444 -- "$dir/trusted_root.jsonl" /etc/mcp-vm2-publisher/trusted_root.jsonl
+
+      - name: Acquire official signed artifact without Edge write or installation
+        if: ${{ inputs.vm2_acquire_only }}
+        shell: bash
+        env:
+          EDGE_CAS_STAGE_OPERATION_ID: ${{ inputs.operation_id }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
+          EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ steps.pins.outputs.deployment_id }}
+          EXPECTED_ACTIVE_VERSION_ID: ${{ steps.pins.outputs.version_id }}
+          EXPECTED_CONTRACT_REVISION: ${{ steps.pins.outputs.revision }}
+          GH_TOKEN: ${{ github.token }}
+          MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256: ${{ vars.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256 }}
+          MCP_VM2_PUBLISHER_GH_SHA256: ${{ vars.MCP_VM2_PUBLISHER_GH_SHA256 }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import {acquireStageNativeArtifact} from "./tooling/release/vm2-native-rotation-witness.mjs";
+          const reply=await acquireStageNativeArtifact(process.env);
+          console.log("EDGE_VM2_CANDIDATE_VERIFIED_OFF operation_id="+reply.operationId+" plan_sha256="+reply.planSha256);
+          NODE
+
       - name: Upload tagged CAS Worker candidate without moving traffic
+        if: ${{ !inputs.vm2_acquire_only }}
         id: upload
         shell: bash
         env:
@@ -197,13 +271,16 @@ jobs:
           MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY: ${{ inputs.vm2_rollout_lane == 'native' && secrets.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY || '' }}
           MCP_BROWSER_ONLY_WATCH_PROFILE_ID: ${{ inputs.vm2_rollout_lane == 'native' && secrets.MCP_BROWSER_ONLY_WATCH_PROFILE_ID || '' }}
           MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI: ${{ inputs.vm2_rollout_lane == 'native' && secrets.MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI || '' }}
-          MCP_VM2_HOST_LAUNCH_POLICY: ${{ inputs.vm2_rollout_lane == 'launch' && secrets.MCP_VM2_HOST_LAUNCH_POLICY || '' }}
-          MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256: ${{ inputs.vm2_rollout_lane == 'launch' && secrets.MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256 || '' }}
-          MCP_VM2_LAUNCH_SIGNER_TOKEN: ${{ inputs.vm2_rollout_lane == 'launch' && secrets.MCP_VM2_LAUNCH_SIGNER_TOKEN || '' }}
-          MCP_VM2_LAUNCH_AUTHORITY_TOKEN: ${{ inputs.vm2_rollout_lane == 'launch' && secrets.MCP_VM2_LAUNCH_AUTHORITY_TOKEN || '' }}
+          MCP_VM2_HOST_LAUNCH_POLICY: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && secrets.MCP_VM2_HOST_LAUNCH_POLICY || '' }}
+          MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && secrets.MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256 || '' }}
+          MCP_VM2_LAUNCH_SIGNER_TOKEN: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && secrets.MCP_VM2_LAUNCH_SIGNER_TOKEN || '' }}
+          MCP_VM2_LAUNCH_AUTHORITY_TOKEN: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && secrets.MCP_VM2_LAUNCH_AUTHORITY_TOKEN || '' }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ steps.pins.outputs.deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ steps.pins.outputs.version_id }}
           EXPECTED_CONTRACT_REVISION: ${{ steps.pins.outputs.revision }}
+          GH_TOKEN: ${{ inputs.vm2_native_rotation && github.token || '' }}
+          MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256: ${{ vars.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256 }}
+          MCP_VM2_PUBLISHER_GH_SHA256: ${{ vars.MCP_VM2_PUBLISHER_GH_SHA256 }}
         run: |
           set -euo pipefail
           umask 077
@@ -213,7 +290,7 @@ jobs:
           unset MCP_CONTRACT_PREPARE_TOKEN MCP_BROWSER_ONLY_AUX_SLOT MCP_BROWSER_ONLY_PROTECTED_INGRESS \
             MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY \
             MCP_BROWSER_ONLY_WATCH_PROFILE_ID MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI MCP_VM2_HOST_LAUNCH_POLICY \
-            MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256 MCP_VM2_LAUNCH_SIGNER_TOKEN MCP_VM2_LAUNCH_AUTHORITY_TOKEN
+            MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256 MCP_VM2_LAUNCH_SIGNER_TOKEN MCP_VM2_LAUNCH_AUTHORITY_TOKEN GH_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           config="services/mcp-edge-gateway/wrangler.jsonc"
           if [[ "$EDGE_VM2_ROLLOUT_LANE" == "native" || "$EDGE_VM2_ROLLOUT_LANE" == "launch" ]]; then
             config="services/mcp-edge-gateway/edge-vm2-launch-guarded.json"
@@ -229,6 +306,7 @@ jobs:
           fi
 
       - name: Verify immutable version and unchanged active 100-percent deployment
+        if: ${{ !inputs.vm2_acquire_only }}
         id: verify
         shell: bash
         env:

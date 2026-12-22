@@ -10,6 +10,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./browser-provider-tools": {
+      "types": "./dist/browser-provider-tools.d.ts",
+      "import": "./dist/browser-provider-tools.js"
+    },
     "./companion-update-attempt": {
       "types": "./dist/companion-update-attempt.d.ts",
       "import": "./dist/companion-update-attempt.js"

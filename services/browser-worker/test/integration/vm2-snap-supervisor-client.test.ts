@@ -20,6 +20,17 @@ describe("installed VM2 supervisor inherited pipe", () => {
     ]) expect(readVm2SnapSupervisorRecord(refused)).toBeNull();
   });
 
+  it("accepts only an exact formatted supervisor renewal acknowledgment", () => {
+    expect(readVm2SnapSupervisorRecord('{"state":"renewed","leaseRevision":2,"leaseExpiresAtMs":1780000000000}'))
+      .toEqual({ state: "renewed", leaseRevision: 2, leaseExpiresAtMs: 1780000000000 });
+    for (const refused of [
+      '{"state":"renewed","leaseRevision":0,"leaseExpiresAtMs":1780000000000}',
+      '{"state":"renewed","leaseRevision":2,"leaseExpiresAtMs":"1780000000000"}',
+      '{"state":"renewed","leaseRevision":2,"leaseExpiresAtMs":1780000000000,"marker":true}',
+      '{"state":"renewed","leaseRevision":1,"leaseRevision":2,"leaseExpiresAtMs":1780000000000}',
+    ]) expect(readVm2SnapSupervisorRecord(refused)).toBeNull();
+  });
+
   it("cannot qualify an arbitrary owner or use a checkout as a protected helper", async () => {
     const signal = new AbortController().signal;
     await expect(prepareInstalledVm2SnapSupervisor("https://example.test/", signal)).resolves.toBeNull();
