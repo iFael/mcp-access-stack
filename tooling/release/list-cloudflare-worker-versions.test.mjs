@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { inventoryWorkerVersions, InventoryError, formatInventoryError } from "./list-cloudflare-worker-versions.mjs";
+import { collectProductionWitness, commitment } from "./cloudflare-vm2-prod-witness.mjs";
 
 const ACCOUNT = "a".repeat(32);
 const TOKEN = "synthetic-read-token";
@@ -251,4 +252,78 @@ test("inventory workflow is isolated, main-pinned, read-only, and has no release
       "if-no-files-found": "error", "retention-days": 1,
     },
   } }]);
+});
+
+const WITNESS_WORKER = "b".repeat(32);
+const WITNESS_NAMESPACE = "c".repeat(32);
+const WITNESS_REQUEST = { planSha: "d".repeat(64), stage: "before", nonce: VERSION(10), headSha: "e".repeat(40) };
+const WITNESS_DEPLOYMENT = { id: VERSION(20), versions: [{ version_id: VERSION(21), percentage: 100 }] };
+const WITNESS_HISTORY = { id: VERSION(30), versions: [{ version_id: VERSION(31), percentage: 100 }] };
+const WITNESS_DATE = "2026-08-17";
+function mockProductionWitness({ deployments = [WITNESS_DEPLOYMENT], after = deployments, versionFields = {} } = {}) {
+  const base = "/client/v4/accounts/" + ACCOUNT + "/workers";
+  const worker = "/workers/mcp-access-stack";
+  const list = "/scripts/mcp-access-stack/deployments";
+  const version = "/workers/" + WITNESS_WORKER + "/versions/" + VERSION(21);
+  const calls = [];
+  let deploymentReads = 0;
+  const fetchImpl = async (url, init) => {
+    const u = new URL(url);
+    const path = u.pathname.slice(base.length);
+    assert.equal(u.origin, "https://api.cloudflare.com");
+    assert.ok(u.pathname.startsWith(base + "/"));
+    assert.equal(init.method, "GET");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.body, undefined);
+    assert.equal(init.headers.authorization, "Bearer " + TOKEN);
+    calls.push({ path, search: u.search });
+    let result;
+    if (path === worker) result = { name: "mcp-access-stack", id: WITNESS_WORKER,
+      subdomain: { enabled: true, previews_enabled: false, url: "https://mcp-access-stack.synthetic.workers.dev" } };
+    else if (path === list) result = { deployments: deploymentReads++ === 0 ? deployments : after };
+    else if (path === version) result = { id: VERSION(21), compatibility_date: WITNESS_DATE, bindings: [
+      { name: "MCP_SESSION", type: "durable_object_namespace", class_name: "McpSession", namespace_id: WITNESS_NAMESPACE },
+    ], ...versionFields };
+    else assert.fail("unexpected witness GET");
+    return Response.json({ success: true, errors: [], result });
+  };
+  const read = () => collectProductionWitness(
+    { accountId: ACCOUNT, token: TOKEN, request: WITNESS_REQUEST }, fetchImpl, () => 1234567);
+  const expected = [worker, list, version, worker, list].map(path => ({ path, search: "" }));
+  return { read, calls, expected };
+}
+
+test("witness compatibility: bounded history uses only the first active deployment", async () => {
+  const m = mockProductionWitness({ deployments: [WITNESS_DEPLOYMENT, WITNESS_HISTORY],
+    versionFields: { compatibility_flags: [] } });
+  const out = await m.read();
+  assert.equal(out.commitments.deployment, commitment(WITNESS_REQUEST.planSha, "deployment", VERSION(20)));
+  assert.equal(out.commitments.version, commitment(WITNESS_REQUEST.planSha, "version", VERSION(21)));
+  assert.deepEqual(m.calls, m.expected);
+});
+
+test("witness compatibility: omitted and explicit empty flags yield identical commitments", async () => {
+  const omitted = mockProductionWitness();
+  const explicitEmpty = mockProductionWitness({ versionFields: { compatibility_flags: [] } });
+  const explicit = mockProductionWitness({ versionFields: { compatibility_flags: ["z_flag", "a_flag"] } });
+  assert.deepEqual(await omitted.read(), await explicitEmpty.read());
+  const out = await explicit.read();
+  assert.equal(out.commitments.runtime,
+    commitment(WITNESS_REQUEST.planSha, "runtime", JSON.stringify([WITNESS_DATE, ["a_flag", "z_flag"]])));
+  for (const m of [omitted, explicitEmpty, explicit]) assert.deepEqual(m.calls, m.expected);
+});
+
+test("witness compatibility: malformed lists, split traffic, changed deployments and invalid flags fail closed", async () => {
+  const scenarios = [
+    [{ deployments: {} }, "CF_PRODUCTION_DEPLOYMENT_LIST_SHAPE_UNVERIFIED"],
+    [{ deployments: [] }, "CF_PRODUCTION_DEPLOYMENT_LIST_SIZE_UNVERIFIED"],
+    [{ deployments: Array(101).fill(WITNESS_DEPLOYMENT) }, "CF_PRODUCTION_DEPLOYMENT_LIST_SIZE_UNVERIFIED"],
+    [{ deployments: [{ ...WITNESS_DEPLOYMENT, versions: [{ version_id: VERSION(21), percentage: 50 },
+      { version_id: VERSION(31), percentage: 50 }] }, WITNESS_DEPLOYMENT] }, "CF_PRODUCTION_TRAFFIC_NOT_SINGLE_100"],
+    [{ after: [{ ...WITNESS_DEPLOYMENT, id: VERSION(30) }], versionFields: { compatibility_flags: [] } },
+      "CF_PRODUCTION_CHANGED_DURING_METADATA_READ"],
+    ...[null, "", ["a_flag", "a_flag"]].map(compatibility_flags =>
+      [{ versionFields: { compatibility_flags } }, "CF_PRODUCTION_VERSION_METADATA_UNVERIFIED"]),
+  ];
+  for (const [options, message] of scenarios) await assert.rejects(mockProductionWitness(options).read(), { message });
 });

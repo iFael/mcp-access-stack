@@ -84,8 +84,10 @@ export async function collectProductionWitness({accountId,token,request},fetchGe
     return {id:w.id,subdomain:[s.enabled,s.previews_enabled,u.origin]};
   }
   async function deployment() {
-    const row=(await read("/scripts/"+PROD+"/deployments?max_items=1")).deployments;
-    gate(Array.isArray(row)&&row.length===1,"CF_PRODUCTION_ACTIVE_DEPLOYMENT_UNVERIFIED");
+    // The documented first row serves traffic. Do not treat page size as proof of activity.
+    const row=(await read("/scripts/"+PROD+"/deployments")).deployments;
+    gate(Array.isArray(row),"CF_PRODUCTION_DEPLOYMENT_LIST_SHAPE_UNVERIFIED");
+    gate(row.length>0&&row.length<=100,"CF_PRODUCTION_DEPLOYMENT_LIST_SIZE_UNVERIFIED");
     const r=obj(row[0]),v=r.versions;
     gate(typeof r.id==="string"&&uuidAny.test(r.id)&&Array.isArray(v)&&v.length===1&&
       typeof obj(v[0]).version_id==="string"&&uuidAny.test(v[0].version_id)&&v[0].percentage===100,
@@ -94,10 +96,12 @@ export async function collectProductionWitness({accountId,token,request},fetchGe
   }
   const [beforeWorker,beforeDeployment]=await Promise.all([worker(),deployment()]);
   const v=await read("/workers/"+beforeWorker.id+"/versions/"+beforeDeployment.version);
+  // Get Worker Version omits this field only when there are zero explicit flags.
+  const flags=Object.hasOwn(v,"compatibility_flags")?v.compatibility_flags:[];
   gate(v.id===beforeDeployment.version&&Array.isArray(v.bindings)&&typeof v.compatibility_date==="string"&&
-    /^\d{4}-\d{2}-\d{2}$/u.test(v.compatibility_date)&&Array.isArray(v.compatibility_flags)&&
-    v.compatibility_flags.every(f=>typeof f==="string"&&/^[a-z0-9_]+$/u.test(f))&&
-    new Set(v.compatibility_flags).size===v.compatibility_flags.length,"CF_PRODUCTION_VERSION_METADATA_UNVERIFIED");
+    /^\d{4}-\d{2}-\d{2}$/u.test(v.compatibility_date)&&Array.isArray(flags)&&
+    flags.every(f=>typeof f==="string"&&/^[a-z0-9_]+$/u.test(f))&&
+    new Set(flags).size===flags.length,"CF_PRODUCTION_VERSION_METADATA_UNVERIFIED");
   const m=v.bindings.filter(r=>obj(r).name==="MCP_SESSION");
   gate(m.length===1&&m[0].type==="durable_object_namespace"&&m[0].class_name==="McpSession"&&
     (m[0].script_name===undefined||m[0].script_name===PROD),"CF_PRODUCTION_NAMESPACE_BINDING_UNVERIFIED");
@@ -106,7 +110,7 @@ export async function collectProductionWitness({accountId,token,request},fetchGe
   gate(serial(beforeWorker)===serial(afterWorker)&&serial(beforeDeployment)===serial(afterDeployment),
     "CF_PRODUCTION_CHANGED_DURING_METADATA_READ");
   const values={worker:beforeWorker.id,deployment:beforeDeployment.id,version:beforeDeployment.version,namespace,
-    runtime:serial([v.compatibility_date,[...v.compatibility_flags].sort()]),subdomain:serial(beforeWorker.subdomain)};
+    runtime:serial([v.compatibility_date,[...flags].sort()]),subdomain:serial(beforeWorker.subdomain)};
   return decodeWitness({schema:SCHEMA,...request,capturedAtMs:now(),
     commitments:Object.fromEntries(labels.map(k=>[k,commitment(request.planSha,k,values[k])]))});
 }
