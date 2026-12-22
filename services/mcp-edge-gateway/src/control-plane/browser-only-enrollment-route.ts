@@ -201,7 +201,8 @@ export class BrowserOnlyEnrollmentRoute {
         if (!hasFormFields(fields, ["action", "fingerprint"])) return empty(400);
         const expected = await publicFingerprint(publicSpki);
         if (!expected || fields.get("fingerprint") !== expected) return empty(400);
-        if (policy.deploymentIngress) return empty(404);
+        const ingress = policy.deploymentIngress;
+        if (ingress && (!ingress.stillConfigured() || ingress.keyFingerprint !== expected)) return empty(404);
         const shown = await this.owner.beginBrowserOnlyInitialEnrollment(request, policy, publicSpki, expected);
         return shown ? page("<p>Vincular a chave pública da VM2 auxiliar (revisão " + shown.scope.slotRevision +
           "): <code>" + expected + "</code></p><p>Confirme somente se coincide com a impressão digital local.</p>" +
@@ -210,7 +211,10 @@ export class BrowserOnlyEnrollmentRoute {
       if (action === "confirm_pin") {
         if (!hasFormFields(fields, ["action", "operation_id", "confirmation_digest", "owner_password"]) || !operationId) return empty(400);
         const expected = await publicFingerprint(publicSpki);
-        if (!expected || policy.deploymentIngress) return empty(404);
+        if (!expected) return empty(404);
+        const ingress = policy.deploymentIngress;
+        if (ingress && (!ingress.stillConfigured() || ingress.keyFingerprint !== expected)) return empty(404);
+        if (ingress && operationId !== ingress.enrollmentOperationId) return empty(403);
         const state = await this.owner.confirmBrowserOnlyInitialEnrollment(request, policy, operationId, confirmationDigest,
           passwordInput, expected);
         return state === "denied" ? empty(403) : reconciliation("pin", operationId);

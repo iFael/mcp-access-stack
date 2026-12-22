@@ -1,9 +1,9 @@
 {
   "worker": "mcp-access-stack",
-  "mode": "catalog",
+  "mode": "code-only",
   "origin": "https://mcp-access-stack.rafaeldamasio77.workers.dev",
-  "previousRevision": "e06684aeebfd824d581ac112189e94dd8b856282b6226dbed27bc26a266ddbf0",
-  "previousToolCount": 149,
+  "previousRevision": "bdf8036c2a7e6fb1e38494b04b60324657b9abc705b6531de8576d3b947c4f41",
+  "previousToolCount": 151,
   "targetRevision": "bdf8036c2a7e6fb1e38494b04b60324657b9abc705b6531de8576d3b947c4f41",
   "targetToolCount": 151,
   "requiredTools": [
@@ -56,12 +56,5 @@
     "mcp_fluxo",
     "browser_vm2_close",
     "browser_vm2_read"
-  ],
-  "plannedRequestSignalOptIn": {
-    "compatibilityDate": "2026-08-17",
-    "previousFlags": [],
-    "addedFlag": "enable_request_signal",
-    "previousRevision": "e06684aeebfd824d581ac112189e94dd8b856282b6226dbed27bc26a266ddbf0",
-    "targetRevision": "bdf8036c2a7e6fb1e38494b04b60324657b9abc705b6531de8576d3b947c4f41"
-  }
+  ]
 }
