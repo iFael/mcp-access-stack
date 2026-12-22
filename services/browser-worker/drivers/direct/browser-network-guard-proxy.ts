@@ -106,7 +106,7 @@ type ProtectedPublicMember = {
 
 /** Private bridge-owned handle. The renewed proof cannot select a new
  * origin or replace the original member revocation signal. */
-export type NativeProtectedOriginLease = Readonly<(() => void) & {
+export type NativeProtectedOriginLease = (() => void) & Readonly<{
   renew(input: Readonly<{ expiresAtMs: number; isCurrent(): boolean }>): boolean;
   /** Called only after exact native DNR removal readback for this member. */
   confirmRetired(): void;

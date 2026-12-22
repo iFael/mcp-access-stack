@@ -6,11 +6,12 @@ it("isolates public origins with per-tab native rules, preserves sessions, and v
 assert.equal(cloudPublicOrigin("https://example.com/wiki"), "https://example.com");
 for(const bad of ["http://example.com","https://localhost","https://127.0.0.1","https://169.254.169.254","https://[::1]","https://a.internal","https://name:pass@example.com","https://example.com:444","chrome://settings","file:///etc/passwd"]) assert.equal(cloudPublicOrigin(bad),null,bad);
 const a=cloudTabRules(11,"https://example.com",0),b=cloudTabRules(12,"https://example.org",1);
-assert.ok(a&&b); assert.deepEqual(a[0].condition.tabIds,[11]); assert.deepEqual(b[0].condition.tabIds,[12]);
-assert.equal("requestMethods" in a[0].condition,false); assert.ok(a[0].condition.resourceTypes.includes("websocket"));
-assert.equal(new RegExp(a[0].condition.regexFilter).test("https://example.com/x"),true);
-for(const bad of ["https://example.com.evil/x","https://example.org/x","https://example.com:44/x"])assert.equal(new RegExp(a[0].condition.regexFilter).test(bad),false);
-assert.equal(a.length,1); assert.equal(a[0].action.type,"allow");
+assert.ok(a&&b); const [aRule]=a,[bRule]=b; assert.ok(aRule&&bRule);
+assert.deepEqual(aRule.condition.tabIds,[11]); assert.deepEqual(bRule.condition.tabIds,[12]);
+assert.equal("requestMethods" in aRule.condition,false); assert.ok(aRule.condition.resourceTypes.includes("websocket"));
+assert.equal(new RegExp(aRule.condition.regexFilter).test("https://example.com/x"),true);
+for(const bad of ["https://example.com.evil/x","https://example.org/x","https://example.com:44/x"])assert.equal(new RegExp(aRule.condition.regexFilter).test(bad),false);
+assert.equal(a.length,1); assert.equal(aRule.action.type,"allow");
 assert.equal(parseCloudNativeTabId("personal:123"),123);
 assert.equal(parseCloudNativeTabId("personal:0"),0);
 assert.equal(parseCloudNativeTabId("personal:001"),null);
@@ -106,12 +107,15 @@ it("admits only bounded tab/initiator public HTTPS resource types, not navigatio
 const exact=cloudTabRules(11,"https://example.com",0,false);
 const resource=cloudTabRules(11,"https://example.com",0,true);
 assert.ok(exact&&resource);assert.equal(exact.length,1);assert.equal(resource.length,2);
-assert.deepEqual(resource[0],exact[0]);assert.equal(resource[1].id,8100);
-assert.deepEqual(resource[1].condition.tabIds,[11]);
-assert.deepEqual(resource[1].condition.initiatorDomains,["example.com"]);
+const [exactRule]=exact,[resourceExact,collateral]=resource;
+assert.ok(exactRule&&resourceExact&&collateral);
+assert.deepEqual(resourceExact,exactRule);assert.equal(collateral.id,8100);
+assert.deepEqual(collateral.condition.tabIds,[11]);
+const r=collateral.condition;
+assert.ok("initiatorDomains" in r);
+assert.deepEqual(r.initiatorDomains,["example.com"]);
 function permits(tab:number,initiator:string,url:string,type:string){
- const r=resource![1]!.condition;
- return r.tabIds.includes(tab) && r.initiatorDomains?.includes(initiator) && r.resourceTypes.includes(type) &&
+ return "initiatorDomains" in r && r.tabIds.includes(tab) && r.initiatorDomains.includes(initiator) && r.resourceTypes.includes(type) &&
    new RegExp(r.regexFilter).test(url);
 }
 assert.ok(permits(11,"example.com","https://cdn.example.org/styles.css","stylesheet"));
