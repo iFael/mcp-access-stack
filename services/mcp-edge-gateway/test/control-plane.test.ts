@@ -3,12 +3,14 @@ import {
   createAgentUnavailableMcpResponse,
   createMcpControlPlane,
   getMcpResponseDiagnostic,
+  isDedicatedBrowserOnlyReadResponse,
   type EdgeExecutionTransport,
 } from "../src/control-plane/mcp-control-plane.js";
 import { MCP_APP_MIME_TYPE, USER_MESSAGES_CARD_URI } from "../src/control-plane/user-messages-card.js";
 import { PROGRESS_CARD_URI } from "../src/control-plane/progress-card.js";
 import { PULL_REQUEST_CARD_URI } from "../src/control-plane/pull-request-card.js";
 import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
+import { browserVm2ReadDeadline } from "../../../packages/mcp-core/src/browser-only-mcp-read-contract.js";
 
 const principal: AuthenticatedEdgePrincipal = {
   subject: "owner:test",
@@ -157,6 +159,147 @@ describe("Edge MCP control plane availability", () => {
     }
     expect(delegated).toEqual([{ input: selected, caller: owner }]);
     expect(execution.forwardedCalls).toEqual([]);
+  });
+
+  it("never relays explicit B operations for which no native contract is available", async () => {
+    const execution = new FakeExecutionTransport();
+    execution.ready = true;
+    const localCalls: unknown[] = [];
+    const unsupported = ["browser_tabs", "browser_screenshot", "browser_close_tab"];
+    const controlPlane = createMcpControlPlane({
+      manifest: [...manifest, ...unsupported.map(name => ({ name }))],
+      catalogMetadata, serverIdentity,
+      authenticator: { authenticate: async () => ({ ...principal, userId: "fixture-owner" }) },
+      localTools: { handle: async body => { localCalls.push(body); return null; } },
+      execution,
+    });
+    for (const name of unsupported) {
+      const response = await controlPlane.handle(mcpRequest(jsonRpc(1, "tools/call", {
+        name, arguments: { browserMode: "browser-only" },
+      })));
+      expect(await response.json()).toMatchObject({
+        error: { data: { code: "BROWSER_ONLY_OPERATION_UNAVAILABLE" } },
+      });
+    }
+    expect(localCalls).toEqual([]);
+    expect(execution.forwardedCalls).toEqual([]);
+
+    const ordinary = await controlPlane.handle(mcpRequest(jsonRpc(1, "tools/call", {
+      name: "browser_screenshot", arguments: { tabId: "ordinary-tab" },
+    })));
+    expect(await ordinary.json()).toHaveProperty("result");
+    expect(localCalls).toHaveLength(1);
+    expect(execution.forwardedCalls).toHaveLength(1);
+  });
+
+  it("points a successful B open at its own viewer instead of legacy follow-up tools", async () => {
+    const execution = new FakeExecutionTransport();
+    const controlPlane = createMcpControlPlane({
+      manifest: [...manifest, { name: "browser_open", _meta: { "io.github.ifael/next-step": "Call browser_snapshot." } }],
+      catalogMetadata, serverIdentity,
+      authenticator: { authenticate: async () => ({ ...principal, userId: "fixture-owner" }) },
+      execution,
+      browserOnlyOpen: async () => ({ tab: {
+        tabId: "b-tab", ownership: "mcp", purpose: "authorized", reusable: false, protected: true,
+        sticky: false, createdAt: "now", lastUsedAt: "now", viewerUrl: "https://edge.example/viewer/b-tab",
+      } }),
+    });
+    const response = await controlPlane.handle(mcpRequest(jsonRpc(1, "tools/call", {
+      name: "browser_open",
+      arguments: { browserMode: "browser-only", siteId: "fixture-report", operationId: "86000000-0000-4000-8000-000000000001" },
+    })));
+    const body = await response.json();
+    expect(body).toMatchObject({ result: {
+      structuredContent: { tab: { viewerUrl: "https://edge.example/viewer/b-tab" } },
+      content: expect.arrayContaining([{ type: "text", text: expect.stringContaining("Open the VM2 viewerUrl") }]),
+    } });
+    expect(JSON.stringify(body)).not.toContain("browser_snapshot");
+  });
+
+  it("serves only explicitly granted VM2 reads and never relays this tool", async () => {
+    const execution = new FakeExecutionTransport();
+    execution.ready = true;
+    const localCalls: unknown[] = [];
+    const calls: unknown[] = [];
+    let owner = true;
+    let allowed = false;
+    let atFence: () => boolean = () => allowed;
+    let finishes = 0;
+    const toolName = "browser_vm2_read";
+    const reservedNativeId = "86000000-0000-4000-8000-000000000099";
+    const openOperationId = "86000000-0000-4000-8000-000000000001";
+    const tabRef = "vm2-tab:" + openOperationId;
+    const controlPlane = createMcpControlPlane({
+      manifest: [...manifest, { name: toolName }, { name: "browser_screenshot" }],
+      catalogMetadata, serverIdentity, execution,
+      authenticator: { authenticate: async () => owner ? { ...principal, userId: "fixture-owner" }
+        : { ...principal, userId: "fixture-other", ownerScope: "user" } },
+      localTools: { handle: async body => { localCalls.push(body); return null; } },
+      finishToolCall: async (_body, _principal, response) => { finishes++; return response; },
+      blockLegacyBrowserTab: async tabId => tabId === reservedNativeId,
+      browserOnlyRead: async (input, caller, _request, _signal, emit) => {
+        calls.push({ input, caller });
+        if (!allowed) return false;
+        return emit(input.operation === "tabs" ? { operation: "tabs", tabRefs: [tabRef] }
+          : { operation: "screenshot", tabId: tabRef, jpeg: Uint8Array.of(255, 216, 255, 217) }, atFence);
+      },
+    });
+    const captureId = "86000000-0000-4000-8000-000000000002";
+    const tabs = { operation: "tabs", openOperationId };
+    const shot = { operation: "screenshot", openOperationId, captureId };
+    const requestRead = (args: unknown) => controlPlane.handle(mcpRequest(jsonRpc(1, "tools/call", {
+      name: toolName, arguments: args,
+    })));
+    const call = async (args: unknown) => (await requestRead(args)).json();
+    const unavailable = { error: { data: { code: "BROWSER_ONLY_OPERATION_UNAVAILABLE" } } };
+    owner = false;
+    expect(await call(tabs)).toMatchObject(unavailable);
+    owner = true;
+    for (const malformed of [{ ...tabs, runtimeId: "vm1" }, { ...tabs, captureId },
+      { operation: "screenshot", openOperationId }, { ...shot, path: "/tmp/image" }]) {
+      expect(await call(malformed)).toMatchObject(unavailable);
+    }
+    expect(calls).toEqual([]);
+    expect(await call(tabs)).toMatchObject(unavailable);
+    allowed = true;
+    expect(await call(tabs)).toMatchObject({ result: { structuredContent: { operation: "tabs", tabRefs: [tabRef] } } });
+    const captured = await call(shot);
+    expect(captured).toMatchObject({ result: {
+      structuredContent: { operation: "screenshot", tabId: tabRef, mimeType: "image/jpeg", sizeBytes: 4 },
+      content: expect.arrayContaining([{ type: "image", mimeType: "image/jpeg", data: "/9j/2Q==" }]),
+    } });
+    expect(captured).not.toHaveProperty("result.structuredContent.path");
+    expect(captured).not.toHaveProperty("result.structuredContent.imageContent");
+    const priorCalls = calls.length;
+    const waiting = await requestRead({ ...shot, captureId: "86000000-0000-4000-8000-000000000003" });
+    expect(isDedicatedBrowserOnlyReadResponse(waiting)).toBe(true);
+    expect(waiting.headers.get("cache-control")).toBe("no-store");
+    expect(calls.length).toBe(priorCalls); // No pull from response creation or postprocessing.
+    const consent = 2_000, lease = 4_000, bearer = 5_000;
+    let now = 1_999;
+    const expiresAtMs = browserVm2ReadDeadline(now, lease, bearer, consent);
+    expect(expiresAtMs).toBe(consent);
+    atFence = () => expiresAtMs !== null && now < expiresAtMs;
+    now = consent; // A valid lease/bearer cannot extend the expired consent.
+    expect(await waiting.json()).toMatchObject(unavailable);
+    expect(await call(tabs)).toMatchObject(unavailable);
+    const cancelled = await requestRead({ ...shot, captureId: "86000000-0000-4000-8000-000000000004" });
+    await cancelled.body?.cancel();
+    expect(calls.length).toBe(priorCalls + 2);
+    for (const tabId of [tabRef, reservedNativeId]) {
+      const legacy = await controlPlane.handle(mcpRequest(jsonRpc(2, "tools/call", {
+        name: "browser_screenshot", arguments: { tabId },
+      })));
+      expect(await legacy.json()).toMatchObject(unavailable);
+    }
+    expect(localCalls).toEqual([]);
+    expect(execution.forwardedCalls).toEqual([]);
+    expect(finishes).toBe(0);
+    await controlPlane.handle(mcpRequest(jsonRpc(2, "tools/call", {
+      name: "browser_screenshot", arguments: { tabId: "legitimate-a-tab" },
+    })));
+    expect(localCalls).toHaveLength(1);
+    expect(execution.forwardedCalls).toHaveLength(1);
   });
 
   it("uses one diagnostic-aware AGENT_UNAVAILABLE response factory", async () => {
