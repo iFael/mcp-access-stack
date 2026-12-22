@@ -1,5 +1,5 @@
 import { describe, expect, it, jest } from "@jest/globals";
-import { createBrowserLatencyRecorder, extensionLatencyMetrics, latencyId, browserLatencyOperation, browserLatencyRequestInfo, BROWSER_LATENCY_OPERATIONS, BROWSER_LATENCY_ID_HEADER, BROWSER_LATENCY_RELAY_HEADER } from "@mcp-access-stack/edge-protocol";
+import { createBrowserLatencyRecorder, extensionLatencyMetrics, latencyId, browserLatencyOperation, browserLatencyRequestInfo, BROWSER_LATENCY_OPERATIONS, BROWSER_VM2_LATENCY_OPERATIONS, BROWSER_LATENCY_ID_HEADER, BROWSER_LATENCY_RELAY_HEADER } from "@mcp-access-stack/edge-protocol";
 import { measureEdgeMcpRequest } from "../src/browser-latency.js";
 import { EDGE_MCP_TOOL_MANIFEST } from "../src/generated/mcp-tool-manifest.js";
 import { browserOperationSchema } from "@vs-code-gpt/shared";
@@ -8,8 +8,9 @@ const id = "11111111-1111-4111-8111-111111111111";
 describe("bounded browser latency", () => {
   it("matches the exact canonical public Browser catalog and maps bridge RPCs to that catalog", () => {
     const canonical = EDGE_MCP_TOOL_MANIFEST.map(t => t.name).filter(name => name.startsWith("browser_"));
-    expect([...BROWSER_LATENCY_OPERATIONS].sort()).toEqual([...canonical].sort());
-    expect(new Set(BROWSER_LATENCY_OPERATIONS).size).toBe(BROWSER_LATENCY_OPERATIONS.length);
+    const instrumented = [...BROWSER_LATENCY_OPERATIONS, ...BROWSER_VM2_LATENCY_OPERATIONS];
+    expect([...instrumented].sort()).toEqual([...canonical].sort());
+    expect(new Set(instrumented).size).toBe(instrumented.length);
     for (const tool of EDGE_MCP_TOOL_MANIFEST) {
       const body = { method: "tools/call", params: { name: tool.name } };
       expect(browserLatencyOperation(body)).toBe(canonical.includes(tool.name) ? tool.name : "mcp_http");
@@ -19,6 +20,10 @@ describe("bounded browser latency", () => {
       expect(browserLatencyOperation(JSON.stringify({ method: "tools/call", params: { name } }))).toBe("mcp_http");
     }
     for (const body of [null, "invalid JSON", [], { method: "tools/list", params: { name: "browser_fill" } }, { method: "initialize" }]) expect(browserLatencyOperation(body)).toBe("mcp_http");
+    for (const name of BROWSER_VM2_LATENCY_OPERATIONS) {
+      expect(browserLatencyRequestInfo({ jsonrpc: "2.0", id: "vm2-tab:fixture", method: "tools/call",
+        params: { name, arguments: { privateValue: "not metadata" } } })).toEqual({ operation: name });
+    }
     expect(browserLatencyRequestInfo({ jsonrpc: "2.0", id: "call-42", method: "tools/call", params: { name: "browser_fill" } }))
       .toEqual({ operation: "browser_fill", jsonRpcId: "call-42" });
     expect(browserLatencyRequestInfo({ jsonrpc: "2.0", id: "x".repeat(257), method: "tools/call", params: { name: "browser_fill" } }))

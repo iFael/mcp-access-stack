@@ -6,7 +6,7 @@ export type BrowserLatencyIds = {
   requestId?: string; relayRequestId?: string; gatewayRequestId?: string;
   invocationId?: string; bridgeRequestId?: string; mcpCallIdHash?: string;
 };
-// Exact public MCP names; the manifest parity test guards this list.
+// Stable shared startup set; the manifest parity test also includes the VM2-only names below.
 export const BROWSER_LATENCY_OPERATIONS = [
   "browser_status",
   "browser_connect",
@@ -59,8 +59,13 @@ export const BROWSER_LATENCY_OPERATIONS = [
   "browser_diagnostics",
 ] as const;
 const browserTools: ReadonlySet<string> = new Set(BROWSER_LATENCY_OPERATIONS);
+// Keep VM2 telemetry tree-shakable from the pinned synthetic credential fixture.
+export const BROWSER_VM2_LATENCY_OPERATIONS = ["browser_vm2_read", "browser_vm2_close"] as const;
+function isBrowserVm2LatencyOperation(operation: string): boolean {
+  return BROWSER_VM2_LATENCY_OPERATIONS.some(name => name === operation);
+}
 export function isBrowserLatencyOperation(operation: string): boolean {
-  return browserTools.has(operation);
+  return isBrowserVm2LatencyOperation(operation) || browserTools.has(operation);
 }
 export type BrowserLatencyRequestInfo = { operation: string; jsonRpcId?: string | number };
 const MAX_JSON_RPC_ID_BYTES = 256;
@@ -76,7 +81,8 @@ export function browserLatencyRequestInfo(body: unknown): BrowserLatencyRequestI
     } | null;
     const name = value?.method === "tools/call" ? value.params?.name : undefined;
     const operation = typeof name === "string" && isBrowserLatencyOperation(name) ? name : "mcp_http";
-    const jsonRpcId = value?.jsonrpc === "2.0" && operation !== "mcp_http" ? boundedJsonRpcId(value.id) : undefined;
+    const jsonRpcId = value?.jsonrpc === "2.0" && operation !== "mcp_http" && !isBrowserVm2LatencyOperation(operation)
+      ? boundedJsonRpcId(value.id) : undefined;
     return jsonRpcId === undefined ? { operation } : { operation, jsonRpcId };
   } catch { return { operation: "mcp_http" }; }
 }
