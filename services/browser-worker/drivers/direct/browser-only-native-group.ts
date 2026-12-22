@@ -6,7 +6,9 @@ import { isDeepStrictEqual } from "node:util";
 import type { BrowserContext, Page } from "playwright";
 import type { AuthorizedSitePolicy } from "../../domain/authorized-site-policy.js";
 import type { BrowserOnlyNativeAllowRule } from "../../services/vm2-native-site-policy.js";
-import { createVm2NativeRuleBook } from "../../services/vm2-native-tab-rules.js";
+// The OFF packager also imports this module directly in Node before running
+// the installed Worker. The Worker build rewrites this source path to .js.
+import { createVm2NativeRuleBook } from "../../services/vm2-native-tab-rules.ts";
 
 const BROWSER_ONLY_DNR_SCOPE_RULESET = "deny_unless_owned";
 

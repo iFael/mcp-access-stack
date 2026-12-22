@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AuthorizedSitePolicy } from "../domain/authorized-site-policy.js";
-import { compileBrowserOnlyNativeAllows, type BrowserOnlyNativeAllowRule } from "./vm2-native-site-policy.js";
+import { compileBrowserOnlyNativeAllows, type BrowserOnlyNativeAllowRule } from "./vm2-native-site-policy.ts";
 
 type NativeGroup = Readonly<{ windowId: number; groupId: number }>;
 type NativeBinding = NativeGroup & Readonly<{ tabId: number }>;

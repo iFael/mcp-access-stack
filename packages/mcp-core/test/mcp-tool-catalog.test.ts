@@ -10,8 +10,19 @@ import {
 
 describe("MCP tool catalog identity", () => {
   it("keeps the public tool-name set complete and unique", () => {
-    expect(MCP_FULL_TOOL_CATALOG_NAMES).toHaveLength(149);
-    expect(new Set(MCP_FULL_TOOL_CATALOG_NAMES).size).toBe(149);
+    // Preserve the exact 149-name lane A identity from main. Only the two
+    // explicit VM2 tools may add names to this rollout.
+    const vm2Names = ["browser_vm2_close", "browser_vm2_read"] as const;
+    const vm2Set: ReadonlySet<string> = new Set(vm2Names);
+    const laneA = MCP_FULL_TOOL_CATALOG_NAMES.filter((name) => !vm2Set.has(name));
+    const laneB = MCP_FULL_TOOL_CATALOG_NAMES.filter((name) => vm2Set.has(name));
+    expect(MCP_FULL_TOOL_CATALOG_NAMES).toHaveLength(151);
+    expect(new Set(MCP_FULL_TOOL_CATALOG_NAMES).size).toBe(151);
+    expect(laneB.sort()).toEqual(vm2Names);
+    expect(laneA).toHaveLength(149);
+    expect(createMcpToolSetRevision(laneA)).toBe(
+      "eff6645bb33d21a050d79ad3a442500344cb979983e437a8a066c34ba4784643",
+    );
     expect(MCP_FULL_TOOL_CATALOG_NAMES).not.toContain("browser_plan");
     expect(MCP_FULL_TOOL_CATALOG_NAMES).toEqual(
       expect.arrayContaining([
