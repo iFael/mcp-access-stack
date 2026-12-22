@@ -61,13 +61,25 @@ class InstallerTests(unittest.TestCase):
             root = Path(tmp)
             archive = pack_like_producer(root)
             stage = root / "candidate"
-            stage.mkdir()
-            installer.extract_qualified_archive(archive, stage, SOURCE, archive_tuple(archive))
+            stage.mkdir(mode=0o700)
+            previous_umask = os.umask(0o077)
+            try:
+                installer.extract_qualified_archive(archive, stage, SOURCE, archive_tuple(archive))
+            finally:
+                os.umask(previous_umask)
+            self.assertEqual(stage.stat().st_mode & 0o7777, 0o700)
+            for base, dirs, files in os.walk(stage):
+                for dirname in dirs:
+                    path = Path(base) / dirname
+                    self.assertEqual(path.stat().st_mode & 0o7777, 0o755, str(path.relative_to(stage)))
+                for filename in files:
+                    path = Path(base) / filename
+                    self.assertEqual(path.stat().st_mode & 0o7777, 0o444, str(path.relative_to(stage)))
             for path, data in STAGE_FILES.items():
                 f = stage / path
                 self.assertEqual(f.read_bytes(), data)
                 self.assertEqual(f.stat().st_mode & 0o7777, 0o444)
-            self.assertFalse((root / "current").exists())
+            self.assertFalse(os.path.lexists(root / "current"))
 
     def test_rejects_unsafe_entries_even_with_matching_compressed_digest(self):
         with tempfile.TemporaryDirectory() as tmp:

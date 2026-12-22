@@ -250,12 +250,23 @@ def member_parent(stage_fd, parts):
     fd = os.dup(stage_fd)
     try:
         for part in parts:
+            created = False
             try:
                 os.mkdir(part, 0o755, dir_fd=fd)
+                created = True
             except FileExistsError:
                 pass
             nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=fd)
-            os.fsync(fd)
+            try:
+                if created:
+                    # The dedicated UID must traverse the verified tree even
+                    # when the administrator uses a restrictive umask.
+                    os.fchmod(nxt, 0o755)
+                    os.fsync(nxt)
+                os.fsync(fd)
+            except BaseException:
+                os.close(nxt)
+                raise
             os.close(fd)
             fd = nxt
         yield fd
