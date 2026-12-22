@@ -42,7 +42,8 @@ test("commits two exact native members in one group and removes only the first m
           tabGroups: { onRemoved: events },
           declarativeNetRequest: {
             async getEnabledRulesets(){ return ["deny_unless_owned"]; }, async isRegexSupported(){ return { isSupported:true }; },
-            async getSessionRules(){ return structuredClone(rules); },
+            // Match Playwright value rehydration without importing Node host prototypes into Jest.
+            async getSessionRules(){ return JSON.parse(JSON.stringify(rules)) as BrowserOnlyNativeAllowRule[]; },
             async updateSessionRules(delta: NonNullable<typeof lastDelta>){
               lastDelta = delta;
               rules = [...rules.filter(r => !delta.removeRuleIds.includes(r.id)), ...delta.addRules];
