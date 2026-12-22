@@ -4,6 +4,7 @@ import {
 } from "@vs-code-gpt/shared/browser-only-desktop-input";
 import type { BrowserOnlyDesktopControl, DesktopControlSnapshot } from "./browser-only-desktop-control.js";
 import { browserOnlyViewerPath } from "./browser-only-viewer-sessions.js";
+import { browserVm2TabRef, isBrowserVm2TabRef } from "../../../../packages/mcp-core/src/browser-only-mcp-read-contract.js";
 
 const ticketBrand: unique symbol = Symbol();
 export type BrowserOnlyDesktopDispatchTicket = Readonly<{ [ticketBrand]: true }>;
@@ -52,7 +53,8 @@ export function readBrowserOnlyDesktopSocketScope(request: Request, origin: stri
     if (!runtimeId || !browserEpoch || !taskId || !tabId ||
         !runtimeId.startsWith("rt_") ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(runtimeId.slice(3)) ||
-        !UUID.test(browserEpoch) || !taskId.startsWith("task-") || !UUID.test(taskId.slice(5)) || !UUID.test(tabId)) return null;
+        !UUID.test(browserEpoch) || !taskId.startsWith("task-") || !UUID.test(taskId.slice(5)) ||
+        (!UUID.test(tabId) && !isBrowserVm2TabRef(tabId))) return null;
     const scope = Object.freeze({ runtimeId, browserEpoch, taskId, tabId });
     return url.pathname === browserOnlyViewerPath(scope) + "/desktop" ? scope : null;
   } catch { return null; }
@@ -147,7 +149,8 @@ export async function handleBrowserOnlyDesktopSetup(
 }
 
 function selected(s: DesktopControlSnapshot, scope: BrowserOnlyDesktopScope) {
-  return s.runtimeId === scope.runtimeId && s.browserEpoch === scope.browserEpoch && s.taskId === scope.taskId && s.tabId === scope.tabId;
+  return s.runtimeId === scope.runtimeId && s.browserEpoch === scope.browserEpoch && s.taskId === scope.taskId &&
+    (s.tabId === scope.tabId || browserVm2TabRef(s.operationId) === scope.tabId);
 }
 function project(s: DesktopControlSnapshot) {
   const { ownerUserId, registrationId, runtimeId, browserEpoch, operationId, attemptId, sessionId, taskId,

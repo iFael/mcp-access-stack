@@ -775,8 +775,9 @@ export class BrowserRuntime implements BrowserExecutor {
   async openBrowserOnlyConfiguredSite(
     input: BrowserOnlyOpenCommand, signal: AbortSignal,
     open: (policy: AuthorizedSitePolicy, signal: AbortSignal, stillAuthorized: () => boolean) =>
-      Promise<Readonly<{ remote: BrowserDriverTab; close(): Promise<void> }> | null>,
-  ): Promise<Readonly<{ result: BrowserTabResult; selection: BrowserOnlyLocalSelection }> | null> {
+      Promise<Readonly<{ remote: BrowserDriverTab; close(): Promise<void>; confirmRetirement?(): Promise<boolean> }> | null>,
+  ): Promise<Readonly<{ result: BrowserTabResult; selection: BrowserOnlyLocalSelection;
+    confirmRetirement?(): Promise<boolean> }> | null> {
     const started = Date.now();
     const claim = parseBrowserOnlySiteOpen(input, started);
     const scope = this.browserOnlyPassiveTabs;
@@ -832,7 +833,7 @@ export class BrowserRuntime implements BrowserExecutor {
         let tabId: string | undefined;
         let cleanup: Promise<void> | undefined;
         let newPage = false;
-        const retire = () => cleanup ??= (async () => {
+        const retire = (proof?: true) => cleanup ??= (async () => {
           try {
             if (tabId && this.#browserOnlyOpenedTab === tabId) this.#browserOnlyOpenedTab = undefined;
             if (tabId) {
@@ -862,8 +863,13 @@ export class BrowserRuntime implements BrowserExecutor {
               reason: "LOCAL_RETIREMENT_FAILED", failureLayer: "browser_context" });
             throw error;
           } finally {
-            try { if (newPage) await created.close(); }
-            catch (error) {
+            try {
+              if (proof) {
+                if (!newPage || await created.confirmRetirement?.() !== true) {
+                  throw new Error("Dedicated Page retirement was not observed");
+                }
+              } else if (newPage) await created.close();
+            } catch (error) {
               this.telemetry?.record({ event: "browser_only_site_retirement", status: "error",
                 reason: "NATIVE_CLOSE_FAILED", failureLayer: "browser_context" });
               throw error;
@@ -897,7 +903,13 @@ export class BrowserRuntime implements BrowserExecutor {
           if (!stillAuthorized() || projection.current() !== selection) return null;
           selection.ended.addEventListener("abort", () => { void retire().catch(() => {}); }, { once: true });
           promoted = true;
-          return Object.freeze({ result: { tab }, selection });
+          return Object.freeze({ result: { tab }, selection,
+            ...(created.confirmRetirement === undefined ? {} : { async confirmRetirement() {
+              if (cleanup || !promoted || projection.current() !== selection) return false;
+              await retire(true);
+              return true;
+            } }),
+          });
         } finally {
           if (!promoted) await retire().catch(() => {});
         }
