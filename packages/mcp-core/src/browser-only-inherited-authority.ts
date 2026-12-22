@@ -201,7 +201,9 @@ export function createBrowserOnlyAuthoritySender(link: Link, isClaimed: (grant: 
 /** Install only in the selected child on its own inherited process link.
  * Locally observed ownership, document revision and safe phase are required;
  * no selection is minted from a parent frame or HTTP request. */
-export function createBrowserOnlyAuthorityReceiver(link: Link, observeSelection: () => BrowserOnlyLocalSelection | null) {
+export function createBrowserOnlyAuthorityReceiver(link: Link,
+  observeSelection: (grant: BrowserOnlyInheritedGrant) => BrowserOnlyLocalSelection | null,
+) {
   if (process.platform !== "linux" || link.connected !== true || !link.send) return null;
   const seen = new Set<string>();
   let closed = false;
@@ -231,7 +233,7 @@ export function createBrowserOnlyAuthorityReceiver(link: Link, observeSelection:
 
   function localFor(g: BrowserOnlyInheritedGrant): BrowserOnlyLocalSelection | null {
     try {
-      const local = observeSelection();
+      const local = observeSelection(g);
       return local?.phase === "view-only-safe" && local.ended instanceof AbortSignal && !local.ended.aborted &&
         uuid(local.sessionId) && local.ownerScope === g.ownerUserId && local.taskId === g.taskId &&
         local.tabId === g.tabId && local.selectionRevision === g.selectionRevision ? local : null;

@@ -264,7 +264,9 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
   private vm2SnapCleanup: Promise<void> | undefined;
   private vm2SnapQualification: Vm2SnapChromiumQualification | undefined;
   private vm2NativeGroup: LocalNativeGroup | undefined;
-  private vm2NativePage: { page: Page; isCurrent: () => boolean } | undefined;
+  private readonly vm2NativePages = new Map<Page, {
+    policy: AuthorizedSitePolicy; origin: string; leaseExpiresAtMs: number; isCurrent: () => boolean;
+  }>();
 
   constructor(
     private readonly config: BrowserWorkerConfig,
@@ -322,43 +324,56 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
     isCurrent: () => boolean): (() => void) | null {
     const composed = this.readVm2NativeSiteContext();
     const [origin] = policy.allowedOrigins;
-    if (!composed || this.vm2NativePage || page.context() !== composed.context ||
+    if (!composed || this.vm2NativePages.has(page) || this.vm2NativePages.size >= 2 || page.context() !== composed.context ||
         !composed.group.member(page) || !composed.group.networkCurrent?.(page) ||
         page.url() !== composed.group.bindUrl ||
         !Number.isSafeInteger(leaseExpiresAtMs) || leaseExpiresAtMs <= Date.now() ||
-        policy.allowedOrigins.length !== 1 || !origin || !isCurrent()) return null;
+        policy.allowedOrigins.length !== 1 || !origin || !isCurrent() ||
+        [...this.vm2NativePages.values()].some(member =>
+          member.policy !== policy || member.origin !== origin || member.leaseExpiresAtMs !== leaseExpiresAtMs ||
+          !member.isCurrent())) return null;
     const live = () => Date.now() < leaseExpiresAtMs && isCurrent() &&
       this.readVm2NativeSiteContext()?.qualification === composed.qualification &&
-      !!composed.group.networkCurrent?.(page) && !page.isClosed();
-    const state = { page, isCurrent: live };
+      !!composed.group.networkCurrent?.(page) && !page.isClosed() && !this.crashedPages.has(page);
+    const state = { policy, origin, leaseExpiresAtMs, isCurrent: live };
     const expires = new Date(leaseExpiresAtMs).toISOString();
-    this.networkGuard.enableOrigin(origin, expires);
+    if (this.vm2NativePages.size === 0) this.networkGuard.enableOrigin(origin, expires);
     if (!this.networkGuard.isOriginEnabled(origin)) return null;
-    this.vm2NativePage = state;
+    this.vm2NativePages.set(page, state);
     this.current = page;
     this.pageAllowedOrigins.set(page, allowedOriginMap([origin], expires));
     this.pageRequestPolicies.set(page, policy);
     return () => {
-      if (this.vm2NativePage !== state) return;
-      this.vm2NativePage = undefined;
-      this.networkGuard.disableOrigin(origin);
+      if (this.vm2NativePages.get(page) !== state) return;
+      this.vm2NativePages.delete(page);
       this.pageAllowedOrigins.delete(page);
       this.pageRequestPolicies.delete(page);
+      if (![...this.vm2NativePages.values()].some(member => member.origin === origin)) {
+        this.networkGuard.disableOrigin(origin);
+      }
     };
   }
 
+  /** Stable identity/authorized site of an already opened Page, independent
+   * of live DOM documents, focus and capture lifetimes. */
+  isVm2NativeOpenedRemoteCurrent(remoteTabId: string): boolean {
+    const id = remoteTabId.includes(":page:") ? remoteTabId.slice(remoteTabId.indexOf(":page:") + 6) : remoteTabId;
+    const page = this.pagesById.get(id);
+    const state = page && this.vm2NativePages.get(page);
+    return !!page && !!state && state.isCurrent() && !!this.vm2NativeGroup?.member(page);
+  }
+
   async readVm2NativeOpenedPage(page: Page): Promise<BrowserDriverTab | null> {
-    const scope = this.vm2NativePage;
+    const scope = this.vm2NativePages.get(page);
     const group = this.vm2NativeGroup;
-    const stillSelected = () => scope?.page === page && this.vm2NativePage === scope &&
-      scope.isCurrent() && this.current === page && group === this.vm2NativeGroup &&
-      !!group?.member(page);
+    const stillSelected = () => scope !== undefined && this.vm2NativePages.get(page) === scope &&
+      scope.isCurrent() && group === this.vm2NativeGroup && !!group?.member(page);
     if (!stillSelected()) return null;
     const url = safePageUrl(page);
     const title = await safePageTitle(page);
     const index = this.livePages().indexOf(page);
     if (index < 0 || !stillSelected() || safePageUrl(page) !== url) return null;
-    return { id: this.pageId(page), index, current: true, title, url,
+    return { id: this.pageId(page), index, current: this.current === page, title, url,
       crashed: this.crashedPages.has(page) };
   }
 
@@ -1150,8 +1165,14 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
     const id = remoteTabId.includes(":page:") ? remoteTabId.slice(remoteTabId.indexOf(":page:") + 6) : remoteTabId;
     const page = this.pagesById.get(id);
     const context = this.context;
+    const currentApprovedDocument = () => {
+      if (this.vm2NativeReleaseRoot === undefined) return true;
+      const state = page && this.vm2NativePages.get(page);
+      if (!page || !state || !state.isCurrent() || !this.vm2NativeGroup?.member(page)) return false;
+      try { return new URL(page.url()).origin === state.origin; } catch { return false; }
+    };
     if (!page || !context || page.isClosed() || this.crashedPages.has(page) || this.manualControlActive ||
-        lifetime.aborted || page.frames().length !== 1) return null;
+        lifetime.aborted || page.frames().length !== 1 || !currentApprovedDocument()) return null;
     let valid = true;
     const ended = new AbortController();
     const retire = () => {
@@ -1166,7 +1187,8 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
       .on("framedetached", retire).on("framenavigated", retire);
     lifetime.addEventListener("abort", retire, { once: true });
     const isCurrent = () => valid && !lifetime.aborted && this.context === context &&
-      this.pagesById.get(id) === page && !page.isClosed() && !this.crashedPages.has(page) && !this.manualControlActive;
+      this.pagesById.get(id) === page && !page.isClosed() && !this.crashedPages.has(page) &&
+      !this.manualControlActive && currentApprovedDocument();
     const read = async (signal: AbortSignal) => {
       const active = () => isCurrent() && !signal.aborted;
       if (!active()) return null;
@@ -1878,7 +1900,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
     } catch (error) {
       this.vm2SnapQualification = undefined;
       this.vm2NativeGroup = undefined;
-      this.vm2NativePage = undefined;
+      this.vm2NativePages.clear();
       this.context = undefined;
       if (snapSignal) {
         this.vm2SnapCancelled.abort();
@@ -2003,12 +2025,14 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
       this.snapshots.invalidate(page);
     });
     page.on("popup", (popup) => {
-      const allowed = this.pageAllowedOrigins.get(page);
-      if (allowed) this.pageAllowedOrigins.set(popup, new Map(allowed));
-      const requestPolicy = this.pageRequestPolicies.get(page);
-      if (requestPolicy) this.pageRequestPolicies.set(popup, requestPolicy);
-      const permitCount = this.pageSemanticPermitCounts.get(page);
-      if (permitCount) this.pageSemanticPermitCounts.set(popup, permitCount);
+      if (this.vm2NativeReleaseRoot === undefined) {
+        const allowed = this.pageAllowedOrigins.get(page);
+        if (allowed) this.pageAllowedOrigins.set(popup, new Map(allowed));
+        const requestPolicy = this.pageRequestPolicies.get(page);
+        if (requestPolicy) this.pageRequestPolicies.set(popup, requestPolicy);
+        const permitCount = this.pageSemanticPermitCounts.get(page);
+        if (permitCount) this.pageSemanticPermitCounts.set(popup, permitCount);
+      }
       this.attachPage(popup);
     });
     page.on("console", (message) => this.recordConsole(page, message));
@@ -2185,8 +2209,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
       page = undefined;
     }
     if (this.vm2NativeReleaseRoot !== undefined && /^https?:/iu.test(request.url())) {
-      const authorized = this.vm2NativePage;
-      if (!authorized || page !== authorized.page || !authorized.isCurrent()) {
+      if (!page || this.vm2NativePages.get(page)?.isCurrent() !== true) {
         await route.abort("blockedbyclient");
         return;
       }
@@ -2219,6 +2242,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
       : true;
     if (
       classification === "denied" ||
+      (this.vm2NativeReleaseRoot !== undefined && this.vm2NativePages.get(page)?.isCurrent() !== true) ||
       !policyAllows ||
       (classification === "private" && !this.pageAllowsOrigin(page, route.url()))
     ) {

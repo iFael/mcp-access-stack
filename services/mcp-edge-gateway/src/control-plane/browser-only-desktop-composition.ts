@@ -16,8 +16,9 @@ type Ports = Readonly<{
   enabled(): boolean;
   store: Store;
   lane: Pick<BrowserOnlyConnectorLane, "readBrowserOnlyDesktopTarget" | "runAuthorityMutation" |
-    "sendAuthorizedBrowserOnlyDesktopInput">;
+    "sendAuthorizedBrowserOnlyDesktopInput" | "commitBrowserOnlyViewerSelectionAfterDesktopProof">;
   setup: Pick<DeviceAdminDashboard, "readBrowserOnlyConnectionOwner" | "beginBrowserOnlyConnectionSession">;
+  readProtectedSetupSlot(): Parameters<DeviceAdminDashboard["readBrowserOnlyConnectionOwner"]>[2] | null;
   readWatchEligibility(tx: Pick<AccountStorage, "get">, request: Request, scope: BrowserOnlyDesktopScope): Promise<boolean>;
 }>;
 
@@ -28,6 +29,10 @@ export function createBrowserOnlyDesktopComposition(ports: Ports) {
   const sockets = new WeakMap<object, Readonly<{ scope: BrowserOnlyDesktopScope; request: Request }>>();
   const { origin, store, lane } = ports;
   const enabled = () => ports.enabled() === true;
+  const setupSlot = () => {
+    const slot = enabled() && ports.readProtectedSetupSlot();
+    return slot && slot.origin === origin ? slot : null;
+  };
   const binding = async (tx: AdminStorage, selection?: BrowserOnlyDesktopScope) => {
     if (!enabled()) return null;
     const target = await lane.readBrowserOnlyDesktopTarget(tx, selection);
@@ -57,8 +62,9 @@ export function createBrowserOnlyDesktopComposition(ports: Ports) {
   const authority = new BrowserOnlyDesktopControl({
     origin, enabled, transact: work => store.transaction(work),
     runSerialized: work => lane.runAuthorityMutation(work),
-    ...createBrowserOnlyDesktopOwnerPorts(ports.setup, tx => binding(tx)),
+    ...createBrowserOnlyDesktopOwnerPorts(ports.setup, tx => binding(tx), setupSlot),
     readCurrentControlScope: readControlScope,
+    selectViewerAfterProof: scope => lane.commitBrowserOnlyViewerSelectionAfterDesktopProof(scope),
     async readInputAdmission(tx, snapshot, socket) {
       // Additional exact-slot/site/tab/owner re-read, not inferred from a
       // watch page or phase. The receiving trusted Child must independently
@@ -97,8 +103,8 @@ export function createBrowserOnlyDesktopComposition(ports: Ports) {
       try {
         if (request.method === "GET") {
           const ownerSignedIn = await store.transaction(async tx => {
-            const configured = await binding(tx);
-            return !!configured && !!await ports.setup.readBrowserOnlyConnectionOwner(tx, request, configured.slot);
+            const slot = setupSlot();
+            return !!slot && !!await ports.setup.readBrowserOnlyConnectionOwner(tx, request, slot);
           });
           return enabled() && !request.signal.aborted ? renderBrowserOnlyDesktopSetupPage(ownerSignedIn) : unavailable();
         }
@@ -110,9 +116,9 @@ export function createBrowserOnlyDesktopComposition(ports: Ports) {
         const fields = await readSlotForm(request);
         if (typeof fields === "number" || !hasFormFields(fields, ["action", "owner_password"]) ||
             fields.get("action") !== "login") return unavailable();
-        const pinned = await store.transaction(tx => binding(tx));
-        if (!pinned || request.signal.aborted || !enabled()) return unavailable();
-        const cookie = await ports.setup.beginBrowserOnlyConnectionSession(request, pinned.slot, fields.get("owner_password"));
+        const slot = setupSlot();
+        if (!slot || request.signal.aborted) return unavailable();
+        const cookie = await ports.setup.beginBrowserOnlyConnectionSession(request, slot, fields.get("owner_password"));
         return cookie && enabled() && !request.signal.aborted ? new Response(null, { status: 303, headers: {
           "cache-control": "no-store", location: BROWSER_ONLY_DESKTOP_SETUP_PATH, "set-cookie": cookie,
         } }) : unavailable();

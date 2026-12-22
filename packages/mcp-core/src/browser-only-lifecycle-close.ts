@@ -75,6 +75,50 @@ export function readBrowserOnlyCloseResult(
   return Object.freeze({ command, state: wire.state });
 }
 
+/** Multi-member v2 is enabled only by a protected ready capability. A v1
+ * terminal ACK is never a substitute for either of these proofs. */
+export type BrowserOnlyMemberRetirement = "member-retired" | "browser-slot-off";
+export type BrowserOnlyCloseCommandV2 = BrowserOnlyCloseCommand & Readonly<{
+  expectedRetirement: BrowserOnlyMemberRetirement;
+}>;
+function readCloseCommandV2(value: unknown, now: number): BrowserOnlyCloseCommandV2 | null {
+  if (!exact(value, ["binding", "closeOperationId", "deadlineAtMs", "expectedRetirement"])) return null;
+  const { expectedRetirement, ...v1 } = value;
+  if (expectedRetirement !== "member-retired" && expectedRetirement !== "browser-slot-off") return null;
+  const command = readCommand(v1, now);
+  return command && Object.freeze({ ...command, expectedRetirement });
+}
+export function readBrowserOnlyCloseSiteV2(raw: unknown, now = Date.now()): BrowserOnlyCloseCommandV2 | null {
+  const wire = readWire(raw);
+  return exact(wire, ["type", "version", "command"]) && wire.type === "close-site-v2" && wire.version === 2
+    ? readCloseCommandV2(wire.command, now) : null;
+}
+export function encodeBrowserOnlyCloseSiteV2(expected: BrowserOnlyCloseCommandV2, now = Date.now()): string | null {
+  const command = readCloseCommandV2(expected, now);
+  return command && JSON.stringify({ type: "close-site-v2", version: 2, command });
+}
+export function encodeBrowserOnlyCloseResultV2(
+  expected: BrowserOnlyCloseCommandV2, proof: BrowserOnlyMemberRetirement, now = Date.now(),
+): string | null {
+  const command = readCloseCommandV2(expected, now);
+  return command && proof === command.expectedRetirement
+    ? JSON.stringify({ type: "close-result-v2", version: 2, command, proof }) : null;
+}
+export function readBrowserOnlyCloseResultV2(
+  raw: unknown, expected: BrowserOnlyCloseCommandV2, now = Date.now(),
+): Readonly<{ command: BrowserOnlyCloseCommandV2; proof: BrowserOnlyMemberRetirement }> | null {
+  const wire = readWire(raw);
+  if (!exact(wire, ["type", "version", "command", "proof"]) || wire.type !== "close-result-v2" || wire.version !== 2)
+    return null;
+  const command = readCloseCommandV2(wire.command, now);
+  const pinned = readCloseCommandV2(expected, now);
+  if (!command || !pinned || command.closeOperationId !== pinned.closeOperationId ||
+      command.deadlineAtMs !== pinned.deadlineAtMs || command.expectedRetirement !== pinned.expectedRetirement ||
+      wire.proof !== pinned.expectedRetirement || !matchBrowserOnlyDesktopBinding(command.binding, pinned.binding))
+    return null;
+  return Object.freeze({ command, proof: pinned.expectedRetirement });
+}
+
 type CloseOnlyPorts = Readonly<{
   /** Synchronously make the exact selection unable to accept data work. */
   fenceData(command: BrowserOnlyCloseCommand): boolean;

@@ -140,7 +140,8 @@ import { BrowserOnlyConnectorLane, hasReservedBrowserOnlyNativeTab } from "./con
 import { BrowserOnlyReadOnlyViewer } from "./control-plane/browser-only-read-only-viewer.js";
 import { createBrowserOnlyDesktopComposition } from "./control-plane/browser-only-desktop-composition.js";
 import { BROWSER_ONLY_DESKTOP_SETUP_PATH, readBrowserOnlyDesktopSocketScope } from "./control-plane/browser-only-desktop-route.js";
-import { acceptsBrowserOnlyDesktopSetup, readBrowserOnlyDesktopOrigin } from "./control-plane/browser-only-desktop-setup-page.js";
+import { acceptsBrowserOnlyDesktopSetup, readBrowserOnlyDesktopOrigin, readBrowserOnlyDesktopSetupSlot } from
+  "./control-plane/browser-only-desktop-setup-page.js";
 import { issueBrowserOnlyChallengeFromRequest } from "./control-plane/browser-only-challenge-request.js";
 import {
   authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrowserOnlyIngress, readBrowserOnlyChallengeWireProof,
@@ -1319,6 +1320,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       }, "vm2-connection");
       return this.#browserOnlyDesktop = createBrowserOnlyDesktopComposition({
         origin, lane, setup, store: this.ctx.storage,
+        readProtectedSetupSlot: () => readBrowserOnlyDesktopSetupSlot(this.edgeEnv),
         enabled: () => readBrowserOnlyDesktopOrigin(this.edgeEnv) === origin &&
           this.getBrowserOnlyReadOnlyViewer() === viewer,
         readWatchEligibility: (tx, viewerRequest, scope) => viewer.readDesktopWatchEligibility(tx, viewerRequest, scope),
@@ -1788,7 +1790,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         const tabId = browserVm2TabRef(input.openOperationId);
         if (input.operation === "tabs") {
           return lane.requestBrowserOnlyOwnerTabs(input.openOperationId, signal, principal, verifyClient,
-            stillLive => emit({ operation: "tabs", tabRefs: [tabId] }, stillLive));
+            (stillLive, tabRefs) => emit({ operation: "tabs", tabRefs }, stillLive));
         }
         const expectedProfile = this.edgeEnv.MCP_BROWSER_ONLY_WATCH_PROFILE_ID;
         if (!expectedProfile) return false;

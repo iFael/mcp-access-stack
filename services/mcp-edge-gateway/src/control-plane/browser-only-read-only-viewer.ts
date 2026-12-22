@@ -96,12 +96,12 @@ export class BrowserOnlyReadOnlyViewer {
       return target && actor ? { target, actor } : null;
     });
     if (!selected || request.signal.aborted) return unavailable();
+    if (!this.ports.lane.isBrowserOnlyViewerScopeSelected(selected.target.selection)) return retry(250);
     const key = JSON.stringify(selected.target.selection);
     let capture = this.#currentCapture;
-    if (capture?.abort.signal.aborted || capture && capture.key !== key) {
-      capture.abort.abort();
-      this.#currentCapture = capture = undefined;
-    }
+    if (capture?.abort.signal.aborted) this.#currentCapture = capture = undefined;
+    // Read-only requests cannot move or cancel the active capture.
+    if (capture && capture.key !== key) return retry(250);
     if (!capture) {
       const abort = new AbortController();
       const internalRequest = new Request(request.url, { headers: request.headers, signal: abort.signal });
@@ -120,7 +120,7 @@ export class BrowserOnlyReadOnlyViewer {
           const target = await this.#readTarget(tx, scope);
           const actor = target && await this.#sessions.current(tx, request, target.watch);
           return actor?.sessionRef === selected.actor.sessionRef && target &&
-            JSON.stringify(target.selection) === key;
+            JSON.stringify(target.selection) === key && this.ports.lane.isBrowserOnlyViewerScopeSelected(target.selection);
         });
         return Boolean(current && !request.signal.aborted && emit());
       }));

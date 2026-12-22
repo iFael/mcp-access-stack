@@ -18,7 +18,10 @@ type DesktopAuthority = Readonly<{
   registrationId: string; runtimeId: string; slotRevision: number; serverKeyFingerprint: string;
   sitePolicyRevision: number; expiresAtMs: number;
 }>;
-type DesktopOwner = DesktopAuthority & Readonly<{ sessionId: string; setupSessionExpiresAtMs: number }>;
+type DesktopOwnerSession = Pick<DesktopAuthority, "ownerUserId" | "credentialVersion"> &
+  Readonly<{ sessionId: string; setupSessionExpiresAtMs: number }>;
+type DesktopOwner = DesktopAuthority & DesktopOwnerSession;
+type DesktopSetupSlot = Parameters<DeviceAdminDashboard["readBrowserOnlyConnectionOwner"]>[2];
 export type DesktopControlSnapshot = DesktopAuthority & Readonly<{
   operationId: string; attemptId: string; browserEpoch: string; connectionGeneration: number;
   sessionId: string; taskId: string; tabId: string; selectionRevision: number; siteId: string;
@@ -33,11 +36,16 @@ type Ports = Readonly<{
   runSerialized<T>(work: () => Promise<T>): Promise<T>;
   transact<T>(work: (tx: AdminStorage) => Promise<T>): Promise<T>;
   readExplicitOwnerSession(tx: AdminStorage, request: Request): Promise<DesktopOwner | null>;
-  confirmOwnerPassword(tx: AdminStorage, owner: DesktopOwner, password: string, expiresAtMs: number): Promise<boolean>;
+  // Revoking the account's registered desktop needs owner authentication,
+  // not an active browser lease or a uniquely selected Page.
+  readRevocationOwnerSession(tx: AdminStorage, request: Request): Promise<DesktopOwnerSession | null>;
+  confirmOwnerPassword(tx: AdminStorage, owner: DesktopOwnerSession, password: string, expiresAtMs: number): Promise<boolean>;
   // The caller supplies an accepted browser WebSocket's identity object, not a
   // connection id picked by the client. Adapter binds it to the exact current
   // BrowserOnlyOpenReceipt and observed v2 site policy in this transaction.
   readCurrentControlScope(tx: AdminStorage, connection: object): Promise<DesktopControlSnapshot | null>;
+  // Server-only effect outside retryable storage transactions, under the shared lane.
+  selectViewerAfterProof?(scope: DesktopControlSnapshot): boolean;
   // Separately proves the selected Page is open for normal input, not in
   // protected/login state. Do not map read-only phase or consent to this proof.
   readInputAdmission(tx: AdminStorage, scope: DesktopControlSnapshot, connection: object): Promise<boolean>;
@@ -133,19 +141,28 @@ function challenge(purpose: "pair" | "control", origin: string, binding: string,
 export function createBrowserOnlyDesktopOwnerPorts(
   dashboard: Pick<DeviceAdminDashboard, "readBrowserOnlyConnectionOwner">,
   policy: (tx: AdminStorage) => Promise<Readonly<{
-    slot: Parameters<DeviceAdminDashboard["readBrowserOnlyConnectionOwner"]>[2];
+    slot: DesktopSetupSlot;
     anchor: Omit<DesktopAuthority, "credentialVersion">;
   }> | null>,
-): Pick<Ports, "readExplicitOwnerSession" | "confirmOwnerPassword"> {
+  readSetupSlot: () => DesktopSetupSlot | null,
+): Pick<Ports, "readExplicitOwnerSession" | "readRevocationOwnerSession" | "confirmOwnerPassword"> {
+  const readOwner = async (tx: AdminStorage, request: Request, slot: DesktopSetupSlot) => {
+    const actor = await dashboard.readBrowserOnlyConnectionOwner(tx, request, slot);
+    return actor?.userId === slot.ownerUserId
+      ? { ownerUserId: actor.userId, sessionId: actor.sessionStorageKey, credentialVersion: actor.credentialVersion,
+        setupSessionExpiresAtMs: actor.expiresAt } : null;
+  };
   return {
     async readExplicitOwnerSession(tx, request) {
       const configured = await policy(tx);
       if (!configured) return null;
-      const actor = await dashboard.readBrowserOnlyConnectionOwner(tx, request, configured.slot);
-      if (!actor || actor.userId !== configured.anchor.ownerUserId) return null;
-      return { ...configured.anchor, sessionId: actor.sessionStorageKey, credentialVersion: actor.credentialVersion,
-        // expiresAtMs remains the authority horizon, not the rotating setup cookie lifetime.
-        setupSessionExpiresAtMs: actor.expiresAt };
+      const actor = await readOwner(tx, request, configured.slot);
+      if (!actor || actor.ownerUserId !== configured.anchor.ownerUserId) return null;
+      return { ...configured.anchor, ...actor };
+    },
+    async readRevocationOwnerSession(tx, request) {
+      const slot = readSetupSlot();
+      return slot ? readOwner(tx, request, slot) : null;
     },
     async confirmOwnerPassword(tx, actor, password, expiresAtMs) {
       return await reserveBrowserOnlyPasswordAttempt(tx, "browser-only-desktop-password-budget:v1:" + actor.ownerUserId,
@@ -240,7 +257,7 @@ export class BrowserOnlyDesktopControl {
     try {
       return await this.ports.runSerialized(async () => {
         const revoked = await this.ports.transact(async tx => {
-          const actor = await this.ports.readExplicitOwnerSession(tx, request);
+          const actor = await this.ports.readRevocationOwnerSession(tx, request);
           const row = device(await tx.get(RECORD_KEY));
           if (!actor || !row || actor.ownerUserId !== row.ownerUserId || row.state === "revoked" ||
               row.revision !== expectedRevision || request.signal.aborted) return false;
@@ -295,13 +312,14 @@ export class BrowserOnlyDesktopControl {
           if (!s || !isScope(s, this.ports.origin) || !row || row.state !== "approved" || row.revision !== c.revision ||
               row.ownerUserId !== s.ownerUserId || row.publicKey !== c.publicKey || row.anchor !== await anchor(s) ||
               c.scopeDigest !== await selection(s) || Date.now() >= c.expiresAtMs || !this.ports.enabled()) return null;
-          return { revision: row.revision, scopeDigest: c.scopeDigest,
-            expiresAtMs: Math.min(s.expiresAtMs, s.leaseExpiresAtMs, Date.now() + SESSION_MS) };
+          return { scope: Object.freeze({ ...s }), permit: { revision: row.revision, scopeDigest: c.scopeDigest,
+            expiresAtMs: Math.min(s.expiresAtMs, s.leaseExpiresAtMs, Date.now() + SESSION_MS) } };
         });
-        if (!result || this.#closed.has(connection) || Date.now() >= result.expiresAtMs) return false;
+        if (!result || this.#closed.has(connection) || Date.now() >= Math.min(c.expiresAtMs, result.permit.expiresAtMs) ||
+            !this.ports.enabled() || this.ports.selectViewerAfterProof?.(result.scope) === false) return false;
         if (this.#active) this.drop(this.#active);
         this.#active = connection;
-        this.#sessions.set(connection, result);
+        this.#sessions.set(connection, result.permit);
         return true;
       });
     } catch { return false; }

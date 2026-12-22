@@ -86,7 +86,8 @@ export interface EdgeMcpControlPlaneOptions extends EdgeMcpCatalog {
   browserOnlyRead?: (input: BrowserVm2ReadInput, principal: AuthenticatedEdgePrincipal,
     request: Request, signal: AbortSignal, emit: BrowserOnlyMcpEmitter) => Promise<boolean>;
   browserOnlyClose?: (input: BrowserVm2CloseInput, principal: AuthenticatedEdgePrincipal,
-    request: Request, signal: AbortSignal, emit: (stillLive: () => boolean) => boolean) => Promise<boolean>;
+    request: Request, signal: AbortSignal,
+    emit: (stillLive: () => boolean, retirement: "member-retired" | "browser-slot-off") => boolean) => Promise<boolean>;
   blockLegacyBrowserTab?: (tabId: string) => Promise<boolean>;
   finishToolCall?: EdgeToolCallFinisher;
   instructions?: string;
@@ -326,12 +327,14 @@ export function createMcpControlPlane(options: EdgeMcpControlPlaneOptions): Edge
             principal.userId && !request.signal.aborted) {
           // The marked HWM=0 body begins only on downstream demand. Its
           // bytes are enqueued synchronously by the lane's last live fence.
-          return dedicatedBrowserOnlyResponse<BrowserVm2CloseInput>(parsed.id, request, unavailable,
-            (signal, emit) => close(input, principal, request, signal, live => emit(input, live)),
-            value => ({
-              content: [{ type: "text", text: "The dedicated VM2 browser slot is closed." },
+          return dedicatedBrowserOnlyResponse<"member-retired" | "browser-slot-off">(parsed.id, request, unavailable,
+            (signal, emit) => close(input, principal, request, signal, (live, retirement) => emit(retirement, live)),
+            retirement => retirement !== "member-retired" && retirement !== "browser-slot-off" ? null : ({
+              content: [{ type: "text", text: retirement === "member-retired"
+                ? "The selected VM2 tab is closed; the browser slot remains active."
+                : "The last VM2 tab and browser slot are closed." },
                 { type: "text", text: "Next: " + BROWSER_VM2_CLOSE_NEXT_STEP }],
-              structuredContent: { tabId: value.tabId, completed: true },
+              structuredContent: { tabId: input.tabId, completed: true },
             }));
         }
         const response = jsonRpcError(parsed.id, -32001, unavailable, { code: "BROWSER_ONLY_OPERATION_UNAVAILABLE" });

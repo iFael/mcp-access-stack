@@ -38,13 +38,15 @@ export const browserVm2ReadInputSchema = z.object({
 }).strict().refine(value => readBrowserVm2Input(value) !== null)
   .meta({ anyOf: z.toJSONSchema(branches, { target: "draft-7", io: "input" }).anyOf });
 
+const groupTabRefs = z.array(tabRef).min(1).max(2).refine(refs => new Set(refs).size === refs.length)
+  .meta({ uniqueItems: true });
 const outputBranches = z.union([
-  z.object({ operation: z.literal("tabs"), tabRefs: z.array(tabRef).length(1) }).strict(),
+  z.object({ operation: z.literal("tabs"), tabRefs: groupTabRefs }).strict(),
   z.object({ operation: z.literal("screenshot"), tabId: tabRef,
     mimeType: z.literal("image/jpeg"), sizeBytes: z.number().int().min(4).max(MAX_BROWSER_ONLY_JPEG_BYTES) }).strict(),
 ]);
 export const browserVm2ReadOutputSchema = z.object({
-  operation: z.enum(["tabs", "screenshot"]), tabRefs: z.array(tabRef).length(1).optional(),
+  operation: z.enum(["tabs", "screenshot"]), tabRefs: groupTabRefs.optional(),
   tabId: tabRef.optional(), mimeType: z.literal("image/jpeg").optional(),
   sizeBytes: z.number().int().min(4).max(MAX_BROWSER_ONLY_JPEG_BYTES).optional(),
 }).strict().refine(value => outputBranches.safeParse(value).success)

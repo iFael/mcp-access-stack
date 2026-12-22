@@ -1,5 +1,6 @@
 import {
   encodeBrowserOnlyCloseSite, readBrowserOnlyCloseSite, type BrowserOnlyCloseCommand,
+  encodeBrowserOnlyCloseSiteV2, readBrowserOnlyCloseSiteV2, type BrowserOnlyCloseCommandV2,
 } from "./browser-only-lifecycle-close.js";
 
 type Link = Readonly<{
@@ -103,5 +104,100 @@ export function bindBrowserOnlyPageRetirement(
   for (const event of ENDED) link.on(event, stop);
   workerLifetime.addEventListener("abort", stop, { once: true });
   if (workerLifetime.aborted) stop();
+  return stop;
+}
+
+const REQUEST_V2 = "mcp:browser-only-site-close:exact-member-v2";
+const ACK_V2 = "mcp:browser-only-site-close:member-page-rules-retired-v2";
+
+/** The exact wire ACK is a local Page/rules witness, never slot OFF. */
+export function retireBrowserOnlyMemberOnChild(
+  link: Link, command: BrowserOnlyCloseCommandV2, lifetime: AbortSignal,
+): Promise<boolean> {
+  const entered = Date.now();
+  const wire = encodeBrowserOnlyCloseSiteV2(command, entered);
+  if (!wire || link.connected !== true || !link.send || lifetime.aborted) return Promise.resolve(false);
+  return new Promise(resolve => {
+    let ended = false;
+    const timer = setTimeout(stop, command.deadlineAtMs - entered);
+    function finish(result: boolean) {
+      if (ended) return;
+      ended = true;
+      clearTimeout(timer);
+      for (const event of ENDED) link.off(event, stop);
+      link.off("message", receive);
+      lifetime.removeEventListener("abort", stop);
+      resolve(result);
+    }
+    function stop() { finish(false); }
+    function receive(value: unknown) {
+      const now = Date.now();
+      if (!lifetime.aborted && link.connected === true && now >= entered &&
+          now < command.deadlineAtMs && read(value, ACK_V2) === wire) finish(true);
+    }
+    link.on("message", receive);
+    for (const event of ENDED) link.on(event, stop);
+    lifetime.addEventListener("abort", stop, { once: true });
+    if (lifetime.aborted) { stop(); return; }
+    try {
+      if (link.send?.({ type: REQUEST_V2, wire }, error => { if (error) stop(); }) !== true) stop();
+    } catch { stop(); }
+  });
+}
+
+/** Only the selected native child can reserve and fence the specified Page.
+ * Keep the inherited link after a confirmed non-last close only. */
+export function bindBrowserOnlyMemberRetirement(
+  link: Link, lifetime: AbortSignal,
+  reserve: (command: BrowserOnlyCloseCommandV2) => (() => Promise<boolean>) | null,
+  finish: () => void,
+): (() => void) | null {
+  if (link.connected !== true || !link.send || lifetime.aborted) return null;
+  const seen = new Set<string>();
+  let pending: BrowserOnlyCloseCommandV2 | undefined;
+  let done = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function stop() {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    for (const event of ENDED) link.off(event, stop);
+    link.off("message", receive);
+    lifetime.removeEventListener("abort", stop);
+    if (pending) finish();
+  }
+  function receive(value: unknown) {
+    if (done || pending || lifetime.aborted || link.connected !== true) return;
+    const entered = Date.now();
+    const wire = read(value, REQUEST_V2);
+    const command = readBrowserOnlyCloseSiteV2(wire, entered);
+    if (!command || seen.has(command.closeOperationId) || seen.size >= 4) return;
+    let retire;
+    try { retire = reserve(command); } catch { return; }
+    if (!retire) return;
+    pending = command;
+    seen.add(command.closeOperationId);
+    timer = setTimeout(stop, Math.max(0, command.deadlineAtMs - Date.now()));
+    const current = () => !done && pending === command && !lifetime.aborted && link.connected === true &&
+      Date.now() >= entered && Date.now() < command.deadlineAtMs;
+    void (async () => {
+      try {
+        if (!await retire() || !current()) { stop(); return; }
+        const last = command.expectedRetirement === "browser-slot-off";
+        // An exact ACK allows the parent to continue immediately. On
+        // non-last success, allow the next command before the callback; a
+        // later transport failure still makes the whole attempt uncertain.
+        if (!last) { clearTimeout(timer); pending = undefined; }
+        const failedAck = () => { if (!pending) pending = command; stop(); };
+        if (link.send?.({ type: ACK_V2, wire }, error => {
+          if (last || error) failedAck();
+        }) !== true) failedAck();
+      } catch { stop(); }
+    })();
+  }
+  link.on("message", receive);
+  for (const event of ENDED) link.on(event, stop);
+  lifetime.addEventListener("abort", stop, { once: true });
+  if (lifetime.aborted) stop();
   return stop;
 }

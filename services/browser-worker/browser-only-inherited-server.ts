@@ -1,9 +1,11 @@
 import type { Page } from "playwright";
 import { dispatchBrowserOnlyDesktopPageInput } from "./services/browser-only-desktop-page-input.js";
 import { bindBrowserOnlyDesktopIpc, matchBrowserOnlyDesktopBinding, type BrowserOnlyDesktopWireRequest,
-  bindBrowserOnlySiteOpenReceiver, createBrowserOnlyAuthorityReceiver, createBrowserOnlyOpenedSiteReader,
+  bindBrowserOnlySiteOpenReceiver, bindBrowserOnlyMemberOpenReceiver, createBrowserOnlyAuthorityReceiver,
+  bindBrowserOnlyOpenedSiteSelection,
   createBrowserOnlyPassiveTabsReceiver, createBrowserOnlyPhaseReceiver, projectBrowserOnlyPassiveTabsBinding,
-  bindBrowserOnlyPageRetirement, type BrowserOnlyOpenCommand, type BrowserOnlyOpenedSitePorts } from "@vs-code-gpt/shared";
+  bindBrowserOnlyPageRetirement, bindBrowserOnlyMemberRetirement, type BrowserOnlyOpenCommand,
+  type BrowserOnlyOpenedSitePorts } from "@vs-code-gpt/shared";
 import { loadBrowserWorkerConfig, type BrowserWorkerConfig } from "./config/browser-worker-config.js";
 import { B_FRAME_HTTP_TYPE, BrowserWorkerApplication } from "./controllers/browser-worker-application.js";
 import { DirectPlaywrightDriver } from "./drivers/direct/direct-playwright-driver.js";
@@ -40,78 +42,126 @@ export function createBrowserOnlyInheritedWorkerData(
   let stopPhase: (() => void) | null = null;
   let stopDesktop: (() => void) | null = null;
   let stopRetirement: (() => void) | undefined;
-  // No caller-visible configuration activates site authority. An ordinary
-  // installed child can be ready for IPC while all frame offers fail closed.
-  let opened: Readonly<{
+  // A v2 ready bit only comes from the installed native multi-member port,
+  // running on the qualified Page driver with both inherited IPC legs.
+  const members = !!local && !!nativeRetirement && local.group.memberLifecycleVersion === 2 &&
+    !!local.driver.readVm2NativeSiteContext();
+  type Opened = Readonly<{
     admission: NonNullable<ReturnType<BrowserOnlyOpenedSitePorts["resolveAuthorizedOpen"]>>;
     receipt: NonNullable<ReturnType<BrowserOnlyOpenedSitePorts["readOpenedSite"]>>;
     command: BrowserOnlyOpenCommand;
+    selection: NonNullable<ReturnType<typeof bindBrowserOnlyOpenedSiteSelection>>;
     confirmRetirement?(): Promise<boolean>;
-  }> | undefined;
-  const selected = createBrowserOnlyOpenedSiteReader(browserOnlyPassiveTabs, lifetime, local ? {
-    readOpenedSite: () => opened?.receipt ?? null,
-    resolveAuthorizedOpen: id => opened && opened.command.operationId === id && local.isCurrent(opened.command)
-      ? opened.admission : null,
-    readLocalSelection: () => bound.readBrowserOnlyOpenedSitePage(),
-  } : undefined);
+    confirmMemberRetirement?(remaining: 0 | 1): Promise<boolean>;
+  }>;
+  const opened = new Map<string, Opened>();
+  let retiringMember = false;
+  let v2Ready = false;
+  const pinned = (candidate: BrowserOnlyOpenCommand) => !!local &&
+    candidate.ownerUserId === browserOnlyPassiveTabs.ownerScope &&
+    candidate.sessionId === browserOnlyPassiveTabs.sessionId && candidate.taskId === browserOnlyPassiveTabs.taskId &&
+    !lifetime.aborted && !local.group.ended.aborted && Date.now() < candidate.leaseExpiresAtMs && local.isCurrent(candidate);
+  const live = (member: Opened) => opened.get(member.command.operationId) === member &&
+    !member.admission.ended.aborted && !member.receipt.ended.aborted && pinned(member.command);
+  const byPage = (tabId: string, revision: number) => [...opened.values()].find(member =>
+    member.receipt.tabId === tabId && member.receipt.selectionRevision === revision);
+  const selected = (tabId: string, revision: number) => {
+    const member = byPage(tabId, revision);
+    return member && live(member) ? member.selection.current() : null;
+  };
   if (local) {
-    const pinned = (candidate: BrowserOnlyOpenCommand) => candidate.ownerUserId === browserOnlyPassiveTabs.ownerScope &&
-      candidate.sessionId === browserOnlyPassiveTabs.sessionId && candidate.taskId === browserOnlyPassiveTabs.taskId &&
-      !lifetime.aborted && Date.now() < candidate.leaseExpiresAtMs && local.isCurrent(candidate);
-    stopSite = bindBrowserOnlySiteOpenReceiver(process, lifetime, pinned, async (command, live) => {
-      const openedTab = await bound.openBrowserOnlyConfiguredSite(command, live, (policy, signal, stillAuthorized) =>
+    const open: Parameters<typeof bindBrowserOnlySiteOpenReceiver>[3] = async (command, signal) => {
+      if (retiringMember || opened.size >= (members ? 2 : 1)) return null;
+      const result = await bound.openBrowserOnlyConfiguredSite(command, signal, (policy, signal, stillAuthorized) =>
         local.open(policy, signal, () => pinned(command) && stillAuthorized(), command.leaseExpiresAtMs));
-      if (!openedTab || !pinned(command) || live.aborted) return null;
-      const { selection } = openedTab;
+      if (!result || !pinned(command) || signal.aborted || members && !result.confirmMemberRetirement) return null;
+      const { selection } = result;
       const issued = { operationId: command.operationId, siteId: command.siteId,
         ownerScope: selection.ownerScope, taskId: selection.taskId, sessionId: selection.sessionId };
-      opened = Object.freeze({ command,
-        admission: Object.freeze({ ...issued, expiresAtMs: command.leaseExpiresAtMs, ended: live }),
-        receipt: Object.freeze({ ...issued, tabId: selection.tabId, selectionRevision: selection.selectionRevision, ended: selection.ended }),
-        ...(openedTab.confirmRetirement ? { confirmRetirement: openedTab.confirmRetirement } : {}),
+      const admission = Object.freeze({ ...issued, expiresAtMs: command.leaseExpiresAtMs, ended: signal });
+      const receipt = Object.freeze({ ...issued, tabId: selection.tabId, selectionRevision: selection.selectionRevision, ended: selection.ended });
+      let mounting = true;
+      const owner = bindBrowserOnlyOpenedSiteSelection({ ...receipt, current: () => bound.readBrowserOnlyOpenedSitePage(receipt.tabId) },
+        id => id === command.operationId && (mounting || opened.get(id)?.admission === admission) && pinned(command)
+          ? admission : null, lifetime);
+      mounting = false;
+      if (!owner) return null;
+      const member = Object.freeze({ command, admission, receipt, selection: owner,
+        ...(result.confirmRetirement ? { confirmRetirement: result.confirmRetirement } : {}),
+        ...(result.confirmMemberRetirement ? { confirmMemberRetirement: result.confirmMemberRetirement } : {}),
       });
-      if (!selected()) return null;
-      return { tabId: openedTab.result.tab.tabId, selectionRevision: selection.selectionRevision, tab: openedTab.result.tab };
-    });
-    if (nativeRetirement) stopRetirement = bindBrowserOnlyPageRetirement(process, lifetime, candidate => {
-      const current = opened;
-      if (!current?.confirmRetirement || !current.command.originSha256 || !pinned(current.command) ||
-          current.admission.ended.aborted || current.receipt.ended.aborted || !selected()) return null;
-      const { expiresAtMs: _openDeadline, originSha256, ...binding } = current.command;
-      const { tabId, selectionRevision } = current.receipt;
-      if (!matchBrowserOnlyDesktopBinding(candidate.binding, { ...binding, originSha256, tabId, selectionRevision })) return null;
-      nativeRetirement.begin();
-      opened = undefined;
-      stopDesktop?.();
-      stopPhase?.();
-      stopTabs?.();
-      return current.confirmRetirement;
-    }, nativeRetirement.finish);
+      opened.set(command.operationId, member);
+      if (members) selection.ended.addEventListener("abort", () => {
+        // An unexpected local disappearance makes the Edge topology
+        // uncertain; only an explicitly reserved close can retain a peer.
+        if (opened.get(command.operationId) === member) nativeRetirement?.finish();
+      }, { once: true });
+      if (!selected(selection.tabId, selection.selectionRevision)) return null;
+      return { tabId: result.result.tab.tabId, selectionRevision: selection.selectionRevision, tab: result.result.tab };
+    };
+    if (members && nativeRetirement) {
+      const openReceiver = bindBrowserOnlyMemberOpenReceiver(process, lifetime, pinned, open, nativeRetirement.finish);
+      stopSite = openReceiver?.stop;
+      if (openReceiver) stopRetirement = bindBrowserOnlyMemberRetirement(process, lifetime, command => {
+        const current = opened.get(command.binding.operationId);
+        const remaining = command.expectedRetirement === "member-retired" ? 1 : 0;
+        if (!current?.confirmMemberRetirement || retiringMember || opened.size !== remaining + 1 ||
+            !current.command.originSha256 || !live(current) || !current.selection.current() ||
+            [...opened.values()].some(member => !live(member) || !member.selection.current())) return null;
+        const { expiresAtMs: _openDeadline, originSha256, ...binding } = current.command;
+        const { tabId, selectionRevision } = current.receipt;
+        if (!matchBrowserOnlyDesktopBinding(command.binding, { ...binding, originSha256, tabId, selectionRevision })) return null;
+        if (remaining === 0) nativeRetirement.begin();
+        retiringMember = true;
+        opened.delete(command.binding.operationId);
+        current.selection.close();
+        return async () => {
+          const closed = await current.confirmMemberRetirement!(remaining);
+          if (!closed || !openReceiver.memberRetired(command.binding.operationId) || opened.size !== remaining ||
+              [...opened.values()].some(member => !live(member) || !member.selection.current())) return false;
+          retiringMember = false;
+          return true;
+        };
+      }, nativeRetirement.finish) ?? undefined;
+      v2Ready = !!stopSite && !!stopRetirement;
+      if (!v2Ready) {
+        stopSite?.();
+        throw new Error("Dedicated native member IPC is unavailable");
+      }
+    } else {
+      stopSite = bindBrowserOnlySiteOpenReceiver(process, lifetime, pinned, open);
+      if (nativeRetirement) stopRetirement = bindBrowserOnlyPageRetirement(process, lifetime, candidate => {
+        const current = opened.get(candidate.binding.operationId);
+        if (!current?.confirmRetirement || !current.command.originSha256 || !live(current) || !current.selection.current()) return null;
+        const { expiresAtMs: _openDeadline, originSha256, ...binding } = current.command;
+        const { tabId, selectionRevision } = current.receipt;
+        if (!matchBrowserOnlyDesktopBinding(candidate.binding, { ...binding, originSha256, tabId, selectionRevision })) return null;
+        nativeRetirement.begin();
+        opened.delete(candidate.binding.operationId);
+        current.selection.close();
+        stopDesktop?.();
+        stopPhase?.();
+        stopTabs?.();
+        return current.confirmRetirement;
+      }, nativeRetirement.finish);
+    }
     if (local.viewProfileId) stopPhase = createBrowserOnlyPhaseReceiver(process,
       AbortSignal.any([lifetime, local.group.ended]), local.viewProfileId, requested => {
-        const current = opened;
-        if (!current || JSON.stringify(projectBrowserOnlyPassiveTabsBinding(current.command)) !== JSON.stringify(requested.binding) ||
-            current.receipt.tabId !== requested.tabId || current.receipt.selectionRevision !== requested.selectionRevision) return null;
-        const allowed = () => opened === current && !current.admission.ended.aborted &&
-          !current.receipt.ended.aborted && !local.group.ended.aborted && pinned(current.command);
-        if (!allowed()) return null;
-        const document = selected();
-        return document && allowed() && selected() === document ? document : null;
+        const current = byPage(requested.tabId, requested.selectionRevision);
+        if (!current || !live(current) ||
+            JSON.stringify(projectBrowserOnlyPassiveTabsBinding(current.command)) !== JSON.stringify(requested.binding)) return null;
+        const selection = current.selection.current();
+        return selection && live(current) && current.selection.current() === selection ? selection : null;
       });
     const resolveDesktopPage = local.readOwnedPageForDesktop;
     if (resolveDesktopPage) {
       const currentDesktopInput = (request: BrowserOnlyDesktopWireRequest): boolean => {
-        const current = opened;
-        if (!current || !current.command.originSha256 || current.admission.ended.aborted ||
-            current.receipt.ended.aborted || local.group.ended.aborted || !pinned(current.command) || !selected()) return false;
-        const { ownerUserId, registrationId, runtimeId, browserEpoch, operationId, attemptId, sessionId, taskId,
-          slotRevision, connectionGeneration, policyRevision, originSha256, siteId, leaseExpiresAtMs } = current.command;
+        const current = opened.get(request.binding.operationId);
+        if (!current || !current.command.originSha256 || !live(current) || !current.selection.current()) return false;
+        const { expiresAtMs: _openDeadline, originSha256, ...binding } = current.command;
         const { tabId, selectionRevision } = current.receipt;
-        return matchBrowserOnlyDesktopBinding(request.binding, {
-          ownerUserId, registrationId, runtimeId, browserEpoch, operationId, attemptId, sessionId, taskId,
-          slotRevision, connectionGeneration, policyRevision, originSha256: originSha256!,
-          siteId, tabId, selectionRevision, leaseExpiresAtMs,
-        }) && bound.readBrowserOnlyDesktopRemoteId(tabId, selectionRevision) !== null;
+        return matchBrowserOnlyDesktopBinding(request.binding, { ...binding, originSha256, tabId, selectionRevision }) &&
+          bound.readBrowserOnlyDesktopRemoteId(tabId, selectionRevision) !== null;
       };
       stopDesktop = bindBrowserOnlyDesktopIpc(process, AbortSignal.any([lifetime, local.group.ended]), {
         current: currentDesktopInput,
@@ -130,18 +180,18 @@ export function createBrowserOnlyInheritedWorkerData(
     const snapshot = bound.createBrowserOnlyPassiveTabReader(browserOnlyPassiveTabs, local.group.ended);
     if (snapshot) stopTabs = createBrowserOnlyPassiveTabsReceiver(process, AbortSignal.any([lifetime, local.group.ended]),
       (requested, signal) => {
-        const current = opened;
-        if (!current || JSON.stringify(projectBrowserOnlyPassiveTabsBinding(current.command)) !== JSON.stringify(requested)) return null;
-        const allowed = () => !signal.aborted && current === opened && !current.admission.ended.aborted &&
-          !current.receipt.ended.aborted && !local.group.ended.aborted && pinned(current.command);
+        const anchor = opened.get(requested.operationId);
+        if (!anchor || JSON.stringify(projectBrowserOnlyPassiveTabsBinding(anchor.command)) !== JSON.stringify(requested)) return null;
+        const allowed = () => !signal.aborted && live(anchor);
         if (!allowed()) return null;
         const refs = snapshot(signal);
-        // An opened receipt whose native member disappeared is not an empty
-        // successful listing. Never touch the frame/viewer authority here.
-        return refs?.includes(current.receipt.tabId) && allowed() ? refs : null;
+        if (!refs?.includes(anchor.receipt.tabId) || !allowed()) return null;
+        const current = [...opened.values()];
+        return current.every(member => refs.includes(member.receipt.tabId) && live(member))
+          ? current.map(member => member.receipt.tabId) : null;
       });
   }
-  const authority = createBrowserOnlyAuthorityReceiver(process, selected);
+  const authority = createBrowserOnlyAuthorityReceiver(process, grant => selected(grant.tabId, grant.selectionRevision));
   if (!authority) { stopRetirement?.(); stopDesktop?.(); stopPhase?.(); stopTabs?.(); stopSite?.(); throw new Error("Dedicated Linux Worker authority is unavailable"); }
   const application = new BrowserWorkerApplication(config, bound, telemetry, undefined, undefined, authority.current);
   const listener = createBrowserWorkerHttpServer({
@@ -157,7 +207,8 @@ export function createBrowserOnlyInheritedWorkerData(
     },
   });
 
-  return Object.freeze({ listener, close() { stopRetirement?.(); stopDesktop?.(); stopPhase?.(); stopTabs?.(); stopSite?.(); authority.close(); } });
+  return Object.freeze({ listener, ...(v2Ready ? { siteLifecycleVersion: 2 as const } : {}),
+    close() { stopRetirement?.(); stopDesktop?.(); stopPhase?.(); stopTabs?.(); stopSite?.(); authority.close(); } });
 }
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -317,7 +368,8 @@ export async function startBrowserOnlyInheritedWorker(
       listener.listen(config.port, config.host, () => done());
     });
     const ready = supervised
-      ? { type: "mcp:browser-only-worker:scoped-ready", ...browserOnlyPassiveTabs }
+      ? { type: "mcp:browser-only-worker:scoped-ready", ...browserOnlyPassiveTabs,
+          ...(data.siteLifecycleVersion === 2 ? { siteLifecycleVersion: 2 as const } : {}) }
       : { type: "mcp:browser-only-worker:ready" };
     if (lifetime.signal.aborted || process.connected !== true ||
         (supervised && bound.readBrowserOnlyPreparedScope() !== browserOnlyPassiveTabs) ||

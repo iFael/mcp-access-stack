@@ -327,7 +327,7 @@ describe("Edge MCP control plane availability", () => {
         if (outcome === "unconfirmed") throw new Error("private transport never echoed");
         if (outcome !== "closed" || input.tabId !== alias) return false;
         if (!receipt.has(input.closeOperationId)) { commits++; receipt.set(input.closeOperationId, input); }
-        return receipt.get(input.closeOperationId)?.tabId === input.tabId && emit(() => owner && enabled);
+        return receipt.get(input.closeOperationId)?.tabId === input.tabId && emit(() => owner && enabled, "browser-slot-off");
       },
     });
     const call = (args: unknown, name = tool) => {

@@ -18,10 +18,11 @@ export {
   MAX_BROWSER_ONLY_JPEG_BYTES, readBrowserOnlyFrameWire, type BrowserOnlyFrameWire,
 } from "./browser-only-frame-wire.js";
 export {
-  createBrowserOnlyOpenedSiteReader, type BrowserOnlyOpenedSitePorts,
+  createBrowserOnlyOpenedSiteReader, bindBrowserOnlyOpenedSiteSelection, type BrowserOnlyOpenedSitePorts,
 } from "./browser-only-opened-site-selection.js";
 export {
-  bindBrowserOnlySiteOpenReceiver, cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild,
+  bindBrowserOnlySiteOpenReceiver, bindBrowserOnlyMemberOpenReceiver, sameBrowserOnlyMemberLease,
+  cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild,
   parseBrowserOnlySiteOpen, readBrowserOnlyOpenAck,
   type BrowserOnlyOpenCommand, type BrowserOnlyOpenAck,
 } from "./browser-only-site-open.js";

@@ -3,7 +3,8 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { userInfo } from "node:os";
 import {
-  cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild, retireBrowserOnlyPageOnChild, type BrowserOnlyCloseCommand,
+  cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild, retireBrowserOnlyPageOnChild, retireBrowserOnlyMemberOnChild,
+  type BrowserOnlyCloseCommand, type BrowserOnlyCloseCommandV2,
   createBrowserOnlyDesktopIpcSender, createBrowserOnlyPassiveTabsSender, createBrowserOnlyPhaseSender,
   type BrowserOnlyDesktopWireRequest,
   type BrowserOnlyInheritedGrant, type BrowserOnlyPassiveTabsIpcBinding, type BrowserOnlyOpenAck, type BrowserOnlyOpenCommand,
@@ -38,6 +39,8 @@ type InstalledWorker = Readonly<{
   openSite?(command: BrowserOnlyOpenCommand, signal: AbortSignal): Promise<BrowserOnlyOpenAck | null>;
   cancelSite?(operationId: string): void;
   retirePage?(command: BrowserOnlyCloseCommand, signal: AbortSignal): Promise<boolean>;
+  siteLifecycleVersion?: 2;
+  retireMember?(command: BrowserOnlyCloseCommandV2, signal: AbortSignal): Promise<boolean>;
   read: NonNullable<ReturnType<typeof createBrowserOnlyInheritedWorkerFrameSource>>["read"];
   listTabs(binding: BrowserOnlyPassiveTabsIpcBinding, signal: AbortSignal, isCurrent: () => boolean): Promise<readonly string[] | null>;
   observePhase?(request: BrowserOnlyPhaseRequest, signal: AbortSignal, isCurrent: () => boolean): Promise<BrowserOnlyPhaseObservation | null>;
@@ -212,6 +215,7 @@ export async function launchBrowserOnlyInstalledWorker(input?: Bootstrap): Promi
     try { return claim.isCurrent() === true && !claim.signal.aborted && !terminal.signal.aborted; } catch { return false; }
   }
   let phase: "starting" | "bound" | "ready" = "starting";
+  let siteLifecycleVersion: 2 | undefined;
   let terminating = false;
   let exited = false;
   let verifiedExit = false;
@@ -255,7 +259,13 @@ export async function launchBrowserOnlyInstalledWorker(input?: Bootstrap): Promi
     if (phase === "bound" && message.type === (supervised
       ? "mcp:browser-only-worker:scoped-ready" : "mcp:browser-only-worker:ready")) {
       if (supervised) {
-        localScope = readChildScope(message, supervised.ownerUserId) ?? undefined;
+        if (fields === 5 && "siteLifecycleVersion" in message && message.siteLifecycleVersion === 2) {
+          const { siteLifecycleVersion: _capability, ...scope } = message;
+          localScope = readChildScope(scope, supervised.ownerUserId) ?? undefined;
+          siteLifecycleVersion = 2;
+        } else {
+          localScope = readChildScope(message, supervised.ownerUserId) ?? undefined;
+        }
         if (!localScope) return stop();
         ({ ownerScope, sessionId, taskId } = localScope);
       } else if (fields !== 1) return stop();
@@ -328,12 +338,21 @@ export async function launchBrowserOnlyInstalledWorker(input?: Bootstrap): Promi
       },
     } : {}),
     read: source.read,
-    ...(supervised && bound ? { async retirePage(command: BrowserOnlyCloseCommand, signal: AbortSignal) {
+    ...(supervised && bound && siteLifecycleVersion !== 2 ? { async retirePage(command: BrowserOnlyCloseCommand, signal: AbortSignal) {
       const target = command.binding;
       if (target.ownerUserId !== bound.ownerScope || target.sessionId !== bound.sessionId || target.taskId !== bound.taskId ||
           terminal.signal.aborted || lifetime.aborted || signal.aborted) return false;
       return retireBrowserOnlyPageOnChild(child, command, AbortSignal.any([terminal.signal, lifetime, signal]));
     } } : {}),
+    ...(supervised && bound && siteLifecycleVersion === 2 ? {
+      siteLifecycleVersion: 2 as const,
+      async retireMember(command: BrowserOnlyCloseCommandV2, signal: AbortSignal) {
+        const target = command.binding;
+        if (target.ownerUserId !== bound.ownerScope || target.sessionId !== bound.sessionId || target.taskId !== bound.taskId ||
+            terminal.signal.aborted || lifetime.aborted || signal.aborted) return false;
+        return retireBrowserOnlyMemberOnChild(child, command, AbortSignal.any([terminal.signal, lifetime, signal]));
+      },
+    } : {}),
     ...(supervised && bound && desktopSender ? {
       async desktopInput(request: BrowserOnlyDesktopWireRequest, signal: AbortSignal, isCurrent: () => boolean) {
         const sender = desktopSender;

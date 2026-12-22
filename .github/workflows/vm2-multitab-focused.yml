@@ -1,0 +1,390 @@
+name: VM2 isolated multitab qualification
+on:
+  push:
+    branches: [validation/vm2-multitab-focused]
+permissions:
+  contents: read
+concurrency:
+  group: vm2-multitab-focused-once
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: >-
+      github.repository_id == '1379020190' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/validation/vm2-multitab-focused' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_BASE: e9af0da5d7fb420913a1399345fa63ef365400df
+      BASE_TREE: e7b1bf89a1c887ad39358c44548d4b28d85cda1a
+      PRODUCT_INPUTS: 26e69e0a76c82ad5407dd065e35d51c1ed30812e40de0e9799277c454a97ce78
+      BASE_INPUTS: f0d806af4845528b8da77e662c264bfa3af3ab06dbc2af318062357e00e485f1
+      LOCK_SHA256: 496e3638d92292da6868cb1c56fe72643c41ed2cf21b99c273900a74268afe43
+      DERIVER_SHA256: a8ed7bbc861c3926245cc89a2ca00ed1a33f5c58e940a618219a183b698ed38a
+      DELTA_SHA256: 525daf5996b55f4bbe01cf02dbbaaa36f678b011444ebce799bb85be2e1bbd80
+      STOCK_PIN: 0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3
+      STOCK_SOURCE: 5035775ce0eb0c1a459ed0615693213a7f32837c
+      STOCK_RUN: '50989526133'
+      STOCK_JOB: '157416501751'
+      RECIPE: .github/workflows/vm2-multitab-focused.yml
+      BASE_RECIPE: .github/workflows/vm2-browser-native-executable.yml
+      MANIFEST: services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts
+      ROLLOUT: tooling/release/edge-catalog-rollout.json
+      EDGE_CONFIG: services/mcp-edge-gateway/wrangler.jsonc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the exact once-only source and the 36 reviewed postimages
+        run: |
+          set -euo pipefail
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $EXPECTED_BASE" ]]
+          [[ "$(git rev-parse "$EXPECTED_BASE^{tree}")" == "$BASE_TREE" ]]
+          jq -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg base "$EXPECTED_BASE" \
+            '.created == false and .deleted == false and .forced == false and
+             .before == $base and .after == $sha and .ref == $ref' \
+            "$GITHUB_EVENT_PATH" >/dev/null
+          [[ "$(git diff --name-only "$EXPECTED_BASE" HEAD -- .github/workflows)" == "$RECIPE" ]]
+          [[ "$(git diff --diff-filter=A --name-only "$EXPECTED_BASE" HEAD -- "$RECIPE")" == "$RECIPE" ]]
+          git diff --quiet "$EXPECTED_BASE" HEAD -- "$MANIFEST" "$ROLLOUT" "$EDGE_CONFIG" package-lock.json
+          [[ "$(git rev-parse "HEAD:$BASE_RECIPE")" == '80f2b2955f5b42eb891b7f6d446f762003ea77e2' ]]
+          printf '%s  %s\n' "$LOCK_SHA256" package-lock.json | sha256sum -c -
+          tmp="$RUNNER_TEMP/vm2-multitab-focused"
+          mkdir -m 0700 -- "$tmp"
+          cat > "$tmp/reviewed-delta.tsv" <<'DELTA'
+          fbff944d617388cb545e2e79b320abc55b06dd08	d7d572cc32244c6e09cb6722c684c2dd2a924da1	packages/mcp-core/src/browser-only-close-ipc.ts
+          66a23a911cb865216b7f3637379c9a1b38ee20b6	790dcf20d4ca4cf181f64586e86d0b76254453ee	packages/mcp-core/src/browser-only-inherited-authority.ts
+          9e23f9985185592890e2405eb775aa3af99bec55	447e085a3500ee498da0260448f63ff6fb30c346	packages/mcp-core/src/browser-only-lifecycle-close.ts
+          771dbbae7cc445a09d4292cc129397790cad5cd8	7b19fa97f09c7bede6c5caee8b109fd851351616	packages/mcp-core/src/browser-only-mcp-close-contract.ts
+          912202586ea91ed581e1c2b5f642b18b7f8a578a	47f70e7a5624cda3a59f7f6d7ff34e5bdc464a63	packages/mcp-core/src/browser-only-mcp-read-contract.ts
+          d751aeec3f8a7b8152e7ba146756fb6099daf534	ee4ef613a0cf4b5bcf7004eef0f630781e441d99	packages/mcp-core/src/browser-only-site-open.ts
+          6215681247a047ecef4e769ebfe1eeb65caf2180	2efa0d6e1c9fc26dde6ff5bea8b77a61017de3f0	packages/mcp-core/src/index.ts
+          a4a81325c10d34fbdba59e81e28d65adde85ee52	cb5b22eab1d60e07ec8501e6c8b5f646e3d2be1a	packages/mcp-core/src/mcp-browser-tools.ts
+          6260f6f959f2292c2e428aed37361be07a8d504e	a47dc833d95af33e8696b244bd8d8352fd1b8962	services/browser-worker/browser-only-inherited-server.ts
+          6e70296f5e46ba71b665c2c4ee3ec65756d8edca	ee692cd18b3f2d8ba0866df9175fc02d001e047c	services/browser-worker/drivers/direct/browser-only-native-group.ts
+          0371dfe5bbe9d478a65ec0fdf18de68ef80cb1f6	9b4a9eedf9af944efbedd3af76fc07e5c2933a28	services/browser-worker/drivers/direct/direct-playwright-driver.ts
+          a43ae6bc2844f35ac525c4b816b0e0018d527a87	4b4251c3f4198f944cdaa3140526f28dd0dda153	services/browser-worker/services/browser-runtime.ts
+          f43b1ded2e2e681f9fbe9fc647dfc9fceec3dd49	1576df06e59c22735408510887fd4a676fd936b0	services/browser-worker/services/vm2-native-site-opener.ts
+          -	934d5c4ec5fdcf9bc130a34a338529ba2b4b5bde	services/browser-worker/services/vm2-native-tab-rules.ts
+          -	6ba704f2952197897b9db9ce35424c065c829bc9	services/browser-worker/test/unit/vm2-native-member-integration.test.ts
+          -	d116e7c35750e4ee0ce12826ec550d8b67d5969b	services/browser-worker/test/unit/vm2-native-tab-rules.test.ts
+          f43332908323893235c90034649be699fb37e0c4	a23c0c91dd0b2ac36fd1fe1c69082f748d81774a	services/mcp-edge-gateway/src/control-plane/browser-only-connector.ts
+          a2d4e2caaa664dd294c20573711e9cea1bff4c55	cd1fcb47774eb1a31a5aa4ab960593ee4e149669	services/mcp-edge-gateway/src/control-plane/browser-only-desktop-client.ts
+          21888a9bb63144737207e87d9fd1402e026e2734	0cd7c844e821ba3468f29fcd622b1145c079de02	services/mcp-edge-gateway/src/control-plane/browser-only-desktop-composition.ts
+          b75004fefbcf1b378a78e08d3987d3cf9787acc5	b2b5ae329655a60410980cbab43a911117367a05	services/mcp-edge-gateway/src/control-plane/browser-only-desktop-control.ts
+          ef4da44ed130b0ad056c74f53d6c4b6ac30da7eb	0c4eb6e5fb451e180fdac43445b0bc0f168fc34b	services/mcp-edge-gateway/src/control-plane/browser-only-desktop-edge-sender.ts
+          8d53ea00d56b279c45a1a1893eb3214f52dbd862	92f509aa882ca360b1beaf7d2b11379bc9ff3afe	services/mcp-edge-gateway/src/control-plane/browser-only-desktop-setup-page.ts
+          -	68dc5b4371385acf175756c0c1d37a86be5e9dab	services/mcp-edge-gateway/src/control-plane/browser-only-member-ledger.ts
+          86fa4de646ea9809975f8001a425d61b1aa07c8c	256c183951d818c513308d751648e8982e74e9bc	services/mcp-edge-gateway/src/control-plane/browser-only-read-only-viewer.ts
+          0921048347923dcdcf11a87f902298679cc3b8d0	147ca68bef2db40058e43e410983b91564935947	services/mcp-edge-gateway/src/control-plane/browser-only-viewer-watch-page.ts
+          e89826145b78ef40aa155ab8247e757278a34362	f3cc8ed8b91665a8eee74dc581ad316c69b0d254	services/mcp-edge-gateway/src/control-plane/mcp-control-plane.ts
+          6ec1b4b5c8fdab6001deea83dcc9d95b4ec11cad	6b7b804e8bbb30dae7f52d789eb29e3fc410d38b	services/mcp-edge-gateway/src/mcp-session.ts
+          10c205eaf5e3c412bbaadd9adfd85713aa5dfa2e	c2d692d1c36b0a93e788b7e9088db6da6a90bbc3	services/mcp-edge-gateway/test/browser-only-close-authority.test.ts
+          e9c8aff0d47341b7561ea6824c838e70a30387ae	c960dd834b4486a90ea26914da1aa2a8fcaa1181	services/mcp-edge-gateway/test/browser-only-desktop-composition.test.ts
+          f5915a3ba091c2e833bafd5c3d5d01de26774f91	144c9a17f3bb7c3958da5dc3cd8df7218b250a42	services/mcp-edge-gateway/test/browser-only-desktop-control.test.ts
+          -	2f79ae8d1492d0a4e7c5835779221ded6339a3d6	services/mcp-edge-gateway/test/browser-only-member-ledger.test.ts
+          c1ec0e6452d36046f14fd30236ab6c1674bbafa5	0233104928f4477120d12646975dd87636e039c9	services/mcp-edge-gateway/test/control-plane.test.ts
+          fbfcd782288724d397a8a2794f8952c157340178	201b6ced7e21a1b0fce58d03bd872c3c987f55dc	services/mcp-gateway/src/browser-only-vm2-cli.ts
+          73f3c2244a8c77839197cbd777ada64dd1ae7ba5	d24a7937c84576308369fc2f20a55d29047c97f8	services/mcp-gateway/src/browser/browser-only-installed-worker.ts
+          3797a615c1157be0b298ec317c1b5aa5d4a9c135	8fc94152eb027e965fa47340f11ac7b5c758f2ae	services/mcp-gateway/src/edge/browser-only-inherited-peer.ts
+          -	0ff4138602c6ab62981c24d6bd055a7f6ceee251	services/mcp-gateway/test/unit/browser-only-member-lifecycle.test.ts
+          DELTA
+          printf '%s  %s\n' "$DELTA_SHA256" "$tmp/reviewed-delta.tsv" | sha256sum -c -
+          python3 - "$tmp/reviewed-delta.tsv" <<'PY'
+          import hashlib, os, pathlib, re, subprocess, sys
+          source = pathlib.Path(sys.argv[1]).read_bytes()
+          base = os.fsencode(os.environ["EXPECTED_BASE"])
+          recipe = os.fsencode(os.environ["RECIPE"])
+          exclusions = {os.fsencode(os.environ[k]) for k in ("BASE_RECIPE", "MANIFEST", "ROLLOUT")}
+          blob = re.compile(rb"[0-9a-f]{40}")
+          safe_path = re.compile(rb"[A-Za-z0-9_./-]+")
+          delta = {}
+          for row in source.splitlines():
+              old, new, path = row.split(b"\t", 2)
+              if (not safe_path.fullmatch(path) or path in delta or path in exclusions or path == recipe
+                  or not blob.fullmatch(new) or not (old == b"-" or blob.fullmatch(old))):
+                  raise SystemExit("Invalid reviewed delta row")
+              delta[path] = (None if old == b"-" else b"100644 blob " + old, b"100644 blob " + new)
+          if len(delta) != 36:
+              raise SystemExit("Reviewed product/test delta must have 36 paths")
+          def tree(commit):
+              rows = subprocess.check_output([b"git", b"ls-tree", b"-r", b"-z", b"--full-tree", commit])
+              return dict((path, meta) for meta, path in (row.split(b"\t", 1) for row in rows.split(b"\0") if row))
+          before, after = tree(base), tree(b"HEAD")
+          changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+          if changed != delta.keys() | {recipe} or recipe in before or not after[recipe].startswith(b"100644 blob "):
+              raise SystemExit("Unexpected tracked additions, deletions, modes or edits")
+          for path, (old, new) in delta.items():
+              if before.get(path) != old or after.get(path) != new:
+                  raise SystemExit("Reviewed pre/post blob mismatch: " + os.fsdecode(path))
+          payload = b"".join(meta + b"\t" + path + b"\0" for path, meta in before.items() if path not in exclusions)
+          if hashlib.sha256(payload).hexdigest() != os.environ["BASE_INPUTS"]:
+              raise SystemExit("Exact e9af parent source closure mismatch")
+          product = b"".join(meta + b"\t" + path + b"\0" for path, meta in after.items() if path != recipe)
+          if hashlib.sha256(product).hexdigest() != os.environ["PRODUCT_INPUTS"]:
+              raise SystemExit("Exact product tree closure mismatch")
+          print("VM2_MULTITAB_EXACT_TREE_OK 36 product-and-test paths plus one inert-on-other-refs workflow")
+          PY
+          while read -r expected path; do
+            [[ "$(git rev-parse "HEAD:$path")" == "$expected" ]]
+          done <<'WINDOWS_STOCK_INPUTS'
+          18bfae44e6957b99b8df2f5d703d1331f86efb16 packages/edge-protocol/src/browser-latency.ts
+          1ff0d2af1bf138e01e5d4086def38453ef458484 packages/edge-protocol/src/companion-update.ts
+          3cb515316c1baaaf15241dfdc92b9d56ae40b5d2 packages/edge-protocol/src/companion.ts
+          2b6960b5236207ffa33a5833f96d863c23988325 packages/edge-protocol/src/credential-handoff.ts
+          90c28f592b2b85f29dfef0e94abebe2b8380455d packages/edge-protocol/src/credential-service-auth.ts
+          d437015a2eed6a966dc2b5d61b795ca826460640 packages/edge-protocol/src/index.ts
+          6992e3192839f8d2905b46182c25d56fd994340e packages/edge-protocol/src/progress-events.ts
+          e98715a75b24e627b2c35a1f15d7192279a41e44 packages/edge-protocol/src/wake-events.ts
+          d2d2ca72b0017624cef530321ad4f5e469054b48 services/mcp-gateway/src/credentials/qualification-service-cli.ts
+          cb94897c7d9d3aee2fdeb1768b130bb47d2aaade services/mcp-gateway/src/credentials/qualification-service.ts
+          216f3890a07426203be1e8da74224c5445c26738 services/workspace-agent/src/credentials/credential-handoff.ts
+          d6d394293c1da2d8966fd646b5cbde5d447b03ea tooling/release/build-credential-qualification-runtime.mjs
+          5920d6c5a4c2d406c5e3401e954eb38280247e60 tooling/ci/install-windows-dependencies.sh
+          803b8c9d02104187a2e94b1748f3734dc4eb40a0 tsconfig.base.json
+          b3a7537474f6be1fc27fbac402e0c450d6210a9c package-lock.json
+          WINDOWS_STOCK_INPUTS
+          printf 'Reusing unchanged stock Windows evidence run=%s job=%s source=%s pin=%s\n' \
+            "$STOCK_RUN" "$STOCK_JOB" "$STOCK_SOURCE" "$STOCK_PIN"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Install locked dependencies (no lifecycle scripts)
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          [[ "$(node -p "require('esbuild').version")" == 0.28.1 ]]
+      - name: Generate and guard the catalog and offline rollout target
+        id: catalog
+        run: |
+          set -euo pipefail
+          npm run build --workspace @vs-code-gpt/shared
+          npm run build --workspace @mcp-access-stack/edge-protocol
+          npm run build --workspace @vs-code-gpt/local-agent
+          npm run build --workspace @mcp-access-stack/mcp-owner-auth
+          tmp="$RUNNER_TEMP/vm2-multitab-focused"
+          git show "$EXPECTED_BASE:$MANIFEST" > "$tmp/baseline-manifest.ts"
+          git show "$EXPECTED_BASE:$ROLLOUT" > "$tmp/baseline-rollout.json"
+          node --import tsx tooling/mcp/generate-edge-control-plane-manifest.ts
+          node --import tsx tooling/mcp/generate-edge-control-plane-manifest.ts --check
+          cat > "$tmp/derive-rollout.mjs" <<'DERIVER'
+          // Temporary offline CI recipe only; not part of the deployable product.
+          import assert from "node:assert/strict";
+          import { readFileSync, writeFileSync } from "node:fs";
+          const [baselineManifestPath, finalManifestPath, baselineRolloutPath, outputPath, configPath] = process.argv.slice(2);
+          assert.ok(baselineManifestPath && finalManifestPath && baselineRolloutPath && outputPath && configPath && process.argv.length === 7);
+          const previousRevision = "e06684aeebfd824d581ac112189e94dd8b856282b6226dbed27bc26a266ddbf0";
+          const previousToolCount = 149;
+          const added = ["browser_vm2_close", "browser_vm2_read"];
+          const sha = /^[a-f0-9]{64}$/u;
+          const marker = "// GENERATED FILE. DO NOT EDIT.\n";
+          function literal(source, name) {
+            const points = source.split("export const " + name + " = ");
+            assert.equal(points.length, 2, "Generated export must exist exactly once");
+            const value = points[1].split(/(?: as const)?;\n/u)[0];
+            return JSON.parse(value);
+          }
+          function catalog(file) {
+            const source = readFileSync(file, "utf8");
+            assert.ok(source.startsWith(marker) && !source.includes("\r"), "Not the untouched generated format");
+            const list = literal(source, "EDGE_MCP_TOOL_MANIFEST");
+            const meta = literal(source, "EDGE_MCP_CATALOG_METADATA");
+            const scope = literal(source, "EDGE_MCP_REQUIRED_SCOPE");
+            assert.ok(Array.isArray(list) && sha.test(meta.contractRevision) && meta.toolCount === list.length);
+            const tools = new Map(list.map(tool => [tool.name, tool]));
+            assert.equal(tools.size, meta.toolCount, "Duplicate tool");
+            assert.equal(scope, "workspaces:read", "MCP scope changed");
+            return { ...meta, tools };
+          }
+          function strictObject(schema, expectedProperties, expectedRequired) {
+            assert.equal(schema.type, "object");
+            assert.equal(schema.additionalProperties, false);
+            assert.deepEqual(Object.keys(schema.properties).sort(), [...expectedProperties].sort());
+            assert.deepEqual([...schema.required].sort(), [...expectedRequired].sort());
+          }
+          const oldCatalog = catalog(baselineManifestPath);
+          const finalCatalog = catalog(finalManifestPath);
+          assert.equal(oldCatalog.toolCount, previousToolCount);
+          assert.notEqual(finalCatalog.contractRevision, previousRevision);
+          assert.notEqual(finalCatalog.contractRevision, oldCatalog.contractRevision);
+          for (const [name, tool] of oldCatalog.tools) {
+            assert.deepEqual(finalCatalog.tools.get(name), tool, "Existing tool definition changed: " + name);
+          }
+          assert.deepEqual([...finalCatalog.tools.keys()].filter(name => !oldCatalog.tools.has(name)).sort(), added);
+          const close = finalCatalog.tools.get("browser_vm2_close");
+          strictObject(close.inputSchema, ["tabId", "closeOperationId"], ["tabId", "closeOperationId"]);
+          assert.ok(close.inputSchema.properties.tabId.pattern.includes("vm2-tab:"));
+          assert.equal(close.inputSchema.properties.closeOperationId.type, "string");
+          strictObject(close.outputSchema, ["tabId", "completed"], ["tabId", "completed"]);
+          assert.equal(close.outputSchema.properties.completed.const, true);
+          const read = finalCatalog.tools.get("browser_vm2_read").inputSchema;
+          strictObject(read, ["operation", "openOperationId", "captureId"], ["operation", "openOperationId"]);
+          assert.deepEqual([...read.properties.operation.enum].sort(), ["screenshot", "tabs"]);
+          assert.equal(read.anyOf.length, 2);
+          for (const branch of read.anyOf) {
+            const names = branch.properties.operation.const === "tabs" ? ["operation", "openOperationId"] : ["operation", "openOperationId", "captureId"];
+            strictObject(branch, names, names);
+          }
+          const readOutput = finalCatalog.tools.get("browser_vm2_read").outputSchema;
+          strictObject(readOutput, ["operation", "tabRefs", "tabId", "mimeType", "sizeBytes"], ["operation"]);
+          assert.deepEqual([...readOutput.properties.operation.enum].sort(), ["screenshot", "tabs"]);
+          assert.equal(readOutput.anyOf.length, 2);
+          const tabs = readOutput.anyOf.find(branch => branch.properties.operation.const === "tabs");
+          const screenshot = readOutput.anyOf.find(branch => branch.properties.operation.const === "screenshot");
+          assert.ok(tabs && screenshot);
+          strictObject(tabs, ["operation", "tabRefs"], ["operation", "tabRefs"]);
+          strictObject(screenshot, ["operation", "tabId", "mimeType", "sizeBytes"], ["operation", "tabId", "mimeType", "sizeBytes"]);
+          const expectedRoster = readOutput.properties.tabRefs;
+          assert.deepEqual(tabs.properties.tabRefs, expectedRoster);
+          assert.equal(expectedRoster.type, "array");
+          assert.equal(expectedRoster.minItems, 1);
+          assert.equal(expectedRoster.maxItems, 2);
+          assert.equal(expectedRoster.uniqueItems, true);
+          assert.equal(expectedRoster.items.type, "string");
+          assert.equal(expectedRoster.items.pattern, close.inputSchema.properties.tabId.pattern, "Roster must expose only the exact opaque close aliases");
+          assert.equal(screenshot.properties.tabId.pattern, expectedRoster.items.pattern);
+          assert.equal(screenshot.properties.mimeType.const, "image/jpeg");
+          assert.equal(finalCatalog.toolCount, previousToolCount + 2);
+          const rollout = JSON.parse(readFileSync(baselineRolloutPath, "utf8"));
+          assert.deepEqual(Object.keys(rollout).sort(), ["mode", "origin", "previousRevision", "previousToolCount", "requiredTools", "targetRevision", "targetToolCount", "worker"]);
+          assert.equal(rollout.worker, "mcp-access-stack");
+          assert.equal(rollout.mode, "catalog");
+          assert.equal(rollout.previousRevision, previousRevision);
+          assert.equal(rollout.previousToolCount, previousToolCount);
+          assert.equal(rollout.targetRevision, oldCatalog.contractRevision);
+          assert.equal(rollout.targetToolCount, oldCatalog.toolCount);
+          assert.equal(new Set(rollout.requiredTools).size, rollout.requiredTools.length);
+          assert.ok(rollout.requiredTools.every(name => oldCatalog.tools.has(name)));
+          const candidate = {
+            ...rollout,
+            targetRevision: finalCatalog.contractRevision,
+            targetToolCount: finalCatalog.toolCount,
+            requiredTools: [...rollout.requiredTools, ...added],
+            // Staging still requires independent GET proof of the live previous set.
+            plannedRequestSignalOptIn: { compatibilityDate: "2026-08-17", previousFlags: [],
+              addedFlag: "enable_request_signal", previousRevision,
+              targetRevision: finalCatalog.contractRevision },
+          };
+          const edgeConfig = JSON.parse(readFileSync(configPath, "utf8"));
+          assert.equal(edgeConfig.name, rollout.worker);
+          assert.equal(edgeConfig.compatibility_date, candidate.plannedRequestSignalOptIn.compatibilityDate);
+          assert.deepEqual(edgeConfig.compatibility_flags, ["enable_request_signal"]);
+          assert.deepEqual(candidate.plannedRequestSignalOptIn.previousFlags, []);
+          assert.equal(candidate.plannedRequestSignalOptIn.previousRevision, previousRevision);
+          assert.equal(candidate.plannedRequestSignalOptIn.targetRevision, finalCatalog.contractRevision);
+          writeFileSync(outputPath, JSON.stringify(candidate, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+          console.log(JSON.stringify({ previousRevision, previousToolCount, targetRevision: candidate.targetRevision,
+            targetToolCount: candidate.targetToolCount, added }));
+          DERIVER
+          printf '%s  %s\n' "$DERIVER_SHA256" "$tmp/derive-rollout.mjs" | sha256sum -c -
+          node "$tmp/derive-rollout.mjs" "$tmp/baseline-manifest.ts" "$MANIFEST" \
+            "$tmp/baseline-rollout.json" "$tmp/edge-catalog-rollout.json" "$EDGE_CONFIG"
+          test -f "$ROLLOUT" && test ! -L "$ROLLOUT"
+          cp -- "$tmp/edge-catalog-rollout.json" "$ROLLOUT"
+          node --import tsx --input-type=module <<'ROSTER'
+          import assert from "node:assert/strict";
+          import { browserVm2ReadOutputSchema, browserVm2TabRef } from "./packages/mcp-core/src/browser-only-mcp-read-contract.ts";
+          import { browserVm2CloseInputSchema } from "./packages/mcp-core/src/browser-only-mcp-close-contract.ts";
+          const rawA = "10000000-0000-4000-8000-000000000000";
+          const alias = id => browserVm2TabRef(id + "0000000-0000-4000-8000-000000000000");
+          const [a, b, c] = ["1", "2", "3"].map(alias);
+          const read = tabRefs => browserVm2ReadOutputSchema.safeParse({operation: "tabs", tabRefs}).success;
+          for (const refs of [[a], [a, b]]) assert.equal(read(refs), true);
+          for (const refs of [[], [a, b, c], [a, a], [rawA]]) assert.equal(read(refs), false);
+          assert.equal(browserVm2CloseInputSchema.safeParse({tabId: b, closeOperationId: rawA}).success, true);
+          assert.equal(browserVm2ReadOutputSchema.safeParse({
+            operation: "screenshot", tabId: a, mimeType: "image/jpeg", sizeBytes: 4,
+          }).success, true);
+          assert.equal(browserVm2ReadOutputSchema.safeParse({
+            operation: "screenshot", tabId: a, mimeType: "image/jpeg", sizeBytes: 4, tabRefs: [a],
+          }).success, false);
+          ROSTER
+      - name: Typecheck Worker, Gateway and generated Edge consumer
+        id: types
+        run: |
+          set -euo pipefail
+          npm run build --workspace @vs-code-gpt/browser-worker
+          npm run build --workspace @vs-code-gpt/remote-mcp-gateway
+          ./node_modules/.bin/tsc --noEmit -p services/mcp-edge-gateway/tsconfig.json
+      - name: Run focused VM2 ownership, IPC, DNR, and Viewer/desktop tests
+        id: focused
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/vm2-multitab-focused"
+          runner=tooling/testing/run-jest.mjs
+          node "$runner" --config services/browser-worker/jest.config.ts --runInBand --selectProjects browser-worker-unit \
+            --json --outputFile="$tmp/worker.json" --runTestsByPath \
+            services/browser-worker/test/unit/vm2-native-tab-rules.test.ts \
+            services/browser-worker/test/unit/vm2-native-member-integration.test.ts
+          node "$runner" --config services/mcp-gateway/jest.config.ts --runInBand --selectProjects mcp-gateway-unit \
+            --json --outputFile="$tmp/gateway.json" --runTestsByPath \
+            services/mcp-gateway/test/unit/browser-only-member-lifecycle.test.ts
+          node "$runner" --config services/mcp-edge-gateway/jest.config.ts --runInBand \
+            --json --outputFile="$tmp/edge.json" --runTestsByPath \
+            services/mcp-edge-gateway/test/browser-only-member-ledger.test.ts \
+            services/mcp-edge-gateway/test/browser-only-close-authority.test.ts \
+            services/mcp-edge-gateway/test/browser-only-desktop-composition.test.ts \
+            services/mcp-edge-gateway/test/browser-only-desktop-control.test.ts \
+            services/mcp-edge-gateway/test/control-plane.test.ts \
+            services/mcp-edge-gateway/test/manifest-parity.test.ts
+          node --input-type=module - "$tmp" <<'REPORT'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          import { basename, join } from "node:path";
+          const expected = {
+            worker: ["vm2-native-tab-rules.test.ts", "vm2-native-member-integration.test.ts"],
+            gateway: ["browser-only-member-lifecycle.test.ts"],
+            edge: ["browser-only-member-ledger.test.ts", "browser-only-close-authority.test.ts",
+              "browser-only-desktop-composition.test.ts", "browser-only-desktop-control.test.ts",
+              "control-plane.test.ts", "manifest-parity.test.ts"],
+          };
+          for (const [group, files] of Object.entries(expected)) {
+            const out = JSON.parse(readFileSync(join(process.argv[2], group + ".json"), "utf8"));
+            assert.equal(out.success, true);
+            assert.equal(out.numTotalTestSuites, files.length);
+            assert.equal(out.numPassedTestSuites, files.length);
+            assert.equal(out.numFailedTests + out.numPendingTests + out.numTodoTests, 0);
+            assert.deepEqual(out.testResults.map(suite => basename(suite.name)).sort(), [...files].sort());
+            assert.ok(out.testResults.every(suite => suite.assertionResults.length > 0 &&
+              suite.assertionResults.every(test => test.status === "passed")));
+            console.log(group + ": " + out.numPassedTests + " focused assertions passed");
+          }
+          REPORT
+      - name: Seal offline evidence only (not approval, promotion or TCP proof)
+        if: ${{ success() && steps.catalog.outcome == 'success' && steps.types.outcome == 'success' && steps.focused.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          expected="$(printf ' M %s\n M %s\n' "$MANIFEST" "$ROLLOUT")"
+          [[ "$(git status --porcelain=v1 --untracked-files=all)" == "$expected" ]]
+          out="$RUNNER_TEMP/vm2-multitab-evidence"
+          mkdir -m 0700 -- "$out"
+          install -m 0644 -- "$MANIFEST" "$out/mcp-tool-manifest.ts"
+          install -m 0644 -- "$ROLLOUT" "$out/edge-catalog-rollout.json"
+          mblob="$(git hash-object "$MANIFEST")"; rblob="$(git hash-object "$ROLLOUT")"
+          (
+            cd "$out"
+            printf 'status=focused_offline_only\ntcp_gate=not_run_separate_gate_required\nproduction_eligible=false\ncompat_previous_live_get_required=true\nbase_sha=%s\nsource_sha=%s\nsource_tree=%s\nproduct_inputs_sha256=%s\ndelta_sha256=%s\nderiver_sha256=%s\nlock_sha256=%s\nnode=%s\nstock_evidence=%s/%s\nmanifest_blob=%s\nrollout_blob=%s\nrun_id=%s\nrun_attempt=%s\n' \
+              "$EXPECTED_BASE" "$GITHUB_SHA" "$(git -C "$GITHUB_WORKSPACE" rev-parse 'HEAD^{tree}')" \
+              "$PRODUCT_INPUTS" "$DELTA_SHA256" "$DERIVER_SHA256" "$LOCK_SHA256" "$(node --version)" "$STOCK_RUN" "$STOCK_JOB" \
+              "$mblob" "$rblob" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            sha256sum mcp-tool-manifest.ts edge-catalog-rollout.json
+          ) > "$out/evidence.txt"
+      - if: ${{ success() && steps.catalog.outcome == 'success' && steps.types.outcome == 'success' && steps.focused.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vm2-focused-offline-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/vm2-multitab-evidence/mcp-tool-manifest.ts
+            ${{ runner.temp }}/vm2-multitab-evidence/edge-catalog-rollout.json
+            ${{ runner.temp }}/vm2-multitab-evidence/evidence.txt
+          if-no-files-found: error
+          retention-days: 1
