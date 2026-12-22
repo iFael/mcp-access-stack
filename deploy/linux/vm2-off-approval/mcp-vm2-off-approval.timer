@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll GitHub for pending VM2 OFF approval
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=mcp-vm2-off-approval.service
+
+[Install]
+WantedBy=timers.target

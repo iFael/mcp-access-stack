@@ -135,7 +135,7 @@ jobs:
       vars.MCP_VM2_OFF_REPOSITORY_ID != '' &&
       vars.MCP_VM2_OFF_ENVIRONMENT_ID != '' &&
       vars.MCP_VM2_OFF_BRANCH_POLICY_ID != '' &&
-      vars.MCP_VM2_OFF_REVIEWER_ID != '' &&
+      vars.MCP_VM2_OFF_APP_RULE_ID != '' &&
       github.repository == 'iFael/mcp-access-stack' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
     needs: [preflight, bundle]
@@ -148,13 +148,13 @@ jobs:
       repository_id: ${{ vars.MCP_VM2_OFF_REPOSITORY_ID }}
       environment_id: ${{ vars.MCP_VM2_OFF_ENVIRONMENT_ID }}
       branch_policy_id: ${{ vars.MCP_VM2_OFF_BRANCH_POLICY_ID }}
-      reviewer_id: ${{ vars.MCP_VM2_OFF_REVIEWER_ID }}
+      app_rule_id: ${{ vars.MCP_VM2_OFF_APP_RULE_ID }}
       environment_name: ${{ steps.authorize_reference.outputs.name }}
     env:
       EXPECTED_REPOSITORY_ID: ${{ vars.MCP_VM2_OFF_REPOSITORY_ID }}
       EXPECTED_ENVIRONMENT_ID: ${{ vars.MCP_VM2_OFF_ENVIRONMENT_ID }}
       EXPECTED_BRANCH_POLICY_ID: ${{ vars.MCP_VM2_OFF_BRANCH_POLICY_ID }}
-      EXPECTED_REVIEWER_ID: ${{ vars.MCP_VM2_OFF_REVIEWER_ID }}
+      EXPECTED_APP_RULE_ID: ${{ vars.MCP_VM2_OFF_APP_RULE_ID }}
     steps:
       - &require_lane
         name: Require the exact protected source and explicitly provisioned environment
@@ -168,9 +168,8 @@ jobs:
           [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/vm2-browser-only-off.yml@refs/heads/main" ]]
           [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
-          for id in "$EXPECTED_REPOSITORY_ID" "$EXPECTED_ENVIRONMENT_ID" "$EXPECTED_BRANCH_POLICY_ID" "$EXPECTED_REVIEWER_ID"; do
-            [[ "$id" =~ ^[1-9][0-9]{0,14}$ ]]
-          done
+          [[ "$EXPECTED_REPOSITORY_ID" == 1379020190 && "$EXPECTED_ENVIRONMENT_ID" == 31528178706 ]]
+          [[ "$EXPECTED_BRANCH_POLICY_ID" == 71884104 && "$EXPECTED_APP_RULE_ID" =~ ^[1-9][0-9]{0,14}$ ]]
           [[ "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPOSITORY_ID" ]]
           api() { gh api --hostname github.com -H 'X-GitHub-Api-Version: 2026-03-10' "$1"; }
           api "repos/$GITHUB_REPOSITORY" | jq -e --arg id "$EXPECTED_REPOSITORY_ID" \
@@ -180,13 +179,17 @@ jobs:
           environment="repos/$GITHUB_REPOSITORY/environments/vm2-off-attestation"
           # A missing environment (404) stops here, before a job references it.
           # A same-name environment created without protection cannot satisfy these pins.
-          api "$environment" | jq -e --arg env "$EXPECTED_ENVIRONMENT_ID" --arg reviewer "$EXPECTED_REVIEWER_ID" '
-            .name == "vm2-off-attestation" and (.id|tostring) == $env and
+          api "$environment" | jq -e --arg env "$EXPECTED_ENVIRONMENT_ID" '
+            .name == "vm2-off-attestation" and (.id|tostring) == $env and .can_admins_bypass == false and
             .deployment_branch_policy.custom_branch_policies == true and
             .deployment_branch_policy.protected_branches == false and
-            ([.protection_rules[] | select(.type == "required_reviewers")] |
-             length == 1 and (.[0].reviewers |
-               length == 1 and .[0].type == "User" and (.[0].reviewer.id|tostring) == $reviewer))
+            (.protection_rules | type == "array" and all(.[]; .type != "required_reviewers"))
+          ' >/dev/null
+          api "$environment/deployment_protection_rules" | jq -e --arg rule "$EXPECTED_APP_RULE_ID" '
+            .total_count == 1 and (.custom_deployment_protection_rules | length) == 1 and
+            (.custom_deployment_protection_rules[0] |
+             (.id | tostring) == $rule and .enabled == true and
+             .app.id == 6316999 and .app.slug == "mcp-vm2-release-authority")
           ' >/dev/null
           # GitHub's documented list may omit type. The independently pinned
           # rule is provisioned as a branch; an explicit tag is never accepted.
@@ -202,8 +205,8 @@ jobs:
 
   attest:
     needs: [preflight, bundle, authorize_attestation]
-    # The owner configures selected main, required reviewer, and admin
-    # bypass OFF. The actual per-run approval must also be observed below.
+    # The owner configures selected main, the pinned GitHub App rule, and
+    # admin bypass OFF. The actual per-run approval is checked before signing.
     if: needs.authorize_attestation.outputs.environment_name == 'vm2-off-attestation'
     environment:
       name: ${{ needs.authorize_attestation.outputs.environment_name }}
@@ -218,41 +221,29 @@ jobs:
       EXPECTED_REPOSITORY_ID: ${{ needs.authorize_attestation.outputs.repository_id }}
       EXPECTED_ENVIRONMENT_ID: ${{ needs.authorize_attestation.outputs.environment_id }}
       EXPECTED_BRANCH_POLICY_ID: ${{ needs.authorize_attestation.outputs.branch_policy_id }}
-      EXPECTED_REVIEWER_ID: ${{ needs.authorize_attestation.outputs.reviewer_id }}
+      EXPECTED_APP_RULE_ID: ${{ needs.authorize_attestation.outputs.app_rule_id }}
     steps:
       - *require_lane
-      - name: Read back the exact CI and actual owner approval for this run
-        id: owner_approval
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CI_RUN_ID: ${{ needs.preflight.outputs.ci_run_id }}
-        run: |
-          set -euo pipefail
-          [[ "$CI_RUN_ID" =~ ^[1-9][0-9]{0,14}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,14}$ ]]
-          api() { gh api --hostname github.com -H 'X-GitHub-Api-Version: 2026-03-10' "$1"; }
-          workflow="$(api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" |
-            jq -er 'select(.path == ".github/workflows/ci.yml" and .state == "active") | .id')"
-          api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID" | jq -e \
-            --arg id "$EXPECTED_REPOSITORY_ID" --arg sha "$GITHUB_SHA" --arg wf "$workflow" --arg run "$CI_RUN_ID" '
-              (.id|tostring) == $run and (.workflow_id|tostring) == $wf and
-              .head_branch == "main" and .head_sha == $sha and .event == "push" and
-              .status == "completed" and .conclusion == "success" and
-              (.repository.id|tostring) == $id and (.head_repository.id|tostring) == $id
-            ' >/dev/null
-          api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" | jq -e \
-            --arg env "$EXPECTED_ENVIRONMENT_ID" --arg reviewer "$EXPECTED_REVIEWER_ID" '
-              [.[] | select(any(.environments[]; (.id|tostring) == $env and .name == "vm2-off-attestation"))] |
-              length == 1 and .[0].state == "approved" and (.[0].user.id|tostring) == $reviewer
-            ' >/dev/null
-      - name: Require exactly the producer artifact ID
+      - name: Pin the producer artifact ID and its immutable GitHub ZIP digest
         id: artifact_id_check
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           ARTIFACT_ID: ${{ needs.bundle.outputs.artifact_id }}
         run: |
           set -euo pipefail
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]{0,14}$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]{0,14}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,14}$ ]]
+          digest="$(gh api --hostname github.com -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" | jq -er \
+            --arg artifact "$ARTIFACT_ID" --arg run "$GITHUB_RUN_ID" --arg repo "$EXPECTED_REPOSITORY_ID" --arg sha "$GITHUB_SHA" '
+              select((.id|tostring) == $artifact and .name == ("mcp-vm2-browser-only-off-unsigned-" + $sha) and
+                .expired == false and (.size_in_bytes | type == "number" and . > 0) and
+                (.workflow_run | (.id|tostring) == $run and (.repository_id|tostring) == $repo and
+                 (.head_repository_id|tostring) == $repo and .head_branch == "main" and .head_sha == $sha)) |
+              .digest | select(type == "string")
+            ')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'zip_sha=%s\n' "${digest#sha256:}" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           artifact-ids: ${{ needs.bundle.outputs.artifact_id }}
@@ -260,8 +251,6 @@ jobs:
       - name: Check exact project manifest and archive bytes without unarchiving or executing
         id: artifact_check
         shell: bash
-        env:
-          VM2_CI_BINDING_ENABLED: ${{ vars.MCP_VM2_CI_BINDING_ENABLED }}
         run: |
           set -euo pipefail
           node --input-type=module <<'NODE'
@@ -293,13 +282,65 @@ jobs:
           };
           const manifestBytes = await readFile(manifest);
           assert.ok(Buffer.from(JSON.stringify(expected) + "\n").equals(manifestBytes), "Unexpected manifest/bytes.");
-          if (process.env.VM2_CI_BINDING_ENABLED === "true") {
-            const manifestSha = createHash("sha256").update(manifestBytes).digest("hex");
-            await appendFile(process.env.GITHUB_OUTPUT,
-              "manifest_sha=" + manifestSha + "\narchive_sha=" + expected.archiveSha256 +
-              "\narchive_bytes=" + expected.archiveLength + "\n");
-          }
+          const manifestSha = createHash("sha256").update(manifestBytes).digest("hex");
+          await appendFile(process.env.GITHUB_OUTPUT,
+            "manifest_sha=" + manifestSha + "\narchive_sha=" + expected.archiveSha256 +
+            "\narchive_bytes=" + expected.archiveLength + "\n");
           NODE
+      - name: Require the exact successful canonical CI attempt
+        id: exact_ci
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ needs.preflight.outputs.ci_run_id }}
+          CI_RUN_ATTEMPT: ${{ needs.preflight.outputs.ci_run_attempt }}
+        run: &require_exact_ci |
+          set -euo pipefail
+          [[ "$CI_RUN_ID" =~ ^[1-9][0-9]{0,14}$ && "$CI_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,14}$ ]]
+          [[ "$EXPECTED_REPOSITORY_ID" == 1379020190 && "$CI_RUN_ID" != "$GITHUB_RUN_ID" ]]
+          api() { gh api --hostname github.com -H 'X-GitHub-Api-Version: 2026-03-10' "$1"; }
+          path="repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID"
+          for endpoint in "$path/attempts/$CI_RUN_ATTEMPT" "$path"; do
+            api "$endpoint" | jq -e --arg id "$EXPECTED_REPOSITORY_ID" --arg sha "$GITHUB_SHA" \
+              --arg run "$CI_RUN_ID" --arg attempt "$CI_RUN_ATTEMPT" '
+                (.id|tostring)==$run and (.run_attempt|tostring)==$attempt and .workflow_id==363022257 and
+                (.repository.id|tostring)==$id and (.head_repository.id|tostring)==$id and
+                .head_sha==$sha and .head_branch=="main" and .event=="push" and
+                .status=="completed" and .conclusion=="success"
+              ' >/dev/null
+          done
+      - name: Require the App's approval for these exact bytes and attempts
+        id: app_approval
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ needs.preflight.outputs.ci_run_id }}
+          CI_RUN_ATTEMPT: ${{ needs.preflight.outputs.ci_run_attempt }}
+          ARTIFACT_ID: ${{ needs.bundle.outputs.artifact_id }}
+          ZIP_SHA: ${{ steps.artifact_id_check.outputs.zip_sha }}
+          MANIFEST_SHA: ${{ steps.artifact_check.outputs.manifest_sha }}
+          ARCHIVE_SHA: ${{ steps.artifact_check.outputs.archive_sha }}
+          ARCHIVE_BYTES: ${{ steps.artifact_check.outputs.archive_bytes }}
+        run: |
+          set -euo pipefail
+          for id in "$GITHUB_RUN_ID" "$CI_RUN_ID" "$CI_RUN_ATTEMPT" "$ARTIFACT_ID" \
+            "$EXPECTED_ENVIRONMENT_ID" "$EXPECTED_APP_RULE_ID" "$ARCHIVE_BYTES"; do
+            [[ "$id" =~ ^[1-9][0-9]{0,14}$ ]]
+          done
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$ZIP_SHA" =~ ^[a-f0-9]{64}$ && "$MANIFEST_SHA" =~ ^[a-f0-9]{64}$ && "$ARCHIVE_SHA" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$ARCHIVE_BYTES" -le 134217728 ]]
+          expected="mcp-vm2-off-approval:v1:run-$GITHUB_RUN_ID:attempt-$GITHUB_RUN_ATTEMPT:sha-$GITHUB_SHA:env-$EXPECTED_ENVIRONMENT_ID:rule-$EXPECTED_APP_RULE_ID:ci-$CI_RUN_ID:ciattempt-$CI_RUN_ATTEMPT:artifact-$ARTIFACT_ID:zip-$ZIP_SHA:manifest-$MANIFEST_SHA:tar-$ARCHIVE_SHA:tarbytes-$ARCHIVE_BYTES"
+          gh api --hostname github.com -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" | jq -e \
+            --arg env "$EXPECTED_ENVIRONMENT_ID" --arg expected "$expected" '
+              [.[] | select(any(.environments[]; (.id|tostring) == $env or .name == "vm2-off-attestation"))] |
+              length == 1 and (.[0] |
+                .state == "approved" and .comment == $expected and
+                .user.id == 371587207 and .user.type == "Bot" and .user.login == "mcp-vm2-release-authority[bot]" and
+                (.environments | length == 1 and
+                 (.[0].id|tostring) == $env and .[0].name == "vm2-off-attestation"))
+            ' >/dev/null
       - name: Prepare the optional CI binding for the verified manifest
         if: ${{ vars.MCP_VM2_CI_BINDING_ENABLED == 'true' }}
         id: binding_predicate
@@ -360,21 +401,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CI_RUN_ID: ${{ needs.preflight.outputs.ci_run_id }}
           CI_RUN_ATTEMPT: ${{ needs.preflight.outputs.ci_run_attempt }}
-        run: |
-          set -euo pipefail
-          [[ "$CI_RUN_ID" =~ ^[1-9][0-9]{0,14}$ && "$CI_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,14}$ ]]
-          [[ "$EXPECTED_REPOSITORY_ID" == 1379020190 ]]
-          api() { gh api --hostname github.com -H 'X-GitHub-Api-Version: 2026-03-10' "$1"; }
-          path="repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID"
-          for endpoint in "$path/attempts/$CI_RUN_ATTEMPT" "$path"; do
-            api "$endpoint" | jq -e --arg id "$EXPECTED_REPOSITORY_ID" --arg sha "$GITHUB_SHA" \
-              --arg run "$CI_RUN_ID" --arg attempt "$CI_RUN_ATTEMPT" '
-                (.id|tostring)==$run and (.run_attempt|tostring)==$attempt and .workflow_id==363022257 and
-                (.repository.id|tostring)==$id and (.head_repository.id|tostring)==$id and
-                .head_sha==$sha and .head_branch=="main" and .event=="push" and
-                .status=="completed" and .conclusion=="success"
-              ' >/dev/null
-          done
+        run: *require_exact_ci
       - name: Attest the optional exact CI binding
         if: ${{ vars.MCP_VM2_CI_BINDING_ENABLED == 'true' }}
         id: ci_binding_signature
