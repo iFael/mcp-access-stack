@@ -10,8 +10,26 @@ permissions: {}
 jobs:
   observe:
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 2
+    permissions:
+      actions: read
     environment: vm2-authority-report-only
     steps:
-      - name: Stop if the report-only gate did not hold the job
-        run: exit 1
+      - name: Read actual App approval without granting signing authority
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SERVER_URL" == https://github.com ]]
+          [[ "$GITHUB_REPOSITORY" == iFael/mcp-access-stack && "$GITHUB_REPOSITORY_ID" == 1379020190 ]]
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/validation/vm2-authority-report-only && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]{0,14}$ && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/vm2-authority-report-only.yml@refs/heads/validation/vm2-authority-report-only" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          comment="mcp-vm2-approval-probe:v1:run-${GITHUB_RUN_ID}:attempt-1:sha-${GITHUB_SHA}"
+          gh api --hostname github.com -H 'X-GitHub-Api-Version: 2026-03-10' "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -ce --arg comment "$comment" '
+              [.[] | select(any(.environments[]?; .id == 31637433709 and .name == "vm2-authority-report-only"))] |
+              select(length == 1 and .[0].state == "approved" and .[0].comment == $comment) |
+              .[0] | select((.user.id | type) == "number" and .user.id > 0 and (.user.id | floor) == .user.id and (.user.type == "Bot" or .user.type == "User") and (.user.login | test("^[A-Za-z0-9-]{1,100}(\\[bot\\])?$"))) | {state, user_id:.user.id, user_type:.user.type, user_login:.user.login, comment_match:true}
+            '
