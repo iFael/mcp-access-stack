@@ -11,12 +11,22 @@ import { browserOnlyViewerPath } from "./browser-only-viewer-sessions.js";
 import { hasFormFields, readSlotForm, type AdminStorage, type DeviceAdminDashboard } from "./device-admin-dashboard.js";
 
 type Store = AdminStorage & { transaction<T>(work: (tx: AdminStorage) => Promise<T>): Promise<T> };
+type LegacyTarget = NonNullable<Awaited<ReturnType<BrowserOnlyConnectorLane["readBrowserOnlyDesktopTarget"]>>>;
+type DesktopLane = Pick<BrowserOnlyConnectorLane, "runAuthorityMutation" |
+  "sendAuthorizedBrowserOnlyDesktopInput" | "commitBrowserOnlyViewerSelectionAfterDesktopProof"> & Readonly<{
+    readBrowserOnlyDesktopTarget(tx: Pick<AccountStorage, "get">, scope?: BrowserOnlyDesktopScope):
+      Promise<(LegacyTarget & Readonly<{ nativeProvider?: true }>) | null>;
+    /** Native peer must ACK that the exact member has the exclusive whole
+     * control fence, before any input is relayed. Not a Viewer grant. */
+    beginAuthorizedNativeDesktopControl?(scope: DesktopControlSnapshot, desktopId: string,
+      signal: AbortSignal, expiresAtMs: number): Promise<boolean> | null;
+    retireAuthorizedNativeDesktopControl?(desktopId: string): void;
+  }>;
 type Ports = Readonly<{
   origin: string;
   enabled(): boolean;
   store: Store;
-  lane: Pick<BrowserOnlyConnectorLane, "readBrowserOnlyDesktopTarget" | "runAuthorityMutation" |
-    "sendAuthorizedBrowserOnlyDesktopInput" | "commitBrowserOnlyViewerSelectionAfterDesktopProof">;
+  lane: DesktopLane;
   setup: Pick<DeviceAdminDashboard, "readBrowserOnlyConnectionOwner" | "beginBrowserOnlyConnectionSession">;
   readProtectedSetupSlot(): Parameters<DeviceAdminDashboard["readBrowserOnlyConnectionOwner"]>[2] | null;
   readWatchEligibility(tx: Pick<AccountStorage, "get">, request: Request, scope: BrowserOnlyDesktopScope): Promise<boolean>;
@@ -26,7 +36,10 @@ type Ports = Readonly<{
  * deployment opt-in and the existing authenticated setup and watch surfaces.
  * It never accepts a general input target, route, bind key or auth fallback. */
 export function createBrowserOnlyDesktopComposition(ports: Ports) {
-  const sockets = new WeakMap<object, Readonly<{ scope: BrowserOnlyDesktopScope; request: Request }>>();
+  type Control = Parameters<BrowserOnlyDesktopRoutePorts["register"]>[3];
+  const sockets = new WeakMap<object, Readonly<{ scope: BrowserOnlyDesktopScope; request: Request; control: Control }>>();
+  // Separate from the watch cookie and per-input abort: exact PoP connection.
+  const nativeControls = new WeakMap<object, Readonly<{ desktopId: string; end: AbortController }>>();
   const { origin, store, lane } = ports;
   const enabled = () => ports.enabled() === true;
   const setupSlot = () => {
@@ -43,6 +56,7 @@ export function createBrowserOnlyDesktopComposition(ports: Ports) {
       registrationId: receipt.registrationId, runtimeId: receipt.runtimeId, slotRevision: receipt.slotRevision,
       serverKeyFingerprint: target.keyFingerprint, sitePolicyRevision: receipt.policyRevision,
       expiresAtMs: target.authorityExpiresAtMs,
+      ...(target.nativeProvider === true ? { nativeProvider: true as const } : {}),
     });
     return { anchor, receipt, slot };
   };
@@ -65,6 +79,25 @@ export function createBrowserOnlyDesktopComposition(ports: Ports) {
     ...createBrowserOnlyDesktopOwnerPorts(ports.setup, tx => binding(tx), setupSlot),
     readCurrentControlScope: readControlScope,
     selectViewerAfterProof: scope => lane.commitBrowserOnlyViewerSelectionAfterDesktopProof(scope),
+    openNativeControl(socket, scope, expiresAtMs) {
+      const selected = sockets.get(socket);
+      if (scope.nativeProvider !== true || !selected || selected.control.lifetime.aborted || nativeControls.has(socket) ||
+          !enabled() || !lane.beginAuthorizedNativeDesktopControl || !lane.retireAuthorizedNativeDesktopControl) return null;
+      const end = new AbortController();
+      const control = Object.freeze({ desktopId: selected.control.desktopId, end });
+      nativeControls.set(socket, control);
+      const signal = AbortSignal.any([selected.control.lifetime, end.signal]);
+      const ack = lane.beginAuthorizedNativeDesktopControl(scope, control.desktopId, signal, expiresAtMs);
+      return ack && ack.then(ok => ok === true && !signal.aborted && nativeControls.get(socket) === control);
+    },
+    retireNativeControl(socket, reason) {
+      const control = nativeControls.get(socket);
+      if (!control) return;
+      nativeControls.delete(socket);
+      control.end.abort();
+      try { lane.retireAuthorizedNativeDesktopControl?.(control.desktopId); }
+      finally { sockets.get(socket)?.control.retire(reason); }
+    },
     async readInputAdmission(tx, snapshot, socket) {
       // Additional exact-slot/site/tab/owner re-read, not inferred from a
       // watch page or phase. The receiving trusted Child must independently
@@ -76,7 +109,7 @@ export function createBrowserOnlyDesktopComposition(ports: Ports) {
   const route: BrowserOnlyDesktopRoutePorts = {
     enabled, origin, authority,
     canWatch: (request, scope) => store.transaction(tx => ports.readWatchEligibility(tx, request, scope)),
-    register(socket, scope, request) {
+    register(socket, scope, request, control) {
       if (sockets.has(socket) || !enabled()) return null;
       // Retain only the original authenticated watch selection for repeated
       // transaction checks. The HTTP upgrade request's signal is not a grant;
@@ -87,7 +120,7 @@ export function createBrowserOnlyDesktopComposition(ports: Ports) {
         if (value !== null) retained.set(field, value);
       }
       const selected = Object.freeze({
-        scope: Object.freeze({ ...scope }),
+        scope: Object.freeze({ ...scope }), control,
         request: new Request(origin + browserOnlyViewerPath(scope) + "/desktop", { headers: retained }),
       });
       sockets.set(socket, selected);

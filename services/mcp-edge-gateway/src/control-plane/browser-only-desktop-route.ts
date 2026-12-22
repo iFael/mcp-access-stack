@@ -5,6 +5,7 @@ import {
 import type { BrowserOnlyDesktopControl, DesktopControlSnapshot } from "./browser-only-desktop-control.js";
 import { browserOnlyViewerPath } from "./browser-only-viewer-sessions.js";
 import { browserVm2TabRef, isBrowserVm2TabRef } from "../../../../packages/mcp-core/src/browser-only-mcp-read-contract.js";
+import { isBrowserOnlyViewerTaskId } from "../../../../packages/mcp-core/src/browser-only-inherited-authority.js";
 
 const ticketBrand: unique symbol = Symbol();
 export type BrowserOnlyDesktopDispatchTicket = Readonly<{ [ticketBrand]: true }>;
@@ -53,7 +54,7 @@ export function readBrowserOnlyDesktopSocketScope(request: Request, origin: stri
     if (!runtimeId || !browserEpoch || !taskId || !tabId ||
         !runtimeId.startsWith("rt_") ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(runtimeId.slice(3)) ||
-        !UUID.test(browserEpoch) || !taskId.startsWith("task-") || !UUID.test(taskId.slice(5)) ||
+        !UUID.test(browserEpoch) || !isBrowserOnlyViewerTaskId(taskId) ||
         (!UUID.test(tabId) && !isBrowserVm2TabRef(tabId))) return null;
     const scope = Object.freeze({ runtimeId, browserEpoch, taskId, tabId });
     return url.pathname === browserOnlyViewerPath(scope) + "/desktop" ? scope : null;
@@ -74,7 +75,9 @@ export type BrowserOnlyDesktopRoutePorts = Readonly<{
   canWatch(request: Request, scope: BrowserOnlyDesktopScope): Promise<boolean>;
   // The trusted server puts this accepted local socket in its exact B
   // receipt resolver. Nothing here makes a user-supplied scope authoritative.
-  register(socket: object, scope: BrowserOnlyDesktopScope, request: Request): (() => void) | null;
+  register(socket: object, scope: BrowserOnlyDesktopScope, request: Request, control: Readonly<{
+    desktopId: string; lifetime: AbortSignal; retire(reason: "expired" | "retired"): void;
+  }>): (() => void) | null;
   authority: Pick<BrowserOnlyDesktopControl, "beginPairing" | "confirmPairing" | "revoke" |
     "beginControl" | "confirmControl" | "dispatchControl" | "closeConnection">;
   // Must send synchronously on the exact current admitted B wire before it
@@ -179,7 +182,7 @@ export async function serveBrowserOnlyDesktopSocket(
   const life = new AbortController();
   const id = crypto.randomUUID();
   const order = createBrowserOnlyDesktopInputSequence();
-  const stop = () => {
+  const stop = (refresh = false) => {
     if (closed) return;
     closed = true;
     clearTimeout(timer);
@@ -187,18 +190,23 @@ export async function serveBrowserOnlyDesktopSocket(
     order.close();
     ports.authority.closeConnection(socket);
     try { release?.(); } catch { /* Map cleanup cannot grant access. */ }
-    try { socket.close(1008, "control unavailable"); } catch { /* Closed or not accepted. */ }
+    try { socket.close(refresh ? 4001 : 1008, refresh ? "refresh control" : "control unavailable"); }
+    catch { /* Closed or not accepted. */ }
   };
   try {
     if (!await ports.canWatch(request, scope) || request.signal.aborted || !ports.enabled()) return false;
-    release = ports.register(socket, scope, request);
+    release = ports.register(socket, scope, request, Object.freeze({ desktopId: id, lifetime: life.signal,
+      // A clean, planned native expiry permits a new PoP challenge only. An
+      // uncertain or in-flight input and all revocation stay terminal.
+      retire: reason => stop(reason === "expired" && authenticated && !processing),
+    }));
     if (!release) return false;
     const challenge = await ports.authority.beginControl(request, socket);
     if (!challenge || Date.now() >= challenge.expiresAtMs || request.signal.aborted) { stop(); return false; }
     socket.accept();
     timer = setTimeout(stop, Math.max(0, challenge.expiresAtMs - Date.now()));
-    socket.addEventListener("close", stop);
-    socket.addEventListener("error", stop);
+    socket.addEventListener("close", () => stop());
+    socket.addEventListener("error", () => stop());
     socket.addEventListener("message", async message => {
       if (closed || processing || !ports.enabled()) { stop(); return; }
       processing = true;

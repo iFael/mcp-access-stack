@@ -12,6 +12,7 @@ export type BrowserRemoteRuntime = {
 
 export type BrowserRouteDecision =
   | { kind: "remote" }
+  | { kind: "auxiliary"; state: "ready" | "start" }
   | { kind: "companion"; deviceId: string }
   | { kind: "primary-default" }
   | { kind: "error"; code: string; message: string };
@@ -22,6 +23,9 @@ export interface BrowserRouteSelectionInput {
   affinityDeviceId?: string;
   affinityRuntime?: BrowserRuntimeAffinity;
   remote: BrowserRemoteRuntime;
+  // Trusted server-side capability, never populated from tool arguments.
+  // A cold start is offered only for a fresh authorized browser_open.
+  auxiliary?: Readonly<BrowserRemoteRuntime & { canStart: boolean }>;
   companionDeviceIds: readonly string[];
 }
 
@@ -34,6 +38,13 @@ export function selectBrowserExecutionRoute(
       "Choose either deviceId or runtimeId for a browser operation, not both.",
     );
   }
+
+  const targetRuntimeId = input.affinityRuntime?.runtimeId ?? input.requestedRuntimeId;
+  const auxiliary = input.auxiliary?.runtimeId === targetRuntimeId ? input.auxiliary : undefined;
+  if (auxiliary?.runtimeId === input.remote.runtimeId) {
+    return error("BROWSER_ROUTE_CONFLICT", "Browser runtime registration is ambiguous.");
+  }
+  const remote = auxiliary ?? input.remote;
 
   if (input.affinityRuntime) {
     if (input.affinityDeviceId) {
@@ -55,26 +66,26 @@ export function selectBrowserExecutionRoute(
         "Requested runtime conflicts with the existing remote browser affinity.",
       );
     }
-    if (!input.remote.online) {
+    if (!remote.online) {
       return error(
         "AGENT_UNAVAILABLE",
         "The MCP V3 remote runtime owning this browser context is not online.",
       );
     }
-    if (!input.remote.browserEpoch) {
+    if (!remote.browserEpoch) {
       return error(
         "BROWSER_WORKER_UNAVAILABLE",
         "The MCP V3 remote runtime owning this browser context has not advertised Browser capability. The browser operation was not dispatched.",
       );
     }
-    if (input.remote.runtimeId !== input.affinityRuntime.runtimeId ||
-        input.remote.browserEpoch !== input.affinityRuntime.browserEpoch) {
+    if (remote.runtimeId !== input.affinityRuntime.runtimeId ||
+        remote.browserEpoch !== input.affinityRuntime.browserEpoch) {
       return error(
         "BROWSER_SESSION_STALE",
         "The remote Browser session was recreated; this task/tab reference is stale.",
       );
     }
-    return { kind: "remote" };
+    return auxiliary ? { kind: "auxiliary", state: "ready" } : { kind: "remote" };
   }
 
   if (input.affinityDeviceId) {
@@ -100,25 +111,26 @@ export function selectBrowserExecutionRoute(
   }
 
   if (input.requestedRuntimeId) {
-    if (input.requestedRuntimeId !== input.remote.runtimeId) {
+    if (input.requestedRuntimeId !== remote.runtimeId) {
       return error(
         "RUNTIME_UNAVAILABLE",
         "The requested MCP V3 remote runtime is not available in this account session.",
       );
     }
-    if (!input.remote.online) {
+    if (!remote.online) {
+      if (auxiliary?.canStart === true) return { kind: "auxiliary", state: "start" };
       return error(
         "AGENT_UNAVAILABLE",
         "The requested MCP V3 remote runtime is not online.",
       );
     }
-    if (!input.remote.browserEpoch) {
+    if (!remote.browserEpoch) {
       return error(
         "BROWSER_WORKER_UNAVAILABLE",
         "The requested MCP V3 remote runtime has not advertised Browser capability. The browser operation was not dispatched.",
       );
     }
-    return { kind: "remote" };
+    return auxiliary ? { kind: "auxiliary", state: "ready" } : { kind: "remote" };
   }
 
   if (input.requestedDeviceId) {

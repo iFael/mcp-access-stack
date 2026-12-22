@@ -205,6 +205,33 @@ describe("GitHubHttpClient fixed transport", () => {
       operation_id:op,expected_main_sha:"a".repeat(40)});
   });
 
+  it("forwards only exact canonical VM2 rotation fields to existing stage and activation workflows",async()=>{
+    const fetchImpl=jest.fn(async()=>new Response(null,{status:204}));
+    const client=new GitHubHttpClient({credentialProvider,fetchImpl:fetchImpl as typeof fetch});
+    const op="11111111-2222-4333-8444-555555555555";
+    const pins={operation_id:op,vm2_rollout_lane:"native",vm2_native_rotation:"true",
+      expected_active_deployment_id:"11111111-2222-4333-8444-555555555556",
+      expected_active_version_id:"11111111-2222-4333-8444-555555555557"};
+    await expect(client.dispatchWorkflow("octo","app","edge-cas-candidate-stage.yml","a".repeat(40),
+      {...pins,expected_contract_revision:"b".repeat(64)})).rejects.toMatchObject({code:"INVALID_ARGUMENT"});
+    await expect(client.dispatchWorkflow("iFael","mcp-access-stack","edge-cas-candidate-stage.yml","a".repeat(40),
+      {...pins,expected_contract_revision:"b".repeat(64),vm2_rollout_lane:"launch"})).rejects.toMatchObject({code:"INVALID_ARGUMENT"});
+    await client.dispatchWorkflow("iFael","mcp-access-stack","edge-cas-candidate-stage.yml","a".repeat(40),
+      {...pins,expected_contract_revision:"b".repeat(64),token:"not forwarded"});
+    expect(JSON.parse(String(requestOf(fetchImpl,0).init.body)).inputs).toEqual({
+      ...pins,vm2_native_rotation:true,expected_main_sha:"a".repeat(40),expected_contract_revision:"b".repeat(64)});
+    await client.dispatchWorkflow("iFael","mcp-access-stack","edge-catalog-activate.yml","a".repeat(40),
+      {...pins,stage_run_id:"123"});
+    expect(JSON.parse(String(requestOf(fetchImpl,1).init.body)).inputs).toEqual({
+      ...pins,vm2_native_rotation:true,expected_main_sha:"a".repeat(40),stage_run_id:"123"});
+    await expect(client.dispatchWorkflow("iFael","mcp-access-stack","edge-catalog-activate.yml","a".repeat(40),
+      {...pins,stage_run_id:"123",vm2_acquire_only:"true"})).rejects.toMatchObject({code:"INVALID_ARGUMENT"});
+    await client.dispatchWorkflow("iFael","mcp-access-stack","edge-cas-candidate-stage.yml","a".repeat(40),
+      {...pins,expected_contract_revision:"b".repeat(64),vm2_acquire_only:"true"});
+    expect(JSON.parse(String(requestOf(fetchImpl,2).init.body)).inputs).toEqual({
+      ...pins,vm2_native_rotation:true,vm2_acquire_only:true,expected_main_sha:"a".repeat(40),expected_contract_revision:"b".repeat(64)});
+  });
+
   it("dispatches Cloudflare inventory with only pinned main SHA and operation ID",async()=>{
     const fetchImpl=jest.fn(async()=>new Response(null,{status:204}));
     const client=new GitHubHttpClient({credentialProvider,fetchImpl:fetchImpl as typeof fetch});

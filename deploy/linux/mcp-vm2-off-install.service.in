@@ -1,0 +1,35 @@
+# Inert fixed root OFF installer. Provision once only after authority review.
+# Existing launch broker remains confined and invokes only this named service.
+[Unit]
+Description=MCP VM2 one-shot signed OFF installation
+ConditionPathExists=/var/lib/mcp-vm2-launch-broker/off-install-operations/active.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I -B /opt/mcp-vm2-browser-only/bootstrap/mcp-vm2-launch-broker.py --run-off-install-claim
+StandardInput=null
+StandardOutput=null
+StandardError=null
+WorkingDirectory=/
+UMask=0077
+TimeoutStartSec=240s
+TimeoutStopSec=10s
+KillMode=control-group
+Restart=no
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+# Official installer must atomically rename current and the exact grant within
+# their parents. Exact native readmission may also atomically replace its
+# own inactive unit and release-only launch policy from separately pinned
+# configuration. Executable bootstrap, OFF/issuer policy and scope stay read-only.
+ReadWritePaths=/opt/mcp-vm2-browser-only /etc/mcp-vm2 /var/lib/mcp-vm2-launch-broker/off-install-operations /etc/systemd/system
+ReadOnlyPaths=/opt/mcp-vm2-browser-only/bootstrap /etc/mcp-vm2/off-install-policy.v1.json /etc/mcp-vm2/off-artifact-verifier /etc/mcp-vm2/snap-browser.json /etc/mcp-vm2/launch-issuer.spki.der /etc/mcp-vm2/off-install-broker-policy.v1.json
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+PrivateTmp=yes

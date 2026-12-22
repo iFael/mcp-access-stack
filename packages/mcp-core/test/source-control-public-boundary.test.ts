@@ -150,6 +150,28 @@ describe("unified workflow bootstrap provenance",()=>{
     expect(githubWorkflowOperationInputSchema.safeParse({...activation,stageRunId:0}).success).toBe(false);
     expect(githubWorkflowOperationInputSchema.safeParse({...activation,workflow:"deploy.yml",stageRunId:1}).success).toBe(false);
   });
+  it("pins VM2 rotation only to the canonical stage/activation and forbids other dispatch inputs",()=>{
+    const stage={workspaceId:"mcp-access-stack",owner:"iFael",repository:"mcp-access-stack",
+      workflow:"edge-cas-candidate-stage.yml",mode:"dispatch",expectedMainSha:shaA,
+      operationId:"11111111-2222-4333-8444-555555555557",vm2RolloutLane:"native",vm2NativeRotation:true,
+      expectedActiveDeploymentId:"11111111-2222-4333-8444-555555555555",
+      expectedActiveVersionId:"11111111-2222-4333-8444-555555555556",expectedContractRevision:"b".repeat(64)};
+    expect(githubWorkflowOperationInputSchema.safeParse(stage).success).toBe(true);
+    expect(githubWorkflowOperationInputSchema.safeParse({...stage,mode:"reconcile"}).success).toBe(true);
+    for(const changed of [{owner:"other"},{workspaceId:"other"},{workflow:"release.yml"},
+      {vm2RolloutLane:"launch"},{vm2RolloutLane:undefined},{vm2NativeRotation:false},
+      {expectedActiveVersionId:undefined},{expectedContractRevision:undefined},
+      {expectedActiveDeploymentId:stage.expectedActiveDeploymentId+"!"},{token:"fixture"}]){
+      expect(githubWorkflowOperationInputSchema.safeParse({...stage,...changed}).success).toBe(false);
+    }
+    const activation={...stage,workflow:"edge-catalog-activate.yml",expectedContractRevision:undefined,stageRunId:123};
+    expect(githubWorkflowOperationInputSchema.safeParse(activation).success).toBe(true);
+    expect(githubWorkflowOperationInputSchema.safeParse({...stage,vm2AcquireOnly:true}).success).toBe(true);
+    expect(githubWorkflowOperationInputSchema.safeParse({...stage,vm2AcquireOnly:true,vm2NativeRotation:undefined}).success).toBe(false);
+    expect(githubWorkflowOperationInputSchema.safeParse({...activation,vm2AcquireOnly:true}).success).toBe(false);
+    expect(githubWorkflowOperationInputSchema.safeParse({...activation,stageRunId:undefined,mode:"reconcile"}).success).toBe(false);
+    expect(githubWorkflowOperationInputSchema.safeParse({...activation,expectedContractRevision:stage.expectedContractRevision}).success).toBe(false);
+  });
   it("allows only the pinned read-only Cloudflare inventory workflow with a one-use operation ID",()=>{
     const inventory={workspaceId:"repo",owner:"octo",repository:"app",
       workflow:"cloudflare-version-inventory.yml" as const,mode:"dispatch" as const,

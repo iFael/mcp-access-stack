@@ -25,6 +25,8 @@ export type BrowserOnlySignerBinding = Readonly<{
   keyVersion: 1;
   keyFingerprint: string;
   grantExpiresAtMs: number;
+  /** Explicit root-pinned v2 descriptor; historical admission deadline does not authorize host reconnect. */
+  schemaVersion?: 1 | 2;
 }>;
 
 function uuid(value: unknown): value is string {
@@ -63,7 +65,8 @@ function ownChallenge(value: unknown): Record<(typeof FIELDS)[number], unknown> 
 
 function isCanonicalBinding(binding: BrowserOnlySignerBinding): boolean {
   const { ownerUserId, registrationId, runtimeId, audience, purpose, slotRevision, keyVersion, keyFingerprint, grantExpiresAtMs } = binding;
-  return prefixedUuid(ownerUserId, "usr_") && prefixedUuid(registrationId, "brg_") &&
+  return (binding.schemaVersion === undefined || binding.schemaVersion === 1 || binding.schemaVersion === 2) &&
+    prefixedUuid(ownerUserId, "usr_") && prefixedUuid(registrationId, "brg_") &&
     typeof runtimeId === "string" && runtimeId.length === 39 && RUNTIME_ID.test(runtimeId) &&
     connectorAudience(audience) && purpose === "browser-only" && positiveInteger(slotRevision) && keyVersion === 1 &&
     typeof keyFingerprint === "string" && /^[0-9a-f]{64}$/u.test(keyFingerprint) && time(grantExpiresAtMs);
@@ -75,7 +78,7 @@ export function prepareBrowserOnlyChallengeRequest(binding: BrowserOnlySignerBin
     if (!isCanonicalBinding(binding) || !prefixedUuid(requestId, "bcr_") || !time(nowMs)) return null;
     const { ownerUserId, registrationId, runtimeId, audience, slotRevision, keyVersion, keyFingerprint, grantExpiresAtMs } = binding;
     const iat = Math.floor(nowMs / 1000);
-    const exp = Math.floor(Math.min(grantExpiresAtMs, nowMs + MAX_REQUEST_AGE_MS) / 1000);
+    const exp = Math.floor((binding.schemaVersion === 2 ? nowMs + MAX_REQUEST_AGE_MS : Math.min(grantExpiresAtMs, nowMs + MAX_REQUEST_AGE_MS)) / 1000);
     const expiresAtMs = exp * 1000;
     if (exp <= iat || expiresAtMs <= nowMs) return null;
     return {
@@ -104,7 +107,7 @@ export function prepareBrowserOnlyInitialProof(challenge: unknown, binding: Brow
     if (!prefixedUuid(attemptId, "bca_") || !prefixedUuid(nonce, "bcn_") || attemptId.slice(4) === nonce.slice(4) ||
         !uuid(enrollmentOperationId) || !uuid(browserEpoch) || !positiveInteger(connectionGeneration) ||
         !time(issuedAtMs) || !time(expiresAtMs) || !time(grantExpiresAtMs) || !time(nowMs) ||
-        issuedAtMs > nowMs || expiresAtMs <= nowMs || expiresAtMs > grantExpiresAtMs ||
+        issuedAtMs > nowMs || expiresAtMs <= nowMs || (binding.schemaVersion !== 2 && expiresAtMs > grantExpiresAtMs) ||
         expiresAtMs - issuedAtMs > MAX_AGE_MS) return null;
 
     const iat = Math.floor(nowMs / 1000);

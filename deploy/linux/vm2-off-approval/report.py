@@ -32,6 +32,46 @@ def archive(aid,token):
     host=loc.hostname or ""
     require(loc.scheme=="https" and loc.username is None and loc.password is None and loc.port in (None,443) and (host.endswith(".blob.core.windows.net") or host.endswith(".actions.githubusercontent.com") or host.endswith(".githubusercontent.com")))
     return read_response(opener.open(urllib.request.Request(location,headers={"User-Agent":"mcp-vm2-report-only"}),timeout=20),16000000)
+def artifact_redirect(aid,token):
+    # Return a one-minute artifact-only Location to an explicitly authorized
+    # in-memory handoff. Never emit, persist or forward the App bearer.
+    request=urllib.request.Request(BASE+f"/actions/artifacts/{aid}/zip",headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2026-03-10","User-Agent":"mcp-vm2-report-only"})
+    try:
+        response=opener.open(request,timeout=12)
+    except urllib.error.HTTPError as e:
+        require(e.code==302); location=e.headers.get("Location"); e.close()
+    except ValueError:
+        raise
+    else:
+        response.close(); raise ValueError("expected redirect")
+    loc=urllib.parse.urlsplit(location or "")
+    host=loc.hostname or ""
+    require(loc.scheme=="https" and loc.username is None and loc.password is None and loc.port in (None,443) and (host.endswith(".blob.core.windows.net") or host.endswith(".actions.githubusercontent.com") or host.endswith(".githubusercontent.com")))
+    require(type(location) is str and 1<=len(location)<=4096 and location.isascii() and all(33<=ord(c)<=126 for c in location) and not loc.fragment and bool(loc.query))
+    return location
+
+def verified_final_artifact_redirect(expected,token):
+    """Not called by signing-only/report main. Only a separately authorized
+    producer with already independently verified exact signed final artifact
+    bytes can request its one-minute in-memory download capability."""
+    require(type(expected) is dict and set(expected)=={"sourceCommit","runId","artifactId","zipLength","zipSha256"} and
+        type(expected["sourceCommit"]) is str and len(expected["sourceCommit"])==40 and all(c in "0123456789abcdef" for c in expected["sourceCommit"]) and
+        all(type(expected[k]) is str and 0<len(expected[k])<=15 and expected[k].isdigit() and expected[k][0]!="0" for k in ("runId","artifactId")) and
+        type(expected["zipLength"]) is int and 0<expected["zipLength"]<=129*1024*1024 and
+        type(expected["zipSha256"]) is str and len(expected["zipSha256"])==64 and all(c in "0123456789abcdef" for c in expected["zipSha256"]))
+    sha=expected["sourceCommit"];run=int(expected["runId"]);aid=int(expected["artifactId"])
+    r=api(f"/actions/runs/{run}",token);a=api(f"/actions/artifacts/{aid}",token);branch=api("/branches/main",None);wr=a["workflow_run"]
+    require(branch["protected"] is True and branch["commit"]["sha"]==sha and r["id"]==run and r["path"]==".github/workflows/vm2-browser-only-off.yml" and
+        r["head_sha"]==sha and r["head_branch"]=="main" and r["event"]=="push" and r["status"]=="completed" and r["conclusion"]=="success" and r["run_attempt"]==1 and
+        r["repository"]["id"]==REPO and r["head_repository"]["id"]==REPO and a["id"]==aid and a["name"]=="mcp-vm2-browser-only-off-signed-"+sha and
+        not a["expired"] and datetime.datetime.fromisoformat(a["expires_at"].replace("Z","+00:00"))>datetime.datetime.now(datetime.timezone.utc) and
+        wr["repository_id"]==REPO and wr["head_repository_id"]==REPO and wr["id"]==run and wr["head_sha"]==sha and wr["head_branch"]=="main" and
+        a["size_in_bytes"]==expected["zipLength"] and a["digest"]=="sha256:"+expected["zipSha256"])
+    issued=int(datetime.datetime.now(datetime.timezone.utc).timestamp()*1000)
+    url=artifact_redirect(aid,token)
+    require(int(datetime.datetime.now(datetime.timezone.utc).timestamp()*1000)<issued+60_000)
+    return {"downloadUrl":url,"urlSha256":digest(url.encode("ascii")),"issuedAtMs":issued,"expiresAtMs":issued+60_000}
+
 def receive():
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
         s.settimeout(30); s.connect(SOCKET)

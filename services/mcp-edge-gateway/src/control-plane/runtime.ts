@@ -1,3 +1,4 @@
+import { isPinnedBrowserOnlyOAuthClient } from "@mcp-access-stack/mcp-owner-auth";
 import type { EdgeAuthenticator } from "./auth.js";
 import {
   createMcpControlPlane,
@@ -144,6 +145,7 @@ export type BrowserOnlyInitialEnrollmentPolicy = Readonly<{
   slot: BrowserOnlyEnrollmentSlotPolicy;
   expiresAt: string;
   deploymentIngress?: BrowserOnlyDeploymentIngress;
+  nativeProvider?: BrowserOnlyNativeProviderPolicy;
 }>;
 
 const ENROLLMENT_OPERATION_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/u;
@@ -188,6 +190,75 @@ export function readBrowserOnlyInitialEnrollmentPolicy(env: EdgeControlPlaneEnv)
     if (raw === undefined) return Object.freeze(base);
     const deploymentIngress = readBrowserOnlyDeploymentIngress(env, raw, slot, expiresAt);
     return deploymentIngress?.stillConfigured() ? Object.freeze({ ...base, deploymentIngress }) : null;
+  } catch { return null; }
+}
+
+/** Stable consent identity and independently pinned current installed release.
+ * The configured raw policy is rechecked on every authority read; no token or URL
+ * target is persisted in the owner's consent. */
+export type NativeApprovedArtifact = Readonly<{
+  repositoryId:string;sourceCommit:string;archiveLength:number;archiveSha256:string;manifestSha256:string;bundleSha256:string;
+  runId:string;runAttempt:1;artifactId:string;
+}>;
+export type BrowserOnlyNativeProviderPolicy = Readonly<{
+  version:2; scope:"personal-public-https-v1"; revision:number;
+  clientId:string; redirectUri:string; profileId:string;
+  sourceCommit:string; archiveSha256:string; catalogContractRevision:string;
+  approvedArtifact?: NativeApprovedArtifact;
+  /** Exact already-published official one-shot installer grant digest. */
+  installGrantSha256?: string;
+  stillConfigured():boolean;
+}>;
+
+export function readNativeApprovedArtifact(raw:unknown,sourceCommit:string,archiveSha256:string):NativeApprovedArtifact|null {
+  if(!exactSlotFields(raw,["repositoryId","sourceCommit","archiveLength","archiveSha256","manifestSha256","bundleSha256","runId","runAttempt","artifactId"])||
+    raw.sourceCommit!==sourceCommit||raw.archiveSha256!==archiveSha256||raw.repositoryId!=="1379020190"||raw.runAttempt!==1||
+    typeof raw.archiveLength!=="number"||!Number.isSafeInteger(raw.archiveLength)||raw.archiveLength<1||raw.archiveLength>128*1024*1024||
+    typeof raw.manifestSha256!=="string"||!HEX_DIGEST.test(raw.manifestSha256)||typeof raw.bundleSha256!=="string"||!HEX_DIGEST.test(raw.bundleSha256)||
+    typeof raw.runId!=="string"||!/^[1-9][0-9]{0,19}$/u.test(raw.runId)||typeof raw.artifactId!=="string"||!/^[1-9][0-9]{0,19}$/u.test(raw.artifactId))return null;
+  return Object.freeze(raw) as NativeApprovedArtifact;
+}
+
+export function readBrowserOnlyNativeProviderPolicy(env: EdgeControlPlaneEnv): BrowserOnlyNativeProviderPolicy | null {
+  const raw = env.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY;
+  if (env.MCP_EDGE_ENABLED !== "true" || typeof raw !== "string" || raw.length > 2048) return null;
+  try {
+    const v:unknown = JSON.parse(raw);
+    const keys=["version","scope","revision","clientId","redirectUri","profileId","sourceCommit","archiveSha256","catalogContractRevision"];
+    if(v&&typeof v==="object"&&Object.hasOwn(v,"approvedArtifact"))keys.push("approvedArtifact","installGrantSha256");
+    if (!exactSlotFields(v,keys) ||
+        JSON.stringify(v)!==raw || v.version!==2 || v.scope!=="personal-public-https-v1" || !slotRevision(v.revision) ||
+        typeof v.clientId!=="string" || typeof v.redirectUri!=="string" ||
+        !isPinnedBrowserOnlyOAuthClient({clientId:v.clientId,redirectUri:v.redirectUri}) ||
+        typeof v.profileId!=="string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(v.profileId) ||
+        typeof v.sourceCommit!=="string" || !/^[a-f0-9]{40}$/u.test(v.sourceCommit) ||
+        typeof v.archiveSha256!=="string" || !HEX_DIGEST.test(v.archiveSha256) ||
+        typeof v.catalogContractRevision!=="string" || !HEX_DIGEST.test(v.catalogContractRevision)) return null;
+    const approvedArtifact=Object.hasOwn(v,"approvedArtifact")?readNativeApprovedArtifact(v.approvedArtifact,v.sourceCommit,v.archiveSha256):null;
+    if(Object.hasOwn(v,"approvedArtifact")&&(!approvedArtifact||typeof v.installGrantSha256!=="string"||!HEX_DIGEST.test(v.installGrantSha256)))return null;
+    return Object.freeze({version:2,scope:v.scope,revision:v.revision,clientId:v.clientId,redirectUri:v.redirectUri,
+      profileId:v.profileId,sourceCommit:v.sourceCommit,archiveSha256:v.archiveSha256,catalogContractRevision:v.catalogContractRevision,...(approvedArtifact?{approvedArtifact,installGrantSha256:v.installGrantSha256 as string}:{}),
+      stillConfigured:()=>env.MCP_EDGE_ENABLED==="true" && env.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY===raw});
+  } catch { return null; }
+}
+
+/** Explicit native route parser, not called by legacy site paths.
+ * A historical E is accepted as data, NOT as proof of current authority. The
+ * fresh challenge/proof reader must separately verify observed durable consent. */
+export function readBrowserOnlyNativeEnrollmentPolicy(env: EdgeControlPlaneEnv): BrowserOnlyInitialEnrollmentPolicy | null {
+  const slot = readBrowserOnlyEnrollmentSlotPolicy(env);
+  const nativeProvider = readBrowserOnlyNativeProviderPolicy(env);
+  const expiresAt = env.MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT;
+  const raw = env.MCP_BROWSER_ONLY_PROTECTED_INGRESS;
+  if (!slot || !nativeProvider || typeof expiresAt !== "string" || expiresAt.length !== 24 ||
+      typeof raw !== "string") return null;
+  const expiry=Date.parse(expiresAt);
+  if (!Number.isSafeInteger(expiry) || expiry<=0 || new Date(expiry).toISOString()!==expiresAt) return null;
+  try {
+    const deploymentIngress=readBrowserOnlyDeploymentIngress(env,raw,slot,expiresAt);
+    return deploymentIngress?.stillConfigured() ? Object.freeze({
+      [BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY]:true as const,slot,expiresAt,deploymentIngress,nativeProvider,
+    }):null;
   } catch { return null; }
 }
 

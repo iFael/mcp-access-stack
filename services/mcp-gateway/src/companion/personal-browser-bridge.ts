@@ -1,5 +1,7 @@
 import { createBrowserLatencyRecorder, extensionLatencyMetrics } from "@mcp-access-stack/edge-protocol";
-import { randomBytes, randomUUID } from "node:crypto";
+import { parseBrowserOnlyDesktopEvent, type BrowserOnlyDesktopEvent } from "@vs-code-gpt/shared/browser-only-desktop-input";
+import { createHash, createPublicKey, randomBytes, randomUUID } from "node:crypto";
+import { cloudPublicOrigin, parseCloudNativeTabId, CLOUD_NATIVE_OPERATIONS, CLOUD_NATIVE_TAB_LIMIT, cloudViewerJpegSize } from "./personal-browser-cloud-policy.js";
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
@@ -7,6 +9,7 @@ import {
   AppError,
   browserOperationResultSchemas,
   containsBrowserEnterKey,
+  decodeBrowserOnlyJpeg,
   browserPdfTransportResultSchema,
   findBrowserElements,
   projectBrowserSnapshot,
@@ -96,6 +99,9 @@ const PERSONAL_OPERATION_PHASES: Partial<Record<BrowserOperation, readonly strin
 };
 
 interface PendingCall {
+  cloudRequest?: Readonly<{ origin: string; taskId: string; context: OperationContext; signal: AbortSignal; tabId?: number }>;
+  cloudAdmitted?: boolean;
+  cloudTabId?: number;
   generation: number;
   operation: BrowserOperation;
   resolve(value: unknown): void;
@@ -108,7 +114,37 @@ interface PendingCall {
   phaseStartedAt?: number;
 }
 
+/** Process-local VM2 egress adapter. Caller arguments cannot supply it. */
+/** Private, independently authenticated same-member refresh. The host
+ * adapter verifies the owner/client/slot/runtime/epoch and standing native
+ * authorization behind isCurrent; never construct this from a heartbeat. */
+export type NativeCloudMemberRenewal = Readonly<{authorizationId:string;ownerScope:string;taskId:string;nativeTabId:string;
+  origin:string;grantId:string;memberRevision:number;previousExpiresAtMs:number;expiresAtMs:number;
+  signal:AbortSignal;isCurrent():boolean}>;
+/** Authenticated control-plane revocation of this exact member, never a public tool. */
+export type NativeCloudMemberRetirement=Readonly<{authorizationId:string;ownerScope:string;taskId:string;nativeTabId:string;
+  origin:string;grantId:string;memberRevision:number;expiresAtMs:number;signal:AbortSignal;isCurrent():boolean}>;
+export interface PersonalBrowserCloudPolicy {
+  extensionPublicKey: string;
+  /** Set only by protected bootstrap after actual browser-process kernel egress confinement. */
+  publicSubresources?: true;
+  admit(input: Readonly<{tabId: number; origin: string; taskId: string; context: OperationContext; signal: AbortSignal;
+    grantId:string;memberRevision:1}>):
+    Promise<Readonly<{expiresAtMs: number; lifetime:AbortSignal;release(): Promise<void>;confirmRetired():void;
+      renew?(input:NativeCloudMemberRenewal):Promise<boolean>}> | null>;
+  /** An uncertain retirement is a mandatory whole-slot fence. */
+  failClosed(): void;
+}
+type CloudMember = Readonly<{ id: string; ownerScope: string; taskId: string; origin: string; generation: number;
+  requestId: string; expiresAtMs: number; memberRevision:number;lifetime:AbortSignal;disposeLifetime():void;
+  renewalSignal?:AbortSignal;disposeRenewal?():void;release(): Promise<void>;confirmRetired():void;renew?(input:NativeCloudMemberRenewal):Promise<boolean>;
+  timer: ReturnType<typeof setTimeout>; selection: NativeCloudViewerSelection; selectionEnd: AbortController }>;
+/** Private live provider witness. The public viewer uses viewerTabId alias, never the native personal tab ID. */
+export type NativeCloudViewerSelection = Readonly<{ ownerScope:string; taskId:string; nativeTabId:string;
+  viewerTabId:string; originSha256:string; selectionRevision:number; memberRevision:number;generation:number; expiresAtMs:number; ended:AbortSignal }>;
+type NativeViewerFrame = Readonly<{at:number;width:number;height:number}>;
 export interface PersonalBrowserBridgeOptions {
+  cloudPolicy?: PersonalBrowserCloudPolicy;
   stateRoot: string;
   ownerInputOrigin?: string;
   port?: number;
@@ -128,6 +164,21 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
   readonly port: number;
 
   private readonly pending = new Map<string, PendingCall>();
+  private readonly cloudMembers = new Map<number, CloudMember>();
+  private cloudSelectionRevision = 0;
+  private readonly confirmedCloudMembers = new Set<string>();
+  private readonly cloudRenewalIds=new Map<string,number>();
+  private readonly cloudRenewing=new Set<number>();
+  private readonly cloudRenewalAcks=new Map<string,{message:Readonly<Record<string,unknown>>;finish(ok:boolean):void}>();
+  private readonly cloudRevocationAcks=new Map<string,{id:string;tabId:number;generation:number;finish(ok:boolean):void}>();
+  private readonly cloudViewerFrames = new WeakMap<NativeCloudViewerSelection,Map<string,NativeViewerFrame>>();
+  private readonly cloudViewerContext = new WeakMap<OperationContext,{current:()=>boolean;frameDigest?:string;eventId?:string}>();
+  private cloudDesktop?: Readonly<{selection:NativeCloudViewerSelection; current():boolean; close():void}>;
+  private cloudExtensionOrigin?: string;
+  private cloudAdmissionPending = false;
+  private cloudPeerAccepted = false;
+  private readonly cloudRetired = new Map<string,{tabId:number;generation:number;ownerScope:string;taskId:string;origin:string;
+    memberRevision:number;expiresAtMs:number;result:Promise<boolean>}>();
   private readonly actions = new PersonalBrowserActionPolicy();
   private readonly snapshots = new PersonalBrowserSnapshotState();
   private readonly inbox = new PersonalBrowserTaskInbox();
@@ -198,6 +249,24 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
     return this.socket?.readyState === WebSocket.OPEN && this.peerInfo !== undefined;
   }
 
+  /** Cloud host readiness is narrower than the ordinary local bridge handshake. */
+  isCloudReady(): boolean {
+    return !!this.options.cloudPolicy && this.cloudPeerAccepted && !this.closed && !this.reloadPending && this.isConnected();
+  }
+  isCloudSubresourceReady(): boolean {
+    return this.options.cloudPolicy?.publicSubresources===true && this.isCloudReady();
+  }
+
+  async waitForCloudReady(signal: AbortSignal, deadlineAtMs: number): Promise<boolean> {
+    if (!this.options.cloudPolicy || !Number.isSafeInteger(deadlineAtMs)) return false;
+    while (!signal.aborted && !this.closed && Date.now()<deadlineAtMs) {
+      if (this.isCloudReady()) return true;
+      if (this.cloudPeerAccepted && !this.isConnected()) return false;
+      await new Promise<void>(resolve=>setTimeout(resolve,Math.min(50,Math.max(1,deadlineAtMs-Date.now()))));
+    }
+    return false;
+  }
+
   connectionInfo(): PersonalBrowserConnectionInfo {
     const reloadInfo = {
       expectedExtensionVersion: this.expectedExtensionVersion,
@@ -218,6 +287,109 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
     };
   }
 
+  /** Only used by the authenticated provider peer, never an MCP tool or public HTTP request. */
+  readCloudViewerSelection(input:Readonly<{ownerScope:string;taskId:string;nativeTabId?:string;viewerTabId?:string}>):NativeCloudViewerSelection|null {
+    if (!this.isCloudReady() || (input.nativeTabId===undefined)===(input.viewerTabId===undefined)) return null;
+    const member=input.nativeTabId!==undefined
+      ? this.cloudMembers.get(parseCloudNativeTabId(input.nativeTabId) ?? NaN)
+      : [...this.cloudMembers.values()].find(m=>m.id===input.viewerTabId);
+    return member && member.ownerScope===input.ownerScope && member.taskId===input.taskId &&
+      this.cloudSelectionCurrent(member.selection) ? member.selection : null;
+  }
+  /** Trusted peer observation after an actual native open/navigate result;
+   * never serialize raw native ID/origin inside public MCP JSON. */
+  readCloudMemberObservation(input:Readonly<{ownerScope:string;taskId:string;nativeTabId:string}>) {
+    const tabId=parseCloudNativeTabId(input.nativeTabId);
+    if(tabId===null || this.cloudRenewing.has(tabId))return null;
+    const selection=this.readCloudViewerSelection(input),member=this.cloudMembers.get(tabId);
+    return selection && member && member.selection===selection ? Object.freeze({taskId:member.taskId,nativeTabId:selection.nativeTabId,
+      origin:member.origin,grantId:member.id,memberRevision:member.memberRevision,expiresAtMs:member.expiresAtMs}) : null;
+  }
+  private cloudSelectionCurrent(selection:NativeCloudViewerSelection):boolean {
+    const member=this.cloudMembers.get(parseCloudNativeTabId(selection.nativeTabId) ?? NaN);
+    return this.isCloudReady() && member?.selection===selection && this.confirmedCloudMembers.has(member.id) && member.generation===this.socketGeneration &&
+      !member.lifetime.aborted && !member.renewalSignal?.aborted && !selection.ended.aborted && selection.expiresAtMs>Date.now();
+  }
+  /** Reuse the native screenshot pipeline, but never mint an artifact handle or
+   * assistant pixel-click evidence from a watch-only frame. */
+  async captureCloudViewerJpeg(selection:NativeCloudViewerSelection,signal:AbortSignal,stillAuthorized:()=>boolean):
+    Promise<Uint8Array<ArrayBuffer>|null> {
+    const current=()=>!signal.aborted && this.cloudSelectionCurrent(selection) && stillAuthorized()===true;
+    try {
+      if(!current())return null;
+      const combined=AbortSignal.any([signal,selection.ended]);
+      const context:OperationContext={ownerScope:selection.ownerScope,signal:combined};
+      this.cloudViewerContext.set(context,{current});
+      const result=await this.call("screenshot",{tabId:selection.nativeTabId,fullPage:false,scale:"css",__cloudViewerFrame:true},context);
+      const frame=result as typeof result & {mimeType?:string;contentBase64?:string};
+      if(!current() || frame.tabId!==selection.nativeTabId || frame.mimeType!=="image/jpeg")return null;
+      const bytes=decodeBrowserOnlyJpeg(frame.contentBase64);
+      const size=bytes && cloudViewerJpegSize(bytes);
+      if(!bytes || !size || !current())return null;
+      const digest=createHash("sha256").update(bytes).digest("hex");
+      const frames=this.cloudViewerFrames.get(selection)??new Map<string,NativeViewerFrame>();
+      const now=Date.now();
+      for(const [id,frame] of frames)if(now-frame.at>5000)frames.delete(id);
+      if(frames.size>=128 || frames.has(digest))return null;
+      frames.set(digest,{...size,at:now});
+      this.cloudViewerFrames.set(selection,frames);
+      return bytes;
+    } catch { return null; }
+  }
+  /** Existing desktop PoP authority MUST own the supplied lifetime and check.
+   * Watch-only sessions never receive this method's opaque control handle. */
+  createCloudDesktopControl(selection:NativeCloudViewerSelection,lifetime:AbortSignal,stillAuthorized:()=>boolean) {
+    const current=()=>!lifetime.aborted && this.cloudSelectionCurrent(selection) && stillAuthorized()===true;
+    if(this.cloudDesktop || !current())return null;
+    let busy=false, closed=false;
+    const close=()=>{ closed=true; lifetime.removeEventListener("abort",close); selection.ended.removeEventListener("abort",close);
+      if(this.cloudDesktop===control)delete this.cloudDesktop; };
+    const control=Object.freeze({selection,current:()=>!closed && current(),close});
+    this.cloudDesktop=control;
+    lifetime.addEventListener("abort",close,{once:true});
+    selection.ended.addEventListener("abort",close,{once:true});
+    const dispatch=async(value:BrowserOnlyDesktopEvent,signal:AbortSignal,expiresAtMs:number):Promise<"applied"|"refused"|"uncertain">=>{
+      const event=parseBrowserOnlyDesktopEvent(value);
+      const live=()=>this.cloudDesktop===control && control.current() && !signal.aborted && Date.now()<expiresAtMs;
+      if(busy || !event || !Number.isSafeInteger(expiresAtMs) || !live() || expiresAtMs-Date.now()>1000)return "refused";
+      const digest=event.frameDigest;
+      const frames=this.cloudViewerFrames.get(selection);
+      const frame=typeof digest==="string"?frames?.get(digest):undefined;
+      if(!frame || !digest || Date.now()-frame.at>5000 ||
+          ((event.kind==="click" || event.kind==="scroll") && (event.width!==frame.width || event.height!==frame.height)))return "refused";
+      if(event.kind==="scroll" && event.deltaX!==0 && event.deltaY!==0)return "refused";
+      // One exact displayed frame authorizes at most one PC action; a fresh
+      // paint is required after any attempted input, even an uncertain one.
+      frames!.delete(digest);
+      busy=true;
+      let started=false;
+      try {
+        const context:OperationContext={ownerScope:selection.ownerScope,
+          signal:AbortSignal.any([lifetime,selection.ended,signal,AbortSignal.timeout(Math.max(1,expiresAtMs-Date.now()))])};
+        this.cloudViewerContext.set(context,{current:live,frameDigest:digest,eventId:randomUUID()});
+        const tabId=selection.nativeTabId;
+        // Native action policy re-observes the actual tab before any action.
+        // A watch JPEG cannot provide a confirmation or script authority.
+        this.coordinateClicks.delete(tabId);
+        this.pixelEvidence.delete(tabId);
+        await this.snapshot({tabId,forceFull:true,...(event.kind==="click"?{point:{x:event.x,y:event.y}}:{})},context);
+        if(!live())return "refused";
+        started=true;
+        if(event.kind==="click") await this.click({tabId,x:event.x,y:event.y,button:"left",clickCount:1},context);
+        else if(event.kind==="scroll") {
+          const delta=event.deltaX||event.deltaY;
+          const direction=event.deltaX?(delta>0?"right":"left"):(delta>0?"down":"up");
+          await this.scroll({tabId,x:event.x,y:event.y,direction,amount:Math.abs(delta)},context);
+        } else if(event.kind==="key") await this.press({tabId,key:event.key},context);
+        else await this.type({tabId,text:event.text,submit:false},context);
+        // No replay even if the owner, slot or DOM disappeared after dispatch.
+        return live()?"applied":"uncertain";
+      } catch { return started?"uncertain":"refused"; }
+      finally { busy=false; }
+    };
+    return Object.freeze({dispatch,close});
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     clearTimeout(this.reloadTimer);
@@ -225,6 +397,8 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
     this.socket = undefined;
     this.socketGeneration = 0;
     this.peerInfo = undefined;
+    this.cloudDesktop?.close();
+    await this.retireCloudMembers();
     this.actions.clear();
     this.snapshots.clear();
     this.coordinateClicks.clear();
@@ -1194,22 +1368,38 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
     await mkdir(this.extensionDirectory, { recursive: true });
     await sweepStaleStagedUploads(this.uploadsRoot());
     await this.recorder.sweep();
-    this.token = await readOrCreateToken(tokenPath);
+    if (this.options.cloudPolicy) {
+      const key = this.options.cloudPolicy.extensionPublicKey;
+      const der = Buffer.from(key,"base64");
+      if (key !== der.toString("base64") || der.length < 64 || der.length > 4096 ||
+          !Buffer.from(createPublicKey({key:der,format:"der",type:"spki"}).export({format:"der",type:"spki"})).equals(der))
+        throw new AppError("POLICY_INVALID","Invalid cloud extension public identity.");
+      const id = createHash("sha256").update(der).digest("hex").slice(0,32).replace(/[0-9a-f]/gu,c=>String.fromCharCode(97+parseInt(c,16)));
+      this.cloudExtensionOrigin = "chrome-extension://" + id;
+      this.token = randomBytes(32).toString("base64url");
+      await rm(tokenPath,{force:true});
+    } else this.token = await readOrCreateToken(tokenPath);
     const blockedPrivateOrigins = await readPrivateSiteOrigins(this.options.stateRoot);
     if (this.options.ownerInputOrigin !== undefined) blockedPrivateOrigins.push(new URL(this.options.ownerInputOrigin).origin);
     const assets = buildPersonalBrowserExtensionAssets(
       this.token,
       this.port,
       blockedPrivateOrigins,
+      this.options.cloudPolicy?.extensionPublicKey,
+      this.cloudExtensionOrigin?.slice("chrome-extension://".length),
+      this.options.cloudPolicy?.publicSubresources===true,
     );
     // Each file is fully written before its same-directory atomic rename.
     // Publish the manifest last: the bridge never requests reload mid-write.
-    for (const [name, content] of [
-      ["service-worker.js", assets.serviceWorker],
-      ["secret-provision.html", assets.secureChannelHtml],
-      ["secret-provision.js", assets.secureChannelScript],
-      ["manifest.json", assets.manifest],
-    ] as const) {
+    const files: readonly (readonly [string,string])[] = this.options.cloudPolicy
+      ? [["service-worker.js", assets.serviceWorker], ["cloud-network-rules.json", assets.cloudNetworkRules ?? ""], ["manifest.json", assets.manifest]]
+      : [["service-worker.js", assets.serviceWorker], ["secret-provision.html", assets.secureChannelHtml],
+          ["secret-provision.js", assets.secureChannelScript], ["manifest.json", assets.manifest]];
+    if (this.options.cloudPolicy) {
+      if (!assets.cloudNetworkRules) throw new AppError("POLICY_INVALID","Cloud network rules missing.");
+      await Promise.all(["secret-provision.html","secret-provision.js"].map(name=>rm(path.join(this.extensionDirectory,name),{force:true})));
+    }
+    for (const [name, content] of files) {
       const target = path.join(this.extensionDirectory, name);
       const temporary = path.join(this.extensionDirectory, "." + name + "." + randomUUID() + ".tmp");
       try {
@@ -1234,11 +1424,13 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
       port: this.port,
       maxPayload: MAX_PAYLOAD_BYTES,
       perMessageDeflate: false,
+      ...(this.options.cloudPolicy ? { verifyClient: ({req}: {req: import("node:http").IncomingMessage}) =>
+        this.authorize(req.url,req.headers.origin,req.headers.host) } : {}),
     });
     this.server = server;
 
     server.on("connection", (socket, request) => {
-      if (!this.authorize(request.url)) {
+      if (!this.authorize(request.url,request.headers.origin,request.headers.host)) {
         socket.close(1008, "unauthorized personal browser bridge");
         return;
       }
@@ -1255,7 +1447,7 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
         if (isBinary) return;
         const raw = data.toString();
         if (!activated) {
-          const peerInfo = parsePersonalBrowserHello(raw);
+          const peerInfo = parsePersonalBrowserHello(raw, this.options.cloudPolicy !== undefined, this.options.cloudPolicy?.publicSubresources===true);
           if (!peerInfo) {
             clearTimeout(handshakeTimeout);
             // Authenticated extensions with an older protocol or missing capability
@@ -1275,6 +1467,10 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
             socket.close(1008, "incompatible personal browser extension");
             return;
           }
+          if (this.options.cloudPolicy && (this.cloudPeerAccepted || peerInfo.extensionVersion !== this.expectedExtensionVersion)) {
+            clearTimeout(handshakeTimeout); socket.close(1008,"cloud peer already retired or version mismatched"); return;
+          }
+          if (this.options.cloudPolicy) this.cloudPeerAccepted=true;
           activated = true;
           clearTimeout(handshakeTimeout);
           const previous = this.socket;
@@ -1302,6 +1498,7 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
           this.coordinateClicks.clear();
           this.coordinateDrags.clear();
           if (previous && previous !== socket) {
+            if (this.options.cloudPolicy) { void this.retireCloudMembers(); this.options.cloudPolicy.failClosed(); }
             this.recorder.disconnect();
             this.rejectPendingForGeneration(
               previousGeneration,
@@ -1343,6 +1540,7 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
           this.socket = undefined;
           this.socketGeneration = 0;
           this.peerInfo = undefined;
+          if (this.options.cloudPolicy) { void this.retireCloudMembers(); this.options.cloudPolicy.failClosed(); }
           this.actions.clear();
           this.snapshots.clear();
           this.coordinateClicks.clear();
@@ -1455,10 +1653,12 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
     this.reloadTimer.unref();
   }
 
-  private authorize(requestUrl: string | undefined): boolean {
+  private authorize(requestUrl: string | undefined, origin?: string, host?: string): boolean {
     if (!requestUrl) return false;
     try {
       const url = new URL(requestUrl, `ws://127.0.0.1:${this.port}`);
+      if (this.options.cloudPolicy && (origin !== this.cloudExtensionOrigin || host !== `127.0.0.1:${this.port}` ||
+          !requestUrl.startsWith("/?") || url.searchParams.size !== 1 || url.searchParams.getAll("token").length !== 1)) return false;
       return url.pathname === "/" && url.searchParams.get("token") === this.token;
     } catch {
       return false;
@@ -1478,6 +1678,41 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
       return;
     }
     if (!isRecord(message)) return;
+    if (this.options.cloudPolicy) {
+      if (message.type === "cloud-renew-result") {
+        const ack=typeof message.id==="string"?this.cloudRenewalAcks.get(message.id):undefined;
+        if(ack){ const expected=ack.message;
+          ack.finish(message.approved===true && Object.keys(message).length===Object.keys(expected).length+1 &&
+            Object.entries(expected).every(([key,value])=>key==="type" || message[key]===value));
+        }
+        return;
+      }
+      if (message.type === "cloud-admit") { void this.admitCloudMember(socket,generation,message); return; }
+      if (message.type === "cloud-revoke-result") {
+        const ack=typeof message.grantId==="string"?this.cloudRevocationAcks.get(message.grantId):undefined;
+        if(ack && ack.generation===generation && ack.id===message.id && ack.tabId===message.tabId && Object.keys(message).length===5)
+          ack.finish(message.approved===true);
+        return;
+      }
+      if (message.type === "cloud-retire") {
+        const tabId = message.tabId;
+        if (Object.keys(message).length!==4 || typeof message.id !== "string" || message.id.length > 64 ||
+            typeof message.grantId!=="string" || typeof message.tabId!=="number" || !Number.isSafeInteger(message.tabId)) return;
+        const id = message.id;
+        const proof=typeof message.grantId==="string"?this.cloudRevocationAcks.get(message.grantId):undefined;
+        // The authenticated native close can race the host expiry. It is
+        // already the post-readback DNR removal proof for this exact grant.
+        if(proof && proof.tabId===message.tabId && proof.generation===generation)proof.finish(true);
+        const receipt=typeof message.grantId === "string" ? this.cloudRetired.get(message.grantId) : undefined;
+        const retiring = typeof tabId === "number" && this.cloudMembers.get(tabId)?.id === message.grantId
+          ? this.retireCloudMember(tabId,false) : receipt && receipt.tabId===tabId && receipt.generation===generation
+            ? receipt.result : Promise.resolve(false);
+        void retiring.then(approved=>{ if(this.socket===socket && socket.readyState===WebSocket.OPEN)
+          socket.send(JSON.stringify({type:"cloud-retire-result",id,approved})); });
+        return;
+      }
+      if (message.type !== "response" && message.type !== "heartbeat" && message.type !== "request-phase") return;
+    }
     if (message.type === "heartbeat") {
       if (socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: "heartbeat-ack" }));
@@ -1583,6 +1818,224 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
     }
   }
 
+  private retireCloudMember(tabId: number, notify = true): Promise<boolean> {
+    const member = this.cloudMembers.get(tabId);
+    if (!member) return Promise.resolve(false);
+    this.cloudMembers.delete(tabId);
+    this.confirmedCloudMembers.delete(member.id);
+    member.disposeLifetime();member.disposeRenewal?.();
+    for(const [id,pending] of this.pending)if((pending.cloudTabId===tabId || id===member.requestId) &&
+      (notify || !["closeTab","finishTask"].includes(pending.operation))){
+      this.pending.delete(id);clearTimeout(pending.timeout);pending.abort?.();
+      if(this.socket?.readyState===WebSocket.OPEN)sendCancel(this.socket,id);
+      pending.reject(new AppError(isMutatingOperation(pending.operation)?"EXECUTION_OUTCOME_UNKNOWN":"OPERATION_CANCELLED","Cloud member authority was revoked."));
+    }
+    for(const ack of this.cloudRenewalAcks.values())if(ack.message.grantId===member.id)ack.finish(false);
+    member.selectionEnd.abort();
+    clearTimeout(member.timer);
+    const socket=this.socket;
+    let proof:Promise<boolean>=Promise.resolve(!notify);
+    let requestId:string|undefined;
+    if(notify && socket?.readyState===WebSocket.OPEN && this.socketGeneration===member.generation){
+      requestId=randomUUID();
+      const id=requestId;
+      proof=new Promise<boolean>(resolve=>{
+        const finish=(ok:boolean)=>{
+          if(this.cloudRevocationAcks.get(member.id)?.finish!==finish)return;
+          this.cloudRevocationAcks.delete(member.id);clearTimeout(timer);resolve(ok);
+        };
+        const timer=setTimeout(()=>finish(false),3000);timer.unref();
+        this.cloudRevocationAcks.set(member.id,{id,tabId,generation:member.generation,finish});
+      });
+    }
+    const result=(async()=>{
+      try {
+        // Proxy release synchronously closes this origin ref and holds the
+        // shared public-subresource fallback closed pending native proof.
+        await member.release();
+        if(requestId && socket?.readyState===WebSocket.OPEN && this.socket===socket)
+          socket.send(JSON.stringify({type:"cloud-revoke",id:requestId,tabId,grantId:member.id}));
+        if(!await proof)throw Error("Cloud native DNR retirement not confirmed");
+        member.confirmRetired();return true;
+      } catch {
+        this.cloudRevocationAcks.get(member.id)?.finish(false);
+        this.options.cloudPolicy?.failClosed();return false;
+      }
+    })();
+    // A native expiry and the proxy expiry may race. The exact grant ID is
+    // reconciled against its in-flight retirement, never re-admitted.
+    this.cloudRetired.set(member.id,{tabId,generation:member.generation,ownerScope:member.ownerScope,taskId:member.taskId,
+      origin:member.origin,memberRevision:member.memberRevision,expiresAtMs:member.expiresAtMs,result});
+    if(this.cloudRetired.size>256) this.cloudRetired.delete(this.cloudRetired.keys().next().value!);
+    return result;
+  }
+  private async retireCloudMembers(): Promise<void> {
+    await Promise.all([...this.cloudMembers.keys()].map(id=>this.retireCloudMember(id,true)));
+  }
+  /** Existing host revocation path with independent exact owner/provider proof.
+   * An old revision cannot retire a newly refreshed member. A matching
+   * already-retired receipt only acknowledges its observed prior result. */
+  async retireCloudMemberAuthority(input:NativeCloudMemberRetirement):Promise<boolean> {
+    try {
+      const tabId=parseCloudNativeTabId(input.nativeTabId);
+      if(tabId===null || input.signal.aborted || input.isCurrent()!==true || !this.isCloudReady() ||
+          !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(input.authorizationId))return false;
+      const current=this.cloudMembers.get(tabId);
+      const matches=(m:{generation:number;ownerScope:string;taskId:string;origin:string;memberRevision:number;expiresAtMs:number})=>
+        m.generation===this.socketGeneration && m.ownerScope===input.ownerScope && m.taskId===input.taskId &&
+        m.origin===input.origin && m.memberRevision===input.memberRevision && m.expiresAtMs===input.expiresAtMs;
+      if(current){
+        if(current.id!==input.grantId || !matches(current))return false;
+        return await this.retireCloudMember(tabId) && !input.signal.aborted && input.isCurrent()===true;
+      }
+      const prior=this.cloudRetired.get(input.grantId);
+      return !!prior && prior.tabId===tabId && matches(prior) && await prior.result && !input.signal.aborted && input.isCurrent()===true;
+    }catch{return false;}
+  }
+
+  /** Renew only one exact native member after a trusted host has positively
+   * reauthorized its current owner/session/task/tab/origin. Retain the same
+   * proxy ref, tab and DNR rules; never reconstruct a member on uncertainty. */
+  async renewCloudMember(input:NativeCloudMemberRenewal):Promise<NativeCloudViewerSelection|null> {
+    const tabId=parseCloudNativeTabId(input.nativeTabId);
+    if(tabId===null)return null;
+    const member=this.cloudMembers.get(tabId);
+    const socket=this.socket;
+    const old=member?.expiresAtMs;
+    const current=()=>{
+      try{return !!member && !!socket && this.isCloudReady() && this.socket===socket &&
+        this.cloudMembers.get(tabId)===member && this.confirmedCloudMembers.has(member.id) &&
+        member.generation===this.socketGeneration && !member.lifetime.aborted && !member.renewalSignal?.aborted && !input.signal.aborted && input.isCurrent()===true &&
+        Date.now()<member.expiresAtMs;}
+      catch{return false;}
+    };
+    for(const [id,until] of this.cloudRenewalIds)if(until<=Date.now())this.cloudRenewalIds.delete(id);
+    if(!member?.renew || !current() || this.cloudRenewing.has(tabId) ||
+        !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(input.authorizationId) ||
+        this.cloudRenewalIds.has(input.authorizationId) || this.cloudRenewalIds.size>=4096 ||
+        input.grantId!==member.id || input.ownerScope!==member.ownerScope || input.taskId!==member.taskId ||
+        input.origin!==member.origin || input.previousExpiresAtMs!==old || !Number.isSafeInteger(input.memberRevision) ||
+        input.memberRevision!==member.memberRevision+1 || !Number.isSafeInteger(input.expiresAtMs) ||
+        input.expiresAtMs<=member.expiresAtMs || input.expiresAtMs-Date.now()>60_000 ||
+        member.expiresAtMs-Date.now()<1000)return null;
+    const pendingMember=()=>[...this.pending.values()].some(p=>p.cloudTabId===tabId ||
+      (p.operation==="open" && p.cloudRequest?.taskId===member.taskId));
+    this.cloudRenewalIds.set(input.authorizationId,Math.max(input.expiresAtMs,Date.now()+120_000));
+    this.cloudRenewing.add(tabId);
+    let changed=false;
+    try {
+      // Drain only the selected member before refreshing; new calls for
+      // this tab are fenced, sibling operations retain their independent lease.
+      while(pendingMember() && current() && member.expiresAtMs-Date.now()>1000)
+        await new Promise<void>(resolve=>setTimeout(resolve,25));
+      if(pendingMember() || !current() || member.expiresAtMs-Date.now()<1000)return null;
+      // A callback error or false after dispatch is uncertain; retire the
+      // exact target rather than guessing whether its tunnel expiry changed.
+      changed=true;
+      if(!await member.renew(input))return null;
+      if(!current())return null;
+      const request=Object.freeze({type:"cloud-renew",id:input.authorizationId,tabId,grantId:member.id,
+        taskId:member.taskId,origin:member.origin,memberRevision:input.memberRevision,
+        previousExpiresAtMs:member.expiresAtMs,expiresAtMs:input.expiresAtMs});
+      const ack=await new Promise<boolean>(resolve=>{
+        const finish=(ok:boolean)=>{
+          if(this.cloudRenewalAcks.get(request.id)?.finish!==finish)return;
+          this.cloudRenewalAcks.delete(request.id);clearTimeout(timer);input.signal.removeEventListener("abort",abort);
+          resolve(ok);
+        };
+        const abort=()=>finish(false);
+        const timer=setTimeout(abort,Math.max(1,Math.min(3000,member.expiresAtMs-Date.now())));
+        timer.unref();
+        this.cloudRenewalAcks.set(request.id,{message:request,finish});
+        input.signal.addEventListener("abort",abort,{once:true});
+        if(!current()){finish(false);return;}
+        try{socket!.send(JSON.stringify(request));}catch{finish(false);}
+      });
+      if(!ack || !current())return null;
+      const revision=++this.cloudSelectionRevision;
+      if(!Number.isSafeInteger(revision))return null;
+      const selectionEnd=new AbortController();
+      const selection:NativeCloudViewerSelection=Object.freeze({...member.selection,
+        selectionRevision:revision,memberRevision:input.memberRevision,expiresAtMs:input.expiresAtMs,ended:selectionEnd.signal});
+      const timer=setTimeout(()=>{if(this.cloudMembers.get(tabId)===renewed)void this.retireCloudMember(tabId);},input.expiresAtMs-Date.now());
+      timer.unref();
+      const onRenewalRevoke=()=>{if(this.cloudMembers.get(tabId)===renewed)void this.retireCloudMember(tabId);};
+      const renewed:CloudMember=Object.freeze({...member,memberRevision:input.memberRevision,
+        expiresAtMs:input.expiresAtMs,timer,selection,selectionEnd,renewalSignal:input.signal,
+        disposeRenewal:()=>input.signal.removeEventListener("abort",onRenewalRevoke)});
+      clearTimeout(member.timer);member.disposeRenewal?.();
+      this.cloudMembers.set(tabId,renewed);
+      input.signal.addEventListener("abort",onRenewalRevoke,{once:true});
+      // Same tab and grant; old watch/desktop evidence and authorization
+      // cannot inherit the new expiry. The retained watch obtains a new receipt.
+      member.selectionEnd.abort();
+      if(input.signal.aborted){onRenewalRevoke();return null;}
+      changed=false;
+      return selection;
+    } catch {return null;}
+    finally {
+      this.cloudRenewing.delete(tabId);
+      if(changed && this.cloudMembers.get(tabId)===member)await this.retireCloudMember(tabId);
+    }
+  }
+
+  private async admitCloudMember(socket: WebSocket, generation: number, message: Record<string,unknown>): Promise<void> {
+    const policy=this.options.cloudPolicy;
+    const id=message.id, requestId=message.requestId, tabId=message.tabId;
+    if (!policy || typeof id!=="string" || id.length>64 || typeof requestId!=="string" ||
+        typeof tabId!=="number" || !Number.isSafeInteger(tabId) || tabId<0) return;
+    const pending=this.pending.get(requestId), req=pending?.cloudRequest;
+    const current=()=>this.socket===socket && this.socketGeneration===generation && socket.readyState===WebSocket.OPEN &&
+      this.pending.get(requestId)===pending && req && !req.signal.aborted;
+    const reply=(fields:Record<string,unknown>)=>{
+      if (this.socket===socket && socket.readyState===WebSocket.OPEN)
+        socket.send(JSON.stringify({type:"cloud-admit-result",id,...fields}));
+    };
+    if (!pending || !req || !current() || pending.generation!==generation || (pending.operation!=="open" && pending.operation!=="navigate") ||
+        (pending.operation==="navigate" && req.tabId!==tabId) ||
+        pending.cloudAdmitted || this.cloudAdmissionPending || this.cloudMembers.size>=CLOUD_NATIVE_TAB_LIMIT ||
+        this.cloudMembers.has(tabId) || message.origin!==req.origin || message.taskId!==req.taskId) {
+      reply({approved:false}); return;
+    }
+    this.cloudAdmissionPending=true;
+    pending.cloudAdmitted=true;
+    try {
+      const grantId=randomUUID();
+      const admitted=await policy.admit({tabId,origin:req.origin,taskId:req.taskId,context:req.context,signal:req.signal,grantId,memberRevision:1});
+      if (!admitted) { reply({approved:false}); return; }
+      if (!(admitted.lifetime instanceof AbortSignal) || typeof admitted.confirmRetired!=="function") {
+        try{await admitted.release();}finally{policy.failClosed();}reply({approved:false});return;
+      }
+      if (!current() || admitted.lifetime.aborted || !Number.isSafeInteger(admitted.expiresAtMs) || admitted.expiresAtMs<=Date.now() || admitted.expiresAtMs-Date.now()>2_147_483_647) {
+        // No approved native response has left this process, so no DNR
+        // installation was possible for this new grant.
+        try { await admitted.release();admitted.confirmRetired(); } catch { policy.failClosed(); }
+        reply({approved:false}); return;
+      }
+      const selectionRevision=++this.cloudSelectionRevision;
+      if (!Number.isSafeInteger(selectionRevision)) { await admitted.release();admitted.confirmRetired(); policy.failClosed(); reply({approved:false}); return; }
+      const selectionEnd=new AbortController();
+      const selection:NativeCloudViewerSelection=Object.freeze({ ownerScope:req.context.ownerScope!,taskId:req.taskId,
+        nativeTabId:"personal:"+tabId,viewerTabId:grantId,originSha256:createHash("sha256").update(req.origin).digest("hex"),
+        selectionRevision,memberRevision:1,generation,expiresAtMs:admitted.expiresAtMs,ended:selectionEnd.signal });
+      const timer=setTimeout(()=>{ if(this.cloudMembers.get(tabId)===member)void this.retireCloudMember(tabId); },admitted.expiresAtMs-Date.now());
+      timer.unref();
+      const onLifetimeRevoke=()=>{if(this.cloudMembers.get(tabId)?.id===grantId)void this.retireCloudMember(tabId);};
+      const member:CloudMember={id:grantId,ownerScope:req.context.ownerScope!,taskId:req.taskId,origin:req.origin,generation,requestId,
+        expiresAtMs:admitted.expiresAtMs,memberRevision:1,lifetime:admitted.lifetime,
+        disposeLifetime:()=>admitted.lifetime.removeEventListener("abort",onLifetimeRevoke),
+        release:()=>admitted.release(),confirmRetired:()=>admitted.confirmRetired(),
+        ...(admitted.renew ? {renew:(input:NativeCloudMemberRenewal)=>admitted.renew!(input)} : {}),timer,selection,selectionEnd};
+      this.cloudMembers.set(tabId,member);
+      admitted.lifetime.addEventListener("abort",onLifetimeRevoke,{once:true});
+      if(admitted.lifetime.aborted){await this.retireCloudMember(tabId,false);reply({approved:false});return;}
+      reply({approved:true,grantId,memberRevision:1,expiresAtMs:member.expiresAtMs});
+    } catch {
+      policy.failClosed();
+      reply({approved:false});
+    } finally { this.cloudAdmissionPending=false; }
+  }
+
   private call<T extends BrowserOperation>(
     operation: T,
     input: unknown,
@@ -1622,6 +2075,38 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
     const socket = this.socket;
     const generation = this.socketGeneration;
     const peerInfo = this.peerInfo;
+    let cloudRequest: PendingCall["cloudRequest"];
+    let cloudTabId:number|undefined;
+    let cloudAbort: AbortController | undefined;
+    if (this.options.cloudPolicy) {
+      const viewer=context && this.cloudViewerContext.get(context);
+      if (viewer && viewer.current()!==true) return Promise.reject(fail(new AppError("OPERATION_CANCELLED","Cloud viewer authority ended.")));
+      if (this.cloudDesktop && !this.cloudDesktop.current()) this.cloudDesktop.close();
+      if (this.cloudDesktop && !viewer && !["screenshot","tabs"].includes(operation))
+        return Promise.reject(fail(new AppError("ACTION_BLOCKED_BY_POLICY","The owner has exclusive cloud desktop control.")));
+      if (!(CLOUD_NATIVE_OPERATIONS as readonly string[]).includes(operation) || !context?.ownerScope || !isRecord(input))
+        return Promise.reject(fail(new AppError("BROWSER_CAPABILITY_UNSUPPORTED","Cloud provider denied this operation.")));
+      if (operation === "finishTask" && (typeof input.taskId !== "string" || input.pause === true || input.keepOpen === true))
+        return Promise.reject(fail(new AppError("INVALID_ARGUMENT","Cloud finish requires the exact task and closes its tabs.")));
+      if (operation === "open") {
+        const origin=cloudPublicOrigin(input.url);
+        if (!origin || typeof input.taskId !== "string") return Promise.reject(fail(new AppError("NAVIGATION_BLOCKED","Cloud open requires a public HTTPS URL and the bound task.")));
+        cloudAbort = new AbortController();
+        cloudRequest={origin,taskId:input.taskId,context,signal:cloudAbort.signal};
+      } else if (typeof input.tabId === "string") {
+        const tabId=parseCloudNativeTabId(input.tabId) ?? NaN;
+        cloudTabId=tabId;
+        if(this.cloudRenewing.has(tabId) && operation!=="closeTab")return Promise.reject(fail(new AppError("ACTION_BLOCKED_BY_POLICY","Cloud member authorization is being refreshed; retry only after confirming current tab state.")));
+        const member=this.cloudMembers.get(tabId);
+        if (!member || member.generation!==generation || member.ownerScope!==context.ownerScope || member.expiresAtMs<=Date.now())
+          return Promise.reject(fail(new AppError("TAB_NOT_OWNED","Cloud tab has no current owner/origin grant.")));
+        if (operation==="navigate") {
+          const origin=cloudPublicOrigin(input.url);
+          if (!origin) return Promise.reject(fail(new AppError("NAVIGATION_BLOCKED","Cloud navigation requires public HTTPS.")));
+          if(origin!==member.origin){ cloudAbort=new AbortController(); cloudRequest={origin,taskId:member.taskId,context,signal:cloudAbort.signal,tabId}; }
+        }
+      }
+    }
     if (!socket || socket.readyState !== WebSocket.OPEN || generation === 0 || !peerInfo) {
       return Promise.reject(
         fail(new AppError(
@@ -1667,6 +2152,8 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
       const rejectWithTiming = (error: Error, outcome?: "cancelled" | "timeout") => reject(fail(error, outcome));
       const rejectAfterDispatch = (reason: "cancelled" | "timeout") => {
         if (!this.pending.delete(id)) return;
+        cloudAbort?.abort();
+        for (const [tabId,member] of this.cloudMembers) if(member.requestId===id) void this.retireCloudMember(tabId);
         clearTimeout(timeout);
         pending.abort?.();
         sendCancel(socket, id);
@@ -1701,6 +2188,8 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
         generation,
         operation,
         timeout,
+        ...(cloudRequest ? { cloudRequest } : {}),
+        ...(cloudTabId!==undefined ? {cloudTabId} : {}),
         resolve: (value) => {
           try {
             const parsed = operation === "pdf"
@@ -1708,10 +2197,21 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
               : operation === "videoStart" || operation === "videoStop"
                 ? personalRecordingTransportSchema.parse(value)
                 : browserOperationResultSchemas[operation].parse(value);
+            if (cloudRequest) {
+              const tab = isRecord(value) && isRecord(value.tab) ? value.tab : null;
+              const tabId = parseCloudNativeTabId(tab?.tabId) ?? NaN;
+              const member=this.cloudMembers.get(tabId);
+              if (!member || member.taskId!==cloudRequest.taskId || member.origin!==cloudRequest.origin ||
+                  member.ownerScope!==cloudRequest.context.ownerScope || member.generation!==generation || member.expiresAtMs<=Date.now() ||
+                  tab?.taskId!==member.taskId || tab?.ownership!=="mcp" || cloudPublicOrigin(tab?.url)!==member.origin) throw Error("Cloud native tab admission not confirmed");
+              this.confirmedCloudMembers.add(member.id);
+            }
             latency.finish("success", { ...metrics, responseBytes: pending.responseBytes, ...extensionLatencyMetrics(pending.timing) });
             if (traced) this.recorder.traceAction(operation, input, startedAt, "success");
             resolve(parsed as never);
           } catch {
+            cloudAbort?.abort();
+            for (const [tabId,member] of this.cloudMembers) if(member.requestId===id) void this.retireCloudMember(tabId);
             rejectWithTiming(
               new AppError(
                 "RELAY_PROTOCOL_ERROR",
@@ -1720,7 +2220,11 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
             );
           }
         },
-        reject: rejectWithTiming,
+        reject: (error) => {
+          cloudAbort?.abort();
+          for (const [tabId,member] of this.cloudMembers) if(member.requestId===id) void this.retireCloudMember(tabId);
+          rejectWithTiming(error);
+        },
       };
       pendingMetrics = pending;
 
@@ -1732,11 +2236,13 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
 
       this.pending.set(id, pending);
       try {
+        const viewer=context && this.cloudViewerContext.get(context);
+        if (viewer && viewer.current()!==true) throw new AppError("OPERATION_CANCELLED","Cloud viewer authority ended before dispatch.");
         const wire = JSON.stringify({
           type: "request",
           id,
           operation,
-          input,
+          input:viewer?.frameDigest && isRecord(input)?{...input,__cloudViewerFrameDigest:viewer.frameDigest,__cloudViewerEventId:viewer.eventId}:input,
           deadlineAt,
           measureTiming: latency.enabled,
         });
@@ -1745,6 +2251,7 @@ export class PersonalBrowserBridge implements PersonalBrowserExecutor {
         socket.send(wire);
       } catch (error) {
         this.pending.delete(id);
+        cloudAbort?.abort();
         clearTimeout(timeout);
         pending.abort?.();
         rejectWithTiming(
@@ -1787,7 +2294,7 @@ function decodeUploadPayload(contentBase64: string): Buffer {
   return bytes;
 }
 
-function parsePersonalBrowserHello(raw: string): PersonalBrowserConnectionInfo | undefined {
+function parsePersonalBrowserHello(raw: string, cloudMode = false, cloudSubresources = false): PersonalBrowserConnectionInfo | undefined {
   if (Buffer.byteLength(raw, "utf8") > MAX_PAYLOAD_BYTES) return undefined;
   let message: unknown;
   try {
@@ -1797,7 +2304,10 @@ function parsePersonalBrowserHello(raw: string): PersonalBrowserConnectionInfo |
   }
   if (!isRecord(message) || message.type !== "hello") return undefined;
   if (message.protocolVersion !== PERSONAL_BROWSER_PROTOCOL_VERSION) return undefined;
-  if (message.browser !== "chrome" || message.profile !== "personal") return undefined;
+  if (message.browser !== "chrome" || message.profile !== "personal" ||
+      (cloudMode ? message.cloudProviderVersion !== 1 || message.cloudDnrReady !== true :
+        message.cloudProviderVersion !== undefined || message.cloudDnrReady !== undefined) ||
+      (cloudSubresources ? message.cloudSubresourceDnrReady!==true : message.cloudSubresourceDnrReady!==undefined)) return undefined;
   if (typeof message.extensionVersion !== "string" ||
       message.extensionVersion.length < 1 || message.extensionVersion.length > 100) {
     return undefined;

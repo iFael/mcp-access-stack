@@ -1,6 +1,8 @@
 /** Explicit finite VM2 page input. This decodes text, not authorization. The
  * receiver must still match the private live lease, selected Page, desktop
  * capability and input safety gate before touching any browser. */
+import { isBrowserOnlyViewerTaskId } from "./browser-only-inherited-authority.js";
+
 export const MAX_BROWSER_ONLY_DESKTOP_INPUT_BYTES = 4_096;
 export const MAX_BROWSER_ONLY_DESKTOP_INPUT_MS = 1_000;
 const MAX_SEQUENCE = 65_535;
@@ -17,11 +19,11 @@ const PAGE_KEYS = ["ArrowDown", "ArrowLeft", "ArrowRight", "ArrowUp", "Backspace
 const encode = new TextEncoder();
 
 type Coordinates = Readonly<{ x: number; y: number; width: number; height: number }>;
-export type BrowserOnlyDesktopEvent =
+export type BrowserOnlyDesktopEvent = Readonly<{ frameDigest?: string }> & (
   | (Coordinates & Readonly<{ kind: "click" }>)
   | (Coordinates & Readonly<{ kind: "scroll"; deltaX: number; deltaY: number }>)
   | Readonly<{ kind: "key"; key: typeof PAGE_KEYS[number] }>
-  | Readonly<{ kind: "text"; text: string }>;
+  | Readonly<{ kind: "text"; text: string }>);
 
 export type BrowserOnlyDesktopClientMessage =
   | Readonly<{ type: "proof"; id: string; signature: string }>
@@ -68,20 +70,24 @@ function read(raw: unknown): Record<string, unknown> | null {
 }
 export function parseBrowserOnlyDesktopEvent(v: unknown): BrowserOnlyDesktopEvent | null {
   if (!record(v)) return null;
-  if (v.kind === "key") return exact(v, ["kind", "key"]) && PAGE_KEYS.includes(v.key as typeof PAGE_KEYS[number])
-    ? Object.freeze({ kind: "key", key: v.key as typeof PAGE_KEYS[number] }) : null;
+  const digest = Object.hasOwn(v,"frameDigest") ? v.frameDigest : undefined;
+  if (Object.hasOwn(v,"frameDigest") && !accepts(digest,SHA)) return null;
+  const frame = typeof digest==="string" ? {frameDigest:digest} : {};
+  const fields=(keys: string[])=>typeof digest==="string"?[...keys,"frameDigest"]:keys;
+  if (v.kind === "key") return exact(v, fields(["kind", "key"])) && PAGE_KEYS.includes(v.key as typeof PAGE_KEYS[number])
+    ? Object.freeze({ kind: "key", key: v.key as typeof PAGE_KEYS[number], ...frame }) : null;
   if (v.kind === "text") {
-    return exact(v, ["kind", "text"]) && typeof v.text === "string" && v.text.length > 0 &&
+    return exact(v, fields(["kind", "text"])) && typeof v.text === "string" && v.text.length > 0 &&
       v.text.length <= MAX_TEXT_BYTES && encode.encode(v.text).byteLength <= MAX_TEXT_BYTES &&
-      !/[\p{Cc}\p{Cs}]/u.test(v.text) ? Object.freeze({ kind: "text", text: v.text }) : null;
+      !/[\p{Cc}\p{Cs}]/u.test(v.text) ? Object.freeze({ kind: "text", text: v.text, ...frame }) : null;
   }
   if (!range(v.width, 1, MAX_VIEWPORT) || !range(v.height, 1, MAX_VIEWPORT) ||
       !range(v.x, 0, v.width - 1) || !range(v.y, 0, v.height - 1)) return null;
   const coordinates = { x: v.x, y: v.y, width: v.width, height: v.height };
-  if (v.kind === "click" && exact(v, ["kind", "x", "y", "width", "height"])) return Object.freeze({ kind: "click", ...coordinates });
-  if (v.kind === "scroll" && exact(v, ["kind", "x", "y", "width", "height", "deltaX", "deltaY"]) &&
+  if (v.kind === "click" && exact(v, fields(["kind", "x", "y", "width", "height"]))) return Object.freeze({ kind: "click", ...coordinates, ...frame });
+  if (v.kind === "scroll" && exact(v, fields(["kind", "x", "y", "width", "height", "deltaX", "deltaY"])) &&
       range(v.deltaX, -MAX_SCROLL, MAX_SCROLL) && range(v.deltaY, -MAX_SCROLL, MAX_SCROLL) &&
-      (v.deltaX !== 0 || v.deltaY !== 0)) return Object.freeze({ kind: "scroll", ...coordinates, deltaX: v.deltaX, deltaY: v.deltaY });
+      (v.deltaX !== 0 || v.deltaY !== 0)) return Object.freeze({ kind: "scroll", ...coordinates, deltaX: v.deltaX, deltaY: v.deltaY, ...frame });
   return null;
 }
 export function parseBrowserOnlyDesktopClient(raw: unknown): BrowserOnlyDesktopClientMessage | null {
@@ -103,7 +109,7 @@ export function parseBrowserOnlyDesktopBinding(v: unknown): BrowserOnlyDesktopIn
       !["ownerUserId", "registrationId", "runtimeId", "tabId"].every(k => accepts(v[k], TOKEN)) ||
       !["operationId", "sessionId", "browserEpoch"].every(k => accepts(v[k], UUID)) ||
       typeof v.attemptId !== "string" || !v.attemptId.startsWith("bca_") || !UUID.test(v.attemptId.slice(4)) ||
-      typeof v.taskId !== "string" || !v.taskId.startsWith("task-") || !UUID.test(v.taskId.slice(5)) ||
+      !isBrowserOnlyViewerTaskId(v.taskId) ||
       !accepts(v.siteId, SITE) || !accepts(v.originSha256, SHA) ||
       !["slotRevision", "connectionGeneration", "policyRevision", "selectionRevision", "leaseExpiresAtMs"]
         .every(k => range(v[k], 1))) return null;

@@ -2,6 +2,7 @@ import { describe, expect, it } from "@jest/globals";
 
 import {
   prepareBrowserOnlyInitialProof,
+  prepareBrowserOnlyChallengeRequest,
   signBrowserOnlyInitialProof,
   type BrowserOnlySignerBinding,
 } from "../../../src/edge/browser-only-initial-proof-signer.js";
@@ -35,6 +36,15 @@ const claims = {
 };
 
 describe("VM2 initial proof claim admission", () => {
+  it("v2 root-pinned binding signs only a short fresh Edge challenge after historical enrollment expiry", () => {
+    const later = binding.grantExpiresAtMs + 1000;
+    const next = {...challenge,issuedAtMs:later-1,expiresAtMs:later+17_999};
+    expect(prepareBrowserOnlyInitialProof(next,binding,later)).toBeNull();
+    expect(prepareBrowserOnlyChallengeRequest(binding,"bcr_"+operationId,later)).toBeNull();
+    expect(prepareBrowserOnlyInitialProof(next,{...binding,schemaVersion:2},later)).not.toBeNull();
+    expect(prepareBrowserOnlyChallengeRequest({...binding,schemaVersion:2},"bcr_"+operationId,later)).not.toBeNull();
+    expect(prepareBrowserOnlyInitialProof({...next,expiresAtMs:later+60_001},{...binding,schemaVersion:2},later)).toBeNull();
+  });
   it("constructs only the exact claims accepted by Edge and never rounds expiration up", async () => {
     expect(prepareBrowserOnlyInitialProof(challenge, binding, now)).toEqual({
       payload: claims, expiresAtMs: 1_950_000_017_000,

@@ -32,6 +32,11 @@ on:
           - none
           - native
           - launch
+      vm2_native_rotation:
+        description: Activate an independently verified atomic V2 native + launch rotation
+        required: false
+        default: false
+        type: boolean
       operation_id:
         description: Stable UUID identifying the one-shot Edge catalog operation
         required: true
@@ -55,6 +60,9 @@ jobs:
       stage_operation_id: ${{ steps.stage.outputs.operation_id }}
       active_deployment_id: ${{ steps.stage.outputs.active_deployment_id }}
       active_version_id: ${{ steps.stage.outputs.active_version_id }}
+      rotation_artifact_run_id: ${{ steps.stage.outputs.rotation_artifact_run_id }}
+      rotation_artifact_id: ${{ steps.stage.outputs.rotation_artifact_id }}
+      rotation_witness_sha256: ${{ steps.stage.outputs.rotation_witness_sha256 }}
     steps:
       - name: Pin one main CI and independently successful staged version without credentials
         id: stage
@@ -67,6 +75,7 @@ jobs:
           EXPECTED_ACTIVE_VERSION_ID: ${{ inputs.expected_active_version_id }}
           OPERATION_ID: ${{ inputs.operation_id }}
           EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
+          EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "iFael/mcp-access-stack" ]]
@@ -113,11 +122,26 @@ jobs:
           [[ "$tagged" == "EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=mcp-edge-stage-$stage_operation_id version_id=$version_id" ]] || { echo "::error::EDGE_CATALOG_STAGE_TAG_RECEIPT_UNVERIFIED"; exit 1; }
 
           vm2_stage_receipt="$(awk 'match($0, /EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=/) { print substr($0,RSTART) }' <<< "$stage_log")"
+          [[ "$EDGE_VM2_NATIVE_ROTATION" == false || ( "$EDGE_VM2_NATIVE_ROTATION" == true && "$EDGE_VM2_ROLLOUT_LANE" == native ) ]]
+          rotation_receipt="$(awk 'match($0, /EDGE_CAS_STAGE_VM2_ROTATION_WITNESS_VERIFIED operation_id=/) { print substr($0,RSTART) }' <<< "$stage_log")"
+          suffix=""
+          if [[ "$EDGE_VM2_NATIVE_ROTATION" == true ]]; then
+            suffix=" rotation=true"
+            pattern="^EDGE_CAS_STAGE_VM2_ROTATION_WITNESS_VERIFIED operation_id=$stage_operation_id signer_run_id=([1-9][0-9]{0,14}) signed_artifact_id=([1-9][0-9]{0,14}) witness_sha256=([a-f0-9]{64})$"
+            [[ "$rotation_receipt" =~ $pattern ]]
+            {
+              echo "rotation_artifact_run_id=${BASH_REMATCH[1]}"
+              echo "rotation_artifact_id=${BASH_REMATCH[2]}"
+              echo "rotation_witness_sha256=${BASH_REMATCH[3]}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            [[ -z "$rotation_receipt" ]]
+          fi
           case "$EDGE_VM2_ROLLOUT_LANE" in
             none|"") [[ -z "$vm2_stage_receipt" ]] ;;
             native|launch)
               [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid && "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]]
-              [[ "$vm2_stage_receipt" == "EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=$EDGE_VM2_ROLLOUT_LANE version_id=$version_id" ]]
+              [[ "$vm2_stage_receipt" == "EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=$EDGE_VM2_ROLLOUT_LANE$suffix version_id=$version_id" ]]
               ;;
             *) exit 1 ;;
           esac
@@ -148,9 +172,11 @@ jobs:
     environment: public-release
     env:
       EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
+      EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
     permissions:
       contents: read
       actions: read
+      id-token: write
     steps:
       - name: Checkout exact main without credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -203,6 +229,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
           EDGE_CATALOG_STAGE_OPERATION_ID: ${{ needs.preflight.outputs.stage_operation_id }}
+          VM2_ROTATION_ARTIFACT_RUN_ID: ${{ needs.preflight.outputs.rotation_artifact_run_id }}
+          VM2_ROTATION_ARTIFACT_ID: ${{ needs.preflight.outputs.rotation_artifact_id }}
+          VM2_ROTATION_WITNESS_SHA256: ${{ needs.preflight.outputs.rotation_witness_sha256 }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ needs.preflight.outputs.active_deployment_id }}
@@ -214,7 +243,7 @@ jobs:
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$EXPECTED_MAIN_SHA" ]]
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
-          unset GH_TOKEN
+          if [[ "$EDGE_VM2_NATIVE_ROTATION" != true ]]; then unset GH_TOKEN; fi
           node tooling/release/activate-edge-catalog.mjs deploy
       - name: ONE authenticated candidate preparation after verified deployment
         shell: bash

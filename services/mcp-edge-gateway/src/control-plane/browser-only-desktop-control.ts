@@ -17,6 +17,8 @@ type DesktopAuthority = Readonly<{
   origin: string; ownerUserId: string; credentialVersion: string; clientId: string;
   registrationId: string; runtimeId: string; slotRevision: number; serverKeyFingerprint: string;
   sitePolicyRevision: number; expiresAtMs: number;
+  /** Private native provider marker; absent for the existing configured-site lane. */
+  nativeProvider?: true;
 }>;
 type DesktopOwnerSession = Pick<DesktopAuthority, "ownerUserId" | "credentialVersion"> &
   Readonly<{ sessionId: string; setupSessionExpiresAtMs: number }>;
@@ -46,6 +48,11 @@ type Ports = Readonly<{
   readCurrentControlScope(tx: AdminStorage, connection: object): Promise<DesktopControlSnapshot | null>;
   // Server-only effect outside retryable storage transactions, under the shared lane.
   selectViewerAfterProof?(scope: DesktopControlSnapshot): boolean;
+  /** Start the exact admitted native peer control after PoP and selection. The
+   * synchronous entry may send, but the actual peer ACK must be awaited outside
+   * the shared lane. No native input is admitted while this is outstanding. */
+  openNativeControl?(connection: object, scope: DesktopControlSnapshot, expiresAtMs: number): Promise<boolean> | null;
+  retireNativeControl?(connection: object, reason: "expired" | "retired"): void;
   // Separately proves the selected Page is open for normal input, not in
   // protected/login state. Do not map read-only phase or consent to this proof.
   readInputAdmission(tx: AdminStorage, scope: DesktopControlSnapshot, connection: object): Promise<boolean>;
@@ -91,12 +98,19 @@ async function digest(values: readonly unknown[]): Promise<string> {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(values)))));
 }
 async function anchor(s: DesktopAuthority): Promise<string> {
-  return digest([DOMAIN, s.origin, s.ownerUserId, s.credentialVersion, s.clientId, s.registrationId, s.runtimeId,
-    s.slotRevision, s.serverKeyFingerprint, s.sitePolicyRevision, s.expiresAtMs]);
+  // Durable native consent and identity anchor the approved desktop key, not
+  // a rotating physical/member or OAuth deadline. Legacy storage stays exactly
+  // compatible. Every challenge, active scope and input still checks expiry.
+  return digest(s.nativeProvider === true
+    ? [DOMAIN + ":native", s.origin, s.ownerUserId, s.credentialVersion, s.clientId, s.registrationId, s.runtimeId,
+      s.slotRevision, s.serverKeyFingerprint, s.sitePolicyRevision]
+    : [DOMAIN, s.origin, s.ownerUserId, s.credentialVersion, s.clientId, s.registrationId, s.runtimeId,
+      s.slotRevision, s.serverKeyFingerprint, s.sitePolicyRevision, s.expiresAtMs]);
 }
 async function selection(s: DesktopControlSnapshot): Promise<string> {
   return digest([await anchor(s), s.operationId, s.attemptId, s.browserEpoch, s.connectionGeneration, s.sessionId,
-    s.taskId, s.tabId, s.selectionRevision, s.siteId, s.originSha256, s.leaseExpiresAtMs]);
+    s.taskId, s.tabId, s.selectionRevision, s.siteId, s.originSha256, s.leaseExpiresAtMs,
+    ...(s.nativeProvider === true ? [s.expiresAtMs] : [])]);
 }
 function isAnchor(s: DesktopAuthority, origin: string): boolean {
   return s.origin === origin && [s.ownerUserId, s.credentialVersion, s.clientId, s.registrationId, s.runtimeId].every(bounded) &&
@@ -179,6 +193,8 @@ export class BrowserOnlyDesktopControl {
   readonly #pending = new WeakMap<object, ControlRequest>();
   readonly #sessions = new WeakMap<object, ControlSession>();
   #active: object | undefined;
+  #opening: Readonly<{ connection: object; permit: ControlSession }> | undefined;
+  #nativeActive: Readonly<{ connection: object; timer: ReturnType<typeof setTimeout> }> | undefined;
 
   constructor(private readonly ports: Ports) {}
 
@@ -245,7 +261,7 @@ export class BrowserOnlyDesktopControl {
           if (Date.now() >= expiresAtMs || request.signal.aborted) throw new Error("VM2 desktop observation expired");
           return true;
         });
-        if (observed) this.#active = undefined;
+        if (observed) this.retireControls();
         return observed;
       });
     } catch { return false; }
@@ -268,7 +284,7 @@ export class BrowserOnlyDesktopControl {
           await tx.delete(DRAFT_KEY);
           return true;
         });
-        if (revoked) this.#active = undefined;
+        if (revoked) this.retireControls();
         return revoked;
       });
     } catch { return false; }
@@ -300,12 +316,13 @@ export class BrowserOnlyDesktopControl {
 
   async confirmControl(connection: object, id: string, signature: string): Promise<boolean> {
     if (this.#closed.has(connection) || !this.ports.enabled() || !UUID.test(id) || !SIGNATURE.test(signature)) return false;
+    let opening: Readonly<{ connection: object; permit: ControlSession }> | undefined;
     try {
-      return await this.ports.runSerialized(async () => {
+      const prepared = await this.ports.runSerialized(async () => {
         const c = this.#pending.get(connection);
         // The challenge cannot be moved to another socket or retried on this one.
         this.#pending.delete(connection);
-        if (!c || c.id !== id || Date.now() >= c.expiresAtMs || !await verifies(c.publicKey, c.statement, signature)) return false;
+        if (!c || c.id !== id || Date.now() >= c.expiresAtMs || !await verifies(c.publicKey, c.statement, signature)) return null;
         const result = await this.ports.transact(async tx => {
           const s = await this.ports.readCurrentControlScope(tx, connection);
           const row = device(await tx.get(RECORD_KEY));
@@ -316,13 +333,63 @@ export class BrowserOnlyDesktopControl {
             expiresAtMs: Math.min(s.expiresAtMs, s.leaseExpiresAtMs, Date.now() + SESSION_MS) } };
         });
         if (!result || this.#closed.has(connection) || Date.now() >= Math.min(c.expiresAtMs, result.permit.expiresAtMs) ||
-            !this.ports.enabled() || this.ports.selectViewerAfterProof?.(result.scope) === false) return false;
-        if (this.#active) this.drop(this.#active);
+            !this.ports.enabled() || this.ports.selectViewerAfterProof?.(result.scope) === false) return null;
+        this.retireControls();
+        if (result.scope.nativeProvider !== true) {
+          this.#active = connection;
+          this.#sessions.set(connection, result.permit);
+          return { legacy: true } as const;
+        }
+        if (!this.ports.openNativeControl || !this.ports.retireNativeControl) return null;
+        // Reserve the single control before invoking the server-only sender.
+        // Its ACK must be actual, not a queued send or viewer/grant existence.
+        opening = Object.freeze({ connection, permit: result.permit });
+        this.#opening = opening;
+        const ack = this.ports.openNativeControl(connection, result.scope, result.permit.expiresAtMs);
+        if (!ack) { this.drop(connection); return null; }
+        return { legacy: false, result, proofDeadline: c.expiresAtMs, publicKey: c.publicKey, ack, opening } as const;
+      });
+      if (!prepared) return false;
+      if (prepared.legacy) return true;
+      // Inbound ACK handling may need the same lane. Never await it inside
+      // the account storage transaction or serialized authority mutation.
+      const deadline = Math.min(prepared.proofDeadline, prepared.result.permit.expiresAtMs, Date.now() + 3000);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let accepted = false;
+      try {
+        accepted = await Promise.race([prepared.ack,
+          new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); })]);
+      } finally { clearTimeout(timer); }
+      return await this.ports.runSerialized(async () => {
+        const current = () => accepted === true && this.#opening === prepared.opening &&
+          !this.#closed.has(connection) && this.ports.enabled() && Date.now() < deadline;
+        const verified = current() && await this.ports.transact(async tx => {
+          const scope = await this.ports.readCurrentControlScope(tx, connection);
+          const row = device(await tx.get(RECORD_KEY));
+          return !!scope && scope.nativeProvider === true && isScope(scope, this.ports.origin) &&
+            !!row && row.state === "approved" && row.revision === prepared.result.permit.revision &&
+            row.publicKey === prepared.publicKey && row.ownerUserId === scope.ownerUserId &&
+            row.anchor === await anchor(scope) && prepared.result.permit.scopeDigest === await selection(scope) &&
+            await this.ports.readInputAdmission(tx, scope, connection);
+        });
+        if (!verified || !current()) {
+          if (this.#opening === prepared.opening) this.drop(connection);
+          return false;
+        }
+        this.#opening = undefined;
         this.#active = connection;
-        this.#sessions.set(connection, result.permit);
+        this.#sessions.set(connection, prepared.result.permit);
+        const permit = prepared.result.permit;
+        const timer = setTimeout(() => {
+          if (this.#active === connection && this.#sessions.get(connection) === permit) this.drop(connection, "expired");
+        }, Math.max(0, permit.expiresAtMs - Date.now()));
+        this.#nativeActive = Object.freeze({ connection, timer });
         return true;
       });
-    } catch { return false; }
+    } catch {
+      if (opening && this.#opening === opening) this.drop(connection);
+      return false;
+    }
   }
 
   async dispatchControl(connection: object, dispatch: (scope: DesktopControlSnapshot) => boolean): Promise<boolean> {
@@ -361,9 +428,22 @@ export class BrowserOnlyDesktopControl {
     this.drop(connection);
   }
 
-  private drop(connection: object): void {
+  private retireControls(): void {
+    if (this.#opening) this.drop(this.#opening.connection);
+    if (this.#active) this.drop(this.#active);
+  }
+
+  private drop(connection: object, reason: "expired" | "retired" = "retired"): void {
     this.#pending.delete(connection);
     this.#sessions.delete(connection);
     if (this.#active === connection) this.#active = undefined;
+    let native = false;
+    if (this.#opening?.connection === connection) { this.#opening = undefined; native = true; }
+    if (this.#nativeActive?.connection === connection) {
+      clearTimeout(this.#nativeActive.timer);
+      this.#nativeActive = undefined;
+      native = true;
+    }
+    if (native) this.ports.retireNativeControl?.(connection, reason);
   }
 }

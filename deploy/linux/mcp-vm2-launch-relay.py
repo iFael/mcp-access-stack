@@ -14,9 +14,13 @@ from urllib.parse import urlsplit
 
 RELAY_PATH = "/internal/vm2-launch/v1/relay"
 SOCKET_PATH = "/run/mcp-vm2-launch-broker.sock"
+ACQUIRE_SOCKET_PATH = "/run/mcp-vm2-off-artifact-acquire.sock"
 MAX_FRAME = 8192
 NETWORK_SECONDS = 5
 HOST_OBSERVE_SECONDS = 20
+HOST_RELEASE_GRANT_SECONDS = 34
+HOST_INSTALL_STATUS_SECONDS = 8
+HOST_ACQUIRE_SECONDS = 55
 HOST_LAUNCH_SECONDS = 30
 IDLE_SECONDS = 5
 MIN_BACKOFF_SECONDS = 5
@@ -106,6 +110,71 @@ def accepted_job(value):
             and prior["intentSha256"] is None or 0 < generation <= (2**53 - 1)
             and type(prior["operationId"]) is str and type(prior["intentSha256"]) is str
             and LOWER_HEX_64.fullmatch(prior["intentSha256"]))
+    if value["kind"] in ("observe-release-transition", "observe-release-pending-grant"):
+        field = "releasePendingGrant" if value["kind"] == "observe-release-pending-grant" else "releaseTransition"
+        if not fields(payload, (field,)) or not fields(payload[field],
+                ("nonce", "priorIntent", "priorIntentSha256", "priorGeneration")):
+            return False
+        q = payload[field]
+        intent, generation = q["priorIntent"], q["priorGeneration"]
+        return (type(q["nonce"]) is str and bool(UUID_V4.fullmatch(q["nonce"]))
+            and type(q["priorIntentSha256"]) is str and bool(LOWER_HEX_64.fullmatch(q["priorIntentSha256"]))
+            and type(generation) is int and 0 < generation <= (2**53 - 1)
+            and fields(intent, ("version", "operationId", "kind", "policyRevision", "binding",
+                "priorGeneration", "priorChallengeExpiresAtMs", "issuedAtMs", "expiresAtMs"))
+            and type(intent["version"]) is int and intent["version"] == 2
+            and type(intent["operationId"]) is str and bool(UUID_V4.fullmatch(intent["operationId"]))
+            and intent["operationId"] != q["nonce"]
+            and type(intent["priorGeneration"]) is int and intent["priorGeneration"] == generation - 1)
+    if value["kind"] == "acquire-off-artifact":
+        if not fields(payload, ("plan", "signature", "downloadUrl")):
+            return False
+        plan, sig, url = payload["plan"], payload["signature"], payload["downloadUrl"]
+        return (fields(plan, ("version", "kind", "operationId", "policyRevision", "priorIntent", "priorIntentSha256",
+                "priorGeneration", "artifact", "catalogContractRevision", "zipLength", "zipSha256", "urlSha256",
+                "issuedAtMs", "expiresAtMs"))
+            and type(plan["version"]) is int and plan["version"] == 1 and plan["kind"] == "acquire-off-artifact"
+            and plan["issuedAtMs"] == issued and plan["expiresAtMs"] == expiry and type(plan["operationId"]) is str
+            and bool(UUID_V4.fullmatch(plan["operationId"])) and type(sig) is str and bool(LOWER_HEX_128.fullmatch(sig))
+            and type(url) is str and 1 <= len(url) <= 4096 and url.startswith("https://")
+            and all(33 <= ord(c) <= 126 for c in url))
+    if value["kind"] == "prepare-off-grant":
+        if not fields(payload, ("offPrepare",)) or not fields(payload["offPrepare"], ("intent", "signature")):
+            return False
+        wire = payload["offPrepare"]
+        intent, signature = wire["intent"], wire["signature"]
+        return (fields(intent, ("version", "kind", "operationId", "policyRevision", "acquisitionOperationId",
+                "acquisitionPlanSha256", "priorIntent", "priorIntentSha256", "priorGeneration", "artifact",
+                "catalogContractRevision", "issuedAtMs", "expiresAtMs"))
+            and type(intent["version"]) is int and intent["version"] == 1 and intent["kind"] == "prepare-off-install-grant"
+            and intent["expiresAtMs"] == expiry and type(intent["operationId"]) is str
+            and bool(UUID_V4.fullmatch(intent["operationId"])) and type(signature) is str
+            and bool(LOWER_HEX_128.fullmatch(signature)))
+    if value["kind"] == "observe-prepare-off-grant":
+        if not fields(payload, ("offPrepareStatus",)) or not fields(payload["offPrepareStatus"], ("operationId", "intentSha256")):
+            return False
+        q = payload["offPrepareStatus"]
+        return (type(q["operationId"]) is str and bool(UUID_V4.fullmatch(q["operationId"]))
+            and type(q["intentSha256"]) is str and bool(LOWER_HEX_64.fullmatch(q["intentSha256"])))
+    if value["kind"] == "install-off":
+        if not fields(payload, ("offInstall",)) or not fields(payload["offInstall"], ("intent", "signature")):
+            return False
+        wire = payload["offInstall"]
+        intent, signature = wire["intent"], wire["signature"]
+        return (fields(intent, ("version", "kind", "operationId", "policyRevision", "priorIntent", "priorIntentSha256",
+                "priorGeneration", "candidateKey", "grantSha256", "artifact", "issuedAtMs", "expiresAtMs"))
+            and type(intent["version"]) is int and intent["version"] == 1 and intent["kind"] == "install-off"
+            and intent["expiresAtMs"] == expiry and type(intent["operationId"]) is str
+            and bool(UUID_V4.fullmatch(intent["operationId"])) and type(signature) is str
+            and bool(LOWER_HEX_128.fullmatch(signature)))
+    if value["kind"] == "observe-install-off":
+        if not fields(payload, ("offInstallStatus",)) or not fields(payload["offInstallStatus"],
+                ("operationId", "intentSha256", "candidateKey", "grantSha256")):
+            return False
+        q = payload["offInstallStatus"]
+        return (type(q["operationId"]) is str and bool(UUID_V4.fullmatch(q["operationId"]))
+            and all(type(q[k]) is str and LOWER_HEX_64.fullmatch(q[k])
+                    for k in ("intentSha256", "candidateKey", "grantSha256")))
     if value["kind"] == "launch":
         return (fields(payload, ("intent", "signature")) and type(payload["intent"]) is dict
             and payload["intent"].get("expiresAtMs") == expiry and type(payload["signature"]) is str
@@ -140,14 +209,18 @@ def send_to_host(job):
     # Root's reply is trusted only on the fixed, kernel-credential-checked socket.
     # Once sending begins, any transport error is an unknown effect, not retryable.
     expires_at_ms = job["expiresAtMs"]
-    local_cap = HOST_OBSERVE_SECONDS if job["kind"] == "observe-off" else HOST_LAUNCH_SECONDS
+    local_cap = (HOST_LAUNCH_SECONDS if job["kind"] in ("launch", "install-off", "prepare-off-grant") else
+                 HOST_RELEASE_GRANT_SECONDS if job["kind"] == "observe-release-pending-grant" else
+                 HOST_INSTALL_STATUS_SECONDS if job["kind"] in ("observe-install-off", "observe-prepare-off-grant") else
+                 HOST_ACQUIRE_SECONDS if job["kind"] == "acquire-off-artifact" else HOST_OBSERVE_SECONDS)
     deadline = time.monotonic() + min(local_cap, (expires_at_ms - epoch_ms()) / 1000)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("expired")
         client.settimeout(remaining)
-        client.connect(SOCKET_PATH)
+        # Two fixed root-owned sockets, selected only by the validated kind.
+        client.connect(ACQUIRE_SOCKET_PATH if job["kind"] == "acquire-off-artifact" else SOCKET_PATH)
         pid, uid, _gid = struct.unpack("=iii", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("=iii")))
         if pid <= 0 or uid != 0:
             raise PermissionError("wrong peer")
@@ -195,9 +268,14 @@ def run():
                 outcome = send_to_host(job)
             except (OSError, ValueError, TypeError):
                 outcome = {"status": "reconciliation-required"}
-            # Poll claimed this request durably. No repeat of the UDS request or
-            # acknowledgement, even if the connection failed or the agent restarts.
-            post(edge_host, token, tls, {"version": 1, "kind": "finish",
+            finally:
+                if job["kind"] == "acquire-off-artifact":
+                    # Neither raw URL nor response bodies are printed/copied to disk.
+                    job["payload"].pop("downloadUrl", None)
+            # Exactly one acknowledgement. Acquisition uses its independent
+            # immutable Edge/host journal and memory-only completion path.
+            kind = "finish-acquire" if job["kind"] == "acquire-off-artifact" else "finish"
+            post(edge_host, token, tls, {"version": 1, "kind": kind,
                 "requestId": job["requestId"], "result": outcome}, False)
         except (OSError, http.client.HTTPException, ValueError, TypeError):
             time.sleep(backoff)

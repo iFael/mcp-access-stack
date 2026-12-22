@@ -344,6 +344,25 @@ describe("Edge catalog workflows",()=>{
       status:"observed",operationId,runId:4242001,state:"completed",conclusion:"success",
     });
   });
+  it("binds an exact VM2 rotation to the original receipt and refuses changed pins",async()=>{
+    const f=edgeSetup();
+    const stage:GitHubReleaseWorkflowInput={...edge,workflow:"edge-cas-candidate-stage.yml",
+      vm2RolloutLane:"native",vm2NativeRotation:true,expectedContractRevision:"b".repeat(64),
+      expectedActiveDeploymentId:"11111111-2222-4333-8444-555555555556",
+      expectedActiveVersionId:"11111111-2222-4333-8444-555555555557"};
+    await expect(f.coordinator.dispatch({...stage,owner:"other"},context)).rejects.toMatchObject({code:"INVALID_ARGUMENT"});
+    expect(await f.coordinator.dispatch(stage,context)).toEqual({status:"submitted",operationId});
+    expect(f.calls).toEqual([{workflow:stage.workflow,details:{operation_id:operationId,
+      vm2_rollout_lane:"native",vm2_native_rotation:"true",expected_contract_revision:stage.expectedContractRevision,
+      expected_active_deployment_id:stage.expectedActiveDeploymentId,expected_active_version_id:stage.expectedActiveVersionId}}]);
+    await expect(f.coordinator.reconcile({...stage,expectedActiveVersionId:"11111111-2222-4333-8444-555555555558"},context)).rejects.toBeDefined();
+    await expect(f.coordinator.reconcile({...stage,vm2AcquireOnly:true},context)).rejects.toBeDefined();
+    f.addRun(stage.workflow,"mcp-edge-stage-"+operationId);
+    expect((await f.coordinator.reconcile(stage,context)).status).toBe("observed");
+    const fresh=edgeSetup();fresh.addRun(stage.workflow,"mcp-edge-stage-"+operationId);
+    expect((await fresh.coordinator.reconcile(stage,context)).status).toBe("outcome_unknown");
+    expect(f.calls).toHaveLength(1);
+  });
   it("forwards the stage run id to the activation and finds each run by its own title",async()=>{
     const f=edgeSetup();
     const activation:GitHubReleaseWorkflowInput={...edge,workflow:"edge-catalog-activate.yml",stageRunId:40033066092};

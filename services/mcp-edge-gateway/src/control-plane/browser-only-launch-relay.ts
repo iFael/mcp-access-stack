@@ -1,6 +1,9 @@
-import { readVm2LaunchBinding, readVm2LaunchIntent, readVm2LaunchReceipt, vm2LaunchIntentSha256,
-  isVm2LaunchDigest, isVm2LaunchOperationId, type Vm2LaunchIntent, type Vm2LaunchBinding,
-  type Vm2LaunchHostClaim } from "@vs-code-gpt/shared/browser-only-launch-contract";
+import { readVm2LaunchBinding, readVm2LaunchBootBinding, readVm2AnyLaunchIntent, readVm2LaunchReceipt, vm2LaunchIntentSha256,
+  isVm2LaunchDigest, isVm2LaunchOperationId, type Vm2AnyLaunchIntent, type Vm2LaunchBinding, type Vm2LaunchBootBinding,
+  readVm2OffInstallIntent, vm2OffInstallIntentSha256, readVm2OffPrepareIntent, vm2OffPrepareIntentSha256, type Vm2OffPrepareIntent,
+  type Vm2OffInstallIntent, type Vm2LaunchBootIntent, type Vm2LaunchHostClaim } from "@vs-code-gpt/shared/browser-only-launch-contract";
+
+import { Vm2EphemeralOffAcquireRelay, type OffAcquireReceipt, type OffAcquireStateAuthority } from "./native-off-acquire-ephemeral-relay.js";
 
 export const BROWSER_ONLY_LAUNCH_RELAY_PATH = "/internal/vm2-launch/v1/relay";
 const RECORD = "browser-only:launch-relay:v1";
@@ -18,11 +21,53 @@ export interface BrowserOnlyLaunchRelayEnv {
 export type LaunchRelayPrior = { operationId: string; intentSha256: string; connectionGeneration: number };
 export type LaunchRelayOff =
   | { version: 1; kind: "host-off"; policyRevision: number; binding: Vm2LaunchBinding; connectionGeneration: 0; observedAtMs: number }
+  | { version: 2; kind: "host-off"; policyRevision: number; binding: Vm2LaunchBootBinding; connectionGeneration: 0; observedAtMs: number }
   | { version: 1; kind: "slot-off"; operationId: string; intentSha256: string; connectionGeneration: number; observedAtMs: number };
-export type LaunchRelayEnvelope = { intent: Vm2LaunchIntent; signature: string };
+export type LaunchRelayEnvelope = { intent: Vm2AnyLaunchIntent; signature: string };
 type StatusQuery = LaunchRelayPrior | { operationId: null; intentSha256: null; connectionGeneration: 0 };
-type Work =
+export type LaunchRelayReleaseQuery = Readonly<{
+  nonce: string;
+  priorIntent: Vm2LaunchBootIntent;
+  priorIntentSha256: string;
+  priorGeneration: number;
+}>;
+export type LaunchRelayReleaseWitness = Readonly<{
+  version: 1;
+  kind: "installed-release-off";
+  nonce: string;
+  priorIntentSha256: string;
+  priorGeneration: number;
+  binding: Vm2LaunchBootBinding;
+  artifact: Readonly<{
+    repositoryId: string; sourceCommit: string; archiveLength: number; archiveSha256: string;
+    manifestSha256: string; bundleSha256: string; runId: string; runAttempt: 1; artifactId: string;
+  }>;
+  grantSha256: string;
+  settledSha256: string;
+  observedAtMs: number;
+}>;
+export type LaunchRelayPendingGrant = Readonly<{
+  version: 1; kind: "prepared-release-off-grant"; nonce: string; priorIntentSha256: string; priorGeneration: number;
+  priorBinding: Vm2LaunchBootBinding; artifact: LaunchRelayReleaseWitness["artifact"];
+  grantSha256: string; candidateKey: string; grantExpiresAtMs: number; observedAtMs: number;
+}>;
+export type LaunchRelayInstallSelector = Readonly<{operationId:string;intentSha256:string;candidateKey:string;grantSha256:string}>;
+export type LaunchRelayInstallResult = LaunchRelayInstallSelector & Readonly<{
+  version:1;status:"install-dispatched"|"installed-off"|"reconciliation-required";
+}>;
+export type OffPrepareSelector=Readonly<{operationId:string;intentSha256:string}>;
+export type OffPrepareResult=OffPrepareSelector & (
+  Readonly<{version:1;status:"prepare-dispatched"|"reconciliation-required"}> |
+  Readonly<{version:1;status:"pending-prepared";candidateKey:string;grantSha256:string}>);
+type InstallWork =
+  | { kind:"prepare-off-grant";payload:{offPrepare:{intent:Vm2OffPrepareIntent;signature:string}} }
+  | { kind:"observe-prepare-off-grant";payload:{offPrepareStatus:OffPrepareSelector} }
+  | { kind:"observe-release-pending-grant"; payload:{releasePendingGrant:LaunchRelayReleaseQuery} }
+  | { kind:"install-off"; payload:{offInstall:{intent:Vm2OffInstallIntent;signature:string}} }
+  | { kind:"observe-install-off"; payload:{offInstallStatus:LaunchRelayInstallSelector} };
+type Work = InstallWork
   | { kind: "observe-off"; payload: { status: StatusQuery } }
+  | { kind: "observe-release-transition"; payload: { releaseTransition: LaunchRelayReleaseQuery } }
   | { kind: "launch"; payload: LaunchRelayEnvelope };
 type Job = Work & { version: 1; requestId: string; issuedAtMs: number; expiresAtMs: number };
 type Row = {
@@ -30,7 +75,14 @@ type Row = {
   state: "queued" | "claimed" | "done" | "cancelled";
   result?: unknown;
 };
-type ClaimAuthorizer = (intent: Vm2LaunchIntent, intentSha256: string, tx: DurableObjectTransaction) => Promise<boolean>;
+type ClaimAuthorizer = (intent: Vm2AnyLaunchIntent, intentSha256: string, tx: DurableObjectTransaction) => Promise<boolean>;
+/** Recheck the independently authorized exact one-use observation; relay bearer is never authority. */
+type ReleaseObserverAuthorizer = (query: LaunchRelayReleaseQuery, tx: DurableObjectTransaction) => Promise<boolean>;
+/** Only a separately authorized exact local operation may queue, claim or finish
+ * install work. Claim may commit its immutable authority transition in the same
+ * transaction as claiming the transport row. It must never dispatch from the callback. */
+export type OffInstallRelayAuthorize = (work:InstallWork,tx:DurableObjectTransaction,
+  step:"enqueue"|"claim"|"finish")=>Promise<boolean>;
 
 export class Vm2LaunchRelayUncertain extends Error {
   constructor() { super("VM2_LAUNCH_RELAY_RECONCILIATION_REQUIRED"); }
@@ -101,10 +153,16 @@ async function boundedJson(request: Request): Promise<unknown> {
 function readOff(result: unknown, prior: LaunchRelayPrior | null, job: Job): LaunchRelayOff | null {
   if (!prior) {
     if (!shape(result, ["version", "kind", "policyRevision", "binding", "connectionGeneration", "observedAtMs"]) ||
-        result.version !== 1 || result.kind !== "host-off" || result.connectionGeneration !== 0 ||
+        result.kind !== "host-off" || result.connectionGeneration !== 0 ||
         !positiveInt(result.policyRevision) || !fresh(result.observedAtMs, job)) return null;
-    const binding = readVm2LaunchBinding(result.binding);
-    return binding ? { version: 1, kind: "host-off", policyRevision: result.policyRevision, binding,
+    if (result.version === 1) {
+      const binding = readVm2LaunchBinding(result.binding);
+      return binding ? { version: 1, kind: "host-off", policyRevision: result.policyRevision, binding,
+        connectionGeneration: 0, observedAtMs: result.observedAtMs } : null;
+    }
+    if (result.version !== 2) return null;
+    const binding = readVm2LaunchBootBinding(result.binding);
+    return binding ? { version: 2, kind: "host-off", policyRevision: result.policyRevision, binding,
       connectionGeneration: 0, observedAtMs: result.observedAtMs } : null;
   }
   if (!shape(result, ["version", "kind", "operationId", "intentSha256", "connectionGeneration", "observedAtMs"]) ||
@@ -113,6 +171,102 @@ function readOff(result: unknown, prior: LaunchRelayPrior | null, job: Job): Lau
       !fresh(result.observedAtMs, job)) return null;
   return { version: 1, kind: "slot-off", ...prior, observedAtMs: result.observedAtMs };
 }
+async function readReleaseQuery(raw: unknown): Promise<LaunchRelayReleaseQuery | null> {
+  if (!shape(raw, ["nonce", "priorIntent", "priorIntentSha256", "priorGeneration"]) ||
+      typeof raw.nonce !== "string" || !uuidPattern.test(raw.nonce) || !isVm2LaunchDigest(raw.priorIntentSha256) ||
+      !positiveInt(raw.priorGeneration)) return null;
+  const priorIntent = readVm2AnyLaunchIntent(raw.priorIntent);
+  if (priorIntent?.version !== 2 || raw.nonce === priorIntent.operationId ||
+      raw.priorGeneration !== priorIntent.priorGeneration + 1 ||
+      raw.priorIntentSha256 !== await vm2LaunchIntentSha256(priorIntent)) return null;
+  return { nonce: raw.nonce, priorIntent, priorIntentSha256: raw.priorIntentSha256, priorGeneration: raw.priorGeneration };
+}
+
+function readReleaseWitness(raw: unknown, q: LaunchRelayReleaseQuery, job: Job): LaunchRelayReleaseWitness | null {
+  if (!shape(raw, ["version", "kind", "nonce", "priorIntentSha256", "priorGeneration", "binding",
+      "artifact", "grantSha256", "settledSha256", "observedAtMs"]) || raw.version !== 1 ||
+      raw.kind !== "installed-release-off" || raw.nonce !== q.nonce || raw.priorIntentSha256 !== q.priorIntentSha256 ||
+      raw.priorGeneration !== q.priorGeneration || !isVm2LaunchDigest(raw.grantSha256) ||
+      !isVm2LaunchDigest(raw.settledSha256) || !fresh(raw.observedAtMs, job)) return null;
+  const binding = readVm2LaunchBootBinding(raw.binding);
+  const old = q.priorIntent.binding;
+  const release = new Set(["sourceCommit", "archiveSha256", "launcherSha256", "unitSha256"]);
+  if (!binding || binding.sourceCommit === old.sourceCommit || binding.archiveSha256 === old.archiveSha256 ||
+      (Object.keys(binding) as (keyof Vm2LaunchBootBinding)[]).some(k => !release.has(k) && binding[k] !== old[k])) return null;
+  const v = raw.artifact;
+  const id = (s: unknown): s is string => typeof s === "string" && /^[1-9][0-9]{0,19}$/.test(s);
+  if (!shape(v, ["repositoryId", "sourceCommit", "archiveLength", "archiveSha256", "manifestSha256", "bundleSha256",
+      "runId", "runAttempt", "artifactId"]) || !id(v.repositoryId) || v.sourceCommit !== binding.sourceCommit ||
+      v.archiveSha256 !== binding.archiveSha256 || !positiveInt(v.archiveLength) || v.archiveLength > 128 * 1024 * 1024 ||
+      !isVm2LaunchDigest(v.manifestSha256) || !isVm2LaunchDigest(v.bundleSha256) || !id(v.runId) ||
+      v.runAttempt !== 1 || !id(v.artifactId)) return null;
+  const artifact = { repositoryId: v.repositoryId, sourceCommit: binding.sourceCommit, archiveLength: v.archiveLength,
+    archiveSha256: binding.archiveSha256, manifestSha256: v.manifestSha256, bundleSha256: v.bundleSha256,
+    runId: v.runId, runAttempt: v.runAttempt, artifactId: v.artifactId } as const;
+  return { version: 1, kind: "installed-release-off", nonce: q.nonce, priorIntentSha256: q.priorIntentSha256,
+    priorGeneration: q.priorGeneration, binding, artifact, grantSha256: raw.grantSha256,
+    settledSha256: raw.settledSha256, observedAtMs: raw.observedAtMs };
+}
+
+function isInstallMutation(work: Work): work is Extract<InstallWork,{kind:"install-off"|"prepare-off-grant"}> {
+  return work.kind === "install-off"||work.kind==="prepare-off-grant";
+}
+function isInstallWork(work:Work):work is InstallWork {
+  return isInstallMutation(work)||work.kind==="observe-release-pending-grant"||work.kind==="observe-install-off"||
+    work.kind==="observe-prepare-off-grant";
+}
+function readPrepareSelector(raw:unknown):OffPrepareSelector|null{
+  return shape(raw,["operationId","intentSha256"])&&isVm2LaunchOperationId(raw.operationId)&&isVm2LaunchDigest(raw.intentSha256)
+    ? {operationId:raw.operationId,intentSha256:raw.intentSha256}:null;
+}
+function readPrepareResult(raw:unknown,q:OffPrepareSelector):OffPrepareResult|null{
+  const common=["version","status","operationId","intentSha256"];
+  if(shape(raw,common)&&raw.version===1&&raw.operationId===q.operationId&&raw.intentSha256===q.intentSha256&&
+    (raw.status==="prepare-dispatched"||raw.status==="reconciliation-required"))return {version:1,status:raw.status,...q};
+  if(!shape(raw,[...common,"candidateKey","grantSha256"])||raw.version!==1||raw.status!=="pending-prepared"||
+    raw.operationId!==q.operationId||raw.intentSha256!==q.intentSha256||!isVm2LaunchDigest(raw.candidateKey)||
+    !isVm2LaunchDigest(raw.grantSha256))return null;
+  return {version:1,status:"pending-prepared",...q,candidateKey:raw.candidateKey,grantSha256:raw.grantSha256};
+}
+function readInstallSelector(raw:unknown):LaunchRelayInstallSelector|null {
+  return shape(raw,["operationId","intentSha256","candidateKey","grantSha256"])&&
+    isVm2LaunchOperationId(raw.operationId)&&isVm2LaunchDigest(raw.intentSha256)&&
+    isVm2LaunchDigest(raw.candidateKey)&&isVm2LaunchDigest(raw.grantSha256)
+      ? {operationId:raw.operationId,intentSha256:raw.intentSha256,candidateKey:raw.candidateKey,grantSha256:raw.grantSha256}:null;
+}
+function readInstallResult(raw:unknown,expected:LaunchRelayInstallSelector):LaunchRelayInstallResult|null {
+  if(!shape(raw,["version","status","operationId","intentSha256","candidateKey","grantSha256"])||raw.version!==1||
+    (raw.status!=="install-dispatched"&&raw.status!=="installed-off"&&raw.status!=="reconciliation-required")||
+    raw.operationId!==expected.operationId||raw.intentSha256!==expected.intentSha256||
+    raw.candidateKey!==expected.candidateKey||raw.grantSha256!==expected.grantSha256)return null;
+  return {version:1,status:raw.status,...expected};
+}
+async function installSelector(intent:Vm2OffInstallIntent):Promise<LaunchRelayInstallSelector|null>{
+  const intentSha256=await vm2OffInstallIntentSha256(intent);
+  return intentSha256?{operationId:intent.operationId,intentSha256,candidateKey:intent.candidateKey,grantSha256:intent.grantSha256}:null;
+}
+function readPreparedGrant(raw:unknown,q:LaunchRelayReleaseQuery,job:Job):LaunchRelayPendingGrant|null {
+  if(!shape(raw,["version","kind","nonce","priorIntentSha256","priorGeneration","priorBinding","artifact",
+    "grantSha256","candidateKey","grantExpiresAtMs","observedAtMs"])||raw.version!==1||raw.kind!=="prepared-release-off-grant"||
+    raw.nonce!==q.nonce||raw.priorIntentSha256!==q.priorIntentSha256||raw.priorGeneration!==q.priorGeneration||
+    !isVm2LaunchDigest(raw.grantSha256)||!isVm2LaunchDigest(raw.candidateKey)||!fresh(raw.observedAtMs,job)||
+    !positiveInt(raw.grantExpiresAtMs)||raw.grantExpiresAtMs<=Date.now()||
+    raw.grantExpiresAtMs>raw.observedAtMs+600_000)return null;
+  const b=readVm2LaunchBootBinding(raw.priorBinding),v=raw.artifact;
+  const id=(x:unknown):x is string=>typeof x==="string"&&/^[1-9][0-9]{0,19}$/u.test(x);
+  if(!b||JSON.stringify(b)!==JSON.stringify(q.priorIntent.binding)||
+    !shape(v,["repositoryId","sourceCommit","archiveLength","archiveSha256","manifestSha256","bundleSha256","runId","runAttempt","artifactId"])||
+    v.repositoryId!=="1379020190"||typeof v.sourceCommit!=="string"||!/^[0-9a-f]{40}$/u.test(v.sourceCommit)||
+    v.sourceCommit===b.sourceCommit||!isVm2LaunchDigest(v.archiveSha256)||v.archiveSha256===b.archiveSha256||
+    !positiveInt(v.archiveLength)||v.archiveLength>128*1024*1024||!isVm2LaunchDigest(v.manifestSha256)||
+    !isVm2LaunchDigest(v.bundleSha256)||!id(v.runId)||v.runAttempt!==1||!id(v.artifactId))return null;
+  const artifact={repositoryId:v.repositoryId,sourceCommit:v.sourceCommit,archiveLength:v.archiveLength,archiveSha256:v.archiveSha256,
+    manifestSha256:v.manifestSha256,bundleSha256:v.bundleSha256,runId:v.runId,runAttempt:1 as const,artifactId:v.artifactId};
+  return {version:1,kind:"prepared-release-off-grant",nonce:q.nonce,priorIntentSha256:q.priorIntentSha256,
+    priorGeneration:q.priorGeneration,priorBinding:b,artifact,grantSha256:raw.grantSha256,candidateKey:raw.candidateKey,
+    grantExpiresAtMs:raw.grantExpiresAtMs,observedAtMs:raw.observedAtMs};
+}
+
 function fresh(n: unknown, job: Job): n is number {
   return positiveInt(n) && n >= job.issuedAtMs - 2000 && n <= Date.now() + 2000 && n < job.expiresAtMs;
 }
@@ -129,23 +283,106 @@ function delay(signal: AbortSignal): Promise<void> {
 }
 
 export class BrowserOnlyLaunchRelay {
+  readonly #acquisition: Vm2EphemeralOffAcquireRelay;
   constructor(private readonly storage: DurableObjectStorage, private readonly env: BrowserOnlyLaunchRelayEnv,
-    private readonly authorizeClaim?: ClaimAuthorizer) {}
+    private readonly authorizeClaim?: ClaimAuthorizer,
+    private readonly authorizeReleaseObserver?: ReleaseObserverAuthorizer,
+    private readonly authorizeOffInstall?: OffInstallRelayAuthorize,
+    acquireAuthority?: OffAcquireStateAuthority) {
+    this.#acquisition = new Vm2EphemeralOffAcquireRelay(storage,acquireAuthority ? async (tx,plan,digest,step,result) =>
+      await this.canReserveAcquisition(tx) && await acquireAuthority(tx,plan,digest,step,result) : undefined);
+  }
 
-  async inspectOff(prior: LaunchRelayPrior | null, signal: AbortSignal): Promise<LaunchRelayOff | null> {
+  /** Existing fixed mailbox must be structurally idle. Do not treat an expired
+   * claimed record, or execution in a previous DO instance, as absence. */
+  async canReserveAcquisition(tx:{get<T>(key:string):Promise<T|undefined>}):Promise<boolean>{
+    const prior=await tx.get<Row>(RECORD);
+    return prior===undefined||prior?.state==="done"||prior?.state==="cancelled";
+  }
+
+  async acquireOfficialOffArtifact(plan:unknown,signature:string,downloadUrl:unknown,signal:AbortSignal):
+    Promise<OffAcquireReceipt|null>{
+    if(!configured(this.env)||signal.aborted)return null;
+    return this.#acquisition.deliver(plan,signature,downloadUrl,signal);
+  }
+
+  async inspectOff(prior: LaunchRelayPrior | null, signal: AbortSignal, expectedVersion: 1 | 2 = 1): Promise<LaunchRelayOff | null> {
+    if (expectedVersion !== 1 && expectedVersion !== 2) return null;
     if (prior && (!shape(prior, ["operationId", "intentSha256", "connectionGeneration"]) ||
         !isVm2LaunchOperationId(prior.operationId) || !isVm2LaunchDigest(prior.intentSha256) ||
         !positiveInt(prior.connectionGeneration))) return null;
     const finished = await this.roundTrip({ kind: "observe-off", payload: { status: prior ?? {
       operationId: null, intentSha256: null, connectionGeneration: 0,
     } } }, Date.now() + OBSERVE_MS, signal);
-    return finished ? readOff(finished.result, prior, finished.job) : null;
+    const off = finished ? readOff(finished.result, prior, finished.job) : null;
+    return off && (off.kind === "slot-off" || off.version === expectedVersion) ? off : null;
+  }
+
+  /** Transport only. The caller must tie the witness to independent official artifact/policy pins in one transaction. */
+  async inspectReleaseTransition(input: LaunchRelayReleaseQuery, expiresAtMs: number,
+    signal: AbortSignal): Promise<LaunchRelayReleaseWitness | null> {
+    if (!this.authorizeReleaseObserver || !positiveInt(expiresAtMs) || signal.aborted) return null;
+    const q = await readReleaseQuery(input);
+    if (!q || expiresAtMs <= Date.now()) return null;
+    const completed = await this.roundTrip({ kind: "observe-release-transition", payload: { releaseTransition: q } },
+      Math.min(expiresAtMs, Date.now() + OBSERVE_MS), signal);
+    return completed && !signal.aborted ? readReleaseWitness(completed.result, q, completed.job) : null;
+  }
+
+  async submitOffPrepare(raw:Vm2OffPrepareIntent,signature:string,signal:AbortSignal):Promise<OffPrepareResult|null>{
+    const intent=readVm2OffPrepareIntent(raw),digest=intent&&await vm2OffPrepareIntentSha256(intent);
+    if(!this.authorizeOffInstall||!intent||!digest||!signaturePattern.test(signature)||signal.aborted||intent.issuedAtMs>Date.now())return null;
+    const q={operationId:intent.operationId,intentSha256:digest};
+    const outcome=await this.roundTrip({kind:"prepare-off-grant",payload:{offPrepare:{intent,signature}}},intent.expiresAtMs,signal);
+    if(!outcome||shape(outcome.result,["status"])&&outcome.result.status==="blocked")return null;
+    const r=readPrepareResult(outcome.result,q);
+    if(!r||r.status!=="prepare-dispatched"||signal.aborted)throw new Vm2LaunchRelayUncertain();
+    return r;
+  }
+  async inspectOffPrepare(raw:OffPrepareSelector,deadline:number,signal:AbortSignal):Promise<OffPrepareResult|null>{
+    const q=readPrepareSelector(raw);
+    if(!q||!this.authorizeOffInstall||!positiveInt(deadline)||signal.aborted)return null;
+    const outcome=await this.roundTrip({kind:"observe-prepare-off-grant",payload:{offPrepareStatus:q}},
+      Math.min(deadline,Date.now()+15_000),signal);
+    return outcome&&!signal.aborted?readPrepareResult(outcome.result,q):null;
+  }
+
+  async inspectPreparedOffInstall(input:LaunchRelayReleaseQuery,exclusiveDeadlineMs:number,signal:AbortSignal):
+    Promise<LaunchRelayPendingGrant|null>{
+    if(!this.authorizeOffInstall||!positiveInt(exclusiveDeadlineMs)||signal.aborted)return null;
+    const query=await readReleaseQuery(input);
+    if(!query||exclusiveDeadlineMs<=Date.now())return null;
+    const result=await this.roundTrip({kind:"observe-release-pending-grant",payload:{releasePendingGrant:query}},
+      Math.min(exclusiveDeadlineMs,Date.now()+49_000),signal);
+    return result&&!signal.aborted?readPreparedGrant(result.result,query,result.job):null;
+  }
+
+  async submitOffInstall(intent:Vm2OffInstallIntent,signature:string,signal:AbortSignal):Promise<LaunchRelayInstallResult|null>{
+    const parsed=readVm2OffInstallIntent(intent);
+    if(!this.authorizeOffInstall||!parsed||!signaturePattern.test(signature)||signal.aborted||parsed.issuedAtMs>Date.now())return null;
+    const selector=await installSelector(parsed);
+    if(!selector)return null;
+    const result=await this.roundTrip({kind:"install-off",payload:{offInstall:{intent:parsed,signature}}},
+      parsed.expiresAtMs,signal);
+    if(!result||shape(result.result,["status"])&&result.result.status==="blocked")return null;
+    const receipt=readInstallResult(result.result,selector);
+    if(signal.aborted||receipt?.status!=="install-dispatched")throw new Vm2LaunchRelayUncertain();
+    return receipt;
+  }
+
+  async inspectOffInstall(selector:LaunchRelayInstallSelector,completionExpiresAtMs:number,signal:AbortSignal):
+    Promise<LaunchRelayInstallResult|null>{
+    const q=readInstallSelector(selector);
+    if(!q||!this.authorizeOffInstall||!positiveInt(completionExpiresAtMs)||signal.aborted)return null;
+    const result=await this.roundTrip({kind:"observe-install-off",payload:{offInstallStatus:q}},
+      Math.min(completionExpiresAtMs,Date.now()+15_000),signal);
+    return result&&!signal.aborted?readInstallResult(result.result,q):null;
   }
 
   async submitLaunch(envelope: LaunchRelayEnvelope, signal: AbortSignal): Promise<Vm2LaunchHostClaim | null> {
     if (!shape(envelope, ["intent", "signature"]) || typeof envelope.signature !== "string" ||
         !signaturePattern.test(envelope.signature) || !this.authorizeClaim) return null;
-    const intent = readVm2LaunchIntent(envelope.intent);
+    const intent = readVm2AnyLaunchIntent(envelope.intent);
     if (!intent || intent.issuedAtMs > Date.now()) return null;
     const digest = await vm2LaunchIntentSha256(intent);
     const finished = await this.roundTrip({ kind: "launch", payload: { intent, signature: envelope.signature } },
@@ -162,12 +399,19 @@ export class BrowserOnlyLaunchRelay {
   }
 
   // Only called through the authenticated fixed public ingress and exact singleton DO.
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, wakeVerifiedMaintenance?:()=>void): Promise<Response> {
     if (!(await authorizeBrowserOnlyLaunchRelay(request, this.env))) return hidden();
     const body = await boundedJson(request);
     if (request.signal.aborted) return hidden();
     if (shape(body, ["version", "kind"]) && body.version === 1 && body.kind === "poll") {
-      return this.poll(request.signal);
+      // Authentication here permits waking a sealed internal candidate reader,
+      // never authorizes any maintenance effect or supplies parameters.
+      try { wakeVerifiedMaintenance?.(); } catch { /* Keep polling independent. */ }
+      return (await this.#acquisition.poll(request.signal)) ?? this.poll(request.signal);
+    }
+    if (shape(body, ["version", "kind", "requestId", "result"]) && body.version === 1 && body.kind === "finish-acquire" &&
+        typeof body.requestId === "string" && uuidPattern.test(body.requestId)) {
+      return this.#acquisition.finish(body.requestId,body.result,request.signal);
     }
     if (shape(body, ["version", "kind", "requestId", "result"]) && body.version === 1 && body.kind === "finish" &&
         typeof body.requestId === "string" && uuidPattern.test(body.requestId)) {
@@ -188,7 +432,13 @@ export class BrowserOnlyLaunchRelay {
         // revocation or newer reservations invalidate the claim before delivery.
         if (!digest || !await this.authorizeClaim?.(intent, digest, txn)) return null;
       }
-      if (Date.now() >= current.job.expiresAtMs || signal.aborted) return null;
+      if (current.job.kind === "observe-release-transition" &&
+          !await this.authorizeReleaseObserver?.(current.job.payload.releaseTransition, txn)) return null;
+      if(isInstallWork(current.job)&&!await this.authorizeOffInstall?.(current.job,txn,"claim"))return null;
+      if (Date.now() >= current.job.expiresAtMs || signal.aborted) {
+        if(isInstallMutation(current.job))throw Error("VM2 OFF install authority expired during mailbox claim");
+        return null;
+      }
       await txn.put(RECORD, { job: current.job, state: "claimed" } satisfies Row);
       return current.job;
     });
@@ -201,10 +451,34 @@ export class BrowserOnlyLaunchRelay {
       if (!current || current.state !== "claimed" || current.job.requestId !== requestId ||
           Date.now() >= current.job.expiresAtMs || signal.aborted) return false;
       const work = current.job;
+      if(isInstallWork(work)&&!await this.authorizeOffInstall?.(work,txn,"finish"))return false;
+      if (work.kind === "observe-release-transition" &&
+          !await this.authorizeReleaseObserver?.(work.payload.releaseTransition, txn)) return false;
       if (!isFailure(result)) {
         if (work.kind === "observe-off") {
           const prior = work.payload.status;
           if (!readOff(result, prior.operationId === null ? null : prior, work)) return false;
+        } else if (work.kind === "observe-release-transition") {
+          const witness = readReleaseWitness(result, work.payload.releaseTransition, work);
+          if (!witness) return false;
+          result = witness;
+        } else if (work.kind === "observe-release-pending-grant") {
+          const grant=readPreparedGrant(result,work.payload.releasePendingGrant,work);
+          if(!grant)return false;
+          result=grant;
+        } else if (work.kind === "prepare-off-grant" || work.kind === "observe-prepare-off-grant") {
+          const intent=work.kind==="prepare-off-grant"?work.payload.offPrepare.intent:null;
+          const digest=intent&&await vm2OffPrepareIntentSha256(intent);
+          const q=work.kind==="observe-prepare-off-grant"?work.payload.offPrepareStatus:
+            intent&&digest?{operationId:intent.operationId,intentSha256:digest}:null;
+          const receipt=q&&readPrepareResult(result,q);
+          if(!receipt||work.kind==="prepare-off-grant"&&receipt.status!=="prepare-dispatched")return false;
+          result=receipt;
+        } else if (work.kind === "install-off" || work.kind === "observe-install-off") {
+          const q=work.kind==="install-off"?await installSelector(work.payload.offInstall.intent):work.payload.offInstallStatus;
+          const receipt=q&&readInstallResult(result,q);
+          if(!receipt||work.kind==="install-off"&&receipt.status!=="install-dispatched")return false;
+          result=receipt;
         } else {
           const receipt = readVm2LaunchReceipt(result);
           if (receipt?.kind !== "host-claimed" || !fresh(receipt.observedAtMs, work) ||
@@ -212,6 +486,7 @@ export class BrowserOnlyLaunchRelay {
               receipt.intentSha256 !== await vm2LaunchIntentSha256(work.payload.intent)) return false;
         }
       }
+      if (Date.now() >= work.expiresAtMs || signal.aborted) return false;
       await txn.put(RECORD, { job: work, state: "done", result } satisfies Row);
       return true;
     });
@@ -222,13 +497,18 @@ export class BrowserOnlyLaunchRelay {
     job: Job; result: unknown;
   } | null> {
     const now = Date.now();
-    if (!configured(this.env) || signal.aborted || now >= expiresAtMs) return null;
+    if (!configured(this.env) || signal.aborted || now >= expiresAtMs || this.#acquisition.outstanding()) return null;
     const job: Job = { ...work, version: 1, requestId: crypto.randomUUID(), issuedAtMs: now, expiresAtMs };
     const inserted = await this.storage.transaction(async (txn) => {
       const prev = await txn.get<Row>(RECORD);
-      if (signal.aborted || Date.now() >= expiresAtMs) return false;
+      if (signal.aborted || Date.now() >= expiresAtMs || this.#acquisition.outstanding()) return false;
       if (prev && ((prev.state === "queued" || prev.state === "claimed") && Date.now() < prev.job.expiresAtMs ||
           prev.state === "done" && Date.now() < prev.job.expiresAtMs + RETAIN_MS)) return false;
+      if (work.kind === "observe-release-transition" &&
+          !await this.authorizeReleaseObserver?.(work.payload.releaseTransition, txn)) return false;
+      if (signal.aborted || Date.now() >= expiresAtMs) return false;
+      if(isInstallWork(work)&&!await this.authorizeOffInstall?.(work,txn,"enqueue"))return false;
+      if(signal.aborted||Date.now()>=expiresAtMs||this.#acquisition.outstanding())return false;
       await txn.put(RECORD, { job, state: "queued" } satisfies Row);
       return true;
     });
@@ -258,7 +538,7 @@ export class BrowserOnlyLaunchRelay {
         return true;
       });
     } catch {/* The caller's authority owns uncertain-effect reconciliation. */}
-    if (!safelyUnclaimed && work.kind === "launch") throw new Vm2LaunchRelayUncertain();
+    if (!safelyUnclaimed && (work.kind === "launch" || isInstallMutation(work))) throw new Vm2LaunchRelayUncertain();
     return null;
   }
 }

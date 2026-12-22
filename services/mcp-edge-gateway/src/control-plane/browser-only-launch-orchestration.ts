@@ -1,18 +1,19 @@
-import type { Vm2LaunchBinding, Vm2LaunchIntent } from "../../../../packages/mcp-core/src/browser-only-launch-contract.js";
+import type { Vm2AnyLaunchIntent, Vm2LaunchBinding, Vm2LaunchBootBinding, Vm2LaunchIntent } from
+  "../../../../packages/mcp-core/src/browser-only-launch-contract.js";
 
-type Reservation = Readonly<{ kind: "reserved"; intent: Vm2LaunchIntent; intentSha256: string }> |
+type Reservation<I extends Vm2AnyLaunchIntent> = Readonly<{ kind: "reserved"; intent: I; intentSha256: string }> |
   Readonly<{ kind: "denied" | "unconfirmed" }>;
-export type Vm2ReservedLaunch = Extract<Reservation, { kind: "reserved" }>;
-export type Vm2LaunchOrchestration<Peer, Opened> = Readonly<{
-  reserve(): Promise<Reservation>;
-  dispatchOnce(reservation: Vm2ReservedLaunch, signal: AbortSignal): Promise<unknown>;
-  recordHostClaim(reservation: Vm2ReservedLaunch, raw: unknown, signal: AbortSignal): Promise<boolean>;
-  waitForPeer(reservation: Vm2ReservedLaunch, signal: AbortSignal): Promise<Peer | null>;
-  recordPeerReady(reservation: Vm2ReservedLaunch, peer: Peer, signal: AbortSignal): Promise<boolean>;
+export type Vm2ReservedLaunch<I extends Vm2AnyLaunchIntent = Vm2LaunchIntent> = Extract<Reservation<I>, { kind: "reserved" }>;
+export type Vm2LaunchOrchestration<Peer, Opened, I extends Vm2AnyLaunchIntent = Vm2LaunchIntent> = Readonly<{
+  reserve(): Promise<Reservation<I>>;
+  dispatchOnce(reservation: Vm2ReservedLaunch<I>, signal: AbortSignal): Promise<unknown>;
+  recordHostClaim(reservation: Vm2ReservedLaunch<I>, raw: unknown, signal: AbortSignal): Promise<boolean>;
+  waitForPeer(reservation: Vm2ReservedLaunch<I>, signal: AbortSignal): Promise<Peer | null>;
+  recordPeerReady(reservation: Vm2ReservedLaunch<I>, peer: Peer, signal: AbortSignal): Promise<boolean>;
   openOnPeer(peer: Peer, signal: AbortSignal): Promise<Opened | null>;
   /** Only a durable no-submit CAS may free the prior OFF cursor. */
-  cancelNeverSubmitted?(reservation: Vm2ReservedLaunch): Promise<boolean>;
-  markUnconfirmed(reservation: Vm2ReservedLaunch): Promise<unknown>;
+  cancelNeverSubmitted?(reservation: Vm2ReservedLaunch<I>): Promise<boolean>;
+  markUnconfirmed(reservation: Vm2ReservedLaunch<I>): Promise<unknown>;
 }>;
 
 function raceAbort<T>(value: Promise<T>, signal: AbortSignal): Promise<T | null> {
@@ -29,10 +30,10 @@ function raceAbort<T>(value: Promise<T>, signal: AbortSignal): Promise<T | null>
 
 /** One owner request may arm exactly one host dispatch. Neither an ACK nor
  * an expired wait grants site access. Mutating transport is never retried. */
-export async function launchVm2AndOpenOnce<Peer, Opened>(requestSignal: AbortSignal,
-  ports: Vm2LaunchOrchestration<Peer, Opened>): Promise<Opened | null> {
+export async function launchVm2AndOpenOnce<Peer, Opened, I extends Vm2AnyLaunchIntent = Vm2LaunchIntent>(
+  requestSignal: AbortSignal, ports: Vm2LaunchOrchestration<Peer, Opened, I>): Promise<Opened | null> {
   if (requestSignal.aborted) return null;
-  let reservation: Vm2ReservedLaunch | undefined;
+  let reservation: Vm2ReservedLaunch<I> | undefined;
   let authoritativePeer = false;
   try {
     const prepared = await ports.reserve();
@@ -67,23 +68,28 @@ export type Vm2LaunchOffSelector = Readonly<{
   connectionGeneration: number;
 }> | null;
 
-export function sameVm2LaunchBinding(expected: Vm2LaunchBinding, actual: unknown): boolean {
+type Vm2BootOrSiteBinding = Vm2LaunchBinding | Vm2LaunchBootBinding;
+export function sameVm2LaunchBinding(expected: Vm2BootOrSiteBinding, actual: unknown): boolean {
   if (!actual || typeof actual !== "object" || Array.isArray(actual)) return false;
-  const keys = Object.keys(expected) as (keyof Vm2LaunchBinding)[];
-  const value = actual as Partial<Vm2LaunchBinding>;
+  const pinned = expected as unknown as Record<string, unknown>;
+  const keys = Object.keys(pinned);
+  const value = actual as Record<string, unknown>;
   return Object.keys(value).length === keys.length &&
-    keys.every(k => Object.hasOwn(value, k) && value[k] === expected[k]);
+    keys.every(k => Object.hasOwn(value, k) && value[k] === pinned[k]);
 }
 
-export function matchesVm2HostOff(expected: Vm2LaunchBinding, policyRevision: number,
+export function matchesVm2HostOff(expected: Vm2BootOrSiteBinding, policyRevision: number,
   selector: Vm2LaunchOffSelector, actual: unknown, now = Date.now()): actual is Record<string, unknown> {
   if (!actual || typeof actual !== "object" || Array.isArray(actual)) return false;
   const x = actual as Record<string, unknown>;
-  if (x.version !== 1 || typeof x.observedAtMs !== "number" || !Number.isSafeInteger(x.observedAtMs) ||
+  if (typeof x.observedAtMs !== "number" || !Number.isSafeInteger(x.observedAtMs) ||
       x.observedAtMs <= 0 || x.observedAtMs > now || now - x.observedAtMs > 15_000) return false;
-  if (selector === null) return Object.keys(x).length === 6 && x.kind === "host-off" &&
+  const version = "browserProfile" in expected ? 2 : 1;
+  if (selector === null) return Object.keys(x).length === 6 && x.version === version && x.kind === "host-off" &&
     x.policyRevision === policyRevision && x.connectionGeneration === 0 && sameVm2LaunchBinding(expected, x.binding);
-  return Object.keys(x).length === 6 && x.kind === "slot-off" && x.operationId === selector.operationId &&
+  // The correlated previous-operation receipt format is unchanged. V2
+  // journal/intent identity itself is separately pinned by the caller.
+  return Object.keys(x).length === 6 && x.version === 1 && x.kind === "slot-off" && x.operationId === selector.operationId &&
     x.intentSha256 === selector.intentSha256 && x.connectionGeneration === selector.connectionGeneration;
 }
 
@@ -92,7 +98,7 @@ export function matchesVm2HostOff(expected: Vm2LaunchBinding, policyRevision: nu
 export async function signVm2LaunchThroughBinding(binding: {
   fetch(input: string, init: RequestInit): Promise<Response>;
 } | undefined,
-  token: string | undefined, prepared: Vm2ReservedLaunch, signal: AbortSignal): Promise<string | null> {
+  token: string | undefined, prepared: Vm2ReservedLaunch<Vm2AnyLaunchIntent>, signal: AbortSignal): Promise<string | null> {
   if (!binding || typeof token !== "string" || token.length < 43 || token.length > 128 ||
       !/^[A-Za-z0-9_-]+$/u.test(token) || signal.aborted) return null;
   try {

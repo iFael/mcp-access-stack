@@ -1,3 +1,4 @@
+import { readNativeBrowserProviderAuthority, readCurrentNativeBrowserProviderConsent, readNativeProviderReleasePlacement } from "./native-browser-provider-authority.js";
 import { readPinnedOwnerCredentialVersion } from "@mcp-access-stack/mcp-owner-auth";
 import { EdgeAccountStore, pendingBrowserOnlyEnrollmentKey, type AccountStorage } from "./account-store.js";
 import { validateCanonicalBrowserOnlyPublicKey } from "./browser-only-public-pin.js";
@@ -5,6 +6,15 @@ import { isCurrentBrowserOnlyInitialEnrollmentPolicy, matchesDurableBrowserOnlyS
   type BrowserOnlyEnrollmentSlotPolicy, type BrowserOnlyInitialEnrollmentPolicy } from "./runtime.js";
 
 export const BROWSER_ONLY_PROOF_MAX_AGE_SECONDS = 60;
+// Never serialized: only a transaction that read the durable provider authority
+// can mark this exact validated snapshot eligible for post-bootstrap challenge.
+const verifiedNativeAdmissions = new WeakMap<PendingBrowserOnlyEnrollment,string>();
+export function hasVerifiedNativeAdmission(enrollment:PendingBrowserOnlyEnrollment):boolean{
+  return verifiedNativeAdmissions.has(enrollment);
+}
+export function capBrowserOnlyProofDeadline(enrollment:PendingBrowserOnlyEnrollment,deadline:number):number{
+  return hasVerifiedNativeAdmission(enrollment)?deadline:Math.min(deadline,Date.parse(enrollment.grant.expiresAt));
+}
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
@@ -148,7 +158,7 @@ function readBrowserOnlyInitialProofChallenge(
     positiveInteger(prior.connectionGeneration) && positiveInteger(prior.issuedAtMs) &&
     positiveInteger(prior.expiresAtMs) && prior.issuedAtMs < prior.expiresAtMs &&
     prior.expiresAtMs - prior.issuedAtMs <= BROWSER_ONLY_PROOF_MAX_AGE_SECONDS * 1000 &&
-    prior.expiresAtMs <= Date.parse(record.grant.expiresAt) &&
+    prior.expiresAtMs <= capBrowserOnlyProofDeadline(record,prior.expiresAtMs) &&
     record.commitObservation !== undefined && prior.issuedAtMs >= record.commitObservation.observedAtMs ? prior : null;
 }
 
@@ -186,7 +196,7 @@ export function readBrowserOnlyChallengeRequestLedger(
   const known = new Set<string>();
   for (const use of value.uses) {
     if (!exact(use, ["requestId", "expiresAtMs"]) || !isBrowserOnlyChallengeRequestId(use.requestId) ||
-        !positiveInteger(use.expiresAtMs) || use.expiresAtMs > Date.parse(enrollment.grant.expiresAt) ||
+        !positiveInteger(use.expiresAtMs) || use.expiresAtMs > capBrowserOnlyProofDeadline(enrollment,use.expiresAtMs) ||
         known.has(use.requestId)) return null;
     known.add(use.requestId);
   }
@@ -210,7 +220,9 @@ export type BrowserOnlyInitialProofContext = Readonly<{
 export async function readCurrentObservedBrowserOnlyEnrollment(
   storage: Pick<AccountStorage, "get">, policy: BrowserOnlyInitialEnrollmentPolicy | null,
 ): Promise<PendingBrowserOnlyEnrollment | null> {
-  if (!isCurrentBrowserOnlyInitialEnrollmentPolicy(policy)) return null;
+  const nativeConfigured=policy?.nativeProvider?.stillConfigured()&&policy.deploymentIngress?.stillConfigured();
+  const bootstrapCurrent:boolean=isCurrentBrowserOnlyInitialEnrollmentPolicy(policy);
+  if (!policy || (!bootstrapCurrent&&!nativeConfigured)) return null;
   try {
     const { slot } = policy;
     if (!(await matchesDurableBrowserOnlySlotAuthority(storage, slot))) return null;
@@ -221,10 +233,23 @@ export async function readCurrentObservedBrowserOnlyEnrollment(
         (raw as Partial<PendingBrowserOnlyEnrollment>).commitObservation?.credentialVersion !== credentialVersion) return null;
     const enrollment = await readPendingBrowserOnlyEnrollment(raw, slot);
     const ingress = policy.deploymentIngress;
-    return enrollment?.commitObservation && enrollment.binding.slotRevision === slot.revision &&
-      enrollment.grant.expiresAt === policy.expiresAt && isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) &&
-      (!ingress || (ingress.enrollmentOperationId === enrollment.operationId && ingress.keyVersion === enrollment.pin.keyVersion &&
-        ingress.keyFingerprint === enrollment.pin.keyFingerprint)) ? enrollment : null;
+    if (!enrollment?.commitObservation || enrollment.binding.slotRevision!==slot.revision ||
+        enrollment.grant.expiresAt!==policy.expiresAt ||
+        (ingress && !(ingress.enrollmentOperationId===enrollment.operationId&&ingress.keyVersion===enrollment.pin.keyVersion&&
+          ingress.keyFingerprint===enrollment.pin.keyFingerprint))) return null;
+    if (policy.nativeProvider) {
+      if (!policy.nativeProvider.stillConfigured()||!ingress?.stillConfigured())return null;
+      const authority=await readNativeBrowserProviderAuthority(storage,policy,enrollment);
+      const placement=authority?null:await readNativeProviderReleasePlacement(storage,policy,enrollment);
+      if(authority)verifiedNativeAdmissions.set(enrollment,JSON.stringify({consentOperationId:authority.consentOperationId,
+        consentRevision:authority.consentRevision,facts:authority.facts,sourceCommit:authority.sourceCommit,
+        archiveSha256:authority.archiveSha256,catalogContractRevision:authority.catalogContractRevision,
+        firstObservedAtMs:authority.firstObservedAtMs}));
+      else if(placement)verifiedNativeAdmissions.set(enrollment,JSON.stringify({placement}));
+      if(!authority&&!placement&&!isCurrentBrowserOnlyInitialEnrollmentPolicy(policy))return null;
+      return enrollment;
+    }
+    return isCurrentBrowserOnlyInitialEnrollmentPolicy(policy)?enrollment:null;
   } catch { return null; }
 }
 
@@ -235,7 +260,7 @@ export async function readCurrentBrowserOnlyInitialProofContext(
   if (!isBrowserOnlyInitialProofAttemptId(attemptId)) return null;
   try {
     const enrollment = await readCurrentObservedBrowserOnlyEnrollment(storage, policy);
-    if (!enrollment) return null;
+    if (!enrollment || (policy?.nativeProvider && !await readCurrentNativeBrowserProviderConsent(storage,policy,enrollment))) return null;
     const { registrationId } = enrollment.binding;
     const hostKey = browserOnlyAuthenticatedProofChallengeKey(registrationId);
     const hostRow = await storage.get<unknown>(hostKey);
@@ -265,11 +290,17 @@ export function sameObservedBrowserOnlyEnrollment(
     sameUnobservedBrowserOnlyEnrollment(currentUnobserved, expectedUnobserved);
 }
 
+/** Strict admission equality for proof transaction CAS; live peer-ready can
+ * promote a previously verified pending proof in its own exact transaction. */
+export function sameNativeProofAdmission(a:PendingBrowserOnlyEnrollment,b:PendingBrowserOnlyEnrollment):boolean{
+  return verifiedNativeAdmissions.get(a)===verifiedNativeAdmissions.get(b);
+}
 export function sameBrowserOnlyInitialProofContext(
   current: BrowserOnlyInitialProofContext, expected: BrowserOnlyInitialProofContext,
 ): boolean {
   return current.challengeStorageKey === expected.challengeStorageKey &&
-    sameObservedBrowserOnlyEnrollment(current.enrollment, expected.enrollment) && sameExact(current.challenge, expected.challenge);
+    sameObservedBrowserOnlyEnrollment(current.enrollment, expected.enrollment) &&
+    sameNativeProofAdmission(current.enrollment, expected.enrollment) && sameExact(current.challenge, expected.challenge);
 }
 
 /** Proposes one inert replacement after verification and the caller's current
@@ -281,7 +312,7 @@ export function planBrowserOnlyUnattachedReservation(
   const challenge = readBrowserOnlyInitialProofChallenge(context.challenge, context.enrollment);
   if (!challenge || !positiveInteger(signedDeadlineMs) || !positiveInteger(lastVerifierSampleMs) ||
       !positiveInteger(now) || now < lastVerifierSampleMs || now < challenge.issuedAtMs) return null;
-  const reservedUntilMs = Math.min(signedDeadlineMs, challenge.expiresAtMs, Date.parse(context.enrollment.grant.expiresAt));
+  const reservedUntilMs = capBrowserOnlyProofDeadline(context.enrollment,Math.min(signedDeadlineMs, challenge.expiresAtMs));
   if (!positiveInteger(reservedUntilMs) || now >= reservedUntilMs) return null;
   return Object.freeze({ ...challenge, state: "reserved-unattached", reservationId: `blr_${crypto.randomUUID()}`,
     consumedAtMs: now, signedDeadlineMs, reservedUntilMs });
@@ -314,7 +345,7 @@ export function planBrowserOnlyInitialProofChallenge(
 ): BrowserOnlyInitialProofChallenge | null {
   if (!record.commitObservation || !positiveInteger(now) || !positiveInteger(latestExpiry) ||
       now < record.commitObservation.observedAtMs) return null;
-  const expiry = Math.min(now + BROWSER_ONLY_PROOF_MAX_AGE_SECONDS * 1000, latestExpiry, Date.parse(record.grant.expiresAt));
+  const expiry = capBrowserOnlyProofDeadline(record,Math.min(now + BROWSER_ONLY_PROOF_MAX_AGE_SECONDS * 1000, latestExpiry));
   if (!positiveInteger(expiry) || Math.floor(expiry / 1000) <= Math.floor(now / 1000)) return null;
   let connectionGeneration = 1;
   if (previous !== undefined) {
@@ -356,7 +387,7 @@ function readBrowserOnlyTerminalAuthenticatedChallenge(previous: unknown,
       typeof reservationId !== "string" || reservationId.length !== 40 || !reservationId.startsWith("blr_") ||
       !uuid.test(reservationId.slice(4)) || !positiveInteger(consumedAtMs) || consumedAtMs < base.issuedAtMs ||
       !positiveInteger(signedDeadlineMs) || signedDeadlineMs > base.expiresAtMs ||
-      !positiveInteger(reservedUntilMs) || reservedUntilMs !== Math.min(signedDeadlineMs, base.expiresAtMs, Date.parse(enrollment.grant.expiresAt)) ||
+      !positiveInteger(reservedUntilMs) || reservedUntilMs !== capBrowserOnlyProofDeadline(enrollment,Math.min(signedDeadlineMs, base.expiresAtMs)) ||
       consumedAtMs >= reservedUntilMs ||
       (state === "reserved-unattached" && Object.hasOwn(previous, "boundAtMs")) ||
       (state === "bound-inactive" && (!positiveInteger(boundAtMs) || boundAtMs < consumedAtMs || boundAtMs >= reservedUntilMs))) return null;

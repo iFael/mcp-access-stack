@@ -38,6 +38,11 @@ type OwnerClient = {
   response_types: string[];
 };
 
+/** Private recheck for one independently authorized native browser member.
+ * Carries no bearer/key/identifier that can authenticate a future request. */
+export type NativeMemberStandingSession = Readonly<{ ownerUserId: string; clientId: string; expiresAtMs: number;
+  current(tx: Pick<OwnerOAuthStorage, "get">): Promise<boolean> }>;
+
 export type PinnedBrowserOnlyOAuthClient = Readonly<{ clientId: string; redirectUri: string }>;
 
 export function isPinnedBrowserOnlyOAuthClient(value: PinnedBrowserOnlyOAuthClient): boolean {
@@ -227,11 +232,15 @@ export class EdgeOwnerOAuth {
   }
 
 
-  /** Narrow read-only consumer for a CURRENT browser-only policy. No token,
-   * jti or caller-supplied principal can be promoted into standing consent. */
+  /** Narrow read-only consumer for a CURRENT browser-only policy. Never grants
+   * provider/site consent. Private member capture returns a bounded revocation
+   * reader only; the native caller must separately verify explicit owner action,
+   * principal/client/policy, task/session/slot and an actual scoped member. */
   async authenticatePinnedBrowserOnlyClient(request: Request, tx: Pick<OwnerOAuthStorage, "get">,
-    expected: PinnedBrowserOnlyOAuthClient & Readonly<{ ownerUserId: string; credentialVersion: string; notBeforeMs: number }>)
-    : Promise<Readonly<{ ownerUserId: string; clientId: string; subject: string; expiresAtMs: number }> | null> {
+    expected: PinnedBrowserOnlyOAuthClient & Readonly<{ ownerUserId: string; credentialVersion: string; notBeforeMs: number }>,
+    captureStandingNativeMember = false)
+    : Promise<Readonly<{ ownerUserId: string; clientId: string; subject: string; expiresAtMs: number;
+      nativeMemberSession?: NativeMemberStandingSession }> | null> {
     try {
       const token = readBearerToken(request.headers.get("authorization"));
       if (request.signal.aborted || !token || !Number.isSafeInteger(expected.notBeforeMs) || expected.notBeforeMs <= 0) return null;
@@ -251,7 +260,23 @@ export class EdgeOwnerOAuth {
           claims.iat < Math.ceil(expected.notBeforeMs / 1000) || claims.iat > now || claims.exp <= now ||
           await tx.get<unknown>(revokedAccessKey(claims.jti)) !== undefined ||
           !await hasPinnedBrowserOnlyOAuthClient(tx, expected) || request.signal.aborted) return null;
-      return { ownerUserId: expected.ownerUserId, clientId: expected.clientId, subject: claims.sub, expiresAtMs: claims.exp * 1000 };
+      const { ownerUserId, clientId, redirectUri, credentialVersion } = expected;
+      const expiresAtMs = claims.exp * 1000;
+      const revocationSlot = revokedAccessKey(claims.jti);
+      const nativeMemberSession: NativeMemberStandingSession | undefined = captureStandingNativeMember
+        ? Object.freeze({ ownerUserId, clientId, expiresAtMs,
+          async current(view: Pick<OwnerOAuthStorage, "get">): Promise<boolean> {
+            try {
+              return Date.now() < expiresAtMs &&
+                await readPinnedOwnerCredentialVersion(view, ownerUserId) === credentialVersion &&
+                await view.get<unknown>(revocationSlot) === undefined &&
+                await hasPinnedBrowserOnlyOAuthClient(view, { clientId, redirectUri }) &&
+                Date.now() < expiresAtMs;
+            } catch { return false; }
+          },
+        }) : undefined;
+      return { ownerUserId, clientId, subject: claims.sub, expiresAtMs,
+        ...(nativeMemberSession ? { nativeMemberSession } : {}) };
     } catch { return null; }
   }
 

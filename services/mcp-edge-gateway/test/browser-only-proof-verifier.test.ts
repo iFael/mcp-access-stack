@@ -1811,3 +1811,141 @@ describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
     } finally { jest.useRealTimers(); }
   });
 });
+
+describe("native VM2 durable owner enrollment",()=>{
+  it("requires observed consent and exact independent boot witness, then reissues only fresh proof after E",async()=>{
+    jest.useFakeTimers({now:observedAt});
+    try{
+      const f=await authenticatedRequestFixture();
+      const {readBrowserOnlyNativeEnrollmentPolicy}=await import("../src/control-plane/runtime.js");
+      const {nativeProviderConsentFacts,readNativeBrowserProviderAuthority,acknowledgeNativeBrowserProviderPeer,
+        NATIVE_BROWSER_PROVIDER_CONSENT_KEY}=await import("../src/control-plane/native-browser-provider-authority.js");
+      const {readCurrentObservedBrowserOnlyEnrollment,hasVerifiedNativeAdmission}=await import("../src/control-plane/browser-only-pending-enrollment.js");
+      const {readVm2AnyLaunchIntent,vm2LaunchIntentSha256}=await import("@vs-code-gpt/shared/browser-only-launch-contract");
+      const pending=await f.storage.get<PendingBrowserOnlyEnrollment>(pendingBrowserOnlyEnrollmentKey(f.initial.registrationId));
+      if(!pending)throw new Error("missing fixture pin");
+      const clientId="mcp-10000000-2000-4000-8000-100000000008",redirectUri="https://chatgpt.com/connector/oauth/native-fixture";
+      await f.storage.put("owner:client:"+clientId,{client_id:clientId,redirect_uris:[redirectUri],token_endpoint_auth_method:"none",grant_types:["authorization_code"]});
+      const n={version:2,scope:"personal-public-https-v1",revision:1,clientId,redirectUri,profileId:"native-profile",
+        sourceCommit:"a".repeat(40),archiveSha256:"b".repeat(64),catalogContractRevision:"c".repeat(64)};
+      const token="A".repeat(43);
+      const ingressSha256=[...new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(token)))].map(x=>x.toString(16).padStart(2,"0")).join("");
+      const env={...f.config,MCP_EDGE_ENABLED:"true",
+        MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:JSON.stringify(n),MCP_BROWSER_ONLY_PROTECTED_INGRESS:JSON.stringify({
+          version:1,enabled:true,slotId:"auxiliary",purpose:"browser-only",slotRevision:pending.binding.slotRevision,
+          ownerUserId:pending.binding.ownerUserId,registrationId:pending.binding.registrationId,runtimeId:pending.binding.runtimeId,
+          audience:pending.binding.audience,enrollmentOperationId:pending.operationId,keyVersion:1,keyFingerprint:pending.pin.keyFingerprint,
+          ingressSha256,expiresAt:pending.grant.expiresAt,
+        })};
+      const policy=readBrowserOnlyNativeEnrollmentPolicy(env);
+      const {authorizeBrowserOnlyWire,createDeploymentBrowserOnlyIngress}=await import("../src/control-plane/browser-only-wire.js");
+      const gateRequest=()=>new Request(pending.binding.audience+"?protocol=3",{method:"POST",body:"fixture",headers:{
+        "x-mcp-connector-role":"browser-only","content-type":"application/jwt","x-mcp-browser-only-ingress":token}});
+      const checkWire=async(stage:"worker"|"durable-object")=>{
+        const wire=createDeploymentBrowserOnlyIngress(env,stage==="worker"?{stage}:{stage,storage:f.storage});
+        const request=gateRequest();return authorizeBrowserOnlyWire(wire?.gate,request,new URL(request.url),env,stage,"issue");
+      };
+      if(!policy)throw new Error("missing native fixture policy");
+      const facts=await nativeProviderConsentFacts(f.storage,policy,pending);if(!facts)throw new Error("missing native consent facts");
+      const row={version:1,state:"approved",operationId:crypto.randomUUID(),revision:1,facts,decidedAtMs:observedAt,observedAtMs:null};
+      await f.storage.put(NATIVE_BROWSER_PROVIDER_CONSENT_KEY,row);
+      jest.setSystemTime(f.initial.expiresAtMs);
+      expect((await issueBrowserOnlyChallengeFromRequest(f.storage,policy,await f.proofFor(),()=>true)).kind).toBe("denied");
+      await f.storage.put(NATIVE_BROWSER_PROVIDER_CONSENT_KEY,{...row,observedAtMs:observedAt});
+      expect((await checkWire("worker"))?.nativeProvider).toBeDefined();
+      expect((await checkWire("durable-object"))?.nativeProvider).toBeDefined();
+      const issued=await issueBrowserOnlyChallengeFromRequest(f.storage,policy,await f.proofFor(),()=>true);
+      if(issued.kind!=="issued")throw new Error("expected native challenge");
+      let observation:import("../src/control-plane/browser-only-proof-verifier.js").TimelyBrowserOnlyBinding|undefined;
+      await verifyAndBindBrowserOnlyInitialProof(f.storage,policy,issued.challenge.attemptId,await f.possession(issued.challenge),
+        async value=>{observation=value;},true);
+      if(!observation)throw new Error("expected bound authenticated proof");
+      const now=Date.now(),intent=readVm2AnyLaunchIntent({version:2,operationId:crypto.randomUUID(),kind:"relaunch",policyRevision:1,
+        binding:{slotId:"auxiliary",slotRevision:pending.binding.slotRevision,ownerUserId:pending.binding.ownerUserId,
+          registrationId:pending.binding.registrationId,runtimeId:pending.binding.runtimeId,keyFingerprint:pending.pin.keyFingerprint,
+          mcpClientId:clientId,profileId:n.profileId,sourceCommit:n.sourceCommit,archiveSha256:n.archiveSha256,
+          launcherSha256:"e".repeat(64),unitSha256:"f".repeat(64),browserProfile:n.scope},
+        priorGeneration:issued.challenge.connectionGeneration-1,priorChallengeExpiresAtMs:f.initial.expiresAtMs,
+        issuedAtMs:now,expiresAtMs:now+30_000});
+      if(intent?.version!==2)throw new Error("bad native boot fixture");
+      const sha=await vm2LaunchIntentSha256(intent);if(!sha)throw new Error("bad boot digest");
+      const hostClaimed={version:1 as const,kind:"host-claimed" as const,operationId:intent.operationId,intentSha256:sha,observedAtMs:now};
+      const peerReady={...hostClaimed,kind:"peer-ready" as const,attemptId:issued.challenge.attemptId,browserEpoch:issued.challenge.browserEpoch,
+        connectionGeneration:issued.challenge.connectionGeneration,leaseExpiresAtMs:now+20_000};
+      const witness={intent,intentSha256:sha,hostClaimed,peerReady};
+      await expect(f.storage.transaction(tx=>acknowledgeNativeBrowserProviderPeer(tx,policy,observation!,
+        {...witness,intentSha256:"0".repeat(64)}))).resolves.toBe(false);
+      await expect(readNativeBrowserProviderAuthority(f.storage,policy,pending)).resolves.toBeNull();
+      await expect(f.storage.transaction(tx=>acknowledgeNativeBrowserProviderPeer(tx,policy,observation!,witness))).resolves.toBe(true);
+      jest.setSystemTime(Date.parse(policy.expiresAt)+1_000);
+      const durable=await readCurrentObservedBrowserOnlyEnrollment(f.storage,policy);
+      expect(durable&&hasVerifiedNativeAdmission(durable)).toBe(true);
+      expect((await checkWire("worker"))?.nativeProvider).toBeDefined();
+      expect((await checkWire("durable-object"))?.nativeProvider).toBeDefined();
+      // A routine new official release changes placement only, not the approved owner/client consent.
+      const {recordNativeProviderPreinstallGrant,prepareNativeProviderReleaseTransition,readNativeProviderReleasePlacement,verifyNativeRotationOffPlacement,reserveNativeOffInstall,readReservedNativeOffInstall,claimNativeOffInstallDispatch,recordNativeOffInstallResult}=await import("../src/control-plane/native-browser-provider-authority.js");
+      const nextArtifact={repositoryId:"1379020190",sourceCommit:"1".repeat(40),archiveLength:8387949,archiveSha256:"2".repeat(64),
+        manifestSha256:"3".repeat(64),bundleSha256:"4".repeat(64),runId:"1234",runAttempt:1 as const,artifactId:"5678"};
+      const installGrantSha256="5".repeat(64),nextNative={...n,sourceCommit:nextArtifact.sourceCommit,archiveSha256:nextArtifact.archiveSha256,
+        catalogContractRevision:"6".repeat(64),approvedArtifact:nextArtifact,installGrantSha256};
+      const nextPolicy=readBrowserOnlyNativeEnrollmentPolicy({...env,MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:JSON.stringify(nextNative)});
+      if(!nextPolicy)throw new Error("missing official release transition policy");
+      const newBinding={...intent.binding,sourceCommit:nextArtifact.sourceCommit,archiveSha256:nextArtifact.archiveSha256,
+        launcherSha256:"7".repeat(64),unitSha256:"8".repeat(64)};
+      const transitionNow=Date.now(),nonce=crypto.randomUUID();
+      const transitionExpected={nonce,issuedAtMs:transitionNow-1,expiresAtMs:transitionNow+30_000,priorIntent:intent,priorIntentSha256:sha,
+        expectedBoot:{version:2 as const,enabled:true as const,policyRevision:1,binding:newBinding,notBeforeMs:observedAt}};
+      const preNonce=crypto.randomUUID();
+      const pinExpected={...transitionExpected,nonce:preNonce,artifact:nextArtifact,catalogContractRevision:nextNative.catalogContractRevision};
+      const pinWitness={version:1,kind:"prepared-release-off-grant",candidateKey:"a".repeat(64),nonce:preNonce,priorIntentSha256:sha,
+        priorGeneration:issued.challenge.connectionGeneration,priorBinding:intent.binding,artifact:nextArtifact,
+        grantSha256:installGrantSha256,grantExpiresAtMs:transitionNow+120_000,observedAtMs:transitionNow};
+      await expect(f.storage.transaction(tx=>recordNativeProviderPreinstallGrant(tx,policy,pending,pinExpected,pinWitness,()=>false))).resolves.toBe(false);
+      await expect(f.storage.transaction(tx=>recordNativeProviderPreinstallGrant(tx,policy,pending,pinExpected,{...pinWitness,artifact:{...nextArtifact,artifactId:"999"}},()=>true))).resolves.toBe(false);
+      await expect(f.storage.transaction(tx=>recordNativeProviderPreinstallGrant(tx,policy,pending,pinExpected,pinWitness,()=>true))).resolves.toBe(true);
+      await expect(f.storage.transaction(tx=>recordNativeProviderPreinstallGrant(tx,policy,pending,pinExpected,pinWitness,()=>true))).resolves.toBe(false);
+      const {readVm2OffInstallIntent,vm2OffInstallIntentSha256}=await import("@vs-code-gpt/shared/browser-only-launch-contract");
+      const installIntent=readVm2OffInstallIntent({version:1,kind:"install-off",operationId:crypto.randomUUID(),
+        policyRevision:intent.policyRevision,priorIntent:intent,priorIntentSha256:sha,priorGeneration:issued.challenge.connectionGeneration,
+        candidateKey:pinWitness.candidateKey,grantSha256:installGrantSha256,artifact:nextArtifact,issuedAtMs:transitionNow,expiresAtMs:transitionNow+30_000});
+      if(!installIntent)throw new Error("missing prepared installer operation");
+      const installDigest=await vm2OffInstallIntentSha256(installIntent);
+      if(!installDigest)throw new Error("missing installer digest");
+      const installAuthority={policy,pending,quiescent:()=>true,verifyPriorOff:async()=>true};
+      await expect(f.storage.transaction(tx=>reserveNativeOffInstall(tx,installAuthority,installIntent,installDigest))).resolves.toBe(true);
+      await expect(f.storage.transaction(tx=>reserveNativeOffInstall(tx,installAuthority,installIntent,installDigest))).resolves.toBe(false);
+      await expect(readReservedNativeOffInstall(f.storage,installAuthority,installIntent,installDigest)).resolves.toBe(true);
+      await expect(f.storage.transaction(tx=>claimNativeOffInstallDispatch(tx,installAuthority,installIntent,installDigest))).resolves.toBe(true);
+      await expect(f.storage.transaction(tx=>claimNativeOffInstallDispatch(tx,installAuthority,installIntent,installDigest))).resolves.toBe(false);
+      await expect(readReservedNativeOffInstall(f.storage,installAuthority,installIntent,installDigest)).resolves.toBe(false);
+      const installResult={version:1,status:"installed-off",operationId:installIntent.operationId,intentSha256:installDigest,
+        candidateKey:pinWitness.candidateKey,grantSha256:installGrantSha256};
+      await expect(f.storage.transaction(tx=>recordNativeOffInstallResult(tx,installAuthority,installIntent,installDigest,installResult))).resolves.toBe(true);
+      await expect(f.storage.transaction(tx=>recordNativeOffInstallResult(tx,installAuthority,installIntent,installDigest,installResult))).resolves.toBe(false);
+      const installedRecord={schemaVersion:1,sourceCommit:nextArtifact.sourceCommit,archiveLength:nextArtifact.archiveLength,archiveSha256:nextArtifact.archiveSha256};
+      const settledSha256=[...new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(installedRecord))))].map(x=>x.toString(16).padStart(2,"0")).join("");
+      const transitionWitness={version:1,kind:"installed-release-off",nonce,priorIntentSha256:sha,priorGeneration:issued.challenge.connectionGeneration,
+        binding:newBinding,artifact:nextArtifact,grantSha256:installGrantSha256,settledSha256,observedAtMs:transitionNow};
+      await expect(f.storage.transaction(tx=>prepareNativeProviderReleaseTransition(tx,nextPolicy,pending,transitionExpected,
+        {...transitionWitness,artifact:{...nextArtifact,bundleSha256:"0".repeat(64)}},()=>true))).resolves.toBe(false);
+      await expect(readNativeProviderReleasePlacement(f.storage,nextPolicy,pending)).resolves.toBeNull();
+      await expect(f.storage.transaction(tx=>verifyNativeRotationOffPlacement(tx,policy,pending,nextArtifact,nonce,transitionWitness,"stage",()=>true))).resolves.toMatchObject({approvedArtifact:nextArtifact,installGrantSha256,installedBinding:newBinding});
+      const activationNonce=crypto.randomUUID();
+      await expect(f.storage.transaction(tx=>verifyNativeRotationOffPlacement(tx,policy,pending,nextArtifact,activationNonce,{...transitionWitness,nonce:activationNonce},"activate",()=>true))).resolves.toMatchObject({approvedArtifact:nextArtifact,installGrantSha256,installedBinding:newBinding});
+      await expect(f.storage.transaction(tx=>verifyNativeRotationOffPlacement(tx,policy,pending,nextArtifact,nonce,transitionWitness,"activate",()=>true))).resolves.toBeNull();
+      await expect(f.storage.transaction(tx=>prepareNativeProviderReleaseTransition(tx,nextPolicy,pending,transitionExpected,transitionWitness,()=>true))).resolves.toBe(false);
+      expect(await readNativeProviderReleasePlacement(f.storage,nextPolicy,pending)).not.toBeNull();
+      await expect(readNativeBrowserProviderAuthority(f.storage,nextPolicy,pending)).resolves.toBeNull();
+      const next=await readCurrentObservedBrowserOnlyEnrollment(f.storage,nextPolicy);
+      expect(next&&hasVerifiedNativeAdmission(next)).toBe(true);
+      const fresh=await f.proofFor();
+      expect((await issueBrowserOnlyChallengeFromRequest(f.storage,nextPolicy,fresh,()=>false)).kind).toBe("denied");
+      expect((await issueBrowserOnlyChallengeFromRequest(f.storage,nextPolicy,fresh,()=>true)).kind).toBe("issued");
+      expect((await issueBrowserOnlyChallengeFromRequest(f.storage,nextPolicy,fresh,()=>true)).kind).toBe("denied");
+      await f.storage.put(NATIVE_BROWSER_PROVIDER_CONSENT_KEY,{...row,state:"revoked",observedAtMs:Date.now()});
+      await expect(readCurrentObservedBrowserOnlyEnrollment(f.storage,policy)).resolves.toBeNull();
+      await expect(checkWire("durable-object")).resolves.toBeNull();
+      expect((await issueBrowserOnlyChallengeFromRequest(f.storage,policy,await f.proofFor(),()=>true)).kind).toBe("denied");
+    }finally{jest.useRealTimers();}
+  });
+});

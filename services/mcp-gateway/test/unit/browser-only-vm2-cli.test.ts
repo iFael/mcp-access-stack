@@ -73,6 +73,34 @@ async function fixture() {
   return { input, site, prepareWorker, prepared, lifetime, workerLifetime, ack, binding, scope, operationId, listTabs, tabRef, late, readStarted, closeWorker, receipt };
 }
 
+it("does not route the native enrollment descriptor through the static Worker", async () => {
+  const f = await fixture();
+  const keys = generateKeyPairSync("ed25519");
+  const pkcs8 = keys.privateKey.export({ type: "pkcs8", format: "der" });
+  const token = Buffer.from("A".repeat(43), "ascii");
+  const descriptor = {
+    ...f.binding,
+    keyFingerprint: createHash("sha256").update(keys.publicKey.export({ type: "spki", format: "der" })).digest("hex"),
+  };
+  const read = (value: object) => prepareBrowserOnlyVm2Identity(
+    Buffer.from(JSON.stringify(value)), pkcs8, token, f.lifetime.signal,
+  );
+  try {
+    await expect(read({ ...descriptor, schemaVersion: 1 })).resolves.toBeNull();
+    await expect(read({ ...descriptor, schemaVersion: 2, extra: true })).resolves.toBeNull();
+    const native = await read({ ...descriptor, schemaVersion: 2 });
+    expect(native?.binding.schemaVersion).toBe(2);
+    if (!native) throw new Error("Expected a syntactically valid native identity.");
+    const connect = jest.fn(async () => null);
+    await expect(runBrowserOnlyVm2Service({ ...f.input, enrollment: native }, connect)).resolves.toBe("blocked");
+    expect(f.prepareWorker).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+  } finally {
+    pkcs8.fill(0);
+    token.fill(0);
+  }
+});
+
 it("is inert by default and rejects a different owner before starting a Worker or a transport", async () => {
   const f = await fixture();
   const connect = jest.fn(async () => null);

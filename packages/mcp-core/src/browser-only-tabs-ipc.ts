@@ -1,4 +1,5 @@
 import type { BrowserOnlyOpenCommand } from "./browser-only-site-open.js";
+import { isBrowserOnlyViewerTaskId } from "./browser-only-inherited-authority.js";
 
 /** The admitted opened task and B lease, never a WSS selector or view grant. */
 export type BrowserOnlyPassiveTabsIpcBinding = Readonly<Pick<BrowserOnlyOpenCommand,
@@ -51,7 +52,7 @@ function positive(value: unknown): value is number {
 export function readBrowserOnlyPassiveTabsBinding(value: unknown, now: number): BrowserOnlyPassiveTabsIpcBinding | null {
   const b = record(value);
   if (!b || Object.keys(b).length !== 12 || !positive(now) || !uuid(b.operationId) || !uuid(b.sessionId) ||
-      !prefixed(b.taskId, "task-") || !ref(b.ownerUserId) || b.ownerUserId === "legacy-local" || !ref(b.registrationId) ||
+      !isBrowserOnlyViewerTaskId(b.taskId) || !ref(b.ownerUserId) || b.ownerUserId === "legacy-local" || !ref(b.registrationId) ||
       !prefixed(b.runtimeId, "rt_") || !uuid(b.browserEpoch) || !prefixed(b.attemptId, "bca_") ||
       !positive(b.slotRevision) || !positive(b.connectionGeneration) || !positive(b.policyRevision) ||
       !positive(b.leaseExpiresAtMs) || b.leaseExpiresAtMs <= now || b.leaseExpiresAtMs - now > MAX_LEASE_MS) return null;

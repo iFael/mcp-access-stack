@@ -1,0 +1,318 @@
+import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { compareWorkerVersions } from "./compare-cloudflare-worker-versions.mjs";
+const run = promisify(execFile);
+import { readFinalVm2OffArtifact } from "../../deploy/linux/read-final-vm2-off-artifact.mjs";
+
+const ORIGIN = "https://mcp-access-stack.rafaeldamasio77.workers.dev";
+const ROUTE = ORIGIN + "/internal/vm2-native/v1/rotation-receipt";
+const AUDIENCE = "mcp-vm2-native-rotation-receipt:v1:";
+const ROOT = "/etc/mcp-vm2-publisher/trusted_root.jsonl";
+const SHA = /^[0-9a-f]{40}(?![\s\S])/u;
+const DIGEST = /^[0-9a-f]{64}(?![\s\S])/u;
+const ID = /^[1-9][0-9]{0,14}(?![\s\S])/u;
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\s\S])/u;
+const NONCE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/u;
+const deny = () => { throw new Error("EDGE_VM2_ROTATION_WITNESS_UNVERIFIED"); };
+const jsonHash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const stable = value => Array.isArray(value) ? value.map(stable) : value && typeof value === "object" ?
+  Object.fromEntries(Object.keys(value).sort().map(key => [key, stable(value[key])])) : value;
+export const witnessCommitment = value => jsonHash(stable(value));
+const exact = (value, keys) => value && typeof value === "object" && !Array.isArray(value) &&
+  Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const tokenOk = value => typeof value === "string" && value.length >= 20 && value.length <= 16384 && !/[\r\n\0]/u.test(value);
+
+export function rotationReceiptRequest(env, locator, phase, nonce = randomUUID(), evidence) {
+  const stage = phase === "stage";
+  const activate = phase === "activate";
+  const workflow = stage ? "edge-cas-candidate-stage.yml" : "edge-catalog-activate.yml";
+  if (!stage && !activate || env.GITHUB_REPOSITORY !== "iFael/mcp-access-stack" ||
+      env.GITHUB_REPOSITORY_ID !== "1379020190" || env.GITHUB_REF !== "refs/heads/main" ||
+      env.GITHUB_REF_PROTECTED !== "true" || env.GITHUB_RUN_ATTEMPT !== "1" ||
+      env.GITHUB_EVENT_NAME !== "workflow_dispatch" || env.GITHUB_WORKFLOW_SHA !== locator.sourceCommit ||
+      env.GITHUB_WORKFLOW_REF !== "iFael/mcp-access-stack/.github/workflows/" + workflow + "@refs/heads/main" ||
+      env.GITHUB_SHA !== locator.sourceCommit || !SHA.test(locator.sourceCommit ?? "") ||
+      !ID.test(locator.runId ?? "") || !ID.test(locator.artifactId ?? "") ||
+      !ID.test(env.GITHUB_RUN_ID ?? "") || !NONCE.test(nonce) ||
+      !UUID.test(locator.activeDeploymentId ?? "") || !UUID.test(locator.activeVersionId ?? "") ||
+      env.EXPECTED_ACTIVE_DEPLOYMENT_ID !== locator.activeDeploymentId ||
+      env.EXPECTED_ACTIVE_VERSION_ID !== locator.activeVersionId) deny();
+  const stageRunId = stage ? env.GITHUB_RUN_ID : env.EDGE_CATALOG_STAGE_RUN_ID;
+  const stageOperationId = stage ? env.EDGE_CAS_STAGE_OPERATION_ID : env.EDGE_CATALOG_STAGE_OPERATION_ID;
+  if (!ID.test(stageRunId ?? "") || !UUID.test(stageOperationId ?? "") || stageRunId === locator.runId) deny();
+  const request = { version: 1, phase, sourceCommit: locator.sourceCommit, stageRunId, stageOperationId,
+    runId: locator.runId, artifactId: locator.artifactId,
+    activeDeploymentId: locator.activeDeploymentId, activeVersionId: locator.activeVersionId, nonce };
+  if (activate) {
+    if (env.GITHUB_RUN_ID === stageRunId || !UUID.test(env.EDGE_CATALOG_OPERATION_ID ?? "") ||
+        env.EDGE_CATALOG_OPERATION_ID === stageOperationId || !UUID.test(env.STAGED_VERSION_ID ?? "") ||
+        env.STAGED_VERSION_ID === locator.activeVersionId) deny();
+    Object.assign(request, { activationRunId: env.GITHUB_RUN_ID,
+      activationOperationId: env.EDGE_CATALOG_OPERATION_ID, candidateVersionId: env.STAGED_VERSION_ID });
+  }
+  const observation = evidence?.deploymentObservation;
+  const now = Date.now();
+  const recent = timestamp => Number.isSafeInteger(timestamp) && timestamp > 0 && timestamp <= now && now - timestamp <= 60000;
+  if (!exact(observation,["activeDeploymentId","activeVersionId","candidateVersionId","observedAtMs","apiEvidenceSha256"]) ||
+      observation.activeDeploymentId !== locator.activeDeploymentId || observation.activeVersionId !== locator.activeVersionId ||
+      observation.candidateVersionId !== (activate ? request.candidateVersionId : null) ||
+      !recent(observation.observedAtMs) || !DIGEST.test(observation.apiEvidenceSha256 ?? "")) deny();
+  request.deploymentObservation = {activeDeploymentId:observation.activeDeploymentId,activeVersionId:observation.activeVersionId,
+    candidateVersionId:observation.candidateVersionId,observedAtMs:observation.observedAtMs,apiEvidenceSha256:observation.apiEvidenceSha256};
+  if (activate) {
+    const proof=evidence?.stageProof;
+    if (!exact(proof,["stageRunId","stageOperationId","candidateVersionId","witnessSha256","stageProofSha256","observedAtMs"]) ||
+        proof.stageRunId!==stageRunId || proof.stageOperationId!==stageOperationId || proof.candidateVersionId!==request.candidateVersionId ||
+        proof.witnessSha256!==env.VM2_ROTATION_WITNESS_SHA256 || !DIGEST.test(proof.witnessSha256 ?? "") ||
+        !DIGEST.test(proof.stageProofSha256 ?? "") || !recent(proof.observedAtMs)) deny();
+    request.stageProof={stageRunId:proof.stageRunId,stageOperationId:proof.stageOperationId,candidateVersionId:proof.candidateVersionId,
+      witnessSha256:proof.witnessSha256,stageProofSha256:proof.stageProofSha256,observedAtMs:proof.observedAtMs};
+  } else if (evidence?.stageProof!==undefined) deny();
+  return request;
+}
+
+async function boundedJson(response, max) {
+  if (response.status !== 200 || !response.body || !response.headers.get("content-type")?.toLowerCase().includes("application/json")) deny();
+  const reader = response.body.getReader(), chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      size += next.value.byteLength;
+      if (size > max) deny();
+      chunks.push(next.value);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } finally { await reader.cancel().catch(() => undefined); }
+}
+
+async function getIdentityToken(env, audience, fetchImpl) {
+  if (!tokenOk(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) || typeof env.ACTIONS_ID_TOKEN_REQUEST_URL !== "string") deny();
+  const url = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
+  // Official Actions runner token endpoint, never accept arbitrary host or redirect.
+  if (url.protocol !== "https:" || url.hostname !== "pipelines.actions.githubusercontent.com" ||
+      url.port || url.username || url.password || url.hash || url.searchParams.has("audience")) deny();
+  url.searchParams.set("audience", audience);
+  const reply = await boundedJson(await fetchImpl(url, {
+    method:"GET", headers:{ Authorization:"Bearer "+env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, Accept:"application/json" },
+    redirect:"error", signal:AbortSignal.timeout(15_000),
+  }), 32_768);
+  if (!tokenOk(reply?.value)) deny();
+  return reply.value;
+}
+
+export async function readRotationReceipt(env, locator, phase, {fetchImpl = fetch, nonce, evidence} = {}) {
+  try {
+    const request = rotationReceiptRequest(env, locator, phase, nonce, evidence);
+    const audience = AUDIENCE + jsonHash(request);
+    const token = await getIdentityToken(env, audience, fetchImpl);
+    const response = await boundedJson(await fetchImpl(ROUTE, {
+      method:"POST", headers:{ Authorization:"Bearer "+token, "Content-Type":"application/json", Accept:"application/json" },
+      body:JSON.stringify(request), redirect:"error", cache:"no-store", signal:AbortSignal.timeout(30_000),
+    }), 32_768);
+    if (!exact(response,["version","request","witness"]) || response.version !== 1 ||
+        JSON.stringify(response.request) !== JSON.stringify(request) ||
+        !exact(response.witness,["approvedArtifact","installGrantSha256","catalogContractRevision",
+          "installedBinding","consent","activeDeploymentId","activeVersionId"]) ||
+        response.witness.activeDeploymentId !== locator.activeDeploymentId ||
+        response.witness.activeVersionId !== locator.activeVersionId) deny();
+    return response.witness;
+  } catch { deny(); }
+}
+
+
+// This proof is derived from a live GET-only Cloudflare comparison using the
+// existing scoped publisher credential. The OIDC audience binds these actual
+// observations to the nonce; never insert the dispatch pins as evidence.
+async function observeDeployment(env, locator, phase) {
+  const target = phase === "activate" ? env.STAGED_VERSION_ID : locator.activeVersionId;
+  const proof = await compareWorkerVersions({
+    accountId:env.CLOUDFLARE_ACCOUNT_ID, token:env.CLOUDFLARE_API_TOKEN,
+    referenceVersionId:target, vm2Lane:"native", vm2Rotation:true,
+  });
+  if (proof?.worker !== "mcp-access-stack" || proof.activeDeploymentId !== locator.activeDeploymentId ||
+      proof.activeVersionId !== locator.activeVersionId || proof.referenceVersionId !== target ||
+      proof.referenceVersionSource !== "wrangler" || proof.runtimeMetadataParity !== "matching" ||
+      proof.vm2SourceBindings !== "ready" || proof.vm2BindingDelta !== "unchanged" ||
+      proof.referenceBindingInspection?.namePresence !== "present" || proof.referenceBindingInspection?.type !== "secret_text" ||
+      typeof proof.scriptEtagEqual !== "boolean" ||
+      proof.status !== (proof.scriptEtagEqual ? "matching_script" : "different_script") ||
+      (phase === "stage" && !proof.scriptEtagEqual)) deny();
+  return {activeDeploymentId:proof.activeDeploymentId,activeVersionId:proof.activeVersionId,
+    candidateVersionId:phase==="activate"?proof.referenceVersionId:null,observedAtMs:Date.now(),
+    apiEvidenceSha256:witnessCommitment(proof)};
+}
+
+async function observeSuccessfulStage(env, locator) {
+  const stageRunId=env.EDGE_CATALOG_STAGE_RUN_ID, stageOperationId=env.EDGE_CATALOG_STAGE_OPERATION_ID;
+  const candidate=env.STAGED_VERSION_ID, witnessSha256=env.VM2_ROTATION_WITNESS_SHA256;
+  if (!ID.test(stageRunId??"") || !UUID.test(stageOperationId??"") || !UUID.test(candidate??"") ||
+      !DIGEST.test(witnessSha256??"") || !tokenOk(env.GH_TOKEN)) deny();
+  // Same ephemeral job actions:read credential; bounded child, never shell.
+  const options={env:{PATH:"/usr/bin:/bin",LC_ALL:"C",GH_TOKEN:env.GH_TOKEN,GH_PROMPT_DISABLED:"1",
+    GH_NO_UPDATE_NOTIFIER:"1",HOME:env.RUNNER_TEMP,GH_CONFIG_DIR:env.RUNNER_TEMP},timeout:20000,maxBuffer:8*1024*1024};
+  const [metadata,log]=await Promise.all([
+    run("/usr/bin/gh",["api","--hostname","github.com","repos/iFael/mcp-access-stack/actions/runs/"+stageRunId],options),
+    run("/usr/bin/gh",["run","view",stageRunId,"--repo","iFael/mcp-access-stack","--log"],options),
+  ]);
+  const job=JSON.parse(metadata.stdout);
+  if (String(job.id)!==stageRunId || !Number.isSafeInteger(job.workflow_id) || job.workflow_id<1 || job.head_sha!==locator.sourceCommit || job.head_branch!=="main" ||
+      job.event!=="workflow_dispatch" || job.status!=="completed" || job.conclusion!=="success" || job.run_attempt!==1 ||
+      job.path!==".github/workflows/edge-cas-candidate-stage.yml" || job.display_title!=="mcp-edge-stage-"+stageOperationId ||
+      String(job.repository?.id)!=="1379020190" || String(job.head_repository?.id)!=="1379020190") deny();
+  const receiptLines = [
+    "EDGE_CAS_STAGE_VM2_ROTATION_WITNESS_VERIFIED operation_id="+stageOperationId+" signer_run_id="+locator.runId+
+      " signed_artifact_id="+locator.artifactId+" witness_sha256="+witnessSha256,
+    "EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=native rotation=true version_id="+candidate,
+    "EDGE_CAS_STAGE_UPLOADED_NO_TRAFFIC version_id="+candidate,
+    "EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=mcp-edge-stage-"+stageOperationId+" version_id="+candidate,
+    "EDGE_CAS_STAGE_PINNED_ACTIVE deployment_id="+locator.activeDeploymentId+" version_id="+locator.activeVersionId,
+  ];
+  // GitHub's timestamp prefix is not authority; match complete unique receipt
+  // text, rejecting extra or conflicting receipts with the same marker.
+  const lines=log.stdout.split(/\r?\n/u);
+  const verifiedLines=[];
+  for(const receipt of receiptLines) {
+    const marker=receipt.split(" ")[0]+" ";
+    const observed=lines.flatMap(line=>{const i=line.indexOf(marker);return i===-1?[]:[line.slice(i).trimEnd()];});
+    if(observed.length!==1 || observed[0]!==receipt) deny();
+    verifiedLines.push(observed[0]);
+  }
+  const actual={id:job.id,workflow_id:job.workflow_id,path:job.path,head_sha:job.head_sha,head_branch:job.head_branch,
+    event:job.event,status:job.status,conclusion:job.conclusion,run_attempt:job.run_attempt,display_title:job.display_title,
+    repository_id:job.repository.id,head_repository_id:job.head_repository.id,receiptLines:verifiedLines};
+  return {stageRunId,stageOperationId,candidateVersionId:candidate,witnessSha256,
+    stageProofSha256:witnessCommitment(actual),observedAtMs:Date.now()};
+}
+
+// Verify the final signed artifact with independent trusted root and official
+// authenticated GitHub read. Neither OIDC receipt nor unsigned App approval
+// substitutes for the final bundle check.
+async function officialArtifactLocator(env, locator) {
+  if (!SHA.test(locator.sourceCommit??"") || !tokenOk(env.GH_TOKEN) ||
+      env.GITHUB_SHA!==locator.sourceCommit || env.GITHUB_REPOSITORY!=="iFael/mcp-access-stack") deny();
+  const api="https://api.github.com/repos/iFael/mcp-access-stack/actions/";
+  const auth={Authorization:"Bearer "+env.GH_TOKEN,Accept:"application/vnd.github+json","X-GitHub-Api-Version":"2026-03-10"};
+  const get=async path=>boundedJson(await fetch(api+path,{headers:auth,redirect:"error",cache:"no-store",signal:AbortSignal.timeout(15000)}),524288);
+  const runs=await get("workflows/vm2-browser-only-off.yml/runs?branch=main&event=push&status=success&head_sha="+locator.sourceCommit+"&per_page=100");
+  if (runs.total_count!==1 || !Array.isArray(runs.workflow_runs) || runs.workflow_runs.length!==1) deny();
+  const run=runs.workflow_runs[0];
+  if (!Number.isSafeInteger(run.id) || !ID.test(String(run.id)) || run.head_sha!==locator.sourceCommit ||
+      run.head_branch!=="main" || run.event!=="push" || run.status!=="completed" || run.conclusion!=="success" ||
+      run.run_attempt!==1 || run.repository?.id!==1379020190 || run.head_repository?.id!==1379020190 ||
+      run.path!==".github/workflows/vm2-browser-only-off.yml") deny();
+  const name="mcp-vm2-browser-only-off-signed-"+locator.sourceCommit;
+  const artifacts=await get("runs/"+run.id+"/artifacts?name="+name+"&per_page=100");
+  if (artifacts.total_count!==1 || !Array.isArray(artifacts.artifacts) || artifacts.artifacts.length!==1) deny();
+  const artifact=artifacts.artifacts[0];
+  if (!Number.isSafeInteger(artifact.id) || !ID.test(String(artifact.id)) || artifact.name!==name || artifact.expired!==false) deny();
+  return {sourceCommit:locator.sourceCommit,runId:String(run.id),artifactId:String(artifact.id),
+    activeDeploymentId:locator.activeDeploymentId,activeVersionId:locator.activeVersionId};
+}
+
+// Acquisition-only. No Cloudflare write, credential upload, or install permission.
+// The official token is sent only to the fixed GitHub endpoint. The 302 location
+// is nonce/audience committed and passed once over the separate Edge authority.
+// The previous protected preflight independently checked the CI-green exact
+// main. Read the manifest and rollout from that actual signed source commit,
+// byte-compare the checkout, and require the rollout target/catalog pin.
+// Neither a dispatch string nor the old active Edge value supplies the catalog.
+async function readAcquisitionCatalog(env, artifact) {
+  const source=artifact.sourceCommit;
+  if (!SHA.test(source??"") || env.GITHUB_SHA!==source || !DIGEST.test(env.EXPECTED_CONTRACT_REVISION??"")) deny();
+  const cwd=fileURLToPath(new URL("../../",import.meta.url));
+  const opts={cwd,env:{PATH:"/usr/bin:/bin",LC_ALL:"C",GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null",
+    GIT_TERMINAL_PROMPT:"0"},timeout:10000,maxBuffer:8*1024*1024};
+  if ((await run("/usr/bin/git",["rev-parse","--verify","HEAD"],opts)).stdout.trim()!==source) deny();
+  const fromSource=async name=>{
+    const text=(await run("/usr/bin/git",["show",source+":"+name],opts)).stdout;
+    if (text!==await readFile(new URL("../../"+name,import.meta.url),"utf8")) deny();
+    return text;
+  };
+  const [manifest,rolloutText]=await Promise.all([
+    fromSource("services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts"),
+    fromSource("tooling/release/edge-catalog-rollout.json")]);
+  const matches=[...manifest.matchAll(/^export const EDGE_MCP_CATALOG_METADATA = (\{[\s\S]*?^\}) as const;$/gmu)];
+  if (matches.length!==1) deny();
+  const metadata=JSON.parse(matches[0][1]),rollout=JSON.parse(rolloutText);
+  if (!exact(metadata,["contractRevision","serverVersion","toolCount","toolSetRevision"]) ||
+      !DIGEST.test(metadata.contractRevision??"") || !DIGEST.test(metadata.toolSetRevision??"") ||
+      !Number.isSafeInteger(metadata.toolCount) || metadata.toolCount<1 ||
+      metadata.contractRevision!==rollout.targetRevision || metadata.toolCount!==rollout.targetToolCount ||
+      metadata.contractRevision!==env.EXPECTED_CONTRACT_REVISION) deny();
+  return metadata.contractRevision;
+}
+
+export async function acquireStageNativeArtifact(env) {
+  try {
+    if (env.EDGE_VM2_ACQUIRE_ONLY!=="true" || env.EDGE_VM2_NATIVE_ROTATION!=="true" ||
+        env.EDGE_VM2_ROLLOUT_LANE!=="native" ||
+        !DIGEST.test(env.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256??"") ||
+        !DIGEST.test(env.MCP_VM2_PUBLISHER_GH_SHA256??"")) deny();
+    const locator=await officialArtifactLocator(env,{sourceCommit:env.GITHUB_SHA,
+      activeDeploymentId:env.EXPECTED_ACTIVE_DEPLOYMENT_ID,activeVersionId:env.EXPECTED_ACTIVE_VERSION_ID});
+    const verified=await readFinalVm2OffArtifact(locator,{token:env.GH_TOKEN,trustedRoot:ROOT,
+      trustedRootSha256:env.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256,ghSha256:env.MCP_VM2_PUBLISHER_GH_SHA256,includeZipMetadata:true});
+    const catalogContractRevision=await readAcquisitionCatalog(env,verified.approvedArtifact);
+    const deploymentObservation=await observeDeployment(env,locator,"stage");
+    const base=rotationReceiptRequest(env,locator,"stage",randomUUID(),{deploymentObservation});
+    const response=await fetch("https://api.github.com/repos/iFael/mcp-access-stack/actions/artifacts/"+locator.artifactId+"/zip",{
+      headers:{Authorization:"Bearer "+env.GH_TOKEN,Accept:"application/vnd.github+json","X-GitHub-Api-Version":"2026-03-10"},
+      redirect:"manual",cache:"no-store",signal:AbortSignal.timeout(15000)});
+    const downloadUrl=response.headers.get("location");
+    if(response.status!==302 || typeof downloadUrl!=="string" || downloadUrl.length>4096 || /[^\x21-\x7e]/u.test(downloadUrl)) deny();
+    const parsed=new URL(downloadUrl);
+    if(parsed.protocol!=="https:" || parsed.username || parsed.password || parsed.port || parsed.hash || !parsed.search ||
+        (!/^[a-z0-9.-]+$/u.test(parsed.hostname) || parsed.hostname.startsWith(".") || parsed.hostname.includes("..") || ![".blob.core.windows.net",".actions.githubusercontent.com",".githubusercontent.com"].some(suffix=>parsed.hostname.endsWith(suffix)))) deny();
+    const issuedAtMs=Date.now(),expiresAtMs=issuedAtMs+45000;
+    const request={version:1,phase:"acquire",sourceCommit:base.sourceCommit,stageRunId:base.stageRunId,
+      stageOperationId:base.stageOperationId,runId:base.runId,artifactId:base.artifactId,
+      activeDeploymentId:base.activeDeploymentId,activeVersionId:base.activeVersionId,nonce:base.nonce,
+      approvedArtifact:verified.approvedArtifact,catalogContractRevision,zipLength:verified.zipLength,zipSha256:verified.zipSha256,
+      urlSha256:createHash("sha256").update(downloadUrl).digest("hex"),issuedAtMs,expiresAtMs,deploymentObservation};
+    const token=await getIdentityToken(env,"mcp-vm2-native-artifact-acquire:v1:"+jsonHash(request),fetch);
+    const reply=await boundedJson(await fetch(ORIGIN+"/internal/vm2-native/v1/acquire-artifact",{
+      method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json",Accept:"application/json"},
+      body:JSON.stringify({request,downloadUrl}),redirect:"error",cache:"no-store",signal:AbortSignal.timeout(45000)}),32768);
+    if (!exact(reply,["version","status","operationId","planSha256","artifact","candidate"]) ||
+      reply.version!==1 || reply.status!=="candidate-verified-off" || !UUID.test(reply.operationId??"") ||
+      !DIGEST.test(reply.planSha256??"") || witnessCommitment(reply.artifact)!==witnessCommitment(verified.approvedArtifact) ||
+      reply.candidate!=="candidate-"+locator.sourceCommit+"-"+verified.approvedArtifact.archiveSha256.slice(0,16)) deny();
+    return {operationId:reply.operationId,planSha256:reply.planSha256};
+  }catch{deny();}
+}
+
+export async function readStageNativeRotationWitness(env, locator) {
+  try {
+    if (!DIGEST.test(env.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256 ?? "") ||
+        !DIGEST.test(env.MCP_VM2_PUBLISHER_GH_SHA256 ?? "")) deny();
+    locator=await officialArtifactLocator(env,locator);
+    const approvedArtifact = await readFinalVm2OffArtifact(locator, {
+      token:env.GH_TOKEN, trustedRoot:ROOT,
+      trustedRootSha256:env.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256,
+      ghSha256:env.MCP_VM2_PUBLISHER_GH_SHA256,
+    });
+    const deploymentObservation = await observeDeployment(env,locator,"stage");
+    const witness = await readRotationReceipt(env, locator, "stage",{evidence:{deploymentObservation}});
+    if (witnessCommitment(witness.approvedArtifact) !== witnessCommitment(approvedArtifact)) deny();
+    return witness;
+  } catch { deny(); }
+}
+
+// No artifact re-download: the exact successful protected stage has already
+// verified it. Re-read the live nonce-bound authority and compare the same
+// witness commitment, then existing Cloudflare CAS immediately before activation.
+export async function assertActivationNativeRotationWitness(env) {
+  const locator = { sourceCommit:env.GITHUB_SHA, runId:env.VM2_ROTATION_ARTIFACT_RUN_ID,
+    artifactId:env.VM2_ROTATION_ARTIFACT_ID, activeDeploymentId:env.EXPECTED_ACTIVE_DEPLOYMENT_ID,
+    activeVersionId:env.EXPECTED_ACTIVE_VERSION_ID };
+  const stageProof = await observeSuccessfulStage(env,locator);
+  const deploymentObservation = await observeDeployment(env,locator,"activate");
+  const witness = await readRotationReceipt(env, locator, "activate",{evidence:{deploymentObservation,stageProof}});
+  if (!DIGEST.test(env.VM2_ROTATION_WITNESS_SHA256 ?? "") ||
+      witnessCommitment(witness) !== env.VM2_ROTATION_WITNESS_SHA256) deny();
+}

@@ -98,3 +98,37 @@ describe("Browser runtime routing", () => {
     });
   });
 });
+
+describe("native auxiliary Browser provider", () => {
+  const primary = "rt_8ca17cbe-a4c1-4dc1-819d-5b206bb3cbbc";
+  const auxiliary = "rt_4b46ac28-5b15-4c70-9093-982ef52520fe";
+  const epoch = "ec1bbb21-481a-4dbd-a8b2-feb96694b626";
+  const current = { runtimeId: auxiliary, online: true, browserEpoch: epoch, canStart: false };
+  const input = { remote: { runtimeId: primary, online: true, browserEpoch: epoch },
+    auxiliary: current, companionDeviceIds: ["pc"] };
+  const bound = { version: 3 as const, runtimeId: auxiliary, browserEpoch: epoch };
+  it("selects the explicit runtime or its exact affinity, never as a default", () => {
+    expect(selectBrowserExecutionRoute({ ...input, requestedRuntimeId: auxiliary })).toEqual({ kind: "auxiliary", state: "ready" });
+    expect(selectBrowserExecutionRoute({ ...input, affinityRuntime: bound })).toEqual({ kind: "auxiliary", state: "ready" });
+    expect(selectBrowserExecutionRoute({ ...input, requestedRuntimeId: primary })).toEqual({ kind: "remote" });
+    expect(selectBrowserExecutionRoute(input)).toEqual({ kind: "companion", deviceId: "pc" });
+  });
+  it("allows a fresh authorized cold open but never revives an old affinity", () => {
+    const cold = { ...input, auxiliary: { runtimeId: auxiliary, online: false, canStart: true } };
+    expect(selectBrowserExecutionRoute({ ...cold, requestedRuntimeId: auxiliary })).toEqual({ kind: "auxiliary", state: "start" });
+    expect(selectBrowserExecutionRoute({ ...cold, affinityRuntime: bound })).toMatchObject({ kind: "error", code: "AGENT_UNAVAILABLE" });
+    expect(selectBrowserExecutionRoute({ ...input, affinityRuntime: { ...bound, browserEpoch: primary } }))
+      .toMatchObject({ kind: "error", code: "BROWSER_SESSION_STALE" });
+  });
+  it("refuses conflicting selections and an unavailable auxiliary route without fallback", () => {
+    expect(selectBrowserExecutionRoute({ ...input, requestedRuntimeId: auxiliary, affinityDeviceId: "pc" }))
+      .toMatchObject({ kind: "error", code: "BROWSER_ROUTE_CONFLICT" });
+    expect(selectBrowserExecutionRoute({ ...input, requestedRuntimeId: auxiliary, requestedDeviceId: "pc" }))
+      .toMatchObject({ kind: "error", code: "BROWSER_ROUTE_CONFLICT" });
+    expect(selectBrowserExecutionRoute({ ...input, requestedRuntimeId: primary, auxiliary: { ...current, runtimeId: primary } }))
+      .toMatchObject({ kind: "error", code: "BROWSER_ROUTE_CONFLICT" });
+    const { auxiliary: _missing, ...withoutAuxiliary } = input;
+    expect(selectBrowserExecutionRoute({ ...withoutAuxiliary, requestedRuntimeId: auxiliary }))
+      .toMatchObject({ kind: "error", code: "RUNTIME_UNAVAILABLE" });
+  });
+});

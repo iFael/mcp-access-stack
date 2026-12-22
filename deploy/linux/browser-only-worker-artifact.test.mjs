@@ -81,17 +81,37 @@ test("portable staged browser worker carries only its locked dependency closure 
     ["packages/mcp-core", "index.js", "@vs-code-gpt/shared"],
     ["services/browser-worker", "server.js", "fixture-worker"],
     ["services/browser-worker", "browser-only-inherited-server.js", "fixture-worker"],
+    ["services/browser-worker", "drivers/direct/vm2-native-chromium-context.js", "fixture-worker"],
     ["packages/edge-protocol", "index.js", "@mcp-access-stack/edge-protocol"],
     ...[
       "browser-only-vm2-cli.js",
       "browser/browser-only-installed-worker.js",
       "browser/browser-only-inherited-worker-frame-source.js",
       "browser/browser-only-worker-frame-client.js",
+      "browser/vm2-native-browser-bootstrap.js",
+      "browser/vm2-native-egress-witness.js",
+      "browser/native-cloud-viewer-adapter.js",
+      "browser/vm2-native-browser-control.js",
       "edge/browser-only-inherited-peer.js",
       "edge/browser-only-tabs-driver.js",
       "edge/browser-only-wss-transport.js",
       "edge/browser-only-bootstrap.js",
       "edge/browser-only-initial-proof-signer.js",
+      "edge/native-browser-provider-peer.js",
+      "edge/native-cloud-viewer-peer.js",
+      "edge/native-browser-provider-dispatch.js",
+      "mcp/operation-registry.js",
+      "companion/personal-browser-bridge.js",
+      "companion/personal-browser-cloud-policy.js",
+      "companion/personal-browser-accessibility.js",
+      "companion/personal-browser-action-policy.js",
+      "companion/personal-browser-dom-settle-assets.js",
+      "companion/personal-browser-extension-assets.js",
+      "companion/personal-browser-recording.js",
+      "companion/personal-browser-secret-handoff-assets.js",
+      "companion/personal-browser-snapshot-state.js",
+      "companion/personal-browser-task-inbox.js",
+      "companion/desktop-notifier.js", // no Windows companion dependencies
       "edge-connector-cli.js", // not in the B closure
     ].map(entry => ["services/mcp-gateway", entry, "fixture-gateway"]),
   ]) {
@@ -264,6 +284,15 @@ test("the installed Linux Worker leaves B off and starts B only on an inherited 
   const manifestPath = join(release, browserOnlyFixtureManifestName);
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   assert.equal(manifest.kind, "browser-only-worker-ci-fixture");
+  assert.equal(typeof manifest.files["services/mcp-gateway/dist/companion/personal-browser-bridge.js"], "string");
+  assert.equal(typeof manifest.files["services/mcp-gateway/dist/edge/native-browser-provider-peer.js"], "string");
+  assert.equal(typeof manifest.files["services/mcp-gateway/dist/edge/native-cloud-viewer-peer.js"], "string");
+  assert.equal(typeof manifest.files["services/mcp-gateway/dist/edge/native-browser-provider-dispatch.js"], "string");
+  assert.equal(typeof manifest.files["services/mcp-gateway/dist/mcp/operation-registry.js"], "string");
+  assert.equal(typeof manifest.files["services/mcp-gateway/dist/browser/native-cloud-viewer-adapter.js"], "string");
+  assert.equal(typeof manifest.files["services/mcp-gateway/dist/browser/vm2-native-browser-control.js"], "string");
+  assert.equal(typeof manifest.files["services/mcp-gateway/dist/browser/vm2-native-egress-witness.js"], "string");
+  assert.equal(Object.hasOwn(manifest.files, "services/mcp-gateway/dist/companion/desktop-notifier.js"), false);
   assert.equal(manifest.vm2Runtime, "off-only-no-authority");
   assert.equal(manifest.nativeGroupObserver.mode, "verified-bytes-off");
   assert.equal(manifest.nativeGroupObserver.identityMode, "canonical-installed-path");

@@ -4,10 +4,33 @@ import { EDGE_SESSION_NAME } from "./protocol.js";
 import {
   authorityUrl, currentVm2LaunchRequest, exactVm2LaunchEvidence, makeVm2LaunchRequest,
   matchesVm2LaunchPrivateToken, readVm2LaunchSignRequest, type Vm2LaunchReservedEvidence,
+  readReservedVm2OffInstallThroughStub,type Vm2OffInstallReservedEvidence,
+  readReservedVm2OffAcquireThroughStub,type Vm2OffAcquireReservedEvidence,
+  readReservedVm2OffPrepareThroughStub,type Vm2OffPrepareReservedEvidence,
 } from "./control-plane/vm2-launch-authority-protocol.js";
 
 // Export as a named entrypoint only. The public Worker explicitly rejects the private path.
 export class Vm2LaunchAuthority extends WorkerEntrypoint<EdgeGatewayEnv & {MCP_VM2_LAUNCH_AUTHORITY_TOKEN?: string}> {
+  async readReservedOffPrepare(payload:unknown,suppliedToken:unknown):Promise<Vm2OffPrepareReservedEvidence|null>{
+    const token=this.env.MCP_VM2_LAUNCH_AUTHORITY_TOKEN;
+    if(typeof token!=="string"||!matchesVm2LaunchPrivateToken(suppliedToken,token))return null;
+    try{const stub=this.env.MCP_SESSION.get(this.env.MCP_SESSION.idFromName(EDGE_SESSION_NAME));
+      return await readReservedVm2OffPrepareThroughStub(stub,token,payload,AbortSignal.timeout(3000));}catch{return null;}
+  }
+  async readReservedOffAcquire(payload:unknown,suppliedToken:unknown):Promise<Vm2OffAcquireReservedEvidence|null>{
+    const token=this.env.MCP_VM2_LAUNCH_AUTHORITY_TOKEN;
+    if(typeof token!=="string"||!matchesVm2LaunchPrivateToken(suppliedToken,token))return null;
+    try{const stub=this.env.MCP_SESSION.get(this.env.MCP_SESSION.idFromName(EDGE_SESSION_NAME));
+      return await readReservedVm2OffAcquireThroughStub(stub,token,payload,AbortSignal.timeout(3000));}catch{return null;}
+  }
+  async readReservedOffInstall(payload:unknown,suppliedToken:unknown):Promise<Vm2OffInstallReservedEvidence|null>{
+    const token=this.env.MCP_VM2_LAUNCH_AUTHORITY_TOKEN;
+    if(typeof token!=="string"||!matchesVm2LaunchPrivateToken(suppliedToken,token))return null;
+    try{
+      const stub=this.env.MCP_SESSION.get(this.env.MCP_SESSION.idFromName(EDGE_SESSION_NAME));
+      return await readReservedVm2OffInstallThroughStub(stub,token,payload,AbortSignal.timeout(3000));
+    }catch{return null;}
+  }
   async readReservedLaunch(payload: unknown, suppliedToken: unknown): Promise<Vm2LaunchReservedEvidence | null> {
     const token = this.env.MCP_VM2_LAUNCH_AUTHORITY_TOKEN;
     if (typeof token !== "string" || !matchesVm2LaunchPrivateToken(suppliedToken, token)) return null;

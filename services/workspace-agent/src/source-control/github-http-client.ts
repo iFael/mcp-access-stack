@@ -3,6 +3,7 @@ import {
   AppError,
   githubRepositoryFullNameSchema,
   isOracleOnlyReleaseTag,
+  validVm2WorkflowRollout,
   type OperationContext,
 } from "@vs-code-gpt/shared";
 import type { GitHubCredential, GitHubCredentialProvider } from "./github-credential-provider.js";
@@ -547,6 +548,30 @@ export class GitHubHttpClient implements GitHubApiClient {
         (workflow === "release-tag-bootstrap.yml" && (inputs.tag ?? "").includes("-oracle.") && (!canonical || !oracleTag))) {
       throw new AppError("INVALID_ARGUMENT", "Oracle-only distribution identity is not allowlisted.");
     }
+    const vm2Rollout = {
+      workspaceId: canonical ? "mcp-access-stack" : "",
+      owner, repository, workflow, vm2RolloutLane: inputs.vm2_rollout_lane,
+      vm2NativeRotation: inputs.vm2_native_rotation === "true" ? true : inputs.vm2_native_rotation,
+      vm2AcquireOnly: inputs.vm2_acquire_only === "true" ? true : inputs.vm2_acquire_only,
+      expectedActiveDeploymentId: inputs.expected_active_deployment_id,
+      expectedActiveVersionId: inputs.expected_active_version_id,
+      expectedContractRevision: inputs.expected_contract_revision,
+      stageRunId: inputs.stage_run_id === undefined ? undefined : Number(inputs.stage_run_id),
+    };
+    if ((vm2Rollout.vm2RolloutLane !== undefined || vm2Rollout.vm2NativeRotation !== undefined || vm2Rollout.vm2AcquireOnly !== undefined) &&
+        (!validVm2WorkflowRollout(vm2Rollout) ||
+        (!/^[0-9a-f]{40}(?![\s\S])/u.test(expectedSha) || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/u.test(inputs.operation_id ?? "") ||
+          (workflow === "edge-catalog-activate.yml" && !/^[1-9][0-9]{0,14}(?![\s\S])/u.test(inputs.stage_run_id ?? ""))))) {
+      throw new AppError("INVALID_ARGUMENT", "Guarded VM2 workflow inputs are not allowlisted.");
+    }
+    const vm2Inputs = vm2Rollout.vm2RolloutLane === undefined ? {} : {
+      vm2_rollout_lane: inputs.vm2_rollout_lane,
+      expected_active_deployment_id: inputs.expected_active_deployment_id,
+      expected_active_version_id: inputs.expected_active_version_id,
+      ...(inputs.vm2_native_rotation === undefined ? {} : {vm2_native_rotation:true}),
+      ...(inputs.vm2_acquire_only === undefined ? {} : {vm2_acquire_only:true}),
+      ...(inputs.expected_contract_revision === undefined ? {} : {expected_contract_revision:inputs.expected_contract_revision}),
+    };
     const requestInputs = workflow === "oracle-linux-only-distribution.yml"
       ? {operation_id: inputs.operation_id ?? "",tag: inputs.tag ?? "",expected_sha: expectedSha,ci_run_id: inputs.ci_run_id ?? ""}
       : workflow === "release-tag-bootstrap.yml"
@@ -555,10 +580,10 @@ export class GitHubHttpClient implements GitHubApiClient {
         ? {operation_id: inputs.operation_id ?? "",tag: inputs.tag ?? "",expected_main_sha: expectedSha,release_mode: "build_publish"}
         : workflow === "edge-catalog-activate.yml"
           // The Cloudflare pins are left empty: the workflow takes them from the stage run.
-          ? {operation_id: inputs.operation_id ?? "",expected_main_sha: expectedSha,stage_run_id: inputs.stage_run_id ?? ""}
+          ? {operation_id: inputs.operation_id ?? "",expected_main_sha: expectedSha,stage_run_id: inputs.stage_run_id ?? "",...vm2Inputs}
           : workflow === "companion-only-distribution.yml"
             ? {operation_id: inputs.operation_id ?? "",expected_sha: expectedSha,ci_run_id: inputs.ci_run_id ?? ""}
-            : {operation_id: inputs.operation_id ?? "",expected_main_sha: expectedSha};
+            : {operation_id: inputs.operation_id ?? "",expected_main_sha: expectedSha,...vm2Inputs};
     await performGitHubRequest<unknown>(this.#credentialProvider, this.#fetchImpl, {
       method: "POST",
       path: `/repos/${segment(owner)}/${segment(repository)}/actions/workflows/${segment(workflow)}/dispatches`,

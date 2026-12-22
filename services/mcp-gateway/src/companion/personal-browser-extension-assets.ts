@@ -2,12 +2,15 @@ import { HANDOFF_EXTENSION_VERSION, HANDOFF_SECURE_CHANNEL_SCRIPT, HANDOFF_SECUR
 import { browserDangerousActionClassifierSource } from "@vs-code-gpt/shared";
 import { PERSONAL_DOM_SETTLE_SOURCE } from "./personal-browser-dom-settle-assets.js";
 import { summarizeCdpAccessibility } from "./personal-browser-accessibility.js";
+import { cloudPublicOrigin, cloudTabRules, CLOUD_NATIVE_OPERATIONS, CLOUD_NATIVE_RULESET,
+  cloudNativeRules, CLOUD_NATIVE_WORKER_SOURCE, stampCloudViewerJpeg } from "./personal-browser-cloud-policy.js";
 
 export interface PersonalBrowserExtensionAssets {
   manifest: string;
   serviceWorker: string;
   secureChannelHtml: string;
   secureChannelScript: string;
+  cloudNetworkRules?: string;
 }
 
 export function sanitizePersonalDiagnosticText(value: string, maxChars = 8_000): string {
@@ -92,9 +95,14 @@ export function buildPersonalBrowserExtensionAssets(
   token: string,
   port: number,
   blockedPrivateOrigins: readonly string[] = [],
+  cloudExtensionKey?: string,
+  cloudExtensionId?: string,
+  cloudPublicSubresources = false,
 ): PersonalBrowserExtensionAssets {
+  const cloudMode = cloudExtensionKey !== undefined;
   const manifest = JSON.stringify({
     manifest_version: 3,
+    ...(cloudMode ? {key:cloudExtensionKey} : {}),
     name: "MCP V3 Personal Browser",
     version: PERSONAL_BROWSER_EXTENSION_VERSION,
     description: "Connects explicitly MCP-owned tabs in your personal Chrome profile to MCP V3.",
@@ -103,11 +111,12 @@ export function buildPersonalBrowserExtensionAssets(
       "declarativeNetRequest", "alarms", "contextMenus"],
     host_permissions: ["http://*/*", "https://*/*"],
     // File access is optional and requested only by an explicit toolbar gesture.
-    optional_host_permissions: ["file:///*"],
+    ...(cloudMode ? { declarative_net_request: { rule_resources: [{ id: CLOUD_NATIVE_RULESET,
+      enabled: true, path: "cloud-network-rules.json" }] } } : { optional_host_permissions: ["file:///*"] }),
     background: { service_worker: "service-worker.js" },
     action: { default_title: "MCP V3 — compartilhar aba e permitir consultas e JavaScript neste site; clicar novamente revoga" },
-    options_page: "secret-provision.html",
-    commands: { "fill-mcp-preparation-secret": { suggested_key: { default: "Ctrl+Shift+8" }, description: "Fill the focused MCP prepare-secret field without showing its value" } },
+    ...(!cloudMode ? { options_page: "secret-provision.html",
+      commands: { "fill-mcp-preparation-secret": { suggested_key: { default: "Ctrl+Shift+8" }, description: "Fill the focused MCP prepare-secret field without showing its value" } } } : {}),
     // Chrome fetches a notification's data: icon under this policy; without
     // data: every chrome.notifications.create call fails.
     content_security_policy: {
@@ -128,6 +137,13 @@ const summarizeCdpAccessibility = (${summarizeCdpAccessibility.toString()});
 ${browserDangerousActionClassifierSource()}
 const sanitizePersonalDiagnosticText = (${sanitizePersonalDiagnosticText.toString()});
 const BLOCKED_PRIVATE_ORIGINS = new Set(${JSON.stringify(blockedPrivateOrigins)});
+const CLOUD_MODE = ${JSON.stringify(cloudMode)};
+const CLOUD_SUBRESOURCE_DNR = ${JSON.stringify(cloudMode && cloudPublicSubresources)};
+const CLOUD_NATIVE_OPERATIONS = new Set(${JSON.stringify(CLOUD_NATIVE_OPERATIONS)});
+const cloudPublicOrigin = (${cloudPublicOrigin.toString()});
+const cloudTabRules = (${cloudTabRules.toString()});
+const stampCloudViewerJpeg = (${stampCloudViewerJpeg.toString()});
+${CLOUD_NATIVE_WORKER_SOURCE}
 const PERSONAL_PREFIX = "personal:";
 const OWNED_TABS_KEY = "mcpV3OwnedTabs"; // gitleaks:allow -- public storage slot identifier, not a credential
 const MAX_SCREENSHOT_BASE64_CHARS = 3000000;
@@ -135,6 +151,7 @@ const MAX_FULL_PAGE_PIXELS = 40000000;
 const MUTATING_OPERATIONS = new Set(${JSON.stringify(PERSONAL_BROWSER_MUTATING_OPERATIONS)});
 
 let socket;
+let cloudReady = !CLOUD_MODE;
 let reconnectTimer;
 let reconnectFailures = 0;
 let ownershipTail = Promise.resolve();
@@ -449,6 +466,7 @@ async function reloadPersonalExtensionWhenIdle(expectedVersion) {
 }
 
 function connect() {
+  if (CLOUD_MODE && !cloudReady) return;
   // All entry points, including heartbeat and startup, honor the same backoff.
   if (reconnectTimer !== undefined) return;
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
@@ -470,11 +488,15 @@ function connect() {
       extensionVersion: EXTENSION_VERSION,
       browser: "chrome",
       profile: "personal",
+      ...(CLOUD_MODE ? {cloudProviderVersion:1,cloudDnrReady:cloudReady,
+        ...(CLOUD_SUBRESOURCE_DNR?{cloudSubresourceDnrReady:cloudReady}:{})} : {}),
       capabilities: CAPABILITIES,
     });
-    void pushPersonalSiteApprovals();
-    void pushPersonalTaskMessages();
-    void pushPersonalWakeSettings();
+    if (!CLOUD_MODE) {
+      void pushPersonalSiteApprovals();
+      void pushPersonalTaskMessages();
+      void pushPersonalWakeSettings();
+    }
   };
   connection.onmessage = (event) => {
     if (socket === connection) void handleMessage(event.data);
@@ -483,6 +505,10 @@ function connect() {
   connection.onclose = () => {
     if (socket !== connection) return;
     socket = undefined;
+    if (CLOUD_MODE) {
+      cloudReady = false;
+      void cloudQueue(cloudRetireAll).catch(()=>{}); // supervisor must establish a fresh provider lifetime
+    }
     for (const controller of inFlightRequests.values()) controller.abort("disconnected");
     endAllPersonalRecordings();
     // A hello/open alone is not proof of stability: competing clients can
@@ -521,6 +547,16 @@ async function handleMessage(raw) {
   } catch {
     return;
   }
+  if (CLOUD_MODE && message?.type==="cloud-renew") {void cloudRenew(message).catch(()=>socket?.close(1008,"cloud member renewal failed"));return;}
+  if (CLOUD_MODE && ["cloud-admit-result","cloud-retire-result"].includes(message?.type)) {
+    cloudPending.get(message.id)?.(undefined,message);
+    return;
+  }
+  if (CLOUD_MODE && message?.type === "cloud-revoke") {
+    void cloudRevoke(message).catch(()=>socket?.close(1008,"cloud grant revoke failed"));
+    return;
+  }
+  if (CLOUD_MODE && message?.type !== "request" && message?.type !== "cancel" && message?.type !== "heartbeat-ack" && message?.type !== "hello-ack") return;
   if (message?.type === "reload-extension") {
     void reloadPersonalExtensionWhenIdle(message.expectedVersion);
     return;
@@ -588,7 +624,7 @@ async function handleMessage(raw) {
   }
 
   try {
-    const result = await runRequest(operation, message.input ?? {}, controller.signal, timing, reportPhase);
+    const result = await runRequest(operation, message.input ?? {}, controller.signal, timing, reportPhase, message.id);
     if (socket === requestSocket) send({ type: "response", id: message.id, ok: true, result }, timing);
   } catch (error) {
     const normalized = normalizeRequestError(operation, controller.signal, error);
@@ -607,7 +643,18 @@ async function handleMessage(raw) {
   }
 }
 
-async function runRequest(operation, input, signal, timing, reportPhase) {
+async function runRequest(operation, input, signal, timing, reportPhase, requestId) {
+  if (CLOUD_MODE) {
+    if (!CLOUD_NATIVE_OPERATIONS.has(operation) || (operation === "finishTask" && (input?.pause || input?.keepOpen || typeof input?.taskId !== "string")))
+      throw coded("BROWSER_CAPABILITY_UNSUPPORTED", "Operation is unavailable in the public cloud browser.");
+    if (typeof input?.tabId === "string" && operation !== "closeTab") {
+      const tabId=chromeTabIdFrom(input.tabId);
+      cloudRequire(tabId);
+      if (operation==="sequence" && Array.isArray(input.steps)) {
+        for (const step of input.steps) if(step.action==="navigate") cloudRequire(tabId,step.url);
+      }
+    }
+  }
   const queueKey = mutationQueueKey(operation, input);
   const queuedAt = performance.now();
   const execute = async () => {
@@ -627,7 +674,8 @@ async function runRequest(operation, input, signal, timing, reportPhase) {
     }
     const releaseLocal = local ? acquireLocalHtmlScope(local) : undefined;
     try {
-      const result = await perform(operation, input, signal, timing, reportPhase);
+      if(CLOUD_MODE && input.__cloudViewerFrameDigest!==undefined)await assertCloudDisplayedFrame(input,chromeTabIdFrom(input.tabId));
+      const result = await perform(operation, input, signal, timing, reportPhase, requestId);
       if (local && operation !== "navigate") {
         try { await assertLocalHtmlGrant(local.tabId, local.grant); }
         catch { throw coded(queueKey ? "EXECUTION_OUTCOME_UNKNOWN" : "ACTION_BLOCKED_BY_POLICY",
@@ -667,7 +715,7 @@ async function runRequest(operation, input, signal, timing, reportPhase) {
   });
 }
 
-async function perform(operation, input, signal, timing, reportPhase) {
+async function perform(operation, input, signal, timing, reportPhase, requestId) {
   switch (operation) {
     case "tabs": return tabs(input, signal);
     case "selectTab": return selectOwnedTab(input, signal);
@@ -675,8 +723,8 @@ async function perform(operation, input, signal, timing, reportPhase) {
     case "viewport": return configurePersonalViewport(input, signal);
     case "upload": return uploadPersonalFiles(input, signal);
     case "download": return downloadPersonalFile(input, signal);
-    case "open": return open(input, signal);
-    case "navigate": return navigate(input, signal);
+    case "open": return open(input, signal, requestId);
+    case "navigate": return navigate(input, signal, requestId);
     case "snapshot": return snapshot(input, signal, reportPhase);
     case "evaluate": return evaluatePage(input, signal);
     case "click": return click(input, signal, reportPhase);
@@ -729,6 +777,7 @@ async function tabs(input) {
       const groupTaskId = metadata.taskId ?? metadata.mcpGroupKey;
       if (input.taskId && groupTaskId !== input.taskId) continue;
       const chromeTabId = Number(key);
+      if (CLOUD_MODE && !cloudLive(chromeTabId)) continue;
       const tab = liveTabs.get(chromeTabId);
       if (!tab) {
         delete owned[key];
@@ -1955,7 +2004,9 @@ async function selectOwnedTab(input, signal) {
   return { tab: toBrowserTab(metadata, selected) };
 }
 
-async function open(input, signal) {
+async function open(input, signal, requestId) {
+  if (CLOUD_MODE && (!cloudPublicOrigin(input.url) || BLOCKED_PRIVATE_ORIGINS.has(cloudPublicOrigin(input.url)) || typeof input.taskId !== "string"))
+    throw coded("NAVIGATION_BLOCKED", "Cloud open requires an explicit public HTTPS URL and owner task.");
   const targetUrl = (/^file:/i.test(input.url) ? localHtmlUrl(input.url) : undefined) ??
     (/^chrome:/i.test(input.url) ? personalChromePageUrl(input.url) : undefined) ?? assertPersonalNavigationTarget(input.url);
   if (targetUrl.startsWith("file:") && (!(await chrome.extension?.isAllowedFileSchemeAccess?.()) ||
@@ -1973,6 +2024,7 @@ async function open(input, signal) {
       const owned = await readOwnedTabs();
       for (const [key, metadata] of Object.entries(owned)) {
         const sameTask = metadata.taskId === taskId;
+        if (CLOUD_MODE && (!cloudLive(Number(key)) || cloudLive(Number(key)).origin !== cloudPublicOrigin(targetUrl))) continue;
         if (!sameTask || metadata.ownership !== "mcp" || metadata.localHtmlGrant ||
             metadata.purpose !== (input.purpose ?? targetUrl)) continue;
         const chromeTabId = Number(key);
@@ -2001,18 +2053,18 @@ async function open(input, signal) {
     enforcePersonalTaskTabLimit(owned, taskId);
     return findPersonalTaskPlacement(taskId, owned);
   });
-  const tab = await chrome.tabs.create({ url: targetUrl, active: true,
+  const tab = await chrome.tabs.create({ url: CLOUD_MODE ? "about:blank" : targetUrl, active: true,
     ...(placement ? { windowId: placement.windowId } : {}) });
   if (typeof tab?.id !== "number") throw coded("INTERNAL_ERROR", "Chrome did not return a tab id.");
   pendingMcpTabs.add(tab.id);
   try {
-    return await registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, targetUrl, signal, placement);
+    return await registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, targetUrl, signal, placement, requestId);
   } finally {
     pendingMcpTabs.delete(tab.id);
   }
 }
 
-async function registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, targetUrl, signal, placement) {
+async function registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, targetUrl, signal, placement, requestId) {
   // Group before the page loads so a slow page never sits outside the MCP group.
   let mcpGroupId;
   try {
@@ -2022,10 +2074,26 @@ async function registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, ta
     await chrome.tabs.remove(tab.id).catch(() => undefined);
     throw error;
   }
+  if (CLOUD_MODE) {
+    try {
+      const blank = await chrome.tabs.get(tab.id);
+      if (blank.url !== "about:blank" || blank.groupId !== mcpGroupId) throw Error("Cloud tab not registered in exact native group");
+      await cloudAuthorize(tab.id, taskId, targetUrl, requestId, signal);
+      cloudRequire(tab.id, targetUrl);
+      await chrome.tabs.update(tab.id, {url:targetUrl, active:true});
+    } catch (error) {
+      await cloudQueue(()=>cloudRelease(tab.id)).catch(()=>{});
+      await chrome.tabs.remove(tab.id).catch(()=>{});
+      throw error;
+    }
+  }
   try {
     await waitForTabComplete(tab.id, 30000, signal);
   } catch (error) {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted) {
+      if (CLOUD_MODE) { await cloudQueue(()=>cloudRelease(tab.id)).catch(()=>{}); await chrome.tabs.remove(tab.id).catch(()=>{}); }
+      throw error;
+    }
   }
   const now = new Date().toISOString();
   const sticky = input.sticky === true;
@@ -2035,6 +2103,7 @@ async function registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, ta
     refreshed = await withOwnershipLock(async () => {
       const current = await chrome.tabs.get(tab.id).catch(() => undefined);
       if (!current) throw coded("TAB_NOT_FOUND", "The personal browser tab no longer exists.");
+      if (CLOUD_MODE) cloudRequire(tab.id,current.url);
       const owned = await readOwnedTabs();
       const localHtmlGrant = targetUrl.startsWith("file:") ? await readLocalHtmlGrant(current) : undefined;
       if (localHtmlGrant && (localHtmlGrant.url !== targetUrl || !Number.isInteger(mcpGroupId) || current.groupId !== mcpGroupId)) {
@@ -2062,13 +2131,14 @@ async function registerOpenedPersonalTab(tab, input, taskId, generatedTaskId, ta
       return current;
     });
   } catch (error) {
+    if (CLOUD_MODE) await cloudQueue(()=>cloudRelease(tab.id)).catch(()=>{});
     await chrome.tabs.remove(tab.id).catch(() => undefined);
     throw error;
   }
   return { tab: toBrowserTab(metadata, refreshed) };
 }
 
-async function navigate(input, signal) {
+async function navigate(input, signal, requestId) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
   axTargetsByTab.delete(chromeTabId);
   const metadata = await requireOwnedMetadata(chromeTabId, false, true);
@@ -2079,7 +2149,17 @@ async function navigate(input, signal) {
   }
   throwIfAborted(signal, "navigate", false);
   const previous = await chrome.tabs.get(chromeTabId);
-  if (!personalChromePageUrl(previous.url) && !personalChromePageUrl(targetUrl)) await preservePersonalConsole(chromeTabId, signal);
+  if (CLOUD_MODE && cloudLive(chromeTabId)?.origin !== cloudPublicOrigin(targetUrl)) {
+    try {
+      await cloudQueue(()=>cloudRelease(chromeTabId));
+      await cloudAuthorize(chromeTabId,metadata.taskId,targetUrl,requestId,signal);
+    } catch(error) {
+      await chrome.tabs.remove(chromeTabId).catch(()=>{});
+      throw error;
+    }
+  }
+  if (CLOUD_MODE) cloudRequire(chromeTabId,targetUrl);
+  if (!CLOUD_MODE && !personalChromePageUrl(previous.url) && !personalChromePageUrl(targetUrl)) await preservePersonalConsole(chromeTabId, signal);
   await chrome.tabs.update(chromeTabId, { url: targetUrl, active: true });
   let loadConfirmed = false;
   try {
@@ -2520,6 +2600,8 @@ async function click(input, signal, reportPhase) {
     const modifiers = (input.modifiers ?? []).reduce((mask, part) => mask | ({ Alt: 1, Control: 2, Meta: 4, Shift: 8 }[part] ?? 0), 0);
     const clickStartedAt = Date.now();
     throwIfAborted(signal, "click", false);
+    await assertCloudDisplayedFrame(input,chromeTabId);
+    throwIfAborted(signal,"click",false);
     reportPhase?.("cdp-move");
     await waitPersonalInputAcknowledgement(sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
       type: "mouseMoved", x: point.x, y: point.y, modifiers,
@@ -2561,6 +2643,7 @@ async function click(input, signal, reportPhase) {
         throw coded("BROWSER_CONFIRMATION_INVALID", "The target changed after hover. No click was dispatched.");
       }
     }
+    await assertCloudDisplayedFrame(input,chromeTabId);
     throwIfAborted(signal, "click", false);
     reportPhase?.("cdp-press");
     await waitPersonalInputAcknowledgement(sendScopedPersonalCommand(target, "Input.dispatchMouseEvent", {
@@ -2968,6 +3051,7 @@ async function scroll(input, signal, reportPhase) {
     // preparation was in progress. Recheck immediately before native input.
     await requireOwnedMetadata(chromeTabId);
     requireScrollReady(await chrome.tabs.get(chromeTabId));
+    await assertCloudDisplayedFrame(input,chromeTabId);
     throwIfAborted(signal, "scroll", false);
     reportPhase?.("cdp-wheel");
     held = globalThis.__mcpV3PersonalTaskDebuggers?.get(String(chromeTabId));
@@ -3506,11 +3590,15 @@ async function typeText(input, signal) {
         throw coded("STATE_NOT_REACHED", "No unique editable field is focused. Click the editor before typing.");
       }
     }
+    await assertCloudDisplayedFrame(input,chromeTabId);
+    throwIfAborted(signal,"type",false);
     if (input.slowly || focused?.[0]?.result?.keyHandlers === true) {
       const processKey = { key: "Process", code: "", windowsVirtualKeyCode: 229, nativeVirtualKeyCode: 229 };
       const chars = Array.from(input.text);
       for (let index = 0; index < chars.length; index += 1) {
         throwIfAborted(signal, "type", true);
+        await assertCloudDisplayedFrame(input,chromeTabId);
+        throwIfAborted(signal,"type",true);
         const char = chars[index];
         if (imeComposedCharacter(char)) {
           composing = "";
@@ -3627,6 +3715,7 @@ async function press(input, signal) {
     held = globalThis.__mcpV3PersonalTaskDebuggers?.get(String(chromeTabId));
     for (let n = 0; n < repeat; n += 1) {
       for (const key of keys) {
+        await assertCloudDisplayedFrame(input,chromeTabId);
         throwIfAborted(signal, "press", true);
         const down = sendScopedPersonalCommand(target, "Input.dispatchKeyEvent", {
           type: "keyDown", key: key.key, code: key.code,
@@ -6714,9 +6803,55 @@ async function rasterPersonalScreenshot(data, sourceScale, crop, quality) {
   }
 }
 
+const cloudViewerDocuments=new Map();
+async function cloudViewerWitness(chromeTabId) {
+  if (!CLOUD_MODE || !cloudLive(chromeTabId)) return null;
+  try {
+    const member=cloudLive(chromeTabId);
+    const before=await chrome.tabs.get(chromeTabId);
+    const frame=await chrome.webNavigation.getFrame({tabId:chromeTabId,frameId:0});
+    if (!frame || typeof frame.documentId!=="string" || frame.url!==before.url ||
+        !Number.isSafeInteger(before.groupId) || before.groupId<0 || cloudPublicOrigin(frame.url)!==member.origin) return null;
+    const frames=await chrome.webNavigation.getAllFrames({tabId:chromeTabId});
+    if(!Array.isArray(frames) || frames.length<1 || frames.length>32 || frames.some(item=>
+      !Number.isSafeInteger(item.frameId) || typeof item.documentId!=="string" || cloudPublicOrigin(item.url)!==member.origin) ||
+      !frames.some(item=>item.frameId===0 && item.documentId===frame.documentId))return null;
+    const results=await chrome.scripting.executeScript({target:{tabId:chromeTabId,allFrames:true},func:()=>{
+      // Fixed observation only. Never publish a frame during visible credential,
+      // one-time-code or file-selection controls.
+      if (!document.body || document.fullscreenElement || document.pointerLockElement) return false;
+      return !Array.from(document.querySelectorAll("input[type=password],input[type=file],input[autocomplete~=one-time-code]"))
+        .some(field=>field.getClientRects().length>0 && getComputedStyle(field).visibility==="visible");
+    }});
+    if (results?.length!==frames.length || !frames.every(item=>results.some(result=>result.frameId===item.frameId && result.documentId===item.documentId && result.result===true))) return null;
+    const after=await chrome.webNavigation.getFrame({tabId:chromeTabId,frameId:0});
+    const afterFrames=await chrome.webNavigation.getAllFrames({tabId:chromeTabId});
+    if(!Array.isArray(afterFrames)||afterFrames.length!==frames.length||!frames.every(item=>afterFrames.some(other=>
+      other.frameId===item.frameId&&other.documentId===item.documentId&&other.url===item.url)))return null;
+    return after?.documentId===frame.documentId && after.url===frame.url && cloudLive(chromeTabId)===member
+      ? {member,documentId:frame.documentId,url:frame.url,groupId:before.groupId,
+          framesKey:JSON.stringify(frames.map(f=>[f.frameId,f.documentId,f.url]).sort((x,y)=>x[0]-y[0]))} : null;
+  } catch {return null;}
+}
+function sameCloudViewerWitness(a,b) {
+  return !!a && !!b && a.member===b.member && a.documentId===b.documentId &&
+    a.url===b.url && a.groupId===b.groupId && a.framesKey===b.framesKey;
+}
+async function assertCloudDisplayedFrame(input,chromeTabId) {
+  if(!CLOUD_MODE || input.__cloudViewerFrameDigest===undefined)return;
+  const digest=input.__cloudViewerFrameDigest,eventId=input.__cloudViewerEventId;
+  const prior=typeof digest==="string" && /^[a-f0-9]{64}$/u.test(digest)?cloudViewerDocuments.get(digest):undefined;
+  if(!prior || typeof eventId!=="string" || Date.now()-prior.at>5000 ||
+      (prior.eventId && prior.eventId!==eventId) || !sameCloudViewerWitness(prior.witness,await cloudViewerWitness(chromeTabId)))
+    throw coded("BROWSER_CONFIRMATION_INVALID","Displayed cloud frame is no longer the current native document. No input was dispatched.");
+  prior.eventId=eventId;
+}
 async function screenshot(input, signal, reportPhase) {
   const chromeTabId = chromeTabIdFrom(input.tabId);
   const metadata = await requireOwnedMetadata(chromeTabId);
+  const viewerFrame=CLOUD_MODE && input.__cloudViewerFrame===true;
+  const viewerWitness=viewerFrame?await cloudViewerWitness(chromeTabId):undefined;
+  if(viewerFrame && !viewerWitness) throw coded("ACTION_BLOCKED_BY_POLICY","Cloud viewer is unavailable during protected or changing content.");
   throwIfAborted(signal, "screenshot", false);
   const localGrant = metadata?.localHtmlGrant;
   let localNavigated = false;
@@ -6903,7 +7038,8 @@ async function screenshot(input, signal, reportPhase) {
     }
 
     let data = "";
-    for (const quality of [80, 65, 50]) {
+    const imageLimit=viewerFrame ? 524232 : MAX_SCREENSHOT_BASE64_CHARS;
+    for (const quality of viewerFrame ? [65,50,35] : [80,65,50]) {
       throwIfAborted(signal, "screenshot", false);
       reportPhase?.("cdp-capture");
       const captured = await command("Page.captureScreenshot", {
@@ -6916,10 +7052,10 @@ async function screenshot(input, signal, reportPhase) {
       data = typeof captured?.data === "string" ? captured.data : "";
       throwIfAborted(signal, "screenshot", false);
       if (data && raster) data = await rasterPersonalScreenshot(data, sourceScale, raster, quality);
-      if (data && data.length <= MAX_SCREENSHOT_BASE64_CHARS) break;
+      if (data && data.length <= imageLimit) break;
     }
     if (!data) throw coded("BROWSER_DISCONNECTED", "Chrome returned no screenshot data.");
-    if (data.length > MAX_SCREENSHOT_BASE64_CHARS) {
+    if (data.length > imageLimit) {
       throw coded("LIMIT_EXCEEDED", "The personal browser screenshot exceeds the bounded MCP payload budget.");
     }
     throwIfAborted(signal, "screenshot", false);
@@ -6929,6 +7065,17 @@ async function screenshot(input, signal, reportPhase) {
           current.localHtmlGrant?.url !== localGrant.url) {
         throw coded("ACTION_BLOCKED_BY_POLICY", "The shared local HTML document changed during capture.");
       }
+    }
+    if(viewerWitness){
+      const stamp=await stampCloudViewerJpeg(data);
+      if(!stamp || !sameCloudViewerWitness(viewerWitness,await cloudViewerWitness(chromeTabId)))
+        throw coded("ACTION_BLOCKED_BY_POLICY","Cloud viewer frame cannot be authenticated.");
+      const now=Date.now();
+      for(const [digest,entry] of cloudViewerDocuments)if(now-entry.at>5000)cloudViewerDocuments.delete(digest);
+      if(cloudViewerDocuments.size>=256 || cloudViewerDocuments.has(stamp.digest))
+        throw coded("LIMIT_EXCEEDED","Cloud frame witness budget exceeded.");
+      cloudViewerDocuments.set(stamp.digest,{witness:viewerWitness,at:now});
+      data=stamp.data;
     }
     captureCompleted = true;
     return {
@@ -7019,6 +7166,7 @@ async function closeTab(input) {
   }
   await finalizePersonalDialog(chromeTabId, true);
   await resetPersonalViewport(chromeTabId, undefined, false).catch(() => undefined);
+  if (CLOUD_MODE) await cloudQueue(()=>cloudRelease(chromeTabId));
   await chrome.tabs.remove(chromeTabId).catch(() => undefined);
   await removeOwnedTab(chromeTabId);
   return { tabId: input.tabId, completed: true };
@@ -7040,6 +7188,7 @@ async function finishTask(input) {
   });
 
   for (const target of targets) {
+    if (CLOUD_MODE) await cloudQueue(()=>cloudRelease(target.chromeTabId));
     axTargetsByTab.delete(target.chromeTabId);
     await finalizePersonalDialog(target.chromeTabId, true);
     await resetPersonalViewport(target.chromeTabId, undefined, false).catch(() => undefined);
@@ -7604,6 +7753,7 @@ async function requireOwnedMetadata(chromeTabId, forCleanup = false, forNavigati
     // The registered group remains the authority across HTTP(S) redirects.
     // Local files and protected origins retain their own checks.
     if (!forCleanup) {
+      if (CLOUD_MODE) cloudRequire(chromeTabId,tab.url);
       if (Number.isInteger(metadata.mcpGroupId) && Number.isInteger(tab.groupId) &&
           metadata.mcpGroupId !== tab.groupId) {
         throw coded("TAB_NOT_OWNED", "The tab left its registered MCP group; share it explicitly again.");
@@ -8418,6 +8568,7 @@ function personalShareTarget(rawUrl) {
 }
 
 function assertPersonalNavigationTarget(rawUrl) {
+  if (CLOUD_MODE && !cloudPublicOrigin(rawUrl)) throw coded("NAVIGATION_BLOCKED","Cloud browser only permits public HTTPS URLs.");
   if (typeof rawUrl !== "string") {
     throw coded("INVALID_ARGUMENT", "Personal browser mode requires an explicit http(s) URL.");
   }
@@ -8546,9 +8697,9 @@ function delay(ms, signal) {
   });
 }
 
-${HANDOFF_WORKER_SOURCE}
+${cloudMode ? "" : HANDOFF_WORKER_SOURCE}
 
-if (chrome.runtime.onMessage?.addListener && chrome.storage?.session) chrome.runtime.onMessage.addListener((message, sender, reply) => {
+if (!CLOUD_MODE && chrome.runtime.onMessage?.addListener && chrome.storage?.session) chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (typeof message?.type !== "string" || !message.type.startsWith("mcp-tab-")) return false;
   // Only the existing extension options page, never a website or another extension.
   if (sender.id !== chrome.runtime.id ||
@@ -8561,7 +8712,10 @@ if (chrome.runtime.onMessage?.addListener && chrome.storage?.session) chrome.run
 });
 
 chrome.tabs.onUpdated?.addListener?.((tabId, changeInfo) => {
-  if (typeof changeInfo?.groupId === "number") void followPersonalTabGroup(tabId, changeInfo.groupId);
+  if (typeof changeInfo?.groupId === "number") {
+    if (CLOUD_MODE && cloudLive(tabId)) void cloudQueue(async()=>{ await cloudRelease(tabId); await chrome.tabs.remove(tabId).catch(()=>{}); }).catch(()=>socket?.close(1008,"cloud group changed"));
+    else void followPersonalTabGroup(tabId, changeInfo.groupId);
+  }
   if (changeInfo?.status === "complete") void refreshPersonalToolbarBadge(tabId).catch(() => undefined);
 });
 chrome.tabs.onActivated?.addListener?.(({ tabId }) => {
@@ -8578,6 +8732,7 @@ chrome.tabs.onCreated?.addListener?.((tab) => {
   }
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
+  if (CLOUD_MODE) void cloudQueue(()=>cloudRelease(tabId)).catch(()=>socket?.close(1008,"cloud tab retirement failed"));
   globalThis.__mcpV3PersonalPendingInput.delete(String(tabId));
   personalViewportSessions.delete(String(tabId));
   void changeSessionMap(PERSONAL_PENDING_SHARES_KEY, (shares) => { delete shares[String(tabId)]; }).catch(() => undefined);
@@ -8696,6 +8851,7 @@ async function personalBrowserRevokeMenuClick(info, tab) {
   return true;
 }
 chrome.action?.onClicked?.addListener((tab) => {
+  if (CLOUD_MODE) return;
   // Invoke Chrome's optional permission request directly in the user gesture,
   // before any queued asynchronous work can lose transient activation.
   const localPermission = /^file:/i.test(tab?.url || "") && localHtmlUrl(tab.url)
@@ -8706,6 +8862,7 @@ chrome.action?.onClicked?.addListener((tab) => {
       error?.code === "NAVIGATION_BLOCKED" ? "NAVIGATION_BLOCKED" : "SHARE_FAILED"));
 });
 chrome.contextMenus?.onClicked?.addListener((info, tab) => {
+  if (CLOUD_MODE) return;
   void personalBrowserRevokeMenuClick(info, tab).catch(() => undefined);
 });
 chrome.runtime.onStartup.addListener(connect);
@@ -8719,15 +8876,16 @@ chrome.runtime.onInstalled.addListener(() => {
   connect();
 });
 // Remove plan approvals and navigation restrictions left by older extension versions.
-void clearRetiredBrowserPlans();
+if (!CLOUD_MODE) void clearRetiredBrowserPlans();
 chrome.alarms?.create?.("mcp-paused-sweep", { periodInMinutes: 30 });
 chrome.alarms?.onAlarm?.addListener((alarm) => {
-  if (alarm?.name === "mcp-paused-sweep") void sweepPausedPersonalTasks();
+  if (!CLOUD_MODE && alarm?.name === "mcp-paused-sweep") void sweepPausedPersonalTasks();
 });
-void sweepPausedPersonalTasks();
-connect();
+if (!CLOUD_MODE) { void sweepPausedPersonalTasks(); connect(); }
+else void prepareCloudNative().then(()=>{ cloudReady = true; connect(); }).catch(()=>{});
 `;
 
-  return { manifest, serviceWorker, secureChannelHtml: HANDOFF_SECURE_CHANNEL_HTML,
-    secureChannelScript: HANDOFF_SECURE_CHANNEL_SCRIPT };
+  return { manifest, serviceWorker, secureChannelHtml: cloudMode ? "" : HANDOFF_SECURE_CHANNEL_HTML,
+    secureChannelScript: cloudMode ? "" : HANDOFF_SECURE_CHANNEL_SCRIPT,
+    ...(cloudMode ? { cloudNetworkRules: cloudNativeRules(port,cloudExtensionId ?? "") } : {}) };
 }

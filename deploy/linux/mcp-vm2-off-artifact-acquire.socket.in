@@ -1,0 +1,13 @@
+# Review and provision once with fixed existing launch-authority identity.
+[Unit]
+Description=MCP VM2 signed artifact-only acquisition socket
+
+[Socket]
+ListenStream=/run/mcp-vm2-off-artifact-acquire.sock
+SocketUser=mcp-vm2-launch-authority
+SocketMode=0600
+Accept=yes
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

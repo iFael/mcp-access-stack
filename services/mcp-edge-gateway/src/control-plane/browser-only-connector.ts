@@ -19,6 +19,7 @@ import {
 } from "../../../../packages/mcp-core/src/browser-only-lifecycle-close.js";
 import { browserOnlyConnectorUnavailable, classifyConnectorIngress, jsonResponse } from "../protocol.js";
 import type { AccountStorage } from "./account-store.js";
+import type { NativeMemberPeer } from "./native-browser-member-authority.js";
 import { isBrowserOnlyPhaseWireMessage, type BrowserOnlyPhaseObservation } from
   "../../../../packages/mcp-core/src/browser-only-phase-ipc.js";
 import { projectBrowserOnlyPassiveTabsBinding } from "../../../../packages/mcp-core/src/browser-only-tabs-ipc.js";
@@ -39,11 +40,12 @@ import {
   readBrowserOnlyLaunchProofCursor, readCurrentObservedBrowserOnlyEnrollment, sameObservedBrowserOnlyEnrollment,
 } from "./browser-only-pending-enrollment.js";
 import type { TimelyBrowserOnlyBinding } from "./browser-only-proof-verifier.js";
-import { readVm2LaunchAuthority, type Vm2LaunchAuthority, type Vm2LaunchIntent } from
+import { readVm2LaunchAuthority, type Vm2AnyLaunchIntent, type Vm2LaunchAuthority,
+  type Vm2LaunchBootIntent, type Vm2LaunchIntent } from
   "../../../../packages/mcp-core/src/browser-only-launch-contract.js";
 import type { BrowserOnlyLaunchProofCursor } from "./browser-only-pending-enrollment.js";
 import {
-  readVm2LaunchReservedInTransaction, readVm2LaunchSlotCursorInTransaction,
+  readVm2LaunchReservedInTransaction, readVm2NativeLaunchReservedInTransaction, readVm2LaunchSlotCursorInTransaction,
   reserveVm2Launch, recordVm2LaunchReceipt, cancelVm2LaunchBeforeDispatch,
   markVm2LaunchUnconfirmed,
 } from "./browser-only-launch-intent.js";
@@ -80,8 +82,61 @@ type BrowserOnlyLaunchRequest = Readonly<{
   checkOff(tx: Pick<AccountStorage, "get">, intent: Vm2LaunchIntent): Promise<boolean>;
 }>;
 
+/** Per-provider authority is independent from legacy configured sites.
+ * This private composition reads the persistent owner/key/slot receipt and
+ * verifies the same OAuth client in the enclosing slot transaction. */
+export type BrowserOnlyNativeProviderPort = Readonly<{
+  catalogContractRevision(): string | null;
+  // Initial admission may complete under a live, exact boot reservation.
+  // No public RPC arguments are provided to the enrollment authority.
+  acknowledgePeer(tx: AccountStorage, observed: TimelyBrowserOnlyBinding):
+    Promise<"await-host-claim" | "denied" | "ready">;
+  renew(tx: Pick<AccountStorage, "get">, observed: TimelyBrowserOnlyBinding): Promise<boolean>;
+  // This rechecks current consent, bootstrap-vs-durable identity, exact
+  // live reservation and OFF predecessor. It never dispatches here.
+  readLaunchAuthority(tx: Pick<AccountStorage, "get">, intent: Vm2LaunchBootIntent): Promise<unknown>;
+  confirmLaunchReservation(tx: Pick<AccountStorage, "get">, intent: Vm2LaunchBootIntent,
+    intentSha256: string): Promise<boolean>;
+  authenticate(tx: AccountStorage, observed: TimelyBrowserOnlyBinding,
+    principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof): Promise<boolean>;
+  canStart(runtimeId: string, principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof): Promise<boolean>;
+  start(operationId: string, runtimeId: string, signal: AbortSignal, principal: AuthenticatedEdgePrincipal,
+    verify: BrowserOnlyPinnedClientProof,
+    waitForLeasedPeer: (intent: Vm2LaunchBootIntent, bounded: AbortSignal) => Promise<boolean>,
+    resumeAdmission: () => Promise<void>): Promise<boolean>;
+}>;
+
+type BrowserOnlyNativeProviderScope = {
+  readonly lease: BrowserOnlyLease;
+  readonly catalogContractRevision: string;
+  revision: number;
+  issuedAtMs: number;
+  expiresAtMs: number;
+  timer?: ReturnType<typeof setTimeout>;
+  pending?: Readonly<{
+    requestId: string; revision: number; issuedAtMs: number; expiresAtMs: number; confirmUntilMs: number;
+    timer: ReturnType<typeof setTimeout>;
+  }>;
+};
+type NativeBrowserProviderAdmission = {
+  readonly lease: BrowserOnlyLease;
+  readonly catalogContractRevision: string;
+  readonly timer: ReturnType<typeof setTimeout>;
+  initialLeaseRequest?: Record<string, unknown>;
+};
+
+const NATIVE_BROWSER_PROVIDER_LEASE_MS = 60_000;
+const NATIVE_BROWSER_PROVIDER_CONFIRM_MS = 4_000;
+type BrowserOnlyNativeProviderTarget = Readonly<{
+  runtimeId: string;
+  browserEpoch: string;
+  socket: WebSocket;
+  check(): Promise<boolean>;
+}>;
+
 type BrowserOnlyConnectorTransport = Readonly<{
   hostLaunch?: BrowserOnlyHostLaunchPort;
+  nativeProvider?: BrowserOnlyNativeProviderPort;
   // Selectors only. The installed verifier, not this adapter, recognizes proof.
   readProof(request: Request): { attemptId: unknown; proof: unknown } | null;
   // Production uses the exact captured deployment selector. No fallback
@@ -325,6 +380,9 @@ export class BrowserOnlyConnectorLane {
   #pendingOpen: PendingBrowserOnlyOpen | undefined;
   #pendingClose: PendingBrowserOnlyClose | undefined;
   #scopeReady: BrowserOnlyScopeReady | undefined;
+  #nativeProviderScope: BrowserOnlyNativeProviderScope | undefined;
+  #nativeAdmission: NativeBrowserProviderAdmission | undefined;
+  #nativeLaunchWake: (() => void) | undefined;
   readonly #openedByOwner = new Map<string, OpenedMember>();
   #viewerSelectedMember: OpenedMember | undefined;
   #pendingViewerFrame: PendingBrowserOnlyViewerFrame | undefined;
@@ -355,7 +413,8 @@ export class BrowserOnlyConnectorLane {
     }
     try {
       const policy = this.#readPolicy();
-      if (!policy || url.origin !== policy.slot.origin || request.signal.aborted) return browserOnlyConnectorUnavailable();
+      if (!policy || url.origin !== policy.slot.origin || request.signal.aborted ||
+          this.hasLiveNativeBrowserProvider()) return browserOnlyConnectorUnavailable();
       const presentation = wireProof ?? this.transport.readProof(request);
       if (!presentation) return browserOnlyConnectorUnavailable();
       const { verifyAndBindBrowserOnlyInitialProof } = await import("./browser-only-proof-verifier.js");
@@ -402,11 +461,254 @@ export class BrowserOnlyConnectorLane {
     }
   }
 
+  /** Pure routing facts do not admit an RPC on the socket. */
+  async describeNativeBrowserProvider(runtimeId: string, allowCold: boolean,
+    principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof) {
+    const port = this.transport.nativeProvider;
+    if (!port || principal.ownerScope !== "owner" || !principal.userId) return null;
+    const scope = this.#nativeProviderScope;
+    const b = scope?.lease.observed.binding;
+    if (scope && b?.ownerUserId === principal.userId && b.runtimeId === runtimeId &&
+        scope.lease === this.#lease && scope.lease.socket.readyState === 1 &&
+        scope.catalogContractRevision === port.catalogContractRevision() && this.#nativeBrowserProviderLive(scope)) {
+      return { runtimeId, browserEpoch: b.browserEpoch, online: true, canStart: false } as const;
+    }
+    return { runtimeId, online: false, canStart: allowCold && !this.#lease &&
+      await port.canStart(runtimeId, principal, verify) } as const;
+  }
+
+  /** Capability granted only to the exact previously admitted B peer and
+   * current owner. Native requests never use the configured-site opener. */
+  async authorizeNativeBrowserProvider(runtimeId: string, start: boolean, signal: AbortSignal,
+    principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof):
+    Promise<BrowserOnlyNativeProviderTarget | null> {
+    const port = this.transport.nativeProvider;
+    if (!port || signal.aborted || principal.ownerScope !== "owner" || !principal.userId) return null;
+    try {
+      if (start && (this.#lease || !await port.canStart(runtimeId, principal, verify) ||
+          signal.aborted || this.#lease ||
+          !await port.start(crypto.randomUUID(), runtimeId, signal, principal, verify,
+            (intent, bounded) => this.#waitForNativeLaunchLease(intent, bounded),
+            () => this.#resumeNativeAdmission()))) return null;
+      const scope = this.#nativeProviderScope;
+      if (!scope) return null;
+      const { lease } = scope;
+      const b = lease.observed.binding;
+      if (b.runtimeId !== runtimeId || b.ownerUserId !== principal.userId) return null;
+      const live = () => !signal.aborted && this.#nativeBrowserProviderLive(scope) &&
+        scope.catalogContractRevision === port.catalogContractRevision();
+      const check = () => this.#run(async () => live() &&
+        await this.storage.transaction(tx => port.authenticate(tx, lease.observed, principal, verify)) && live());
+      return await check() ? Object.freeze({ runtimeId, browserEpoch: b.browserEpoch, socket: lease.socket, check }) : null;
+    } catch { return null; }
+  }
+
+  #waitForNativeLaunchLease(intent: Vm2LaunchBootIntent, signal: AbortSignal): Promise<boolean> {
+    const remaining = intent.expiresAtMs - Date.now();
+    if (signal.aborted || this.#nativeLaunchWake || !Number.isSafeInteger(remaining) ||
+        remaining <= 0 || remaining > 60_000) return Promise.resolve(false);
+    return new Promise(resolve => {
+      const stop = () => finish(false);
+      const timeout = setTimeout(stop, remaining);
+      const notice = () => {
+        if (signal.aborted || Date.now() >= intent.expiresAtMs) return finish(false);
+        const s = this.#nativeProviderScope;
+        if (!s || !this.#nativeBrowserProviderLive(s)) return;
+        const b = s.lease.observed.binding;
+        const pin = intent.binding;
+        finish(b.ownerUserId === pin.ownerUserId && b.registrationId === pin.registrationId &&
+          b.runtimeId === pin.runtimeId && b.slotRevision === pin.slotRevision && b.keyFingerprint === pin.keyFingerprint &&
+          b.connectionGeneration === intent.priorGeneration + 1 && b.issuedAtMs >= intent.issuedAtMs);
+      };
+      const finish = (ready: boolean) => {
+        if (this.#nativeLaunchWake === notice) this.#nativeLaunchWake = undefined;
+        clearTimeout(timeout);
+        signal.removeEventListener("abort", stop);
+        resolve(ready);
+      };
+      this.#nativeLaunchWake = notice;
+      signal.addEventListener("abort", stop, { once: true });
+      notice();
+    });
+  }
+
+  hasLiveNativeBrowserProvider(): boolean {
+    return !!this.#nativeProviderScope && this.#nativeBrowserProviderLive(this.#nativeProviderScope);
+  }
+
+  isNativeBrowserProviderSocket(socket: WebSocket): boolean {
+    const scope = this.#nativeProviderScope;
+    return !!scope && scope.lease.socket === socket && this.#nativeBrowserProviderLive(scope);
+  }
+
+  isNativeProviderQuiescent(): boolean {
+    return this.#lease === undefined && this.#nativeProviderScope === undefined && this.#nativeAdmission === undefined &&
+      this.#nativeLaunchWake === undefined && this.#scopeReady === undefined && this.#launchRequest === undefined &&
+      this.#pendingClose === undefined;
+  }
+
+  nativeMemberPeer(socket: WebSocket): NativeMemberPeer | null {
+    const scope = this.#nativeProviderScope;
+    if (!scope || scope.lease.socket !== socket || !this.#nativeBrowserProviderLive(scope)) return null;
+    const b = scope.lease.observed.binding;
+    return { ownerUserId: b.ownerUserId, registrationId: b.registrationId, runtimeId: b.runtimeId,
+      slotRevision: b.slotRevision, browserEpoch: b.browserEpoch, attemptId: b.attemptId,
+      connectionGeneration: b.connectionGeneration, leaseRevision: scope.revision, leaseExpiresAtMs: scope.expiresAtMs };
+  }
+
+  async readCurrentNativeMemberPeer(tx: Pick<AccountStorage, "get">, socket: WebSocket): Promise<boolean> {
+    const scope = this.#nativeProviderScope, provider = this.transport.nativeProvider;
+    return !!scope && !!provider && scope.lease.socket === socket && this.#nativeBrowserProviderLive(scope) &&
+      await provider.renew(tx, scope.lease.observed) && this.#nativeBrowserProviderLive(scope);
+  }
+
+  #nativeBrowserProviderLive(scope: BrowserOnlyNativeProviderScope): boolean {
+    const now = Date.now();
+    return this.#nativeProviderScope === scope && this.#lease === scope.lease && scope.lease.socket.readyState === 1 &&
+      scope.revision > 0 && Number.isSafeInteger(now) && now >= scope.issuedAtMs && now < scope.expiresAtMs &&
+      scope.catalogContractRevision === this.transport.nativeProvider?.catalogContractRevision();
+  }
+
+  #nativeLeaseWire(message: Record<string, unknown>, lease: BrowserOnlyLease):
+    Readonly<{ requestId: string; leaseRevision: number }> | null {
+    const fields = ["type", "requestId", "attemptId", "browserEpoch", "connectionGeneration", "leaseRevision"];
+    const b = lease.observed.binding;
+    return Object.keys(message).length === fields.length && fields.every(key => Object.hasOwn(message, key)) &&
+      typeof message.requestId === "string" && VIEW_GRANT_ID.test(message.requestId) &&
+      typeof message.leaseRevision === "number" && Number.isSafeInteger(message.leaseRevision) &&
+      message.leaseRevision > 0 && message.attemptId === b.attemptId && message.browserEpoch === b.browserEpoch &&
+      message.connectionGeneration === b.connectionGeneration
+      ? { requestId: message.requestId, leaseRevision: message.leaseRevision } : null;
+  }
+
+  async #nativeAdmissionDisposition(lease: BrowserOnlyLease, catalogContractRevision: string):
+    Promise<"await-host-claim" | "denied" | "ready"> {
+    const port = this.transport.nativeProvider;
+    if (!port || this.#scopeReady || this.#nativeProviderScope || this.#lease !== lease ||
+        lease.socket.readyState !== 1 || port.catalogContractRevision() !== catalogContractRevision) return "denied";
+    const outcome: { value: "await-host-claim" | "denied" | "ready" } = { value: "denied" };
+    const current = await this.#current(lease.observed, async tx => {
+      outcome.value = await port.acknowledgePeer(tx, lease.observed);
+      return outcome.value !== "denied";
+    });
+    return current && this.#lease === lease && lease.socket.readyState === 1 &&
+      port.catalogContractRevision() === catalogContractRevision ? outcome.value : "denied";
+  }
+
+  #admitNativeScope(lease: BrowserOnlyLease, catalogContractRevision: string): void {
+    this.#nativeProviderScope = { lease, catalogContractRevision, revision: 0,
+      issuedAtMs: 0, expiresAtMs: lease.observed.binding.reservedUntilMs };
+  }
+
+  /** Called after the genuine host-claimed transaction, not by an RPC or
+   * the peer. Consume at most one exact pending readiness/first lease. */
+  async #resumeNativeAdmission(): Promise<void> {
+    const admitted = await this.#run(async () => {
+      const wait = this.#nativeAdmission;
+      if (!wait) return null;
+      clearTimeout(wait.timer);
+      this.#nativeAdmission = undefined;
+      const { lease, catalogContractRevision } = wait;
+      if (await this.#nativeAdmissionDisposition(lease, catalogContractRevision) !== "ready") {
+        if (this.#lease === lease) this.#retire(lease);
+        return null;
+      }
+      this.#admitNativeScope(lease, catalogContractRevision);
+      return wait;
+    });
+    if (admitted?.initialLeaseRequest) await this.#renewNativeBrowserProviderLease(
+      admitted.lease.socket, admitted.initialLeaseRequest);
+  }
+
+  async #renewNativeBrowserProviderLease(socket: WebSocket, message: Record<string, unknown>): Promise<void> {
+    await this.#run(async () => {
+      const port = this.transport.nativeProvider, scope = this.#nativeProviderScope;
+      const waiting = this.#nativeAdmission;
+      if (!scope && waiting?.lease.socket === socket &&
+          this.#lease === waiting.lease && this.#withinLeaseWindow(waiting.lease.observed)) {
+        if (!waiting.initialLeaseRequest && this.#nativeLeaseWire(message, waiting.lease)?.leaseRevision === 1)
+          waiting.initialLeaseRequest = message;
+        return;
+      }
+      if (!port || !scope || scope.lease.socket !== socket || scope.pending) return;
+      const lease = scope.lease, b = lease.observed.binding;
+      const wire = this.#nativeLeaseWire(message, lease);
+      if (!wire) return;
+      const { requestId, leaseRevision } = wire;
+      const before = () => this.#nativeProviderScope === scope && this.#lease === lease && socket.readyState === 1 &&
+        scope.catalogContractRevision === port.catalogContractRevision() && scope.revision < Number.MAX_SAFE_INTEGER &&
+        leaseRevision === scope.revision + 1 &&
+        (scope.revision === 0 ? this.#withinLeaseWindow(lease.observed) : this.#nativeBrowserProviderLive(scope));
+      if (!before()) return;
+      let current = false;
+      try { current = await this.storage.transaction(tx => port.renew(tx, lease.observed)); } catch { /* deny */ }
+      if (!current || !before()) {
+        if (this.#nativeProviderScope === scope) this.#retire(lease);
+        return;
+      }
+      const issuedAtMs = Date.now(), expiresAtMs = issuedAtMs + NATIVE_BROWSER_PROVIDER_LEASE_MS;
+      const confirmUntilMs = Math.min(scope.expiresAtMs, issuedAtMs + NATIVE_BROWSER_PROVIDER_CONFIRM_MS);
+      if (!Number.isSafeInteger(expiresAtMs) || issuedAtMs <= scope.issuedAtMs || confirmUntilMs <= issuedAtMs) {
+        this.#retire(lease);
+        return;
+      }
+      // Publishing a grant to the peer is not proof that its local process
+      // supervisor accepted the bound slot. Keep the old lease until the
+      // exact confirmation or fail closed.
+      const timer = setTimeout(() => {
+        void this.#run(async () => {
+          if (this.#nativeProviderScope === scope && scope.pending?.requestId === requestId) this.#retire(lease);
+        });
+      }, confirmUntilMs - issuedAtMs);
+      scope.pending = { requestId, revision: leaseRevision, issuedAtMs, expiresAtMs, confirmUntilMs, timer };
+      try {
+        socket.send(JSON.stringify({ type: "native-provider-lease", requestId, attemptId: b.attemptId,
+          browserEpoch: b.browserEpoch, connectionGeneration: b.connectionGeneration, leaseRevision, issuedAtMs, expiresAtMs }));
+      } catch { this.#retire(lease); }
+    });
+  }
+
+  async #confirmNativeBrowserProviderLease(socket: WebSocket, message: Record<string, unknown>): Promise<void> {
+    await this.#run(async () => {
+      const port = this.transport.nativeProvider, scope = this.#nativeProviderScope;
+      const pending = scope?.pending;
+      if (!port || !scope || !pending || scope.lease.socket !== socket) return;
+      const lease = scope.lease, wire = this.#nativeLeaseWire(message, lease);
+      if (!wire || wire.requestId !== pending.requestId || wire.leaseRevision !== pending.revision) return;
+      const live = () => this.#nativeProviderScope === scope && scope.pending === pending && this.#lease === lease &&
+        socket.readyState === 1 && scope.catalogContractRevision === port.catalogContractRevision() &&
+        pending.revision === scope.revision + 1 && Date.now() >= pending.issuedAtMs &&
+        Date.now() < pending.confirmUntilMs && (scope.revision === 0 ? this.#withinLeaseWindow(lease.observed) :
+          this.#nativeBrowserProviderLive(scope));
+      if (!live() || !await this.storage.transaction(tx => port.renew(tx, lease.observed)).catch(() => false) || !live()) {
+        if (this.#nativeProviderScope === scope) this.#retire(lease);
+        return;
+      }
+      clearTimeout(pending.timer);
+      delete scope.pending;
+      scope.revision = pending.revision;
+      scope.issuedAtMs = pending.issuedAtMs;
+      scope.expiresAtMs = pending.expiresAtMs;
+      clearTimeout(scope.timer);
+      scope.timer = setTimeout(() => {
+        void this.#run(async () => {
+          if (this.#nativeProviderScope === scope && Date.now() >= scope.expiresAtMs) this.#retire(lease);
+        });
+      }, Math.max(0, pending.expiresAtMs - Date.now()));
+      this.#nativeLaunchWake?.();
+    });
+  }
+
   /** Stops selecting B before attempting close, even if close itself fails. */
   forget(socket: WebSocket): boolean {
     if (this.#lease?.socket !== socket) return false;
     this.#lease = undefined;
     this.#scopeReady = undefined;
+    clearTimeout(this.#nativeProviderScope?.timer);
+    clearTimeout(this.#nativeProviderScope?.pending?.timer);
+    clearTimeout(this.#nativeAdmission?.timer);
+    this.#nativeProviderScope = undefined;
+    this.#nativeAdmission = undefined;
     this.#launchedPeer = undefined;
     this.#openedByOwner.clear();
     this.#viewerSelectedMember = undefined;
@@ -429,7 +731,13 @@ export class BrowserOnlyConnectorLane {
       try { return await work(); }
       finally {
         const lease = this.#lease;
-        if (lease && !await this.#current(lease.observed)) this.#retire(lease);
+        const native = this.#nativeProviderScope, nativePort = this.transport.nativeProvider;
+        if (lease && native?.lease === lease && nativePort) {
+          const stillLive = () => native.revision === 0 ? this.#withinLeaseWindow(lease.observed) :
+            this.#nativeBrowserProviderLive(native);
+          if (!stillLive() || !await this.storage.transaction(tx => nativePort.renew(tx, lease.observed)).catch(() => false) ||
+              !stillLive()) this.#retire(lease);
+        } else if (lease && !await this.#current(lease.observed)) this.#retire(lease);
         else {
           const opening = this.#pendingOpen;
           if (lease && opening?.lease === lease && !await this.#current(lease.observed, opening.check)) opening.stop();
@@ -891,8 +1199,18 @@ export class BrowserOnlyConnectorLane {
 
   /** Local relay/signer only. No public owner assertion can mint host authority.
    * For the relay pass its existing claim transaction; no nested tx or callout. */
-  async authorizeVm2LaunchClaim(intent: Vm2LaunchIntent, intentSha256: string,
+  async authorizeVm2LaunchClaim(intent: Vm2AnyLaunchIntent, intentSha256: string,
     existingTx?: Pick<AccountStorage, "get">): Promise<boolean> {
+    if (intent.version === 2) {
+      const native = this.transport.nativeProvider;
+      if (!native || this.#lease) return false;
+      const check = async (tx: Pick<AccountStorage, "get">) => !this.#lease &&
+        await readVm2NativeLaunchReservedInTransaction(tx, intent.operationId, intentSha256, {
+          readAuthority: (readTx, reserved) => native.readLaunchAuthority(readTx, reserved),
+        }) !== null && await native.confirmLaunchReservation(tx, intent, intentSha256) === true && !this.#lease;
+      try { return existingTx ? await check(existingTx) : await this.#run(() => this.storage.transaction(check)); }
+      catch { return false; }
+    }
     const request = this.#launchRequest;
     const live = () => request !== undefined && this.#launchRequest === request &&
       !request.signal.aborted && Date.now() < request.prepared.intent.expiresAtMs && !this.#lease;
@@ -1819,6 +2137,46 @@ export class BrowserOnlyConnectorLane {
       try { value = JSON.parse(message); } catch { /* Existing tabs failure handling below. */ }
       if (value && typeof value === "object" && !Array.isArray(value)) {
         const envelope = value as Record<string, unknown>;
+        if (envelope.type === "native-provider-lease-request") {
+          await this.#renewNativeBrowserProviderLease(socket, envelope);
+          return;
+        }
+        if (envelope.type === "native-provider-lease-confirmed") {
+          await this.#confirmNativeBrowserProviderLease(socket, envelope);
+          return;
+        }
+        if (envelope.type === "scope-ready" && Object.hasOwn(envelope, "browserExecutor")) {
+          const lease = this.#lease, port = this.transport.nativeProvider;
+          const b = lease?.observed.binding;
+          const revision = port?.catalogContractRevision();
+          const fields = ["type", "browserExecutor", "ownerUserId", "registrationId", "runtimeId",
+            "attemptId", "browserEpoch", "connectionGeneration", "slotRevision", "catalogContractRevision"];
+          if (!lease || lease.socket !== socket || !b || !port || !revision ||
+              Object.keys(envelope).length !== fields.length || fields.some(key => !Object.hasOwn(envelope, key)) ||
+              envelope.browserExecutor !== "personal-v1" || envelope.catalogContractRevision !== revision ||
+              envelope.ownerUserId !== b.ownerUserId || envelope.registrationId !== b.registrationId ||
+              envelope.runtimeId !== b.runtimeId || envelope.attemptId !== b.attemptId ||
+              envelope.browserEpoch !== b.browserEpoch || envelope.connectionGeneration !== b.connectionGeneration ||
+              envelope.slotRevision !== b.slotRevision) return;
+          await this.#run(async () => {
+            if (this.#nativeAdmission || this.#nativeProviderScope) return;
+            const disposition = await this.#nativeAdmissionDisposition(lease, revision);
+            if (disposition === "ready") {
+              this.#admitNativeScope(lease, revision);
+              return;
+            }
+            if (disposition !== "await-host-claim") return;
+            const remaining = lease.observed.binding.reservedUntilMs - Date.now();
+            if (!Number.isSafeInteger(remaining) || remaining <= 0 || remaining > NATIVE_BROWSER_PROVIDER_LEASE_MS) return;
+            const timer = setTimeout(() => {
+              void this.#run(async () => {
+                if (this.#nativeAdmission?.lease === lease && this.#lease === lease) this.#retire(lease);
+              });
+            }, remaining);
+            this.#nativeAdmission = { lease, catalogContractRevision: revision, timer };
+          });
+          return;
+        }
         if (envelope.type === "scope-ready") {
           const lease = this.#lease;
           const binding = lease?.observed.binding;
@@ -1827,14 +2185,14 @@ export class BrowserOnlyConnectorLane {
           const exactVersion = v2 ? envelope.siteLifecycleVersion === 2 && Object.keys(envelope).length === 9
             : Object.keys(envelope).length === 8;
           if (this.config.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED === "true" && lease?.socket === socket &&
-              !this.#scopeReady && !this.#pendingClose && binding && exactVersion &&
+              !this.#scopeReady && !this.#nativeProviderScope && !this.#nativeAdmission && !this.#pendingClose && binding && exactVersion &&
               ownerUserId === binding.ownerUserId && typeof sessionId === "string" && VIEW_GRANT_ID.test(sessionId) &&
               typeof taskId === "string" && taskId.length === 41 && taskId.startsWith("task-") &&
               VIEW_GRANT_ID.test(taskId.slice(5)) && envelope.attemptId === binding.attemptId &&
               envelope.browserEpoch === binding.browserEpoch && envelope.connectionGeneration === binding.connectionGeneration &&
               envelope.slotRevision === binding.slotRevision) {
             await this.#run(async () => {
-              if (!this.#scopeReady && !this.#pendingClose && this.#lease === lease && socket.readyState === 1 &&
+              if (!this.#scopeReady && !this.#nativeProviderScope && !this.#nativeAdmission && !this.#pendingClose && this.#lease === lease && socket.readyState === 1 &&
                   await this.#current(lease.observed) && this.#lease === lease && this.#withinLeaseWindow(lease.observed)) {
                 this.#scopeReady = Object.freeze({ lease, ownerUserId: binding.ownerUserId, sessionId, taskId,
                   siteLifecycleVersion: v2 ? 2 : 1 });

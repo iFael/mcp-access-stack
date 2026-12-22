@@ -1,3 +1,4 @@
+import { readCurrentNativeBrowserProviderConsent } from "./native-browser-provider-authority.js";
 import { jwtVerify } from "edge-browser-jose";
 import type { AccountStorage, EdgeAccountStore } from "./account-store.js";
 import {
@@ -5,7 +6,7 @@ import {
   browserOnlyChallengeRequestLedgerKey, matchesBrowserOnlyChallengeRequestCursor, readBrowserOnlyChallengeRequestLedger,
   isBrowserOnlyInitialProofAttemptId, planBrowserOnlyInactiveBinding, planBrowserOnlyUnattachedReservation,
   readCurrentBrowserOnlyInitialProofContext, readCurrentObservedBrowserOnlyEnrollment, sameBrowserOnlyInitialProofContext,
-  sameObservedBrowserOnlyEnrollment, type BrowserOnlyInitialProofContext, type BrowserOnlyInitialProofInactiveBinding,
+  sameObservedBrowserOnlyEnrollment, sameNativeProofAdmission, type BrowserOnlyInitialProofContext, type BrowserOnlyInitialProofInactiveBinding,
   type BrowserOnlyInitialProofReservation, type PendingBrowserOnlyEnrollment,
 } from "./browser-only-pending-enrollment.js";
 import type { BrowserOnlyInitialEnrollmentPolicy } from "./runtime.js";
@@ -286,7 +287,9 @@ export async function verifyAndBindBrowserOnlyInitialProof(
   try {
     const decision = await storage.transaction(async tx => {
       const enrollment = await readCurrentObservedBrowserOnlyEnrollment(tx, policy);
-      if (!enrollment || !sameObservedBrowserOnlyEnrollment(enrollment, expected.enrollment)) return null;
+      if (!enrollment || !sameObservedBrowserOnlyEnrollment(enrollment, expected.enrollment) ||
+          !sameNativeProofAdmission(enrollment,expected.enrollment) ||
+          (policy?.nativeProvider && !await readCurrentNativeBrowserProviderConsent(tx,policy,enrollment))) return null;
       if (rowKey === browserOnlyAuthenticatedProofChallengeKey(reservation.registrationId)) {
         const ledger = readBrowserOnlyChallengeRequestLedger(
           await tx.get<unknown>(browserOnlyChallengeRequestLedgerKey(reservation.registrationId)), enrollment);
