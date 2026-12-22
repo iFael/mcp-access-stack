@@ -200,6 +200,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js bootstrap
+        id: windows_node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 26
@@ -214,6 +215,7 @@ jobs:
 
       - name: Build immutable Windows release
         env:
+          ACTIONS_NODE_VERSION: ${{ steps.windows_node.outputs.node-version }}
           RELEASE_ID: ${{ needs.metadata.outputs.version }}
           SOURCE_COMMIT: ${{ needs.metadata.outputs.commit }}
           CI_RUN_ID: ${{ needs.metadata.outputs.ci-run-id }}
@@ -222,6 +224,7 @@ jobs:
             -ReleaseId $env:RELEASE_ID `
             -SourceCommit $env:SOURCE_COMMIT `
             -BuildRunId ([long]$env:CI_RUN_ID) `
+            -ActionsNodeVersion "$env:ACTIONS_NODE_VERSION" `
             -OutputDirectory (Join-Path $PWD "releases\$env:RELEASE_ID")
 
       - name: Build Windows execution-node native artifacts
@@ -247,6 +250,7 @@ jobs:
             -ReleaseTag $env:RELEASE_TAG `
             -BuildRunId ([long]$env:GITHUB_RUN_ID) `
             -ExecutionNodeNativeDirectory (Join-Path $env:RUNNER_TEMP 'execution-node-native') `
+            -RequireBundledNodeLicense `
             -EdgeBaseUrl $env:EDGE_BASE_URL `
             -OutputDirectory (Join-Path $env:RUNNER_TEMP 'public-distribution')
 
