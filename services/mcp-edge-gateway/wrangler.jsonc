@@ -3,6 +3,7 @@
   "name": "mcp-access-stack",
   "main": "src/index.ts",
   "compatibility_date": "2026-08-17",
+  "compatibility_flags": ["enable_request_signal"],
   "workers_dev": true,
   "secrets": {
     "required": ["MCP_CONTRACT_PREPARE_TOKEN"]

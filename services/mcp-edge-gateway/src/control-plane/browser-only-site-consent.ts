@@ -14,7 +14,7 @@ const WINDOW_MS = 120_000;
 const SHA = /^[0-9a-f]{64}(?![\s\S])/u;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/u;
 const SITE_ID = /^[a-z0-9][a-z0-9-]{0,63}(?![\s\S])/u;
-type Site = Readonly<{ siteId: string; origin: string }>;
+type Site = Readonly<{ siteId: string; origin: string; mcpRead?: true; mcpClose?: true }>;
 export type BrowserOnlySiteCeiling = PinnedBrowserOnlyOAuthClient & Readonly<{
   revision: number; sites: readonly Site[];
 }>;
@@ -59,9 +59,15 @@ export function readBrowserOnlySiteCeiling(raw: unknown): BrowserOnlySiteCeiling
     if (!isPinnedBrowserOnlyOAuthClient(client)) return null;
     const unique = new Map<string, Site>();
     for (const site of input.sites) {
-      if (!exact(site, ["siteId", "origin"]) || typeof site.siteId !== "string" || !SITE_ID.test(site.siteId) ||
+      if ((!exact(site, ["siteId", "origin"]) && !exact(site, ["siteId", "origin", "mcpRead"]) &&
+          !exact(site, ["siteId", "origin", "mcpClose"]) && !exact(site, ["siteId", "origin", "mcpRead", "mcpClose"])) ||
+          ("mcpRead" in site && site.mcpRead !== true) || ("mcpClose" in site && site.mcpClose !== true) ||
+          typeof site.siteId !== "string" || !SITE_ID.test(site.siteId) ||
           !canonicalOrigin(site.origin) || unique.has(site.siteId)) return null;
-      unique.set(site.siteId, Object.freeze({ siteId: site.siteId, origin: site.origin }));
+      unique.set(site.siteId, Object.freeze({ siteId: site.siteId, origin: site.origin,
+        ...("mcpRead" in site ? { mcpRead: true as const } : {}),
+        ...("mcpClose" in site ? { mcpClose: true as const } : {}),
+      }));
     }
     const sites = [...unique.values()].sort((a, b) => a.siteId < b.siteId ? -1 : a.siteId > b.siteId ? 1 : 0);
     return Object.freeze({ ...client, revision: input.revision, sites: Object.freeze(sites) });
@@ -113,7 +119,8 @@ async function currentPinAndClient(tx: Pick<AdminStorage, "get">, target: Browse
  * The caller separately proves the signed MCP client and the exact live B task/lease. */
 export async function readCurrentBrowserOnlySiteConsent(tx: Pick<AdminStorage, "get">,
   target: BrowserOnlySiteTarget, siteId: string): Promise<Readonly<{
-    clientId: string; credentialVersion: string; notBeforeMs: number; policyRevision: number; origin: string;
+    clientId: string; credentialVersion: string; notBeforeMs: number; policyRevision: number;
+    origin: string; consentExpiresAtMs: number; mcpRead?: true; mcpClose?: true;
   }> | null> {
   try {
     const row = readRow(await tx.get(BROWSER_ONLY_SITE_AUTHORITY_KEY));
@@ -126,7 +133,8 @@ export async function readCurrentBrowserOnlySiteConsent(tx: Pick<AdminStorage, "
         !row.siteIds.includes(siteId) || await readPinnedOwnerCredentialVersion(tx, row.ownerUserId) !== row.credentialVersion ||
         !await currentPinAndClient(tx, target) || Date.now() >= row.expiresAtMs) return null;
     return { clientId: row.clientId, credentialVersion: row.credentialVersion, notBeforeMs: row.observedAtMs,
-      policyRevision: row.policyRevision, origin: site.origin };
+      policyRevision: row.policyRevision, origin: site.origin, consentExpiresAtMs: row.expiresAtMs,
+      ...(site.mcpRead ? { mcpRead: true as const } : {}), ...(site.mcpClose ? { mcpClose: true as const } : {}) };
   } catch { return null; }
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it, jest } from "@jest/globals";
-import { createBrowserLatencyRecorder, extensionLatencyMetrics, latencyId, browserLatencyOperation, browserLatencyRequestInfo, BROWSER_LATENCY_OPERATIONS, BROWSER_LATENCY_ID_HEADER, BROWSER_LATENCY_RELAY_HEADER } from "@mcp-access-stack/edge-protocol";
-import { measureEdgeMcpRequest } from "../src/browser-latency.js";
+import { createBrowserLatencyRecorder, extensionLatencyMetrics, latencyId, browserLatencyOperation, BROWSER_LATENCY_OPERATIONS, BROWSER_LATENCY_ID_HEADER, BROWSER_LATENCY_RELAY_HEADER } from "@mcp-access-stack/edge-protocol";
+import { BROWSER_VM2_LATENCY_OPERATIONS, edgeBrowserLatencyRequestInfo, measureEdgeMcpRequest } from "../src/browser-latency.js";
 import { EDGE_MCP_TOOL_MANIFEST } from "../src/generated/mcp-tool-manifest.js";
 import { browserOperationSchema } from "@vs-code-gpt/shared";
 const browserBody = JSON.stringify({ jsonrpc: "2.0", id: "private-request-id", method: "tools/call", params: { name: "browser_fill", arguments: { value: "secret-body" } } });
@@ -8,24 +8,30 @@ const id = "11111111-1111-4111-8111-111111111111";
 describe("bounded browser latency", () => {
   it("matches the exact canonical public Browser catalog and maps bridge RPCs to that catalog", () => {
     const canonical = EDGE_MCP_TOOL_MANIFEST.map(t => t.name).filter(name => name.startsWith("browser_"));
-    expect([...BROWSER_LATENCY_OPERATIONS].sort()).toEqual([...canonical].sort());
-    expect(new Set(BROWSER_LATENCY_OPERATIONS).size).toBe(BROWSER_LATENCY_OPERATIONS.length);
+    const instrumented = [...BROWSER_LATENCY_OPERATIONS, ...BROWSER_VM2_LATENCY_OPERATIONS];
+    expect([...instrumented].sort()).toEqual([...canonical].sort());
+    expect(new Set(instrumented).size).toBe(instrumented.length);
     for (const tool of EDGE_MCP_TOOL_MANIFEST) {
       const body = { method: "tools/call", params: { name: tool.name } };
-      expect(browserLatencyOperation(body)).toBe(canonical.includes(tool.name) ? tool.name : "mcp_http");
-      expect(browserLatencyOperation(JSON.stringify(body))).toBe(browserLatencyOperation(body));
+      expect(edgeBrowserLatencyRequestInfo(body).operation).toBe(canonical.includes(tool.name) ? tool.name : "mcp_http");
+      expect(edgeBrowserLatencyRequestInfo(JSON.stringify(body))).toEqual(edgeBrowserLatencyRequestInfo(body));
+      if (!BROWSER_LATENCY_OPERATIONS.some(name => name === tool.name)) expect(browserLatencyOperation(body)).toBe("mcp_http");
     }
     for (const name of ["fill", "tabs", "console", "trace", "video", "browser_network_list", "browser_trace_start", "mcp_http"]) {
       expect(browserLatencyOperation(JSON.stringify({ method: "tools/call", params: { name } }))).toBe("mcp_http");
     }
     for (const body of [null, "invalid JSON", [], { method: "tools/list", params: { name: "browser_fill" } }, { method: "initialize" }]) expect(browserLatencyOperation(body)).toBe("mcp_http");
-    expect(browserLatencyRequestInfo({ jsonrpc: "2.0", id: "call-42", method: "tools/call", params: { name: "browser_fill" } }))
+    for (const name of BROWSER_VM2_LATENCY_OPERATIONS) {
+      expect(edgeBrowserLatencyRequestInfo({ jsonrpc: "2.0", id: "vm2-tab:fixture", method: "tools/call",
+        params: { name, arguments: { privateValue: "not metadata" } } })).toEqual({ operation: name });
+    }
+    expect(edgeBrowserLatencyRequestInfo({ jsonrpc: "2.0", id: "call-42", method: "tools/call", params: { name: "browser_fill" } }))
       .toEqual({ operation: "browser_fill", jsonRpcId: "call-42" });
-    expect(browserLatencyRequestInfo({ jsonrpc: "2.0", id: "x".repeat(257), method: "tools/call", params: { name: "browser_fill" } }))
+    expect(edgeBrowserLatencyRequestInfo({ jsonrpc: "2.0", id: "x".repeat(257), method: "tools/call", params: { name: "browser_fill" } }))
       .toEqual({ operation: "browser_fill" });
-    expect(browserLatencyRequestInfo({ jsonrpc: "2.0", id: "é".repeat(129), method: "tools/call", params: { name: "browser_fill" } }))
+    expect(edgeBrowserLatencyRequestInfo({ jsonrpc: "2.0", id: "é".repeat(129), method: "tools/call", params: { name: "browser_fill" } }))
       .toEqual({ operation: "browser_fill" });
-    expect(browserLatencyRequestInfo({ jsonrpc: "2.0", id: "call-42", method: "tools/call", params: { name: "list_devices" } }))
+    expect(edgeBrowserLatencyRequestInfo({ jsonrpc: "2.0", id: "call-42", method: "tools/call", params: { name: "list_devices" } }))
       .toEqual({ operation: "mcp_http" });
     const events: Record<string, unknown>[] = [];
     const bridge = createBrowserLatencyRecorder(e => events.push(e), "bridge");
@@ -50,7 +56,7 @@ describe("bounded browser latency", () => {
     expect(events[0]).toMatchObject({ operation: "browser_fill", captureIndex: 1, captureLimit: 256 });
     expect(record({ requestId: id }, "browser_fill").enabled).toBe(false);
   });
-  it("does not spend the public Edge window on initialize, tools/list or non-Browser tools", async () => {
+  it("uses one public Edge window for A and VM2 without logging VM2 arguments or JSON-RPC IDs", async () => {
     await jest.isolateModulesAsync(async () => {
       const { measureEdgeMcpRequest: measure } = await import("../src/browser-latency.js");
       const spy = jest.spyOn(console, "log").mockImplementation(() => undefined);
@@ -66,11 +72,25 @@ describe("bounded browser latency", () => {
         expect(dispatched).toBe(600);
         expect(spy).not.toHaveBeenCalled();
         const body = JSON.stringify({ method: "tools/call", params: { name: "browser_fill", arguments: { value: "private draft" } } });
-        for (let n = 0; n < 257; n++) await measure(new Request("https://edge.example/mcp", { method: "POST", body }), dispatch);
+        for (const name of BROWSER_VM2_LATENCY_OPERATIONS) {
+          const vm2 = JSON.stringify({ jsonrpc: "2.0", id: "vm2-tab:private-fixture", method: "tools/call",
+            params: { name, arguments: { payload: "private VM2 argument" } } });
+          await measure(new Request("https://edge.example/mcp", { method: "POST", body: vm2,
+            headers: { "mcp-session-id": "fixture-session" } }), dispatch);
+        }
+        for (let n = 0; n < 255; n++) await measure(new Request("https://edge.example/mcp", { method: "POST", body }), dispatch);
         expect(dispatched).toBe(857);
         expect(spy).toHaveBeenCalledTimes(256);
-        expect(JSON.parse(spy.mock.calls[0]![0] as string)).toMatchObject({ operation: "browser_fill", captureIndex: 1 });
-        expect(JSON.stringify(spy.mock.calls)).not.toContain("private draft");
+        for (const [index, operation] of BROWSER_VM2_LATENCY_OPERATIONS.entries()) {
+          const event = JSON.parse(spy.mock.calls[index]![0] as string);
+          expect(event).toMatchObject({ operation, captureIndex: index + 1, layer: "edge", responseStatus: 200 });
+          expect(event).not.toHaveProperty("mcpCallIdHash");
+        }
+        expect(JSON.parse(spy.mock.calls[2]![0] as string)).toMatchObject({ operation: "browser_fill", captureIndex: 3 });
+        const logged = JSON.stringify(spy.mock.calls);
+        expect(logged).not.toContain("private draft");
+        expect(logged).not.toContain("vm2-tab:private-fixture");
+        expect(logged).not.toContain("private VM2 argument");
       } finally { spy.mockRestore(); }
     });
   });

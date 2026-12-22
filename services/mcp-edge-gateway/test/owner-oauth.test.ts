@@ -721,11 +721,56 @@ describe("Browser-only route composition (no dispatch)", () => {
 });
 
 describe("Edge Owner OAuth durable state", () => {
+  it("rejects malformed recovery before queuing, repinning or rotating a versioned owner", async () => {
+    const storage = new TransactionalMemoryStorage();
+    const accounts = new EdgeAccountStore(storage);
+    await accounts.createSingleUserIdentity("Fixture owner");
+    let enqueued = 0;
+    const oauth = new EdgeOwnerOAuth(storage, {
+      publicBaseUrl: new URL("https://edge.example/"), mcpPath: "/mcp", scopes: ["mcp:tools"],
+      accessTokenTtlSeconds: 3600, refreshTokenTtlSeconds: 3600, resourceName: "test",
+    }, <T>(commit: () => Promise<T>) => {
+      enqueued++;
+      return commit();
+    });
+    await oauth.recoverAccess("discarded fixture password");
+    const epoch = await oauth.viewerCredentialVersion();
+    const pinKey = "owner:user-id:v1";
+    for (const pin of [undefined, `usr_${crypto.randomUUID()}`]) {
+      if (pin === undefined) await storage.delete(pinKey);
+      else await storage.put(pinKey, pin);
+      const put = jest.spyOn(storage, "put");
+      const remove = jest.spyOn(storage, "delete");
+      const before = enqueued;
+      try {
+        for (const invalid of ["", "x".repeat(2049), "x\r", "x\n", "x\0"]) {
+          await expect(oauth.recoverAccess(invalid)).rejects.toThrow("Owner password is invalid.");
+        }
+        expect(enqueued).toBe(before);
+        expect(put).not.toHaveBeenCalled();
+        expect(remove).not.toHaveBeenCalled();
+        expect(await storage.get(pinKey)).toBe(pin);
+        expect(await oauth.viewerCredentialVersion()).toBe(epoch);
+      } finally {
+        put.mockRestore();
+        remove.mockRestore();
+      }
+    }
+  });
+
   it("uses one-shot codes, revokes access and never persists raw secrets", async () => {
     const storage = new TransactionalMemoryStorage();
     const ownerSecret = "x".repeat(32);
     const firstPassword = "4$Z!";
     const secondPassword = "§";
+    let tail: Promise<unknown> = Promise.resolve();
+    let onQueued: (() => void) | undefined;
+    const runAuthorityMutation = <T>(work: () => Promise<T>): Promise<T> => {
+      onQueued?.();
+      const result = tail.then(work);
+      tail = result.catch(() => undefined);
+      return result;
+    };
     const oauth = new EdgeOwnerOAuth(storage, {
       ownerSecret,
       publicBaseUrl: new URL("https://edge.example/"),
@@ -734,7 +779,7 @@ describe("Edge Owner OAuth durable state", () => {
       accessTokenTtlSeconds: 3600,
       refreshTokenTtlSeconds: 2592000,
       resourceName: "MCP Access Stack",
-    });
+    }, runAuthorityMutation);
 
     const accounts = new EdgeAccountStore(storage);
     const legacyUser = await accounts.createSingleUserIdentity("Rafael");
@@ -860,10 +905,39 @@ describe("Edge Owner OAuth durable state", () => {
     expect(secondTokenResponse?.status).toBe(200);
     const secondTokens = await secondTokenResponse!.json() as { access_token: string; refresh_token: string };
 
-    expect((await oauth.handle(formRequest("https://edge.example/revoke", {
+    // Hold the same serialization lane that owns the last B delivery proof.
+    const release = Promise.withResolvers<void>();
+    const queued = Promise.withResolvers<void>();
+    const held = runAuthorityMutation(() => release.promise);
+    onQueued = queued.resolve;
+    const revoking = oauth.handle(formRequest("https://edge.example/revoke", {
       token: secondTokens.access_token,
       client_id: client.client_id,
-    })))?.status).toBe(200);
+    }));
+    try {
+      await expect(Promise.race([
+        queued.promise.then(() => "queued"),
+        revoking.then(() => "finished without the lane"),
+      ])).resolves.toBe("queued");
+      const epoch = await oauth.viewerCredentialVersion();
+      await expect(oauth.authenticatePinnedBrowserOnlyClient(new Request("https://edge.example/mcp", {
+        headers: { authorization: `Bearer ${secondTokens.access_token}` },
+      }), storage, {
+        ownerUserId: legacyUser.id, clientId: client.client_id, redirectUri: "https://chatgpt.com/connector/oauth/test-client",
+        credentialVersion: epoch, notBeforeMs: 1000,
+      })).resolves.not.toBeNull();
+    } finally {
+      onQueued = undefined;
+      release.resolve();
+      await held;
+    }
+    expect((await revoking)?.status).toBe(200);
+    await expect(oauth.authenticatePinnedBrowserOnlyClient(new Request("https://edge.example/mcp", {
+      headers: { authorization: `Bearer ${secondTokens.access_token}` },
+    }), storage, {
+      ownerUserId: legacyUser.id, clientId: client.client_id, redirectUri: "https://chatgpt.com/connector/oauth/test-client",
+      credentialVersion: await oauth.viewerCredentialVersion(), notBeforeMs: 1000,
+    })).resolves.toBeNull();
     await expect(oauth.authenticate(new Request("https://edge.example/mcp", {
       headers: { authorization: `Bearer ${secondTokens.access_token}` },
     }))).rejects.toMatchObject({ status: 401, oauthError: "invalid_token" });
@@ -881,7 +955,7 @@ describe("Edge Owner OAuth durable state", () => {
   });
 
   it("rejects an Owner access token immediately after migrating to the historical Rafael identity", async () => {
-    const storage = new MemoryStorage();
+    const storage = new TransactionalMemoryStorage();
     const ownerId = "usr_54135447-1418-4a47-a300-3720970e4731";
     const rafaelId = "usr_bd5ee3a9-b231-4062-beb5-b441467cea5b";
     storage.data.set("account:user-ids:v1", [ownerId]);
@@ -944,18 +1018,30 @@ describe("Edge Owner OAuth durable state", () => {
       headers: { authorization: `Bearer ${tokens.access_token}` },
     }))).resolves.toMatchObject({ userId: ownerId });
 
-    await accounts.migrateSingleUserIdentity({
+    const migration = {
       fromUserId: ownerId,
       toUser: {
         id: rafaelId,
         displayName: "Rafael",
         createdAt: "2026-09-26T20:05:35.707Z",
       },
-    });
-    await oauth.activateSingleUser(rafaelId);
+    };
+    const versionBeforeCutover = await oauth.viewerCredentialVersion();
+    storage.failCommit = true;
+    await expect(oauth.migrateSingleUserIdentity(migration)).rejects.toThrow("Transaction did not commit");
+    storage.failCommit = false;
+    expect(await accounts.getUser(ownerId)).not.toBeNull();
+    expect(await accounts.getUser(rafaelId)).toBeNull();
+    expect(await oauth.viewerCredentialVersion()).toBe(versionBeforeCutover);
+
+    const commitsBeforeCutover = storage.committedWrites;
+    await expect(oauth.migrateSingleUserIdentity(migration)).resolves.toMatchObject({ alreadyMigrated: false });
     const versionAfterCutover = await oauth.viewerCredentialVersion();
-    await oauth.activateSingleUser(rafaelId);
+    expect(versionAfterCutover).not.toBe(versionBeforeCutover);
+    expect(storage.committedWrites).toBe(commitsBeforeCutover + 1);
+    await expect(oauth.migrateSingleUserIdentity(migration)).resolves.toMatchObject({ alreadyMigrated: true });
     expect(await oauth.viewerCredentialVersion()).toBe(versionAfterCutover);
+    expect(storage.committedWrites).toBe(commitsBeforeCutover + 1);
 
     await expect(oauth.authenticate(new Request("https://edge.example/mcp", {
       headers: { authorization: `Bearer ${tokens.access_token}` },
