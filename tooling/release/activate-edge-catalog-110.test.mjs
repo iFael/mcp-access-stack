@@ -218,7 +218,7 @@ test("candidate preparation ambiguous failure stops and emits no token", async (
 });
 
 test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation", async () => {
-  const source=await readFile(path.join(root,".github/workflows/edge-catalog-110-activate.yml"),"utf8");
+  const source=await readFile(path.join(root,"tooling/release/fixtures/retired-workflows/edge-catalog-110-activate.yml"),"utf8");
   const parsed=YAML.parseDocument(source,{uniqueKeys:true});
   assert.deepEqual(parsed.errors,[]);
   const workflow=parsed.toJS();

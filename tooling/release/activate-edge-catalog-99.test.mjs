@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +11,7 @@ import {
 } from "./activate-edge-catalog-99.mjs";
 
 const root = path.resolve(fileURLToPath(new URL("../../", import.meta.url)));
-const manifest = await readFile(path.join(root, "services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts"), "utf8");
+const manifest = await readFile(path.join(root, "tooling/release/fixtures/retired-workflows/edge-catalog-99-manifest.json"), "utf8");
 const DEPLOY = "10535ed8-c51b-418e-a387-3cf9ba8fde82";
 const ACTIVE = "7b536d5f-8afb-4da0-927e-44cf6e23b6d6";
 const TARGET = "562c6fc3-78c7-4365-9c47-cc307f8c755e";
@@ -64,11 +65,20 @@ const prepared = () => ({
 });
 
 test("99-tool source and supplied immutable identity are pinned, not arbitrary", () => {
+  // A verified projection of the historical catalog, never the current main manifest.
+  assert.equal(createHash("sha256").update(manifest).digest("hex"),
+    "fed09ce6623438521ec0b98d3b87657cbe0fb507f1232703fb24c430009e57ba");
+  const pinned = JSON.parse(manifest);
+  assert.equal(pinned.contractRevision, CATALOG99.targetRevision);
+  assert.equal(pinned.toolCount, 99);
+  assert.equal(pinned.tools.length, pinned.toolCount);
+  assert.equal(new Set(pinned.tools.map(({ name }) => name)).size, pinned.toolCount);
   assert.equal(requireExactSource(manifest), true);
   for (const source of [
     manifest.replace('"toolCount": 99', '"toolCount": 97'),
     manifest.replace(CATALOG99.targetRevision, "0".repeat(64)),
     manifest.replace('"name": "release_orchestrator"', '"name": "missing"'),
+    manifest.replace('"name": "github_workflow_operation"', '"name": "missing"'),
   ]) assert.throws(() => requireExactSource(source), /EDGE_99_SOURCE_MISMATCH/);
   assert.equal(parseInput(env, "preflight").stageRunId, input.stageRunId);
   assert.equal(parseInput(env, "prepare").operationId, OP);
@@ -183,7 +193,7 @@ test("candidate preparation ambiguous failure stops and emits no token", async (
 });
 
 test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation", async () => {
-  const source=await readFile(path.join(root,".github/workflows/edge-catalog-99-activate.yml"),"utf8");
+  const source=await readFile(path.join(root,"tooling/release/fixtures/retired-workflows/edge-catalog-99-activate.yml"),"utf8");
   const parsed=YAML.parseDocument(source,{uniqueKeys:true});
   assert.deepEqual(parsed.errors,[]);
   const workflow=parsed.toJS();

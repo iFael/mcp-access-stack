@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 
 const root = path.resolve(fileURLToPath(new URL("../../", import.meta.url)));
-const workflowSource = await readFile(path.join(root, ".github/workflows/edge-110-recover-prepare.yml"), "utf8");
+const workflowSource = await readFile(path.join(root, "tooling/release/fixtures/retired-workflows/edge-110-recover-prepare.yml"), "utf8");
 const yaml = YAML.parseDocument(workflowSource, { uniqueKeys: true });
 const workflow = yaml.toJS();
 

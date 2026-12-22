@@ -1,0 +1,312 @@
+{
+  "source": {
+    "commit": "c4128cfcc648429091ea562cef13f2810d6623d6",
+    "path": "services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts",
+    "gitBlob": "7d03e5e01315ec0905692ff57a59047a16b285d6",
+    "sha256": "c81e0f2db4c645df2c8c4f1da0b44195f7cbce397433106b1982e16325fd4bf7",
+    "projection": "catalog metadata and ordered tool names; schemas omitted"
+  },
+  "contractRevision": "6c8f2d03a166f5a2e57768f8410ade365beb75c2fd51d9ab0c07c48a01dbf7d1",
+  "serverVersion": "0.4.0-catalog.c6c8f2d03a166.sa95bdb31158c",
+  "toolCount": 99,
+  "toolSetRevision": "a95bdb31158cf1e4fe47b0d96d8039bf9b59ca72f1b1e5eb9f9628447c13bba6",
+  "tools": [
+    {
+      "name": "list_workspaces"
+    },
+    {
+      "name": "list_workspace_roots"
+    },
+    {
+      "name": "list_files"
+    },
+    {
+      "name": "read_file"
+    },
+    {
+      "name": "read_files"
+    },
+    {
+      "name": "write_file"
+    },
+    {
+      "name": "patch_file"
+    },
+    {
+      "name": "delete_file"
+    },
+    {
+      "name": "patch_files"
+    },
+    {
+      "name": "inspect_workspace_batch"
+    },
+    {
+      "name": "get_release_state"
+    },
+    {
+      "name": "release_orchestrator"
+    },
+    {
+      "name": "prepare_release"
+    },
+    {
+      "name": "promote_release"
+    },
+    {
+      "name": "prune_releases"
+    },
+    {
+      "name": "service_get_status"
+    },
+    {
+      "name": "service_start"
+    },
+    {
+      "name": "run_workspace_validation"
+    },
+    {
+      "name": "run_workspace_validations"
+    },
+    {
+      "name": "run_command"
+    },
+    {
+      "name": "start_background_task"
+    },
+    {
+      "name": "get_background_task"
+    },
+    {
+      "name": "get_background_tasks"
+    },
+    {
+      "name": "wait_background_task"
+    },
+    {
+      "name": "wait_background_tasks"
+    },
+    {
+      "name": "list_background_tasks"
+    },
+    {
+      "name": "cancel_background_task"
+    },
+    {
+      "name": "read_background_task_logs"
+    },
+    {
+      "name": "write_background_task_stdin"
+    },
+    {
+      "name": "read_background_task_output"
+    },
+    {
+      "name": "search_files"
+    },
+    {
+      "name": "search_files_batch"
+    },
+    {
+      "name": "inspect_workspace_git"
+    },
+    {
+      "name": "get_workspace_context"
+    },
+    {
+      "name": "get_current_user"
+    },
+    {
+      "name": "get_onboarding_state"
+    },
+    {
+      "name": "list_repositories"
+    },
+    {
+      "name": "get_repository"
+    },
+    {
+      "name": "create_repository"
+    },
+    {
+      "name": "discover_local_repositories"
+    },
+    {
+      "name": "import_repositories"
+    },
+    {
+      "name": "materialize_repository"
+    },
+    {
+      "name": "sync_repository"
+    },
+    {
+      "name": "list_devices"
+    },
+    {
+      "name": "revoke_device"
+    },
+    {
+      "name": "git_create_branch"
+    },
+    {
+      "name": "git_stage_paths"
+    },
+    {
+      "name": "git_unstage_paths"
+    },
+    {
+      "name": "git_commit"
+    },
+    {
+      "name": "git_commit_paths"
+    },
+    {
+      "name": "git_merge_branch"
+    },
+    {
+      "name": "git_sync_branch"
+    },
+    {
+      "name": "git_push_branch"
+    },
+    {
+      "name": "git_publish_tag"
+    },
+    {
+      "name": "github_get_repository"
+    },
+    {
+      "name": "github_get_commit_checks"
+    },
+    {
+      "name": "github_workflow_operation"
+    },
+    {
+      "name": "github_materialize_actions_artifact"
+    },
+    {
+      "name": "github_start_commit_checks_watch"
+    },
+    {
+      "name": "github_get_commit_checks_watches"
+    },
+    {
+      "name": "github_wait_commit_checks_watch"
+    },
+    {
+      "name": "github_create_repository"
+    },
+    {
+      "name": "github_get_pull_request"
+    },
+    {
+      "name": "github_create_pull_request"
+    },
+    {
+      "name": "github_close_pull_request"
+    },
+    {
+      "name": "github_merge_pull_request"
+    },
+    {
+      "name": "browser_status"
+    },
+    {
+      "name": "browser_connect"
+    },
+    {
+      "name": "browser_tabs"
+    },
+    {
+      "name": "browser_open"
+    },
+    {
+      "name": "browser_open_authorized_site"
+    },
+    {
+      "name": "browser_navigate"
+    },
+    {
+      "name": "browser_snapshot"
+    },
+    {
+      "name": "browser_click"
+    },
+    {
+      "name": "browser_fill"
+    },
+    {
+      "name": "browser_press"
+    },
+    {
+      "name": "browser_wait"
+    },
+    {
+      "name": "browser_extract"
+    },
+    {
+      "name": "browser_sequence"
+    },
+    {
+      "name": "browser_frame_extract"
+    },
+    {
+      "name": "browser_frame_click"
+    },
+    {
+      "name": "browser_frame_fill"
+    },
+    {
+      "name": "browser_profile_page"
+    },
+    {
+      "name": "browser_dom_index"
+    },
+    {
+      "name": "browser_frame_sequence"
+    },
+    {
+      "name": "browser_navigate_path"
+    },
+    {
+      "name": "browser_screenshot"
+    },
+    {
+      "name": "browser_go_back"
+    },
+    {
+      "name": "browser_go_forward"
+    },
+    {
+      "name": "browser_close_tab"
+    },
+    {
+      "name": "browser_finish_task"
+    },
+    {
+      "name": "browser_download"
+    },
+    {
+      "name": "browser_upload"
+    },
+    {
+      "name": "browser_console"
+    },
+    {
+      "name": "browser_network"
+    },
+    {
+      "name": "browser_trace"
+    },
+    {
+      "name": "browser_video"
+    },
+    {
+      "name": "browser_pdf"
+    },
+    {
+      "name": "browser_diagnostics"
+    }
+  ]
+}
