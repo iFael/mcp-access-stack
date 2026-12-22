@@ -5,10 +5,12 @@ import {
   type Server as NetServer,
   type Socket,
 } from "node:net";
+import { once } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "@jest/globals";
 import {
   BrowserNetworkGuardProxy,
+  parseBrowserConnectAuthority,
   type BrowserNetworkGuardCredentials,
 } from "../../drivers/direct/browser-network-guard-proxy.js";
 
@@ -23,6 +25,19 @@ afterEach(async () => {
 });
 
 describe("BrowserNetworkGuardProxy", () => {
+  it("preserves the exact CONNECT authority for explicit port 80 and IPv6", () => {
+    expect(parseBrowserConnectAuthority("example.test:80")).toEqual({
+      hostname: "example.test", port: 80, origin: "https://example.test:80",
+    });
+    expect(parseBrowserConnectAuthority("[::1]:8443")).toEqual({
+      hostname: "::1", port: 8443, origin: "https://[::1]:8443",
+    });
+    expect(parseBrowserConnectAuthority("[::1]")).toEqual({
+      hostname: "::1", port: 443, origin: "https://[::1]",
+    });
+    expect(parseBrowserConnectAuthority("example.test/path")).toBeUndefined();
+    expect(parseBrowserConnectAuthority("example.test:65536")).toBeUndefined();
+  });
   it("requires proxy authentication and keeps private hosts quarantined until released", async () => {
     let requests = 0;
     const target = createServer((_request, response) => {
@@ -68,6 +83,75 @@ describe("BrowserNetworkGuardProxy", () => {
       proxyRequest(proxyUrl, targetUrl, credentials),
     ).resolves.toMatchObject({ status: 403 });
     expect(requests).toBe(1);
+  });
+
+  it("starts closed for both selected and unknown sites when the dedicated VM2 opts in", async () => {
+    let requests = 0;
+    const target = createServer((_request, response) => {
+      requests += 1;
+      response.end("fixture");
+    });
+    servers.push(target);
+    const targetPort = await listen(target);
+    const guard = new BrowserNetworkGuardProxy({
+      privateOrigins: ["http://127.0.0.1:" + targetPort],
+      deniedOrigins: [],
+      denyUnknownHosts: true,
+    });
+    guards.push(guard);
+    const proxyUrl = await guard.start();
+    const credentials = guard.credentials();
+    const allowed = new URL(`http://127.0.0.1:${targetPort}/selected`);
+    const unknown = new URL(`http://localhost:${targetPort}/unknown`);
+    guard.enableOrigin(allowed.origin, new Date(Date.now() + 30_000).toISOString());
+    await expect(proxyRequest(proxyUrl, allowed, credentials)).resolves.toMatchObject({ status: 403 });
+    await expect(proxyRequest(proxyUrl, unknown, credentials)).resolves.toMatchObject({ status: 403 });
+    await expect(connectStatus(proxyUrl, `localhost:${targetPort}`, credentials)).resolves.toBe(403);
+    expect(requests).toBe(0);
+    guard.endQuarantine();
+    await expect(proxyRequest(proxyUrl, allowed, credentials)).resolves.toMatchObject({ status: 200 });
+    await expect(proxyRequest(proxyUrl, unknown, credentials)).resolves.toMatchObject({ status: 403 });
+    expect(requests).toBe(1);
+  });
+
+  it("retires the active dedicated connection when its one scope is revoked", async () => {
+    const target = createNetServer(socket => socket.on("error", () => {}));
+    netServers.push(target);
+    const targetPort = await listenNet(target);
+    const origin = "https://127.0.0.1:" + targetPort;
+    const authority = "127.0.0.1:" + targetPort;
+    const guard = new BrowserNetworkGuardProxy({ privateOrigins: [origin], deniedOrigins: [],
+      denyUnknownHosts: true });
+    guards.push(guard);
+    const url = await guard.start();
+    const credentials = guard.credentials();
+    guard.endQuarantine();
+    guard.enableOrigin(origin, new Date(Date.now() + 30_000).toISOString());
+    const socket = netConnect(Number(url.port), url.hostname);
+    try {
+      const closed = once(socket, "close");
+      const established = new Promise<string>((resolve, reject) => {
+        let response = "";
+        socket.once("error", reject);
+        socket.on("data", chunk => {
+          response += chunk.toString("utf8");
+          if (response.includes("\r\n\r\n")) resolve(response);
+        });
+      });
+      await once(socket, "connect");
+      socket.write("CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\nProxy-Authorization: " +
+        authorization(credentials) + "\r\n\r\n");
+      expect(await established).toMatch(/^HTTP\/1\.1 200 /u);
+      guard.disableOrigin(origin);
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const retired = await Promise.race([closed.then(() => true), new Promise<boolean>(resolve => {
+          timer = setTimeout(() => resolve(false), 1_500);
+        })]);
+        expect(retired).toBe(true);
+      } finally { clearTimeout(timer); }
+      await expect(connectStatus(url, authority, credentials)).resolves.toBe(403);
+    } finally { socket.destroy(); }
   });
 
   it("survives an abrupt CONNECT upstream reset and remains usable", async () => {

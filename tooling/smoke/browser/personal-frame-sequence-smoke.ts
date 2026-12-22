@@ -20,10 +20,11 @@
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { PersonalBrowserBridge, type PersonalBrowserBridgeOptions } from "../../../services/mcp-gateway/src/companion/personal-browser-bridge.js";
+import { personalVideoTimeline } from "../../../services/mcp-gateway/src/companion/personal-browser-recording.js";
 import { createEditorFixture, verifyRealEditors } from "./editor-fixtures/fixture.js";
 
 interface LegacyFixtureRouter {
@@ -1835,13 +1836,51 @@ async function main(): Promise<void> {
     const clearRef = recRefs.find((item) => item.name === "Limpar")?.ref;
     if (!paintRef || !clearRef) throw new Error(`Recording page refs missing: ${JSON.stringify(recRefs)}`);
     const pause = () => new Promise((resolve) => setTimeout(resolve, 800));
-    // A slow renderer can take longer than the nominal capture interval.
-    // Wait for the actual recorded frame, not a guessed delay after a click.
-    // Test-only read of accepted frame metadata; no image data is exposed.
-    const stagedFrames = () => (bridge as unknown as {
-      recorder: { byTab: Map<string, { frames: ReadonlyArray<{ at: number }> }> };
-    }).recorder.byTab.get(recTab)?.frames ?? [];
-    const waitRecordedColor = async (color: "green" | "white", minimumFrames: number) => {
+    // Read only immutable frames admitted by this synthetic recording's own
+    // gateway. An extension canvas may already have changed while an older
+    // encoded frame is still arriving; a count increment cannot prove color.
+    type AcceptedFrame = { at: number; offset: number; size: number };
+    type AcceptedRecording = {
+      frames: readonly AcceptedFrame[];
+      staging: FileHandle;
+      writes: Promise<void>;
+      video?: { startedAt: number };
+    };
+    const recordings = (bridge as unknown as { recorder: { byTab: Map<string, AcceptedRecording> } }).recorder.byTab;
+    await bridge.traceStart({ tabId: recTab });
+    const videoStarted = await bridge.videoStart({ tabId: recTab, filename: "gravacao" });
+    const recording = recordings.get(recTab);
+    const videoStartedAt = recording?.video?.startedAt;
+    if (!recording || videoStartedAt === undefined) throw new Error("Recording did not expose its accepted frame timeline.");
+    const stagedFrames = () => recording.frames;
+    const green = (pixel: number[] | undefined) => !!pixel && pixel[1]! > 110 && pixel[0]! < 80 && pixel[2]! < 80;
+    const white = (pixel: number[] | undefined) => !!pixel && pixel.every((value) => value > 220);
+    const acceptedFrameColor = async (frame: AcceptedFrame): Promise<number[]> => {
+      if (!Number.isSafeInteger(frame.size) || frame.size < 1 || frame.size > 3 * 1024 * 1024) {
+        throw new Error("Accepted synthetic recording frame had an invalid size.");
+      }
+      // The staging file contains the original lossy WebP's VP8 keyframe.
+      // Restore the minimal RIFF envelope for Chrome's built-in image decoder.
+      const webp = Buffer.alloc(20 + frame.size + (frame.size % 2));
+      webp.write("RIFF", 0, "ascii");
+      webp.writeUInt32LE(webp.length - 8, 4);
+      webp.write("WEBPVP8 ", 8, "ascii");
+      webp.writeUInt32LE(frame.size, 16);
+      const { bytesRead } = await recording.staging.read(webp, 20, frame.size, frame.offset);
+      if (bytesRead !== frame.size) throw new Error("Accepted synthetic recording frame could not be read completely.");
+      return recPage.evaluate<number[]>(`(async () => {
+        const image = new Image();
+        image.src = "data:image/webp;base64," + ${JSON.stringify(webp.toString("base64"))};
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 1;
+        const context = canvas.getContext("2d");
+        if (!context) throw new Error("Cannot decode the accepted synthetic frame.");
+        context.drawImage(image, image.naturalWidth >> 1, image.naturalHeight >> 1, 1, 1, 0, 0, 1, 1);
+        return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3);
+      })()`);
+    };
+    const waitRecordedColor = async (color: "green" | "white", firstFrameIndex: number) => {
       const captured = await extensionWorker.evaluate(`(async () => {
         const deadline = Date.now() + 12000;
         while (Date.now() < deadline) {
@@ -1859,26 +1898,43 @@ async function main(): Promise<void> {
       })()`);
       if (captured !== true) throw new Error("Recording never captured " + color + " fixture state.");
       const deadline = Date.now() + 5000;
-      while (stagedFrames().length < minimumFrames && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+      const matches = color === "green" ? green : white;
+      const timeoutError = () => new Error("The gateway did not accept a frame with the " + color + " fixture color.");
+      const findAcceptedFrame = async (): Promise<AcceptedFrame> => {
+        let next = firstFrameIndex;
+        while (Date.now() < deadline) {
+          const received = stagedFrames().slice(next);
+          const writes = recording.writes;
+          await writes;
+          for (const frame of received) {
+            if (Date.now() >= deadline) throw timeoutError();
+            next += 1;
+            if (matches(await acceptedFrameColor(frame)) && Date.now() < deadline) return frame;
+          }
+          await new Promise((resolve) => setTimeout(resolve, Math.min(50, Math.max(0, deadline - Date.now()))));
+        }
+        throw timeoutError();
+      };
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          new Promise<never>((_resolve, reject) => {
+            timeout = setTimeout(() => reject(timeoutError()), Math.max(0, deadline - Date.now()));
+          }),
+          findAcceptedFrame(),
+        ]);
+      } finally {
+        clearTimeout(timeout);
       }
-      const frame = stagedFrames().at(-1);
-      if (!frame || stagedFrames().length < minimumFrames) {
-        throw new Error("The gateway did not accept the " + color + " frame.");
-      }
-      return frame.at;
     };
-    await bridge.traceStart({ tabId: recTab });
-    const videoStarted = await bridge.videoStart({ tabId: recTab, filename: "gravacao" });
-    const videoStartedAt = Date.now();
-    await waitRecordedColor("white", 1);
+    await waitRecordedColor("white", 0);
     await pause();
     const beforePaint = stagedFrames().length;
     await bridge.click({ tabId: recTab, ref: paintRef });
     if (await recPage.evaluate("getComputedStyle(document.body).backgroundColor") !== "rgb(0, 192, 0)") {
       throw new Error("Paint click did not change the fixture.");
     }
-    const paintedAt = await waitRecordedColor("green", beforePaint + 1);
+    const paintedFrame = await waitRecordedColor("green", beforePaint);
     await pause();
     const video = await bridge.videoStop({ tabId: recTab });
     const midway = await bridge.diagnostics({ tabId: recTab });
@@ -1887,16 +1943,17 @@ async function main(): Promise<void> {
     if (await recPage.evaluate("getComputedStyle(document.body).backgroundColor") !== "rgb(255, 255, 255)") {
       throw new Error("Clear click did not change the fixture.");
     }
-    const clearedAt = await waitRecordedColor("white", beforeClear + 1);
+    const clearedFrame = await waitRecordedColor("white", beforeClear);
     await pause();
     const trace = await bridge.traceStop({ tabId: recTab });
     const traceJson = JSON.parse(await readFile(trace.files.find((file) => file.path.endsWith("trace.json"))!.path, "utf8")) as {
-      startedAt: string; video: string | null; actions: Array<{ operation: string; outcome: string; atMs: number; durationMs: number; target?: { ref?: string } }>;
+      startedAt: string; durationMs: number; video: string | null; actions: Array<{ operation: string; outcome: string; atMs: number; durationMs: number; target?: { ref?: string } }>;
     };
     const clicks = traceJson.actions.filter((action) => action.operation === "click");
+    type PlaybackPoint = number | { at: number; from: number; until: number };
     // Plays a recording in Chrome and reads the center pixel at each time; a
     // negative time counts back from the end.
-    const play = async (file: string, times: number[]) => recPage.evaluate(`(async () => {
+    const play = async (file: string, times: PlaybackPoint[]) => recPage.evaluate(`(async () => {
       const element = document.createElement("video");
       element.muted = true;
       await new Promise((resolve, reject) => {
@@ -1909,26 +1966,43 @@ async function main(): Promise<void> {
       canvas.height = element.videoHeight;
       const context2d = canvas.getContext("2d");
       const pixels = [];
-      for (const time of ${JSON.stringify(times)}) {
+      for (const point of ${JSON.stringify(times)}) {
+        const exact = typeof point !== "number" ? point : null;
         // Seek near zero to decode the initial frame before drawing it.
-        const target = time < 0 ? element.duration + time : time === 0 ? 0.05 : time;
+        const target = typeof point === "number" ? (point < 0 ? element.duration + point : point === 0 ? 0.05 : point) : point.at;
+        if (exact && !(exact.from <= target && target < exact.until && target < element.duration)) {
+          throw new Error("The accepted transition was not inside the recording.");
+        }
         if (Math.abs(element.currentTime - target) > 0.001) {
           await new Promise((resolve) => { element.onseeked = resolve; element.currentTime = target; });
+        }
+        if (exact && !(exact.from <= element.currentTime && element.currentTime < exact.until)) {
+          throw new Error("Chrome did not seek into the accepted transition frame.");
         }
         context2d.drawImage(element, 0, 0);
         pixels.push([...context2d.getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data].slice(0, 3));
       }
       return { duration: element.duration, width: element.videoWidth, height: element.videoHeight, pixels };
     })()`) as Promise<{ duration: number; width: number; height: number; pixels: number[][] }>;
-    const green = (pixel: number[] | undefined) => !!pixel && pixel[1]! > 110 && pixel[0]! < 80 && pixel[2]! < 80;
-    const white = (pixel: number[] | undefined) => !!pixel && pixel.every((value) => value > 220);
-    // Both consumers must contain the captured transition at their own time origin.
+    // Both consumers must show the observed exact accepted frame at their own
+    // origin. Seek inside its presentation interval, not at a wall-clock guess.
     const paintClick = clicks.find((action) => action.target?.ref === paintRef);
     const clearClick = clicks.find((action) => action.target?.ref === clearRef);
-    const videoPainted = (paintedAt - videoStartedAt + 100) / 1000;
-    const tracePainted = (paintedAt - Date.parse(traceJson.startedAt) + 100) / 1000;
+    const playbackTime = (frame: AcceptedFrame, startedAt: number, stoppedAt: number) => {
+      const timeline = personalVideoTimeline(stagedFrames(), startedAt, stoppedAt);
+      const index = timeline.findIndex((sample) => sample.offset === frame.offset);
+      const sample = timeline[index];
+      const following = timeline[index + 1];
+      if (!sample || !following) throw new Error("The accepted transition had no playback interval.");
+      return { at: (sample.atMs + (following.atMs - sample.atMs) / 2) / 1000,
+        from: sample.atMs / 1000, until: following.atMs / 1000 };
+    };
+    const videoPainted = playbackTime(paintedFrame, videoStartedAt, Date.parse(video.createdAt));
+    const traceStartedAt = Date.parse(traceJson.startedAt);
+    const traceStoppedAt = traceStartedAt + traceJson.durationMs;
+    const tracePainted = playbackTime(paintedFrame, traceStartedAt, traceStoppedAt);
+    const traceCleared = playbackTime(clearedFrame, traceStartedAt, traceStoppedAt);
     const videoPlay = await play(video.path, [0, videoPainted, -0.05]);
-    const traceCleared = (clearedAt - Date.parse(traceJson.startedAt) + 100) / 1000;
     const tracePlay = await play(trace.files.find((file) => file.path.endsWith("trace.webm"))!.path, [0, tracePainted, traceCleared, -0.05]);
     report("recording", { videoStarted, video, midway: { traceActive: midway.traceActive, videoActive: midway.videoActive },
       videoPlay, tracePlay, traceFiles: trace.files.map((file) => path.basename(file.path)), clicks });

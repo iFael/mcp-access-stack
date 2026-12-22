@@ -1,11 +1,13 @@
-const bMode = "--browser-only-inherited";
-if (process.argv.slice(2).includes(bMode)) {
+const inheritedB = "--browser-only-inherited";
+const supervisedB = "--browser-only-supervised";
+const args = process.argv.slice(2);
+if (args.includes(inheritedB) || args.includes(supervisedB)) {
   // A malformed B start must not enter the default Worker.
   if (process.argv.length !== 3 || process.platform !== "linux" || process.connected !== true || !process.send) {
     throw new Error("Dedicated Linux Worker IPC is required");
   }
   const { startBrowserOnlyInheritedWorker } = await import("./browser-only-inherited-server.js");
-  await startBrowserOnlyInheritedWorker();
+  await startBrowserOnlyInheritedWorker(undefined, args[0] === supervisedB);
 } else {
   await startDefaultWorker();
 }

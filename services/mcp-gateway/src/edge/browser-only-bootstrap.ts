@@ -19,8 +19,24 @@ type BrowserOnlyBootstrapTransport = Readonly<{
   attach(request: AttachPresentation): Promise<"attached" | "denied" | "unconfirmed">;
 }>;
 
+/** Local receipt of the challenge used for the accepted upgrade. It is not
+ * a new site/session grant or a continuing Edge health signal. */
+export type BrowserOnlyAttachmentReceipt = Readonly<{
+  ownerUserId: string;
+  registrationId: string;
+  runtimeId: string;
+  audience: string;
+  slotRevision: number;
+  keyVersion: 1;
+  keyFingerprint: string;
+  attemptId: string;
+  browserEpoch: string;
+  connectionGeneration: number;
+  leaseCeilingAtMs: number;
+}>;
+
 type BootstrapResult =
-  | { kind: "attached" }
+  | { kind: "attached"; receipt: BrowserOnlyAttachmentReceipt }
   | { kind: "denied" }
   | { kind: "unconfirmed"; phase: "request" | "attach" };
 
@@ -72,9 +88,16 @@ export async function connectBrowserOnlyVm2Once(
     if (issued.kind === "denied") return { kind: "denied" };
     if (issued.kind !== "issued") return { kind: "unconfirmed", phase };
 
-    const plan = prepareBrowserOnlyInitialProof(issued.challenge, enrolled, clock());
+    if (!issued.challenge || typeof issued.challenge !== "object" || Array.isArray(issued.challenge)) return { kind: "denied" };
+    const descriptors = Object.getOwnPropertyDescriptors(issued.challenge);
+    if (Reflect.ownKeys(descriptors).some(name => typeof name !== "string" ||
+        !Object.hasOwn(descriptors[name] ?? {}, "value") || !descriptors[name]?.enumerable)) return { kind: "denied" };
+    // The proof and receipt use the same immutable data, not two reads of a
+    // challenge object supplied by an asynchronous transport.
+    const snapshot: unknown = Object.freeze(Object.create(null, descriptors));
+    const plan = prepareBrowserOnlyInitialProof(snapshot, enrolled, clock());
     if (!plan) return { kind: "denied" };
-    const proof = await signBrowserOnlyInitialProof(issued.challenge, enrolled, key, clock);
+    const proof = await signBrowserOnlyInitialProof(snapshot, enrolled, key, clock);
     if (!proof) return { kind: "denied" };
     endpoint.protocol = "wss:";
     const presentation = Object.freeze({
@@ -86,7 +109,13 @@ export async function connectBrowserOnlyVm2Once(
     const attached = await transport.attach(presentation);
     if (attached === "denied") return { kind: "denied" };
     if (attached !== "attached" || !(clock() < plan.expiresAtMs)) return { kind: "unconfirmed", phase };
-    return { kind: "attached" };
+    const { jti, browserEpoch, connectionGeneration } = plan.payload;
+    return { kind: "attached", receipt: Object.freeze({
+      ownerUserId: enrolled.ownerUserId, registrationId: enrolled.registrationId, runtimeId: enrolled.runtimeId,
+      audience: enrolled.audience, slotRevision: enrolled.slotRevision, keyVersion: enrolled.keyVersion,
+      keyFingerprint: enrolled.keyFingerprint, attemptId: jti, browserEpoch, connectionGeneration,
+      leaseCeilingAtMs: plan.expiresAtMs,
+    }) };
   } catch {
     // Safely report ambiguity only after an adapter call could have had an effect.
     return phase ? { kind: "unconfirmed", phase } : { kind: "denied" };

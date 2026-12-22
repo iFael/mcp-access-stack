@@ -104,7 +104,12 @@ describe("VM2 bootstrap exchange using genuine JOSE and fake transport", () => {
         return "attached";
       },
     }, () => now);
-    expect(result).toEqual({ kind: "attached" });
+    expect(result).toEqual({ kind: "attached", receipt: {
+      ownerUserId: binding.ownerUserId, registrationId: binding.registrationId, runtimeId: binding.runtimeId,
+      audience: binding.audience, slotRevision: binding.slotRevision, keyVersion: binding.keyVersion,
+      keyFingerprint: f.binding.keyFingerprint, attemptId, browserEpoch, connectionGeneration: 2,
+      leaseCeilingAtMs: Math.floor(challenge.expiresAtMs / 1000) * 1000,
+    } });
     expect(calls).toEqual(["request", "attach"]);
   });
 

@@ -4,6 +4,10 @@ import { once } from "node:events";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
+  observeBrowserOnlyNativeGroup, readInstalledBrowserOnlyNativeGroupArtifact, type LocalNativeGroup,
+} from "./browser-only-native-group.js";
+import { compileBrowserOnlyNativeAllows } from "../../services/vm2-native-site-policy.js";
+import {
   chromium,
   type BrowserContext,
   type CDPSession,
@@ -18,6 +22,8 @@ import {
   type Route,
   type WebSocketRoute,
 } from "playwright";
+import { duringVm2SnapStartup, isLiveVm2SnapChromiumQualification, isVm2SnapChromiumProvider,
+  VM2_SNAP_CHROMIUM_LAUNCHER, type Vm2SnapChromiumProvider, type Vm2SnapChromiumQualification } from "./vm2-snap-chromium-provider.js";
 import {
   abortSignalError,
   AppError,
@@ -253,8 +259,26 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
   private screencast: ActiveScreencast | undefined;
   private readonly liveScreencasts = new Map<string, LiveScreencast>();
   private incrementalSnapshots = false;
+  private readonly vm2SnapCancelled = new AbortController();
+  private vm2SnapLaunchRequested = false;
+  private vm2SnapCleanup: Promise<void> | undefined;
+  private vm2SnapQualification: Vm2SnapChromiumQualification | undefined;
+  private vm2NativeGroup: LocalNativeGroup | undefined;
+  private vm2NativePage: { page: Page; isCurrent: () => boolean } | undefined;
 
-  constructor(private readonly config: BrowserWorkerConfig, private readonly mode: "default" | "browser-only" = "default") {
+  constructor(
+    private readonly config: BrowserWorkerConfig,
+    private readonly mode: "default" | "browser-only" = "default",
+    private readonly vm2SnapChromium?: Vm2SnapChromiumProvider,
+    private readonly vm2NativeReleaseRoot?: string,
+  ) {
+    if (vm2SnapChromium !== undefined && (mode !== "browser-only" || !isVm2SnapChromiumProvider(vm2SnapChromium))) {
+      throw new Error("VM2 Chromium Snap provider requires the dedicated browser-only driver");
+    }
+    if (vm2NativeReleaseRoot !== undefined && (!vm2SnapChromium || !path.isAbsolute(vm2NativeReleaseRoot) ||
+        path.normalize(vm2NativeReleaseRoot) !== vm2NativeReleaseRoot)) {
+      throw new Error("Invalid dedicated VM2 release root");
+    }
     const policies = config.privateSitePolicies ?? [];
     this.privateOrigins = new Set(
       policies.flatMap((policy) => policy.allowedOrigins.map(normalizeOrigin)),
@@ -266,6 +290,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
     this.networkGuard = new BrowserNetworkGuardProxy({
       privateOrigins: [...this.privateOrigins],
       deniedOrigins: [...this.deniedOrigins],
+      ...(vm2SnapChromium ? { denyUnknownHosts: true } : {}),
     });
     this.artifacts = new DirectArtifactStore(
       path.join(config.privateDirectory, "direct", "artifacts"),
@@ -275,6 +300,66 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
 
   isConnected(): boolean {
     return this.context !== undefined;
+  }
+
+  /** Read-only bridge for the dedicated composition, never a public operation.
+   * Default Chromium and an IPC-ready child cannot return this proof. */
+  readVm2SnapQualification(): Vm2SnapChromiumQualification | null {
+    const qualification = this.vm2SnapQualification;
+    return this.context && isLiveVm2SnapChromiumQualification(qualification) ? qualification : null;
+  }
+
+  /** Dedicated process-local composition; Page handles never arrive from a caller. */
+  readVm2NativeSiteContext() {
+    const group = this.vm2NativeGroup;
+    const context = this.context;
+    const qualification = this.readVm2SnapQualification();
+    return group?.authorizeNetwork && !group.ended.aborted && context && qualification
+      ? Object.freeze({ group, context, qualification }) : null;
+  }
+
+  startVm2NativePageNetwork(page: Page, policy: AuthorizedSitePolicy, leaseExpiresAtMs: number,
+    isCurrent: () => boolean): (() => void) | null {
+    const composed = this.readVm2NativeSiteContext();
+    const [origin] = policy.allowedOrigins;
+    if (!composed || this.vm2NativePage || page.context() !== composed.context ||
+        !composed.group.member(page) || !composed.group.networkCurrent?.(page) ||
+        page.url() !== composed.group.bindUrl ||
+        !Number.isSafeInteger(leaseExpiresAtMs) || leaseExpiresAtMs <= Date.now() ||
+        policy.allowedOrigins.length !== 1 || !origin || !isCurrent()) return null;
+    const live = () => Date.now() < leaseExpiresAtMs && isCurrent() &&
+      this.readVm2NativeSiteContext()?.qualification === composed.qualification &&
+      !!composed.group.networkCurrent?.(page) && !page.isClosed();
+    const state = { page, isCurrent: live };
+    const expires = new Date(leaseExpiresAtMs).toISOString();
+    this.networkGuard.enableOrigin(origin, expires);
+    if (!this.networkGuard.isOriginEnabled(origin)) return null;
+    this.vm2NativePage = state;
+    this.current = page;
+    this.pageAllowedOrigins.set(page, allowedOriginMap([origin], expires));
+    this.pageRequestPolicies.set(page, policy);
+    return () => {
+      if (this.vm2NativePage !== state) return;
+      this.vm2NativePage = undefined;
+      this.networkGuard.disableOrigin(origin);
+      this.pageAllowedOrigins.delete(page);
+      this.pageRequestPolicies.delete(page);
+    };
+  }
+
+  async readVm2NativeOpenedPage(page: Page): Promise<BrowserDriverTab | null> {
+    const scope = this.vm2NativePage;
+    const group = this.vm2NativeGroup;
+    const stillSelected = () => scope?.page === page && this.vm2NativePage === scope &&
+      scope.isCurrent() && this.current === page && group === this.vm2NativeGroup &&
+      !!group?.member(page);
+    if (!stillSelected()) return null;
+    const url = safePageUrl(page);
+    const title = await safePageTitle(page);
+    const index = this.livePages().indexOf(page);
+    if (index < 0 || !stillSelected() || safePageUrl(page) !== url) return null;
+    return { id: this.pageId(page), index, current: true, title, url,
+      crashed: this.crashedPages.has(page) };
   }
 
   hasUsablePage(): boolean {
@@ -461,6 +546,13 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
 
   async close(): Promise<void> {
     const context = this.context;
+    let snapCleanup: Promise<void> | undefined;
+    if (this.vm2SnapChromium) {
+      this.vm2SnapCancelled.abort(new Error("VM2 Chromium Snap startup was closed"));
+      snapCleanup = context || !this.connectPromise
+        ? this.stopVm2SnapContext(context)
+        : this.connectPromise.catch(() => undefined);
+    }
     await Promise.all(
       [...this.liveScreencasts.keys()].map((id) => this.stopLiveScreencast(id)),
     );
@@ -472,6 +564,7 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
     this.traceActive = false;
     this.incrementalSnapshots = false;
     this.pagesById.clear();
+    if (snapCleanup) { await snapCleanup; return; }
     if (context) await context.close().catch(() => undefined);
     await this.networkGuard.stop().catch(() => undefined);
   }
@@ -1653,28 +1746,99 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
   private async connectInternal(): Promise<void> {
     const profileDirectory = this.config.userDataDirectory ??
       path.join(this.config.privateDirectory, "chrome-profile");
-    await Promise.all([
-      mkdir(profileDirectory, { recursive: true }),
-      this.artifacts.prepare(),
-    ]);
+    const snap = this.vm2SnapChromium;
+    if (!snap) {
+      // Preserve the legacy pre-launch error and storage behavior.
+      await Promise.all([
+        mkdir(profileDirectory, { recursive: true }),
+        this.artifacts.prepare(),
+      ]);
+    }
+    let snapSignal: AbortSignal | undefined;
+    let launched: BrowserContext | undefined;
+    let qualified: Vm2SnapChromiumQualification | undefined;
+    let nativeGroup: LocalNativeGroup | undefined;
+    let nativeArtifact: Awaited<ReturnType<typeof readInstalledBrowserOnlyNativeGroupArtifact>> | undefined;
+    const extensionDirectory = this.vm2NativeReleaseRoot
+      ? path.join(this.vm2NativeReleaseRoot, "deploy/linux/browser-only-native-group") : undefined;
+    const startup = <T>(step: () => Promise<T>) =>
+      snapSignal ? duringVm2SnapStartup(snapSignal, step) : step();
     try {
+      if (snap) {
+        const signal = snapSignal = snap.beginStartup(this.vm2SnapCancelled.signal, this.config.connectTimeoutMs);
+        await startup(async () => {
+          await snap.verifyInstalled(this.config.privateDirectory, profileDirectory, signal);
+          if (extensionDirectory) {
+            nativeArtifact = await readInstalledBrowserOnlyNativeGroupArtifact(extensionDirectory, extensionDirectory);
+            if (!nativeArtifact) throw new Error("Pinned VM2 native observer unavailable");
+          }
+          signal.throwIfAborted();
+          await this.artifacts.prepare();
+        });
+      }
       this.networkGuard.beginQuarantine();
-      const proxyUrl = await this.networkGuard.start();
-      const proxyCredentials = this.networkGuard.credentials();
-      const context = await chromium.launchPersistentContext(profileDirectory, {
-        headless: this.config.headless ?? false,
-        proxy: {
-          server: proxyUrl.origin,
-          username: proxyCredentials.username,
-          password: proxyCredentials.password,
-        },
-        serviceWorkers: "block",
-        ...(this.mode === "browser-only" ? { channel: "chromium" as const, chromiumSandbox: true }
-          : this.config.browserChannel === "chrome" ? { channel: "chrome" as const } : {}),
+      const proxyUrl = await startup(async () => {
+        const url = await this.networkGuard.start();
+        if (snapSignal?.aborted) {
+          // If listen completed after cancellation, stop that late listener.
+          void this.networkGuard.stop().catch(() => undefined);
+          snapSignal.throwIfAborted();
+        }
+        return url;
       });
+      const proxyCredentials = this.networkGuard.credentials();
+      const context = await startup(async () => {
+        if (snap) this.vm2SnapLaunchRequested = true;
+        const candidate = await chromium.launchPersistentContext(profileDirectory, {
+          headless: this.config.headless ?? false,
+          proxy: {
+            server: proxyUrl.origin,
+            username: proxyCredentials.username,
+            password: proxyCredentials.password,
+            // Chromium's subtractive rule removes its implicit direct routes
+            // for loopback/link-local. Keep the dedicated browser on this proxy.
+            ...(snap ? { bypass: "<-loopback>" } : {}),
+          },
+          serviceWorkers: "block",
+          ...(snap ? {
+            executablePath: VM2_SNAP_CHROMIUM_LAUNCHER,
+            chromiumSandbox: true,
+            timeout: this.config.connectTimeoutMs,
+            ...(nativeArtifact && extensionDirectory ? {
+              args: [`--disable-extensions-except=${extensionDirectory}`, `--load-extension=${extensionDirectory}`],
+            } : {}),
+          } : this.mode === "browser-only" ? { channel: "chromium" as const, chromiumSandbox: true }
+            : this.config.browserChannel === "chrome" ? { channel: "chrome" as const } : {}),
+        });
+        if (snapSignal?.aborted) {
+          // The supervisor has already been asked to reap this attempt.
+          void candidate.close().catch(() => undefined);
+          snapSignal.throwIfAborted();
+        }
+        launched = candidate;
+        return candidate;
+      });
+      if (snap && snapSignal) {
+        const signal = snapSignal;
+        qualified = await startup(() => snap.qualifyLaunched(context, this.config.privateDirectory, profileDirectory, signal));
+        if (nativeArtifact) {
+          const id = nativeArtifact.expectedExtensionOrigin;
+          const lifetime = AbortSignal.any([this.vm2SnapCancelled.signal, qualified.ended]);
+          nativeGroup = (await startup(() => observeBrowserOnlyNativeGroup(
+            context, id, lifetime, compileBrowserOnlyNativeAllows,
+          ))) ?? undefined;
+          if (!nativeGroup?.authorizeNetwork || nativeGroup.ended.aborted) {
+            throw new Error("Dedicated Chromium did not prove its native request guard");
+          }
+          nativeGroup.ended.addEventListener("abort", () => {
+            this.networkGuard.beginQuarantine();
+          }, { once: true });
+        }
+      }
       context.setDefaultTimeout(this.config.actionTimeoutMs);
       context.setDefaultNavigationTimeout(this.config.navigationTimeoutMs);
-      await context.route("**/*", (route) => this.guardRoute(route));
+      await startup(() => context.route("**/*", (route) => this.guardRoute(route)));
+      snapSignal?.throwIfAborted();
       this.context = context;
       for (const page of context.pages()) this.attachPage(page);
       context.on("page", (page) => this.attachPage(page));
@@ -1689,17 +1853,54 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
       });
       this.current = context.pages().find((page) => !page.isClosed());
       if (!this.current) {
-        this.current = await context.newPage();
-        this.attachPage(this.current);
+        const page = await startup(() => context.newPage());
+        snapSignal?.throwIfAborted();
+        this.current = page;
+        this.attachPage(page);
       }
-      this.networkGuard.endQuarantine();
-      await this.current.bringToFront();
-      this.incrementalSnapshots = await this.probeIncrementalSnapshot(this.current);
+      if (!snap) this.networkGuard.endQuarantine();
+      const current = this.current;
+      await startup(() => current.bringToFront());
+      const incrementalSnapshots = await startup(() => this.probeIncrementalSnapshot(current));
+      snapSignal?.throwIfAborted();
+      this.incrementalSnapshots = incrementalSnapshots;
+      if (snap) {
+        if (this.context !== context || !isLiveVm2SnapChromiumQualification(qualified)) {
+          throw new Error("VM2 Chromium qualification ended during startup");
+        }
+        if (nativeArtifact && (!nativeGroup || nativeGroup.ended.aborted)) {
+          throw new Error("VM2 Chromium native request guard ended during startup");
+        }
+        this.vm2SnapQualification = qualified;
+        this.vm2NativeGroup = nativeGroup;
+        if (nativeGroup) this.networkGuard.endQuarantine();
+      }
     } catch (error) {
+      this.vm2SnapQualification = undefined;
+      this.vm2NativeGroup = undefined;
+      this.vm2NativePage = undefined;
       this.context = undefined;
-      await this.networkGuard.stop().catch(() => undefined);
+      if (snapSignal) {
+        this.vm2SnapCancelled.abort();
+        this.current = undefined;
+        this.pagesById.clear();
+        await this.stopVm2SnapContext(launched);
+      } else if (!snap) await this.networkGuard.stop().catch(() => undefined);
       throw normalizeBrowserDriverError(this.kind, "connect", error);
     }
+  }
+
+  private stopVm2SnapContext(context?: BrowserContext): Promise<void> {
+    if (this.vm2SnapCleanup) return this.vm2SnapCleanup;
+    // Never put the proxy behind Playwright close or a supervisor reply.
+    // A bounded local cleanup does not acknowledge that the process exited.
+    const stopProxy = this.networkGuard.stop();
+    if (this.vm2SnapLaunchRequested) this.vm2SnapChromium?.requestReap();
+    const closed = Promise.resolve().then(() => context?.close());
+    this.vm2SnapCleanup = duringVm2SnapStartup(AbortSignal.timeout(2_000), async () => {
+      await Promise.allSettled([stopProxy, closed]);
+    }).catch(() => undefined);
+    return this.vm2SnapCleanup;
   }
 
   private async probePageStability(
@@ -1982,6 +2183,13 @@ export class DirectPlaywrightDriver implements BrowserAdvancedDriver {
       page = request.frame().page();
     } catch {
       page = undefined;
+    }
+    if (this.vm2NativeReleaseRoot !== undefined && /^https?:/iu.test(request.url())) {
+      const authorized = this.vm2NativePage;
+      if (!authorized || page !== authorized.page || !authorized.isCurrent()) {
+        await route.abort("blockedbyclient");
+        return;
+      }
     }
     const requestPolicy = page ? this.pageRequestPolicies.get(page) : undefined;
     if (requestPolicy) {

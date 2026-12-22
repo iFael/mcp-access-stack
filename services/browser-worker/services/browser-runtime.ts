@@ -1,6 +1,7 @@
 import { mkdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { isLiveVm2SnapChromiumQualification, type Vm2SnapChromiumQualification } from "../drivers/direct/vm2-snap-chromium-provider.js";
 import {
   abortSignalError,
   AppError,
@@ -278,7 +279,11 @@ export interface BrowserRuntimeDependencies {
   // Internal VM2 composition only. No config/env/HTTP-input mapping.
   browserOnlyPassiveTabs?: BrowserOnlyPassiveTabBinding;
   browserOnlyNativeGroup?: BrowserOnlyNativeGroup;
+  // Only a branded witness from this exact, already-started Direct driver.
+  browserOnlyQualification?: Vm2SnapChromiumQualification;
 }
+
+const allocatedBrowserOnlyLaunches = new WeakSet<Vm2SnapChromiumQualification>();
 
 export class BrowserRuntime implements BrowserExecutor {
   private state: "disconnected" | "connecting" | "connected" = "disconnected";
@@ -313,6 +318,7 @@ export class BrowserRuntime implements BrowserExecutor {
   #browserOnlyReadSelection: (() => BrowserOnlyLocalSelection | null) | undefined;
   #browserOnlySelectionRevision = 0;
   #browserOnlyOpening = false;
+  #browserOnlyQualification: Vm2SnapChromiumQualification | undefined;
   #browserOnlyOpenedTab: string | undefined;
   #browserOnlyFrameGrant: { retired: AbortController; busy: boolean } | undefined;
   readonly #browserOnlyFrameClaims = new Map<string, number>();
@@ -462,13 +468,22 @@ export class BrowserRuntime implements BrowserExecutor {
     driverFactory?: BrowserDriverFactory,
     dependencies: BrowserRuntimeDependencies = {},
   ): Promise<BrowserRuntime> {
-    const passiveTabs = copyBrowserOnlyPassiveTabBinding(dependencies.browserOnlyPassiveTabs);
+    let passiveTabs = copyBrowserOnlyPassiveTabBinding(dependencies.browserOnlyPassiveTabs);
     const nativeGroup = dependencies.browserOnlyNativeGroup;
+    const qualification = dependencies.browserOnlyQualification;
+    const supervised = qualification !== undefined;
+    if (supervised && (dependencies.browserOnlyPassiveTabs !== undefined ||
+        !isLiveVm2SnapChromiumQualification(qualification) || qualification.slotId !== "auxiliary" ||
+        !nativeGroup || nativeGroup.ended.aborted || nativeGroup.viewTabId !== undefined ||
+        config.host !== "127.0.0.1" || config.headless !== true || config.mode !== "interactive" ||
+        config.profileMode !== "persistent" || config.credentialsPath || config.credentialBrokerPath)) {
+      throw new Error("Qualified dedicated browser scope unavailable");
+    }
     const group = nativeGroup && Object.freeze({ ended: nativeGroup.ended, member: nativeGroup.member.bind(nativeGroup),
       ...(nativeGroup.viewTabId === undefined ? {} : { viewTabId: nativeGroup.viewTabId }) });
     const sessionRegistry = new BrowserSessionRegistry(config.runtimeDirectory);
     const [persisted, navigationCache] = await Promise.all([
-      sessionRegistry.load(),
+      supervised ? Promise.resolve({ sessions: [], tabs: [], tasks: [], bindings: [] }) : sessionRegistry.load(),
       NavigationCache.load(config.runtimeDirectory, {
         maxEntries: config.navigationCacheMaxEntries ?? 100,
         retentionMs: config.navigationCacheRetentionMs ?? 30 * 24 * 60 * 60 * 1000,
@@ -500,6 +515,24 @@ export class BrowserRuntime implements BrowserExecutor {
       decision,
       config,
     );
+    let initialTasks = persisted.tasks;
+    if (qualification) {
+      if (!isDirectPlaywrightDriver(driver) || driver.readVm2SnapQualification() !== qualification ||
+          !nativeGroup || nativeGroup.ended.aborted || !qualification.isCurrent() ||
+          allocatedBrowserOnlyLaunches.has(qualification)) {
+        throw new Error("Qualified browser changed before task allocation");
+      }
+      // Retire the allocation capability even if subsequent registry setup
+      // fails. A new attempt must prove a new local Chromium process.
+      allocatedBrowserOnlyLaunches.add(qualification);
+      const tasks = new BrowserTaskRegistry([], config.taskIdleTtlMs ?? 10 * 60 * 1000);
+      const task = tasks.create({ ownerScope: qualification.ownerScope, signal: qualification.ended });
+      passiveTabs = copyBrowserOnlyPassiveTabBinding({
+        ownerScope: qualification.ownerScope, sessionId: session.sessionId, taskId: task.taskId,
+      });
+      if (!passiveTabs) throw new Error("Invalid local task binding");
+      initialTasks = tasks.snapshot();
+    }
     const activeTabs = persisted.tabs
       .filter(
         (tab) => tab.sessionId === session.sessionId && tab.driver === driver.kind,
@@ -525,7 +558,7 @@ export class BrowserRuntime implements BrowserExecutor {
       session,
       persisted.sessions,
       persisted.tabs,
-      persisted.tasks,
+      initialTasks,
       credentialBroker,
       passiveTabs,
       group,
@@ -533,7 +566,33 @@ export class BrowserRuntime implements BrowserExecutor {
     for (const binding of persisted.bindings) {
       runtime.bindings.set(binding.tabId, binding);
     }
+    if (qualification && passiveTabs) {
+      try {
+        runtime.#browserOnlyQualification = qualification;
+        // The Direct driver already holds the exact qualified Context. Reuse
+        // normal connection bookkeeping with auto-adoption disabled.
+        await runtime.ensureConnection(passiveTabs.taskId);
+        if (!runtime.readBrowserOnlyPreparedScope()) throw new Error("Local task binding retired at startup");
+      } catch (error) {
+        await runtime.shutdown();
+        throw error;
+      }
+    }
     return runtime;
+  }
+
+  /** Same runtime, exact already-registered disposable task. This is private
+   * child bootstrap metadata, not admission to any site or image. */
+  readBrowserOnlyPreparedScope(): BrowserOnlyPassiveTabBinding | null {
+    const proof = this.#browserOnlyQualification;
+    const scope = this.browserOnlyPassiveTabs;
+    if (!isLiveVm2SnapChromiumQualification(proof) || !scope || this.shutdownRequested ||
+        !isDirectPlaywrightDriver(this.driver) || this.driver.readVm2SnapQualification() !== proof ||
+        this.browserOnlyNativeGroup?.ended.aborted !== false || this.session.sessionId !== scope.sessionId ||
+        scope.ownerScope !== proof.ownerScope) return null;
+    const exists = this.taskRegistry.accessibleTasks({ ownerScope: scope.ownerScope, signal: proof.ended })
+      .some(task => task.taskId === scope.taskId && task.state === "active" && Date.parse(task.expiresAt) > Date.now());
+    return exists && proof.isCurrent() ? scope : null;
   }
 
   isReady(): boolean {
@@ -698,13 +757,15 @@ export class BrowserRuntime implements BrowserExecutor {
    * owner, persistent browser session or task. The read still revalidates it. */
   createBrowserOnlyPassiveTabReader(
     expected: BrowserOnlyPassiveTabBinding,
+    requiredNativeGroupLifetime?: AbortSignal,
   ): ((signal: AbortSignal) => readonly string[] | null) | null {
     const binding = this.browserOnlyPassiveTabs;
     const canonical = copyBrowserOnlyPassiveTabBinding(expected);
     if (!binding || !canonical || this.shutdownRequested || this.session.sessionId !== binding.sessionId ||
         this.session.mode !== "interactive" || this.config.profileMode !== "persistent" ||
         canonical.ownerScope !== binding.ownerScope || canonical.sessionId !== binding.sessionId ||
-        canonical.taskId !== binding.taskId) return null;
+        canonical.taskId !== binding.taskId || (requiredNativeGroupLifetime !== undefined &&
+          (this.browserOnlyNativeGroup?.ended !== requiredNativeGroupLifetime || requiredNativeGroupLifetime.aborted))) return null;
     return signal => this.readPassiveBrowserOnlyTabRefs({ ownerScope: binding.ownerScope, signal });
   }
 
@@ -736,43 +797,88 @@ export class BrowserRuntime implements BrowserExecutor {
     };
     if (!live()) return null;
     let policy: AuthorizedSitePolicy;
+    let approvedOrigin: string | undefined;
     try {
       policy = this.sitePolicies.require(claim.siteId);
-      if (policy.loginStrategy !== "none" || !policy.requestPolicy ||
-          new URL(policy.entryUrl).protocol !== "https:" ||
+      const entry = new URL(policy.entryUrl);
+      if (policy.loginStrategy !== "none" || !policy.requestPolicy || entry.protocol !== "https:" ||
           this.sitePolicies.classify(policy.entryUrl).policy !== policy) return null;
+      if (claim.originSha256 !== undefined) {
+        // Runtime accepts a deployment-selected site only when its local
+        // network authority matches the exact origin reviewed by the owner.
+        // Never derive the navigation target from the witness.
+        if (policy.allowedOrigins.length !== 1 || policy.allowedOrigins[0] !== entry.origin ||
+            createHash("sha256").update(entry.origin, "utf8").digest("hex") !== claim.originSha256) return null;
+        approvedOrigin = entry.origin;
+      }
     } catch { return null; }
 
+    const stillAuthorized = () => {
+      try {
+        return live() && this.sitePolicies.classify(policy.entryUrl).policy === policy &&
+          (approvedOrigin === undefined ||
+           (policy.allowedOrigins.length === 1 && policy.allowedOrigins[0] === approvedOrigin &&
+             new URL(policy.entryUrl).origin === approvedOrigin));
+      } catch { return false; }
+    };
     this.#browserOnlyOpening = true;
     try {
       return await this.withTaskLease(scope.taskId, context, async () => {
-        if (!live()) return null;
-        const created = await open(policy, lifetime, live);
+        if (!stillAuthorized()) return null;
+        const created = await open(policy, lifetime, stillAuthorized);
         if (!created) return null;
         const remote = created.remote;
+        const reservedRemoteId = remote.id ? remoteTabIdFor("direct", remote) : undefined;
         let tabId: string | undefined;
         let cleanup: Promise<void> | undefined;
         let newPage = false;
         const retire = () => cleanup ??= (async () => {
-          if (tabId && this.#browserOnlyOpenedTab === tabId) this.#browserOnlyOpenedTab = undefined;
-          if (tabId) {
-            this.tabsRegistry.remove(tabId);
-            this.bindings.delete(tabId);
-            this.unifiedTabs.delete(tabId);
-            this.taskRegistry.detachTab(tabId);
-            this.interactionContext.discardReferences(tabId);
+          try {
+            if (tabId && this.#browserOnlyOpenedTab === tabId) this.#browserOnlyOpenedTab = undefined;
+            if (tabId) {
+              const registered = this.tabsRegistry.assertMcpOwned(tabId);
+              const ownerTask = this.taskRegistry.snapshot().find(task => task.taskId === scope.taskId);
+              const attachedTask = this.taskRegistry.taskIdForTab(tabId);
+              const bound = this.bindings.get(tabId);
+              if (!newPage || !reservedRemoteId || registered.lifecycle !== "task-scoped" ||
+                  !registered.protected || !registered.sticky || registered.taskId !== scope.taskId ||
+                  registered.purpose !== claim.siteId || ownerTask?.ownerScopeHash !== hashOwnerScope(scope.ownerScope) ||
+                  (attachedTask !== undefined && attachedTask !== scope.taskId) ||
+                  (promoted && (!bound || attachedTask !== scope.taskId || !ownerTask?.tabIds.includes(tabId))) ||
+                  (bound && (bound.tabId !== tabId || bound.driver !== "direct" ||
+                    bound.remoteTabId !== reservedRemoteId || bound.sessionId !== scope.sessionId))) {
+                throw new AppError("TAB_NOT_OWNED", "The dedicated site tab no longer matches its reservation.");
+              }
+              // This is internal revocation of this operation's own protected
+              // tab, not the public close path (which must refuse it).
+              this.tabsRegistry.discard(tabId);
+              this.bindings.delete(tabId);
+              this.unifiedTabs.delete(tabId);
+              this.taskRegistry.detachTab(tabId);
+              this.interactionContext.discardReferences(tabId);
+            }
+          } catch (error) {
+            this.telemetry?.record({ event: "browser_only_site_retirement", status: "error",
+              reason: "LOCAL_RETIREMENT_FAILED", failureLayer: "browser_context" });
+            throw error;
+          } finally {
+            try { if (newPage) await created.close(); }
+            catch (error) {
+              this.telemetry?.record({ event: "browser_only_site_retirement", status: "error",
+                reason: "NATIVE_CLOSE_FAILED", failureLayer: "browser_context" });
+              throw error;
+            } finally { if (tabId && !this.shutdownRequested) await this.checkpoint(); }
           }
-          try { if (newPage) await created.close(); }
-          finally { if (tabId && !this.shutdownRequested) await this.checkpoint(); }
         })();
         let promoted = false;
         try {
-          if (!remote.id) return null;
-          const remoteId = remoteTabIdFor("direct", remote);
+          if (!reservedRemoteId) return null;
+          const remoteId = reservedRemoteId;
           if ([...this.bindings.values()].some(candidate => candidate.remoteTabId === remoteId)) return null;
           newPage = true;
           const membership = this.readBrowserOnlyGroupMember(remoteId);
-          if (!live() || remote.crashed || !membership || this.sitePolicies.classify(remote.url).policy !== policy ||
+          if (!stillAuthorized() || remote.crashed || !membership || this.sitePolicies.classify(remote.url).policy !== policy ||
+              (approvedOrigin !== undefined && new URL(remote.url).origin !== approvedOrigin) ||
               !driver.createBrowserOnlyJpegReader(remoteId, lifetime)?.isCurrent()) return null;
           const tab = this.tabsRegistry.registerMcp({
             taskId: scope.taskId, lifecycle: "task-scoped", purpose: claim.siteId, reusable: false,
@@ -788,7 +894,7 @@ export class BrowserRuntime implements BrowserExecutor {
           const selection = projection.current();
           if (!selection || selection.tabId !== tabId || !live()) return null;
           await this.checkpoint();
-          if (!live() || projection.current() !== selection) return null;
+          if (!stillAuthorized() || projection.current() !== selection) return null;
           selection.ended.addEventListener("abort", () => { void retire().catch(() => {}); }, { once: true });
           promoted = true;
           return Object.freeze({ result: { tab }, selection });
@@ -856,6 +962,16 @@ export class BrowserRuntime implements BrowserExecutor {
    * response to an inherited frame offer. */
   readBrowserOnlyOpenedSitePage(): BrowserOnlyLocalSelection | null {
     return this.browserOnlyNativeGroup ? this.#browserOnlyReadSelection?.() ?? null : null;
+  }
+
+  /** Private desktop lookup for the exact already opened selection. The native
+   * input port separately verifies the same owned Page and protected phase. */
+  readBrowserOnlyDesktopRemoteId(tabId: string, selectionRevision: number): string | null {
+    const current = this.readBrowserOnlyOpenedSitePage();
+    if (!current || current.tabId !== tabId || current.selectionRevision !== selectionRevision || current.ended.aborted) return null;
+    const remote = this.bindings.get(tabId);
+    return remote?.driver === "direct" && remote.sessionId === current.sessionId &&
+      this.readBrowserOnlyOpenedSitePage() === current ? remote.remoteTabId : null;
   }
 
   /** One consultative grant at a time. A retired grant keeps the capture

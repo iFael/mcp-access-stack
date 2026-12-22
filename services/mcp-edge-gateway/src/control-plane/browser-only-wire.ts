@@ -1,7 +1,9 @@
 import { EDGE_PROTOCOL_VERSION } from "../protocol.js";
 import { isBoundedBrowserOnlyJws, MAX_BROWSER_ONLY_WIRE_PROOF_CHARS } from "./browser-only-challenge-request.js";
-import { isBrowserOnlyInitialProofAttemptId } from "./browser-only-pending-enrollment.js";
-import { readBrowserOnlyInitialEnrollmentPolicy, type BrowserOnlyInitialEnrollmentPolicy, type EdgeControlPlaneEnv } from "./runtime.js";
+import { isBrowserOnlyInitialProofAttemptId, readCurrentObservedBrowserOnlyEnrollment } from "./browser-only-pending-enrollment.js";
+import type { AccountStorage } from "./account-store.js";
+import { isCurrentBrowserOnlyInitialEnrollmentPolicy, readBrowserOnlyInitialEnrollmentPolicy,
+  type BrowserOnlyInitialEnrollmentPolicy, type EdgeControlPlaneEnv } from "./runtime.js";
 
 const roleHeader = "x-mcp-connector-role";
 const attemptHeader = "x-mcp-browser-only-attempt";
@@ -48,15 +50,14 @@ export function classifyBrowserOnlyWire(request: Request, url: URL): BrowserOnly
   return { kind: "invalid" };
 }
 
-/** Private in-process integration seam. No environment variable, header or
- * client assertion can construct it. Deployment must prove independent
- * protected ingress and availability before providing a real implementation. */
+/** Private in-process integration seam. A client request cannot construct
+ * it. The production composition requires a protected deployment binding. */
 export type BrowserOnlyProtectedWireGate = (
   request: Request, stage: "worker" | "durable-object", mode: BrowserOnlyWireMode,
 ) => boolean | Promise<boolean>;
 
 /** Constructed only with an explicitly supplied digest of the canonical token
- * text. The existing Worker and DO seams do not construct a gate by default.
+ * text. Missing protected configuration never constructs a deployment gate.
  * This is a request guard only; it does not authenticate a peer or its proof. */
 export function createBrowserOnlyIngressGate(expectedDigest?: Uint8Array): BrowserOnlyProtectedWireGate {
   const expected = expectedDigest?.byteLength === 32 ? new Uint8Array(expectedDigest) : null;
@@ -72,6 +73,50 @@ export function createBrowserOnlyIngressGate(expectedDigest?: Uint8Array): Brows
       return difference === 0 && !request.signal.aborted;
     } catch { return false; }
   };
+}
+
+type DeploymentWireEnv = EdgeControlPlaneEnv & Readonly<{
+  MCP_EDGE_ENABLED?: string;
+  MCP_CONNECTOR_TOKEN?: string;
+  MCP_CONTRACT_PREPARE_TOKEN?: string;
+}>;
+type DeploymentWireEndpoint = { stage: "worker" } | { stage: "durable-object"; storage: {
+  transaction<T>(work: (tx: Pick<AccountStorage, "get">) => Promise<T>): Promise<T>;
+} };
+
+/** Pin this composition to the exact opt-in configuration. Worker ingress
+ * precedes DO resolution; only the DO checks independently persisted consent. */
+export function createDeploymentBrowserOnlyIngress(env: DeploymentWireEnv, endpoint: DeploymentWireEndpoint): Readonly<{
+  gate: BrowserOnlyProtectedWireGate;
+  readPolicy(): BrowserOnlyInitialEnrollmentPolicy | null;
+}> | null {
+  if (env.MCP_EDGE_ENABLED !== "true") return null;
+  const policy = readBrowserOnlyInitialEnrollmentPolicy(env);
+  const expected = policy?.deploymentIngress;
+  if (!policy || !expected || !isCurrentBrowserOnlyInitialEnrollmentPolicy(policy)) return null;
+  const digest = new Uint8Array(32);
+  for (let index = 0; index < digest.length; index++) {
+    digest[index] = Number.parseInt(expected.ingressSha256.slice(index * 2, index * 2 + 2), 16);
+  }
+  const checkIngress = createBrowserOnlyIngressGate(digest);
+  const readPolicy = () => env.MCP_EDGE_ENABLED === "true" && isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ? policy : null;
+  const gate: BrowserOnlyProtectedWireGate = async (request, stage, mode) => {
+    if (endpoint.stage !== stage || !readPolicy() || request.signal.aborted) return false;
+    try {
+      const token = request.headers.get(ingressHeader);
+      if (token === null || token === env.MCP_CONNECTOR_TOKEN || token === env.MCP_OWNER_TOKEN ||
+          token === env.MCP_CONTRACT_PREPARE_TOKEN || !await checkIngress(request, stage, mode) ||
+          !readPolicy() || request.signal.aborted) return false;
+      if (endpoint.stage === "durable-object") {
+        const storage = endpoint.storage;
+        const observed = await storage.transaction(tx => !request.signal.aborted && readPolicy()
+          ? readCurrentObservedBrowserOnlyEnrollment(tx, policy) : Promise.resolve(null));
+        if (!observed) return false;
+      }
+      return !!readPolicy() && !request.signal.aborted;
+    } catch { return false; }
+  };
+  return Object.freeze({ gate, readPolicy });
 }
 
 function isCanonicalIngressToken(token: string): boolean {
@@ -90,7 +135,11 @@ export async function authorizeBrowserOnlyWire(
     const policy = readBrowserOnlyInitialEnrollmentPolicy(env);
     if (!policy || policy.slot.origin !== url.origin || !await gate(request, stage, mode) || request.signal.aborted) return null;
     const current = readBrowserOnlyInitialEnrollmentPolicy(env);
-    return current && current.expiresAt === policy.expiresAt && current.slot.origin === policy.slot.origin &&
+    return current && isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) &&
+        current.deploymentIngress?.enrollmentOperationId === policy.deploymentIngress?.enrollmentOperationId &&
+        current.deploymentIngress?.keyFingerprint === policy.deploymentIngress?.keyFingerprint &&
+        current.deploymentIngress?.ingressSha256 === policy.deploymentIngress?.ingressSha256 &&
+        current.expiresAt === policy.expiresAt && current.slot.origin === policy.slot.origin &&
         current.slot.revision === policy.slot.revision && current.slot.ownerUserId === policy.slot.ownerUserId &&
         current.slot.registrationId === policy.slot.registrationId && current.slot.runtimeId === policy.slot.runtimeId
       ? current : null;
