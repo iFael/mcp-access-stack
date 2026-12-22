@@ -112,6 +112,8 @@ jobs:
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && -z "$(git status --porcelain --untracked-files=all)" ]]
           npm ci
+          npm run build --workspace @vs-code-gpt/shared
+          npm run build --workspace @mcp-access-stack/edge-protocol
           npm run build --workspace @mcp-access-stack/update-control-contract
           npm run build --workspace @vs-code-gpt/local-agent
           npm run build --workspace @vs-code-gpt/remote-mcp-gateway
