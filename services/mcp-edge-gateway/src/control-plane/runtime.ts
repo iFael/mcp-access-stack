@@ -15,6 +15,7 @@ import {
 } from "./mcp-session-router.js";
 import {
   EdgeOwnerOAuth,
+  type OwnerOAuthAuthorityMutation,
   type OwnerOAuthStorage,
 } from "./owner-oauth.js";
 import {
@@ -34,6 +35,7 @@ export interface EdgeControlPlaneEnv {
   MCP_BROWSER_ONLY_PROTECTED_INGRESS?: string;
   MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY?: string;
   MCP_BROWSER_ONLY_SITE_OPEN_ENABLED?: string;
+  MCP_BROWSER_ONLY_MCP_READ_ENABLED?: string;
   MCP_BROWSER_ONLY_DESKTOP_CONTROL_ENABLED?: string;
   MCP_OWNER_TOKEN?: string;
   MCP_OWNER_OAUTH_SCOPES?: string;
@@ -306,6 +308,13 @@ export function createEdgeControlPlaneRuntime(
   finishToolCall?: EdgeToolCallFinisher,
   browserOnlyOpen?: (owner: EdgeOwnerOAuth, ...args: Parameters<NonNullable<EdgeMcpControlPlaneOptions["browserOnlyOpen"]>>) =>
     ReturnType<NonNullable<EdgeMcpControlPlaneOptions["browserOnlyOpen"]>>,
+  browserOnlyRead?: (owner: EdgeOwnerOAuth, ...args: Parameters<NonNullable<EdgeMcpControlPlaneOptions["browserOnlyRead"]>>) =>
+    ReturnType<NonNullable<EdgeMcpControlPlaneOptions["browserOnlyRead"]>>,
+  blockLegacyBrowserTab?: EdgeMcpControlPlaneOptions["blockLegacyBrowserTab"],
+  ownerAuthorityMutation?: OwnerOAuthAuthorityMutation,
+  browserOnlyClose?: (owner: EdgeOwnerOAuth, ...args: Parameters<NonNullable<EdgeMcpControlPlaneOptions["browserOnlyClose"]>>) =>
+    ReturnType<NonNullable<EdgeMcpControlPlaneOptions["browserOnlyClose"]>>,
+  browserOnlyOpenSse?: true,
 ): EdgeControlPlaneRuntime {
   const publicBaseUrl = parsePublicBaseUrl(requireValue(env.MCP_PUBLIC_BASE_URL, "MCP_PUBLIC_BASE_URL"));
 
@@ -318,7 +327,7 @@ export function createEdgeControlPlaneRuntime(
     accessTokenTtlSeconds: parsePositiveInteger(env.MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS, "MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS"),
     refreshTokenTtlSeconds: parsePositiveInteger(env.MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS, "MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS"),
     resourceName: requireValue(env.MCP_OWNER_RESOURCE_NAME, "MCP_OWNER_RESOURCE_NAME"),
-  });
+  }, ownerAuthorityMutation);
   const authenticator: EdgeAuthenticator = owner;
   const oauth: EdgeOAuthRouteHandler = owner;
 
@@ -331,6 +340,10 @@ export function createEdgeControlPlaneRuntime(
     ...(localTools === undefined ? {} : { localTools }),
     ...(finishToolCall === undefined ? {} : { finishToolCall }),
     ...(browserOnlyOpen === undefined ? {} : { browserOnlyOpen: (...args) => browserOnlyOpen(owner, ...args) }),
+    ...(browserOnlyOpenSse === true ? { browserOnlyOpenSse: true } : {}),
+    ...(browserOnlyRead === undefined ? {} : { browserOnlyRead: (...args) => browserOnlyRead(owner, ...args) }),
+    ...(browserOnlyClose === undefined ? {} : { browserOnlyClose: (...args) => browserOnlyClose(owner, ...args) }),
+    ...(blockLegacyBrowserTab === undefined ? {} : { blockLegacyBrowserTab }),
     // The instructions point agents at get_operation_guide, so only a catalog
     // that serves that tool may carry them.
     ...(catalog.manifest.some((tool) => tool.name === "get_operation_guide")

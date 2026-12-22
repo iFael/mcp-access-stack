@@ -289,12 +289,15 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   const yaml = parsed.toJS();
   assert.deepEqual(Object.keys(yaml.on.workflow_dispatch.inputs), [
     "expected_main_sha", "expected_active_deployment_id", "expected_active_version_id",
-    "expected_contract_revision", "operation_id",
+    "expected_contract_revision", "vm2_rollout_lane", "operation_id",
   ]);
   for (const name of ["expected_active_deployment_id", "expected_active_version_id",
     "expected_contract_revision"]) {
     assert.equal(yaml.on.workflow_dispatch.inputs[name].required, false, name);
   }
+  assert.deepEqual(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch"]);
+  assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
+  assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.required, false);
   assert.equal(yaml.on.workflow_dispatch.inputs.operation_id.required, true);
   assert.equal(yaml["run-name"], "mcp-edge-stage-${{ inputs.operation_id }}");
   assert.match(workflow, /"mcp-edge-stage-" \+ env\.OPERATION_ID/u);
@@ -328,7 +331,7 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   assert.match(steps[upload].run, /--secrets-file ["']?\$RUNNER_TEMP\/edge-cas-candidate-secrets\.json/u);
   assert.match(steps[upload].run, /stage-edge-cas-candidate\.mjs secret-file/u);
   assert.match(steps[upload].run, /trap .*rm -f.*edge-cas-candidate-secrets\.json/u);
-  assert.equal(steps[upload].env.MCP_CONTRACT_PREPARE_TOKEN, "${{ secrets.MCP_CONTRACT_PREPARE_TOKEN }}");
+  assert.equal(steps[upload].env.MCP_CONTRACT_PREPARE_TOKEN, "${{ (inputs.vm2_rollout_lane == '' || inputs.vm2_rollout_lane == 'none') && secrets.MCP_CONTRACT_PREPARE_TOKEN || '' }}");
   assert.ok(steps.every((step, index) =>
     index === upload || !JSON.stringify(step).includes("secrets.MCP_CONTRACT_PREPARE_TOKEN")));
   assert.doesNotMatch(steps[upload].run, /set -x|echo.*MCP_CONTRACT_PREPARE_TOKEN|cat .*secrets/u);
@@ -440,4 +443,38 @@ test("operation tag transport refuses forbidden and malformed without including 
     {message:"EDGE_CAS_STAGE_OPERATION_INVENTORY_FORBIDDEN"});
   await assert.rejects(readCloudflareOperationVersions(args,{fetchImpl:async()=>new Response("service-data-not-for-logs")}),
     {message:"EDGE_CAS_STAGE_OPERATION_INVENTORY_INVALID_JSON"});
+});
+
+test("candidate runtime must match the exact configured request signal opt-in locally and on immutable GET", async () => {
+  const runtimePlan = { compatibilityDate: "2026-08-17", previousFlags: [], addedFlag: "enable_request_signal",
+    previousRevision: "1".repeat(64), targetRevision: "2".repeat(64) };
+  const catalog = { ...CATALOG, previousRevision: runtimePlan.previousRevision, targetRevision: runtimePlan.targetRevision,
+    plannedPlainVarAddition: undefined, plannedRequestSignalOptIn: runtimePlan };
+  const source = JSON.stringify({ contractRevision: runtimePlan.targetRevision, toolCount: catalog.targetToolCount });
+  const runtime = { compatibility_date: runtimePlan.compatibilityDate, compatibility_flags: [runtimePlan.addedFlag] };
+  assert.equal(verifyLocalCandidate({ ...config, ...runtime }, source, runtimePlan.targetRevision, catalog), runtimePlan.targetRevision);
+  const id = "9a4d7ba4-7cdf-42b8-aab6-ab700ea855f8";
+  const input = { accountId: "c".repeat(32), token: "synthetic-token-only" };
+  const read = (value) => immutableVersion(input, id, {
+    runtimePlan,
+    fetchImpl: async (url, opts) => {
+      assert.equal(opts.method, "GET");
+      assert.ok(url.endsWith("/versions/" + id));
+      return new Response(JSON.stringify({ success: true, result: { id, resources: {
+        script: { etag: "a".repeat(32) }, script_runtime: value,
+        bindings: { MCP_CONTRACT_PREPARE_TOKEN: { type: "secret_text" } },
+      } } }));
+    },
+    sleep: async () => assert.fail("runtime drift must not retry a read or an upload"),
+  });
+  assert.equal(await read(runtime), id);
+  for (const bad of [
+    undefined, { ...runtime, compatibility_flags: undefined },
+    { ...runtime, compatibility_flags: [] },
+    { ...runtime, compatibility_flags: [runtimePlan.addedFlag, "request_signal_passthrough"] },
+    { ...runtime, compatibility_flags: [runtimePlan.addedFlag, runtimePlan.addedFlag] },
+    { ...runtime, compatibility_date: "2026-08-18" },
+  ]) await assert.rejects(read(bad), /EDGE_CAS_STAGE_VERSION_RUNTIME_UNVERIFIED/u);
+  assert.throws(() => verifyLocalCandidate({ ...config, ...runtime, compatibility_flags: [] },
+    source, runtimePlan.targetRevision, catalog), /EDGE_CAS_STAGE_CONFIG_DRIFT/u);
 });

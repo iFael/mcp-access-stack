@@ -2,6 +2,7 @@ import { describe, expect, it, jest } from "@jest/globals";
 import * as protocol from "../src/protocol.js";
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
+  WorkerEntrypoint: class {},
   DurableObject: class { constructor(protected readonly ctx: unknown) {} },
 }), { virtual: true });
 import { EDGE_PROTOCOL_VERSION, resolveConnectorProtocol } from "../src/protocol.js";

@@ -14,7 +14,7 @@ function readDesktopSocketOrigin(desktop?: DesktopPageAssets): string | undefine
 }
 const desktopUi = '<p><a data-mcp-vm2-desktop-link hidden target="_blank" rel="noopener noreferrer" href="' +
   BROWSER_ONLY_DESKTOP_SETUP_PATH + '">Autorizar o controle neste PC</a>' +
-  '<button type="button" data-mcp-vm2-control hidden>Ativar ou encerrar o controle</button></p>' +
+  '<button type="button" data-mcp-vm2-control hidden>Controlar e exibir esta aba</button></p>' +
   '<p role="status" data-mcp-vm2-control-status></p>';
 function safeEmbeddedScript(script: string) {
   return script.replace(/<\/script/giu, "<\\/script");

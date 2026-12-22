@@ -195,3 +195,86 @@ export function bindBrowserOnlySiteOpenReceiver(link: Link, lifetime: AbortSigna
   if (lifetime.aborted) stop();
   return stop;
 }
+
+/** Shared scope of members; neither URL, UI focus nor a shortened lease can
+ * substitute for the already authenticated exact slot and approved site. */
+export function sameBrowserOnlyMemberLease(a: BrowserOnlyOpenCommand, b: BrowserOnlyOpenCommand): boolean {
+  return a.ownerUserId === b.ownerUserId && a.sessionId === b.sessionId && a.taskId === b.taskId &&
+    a.siteId === b.siteId && a.policyRevision === b.policyRevision && !!a.originSha256 &&
+    a.originSha256 === b.originSha256 && a.registrationId === b.registrationId && a.runtimeId === b.runtimeId &&
+    a.slotRevision === b.slotRevision && a.browserEpoch === b.browserEpoch &&
+    a.connectionGeneration === b.connectionGeneration && a.attemptId === b.attemptId &&
+    a.leaseExpiresAtMs === b.leaseExpiresAtMs;
+}
+
+/** The installed v2 child keeps each confirmed member alive separately.
+ * Uncertain open/cancel seals the original attempt, never restores permission. */
+export function bindBrowserOnlyMemberOpenReceiver(link: Link, lifetime: AbortSignal,
+  isPinnedAndPermitted: (input: BrowserOnlyOpenCommand) => boolean,
+  open: (input: BrowserOnlyOpenCommand, live: AbortSignal) => Promise<Omit<BrowserOnlyOpenAck, "operationId"> | null>,
+  failed: () => void,
+) {
+  if (lifetime.aborted || link.connected !== true || !link.send) return null;
+  const seen = new Set<string>();
+  const members = new Map<string, { abort: AbortController; timer: ReturnType<typeof setTimeout> }>();
+  let initial: BrowserOnlyOpenCommand | undefined;
+  let pending: string | undefined;
+  let done = false;
+  const stop = () => {
+    if (done) return;
+    done = true;
+    lifetime.removeEventListener("abort", stop);
+    link.off("message", receive);
+    for (const event of LINK_ENDED) link.off(event, stop);
+    for (const member of members.values()) { clearTimeout(member.timer); member.abort.abort(); }
+    members.clear();
+  };
+  const fail = () => { if (done) return; stop(); failed(); };
+  const receive = (value: unknown) => {
+    const v = object(value);
+    if (!v || done || Object.keys(v).length !== 2) return;
+    if (v.type === CANCEL && typeof v.operationId === "string" && members.has(v.operationId)) { fail(); return; }
+    if (v.type !== REQUEST) return;
+    const entered = Date.now();
+    const command = parseBrowserOnlySiteOpen(v.command, entered);
+    if (!command || !command.originSha256 || pending || members.size >= 2 || seen.size >= 4 ||
+        seen.has(command.operationId) || initial && (!members.size || !sameBrowserOnlyMemberLease(initial, command))) return;
+    try { if (!isPinnedAndPermitted(command)) return; } catch { return; }
+    const id = command.operationId;
+    initial ??= command;
+    seen.add(id);
+    pending = id;
+    const member = { abort: new AbortController(), timer: setTimeout(fail, command.expiresAtMs - entered) };
+    unrefTimer(member.timer);
+    members.set(id, member);
+    const current = () => !done && pending === id && members.get(id) === member &&
+      Date.now() >= entered && Date.now() < command.expiresAtMs && isPinnedAndPermitted(command);
+    void (async () => {
+      try {
+        const opened = await open(command, member.abort.signal);
+        const ack = opened && readBrowserOnlyOpenAck({ ...opened, operationId: id });
+        if (!ack || !current()) { fail(); return; }
+        clearTimeout(member.timer);
+        member.timer = setTimeout(fail, Math.max(0, command.leaseExpiresAtMs - Date.now()));
+        unrefTimer(member.timer);
+        pending = undefined;
+        send(link, { type: ACK, operationId: id, result: ack }, fail);
+      } catch { fail(); }
+    })();
+  };
+  link.on("message", receive);
+  for (const event of LINK_ENDED) link.on(event, stop);
+  lifetime.addEventListener("abort", stop, { once: true });
+  if (lifetime.aborted) stop();
+  return Object.freeze({
+    stop,
+    memberRetired(id: string): boolean {
+      const member = members.get(id);
+      if (done || pending || !member) return false;
+      members.delete(id);
+      clearTimeout(member.timer);
+      member.abort.abort();
+      return true;
+    },
+  });
+}

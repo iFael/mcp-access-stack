@@ -1,0 +1,15 @@
+# Inert template. Provision separately through protected root enrollment.
+[Unit]
+Description=MCP VM2 launch broker local authority socket
+
+[Socket]
+ListenStream=/run/mcp-vm2-launch-broker.sock
+SocketUser=root
+SocketGroup=mcp-vm2-launch-authority
+SocketMode=0660
+Accept=yes
+MaxConnections=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

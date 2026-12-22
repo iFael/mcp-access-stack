@@ -1,11 +1,15 @@
 import { readFile, writeFile, appendFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { compareWorkerVersions, readActiveDeployment } from "./compare-cloudflare-worker-versions.mjs";
+import {
+  compareWorkerVersions, readActiveDeployment, matchesRequestSignalRuntime,
+} from "./compare-cloudflare-worker-versions.mjs";
 import { inspectPublisherReadOnly } from "./inspect-cloudflare-publisher-policy.mjs";
 import { validateActiveProvenance, readUploadedVersionId, verifyUploadedVersion } from "./stage-edge-beta84-bridge-guard.mjs";
 import { classifyUploadLogFile } from "./diagnose-edge-beta84-stage-upload.mjs";
 import { CATALOG } from "./activate-edge-catalog.mjs";
+import { guardedVm2LaunchConfig, readVm2LaunchStageSecrets, readVm2NativeStageSecrets,
+  vm2RolloutLane, VM2_LAUNCH_STAGE_CONFIG } from "./edge-vm2-launch-rollout.mjs";
 import { operationTag, readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
@@ -14,6 +18,7 @@ const REVISION = /^[a-f0-9]{64}$/u;
 const WORKER = "mcp-access-stack";
 const LOG = "edge-cas-candidate-upload.log";
 const BASELINE = "edge-cas-candidate-stage-baseline.json";
+const WRANGLER_CONFIG = "services/mcp-edge-gateway/wrangler.jsonc";
 const SECRET_FILE = "edge-cas-candidate-secrets.json";
 const ROOT = path.resolve(fileURLToPath(new URL("../../", import.meta.url)));
 
@@ -31,7 +36,9 @@ export function verifyLocalCandidate(config, source, expectedRevision, catalog =
       JSON.stringify(config.migrations[0]?.new_sqlite_classes) !== '["McpSession"]' ||
       JSON.stringify(config?.secrets?.required) !== '["MCP_CONTRACT_PREPARE_TOKEN"]' ||
       (catalog.plannedPlainVarAddition !== undefined &&
-       config?.vars?.[catalog.plannedPlainVarAddition.name] !== catalog.plannedPlainVarAddition.value)) {
+       config?.vars?.[catalog.plannedPlainVarAddition.name] !== catalog.plannedPlainVarAddition.value) ||
+      (catalog.plannedRequestSignalOptIn !== undefined &&
+       !matchesRequestSignalRuntime(config, catalog.plannedRequestSignalOptIn, true))) {
     deny("CONFIG_DRIFT");
   }
   const match = /"contractRevision":\s*"([a-f0-9]{64})"/u.exec(source);
@@ -59,17 +66,21 @@ export function requirePublisherPrerequisites(report, expectedDeployment, expect
   // GET-only token introspection cannot prove effective WRITE access.
   return true;
 }
-export async function writeStageSecretFile(rawSecret, runnerTemp) {
+export async function writeStageSecretFile(rawSecret, runnerTemp, { lane = "none", env = process.env } = {}) {
   // The GH environment secret is injected only into the upload step; no output
   // includes the secret, and this path is outside the checkout/artifacts.
-  if (typeof rawSecret !== "string" ||
-      !/^[A-Za-z0-9+/_=-]{43,256}$/u.test(rawSecret) ||
+  if (lane === "none" && (typeof rawSecret !== "string" ||
+      !/^[A-Za-z0-9+/_=-]{43,256}$/u.test(rawSecret)) ||
+      !["none", "native", "launch"].includes(lane) ||
       typeof runnerTemp !== "string" || !path.isAbsolute(runnerTemp)) {
     deny("SECRET_INVALID");
   }
+  const extra = lane === "launch" ? await readVm2LaunchStageSecrets(env) :
+    lane === "native" ? await readVm2NativeStageSecrets(env) : {};
   const filepath = path.join(runnerTemp, SECRET_FILE);
   await writeFile(filepath, JSON.stringify({
-    MCP_CONTRACT_PREPARE_TOKEN: rawSecret,
+    ...(lane === "none" ? { MCP_CONTRACT_PREPARE_TOKEN: rawSecret } : {}),
+    ...extra,
   }), { flag: "wx", mode: 0o600 });
   return filepath;
 }
@@ -113,6 +124,7 @@ export async function resolvePins(env, { read = readActiveDeployment, catalog = 
   const version = env.INPUT_ACTIVE_VERSION_ID ?? "";
   const revision = env.INPUT_CONTRACT_REVISION || catalog.targetRevision;
   if (!REVISION.test(revision) || revision !== catalog.targetRevision) deny("PIN_REVISION_INVALID");
+  if (vm2RolloutLane(env) !== "none" && (!UUID.test(deployment) || !UUID.test(version))) deny("VM2_EXPLICIT_PINS_REQUIRED");
   if (deployment !== "" || version !== "") {
     if (!UUID.test(deployment) || !UUID.test(version)) deny("PIN_INPUT_INVALID");
     return { deploymentId: deployment, versionId: version, revision, source: "input" };
@@ -145,21 +157,32 @@ export function parseInput(mode, env) {
     expectedDeployment: env.EXPECTED_ACTIVE_DEPLOYMENT_ID,
     expectedVersion: env.EXPECTED_ACTIVE_VERSION_ID,
     expectedRevision: env.EXPECTED_CONTRACT_REVISION,
-    temp: env.RUNNER_TEMP,
+    temp: env.RUNNER_TEMP, vm2Lane: vm2RolloutLane(env),
   };
 }
 async function validateLocal(expectedRevision) {
-  const config = JSON.parse(await readFile(path.join(ROOT, "services/mcp-edge-gateway/wrangler.jsonc"), "utf8"));
+  const config = JSON.parse(await readFile(path.join(ROOT, WRANGLER_CONFIG), "utf8"));
   const manifest = await readFile(path.join(ROOT, "services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts"), "utf8");
   verifyLocalCandidate(config, manifest, expectedRevision);
   return config;
 }
 async function activeSnapshot(input) {
+  const runtimePlan = CATALOG.plannedRequestSignalOptIn;
   const comparison = await compareWorkerVersions({
     accountId: input.accountId, token: input.token,
     referenceVersionId: input.expectedVersion,
+    ...(input.vm2Lane === "none" ? {} : { vm2Lane: input.vm2Lane }),
+    ...(runtimePlan === undefined ? {} : { plannedRequestSignalOptIn: runtimePlan }),
   });
-  return validateActiveProvenance(comparison, input.expectedDeployment, input.expectedVersion);
+  const baseline = validateActiveProvenance(comparison, input.expectedDeployment, input.expectedVersion);
+  if (input.vm2Lane !== "none") {
+    if (comparison.vm2SourceBindings !== "ready" || comparison.runtimeMetadataParity !== "matching" ||
+        runtimePlan !== undefined && comparison.plannedRequestSignalOptIn?.activeTarget !== true) deny("VM2_BASELINE_UNVERIFIED");
+  } else if (runtimePlan !== undefined &&
+      (comparison.plannedRequestSignalOptIn?.activePrevious !== true ||
+       comparison.plannedRequestSignalOptIn?.activeTarget !== false ||
+       comparison.runtimeMetadataParity !== "matching")) deny("ACTIVE_RUNTIME_UNVERIFIED");
+  return baseline;
 }
 // Stable, response-body-free diagnoses for a read-only Cloudflare lookup.
 export function classifyVersionLookupStatus(status) {
@@ -178,6 +201,7 @@ const VERSION_READ_DELAYS_MS = [1000, 2000, 4000, 8000, 16000];
 export async function immutableVersion(input, id, {
   fetchImpl = fetch,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  runtimePlan,
 } = {}) {
   const url = "https://api.cloudflare.com/client/v4/accounts/" + input.accountId +
     "/workers/scripts/" + WORKER + "/versions/" + id;
@@ -204,6 +228,10 @@ export async function immutableVersion(input, id, {
       try { payload = JSON.parse(raw); } catch { deny("VERSION_RESPONSE_INVALID"); }
       verifyUploadedVersion(payload, id);
       verifyVersionSecretBinding(payload);
+      if (runtimePlan !== undefined &&
+          !matchesRequestSignalRuntime(payload.result.resources.script_runtime, runtimePlan, true)) {
+        deny("VERSION_RUNTIME_UNVERIFIED");
+      }
       return id;
     }
     const transient = networkError || status === 404 || status === 408 || status === 429 ||
@@ -234,13 +262,19 @@ async function main() {
     return;
   }
   const config = await validateLocal(input.expectedRevision);
-  const addition = CATALOG.plannedPlainVarAddition;
+  const vm2 = input.vm2Lane !== "none";
+  const addition = vm2 ? undefined : CATALOG.plannedPlainVarAddition;
   if (mode === "secret-file") {
-    await writeStageSecretFile(process.env.MCP_CONTRACT_PREPARE_TOKEN, input.temp);
+    await writeStageSecretFile(process.env.MCP_CONTRACT_PREPARE_TOKEN, input.temp, { lane: input.vm2Lane });
     console.log("EDGE_CAS_STAGE_PROTECTED_SECRET_FILE_READY");
     return;
   }
   if (mode === "preflight") {
+    if (vm2) {
+      const file = path.join(path.dirname(path.join(ROOT, WRANGLER_CONFIG)), VM2_LAUNCH_STAGE_CONFIG);
+      await writeFile(file, JSON.stringify(guardedVm2LaunchConfig(config, path.join(ROOT, WRANGLER_CONFIG), input.vm2Lane)),
+        { flag: "wx", mode: 0o600 });
+    }
     console.log("EDGE_CAS_STAGE_LOCAL_CONTRACT_VERIFIED");
     return;
   }
@@ -264,13 +298,13 @@ async function main() {
       secretNameCollision: report.remoteSecretNameCollision,
     }));
     requirePublisherPrerequisites(report, input.expectedDeployment, input.expectedVersion,
-      { bundledSecret: true, plannedPlainVarAddition: addition !== undefined });
+      { bundledSecret: !vm2, plannedPlainVarAddition: addition !== undefined });
     await readCloudflareOperationVersions({ accountId: input.accountId, token: input.token, operationId,
-      requiredActiveVersionId: input.expectedVersion });
+      requiredActiveVersionId: input.expectedVersion, ...(vm2 ? { verifyInheritance: true } : {}) });
     const second = await activeSnapshot(input);
     verifyNoTrafficChange(first, second);
     await writeFile(path.join(input.temp, BASELINE), JSON.stringify({
-      ...first, revision: input.expectedRevision, operationId,
+      ...first, revision: input.expectedRevision, operationId, vm2Lane: input.vm2Lane,
     }), { flag: "wx", mode: 0o600 });
     console.log("EDGE_CAS_STAGE_SAFE_BASELINE_VERIFIED");
     return;
@@ -278,13 +312,22 @@ async function main() {
   const baseline = JSON.parse(await readFile(path.join(input.temp, BASELINE), "utf8"));
   if (baseline.operationId !== operationId || baseline.revision !== input.expectedRevision ||
       baseline.deploymentId !== input.expectedDeployment ||
-      baseline.activeVersionId !== input.expectedVersion) deny("BASELINE_MISMATCH");
+      baseline.activeVersionId !== input.expectedVersion || baseline.vm2Lane !== input.vm2Lane) deny("BASELINE_MISMATCH");
   const uploadLog = await readFile(path.join(input.temp, LOG), "utf8");
   const uploaded = readUploadedVersionId(uploadLog, input.expectedVersion);
   // An immutable version ID is not a secret; keep it in sanitized CI output so
   // a failed read-only verification can be reconciled without another upload.
   console.log("EDGE_CAS_STAGE_RECONCILE_VERSION_ID " + uploaded);
-  await immutableVersion(input, uploaded);
+  await immutableVersion(input, uploaded, { runtimePlan: CATALOG.plannedRequestSignalOptIn });
+  if (vm2) {
+    const comparison = await compareWorkerVersions({ accountId: input.accountId, token: input.token,
+      referenceVersionId: uploaded, vm2Lane: input.vm2Lane });
+    verifyNoTrafficChange(baseline, { deploymentId: comparison.activeDeploymentId, activeVersionId: comparison.activeVersionId });
+    if (comparison.vm2BindingDelta !== "added" || comparison.runtimeMetadataParity !== "matching" ||
+        comparison.scriptEtagEqual !== true || comparison.status !== "matching_script")
+      deny("VM2_ADDITIVE_CONFIG_UNVERIFIED");
+    console.log("EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=" + input.vm2Lane + " version_id=" + uploaded);
+  }
   if (addition !== undefined) {
     const comparison = await compareWorkerVersions({
       accountId: input.accountId, token: input.token,
@@ -298,7 +341,7 @@ async function main() {
   }
   await readCloudflareOperationVersions({
     accountId: input.accountId, token: input.token, operationId, expectedVersionId: uploaded,
-    requiredActiveVersionId: input.expectedVersion,
+    requiredActiveVersionId: input.expectedVersion, ...(vm2 ? { verifyInheritance: true } : {}),
   });
   verifyNoTrafficChange(baseline, await activeSnapshot(input));
   console.log("EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=" + tag + " version_id=" + uploaded);

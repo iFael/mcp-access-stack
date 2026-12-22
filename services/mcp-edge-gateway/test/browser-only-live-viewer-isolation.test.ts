@@ -4,6 +4,7 @@ import { persistMcpCatalogSnapshot } from "../src/control-plane/active-catalog.j
 import { AUXILIARY_SLOT_AUTHORITY_KEY, EDGE_BUILD_MCP_CATALOG } from "../src/control-plane/runtime.js";
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
+  WorkerEntrypoint: class {},
   DurableObject: class { constructor(protected readonly ctx: unknown) {} },
 }), { virtual: true });
 

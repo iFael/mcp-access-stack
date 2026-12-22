@@ -1,0 +1,335 @@
+import {
+  isVm2LaunchDigest, isVm2LaunchOperationId, readVm2LaunchAuthority, readVm2LaunchIntent, readVm2LaunchReceipt,
+  vm2LaunchIntentSha256, type Vm2LaunchAuthority, type Vm2LaunchHostClaim, type Vm2LaunchIntent,
+  type Vm2LaunchPeerReady, type Vm2LaunchReceipt, type Vm2LaunchSlotOff,
+} from "@vs-code-gpt/shared/browser-only-launch-contract";
+import type { AccountStorage } from "./account-store.js";
+
+// This module has no dispatch, signing, provisioning or routing authority.
+const CURRENT = "browser-only:launch:v1:auxiliary";
+const keyFor = (operationId: string) => CURRENT + ":operation:" + operationId;
+export type Vm2LaunchTransaction = Pick<AccountStorage, "get" | "put" | "delete">;
+export type Vm2LaunchStorage = { transaction<T>(work: (tx: Vm2LaunchTransaction) => Promise<T>): Promise<T> };
+export type Vm2LaunchReadTransaction = Pick<Vm2LaunchTransaction, "get">;
+type ReadAuthority = (tx: Vm2LaunchTransaction, intent: Vm2LaunchIntent) => Promise<unknown>;
+type ReadOnlyAuthority = (tx: Vm2LaunchReadTransaction, intent: Vm2LaunchIntent) => Promise<unknown>;
+type Clock = Readonly<{ now?: () => number }>;
+type ReservePorts = Clock & Readonly<{
+  readAuthority: ReadAuthority;
+  // Must check authenticated exact host OFF evidence and the live enrollment
+  // challenge cursor. Never fetch or operate the host in this transaction.
+  verifyPriorOff(tx: Vm2LaunchTransaction, intent: Vm2LaunchIntent): Promise<boolean>;
+}>;
+type ReceiptPorts = Clock & Readonly<{
+  readAuthority: ReadAuthority;
+  // Trusted host/peer adapter only. Structural receipt validation is never
+  // proof of a host action, current WSS peer, or slot quiescence.
+  verifyReceipt(tx: Vm2LaunchTransaction, intent: Vm2LaunchIntent, receipt: Vm2LaunchReceipt): Promise<boolean>;
+}>;
+type Denied = Readonly<{ kind: "denied" | "unconfirmed" }>;
+type Phase = "reserved" | "host-claimed" | "peer-ready" | "slot-off" | "unconfirmed" | "cancelled-before-dispatch";
+export type Vm2LaunchState = Readonly<{ phase: Phase; operationId: string; intentSha256: string }>;
+export type Vm2LaunchReserveResult = Denied | Readonly<{
+  kind: "reserved"; intent: Vm2LaunchIntent; intentSha256: string;
+}>;
+export type Vm2LaunchReceiptResult = Denied | Readonly<{ kind: "recorded" | "observed"; state: Vm2LaunchState }>;
+type PriorPeer = Readonly<{ attemptId: string; browserEpoch: string }>;
+type Row = Readonly<{
+  version: 1; intent: Vm2LaunchIntent; intentSha256: string; reservedAtMs: number;
+  priorPeer: PriorPeer | null; priorCursor: Cursor | null;
+  host: Vm2LaunchHostClaim | null; peer: Vm2LaunchPeerReady | null; off: Vm2LaunchSlotOff | null;
+  unconfirmed: boolean; cancelled: boolean;
+}>;
+type Cursor = Readonly<{ version: 1; operationId: string; intentSha256: string }>;
+const denied = (): Denied => ({ kind: "denied" });
+const unresolved = (): Denied => ({ kind: "unconfirmed" });
+const positive = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+const exact = (value: unknown, keys: readonly string[]): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value) &&
+  Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+
+function readCursor(raw: unknown): Cursor | null {
+  if (!exact(raw, ["version", "operationId", "intentSha256"]) || raw.version !== 1 ||
+      !isVm2LaunchOperationId(raw.operationId) || !isVm2LaunchDigest(raw.intentSha256)) return null;
+  return { version: 1, operationId: raw.operationId, intentSha256: raw.intentSha256 };
+}
+
+function state(row: Row): Vm2LaunchState {
+  return Object.freeze({
+    phase: row.cancelled ? "cancelled-before-dispatch" : row.unconfirmed ? "unconfirmed" : row.off ? "slot-off" : row.peer ? "peer-ready" :
+      row.host ? "host-claimed" : "reserved",
+    operationId: row.intent.operationId, intentSha256: row.intentSha256,
+  });
+}
+
+function within(now: number, start: number, end: number): boolean {
+  return positive(now) && now >= start && now < end;
+}
+
+function canAdmit(authority: Vm2LaunchAuthority | null, intent: Vm2LaunchIntent, now: number): authority is Vm2LaunchAuthority {
+  return !!authority && authority.policyRevision === intent.policyRevision &&
+    JSON.stringify(authority.binding) === JSON.stringify(intent.binding) &&
+    intent.issuedAtMs >= authority.notBeforeMs && intent.expiresAtMs <= authority.expiresAtMs &&
+    within(now, intent.issuedAtMs, intent.expiresAtMs);
+}
+
+function sameIdentity(a: Vm2LaunchIntent["binding"], b: Vm2LaunchIntent["binding"]): boolean {
+  // Ordinary use stays pinned to one admitted slot and release. A new
+  // release/identity requires separately reconciled host and cursor evidence.
+  return a.slotId === b.slotId && a.slotRevision === b.slotRevision && a.ownerUserId === b.ownerUserId &&
+    a.registrationId === b.registrationId && a.runtimeId === b.runtimeId && a.keyFingerprint === b.keyFingerprint &&
+    a.profileId === b.profileId && a.sourceCommit === b.sourceCommit && a.archiveSha256 === b.archiveSha256 &&
+    a.launcherSha256 === b.launcherSha256 && a.unitSha256 === b.unitSha256;
+}
+
+function matchesOp(receipt: Vm2LaunchReceipt, row: Pick<Row, "intent" | "intentSha256">): boolean {
+  return receipt.operationId === row.intent.operationId && receipt.intentSha256 === row.intentSha256;
+}
+function validHost(value: Vm2LaunchHostClaim, row: Row): boolean {
+  return matchesOp(value, row) && within(value.observedAtMs, row.reservedAtMs, row.intent.expiresAtMs);
+}
+function validPeer(value: Vm2LaunchPeerReady, row: Row): boolean {
+  return !!row.host && matchesOp(value, row) && within(value.observedAtMs, row.host.observedAtMs, row.intent.expiresAtMs) &&
+    value.connectionGeneration === row.intent.priorGeneration + 1 &&
+    value.attemptId !== row.priorPeer?.attemptId && value.browserEpoch !== row.priorPeer?.browserEpoch;
+}
+function validOff(value: Vm2LaunchSlotOff, row: Row): boolean {
+  return !!row.peer && matchesOp(value, row) && value.observedAtMs >= row.peer.observedAtMs &&
+    value.connectionGeneration === row.peer.connectionGeneration && value.attemptId === row.peer.attemptId &&
+    value.browserEpoch === row.peer.browserEpoch && value.challengeExpiresAtMs >= row.peer.leaseExpiresAtMs;
+}
+
+async function readRow(tx: Vm2LaunchReadTransaction, cursor: Cursor): Promise<Row | null> {
+  const raw = await tx.get<unknown>(keyFor(cursor.operationId));
+  if (!exact(raw, ["version", "intent", "intentSha256", "reservedAtMs", "priorPeer", "priorCursor",
+    "host", "peer", "off", "unconfirmed", "cancelled"]) ||
+      raw.version !== 1 || raw.intentSha256 !== cursor.intentSha256 ||
+      !positive(raw.reservedAtMs) || typeof raw.unconfirmed !== "boolean" || typeof raw.cancelled !== "boolean") return null;
+  const intent = readVm2LaunchIntent(raw.intent);
+  if (!intent || intent.operationId !== cursor.operationId || raw.reservedAtMs < intent.issuedAtMs ||
+      raw.reservedAtMs >= intent.expiresAtMs || await vm2LaunchIntentSha256(intent) !== cursor.intentSha256) return null;
+  const h = readVm2LaunchReceipt(raw.host), p = readVm2LaunchReceipt(raw.peer), o = readVm2LaunchReceipt(raw.off);
+  if ((raw.host !== null && h?.kind !== "host-claimed") || (raw.peer !== null && p?.kind !== "peer-ready") ||
+      (raw.off !== null && o?.kind !== "slot-off")) return null;
+  let priorPeer: PriorPeer | null = null;
+  const priorCursor = readCursor(raw.priorCursor);
+  if (intent.kind === "start") {
+    if (raw.priorPeer !== null || raw.priorCursor !== null) return null;
+  } else {
+    if (!priorCursor || priorCursor.operationId === cursor.operationId) return null;
+    const prior = raw.priorPeer;
+    if (!exact(prior, ["attemptId", "browserEpoch"]) || typeof prior.attemptId !== "string" ||
+        !prior.attemptId.startsWith("bca_") || !isVm2LaunchOperationId(prior.attemptId.slice(4)) ||
+        !isVm2LaunchOperationId(prior.browserEpoch)) return null;
+    priorPeer = { attemptId: prior.attemptId, browserEpoch: prior.browserEpoch };
+  }
+  const row: Row = { version: 1, intent, intentSha256: cursor.intentSha256, reservedAtMs: raw.reservedAtMs,
+    priorPeer, priorCursor, host: h?.kind === "host-claimed" ? h : null, peer: p?.kind === "peer-ready" ? p : null,
+    off: o?.kind === "slot-off" ? o : null, unconfirmed: raw.unconfirmed, cancelled: raw.cancelled };
+  return (!row.host || validHost(row.host, row)) && (!row.peer || validPeer(row.peer, row)) &&
+    (!row.off || validOff(row.off, row)) && (!row.unconfirmed || !row.peer && !row.off) &&
+    (!row.cancelled || !row.host && !row.peer && !row.off && !row.unconfirmed) ? row : null;
+}
+
+/**
+ * Must be called in the enclosing B authority lane, with callbacks that observe
+ * the same owner's live policy/site/client and authenticated OFF evidence.
+ * Only this exact successful reservation is dispatchable; replay/readback,
+ * denied and unconfirmed are never permission to dispatch.
+ */
+export async function reserveVm2Launch(
+  storage: Vm2LaunchStorage, rawIntent: unknown, ports: ReservePorts,
+): Promise<Vm2LaunchReserveResult> {
+  let attempted = false;
+  try {
+    const intent = readVm2LaunchIntent(rawIntent);
+    const now = ports.now ?? Date.now;
+    if (!intent || !within(now(), intent.issuedAtMs, intent.expiresAtMs)) return denied();
+    const intentSha256 = await vm2LaunchIntentSha256(intent);
+    if (!intentSha256) return denied();
+    const cursor: Cursor = { version: 1, operationId: intent.operationId, intentSha256 };
+    const committed = await storage.transaction(async tx => {
+      if (await tx.get<unknown>(keyFor(intent.operationId)) !== undefined) return null;
+      const previous = await tx.get<unknown>(CURRENT);
+      let priorPeer: PriorPeer | null = null, priorCursor: Cursor | null = null;
+      if (previous === undefined) {
+        if (intent.kind !== "start") return null;
+      } else {
+        priorCursor = readCursor(previous);
+        const prior = priorCursor && await readRow(tx, priorCursor);
+        if (intent.kind !== "relaunch" || !prior || prior.unconfirmed || prior.cancelled || !prior.off ||
+            !sameIdentity(prior.intent.binding, intent.binding) ||
+            prior.off.connectionGeneration !== intent.priorGeneration ||
+            prior.off.challengeExpiresAtMs !== intent.priorChallengeExpiresAtMs ||
+            intent.issuedAtMs < prior.off.observedAtMs || now() < intent.priorChallengeExpiresAtMs) return null;
+        priorPeer = { attemptId: prior.off.attemptId, browserEpoch: prior.off.browserEpoch };
+      }
+      if (await ports.verifyPriorOff(tx, intent) !== true) return null;
+      const authority = readVm2LaunchAuthority(await ports.readAuthority(tx, intent));
+      const reservedAtMs = now();
+      if (!canAdmit(authority, intent, reservedAtMs)) return null;
+      attempted = true;
+      const row: Row = { version: 1, intent, intentSha256, reservedAtMs, priorPeer, priorCursor,
+        host: null, peer: null, off: null, unconfirmed: false, cancelled: false };
+      await tx.put(keyFor(intent.operationId), row);
+      await tx.put(CURRENT, cursor);
+      const last = now();
+      if (!within(last, reservedAtMs, intent.expiresAtMs)) throw Error("VM2 launch reservation window ended");
+      return last;
+    });
+    if (committed === null) return denied();
+    if (!within(now(), committed, intent.expiresAtMs)) return unresolved();
+    return { kind: "reserved", intent, intentSha256 };
+  } catch { return attempted ? unresolved() : denied(); }
+}
+
+export async function recordVm2LaunchReceipt(
+  storage: Vm2LaunchStorage, rawReceipt: unknown, ports: ReceiptPorts,
+): Promise<Vm2LaunchReceiptResult> {
+  let attempted = false;
+  try {
+    const receipt = readVm2LaunchReceipt(rawReceipt), now = ports.now ?? Date.now;
+    if (!receipt || !positive(now()) || receipt.observedAtMs > now()) return denied();
+    const outcome = await storage.transaction(async tx => {
+      const cursor = readCursor(await tx.get<unknown>(CURRENT));
+      if (!cursor || cursor.operationId !== receipt.operationId || cursor.intentSha256 !== receipt.intentSha256) return null;
+      const row = await readRow(tx, cursor);
+      if (!row || row.unconfirmed || row.cancelled) return null;
+      const prior = receipt.kind === "host-claimed" ? row.host : receipt.kind === "peer-ready" ? row.peer : row.off;
+      if (prior && JSON.stringify(prior) !== JSON.stringify(receipt)) return null;
+      if (receipt.kind === "host-claimed" ? !validHost(receipt, row) : receipt.kind === "peer-ready" ?
+          !validPeer(receipt, row) : !validOff(receipt, row)) return null;
+      if (await ports.verifyReceipt(tx, row.intent, receipt) !== true) return null;
+      const authority = receipt.kind !== "slot-off" ? readVm2LaunchAuthority(await ports.readAuthority(tx, row.intent)) : null;
+      const committedAt = now();
+      if (!positive(committedAt) || committedAt < receipt.observedAtMs ||
+          (receipt.kind !== "slot-off" && !canAdmit(authority, row.intent, committedAt))) return null;
+      const deadline = receipt.kind === "peer-ready"
+        ? Math.min(row.intent.expiresAtMs, receipt.leaseExpiresAtMs) : row.intent.expiresAtMs;
+      if (receipt.kind === "peer-ready" && (!authority || receipt.leaseExpiresAtMs > authority.expiresAtMs ||
+          committedAt >= receipt.leaseExpiresAtMs)) return null;
+      if (prior) return { kind: "observed" as const, state: state(row), committedAt, deadline };
+      const next: Row = receipt.kind === "host-claimed" ? { ...row, host: receipt } :
+        receipt.kind === "peer-ready" ? { ...row, peer: receipt } : { ...row, off: receipt };
+      attempted = true;
+      await tx.put(keyFor(row.intent.operationId), next);
+      const last = now();
+      if (!positive(last) || last < committedAt || (receipt.kind !== "slot-off" && last >= deadline))
+        throw Error("VM2 launch receipt window ended");
+      return { kind: "recorded" as const, state: state(next), committedAt: last, deadline };
+    });
+    if (!outcome) return denied();
+    const complete = now();
+    if (!positive(complete) || complete < outcome.committedAt ||
+        (receipt.kind !== "slot-off" && complete >= outcome.deadline)) return unresolved();
+    return { kind: outcome.kind, state: outcome.state };
+  } catch { return attempted ? unresolved() : denied(); }
+}
+
+/** Internal, pre-submit cancellation only. The trusted caller must serialize
+ * its positive proof that submission has not started with the started flag
+ * and the operation's authorization lane. No evidence from a caller, a late
+ * timeout, or a lost acknowledgement qualifies. The retired UUID remains
+ * tombstoned even though the exact prior OFF cursor is restored. */
+export async function cancelVm2LaunchBeforeDispatch(
+  storage: Vm2LaunchStorage, operationId: unknown, intentSha256: unknown,
+  verifyNeverSubmitted: (tx: Vm2LaunchReadTransaction, intent: Vm2LaunchIntent) => Promise<boolean>,
+): Promise<boolean> {
+  if (!isVm2LaunchOperationId(operationId) || !isVm2LaunchDigest(intentSha256)) return false;
+  try {
+    return await storage.transaction(async tx => {
+      const cursor = readCursor(await tx.get<unknown>(CURRENT));
+      if (!cursor || cursor.operationId !== operationId || cursor.intentSha256 !== intentSha256) return false;
+      const row = await readRow(tx, cursor);
+      if (!row || state(row).phase !== "reserved" || await verifyNeverSubmitted(tx, row.intent) !== true) return false;
+      if (row.priorCursor) {
+        const prior = await readRow(tx, row.priorCursor);
+        if (!prior || state(prior).phase !== "slot-off" || !prior.off || !row.priorPeer ||
+            !sameIdentity(prior.intent.binding, row.intent.binding) ||
+            prior.off.connectionGeneration !== row.intent.priorGeneration ||
+            prior.off.challengeExpiresAtMs !== row.intent.priorChallengeExpiresAtMs ||
+            prior.off.attemptId !== row.priorPeer.attemptId || prior.off.browserEpoch !== row.priorPeer.browserEpoch) return false;
+      } else if (row.intent.kind !== "start" || row.intent.priorGeneration !== 0 || row.priorPeer !== null) {
+        return false;
+      }
+      await tx.put(keyFor(operationId), { ...row, cancelled: true } satisfies Row);
+      if (row.priorCursor) await tx.put(CURRENT, row.priorCursor);
+      else if (await tx.delete(CURRENT) !== true) throw Error("VM2 launch cursor changed during pre-submit cancellation");
+      return true;
+    });
+  } catch { return false; }
+}
+
+/** Mark ambiguous launch transport/dispatch ineligible for replay. A failure
+ * to record the marker still leaves the durable exact reservation in place. */
+export async function markVm2LaunchUnconfirmed(
+  storage: Vm2LaunchStorage, operationId: unknown, intentSha256: unknown,
+): Promise<boolean> {
+  if (!isVm2LaunchOperationId(operationId) || !isVm2LaunchDigest(intentSha256)) return false;
+  try {
+    return await storage.transaction(async tx => {
+      const cursor = readCursor(await tx.get<unknown>(CURRENT));
+      if (!cursor || cursor.operationId !== operationId || cursor.intentSha256 !== intentSha256) return false;
+      const row = await readRow(tx, cursor);
+      if (!row || row.peer || row.off || row.cancelled) return false;
+      if (!row.unconfirmed) await tx.put(keyFor(operationId), { ...row, unconfirmed: true } satisfies Row);
+      return true;
+    });
+  } catch { return false; }
+}
+
+/** Internal metadata only; any future endpoint must independently authenticate
+ * its reader. A recovered receipt never permits replay or issues a grant. */
+export async function readVm2LaunchBack(
+  storage: Vm2LaunchStorage, operationId: unknown, intentSha256: unknown,
+): Promise<Vm2LaunchState | null> {
+  if (!isVm2LaunchOperationId(operationId) || !isVm2LaunchDigest(intentSha256)) return null;
+  try {
+    return await storage.transaction(async tx => {
+      const row = await readRow(tx, { version: 1, operationId, intentSha256 });
+      return row ? state(row) : null;
+    });
+  } catch { return null; }
+}
+
+
+export type Vm2LaunchSlotCursor =
+  { kind: "empty" } | { kind: "denied" } | { kind: "observed"; state: Vm2LaunchState };
+
+/** Active-slot cursor projection for an authenticated, exact host OFF query.
+ * Missing and unreadable state are deliberately distinct. */
+export async function readVm2LaunchSlotCursorInTransaction(tx: Vm2LaunchReadTransaction): Promise<Vm2LaunchSlotCursor> {
+  try {
+    const raw = await tx.get<unknown>(CURRENT);
+    if (raw === undefined) return { kind: "empty" };
+    const cursor = readCursor(raw);
+    const row = cursor && await readRow(tx, cursor);
+    return row && !row.cancelled ? { kind: "observed", state: state(row) } : { kind: "denied" };
+  } catch { return { kind: "denied" }; }
+}
+
+export async function readVm2LaunchSlotCursor(storage: Vm2LaunchStorage): Promise<Vm2LaunchSlotCursor> {
+  try { return await storage.transaction(readVm2LaunchSlotCursorInTransaction); }
+  catch { return { kind: "denied" }; }
+}
+
+/** For the authenticated issuer/relay integration only. The enclosing lane
+ * must have released its reservation transaction before calling a remote
+ * issuer. This reciprocal read cannot reserve, dispatch, sign, or treat a
+ * historical receipt as a fresh launch. The adapter rechecks live authority. */
+export async function readVm2LaunchReservedInTransaction(
+  tx: Vm2LaunchReadTransaction, operationId: unknown, intentSha256: unknown,
+  ports: Clock & Readonly<{ readAuthority: ReadOnlyAuthority }>,
+): Promise<Readonly<{ intent: Vm2LaunchIntent; intentSha256: string }> | null> {
+  if (!isVm2LaunchOperationId(operationId) || !isVm2LaunchDigest(intentSha256)) return null;
+  try {
+    const cursor = readCursor(await tx.get<unknown>(CURRENT));
+    if (!cursor || cursor.operationId !== operationId || cursor.intentSha256 !== intentSha256) return null;
+    const row = await readRow(tx, cursor);
+    if (!row || state(row).phase !== "reserved") return null;
+    const authority = readVm2LaunchAuthority(await ports.readAuthority(tx, row.intent));
+    const now = (ports.now ?? Date.now)();
+    return now >= row.reservedAtMs && canAdmit(authority, row.intent, now)
+      ? Object.freeze({ intent: row.intent, intentSha256 }) : null;
+  } catch { return null; }
+}

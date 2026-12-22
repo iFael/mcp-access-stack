@@ -44,7 +44,10 @@ const provenance = (phase = "before") => ({
   referenceVersionId: TARGET,
   referenceVersionSource: "wrangler",
   referenceBindingInspection: { namePresence: "present", type: "secret_text" },
-  runtimeMetadataParity: "matching",
+  runtimeMetadataParity: CATALOG.plannedRequestSignalOptIn && phase === "before" ? "different" : "matching",
+  ...(CATALOG.plannedRequestSignalOptIn ? { plannedRequestSignalOptIn: {
+    activePrevious: phase === "before", activeTarget: phase !== "before", referenceTarget: true,
+  } } : {}),
   bindingMetadataParity: CATALOG.plannedPlainVarAddition && phase === "before" ? "different" : "matching",
   ...(CATALOG.plannedPlainVarAddition ? { plannedPlainVarAddition: phase === "before" ? "added" : "unchanged" } : {}),
   status: phase === "before" ? "different_script" : "matching_script",
@@ -73,7 +76,7 @@ const prepared = () => ({
 });
 
 test("rollout mode must match the pinned contract transition, even at equal tool counts", () => {
-  const base = { ...CATALOG, plannedPlainVarAddition: undefined,
+  const base = { ...CATALOG, plannedPlainVarAddition: undefined, plannedRequestSignalOptIn: undefined,
     previousRevision: "1".repeat(64), targetRevision: "2".repeat(64),
     previousToolCount: 148, targetToolCount: 148 };
   assert.equal(loadCatalogRollout({ ...base, mode: "catalog" }).mode, "catalog");
@@ -138,7 +141,7 @@ test("CAS checks require exact staging version, prior deployment and required se
     {activeDeploymentId: RECEIPT}, {referenceVersionId: ACTIVE},
     {referenceVersionSource: "dash"},
     {referenceBindingInspection: {namePresence: "not_observed", type: "unverified"}},
-    {runtimeMetadataParity: "different"}, {scriptEtagEqual: true},
+    {runtimeMetadataParity: CATALOG.plannedRequestSignalOptIn ? "unverified" : "different"}, {scriptEtagEqual: true},
   ]) assert.throws(() => verifyProvenance({...provenance(), ...delta}, input, "before"),
     /EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/);
   assert.throws(() => verifyProvenance(provenance("after"), input, "after", DEPLOY),
@@ -152,13 +155,14 @@ test("planned binding transition is revision-pinned and only exact before/after 
     targetRevision: CATALOG.targetRevision,
   };
   const catalog = loadCatalogRollout({ ...CATALOG, previousRevision: addition.previousRevision,
-    mode: "catalog", plannedPlainVarAddition: addition });
+    mode: "catalog", plannedPlainVarAddition: addition, plannedRequestSignalOptIn: undefined });
   for (const changed of [{ previousRevision: addition.targetRevision }, { targetRevision: addition.previousRevision },
     { name: "invalid-name" }, { name: ["NEW_PUBLIC_FLAG"] }, { value: true }, { extra: true }]) {
     assert.throws(() => loadCatalogRollout({ ...catalog, plannedPlainVarAddition: { ...addition, ...changed } }),
       /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/);
   }
-  const before = { ...provenance(), bindingMetadataParity: "different", plannedPlainVarAddition: "added" };
+  const before = { ...provenance(), runtimeMetadataParity: "matching",
+    bindingMetadataParity: "different", plannedPlainVarAddition: "added" };
   const after = { ...provenance("after"), bindingMetadataParity: "matching", plannedPlainVarAddition: "unchanged" };
   assert.equal(verifyProvenance(before, input, "before", undefined, catalog), true);
   assert.equal(verifyProvenance(after, input, "after", RECEIPT, catalog), true);
@@ -353,7 +357,7 @@ test("candidate preparation names the Edge refusal and retries only an old-build
 
 test("code-only mode keeps the existing tool contract and never prepares the Durable Object", async () => {
   // Keep the code-only compatibility test independent of this release's catalog rollout mode.
-  assert.equal(loadCatalogRollout({ ...CATALOG, plannedPlainVarAddition: undefined, mode: "code-only",
+  assert.equal(loadCatalogRollout({ ...CATALOG, plannedPlainVarAddition: undefined, plannedRequestSignalOptIn: undefined, mode: "code-only",
     previousRevision: CATALOG.targetRevision, previousToolCount: CATALOG.targetToolCount }).mode, "code-only");
   if (CATALOG.plannedPlainVarAddition !== undefined) {
     assert.throws(() => loadCatalogRollout({ ...CATALOG, mode: "code-only" }), /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/u);
@@ -410,8 +414,11 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
   const workflow=parsed.toJS();
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs),[
     "expected_main_sha","stage_run_id","expected_active_deployment_id",
-    "expected_active_version_id","operation_id",
+    "expected_active_version_id","vm2_rollout_lane", "operation_id",
   ]);
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch"]);
+  assert.equal(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
+  assert.equal(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.required, false);
   assert.equal(workflow.concurrency.group,"public-release-edge");
   assert.equal(workflow.concurrency["cancel-in-progress"],false);
   assert.equal(workflow.jobs.publish.environment,"public-release");
@@ -431,7 +438,7 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
   assert.equal((source.match(/activate-edge-catalog\.mjs deploy/g)??[]).length,1);
   assert.equal((source.match(/activate-edge-catalog\.mjs prepare/g)??[]).length,1);
   assert.equal(steps[prep].env.MCP_CONTRACT_PREPARE_TOKEN,
-    "${{ secrets.MCP_CONTRACT_PREPARE_TOKEN }}");
+    "${{ (inputs.vm2_rollout_lane == '' || inputs.vm2_rollout_lane == 'none') && secrets.MCP_CONTRACT_PREPARE_TOKEN || '' }}");
   assert.equal(steps[deploy].env.MCP_CONTRACT_PREPARE_TOKEN,undefined);
   assert.equal(steps[deploy].env.EDGE_CATALOG_STAGE_OPERATION_ID,"${{ needs.preflight.outputs.stage_operation_id }}");
   assert.match(source,/EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=/u);
@@ -507,4 +514,32 @@ test("activation pins last provenance after inventory and acknowledges only one 
       assert.deepEqual(acks, [RECEIPT]);
     }
   }
+});
+
+test("catalog CAS permits only the revision-bound request signal opt-in before and after the write", () => {
+  const previousRevision = "1".repeat(64), targetRevision = "2".repeat(64);
+  const plan = { compatibilityDate: "2026-08-17", previousFlags: [], addedFlag: "enable_request_signal",
+    previousRevision, targetRevision };
+  const catalog = loadCatalogRollout({ ...CATALOG, mode: "catalog", plannedPlainVarAddition: undefined,
+    previousRevision, targetRevision, plannedRequestSignalOptIn: plan });
+  for (const change of [{ addedFlag: "request_signal_passthrough" }, { compatibilityDate: "2026-08-18" },
+    { previousFlags: ["extra"] }, { targetRevision: previousRevision }, { extra: true }]) {
+    assert.throws(() => loadCatalogRollout({ ...catalog, plannedRequestSignalOptIn: { ...plan, ...change } }),
+      /EDGE_CATALOG_ROLLOUT_CONFIG_INVALID/u);
+  }
+  const planned = (phase) => ({ ...provenance(phase), bindingMetadataParity: "matching",
+    runtimeMetadataParity: phase === "before" ? "different" : "matching",
+    plannedRequestSignalOptIn: { activePrevious: phase === "before", activeTarget: phase === "after", referenceTarget: true } });
+  for (const phase of ["before", "after"]) {
+    const rec = phase === "before" ? undefined : RECEIPT;
+    const same = planned(phase);
+    assert.equal(verifyProvenance(same, input, phase, rec, catalog), true);
+    for (const bad of [{ runtimeMetadataParity: "unverified" }, { plannedRequestSignalOptIn: undefined },
+      { plannedRequestSignalOptIn: { ...same.plannedRequestSignalOptIn, referenceTarget: false } },
+      { plannedRequestSignalOptIn: { activePrevious: phase === "after", activeTarget: phase !== "after", referenceTarget: true } }]) {
+      assert.throws(() => verifyProvenance({ ...same, ...bad }, input, phase, rec, catalog), /EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/u);
+    }
+  }
+  assert.throws(() => verifyProvenance(planned("before"), input, "before", undefined,
+    { ...catalog, plannedRequestSignalOptIn: undefined }), /EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/u);
 });

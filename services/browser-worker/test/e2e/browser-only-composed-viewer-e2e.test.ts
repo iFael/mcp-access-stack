@@ -19,7 +19,9 @@ import {
 } from "./browser-only-composed-desktop-fixture.js";
 import { createBrowserOnlyDesktopComposition } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-composition.js";
 import { BROWSER_ONLY_DESKTOP_SETUP_PATH } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-route.js";
-import { readBrowserOnlyDesktopOrigin } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-setup-page.js";
+import {
+  readBrowserOnlyDesktopOrigin, readBrowserOnlyDesktopSetupSlot,
+} from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-setup-page.js";
 import { DeviceAdminDashboard } from "../../../mcp-edge-gateway/src/control-plane/device-admin-dashboard.js";
 import { createBrowserOnlyDesktopIpcSender } from "../../../../packages/mcp-core/src/browser-only-desktop-ipc.js";
 import { readBrowserOnlyWorkerFrame } from "../../../mcp-gateway/src/browser/browser-only-worker-frame-client.js";
@@ -33,8 +35,10 @@ import { EDGE_BUILD_MCP_CATALOG } from "../../../mcp-edge-gateway/src/control-pl
 import { BrowserOnlyEnrollmentRoute, readBrowserOnlyEnrollmentRoutePolicy } from
   "../../../mcp-edge-gateway/src/control-plane/browser-only-enrollment-route.js";
 import { BrowserOnlyReadOnlyViewer } from "../../../mcp-edge-gateway/src/control-plane/browser-only-read-only-viewer.js";
+import { hasReservedBrowserOnlyNativeTab } from "../../../mcp-edge-gateway/src/control-plane/browser-only-connector.js";
 import type { BrowserOnlyViewerSelection } from "../../../mcp-edge-gateway/src/control-plane/browser-only-viewer-consent.js";
 import { browserTabResultSchema } from "../../../../packages/mcp-core/src/browser-contracts.js";
+import { browserVm2TabRef } from "../../../../packages/mcp-core/src/browser-only-mcp-read-contract.js";
 import { createBrowserOnlyPhaseSender } from "../../../../packages/mcp-core/src/browser-only-phase-ipc.js";
 import { cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild, hashBrowserOnlySiteOrigin,
   type BrowserOnlyOpenAck, type BrowserOnlyOpenCommand } from "../../../../packages/mcp-core/src/browser-only-site-open.js";
@@ -430,6 +434,8 @@ const NATIVE_RETIREMENT_STEPS = new Set([
 ]);
 const NATIVE_CHILD_CLEANUP_STEPS = new Set([
   ...NATIVE_RETIREMENT_STEPS, "drain-exact-page", "worker-listener", "fixture-https", "browser-shutdown", "fixture-files",
+  "browser-observer-close", "browser-driver-close", "browser-context-close",
+  "browser-driver-finalize", "browser-context-close-event",
 ]);
 const NATIVE_CHILD_CLEANUP_CODES = new Set(["deadline", "assertion", "failed"]);
 const NATIVE_RETIREMENT_PROGRESS_PREFIX = "[vm2-native-child-retirement] ";
@@ -670,9 +676,10 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       const siteId = "synthetic-dnr-document", setupPath = "/setup/vm2";
       const clientId = await registerFixtureMcpClient(edge.oauth, origin);
       edge.config.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED = "true";
+      edge.config.MCP_BROWSER_ONLY_MCP_READ_ENABLED = "true";
       edge.config.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY = JSON.stringify({
         version: 1, revision: 1, clientId, redirectUri: fixtureMcpRedirectUri,
-        sites: [{ siteId, origin: siteOrigin.origin }],
+        sites: [{ siteId, origin: siteOrigin.origin, mcpRead: true }],
       });
       const setup = new BrowserOnlyEnrollmentRoute(edge.storage, {
         authenticate: value => edge.oauth.authenticateViewer(value),
@@ -753,9 +760,21 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       const desktopInputs = createBrowserOnlyDesktopIpcSender(worker, phaseLifetime.signal);
       if (!source || !phase || !tabs || !desktopInputs) throw new Error("Expected actual scoped B child IPC");
       phaseLifetime.signal.addEventListener("abort", () => source.close(), { once: true });
+      let invalidateProofOnFrame = false;
+      let liveReadProof = true;
+      let sawCapturedFrame = false;
       await wire.mountProductPeer({
         lifetime: phaseLifetime.signal, binding,
-        worker: { signal: phaseLifetime.signal, read: source.read,
+        worker: { signal: phaseLifetime.signal,
+          async read(...args) {
+            const reply = await source.read(...args);
+            if (invalidateProofOnFrame && reply) {
+              invalidateProofOnFrame = false;
+              sawCapturedFrame = true;
+              liveReadProof = false;
+            }
+            return reply;
+          },
           observePhase: (request, signal, check) => check() ? phase.observe(request, signal) : Promise.resolve(null),
           listTabs: (request, signal, check) => check() ? tabs.read(request, signal) : Promise.resolve(null),
           desktopInput: async (request, signal, current) => desktopInputs.send(request, signal, current) },
@@ -800,6 +819,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
         ...EDGE_BUILD_MCP_CATALOG, authenticator: edge.oauth,
         execution: { getGeneration: () => null, isReady: () => true,
           execute: async () => { legacy++; throw new Error("B must never use legacy execution"); } },
+        blockLegacyBrowserTab: id => hasReservedBrowserOnlyNativeTab(edge.storage, id),
         browserOnlyOpen: async (input, principal, request) => {
           const opened = await edge.lane.requestBrowserOnlyOwnerOpen(input.operationId, input.siteId, request.signal,
             principal, (tx, expected) => edge.oauth.authenticatePinnedBrowserOnlyClient(request, tx, expected));
@@ -842,12 +862,51 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       const tab = browserTabResultSchema.parse(response.result?.structuredContent).tab;
       expect(tab).toMatchObject({ taskId: pinned.taskId, purpose: siteId, ownership: "mcp", title: "DNR fixture" });
       const receipt = await edge.lane.readBrowserOnlyOpenedSite(edge.storage);
-      expect(receipt).toMatchObject({ tabId: tab.tabId, operationId: input.operationId, leaseExpiresAtMs: approved.leaseExpiresAtMs });
+      expect(tab.tabId).toBe(browserVm2TabRef(input.operationId));
+      expect(receipt).toMatchObject({ operationId: input.operationId, leaseExpiresAtMs: approved.leaseExpiresAtMs });
+      const mcpReadRequest = new Request(origin + "/mcp", { headers: { authorization: "Bearer " + bearer } });
+      const mcpReadPrincipal = await edge.oauth.authenticate(mcpReadRequest);
+      const verifyMcpReader = (tx: Parameters<typeof edge.oauth.authenticatePinnedBrowserOnlyClient>[1],
+        expected: Parameters<typeof edge.oauth.authenticatePinnedBrowserOnlyClient>[2]) =>
+        liveReadProof ? edge.oauth.authenticatePinnedBrowserOnlyClient(mcpReadRequest, tx, expected) : Promise.resolve(null);
+      const readTabs = (selector = input.operationId) =>
+        edge.lane.requestBrowserOnlyOwnerTabs(selector, mcpReadRequest.signal, mcpReadPrincipal, verifyMcpReader,
+          stillLive => stillLive());
+      expect(await readTabs(crypto.randomUUID())).toBe(false);
+      const staleRequest = new Request(origin + "/mcp", { headers: { authorization: "Bearer " + preConsent } });
+      const stalePrincipal = await edge.oauth.authenticate(staleRequest);
+      expect(await edge.lane.requestBrowserOnlyOwnerTabs(input.operationId, staleRequest.signal, stalePrincipal,
+        (tx, expected) => edge.oauth.authenticatePinnedBrowserOnlyClient(staleRequest, tx, expected),
+        stillLive => stillLive())).toBe(false);
+      expect(await readTabs()).toBe(true);
+      const captureId = crypto.randomUUID();
+      let emissionCount = 0;
+      const capture = (id = captureId) => edge.lane.requestBrowserOnlyOwnerScreenshot(input.operationId, id, "fixture-linux-b",
+        mcpReadRequest.signal, mcpReadPrincipal, verifyMcpReader, (jpeg, stillLive) => {
+          if (!stillLive()) return false;
+          expect(jpeg.subarray(0, 2)).toEqual(Uint8Array.of(255, 216));
+          emissionCount++;
+          return true;
+        });
+      expect(await capture()).toBe(true);
+      expect(await capture()).toBe(false);
+      expect(emissionCount).toBe(1);
+      // Hold the last client proof invalid after the native worker has
+      // produced a frame, before it can cross the release fence.
+      const uncertainId = crypto.randomUUID();
+      invalidateProofOnFrame = true;
+      expect(await capture(uncertainId)).toBe(false);
+      expect(sawCapturedFrame).toBe(true);
+      expect(emissionCount).toBe(1);
+      liveReadProof = true;
+      expect(await capture(uncertainId)).toBe(false);
       expect(openings).toBe(1);
       expect(await (await call(input, bearer)).json()).toHaveProperty("error");
       expect(openings).toBe(1);
-      const url = origin + "/viewer/runtime/" + [approved.runtimeId, approved.browserEpoch, pinned.taskId, tab.tabId].join("/");
+      const url = origin + "/viewer/runtime/" + [approved.runtimeId, approved.browserEpoch, pinned.taskId, tab.tabId]
+        .map(encodeURIComponent).join("/");
       expect(tab.viewerUrl).toBe(url);
+      expect(tab.viewerUrl).not.toContain(receipt!.tabId);
 
       proofStage = "canonical Viewer → phase/frames → two Chromium watch sessions";
       const desktopConfig = Object.assign(edge.config, {
@@ -858,6 +917,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       const desktop = createBrowserOnlyDesktopComposition({
         origin, lane: edge.lane, store: edge.storage,
         enabled: () => readBrowserOnlyDesktopOrigin(desktopConfig) === origin,
+        readProtectedSetupSlot: () => readBrowserOnlyDesktopSetupSlot(desktopConfig),
         setup: new DeviceAdminDashboard(edge.storage, {
           authenticate: value => edge.oauth.authenticateViewer(value),
           credentialVersion: () => edge.oauth.viewerCredentialVersion(),
@@ -960,7 +1020,14 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       proofStage = "revocation clears the same two authorized surfaces";
       await confirmSite(true);
       expect(await edge.lane.readBrowserOnlyOpenedSite(edge.storage)).toBeNull();
+      expect(await readTabs()).toBe(false);
+      expect(await capture(crypto.randomUUID())).toBe(false);
       expect(await watcher.link(receipt!)).toBeNull();
+      for (const tabId of [tab.tabId, receipt!.tabId]) {
+        expect(await (await rpc("tools/call", {
+          name: "browser_screenshot", arguments: { tabId },
+        }, bearer)).json()).toMatchObject({ error: { data: { code: "BROWSER_ONLY_OPERATION_UNAVAILABLE" } } });
+      }
       const [surfacesCleared, exactNativePageRetired] = await Promise.allSettled([
         Promise.all(viewers.map(async watchPage => {
           await watchPage.getByRole("status").filter({ hasText: /^Visualização encerrada$/u })

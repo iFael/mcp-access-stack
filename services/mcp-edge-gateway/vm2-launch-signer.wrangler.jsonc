@@ -1,0 +1,30 @@
+{
+  "name": "mcp-vm2-launch-signer",
+  "main": "src/vm2-launch-signer.ts",
+  "compatibility_date": "2026-08-17",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [],
+  "observability": {
+    "enabled": false,
+    "logs": {
+      "enabled": false,
+      "invocation_logs": false
+    }
+  },
+  "secrets": {
+    "required": [
+      "MCP_VM2_LAUNCH_SIGNER_TOKEN",
+      "MCP_VM2_LAUNCH_AUTHORITY_TOKEN",
+      "MCP_VM2_LAUNCH_SIGNER_PKCS8_HEX",
+      "MCP_VM2_LAUNCH_SIGNER_POLICY"
+    ]
+  },
+  "services": [
+    {
+      "binding": "MCP_VM2_LAUNCH_AUTHORITY",
+      "service": "mcp-access-stack",
+      "entrypoint": "Vm2LaunchAuthority"
+    }
+  ]
+}

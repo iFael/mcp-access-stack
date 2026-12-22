@@ -1,6 +1,7 @@
 import { describe, expect, it, jest } from "@jest/globals";
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
+  WorkerEntrypoint: class {},
   DurableObject: class {},
 }), { virtual: true });
 

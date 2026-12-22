@@ -150,16 +150,30 @@ async function fixture() {
     originSha256: "a".repeat(64), expiresAtMs: now + 4500, leaseExpiresAtMs: now + 45_000 };
   let current = receipt;
   let eligible = true;
+  const secondScope = { ...scope, tabId: id(12) };
+  const second = { ...receipt, ...secondScope, operationId: id(13) };
+  let secondOpen = false;
   const observedMetadata: Array<string | null> = [];
+  const viewerSelections: string[] = [];
   const applied: Array<Parameters<BrowserOnlyDesktopRoutePorts["forward"]>[0]> = [];
   let queue = Promise.resolve<unknown>(null);
   const desktop = createBrowserOnlyDesktopComposition({
     origin, enabled: () => true, store,
+    readProtectedSetupSlot: () => slot,
     lane: {
       runAuthorityMutation<T>(work: () => Promise<T>) { const next = queue.then(work); queue = next.catch(() => null); return next; },
-      readBrowserOnlyDesktopTarget: async (_tx, selected) => !selected || browserOnlyViewerPath(selected) === path ? {
-        receipt: current, keyFingerprint: "b".repeat(64), slot, clientId: "mcp-" + id(11), authorityExpiresAtMs: now + 90_000,
-      } : null,
+      readBrowserOnlyDesktopTarget: async (_tx, selected) => {
+        const matched = selected
+          ? browserOnlyViewerPath(selected) === path ? current
+            : secondOpen && browserOnlyViewerPath(selected) === browserOnlyViewerPath(secondScope) ? second : null
+          : secondOpen ? null : current;
+        return matched ? { receipt: matched, keyFingerprint: "b".repeat(64), slot,
+          clientId: "mcp-" + id(11), authorityExpiresAtMs: now + 90_000 } : null;
+      },
+      commitBrowserOnlyViewerSelectionAfterDesktopProof(snapshot) {
+        viewerSelections.push(snapshot.tabId);
+        return true;
+      },
       sendAuthorizedBrowserOnlyDesktopInput(command, signal, ticket) {
         if (signal.aborted || !consumeBrowserOnlyDesktopDispatchTicket(ticket, command) ||
             command.binding.tabId !== receipt.tabId || command.binding.selectionRevision !== current.selectionRevision) return null;
@@ -171,11 +185,14 @@ async function fixture() {
       readBrowserOnlyConnectionOwner: async (_tx, request, exactSlot) =>
         exactSlot.ownerUserId === slot.ownerUserId && request.headers.get("cookie") === "setup=fixture"
           ? { sessionStorageKey: "fixture:setup", userId: slot.ownerUserId, credentialVersion, expiresAt: now + 45_000 } : null,
-      beginBrowserOnlyConnectionSession: async () => null,
+      beginBrowserOnlyConnectionSession: async (_request, exactSlot, password) =>
+        exactSlot === slot && password === pass ? "setup=fixture" : null,
     },
     readWatchEligibility: async (_tx, request, target) => {
       observedMetadata.push(request.headers.get("sec-fetch-site"));
-      return eligible && browserOnlyViewerPath(target) === path && request.headers.get("origin") === origin &&
+      const targetPath = browserOnlyViewerPath(target);
+      return eligible && (targetPath === path || secondOpen && targetPath === browserOnlyViewerPath(secondScope)) &&
+        request.headers.get("origin") === origin &&
         request.headers.get("upgrade") === "websocket" && request.headers.get("cookie") === "watch=fixture";
     },
   });
@@ -183,11 +200,19 @@ async function fixture() {
     method: "POST", headers: { origin, cookie, "sec-fetch-site": "same-origin", "content-type": "application/json" },
     body: JSON.stringify(body),
   }));
-  const attach = (socket: ClientSocket, fetchSite?: "same-origin") => desktop.serve(new Request(origin + path + "/desktop", {
+  const attach = (socket: ClientSocket, fetchSite?: "same-origin", target = scope) =>
+    desktop.serve(new Request(origin + browserOnlyViewerPath(target) + "/desktop", {
     headers: { origin, cookie: "watch=fixture", upgrade: "websocket", "user-agent": "Chromium desktop",
       ...(fetchSite ? { "sec-fetch-site": fetchSite } : {}) },
-  }), scope, socket);
-  return { attach, setup, applied, observedMetadata, rotate: () => { current = { ...current, selectionRevision: 10 }; },
+  }), target, socket);
+  return { attach, setup, applied, observedMetadata, viewerSelections, secondScope,
+    addSecondPage: () => { secondOpen = true; },
+    setupPage: () => desktop.setup(new Request(origin + "/setup/vm2/desktop", { headers: { cookie: "setup=fixture" } })),
+    login: () => desktop.setup(new Request(origin + "/setup/vm2/desktop", {
+      method: "POST", headers: { origin, "sec-fetch-site": "same-origin" },
+      body: new URLSearchParams({ action: "login", owner_password: pass }),
+    })),
+    rotate: () => { current = { ...current, selectionRevision: 10 }; },
     stopWatching: () => { eligible = false; } };
 }
 async function sign(pair: CryptoKeyPair, statement: unknown) {
@@ -252,4 +277,51 @@ test("separate desktop proof on the same Viewer URL, before effects and after ex
       expect(f.applied).toHaveLength(3);
     } finally { await fresh.end(); }
   } finally { await Promise.all([pc.end(), noKey.end(), reordered.end(), stale.end()]); }
+});
+
+test("the owner can revoke an already paired desktop with two open Pages and no selected Page", async () => {
+  const f = await fixture();
+  const key = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+  const publicKey = hex(await crypto.subtle.exportKey("raw", key.publicKey));
+  const start = await f.setup({ action: "begin", publicKey });
+  expect(start.status).toBe(200);
+  const pairing = await start.json() as { id: string; statement: string; nextRevision: number };
+  expect((await f.setup({ action: "confirm", id: pairing.id, signature: await sign(key, pairing.statement),
+    choice: "approve-this-desktop", password: pass })).status).toBe(200);
+
+  const connected = new ClientSocket(), sibling = new ClientSocket();
+  try {
+    f.addSecondPage();
+    expect((await f.setup({ action: "begin", publicKey })).status).toBe(404);
+    expect(await f.attach(connected)).toBe(true);
+    expect(f.viewerSelections).toHaveLength(0);
+    const { id: controlId, statement } = connected.sent[0] ?? {};
+    await connected.receive({ type: "proof", id: controlId, signature: await sign(key, statement) });
+    expect(connected.sent[1]).toEqual({ type: "ready" });
+    const revoke = { action: "revoke", expectedRevision: pairing.nextRevision, choice: "revoke-this-desktop", password: pass };
+    expect((await f.setup(revoke, "watch=fixture")).status).toBe(404);
+    expect((await f.setup({ ...revoke, expectedRevision: pairing.nextRevision + 1 })).status).toBe(404);
+    expect((await f.setup({ ...revoke, password: "incorrect-owner-password" })).status).toBe(404);
+    const click = { kind: "click", x: 18, y: 22, width: 800, height: 600 };
+    await connected.receive(input(1, click));
+    expect(f.applied).toHaveLength(1);
+    expect(f.viewerSelections).toEqual([scope.tabId]);
+    expect(await f.attach(sibling, "same-origin", f.secondScope)).toBe(true);
+    expect(f.viewerSelections).toEqual([scope.tabId]); // Neither GET nor challenge selected the sibling.
+    const { id: siblingId, statement: siblingStatement } = sibling.sent[0] ?? {};
+    await sibling.receive({ type: "proof", id: siblingId, signature: await sign(key, siblingStatement) });
+    expect(sibling.sent[1]).toEqual({ type: "ready" });
+    expect(f.viewerSelections).toEqual([scope.tabId, f.secondScope.tabId]);
+
+    const revoked = await f.setup(revoke);
+    expect(revoked.status).toBe(200);
+    expect(await revoked.json()).toEqual({ revoked: true });
+    expect((await f.setup(revoke)).status).toBe(404);
+    expect((await f.login()).status).toBe(303);
+    expect(await (await f.setupPage()).text()).toContain("data-mcp-vm2-desktop-pair");
+    await sibling.receive(input(1, click));
+    expect(sibling.closed).toBe(true);
+    expect(f.applied).toHaveLength(1);
+    expect(f.viewerSelections).toEqual([scope.tabId, f.secondScope.tabId]);
+  } finally { await Promise.all([connected.end(), sibling.end()]); }
 });

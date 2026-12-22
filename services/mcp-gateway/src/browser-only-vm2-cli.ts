@@ -2,7 +2,8 @@ import { createHash, createPrivateKey, createPublicKey, randomBytes, randomUUID 
 import { constants, fstatSync, type Stats } from "node:fs";
 import { lstat, open, readFile, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import type { BrowserOnlyInheritedGrant, BrowserOnlyOpenCommand } from "@vs-code-gpt/shared";
+import { matchBrowserOnlyDesktopBinding, sameBrowserOnlyMemberLease,
+  type BrowserOnlyInheritedGrant, type BrowserOnlyOpenCommand } from "@vs-code-gpt/shared";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type WebSocket from "ws";
 import {
@@ -49,6 +50,7 @@ type SupervisedComposition = Readonly<{
   enrollment: Enrollment;
   lifetime: AbortSignal;
   prepareOwnedWorker(ownerUserId: string, signal: AbortSignal): Promise<PreparedWorker | null>;
+  verifyClosedSlot?(ownerUserId: string, signal: AbortSignal): Promise<boolean>;
   isCurrentScope(scope: BrowserOnlyInheritedPeerContext["binding"]): boolean;
   site: BrowserOnlyInheritedPeerContext["site"];
   passiveTabs?: Composition["passiveTabs"];
@@ -311,9 +313,18 @@ export async function runBrowserOnlyVm2Service(input?: Composition | SupervisedC
     // Do not await worker startup inside the authenticated early inbox budget.
     worker = prepared.bind(receipt, attachedLifetime);
     if (!worker || !scopeCurrent() || attachedLifetime.aborted || worker.signal.aborted) return "blocked";
-    const peerLifetime = AbortSignal.any([attachedLifetime, worker.signal]);
-    void worker.closed.then(retire, retire);
-    const current = () => !peerLifetime.aborted && scopeCurrent() && Date.now() < receipt.leaseCeilingAtMs;
+    const local = worker;
+    const peerLifetime = attachedLifetime;
+    let closeOnly = false;
+    const ended = () => { if (!closeOnly) retire(); };
+    local.signal.addEventListener("abort", ended, { once: true });
+    void local.closed.then(ended, retire);
+    if (local.signal.aborted) ended();
+    const current = () => !closeOnly && !peerLifetime.aborted && !local.signal.aborted &&
+      scopeCurrent() && Date.now() < receipt.leaseCeilingAtMs;
+    const memberV2 = installed && local.siteLifecycleVersion === 2 && !!local.retireMember &&
+      !!input.verifyClosedSlot && !!site.fenceMember;
+    if (installed && local.siteLifecycleVersion === 2 && !memberV2) return "blocked";
     const scopedSite: BrowserOnlyInheritedPeerContext["site"] = {
       authorizeOpen(command) {
         return current() && command.ownerUserId === receipt.ownerUserId && command.registrationId === receipt.registrationId &&
@@ -324,6 +335,7 @@ export async function runBrowserOnlyVm2Service(input?: Composition | SupervisedC
       },
       open: (command, signal) => site.open(command, signal),
       cancel: operationId => site.cancel(operationId),
+      ...(memberV2 ? { fenceMember: command => current() && site.fenceMember!(command) } : {}),
       authorizeFrame: (grant, opened) => current() && site.authorizeFrame(grant, opened) === true && current(),
       ...(installed && site.authorizeDesktop ? {
         authorizeDesktop: (request, opened) => current() && request.binding.ownerUserId === receipt.ownerUserId &&
@@ -336,6 +348,40 @@ export async function runBrowserOnlyVm2Service(input?: Composition | SupervisedC
     };
     const peer = serveBrowserOnlyInheritedPeer(socket, {
       binding: scope, lifetime: peerLifetime, worker, site: scopedSite,
+      ...(memberV2 ? {
+        closeV2: {
+          beginLast() {
+            if (!current()) return false;
+            closeOnly = true;
+            return true;
+          },
+          page: (command, signal) => local.retireMember!(command, signal),
+          async reaped(signal) {
+            if (signal.aborted) return false;
+            await local.close();
+            return !signal.aborted;
+          },
+          off: signal => input.verifyClosedSlot!(receipt.ownerUserId, signal),
+          failed: retire,
+        },
+      } : {}),
+      ...(installed && !memberV2 && input.verifyClosedSlot && local.retirePage ? {
+        close: {
+          begin() {
+            if (!current()) return false;
+            closeOnly = true;
+            return true;
+          },
+          page: (command, signal) => local.retirePage!(command, signal),
+          async reaped(signal) {
+            if (signal.aborted) return false;
+            await local.close();
+            return !signal.aborted;
+          },
+          off: signal => input.verifyClosedSlot!(receipt.ownerUserId, signal),
+          failed: retire,
+        },
+      } : {}),
       ...(passiveTabs ? { authorizeTabs: opened => current() && passiveTabs.authorizeTabs(opened) === true && current() } : {}),
     }, connected.drainEarly);
     if (!peer) return "blocked";
@@ -344,7 +390,8 @@ export async function runBrowserOnlyVm2Service(input?: Composition | SupervisedC
       if (!current() || socket.readyState !== 1) return "blocked";
       const { attemptId, browserEpoch, connectionGeneration, slotRevision } = receipt;
       socket.send(JSON.stringify({ type: "scope-ready", ownerUserId: scope.ownerUserId, sessionId: scope.sessionId,
-        taskId: scope.taskId, attemptId, browserEpoch, connectionGeneration, slotRevision }), error => { if (error) retire(); });
+        taskId: scope.taskId, attemptId, browserEpoch, connectionGeneration, slotRevision,
+        ...(memberV2 ? { siteLifecycleVersion: 2 } : {}) }), error => { if (error) retire(); });
     }
     if (passiveTabs) unmountPassiveTabs = passiveTabs.mount(peer.listTabs);
     await new Promise<void>(resolve => {
@@ -402,11 +449,13 @@ function protectedInstalledComposition(
   const active = new AbortController();
   const ended = AbortSignal.any([active.signal, lifetime]);
   let selected: InstalledWorker | undefined;
-  let requested: BrowserOnlyOpenCommand | undefined;
-  let opened: Readonly<{ command: BrowserOnlyOpenCommand; tabId: string; revision: number }> | undefined;
+  const requested = new Map<string, BrowserOnlyOpenCommand>();
+  const opened = new Map<string, Readonly<{ command: BrowserOnlyOpenCommand; tabId: string; revision: number }>>();
+  let pinned: BrowserOnlyOpenCommand | undefined;
   const current = () => !!selected && !selected.signal.aborted && !ended.aborted;
   const frame = (grant: BrowserOnlyInheritedGrant) => {
-    const operation = opened;
+    const operation = [...opened.values()].find(member =>
+      member.tabId === grant.tabId && member.revision === grant.selectionRevision);
     return current() && !!operation && grant.ownerUserId === operation.command.ownerUserId &&
       grant.runtimeId === operation.command.runtimeId && grant.registrationId === operation.command.registrationId &&
       grant.slotRevision === operation.command.slotRevision && grant.attemptId === operation.command.attemptId &&
@@ -422,28 +471,45 @@ function protectedInstalledComposition(
       const scope = selected?.localScope;
       return current() && !!scope && command.ownerUserId === scope.ownerScope && command.taskId === scope.taskId &&
         command.sessionId === scope.sessionId && !!command.originSha256 &&
-        (!requested || requested === command) && Date.now() < command.leaseExpiresAtMs;
+        Date.now() < command.leaseExpiresAtMs &&
+        (requested.get(command.operationId) === command ||
+          (!requested.has(command.operationId) && requested.size < (selected?.siteLifecycleVersion === 2 ? 2 : 1) &&
+            (!pinned || (selected?.siteLifecycleVersion === 2 && requested.size > 0 &&
+              sameBrowserOnlyMemberLease(pinned, command)))));
     },
     async open(command, signal) {
-      if (requested || !site.authorizeOpen(command) || !selected?.openSite) return null;
-      requested = command;
+      if (requested.has(command.operationId) || !site.authorizeOpen(command) || !selected?.openSite) return null;
+      pinned ??= command;
+      requested.set(command.operationId, command);
       const ack = await selected.openSite(command, signal);
-      if (!ack || !site.authorizeOpen(command) || signal.aborted) return null;
-      opened = Object.freeze({ command, tabId: ack.tabId, revision: ack.selectionRevision });
+      if (!ack || !site.authorizeOpen(command) || signal.aborted || requested.get(command.operationId) !== command) return null;
+      opened.set(command.operationId, Object.freeze({ command, tabId: ack.tabId, revision: ack.selectionRevision }));
       return ack;
     },
     cancel(operationId) {
-      if (!requested || requested.operationId !== operationId) return;
+      if (!requested.has(operationId)) return;
       selected?.cancelSite?.(operationId);
-      opened = undefined;
+      opened.clear();
       active.abort();
+    },
+    fenceMember(command) {
+      if (!current() || selected?.siteLifecycleVersion !== 2) return false;
+      const target = opened.get(command.binding.operationId);
+      if (!target?.command.originSha256 || requested.get(command.binding.operationId) !== target.command) return false;
+      const { expiresAtMs: _openDeadline, originSha256, ...binding } = target.command;
+      if (!matchBrowserOnlyDesktopBinding(command.binding, {
+        ...binding, originSha256, tabId: target.tabId, selectionRevision: target.revision,
+      })) return false;
+      opened.delete(command.binding.operationId);
+      requested.delete(command.binding.operationId);
+      return true;
     },
     authorizeFrame(grant) { return frame(grant); },
     ...(process.env.MCP_VM2_DESKTOP_INPUT_ENABLED === "true" ? {
       authorizeDesktop(request, peer) {
         // This opt-in is read only in the protected installed composition,
         // never from a request; versioned desktop PoP is separately fenced at Edge.
-        const operation = opened;
+        const operation = opened.get(request.binding.operationId);
         return process.env.MCP_VM2_DESKTOP_INPUT_ENABLED === "true" && current() && !!operation &&
           peer.command === operation.command && request.binding.operationId === operation.command.operationId &&
           request.binding.tabId === operation.tabId && request.binding.selectionRevision === operation.revision &&
@@ -455,7 +521,8 @@ function protectedInstalledComposition(
     enrollment, lifetime: ended, site,
     passiveTabs: {
       authorizeTabs({ command, ack }) {
-        return current() && opened?.command === command && opened.tabId === ack.tabId && opened.revision === ack.selectionRevision;
+        const member = opened.get(command.operationId);
+        return current() && member?.command === command && member.tabId === ack.tabId && member.revision === ack.selectionRevision;
       },
       // The same attached peer handles the read-only wire; no HTTP route.
       mount() { return () => {}; },
@@ -464,6 +531,11 @@ function protectedInstalledComposition(
       const local = selected?.localScope;
       return current() && !!local && local.ownerScope === scope.ownerUserId && local.sessionId === scope.sessionId &&
         local.taskId === scope.taskId;
+    },
+    async verifyClosedSlot(ownerUserId: string, signal: AbortSignal) {
+      return !signal.aborted && ownerUserId === enrollment.binding.ownerUserId && await currentMaintenance() &&
+        await checkBrowserOnlyVm2InstalledSlotOff({ releaseRoot, ownerScope: ownerUserId, lifetime: signal }) &&
+        await currentMaintenance() && !signal.aborted;
     },
     async prepareOwnedWorker(ownerUserId: string, signal: AbortSignal) {
       if (selected || signal.aborted || ownerUserId !== enrollment.binding.ownerUserId || !await currentMaintenance()) return null;

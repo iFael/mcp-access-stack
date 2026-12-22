@@ -6,8 +6,9 @@ const isObject=o=>o!==null&&typeof o==="object"&&!Array.isArray(o);
 export function operationTag(id){if(typeof id!=="string"||!UUID.test(id))fail("ID_INVALID");return "mcp-edge-stage-"+id;}
 function safeInt(value){return Number.isSafeInteger(value)&&value>=0;}
 export async function verifyOperationVersions({accountId,operationId,requiredActiveVersionId,expectedVersionId=null,
-  perPage=20,maxPages=128,readPage,settle=async()=>{}}){
+  verifyInheritance=false,perPage=20,maxPages=128,readPage,settle=async()=>{}}){
   if(typeof accountId!=="string"||!ACCOUNT.test(accountId)||typeof readPage!=="function"||typeof settle!=="function"||
+    typeof verifyInheritance!=="boolean"||
     !safeInt(perPage)||perPage<1||perPage>100||!safeInt(maxPages)||maxPages<1||maxPages>128||
     typeof requiredActiveVersionId!=="string"||!UUID.test(requiredActiveVersionId)||
     (expectedVersionId!==null&&(typeof expectedVersionId!=="string"||!UUID.test(expectedVersionId)))) fail("INPUT_INVALID");
@@ -30,12 +31,13 @@ export async function verifyOperationVersions({accountId,operationId,requiredAct
       if(typeof entry?.id!=="string"||!UUID.test(entry.id)||("annotations" in entry&&!isObject(entry.annotations))) fail("VERSION_INVALID");
       const t=entry.annotations?.["workers/tag"];
       if(t!==undefined&&(typeof t!=="string"||t.length>100)) fail("TAG_INVALID");
-      return [entry.id,t===tag];
+      if(verifyInheritance&&(!safeInt(entry.number)||entry.number<1)) fail("VERSION_NUMBER_UNVERIFIED");
+      return [entry.id,t===tag,verifyInheritance?entry.number:null];
     });
     return {meta,items};
   }
   async function sweep(){
-    const hits=[],seen=new Set(),coverage={};
+    const hits=[],seen=new Set(),coverage={},numbers=new Map();
     function mergeMetadata(meta){
       for(const key of ["per_page","total_count","total_pages"]){
         if(!(key in meta)) continue;
@@ -59,11 +61,17 @@ export async function verifyOperationVersions({accountId,operationId,requiredAct
         if(JSON.stringify(renewed.items)!==firstFingerprint) fail("INVENTORY_MOVED");
         if(("total_count" in coverage&&coverage.total_count!==seen.size)||
           ("total_pages" in coverage&&coverage.total_pages!==page-1)) fail("INVENTORY_TOTAL_MISMATCH");
-        return {hits:hits.sort(),ids:[...seen].sort(),pages:page-1,
+        const latest=verifyInheritance?[...numbers.entries()].sort((a,b)=>b[0]-a[0]).slice(0,2):[];
+        return {hits:hits.sort(),ids:[...seen].sort(),latest,pages:page-1,
           coverage:[coverage.per_page??null,coverage.total_count??null,coverage.total_pages??null]};
       }
       if(page>maxPages) fail("INVENTORY_CAP");
-      for(const [id,tagged] of items){
+
+      for(const [id,tagged,number] of items){
+        if(verifyInheritance){
+          if(numbers.has(number)) fail("DUPLICATE_VERSION_NUMBER");
+          numbers.set(number,id);
+        }
         if(seen.has(id)) fail("DUPLICATE_ID");
         seen.add(id);if(tagged) hits.push(id);
       }
@@ -74,6 +82,12 @@ export async function verifyOperationVersions({accountId,operationId,requiredAct
   await settle();
   const b=await sweep();
   if(JSON.stringify(a)!==JSON.stringify(b)) fail("INVENTORY_MOVED");
+  if(verifyInheritance){
+    const [latest,prior]=b.latest;
+    if(!latest||latest[1] !== (expectedVersionId??requiredActiveVersionId) ||
+      (expectedVersionId!==null&&(!prior||prior[1]!==requiredActiveVersionId||latest[0]!==prior[0]+1)))
+      fail("SECRET_INHERITANCE_PREDECESSOR_UNVERIFIED");
+  }
   const hits=b.hits;
   if(expectedVersionId===null){if(hits.length!==0) fail("TAG_ALREADY_USED");return {count:0};}
   if(hits.length!==1) fail(hits.length===0?"CANDIDATE_NOT_OBSERVED":"MULTIPLE_CANDIDATES");

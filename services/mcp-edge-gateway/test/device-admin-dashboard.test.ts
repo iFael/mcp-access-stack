@@ -970,6 +970,7 @@ function ownerPost(cookie: string, origin = ownerOrigin, site = "same-origin", t
 
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
+  WorkerEntrypoint: class {},
   DurableObject: class { constructor(protected ctx: unknown) {} },
 }), { virtual: true });
 
@@ -1379,12 +1380,34 @@ describe("dedicated VM2 connection route, independent of the admin panel", () =>
     const target = { policy: approvedPolicy.policy, fingerprint: t.e.candidate.keyFingerprint, ceiling: approvedPolicy.siteCeiling };
     expect(await readCurrentBrowserOnlySiteConsent(t.f.storage, target, "fixture-site"))
       .toMatchObject({ clientId, origin: "https://allowed.invalid" });
+    const legacyConsent = await readCurrentBrowserOnlySiteConsent(t.f.storage, target, "fixture-site");
+    expect(legacyConsent).not.toHaveProperty("mcpRead");
+    expect(legacyConsent).not.toHaveProperty("mcpClose");
     expect(await readCurrentBrowserOnlySiteConsent(t.f.storage, target, "not-allowed")).toBeNull();
     expect((await confirm(fresh)).status).toBe(403);
+
+    const proposedReadSite = { ...ceiling.sites[0]!, mcpRead: true, mcpClose: true };
+    // Even if config reuses the revision, its new access must be re-confirmed
+    // by the owner and acknowledged; the old site grant never gains access.
+    configure({ ...ceiling, revision: 2, sites: [proposedReadSite] });
+    const changed = readBrowserOnlyEnrollmentRoutePolicy(t.env);
+    if (!changed?.siteCeiling) throw new Error("fixture MCP read ceiling missing");
+    const readTarget = { ...target, ceiling: changed.siteCeiling };
+    expect(await readCurrentBrowserOnlySiteConsent(t.f.storage, readTarget, "fixture-site")).toBeNull();
+    const readReviewed = await t.post({ action: "begin_sites" }, cookie);
+    const reviewedText = await readReviewed.clone().text();
+    expect(reviewedText).toContain("enviar uma imagem da aba ao chat");
+    expect(reviewedText).toContain("fechar a própria aba da VM2 pelo chat");
+    const next = await t.readConfirmation(readReviewed);
+    const readConfirmed = await confirm(next);
+    expect(readConfirmed.status).toBe(303);
+    expect((await t.get(readConfirmed.headers.get("location")!, cookie)).status).toBe(200);
+    expect(await readCurrentBrowserOnlySiteConsent(t.f.storage, readTarget, "fixture-site"))
+      .toMatchObject({ clientId, origin: "https://allowed.invalid", mcpRead: true, mcpClose: true });
     const revoke = await t.readConfirmation(await t.post({ action: "begin_sites_revoke" }, cookie));
     expect((await t.post({ action: "confirm_sites_revoke", ...revoke, owner_password: ownerPassword }, cookie)).status).toBe(303);
     expect(await t.f.storage.get(siteKey)).toMatchObject({ version: 2, state: "revoked", siteIds: [] });
-    expect(await readCurrentBrowserOnlySiteConsent(t.f.storage, target, "fixture-site")).toBeNull();
+    expect(await readCurrentBrowserOnlySiteConsent(t.f.storage, readTarget, "fixture-site")).toBeNull();
     expect((await confirm(fresh)).status).toBe(403);
     const beforeRotation = await t.readConfirmation(await t.post({ action: "begin_sites" }, cookie));
     await t.f.auth.rotateOwnerPassword(replacementPassword);

@@ -54,9 +54,9 @@ export function createBrowserOnlyDesktopEdgeSender() {
       return result.promise;
     },
     receive,
-    retire(socket: Socket): void {
+    retire(socket: Socket, tabId?: string): void {
       const selected = pending;
-      if (selected?.socket === socket) selected.finish(null);
+      if (selected?.socket === socket && (tabId === undefined || selected.command.binding.tabId === tabId)) selected.finish(null);
     },
   });
 }

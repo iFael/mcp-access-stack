@@ -1,8 +1,9 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { compareWorkerVersions } from "./compare-cloudflare-worker-versions.mjs";
+import { compareWorkerVersions, validRequestSignalRollout } from "./compare-cloudflare-worker-versions.mjs";
 import { readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
+import { vm2RolloutLane } from "./edge-vm2-launch-rollout.mjs";
 
 const REVISION = /^[a-f0-9]{64}$/u;
 const TOOL = /^[a-z][a-z0-9_]{0,63}$/u;
@@ -35,8 +36,18 @@ export function loadCatalogRollout(value) {
       typeof addition.value !== "string" || addition.value.length < 1 || addition.value.length > 256)) {
     throw new CatalogActivationRefused("ROLLOUT_CONFIG_INVALID");
   }
+  const requestSignal = value.plannedRequestSignalOptIn;
+  if (requestSignal !== undefined && (!validRequestSignalRollout(requestSignal) ||
+      value.mode !== "catalog" || addition !== undefined ||
+      requestSignal.previousRevision !== value.previousRevision ||
+      requestSignal.targetRevision !== value.targetRevision)) {
+    throw new CatalogActivationRefused("ROLLOUT_CONFIG_INVALID");
+  }
   return Object.freeze({ ...value, requiredTools: Object.freeze([...value.requiredTools]),
-    ...(addition === undefined ? {} : { plannedPlainVarAddition: Object.freeze({ ...addition }) }) });
+    ...(addition === undefined ? {} : { plannedPlainVarAddition: Object.freeze({ ...addition }) }),
+    ...(requestSignal === undefined ? {} : { plannedRequestSignalOptIn: Object.freeze({
+      ...requestSignal, previousFlags: Object.freeze([...requestSignal.previousFlags]),
+    }) }) });
 }
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
 const ACCOUNT = /^[a-f0-9]{32}$/u;
@@ -74,14 +85,16 @@ export function parseInput(env, mode) {
       typeof env.CLOUDFLARE_API_TOKEN !== "string" ||
       env.CLOUDFLARE_API_TOKEN.length < 12) deny("INPUT_INVALID");
   if (mode === "deploy" && (!UUID.test(env.EDGE_CATALOG_STAGE_OPERATION_ID ?? "") || env.EDGE_CATALOG_STAGE_OPERATION_ID === env.EDGE_CATALOG_OPERATION_ID)) deny("STAGE_OPERATION_INVALID");
+  const vm2Lane = vm2RolloutLane(env);
   if (mode === "prepare" &&
       (!UUID.test(env.NEW_DEPLOYMENT_ID ?? "") ||
-       typeof env.MCP_CONTRACT_PREPARE_TOKEN !== "string" ||
+       vm2Lane === "none" && (typeof env.MCP_CONTRACT_PREPARE_TOKEN !== "string" ||
        env.MCP_CONTRACT_PREPARE_TOKEN.length < 43 ||
-       env.MCP_CONTRACT_PREPARE_TOKEN === env.CLOUDFLARE_API_TOKEN)) deny("PREPARE_INPUT_INVALID");
+       env.MCP_CONTRACT_PREPARE_TOKEN === env.CLOUDFLARE_API_TOKEN))) deny("PREPARE_INPUT_INVALID");
   return {
     accountId: env.CLOUDFLARE_ACCOUNT_ID,
     token: env.CLOUDFLARE_API_TOKEN,
+    vm2Lane,
     deployment: env.EXPECTED_ACTIVE_DEPLOYMENT_ID,
     activeVersion: env.EXPECTED_ACTIVE_VERSION_ID,
     targetVersion: env.STAGED_VERSION_ID,
@@ -94,9 +107,22 @@ export function parseInput(env, mode) {
   };
 }
 export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
-  const bindingParity = catalog.plannedPlainVarAddition === undefined
+  const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch";
+  const bindingParity = vm2 ? p?.vm2BindingDelta === (phase === "before" ? "added" : "unchanged") :
+    catalog.plannedPlainVarAddition === undefined
     ? ["matching", "unverified"].includes(p?.bindingMetadataParity)
     : p?.plannedPlainVarAddition === (phase === "before" ? "added" : "unchanged");
+  const runtimePlan = catalog.plannedRequestSignalOptIn;
+  const runtime = p?.plannedRequestSignalOptIn;
+  const runtimeMatches = vm2 ? p?.runtimeMetadataParity === "matching" &&
+    (runtimePlan === undefined || runtime?.activeTarget === true && runtime?.referenceTarget === true) :
+    runtimePlan === undefined ?
+    ["matching", "unverified"].includes(p?.runtimeMetadataParity) :
+    validRequestSignalRollout(runtimePlan) && runtimePlan.previousRevision === catalog.previousRevision &&
+      runtimePlan.targetRevision === catalog.targetRevision && runtime?.referenceTarget === true &&
+      (phase === "before"
+        ? runtime.activePrevious === true && runtime.activeTarget === false && p.runtimeMetadataParity === "different"
+        : phase === "after" && runtime.activePrevious === false && runtime.activeTarget === true && p.runtimeMetadataParity === "matching");
   if (!record(p) || p.worker !== catalog.worker ||
       p.referenceVersionId !== input.targetVersion ||
       p.activeDeploymentId !== (phase === "before" ? input.deployment : receipt) ||
@@ -105,10 +131,10 @@ export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
       p.referenceVersionSource !== "wrangler" ||
       p.referenceBindingInspection?.namePresence !== "present" ||
       p.referenceBindingInspection?.type !== "secret_text" ||
-      !["matching", "unverified"].includes(p.runtimeMetadataParity) ||
+      !runtimeMatches ||
       !bindingParity ||
-      p.status !== (phase === "before" ? "different_script" : "matching_script") ||
-      p.scriptEtagEqual !== (phase !== "before")) deny("DEPLOYMENT_CAS_MISMATCH");
+      p.status !== (!vm2 && phase === "before" ? "different_script" : "matching_script") ||
+      p.scriptEtagEqual !== (vm2 || phase !== "before")) deny("DEPLOYMENT_CAS_MISMATCH");
   return true;
 }
 export function verifyHealth(health, phase) {
@@ -180,14 +206,19 @@ async function health(fetchImpl) {
 }
 const provenance = (input, compare) =>
   compare({ accountId: input.accountId, token: input.token, referenceVersionId: input.targetVersion,
-    ...(CATALOG.plannedPlainVarAddition === undefined ? {} : { plannedPlainVarAddition: CATALOG.plannedPlainVarAddition }) });
+    ...(!input.vm2Lane || input.vm2Lane === "none" ? {} : { vm2Lane: input.vm2Lane }),
+    ...(CATALOG.plannedPlainVarAddition === undefined ? {} : { plannedPlainVarAddition: CATALOG.plannedPlainVarAddition }),
+    ...(CATALOG.plannedRequestSignalOptIn === undefined ? {} : { plannedRequestSignalOptIn: CATALOG.plannedRequestSignalOptIn }) });
 const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /** "deployed" when an earlier activation of the same code already deployed it and only its
  * preparation failed: the pinned deployment then runs a script identical to the staged one. */
 export async function preflight(input, {compare = compareWorkerVersions, fetchImpl = fetch, codeOnly = false} = {}) {
   const first = await provenance(input, compare);
-  if (first?.status === "matching_script") {
+  const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch";
+  // Metadata-only VM2 transitions intentionally retain the same deployed JS.
+  // "matching_script" alone can never mean the requested metadata is live.
+  if (first?.status === "matching_script" && (!vm2 || first.activeVersionId === input.targetVersion)) {
     verifyProvenance(first, input, "after", input.deployment);
     (codeOnly ? verifyCodeOnlyHealth : (value) => verifyHealth(value, "deployed"))(await health(fetchImpl));
     verifyProvenance(await provenance(input, compare), input, "after", input.deployment);
@@ -213,6 +244,7 @@ export async function deployOnce(input, {
       accountId: input.accountId, token: input.token,
       operationId: input.stageOperationId, expectedVersionId: input.targetVersion,
       requiredActiveVersionId: input.activeVersion,
+      ...(input.vm2Lane && input.vm2Lane !== "none" ? { verifyInheritance: true } : {}),
     }, {fetchImpl});
   } catch { deny("STAGE_INVENTORY_UNVERIFIED"); }
   if (observed?.count !== 1 || observed.versionId !== input.targetVersion) deny("STAGE_INVENTORY_UNVERIFIED");
@@ -309,9 +341,11 @@ const BUILD_MISMATCH_ATTEMPTS = 20;
 const BUILD_MISMATCH_DELAY_MS = 30000;
 
 export async function prepareOnce(input, {compare = compareWorkerVersions, fetchImpl = fetch, sleep = sleepDefault, codeOnly = false} = {}) {
+  const metadataOnly = input.vm2Lane === "native" || input.vm2Lane === "launch";
   if (!UUID.test(input.newDeployment ?? "") ||
-      typeof input.prepareToken !== "string" || input.prepareToken.length < 43 ||
-      input.prepareToken === input.token) deny("PREPARE_INPUT_INVALID");
+      !metadataOnly && (typeof input.prepareToken !== "string" || input.prepareToken.length < 43 ||
+      input.prepareToken === input.token)) deny("PREPARE_INPUT_INVALID");
+  if (metadataOnly && !codeOnly) deny("VM2_PREPARE_MUTATION_FORBIDDEN");
   verifyProvenance(await provenance(input, compare), input, "after", input.newDeployment);
   (codeOnly ? verifyCodeOnlyHealth : (value) => verifyHealth(value, "deployed"))(await health(fetchImpl));
   verifyProvenance(await provenance(input, compare), input, "after", input.newDeployment);
@@ -357,16 +391,16 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
     requireExactSource(manifest);
     const input = parseInput(process.env, mode);
     if (mode === "preflight") {
-      await preflight(input, { codeOnly: CATALOG.mode === "code-only" });
+      await preflight(input, { codeOnly: CATALOG.mode === "code-only" || input.vm2Lane !== "none" });
       console.log("EDGE_CATALOG_PREFLIGHT_VERIFIED");
     } else if (mode === "deploy") {
-      const receipt = await deployOnce(input, {codeOnly: CATALOG.mode === "code-only", onWriteAcknowledged: id => console.log("EDGE_CATALOG_DEPLOYMENT_WRITE_ACK id=" + id)});
+      const receipt = await deployOnce(input, {codeOnly: CATALOG.mode === "code-only" || input.vm2Lane !== "none", onWriteAcknowledged: id => console.log("EDGE_CATALOG_DEPLOYMENT_WRITE_ACK id=" + id)});
       if (!process.env.GITHUB_OUTPUT) deny("GITHUB_OUTPUT_MISSING");
       appendFileSync(process.env.GITHUB_OUTPUT, "deployment_id=" + receipt + "\n");
       console.log("EDGE_CATALOG_DEPLOYMENT_VERIFIED id=" + receipt);
     } else {
-      await prepareOnce(input, { codeOnly: CATALOG.mode === "code-only" });
-      console.log((CATALOG.mode === "code-only" ? "EDGE_CODE_ONLY_CONTRACT_PRESERVED" : "EDGE_CATALOG_CANDIDATE_PREPARED") + " operation=" + input.operationId);
+      await prepareOnce(input, { codeOnly: CATALOG.mode === "code-only" || input.vm2Lane !== "none" });
+      console.log((CATALOG.mode === "code-only" || input.vm2Lane !== "none" ? "EDGE_CODE_ONLY_CONTRACT_PRESERVED" : "EDGE_CATALOG_CANDIDATE_PREPARED") + " operation=" + input.operationId);
     }
   } catch (error) {
     console.error(error instanceof CatalogActivationRefused ? error.message : "EDGE_CATALOG_UNAVAILABLE");

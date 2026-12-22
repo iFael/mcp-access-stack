@@ -70,6 +70,7 @@ const stop = () => {
   socket = null; ready = false; pending = false; sequence = 0;
   try { current.close(); } catch {}
   canvas.tabIndex = -1;
+  toggle.textContent = "Controlar e exibir esta aba";
   delete canvas.dataset.mcpVm2ControlIdle;
   status("Controle encerrado. O acompanhamento continua.");
 };
@@ -116,6 +117,7 @@ toggle.addEventListener("click", event => {
         current.send(JSON.stringify({ type:"proof", id:m.id, signature }));
       } else if (m.type === "ready" && !ready && pendingProof) {
         ready = true; canvas.tabIndex = 0;
+        toggle.textContent = "Encerrar o controle";
         canvas.dataset.mcpVm2ControlIdle = "true";
         status("Controle ativo neste PC. Selecione a imagem para usar o teclado.");
       } else if (m.type === "applied" && ready && pending && m.sequence === sequence) {

@@ -4,7 +4,8 @@
     "rootDir": ".",
     "outDir": "dist",
     "tsBuildInfoFile": "dist/tsconfig.tsbuildinfo",
-    "composite": true
+    "composite": true,
+    "rewriteRelativeImportExtensions": true
   },
   "include": ["**/*.ts"],
   "exclude": ["dist/**", "test/**", "jest.config.ts", "tsconfig.test.json", "**/*.test.ts"],

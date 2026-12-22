@@ -36,7 +36,7 @@ export class BrowserNetworkGuardProxy {
   private readonly username = "mcp";
   private readonly password = randomBytes(32).toString("base64url");
   private readonly authorizationHeader: string;
-  private server: Server | undefined;
+  private listener: { server: Server; sockets: Set<Duplex> } | undefined;
   private proxyUrl: URL | undefined;
   private quarantined = true;
   private readonly protectedOrigins: ReadonlySet<string> | undefined;
@@ -68,9 +68,12 @@ export class BrowserNetworkGuardProxy {
   async start(): Promise<URL> {
     if (this.proxyUrl) return new URL(this.proxyUrl.href);
     const guardedSockets = new WeakSet<Duplex>();
+    const sockets = new Set<Duplex>();
     const guardSocket = (socket: Duplex): void => {
       if (guardedSockets.has(socket)) return;
       guardedSockets.add(socket);
+      sockets.add(socket);
+      socket.once("close", () => { sockets.delete(socket); });
       socket.on("error", () => {
         if (!socket.destroyed) socket.destroy();
       });
@@ -103,19 +106,24 @@ export class BrowserNetworkGuardProxy {
         "The browser network guard could not acquire a loopback port.",
       );
     }
-    this.server = server;
+    this.listener = { server, sockets };
     this.proxyUrl = new URL(`http://127.0.0.1:${address.port}`);
     return new URL(this.proxyUrl.href);
   }
 
   async stop(): Promise<void> {
-    const server = this.server;
-    this.server = undefined;
+    const listener = this.listener;
+    this.listener = undefined;
     this.proxyUrl = undefined;
     this.enabledPrivateHosts.clear();
     this.beginQuarantine();
-    if (!server) return;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (!listener) return;
+    const { server, sockets } = listener;
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      // HTTP server.close() waits for CONNECT tunnels without closing them.
+      for (const socket of sockets) socket.destroy();
+    });
   }
 
   enableOrigin(origin: string, expiresAt?: string): void {

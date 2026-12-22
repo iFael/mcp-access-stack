@@ -159,8 +159,28 @@ with module.maintenance(pathlib.Path(sys.argv[2]).parent, os.getegid()) as fd:
         self.assertEqual(child.call_args.kwargs["env"], {**wrap.SAFE, "CREDENTIALS_DIRECTORY": fixed})
         self.assertEqual(child.call_args.kwargs["pass_fds"], (3,))
 
+    def test_live_desktop_input_requires_exact_opt_in(self):
+        fixed = "/run/credentials/mcp-vm2-browser-only.service"
+        flag = "MCP_VM2_DESKTOP_INPUT_ENABLED"
+        for supplied in (None, "false", "True", "1", "true ", "true"):
+            with self.subTest(supplied=supplied):
+                env = {"CREDENTIALS_DIRECTORY": fixed, "NODE_OPTIONS": "--not-allowed"}
+                if supplied is not None:
+                    env[flag] = supplied
+                with patch.dict(wrap.os.environ, env, clear=True), patch.object(
+                    wrap.os, "get_inheritable", return_value=False
+                ), patch.object(wrap.subprocess, "Popen") as child:
+                    wrap.start_gateway(Path("/verified/release"), 3)
+                expected = {**wrap.SAFE, "CREDENTIALS_DIRECTORY": fixed}
+                if supplied == "true":
+                    expected[flag] = "true"
+                self.assertEqual(child.call_args.kwargs["env"], expected)
+
     def test_off_proof_does_not_inherit_credential_directory(self):
-        with patch.dict(wrap.os.environ, {"CREDENTIALS_DIRECTORY": "/run/credentials/mcp-vm2-browser-only.service"},
+        with patch.dict(wrap.os.environ, {
+            "CREDENTIALS_DIRECTORY": "/run/credentials/mcp-vm2-browser-only.service",
+            "MCP_VM2_DESKTOP_INPUT_ENABLED": "true",
+        },
                         clear=True), patch.object(wrap, "only_wrapper", return_value=True), patch.object(
             wrap.subprocess, "run", return_value=Mock(returncode=0, stdout=b"VM2_BROWSER_ONLY_VERIFIED_OFF\n")
         ) as proof:

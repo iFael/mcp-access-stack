@@ -1,0 +1,43 @@
+# Inert. Separate from browser-only service and its enrollment credentials.
+# Install and enable only via approved protected host provisioning.
+[Unit]
+Description=MCP VM2 authenticated outbound browser launch relay
+After=network-online.target mcp-vm2-launch-broker.socket
+Wants=network-online.target
+Requires=mcp-vm2-launch-broker.socket
+ConditionPathIsRegular=/etc/mcp-vm2/launch-relay/edge-origin
+ConditionPathIsRegular=/etc/mcp-vm2/launch-relay/relay-token
+
+[Service]
+Type=exec
+User=mcp-vm2-launch-authority
+Group=mcp-vm2-launch-authority
+ExecStart=/usr/bin/python3 -I -B /opt/mcp-vm2-browser-only/bootstrap/mcp-vm2-launch-relay.py
+LoadCredential=edge-origin:/etc/mcp-vm2/launch-relay/edge-origin
+LoadCredential=relay-token:/etc/mcp-vm2/launch-relay/relay-token
+UMask=0077
+WorkingDirectory=/
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+Restart=on-failure
+RestartSec=15s
+RestartPreventExitStatus=1
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=multi-user.target

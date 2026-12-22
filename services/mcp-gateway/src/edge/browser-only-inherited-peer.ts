@@ -4,6 +4,9 @@ import {
   decodeBrowserOnlyJpeg, encodeBrowserOnlyFrameWire, MAX_BROWSER_ONLY_FRAME_WIRE_BYTES, MAX_BROWSER_ONLY_JPEG_BYTES,
   matchBrowserOnlyDesktopBinding, parseBrowserOnlyDesktopWire, parseBrowserOnlySiteOpen,
   projectBrowserOnlyPassiveTabsBinding, readBrowserOnlyFrameWire, readBrowserOnlyOpenAck,
+  createBrowserOnlyCloseLatch, readBrowserOnlyCloseSite, readBrowserOnlyCloseSiteV2,
+  encodeBrowserOnlyCloseResultV2, sameBrowserOnlyMemberLease,
+  type BrowserOnlyCloseCommand, type BrowserOnlyCloseCommandV2,
   type BrowserOnlyDesktopWireRequest, type BrowserOnlyDesktopWireResult,
   type BrowserOnlyInheritedGrant, type BrowserOnlyOpenAck, type BrowserOnlyOpenCommand,
 } from "@vs-code-gpt/shared";
@@ -23,11 +26,26 @@ export type BrowserOnlyInheritedPeerContext = Readonly<{
   worker: Worker;
   // Independent deployment authority, not a viewer/open grant or a WSS opcode.
   authorizeTabs?(opened: Opened): boolean;
+  close?: Readonly<{
+    begin(): boolean;
+    page(command: BrowserOnlyCloseCommand, signal: AbortSignal): Promise<boolean>;
+    reaped(signal: AbortSignal): Promise<boolean>;
+    off(signal: AbortSignal): Promise<boolean>;
+    failed(): void;
+  }>;
+  closeV2?: Readonly<{
+    beginLast(): boolean;
+    page(command: BrowserOnlyCloseCommandV2, signal: AbortSignal): Promise<boolean>;
+    reaped(signal: AbortSignal): Promise<boolean>;
+    off(signal: AbortSignal): Promise<boolean>;
+    failed(): void;
+  }>;
   site: Readonly<{
     // Backed by protected live state, never by data from the socket or viewer cookie.
     authorizeOpen(command: BrowserOnlyOpenCommand): boolean;
     open(command: BrowserOnlyOpenCommand, signal: AbortSignal): Promise<BrowserOnlyOpenAck | null>;
     cancel(operationId: string): void;
+    fenceMember?(command: BrowserOnlyCloseCommandV2): boolean;
     authorizeFrame(grant: BrowserOnlyInheritedGrant, opened: Opened): boolean;
     // Protected local authority is an additional veto, not a desktop grant.
     // Only the admitted Edge B wire can carry the external PoP decision.
@@ -65,12 +83,17 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
       context.worker.signal.aborted || typeof context.worker.read !== "function" ||
       typeof context.site?.authorizeOpen !== "function" || typeof context.site.authorizeFrame !== "function" ||
       typeof context.site.open !== "function" || typeof context.site.cancel !== "function") return null;
-  const { lifetime, site, worker, authorizeTabs } = context;
+  const { lifetime, site, worker, authorizeTabs, close, closeV2 } = context;
+  if (close && closeV2) return null;
   const { ownerUserId, sessionId, taskId } = context.binding;
   if (!ownerUserId || !sessionId || !taskId) return null;
   serving.add(socket);
   let closed = false;
-  let consumed = false;
+  let closing = false;
+  const usedOpens = new Set<string>();
+  const usedCloses = new Set<string>();
+  let initial: BrowserOnlyOpenCommand | undefined;
+  let closingMember: SiteOperation | undefined;
   type SiteOperation = {
     command: BrowserOnlyOpenCommand; startedAt: number; abort: AbortController;
     timeout: ReturnType<typeof setTimeout>; opened?: Opened;
@@ -79,7 +102,11 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     grant: BrowserOnlyInheritedGrant; identity: string; abort: AbortController;
     timeout: ReturnType<typeof setTimeout>; seen: Set<string>; reading: boolean;
   };
-  let operation: SiteOperation | undefined;
+  const operations = new Map<string, SiteOperation>();
+  const anchor = () => [...operations.values()].find(member => member.opened !== undefined);
+  const lookupPage = (tabId: string, revision: number) => [...operations.values()].find(member =>
+    member.opened?.ack.tabId === tabId && member.opened.ack.selectionRevision === revision);
+  const admitted = (member: SiteOperation) => operations.get(member.command.operationId) === member;
   let acting: BrowserOnlyDesktopWireRequest | undefined;
   let active: ActiveView | undefined;
   let tabsDriver: ReturnType<typeof attachBrowserOnlyTabsDriver> | undefined;
@@ -88,8 +115,9 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
   const grants = new Set<string>();
 
   function live(): boolean {
-    return !closed && !lifetime.aborted && !worker.signal.aborted && socket.readyState === WebSocket.OPEN;
+    return !closed && !closing && !lifetime.aborted && !worker.signal.aborted && socket.readyState === WebSocket.OPEN;
   }
+  const onWorkerEnd = () => { if (!closing) stop(); };
   function send(payload: string): boolean {
     if (!live() || Buffer.byteLength(payload) > MAX_BROWSER_ONLY_FRAME_WIRE_BYTES ||
         socket.bufferedAmount > MAX_BROWSER_ONLY_FRAME_WIRE_BYTES) return false;
@@ -103,10 +131,10 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     if (notify) send(encodeBrowserOnlyFrameWire({ type: "ended", version: 1, grantId: view.grant.grantId }));
   }
   function endSite(prior: SiteOperation, notify: boolean) {
-    if (operation !== prior) return;
-    operation = undefined;
+    if (!admitted(prior)) return;
+    operations.delete(prior.command.operationId);
     clearTimeout(prior.timeout);
-    if (active) endView(active, notify);
+    if (active && prior.opened?.ack.tabId === active.grant.tabId) endView(active, notify);
     prior.abort.abort();
     try { site.cancel(prior.command.operationId); } catch { stop(); }
   }
@@ -114,13 +142,13 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     if (closed) return;
     closed = true;
     lifetime.removeEventListener("abort", stop);
-    worker.signal.removeEventListener("abort", stop);
+    worker.signal.removeEventListener("abort", onWorkerEnd);
     socket.off("message", receive);
     socket.off("close", stop);
     tabsDriver?.();
     stopPhase?.();
     // Retain the blocking WeakSet entry for this socket, even after disposal.
-    if (operation) endSite(operation, false);
+    for (const member of operations.values()) endSite(member, false);
     if (active) endView(active, false);
   }
   function canOpen(command: BrowserOnlyOpenCommand): boolean {
@@ -132,28 +160,32 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     const opened = current.opened;
     const cmd = current.command;
     const now = Date.now();
-    if (!live() || current !== operation || !opened || current.abort.signal.aborted ||
+    if (!live() || !admitted(current) || !opened || current.abort.signal.aborted ||
         now < current.startedAt || now >= grant.expiresAtMs || now >= cmd.leaseExpiresAtMs ||
         grant.ownerUserId !== ownerUserId || grant.taskId !== taskId || grant.registrationId !== cmd.registrationId ||
         grant.slotRevision !== cmd.slotRevision || grant.runtimeId !== cmd.runtimeId || grant.browserEpoch !== cmd.browserEpoch ||
         grant.attemptId !== cmd.attemptId || grant.connectionGeneration !== cmd.connectionGeneration ||
         grant.leaseExpiresAtMs !== cmd.leaseExpiresAtMs || grant.tabId !== opened.ack.tabId ||
         grant.selectionRevision !== opened.ack.selectionRevision) return false;
-    try { return site.authorizeFrame(grant, opened) === true && live() && current === operation; } catch { return false; }
+    try { return site.authorizeFrame(grant, opened) === true && live() && admitted(current); } catch { return false; }
   }
   function startSite(command: BrowserOnlyOpenCommand) {
-    if (consumed || !canOpen(command)) return;
-    consumed = true; // One dedicated Worker/task, no reopen under uncertain IPC.
+    if (closingMember || !canOpen(command) || usedOpens.has(command.operationId) ||
+        usedOpens.size >= (closeV2 ? 4 : 1) || operations.size >= (closeV2 ? 2 : 1) ||
+        [...operations.values()].some(member => !member.opened) ||
+        (closeV2 && (!command.originSha256 || initial && (!operations.size || !sameBrowserOnlyMemberLease(initial, command))))) return;
+    usedOpens.add(command.operationId);
+    initial ??= command;
     const current: SiteOperation = {
       command, startedAt: Date.now(), abort: new AbortController(),
       timeout: setTimeout(() => endSite(current, true), Math.max(0, command.expiresAtMs - Date.now())),
     };
     current.timeout.unref();
-    operation = current;
+    operations.set(command.operationId, current);
     void (async () => {
-      if (!canOpen(command) || current !== operation) { endSite(current, false); return; }
+      if (!canOpen(command) || !admitted(current)) { endSite(current, false); return; }
       const ack = readBrowserOnlyOpenAck(await site.open(command, current.abort.signal));
-      if (!live() || current !== operation || current.abort.signal.aborted) return;
+      if (!live() || !admitted(current) || current.abort.signal.aborted) return;
       if (Date.now() < current.startedAt || !canOpen(command)) { endSite(current, true); return; }
       const valid = ack?.operationId === command.operationId && ack.tab.taskId === taskId &&
         ack.tab.purpose === command.siteId ? ack : null;
@@ -169,7 +201,7 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     })().catch(() => endSite(current, true));
   }
   function startFrame(grant: BrowserOnlyInheritedGrant, requestId: string) {
-    const current = operation;
+    const current = lookupPage(grant.tabId, grant.selectionRevision);
     if (!current || !canFrame(current, grant)) {
       if (active?.grant.grantId === grant.grantId) endView(active, true);
       return;
@@ -207,7 +239,7 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     })().catch(() => endView(selected, true)).finally(() => { selected.reading = false; });
   }
   function startDesktop(request: BrowserOnlyDesktopWireRequest) {
-    const selected = operation;
+    const selected = operations.get(request.binding.operationId);
     const opened = selected?.opened;
     const apply = worker.desktopInput?.bind(worker);
     const authorize = site.authorizeDesktop?.bind(site);
@@ -226,11 +258,11 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
       AbortSignal.timeout(request.expiresAtMs - deadline)]);
     const current = () => {
       const now = Date.now();
-      if (terminal.aborted || !live() || operation !== selected || selected.opened !== opened ||
+      if (terminal.aborted || !live() || !admitted(selected) || selected.opened !== opened ||
           now < deadline || now >= request.expiresAtMs || now >= leaseExpiresAtMs) return false;
       try {
         return authorize(request, opened) === true && !terminal.aborted && live() &&
-          operation === selected && selected.opened === opened && Date.now() < request.expiresAtMs;
+          admitted(selected) && selected.opened === opened && Date.now() < request.expiresAtMs;
       } catch { return false; }
     };
     if (!current()) return;
@@ -245,11 +277,96 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
       if (acting === request) acting = undefined;
     });
   }
+  function startClose(raw: string): void {
+    const current = anchor();
+    const opened = current?.opened;
+    if (!close || !current || !opened || !live() || !opened.command.originSha256 || !readBrowserOnlyCloseSite(raw)) return;
+    const { expiresAtMs: _openDeadline, originSha256, ...binding } = opened.command;
+    const { tabId, selectionRevision } = opened.ack;
+    const latch = createBrowserOnlyCloseLatch({ ...binding, originSha256, tabId, selectionRevision }, {
+      closeTransportLifetime: lifetime,
+    }, {
+      fenceData() {
+        if (!live() || !admitted(current) || !close.begin()) return false;
+        closing = true;
+        operations.delete(current.command.operationId);
+        clearTimeout(current.timeout);
+        if (active) endView(active, false);
+        tabsDriver?.();
+        stopPhase?.();
+        // Fence old data requests without sending the unrelated cancel
+        // opcode: the admitted Page is about to retire via exact IPC.
+        current.abort.abort();
+        return true;
+      },
+      proveOwnedPageAndRulesRetired: (command, signal) => close.page(command, signal),
+      proveDedicatedWorkerReaped: signal => close.reaped(signal),
+      proveInstalledSlotOff: signal => close.off(signal),
+    });
+    void latch.accept(raw).then(reply => {
+      if (!closing) return;
+      if (!reply || closed || lifetime.aborted || socket.readyState !== WebSocket.OPEN ||
+          socket.bufferedAmount > MAX_INBOUND_BYTES) { close.failed(); return; }
+      // Leave this socket in close-only mode until the Edge closes it after
+      // commit, or the original lease expires. A local send is not durable ACK.
+      try { socket.send(reply, error => { if (error) close.failed(); }); } catch { close.failed(); }
+    });
+  }
+  function startCloseV2(raw: string) {
+    const port = closeV2;
+    const command = readBrowserOnlyCloseSiteV2(raw);
+    if (!port || !command || !live() || closingMember || usedCloses.size >= 4 ||
+        usedCloses.has(command.closeOperationId)) return;
+    const target = operations.get(command.binding.operationId);
+    const opened = target?.opened;
+    const last = command.expectedRetirement === "browser-slot-off";
+    if (!target || !opened || !opened.command.originSha256 || operations.size !== (last ? 1 : 2) ||
+        [...operations.values()].some(member => !member.opened)) return;
+    const { expiresAtMs: _openDeadline, originSha256, ...binding } = opened.command;
+    const { tabId, selectionRevision } = opened.ack;
+    if (!matchBrowserOnlyDesktopBinding(command.binding, { ...binding, originSha256, tabId, selectionRevision })) return;
+    const other = last ? undefined : [...operations.values()].find(member => member !== target);
+    const entered = Date.now();
+    if (entered >= command.deadlineAtMs || !site.fenceMember?.(command)) return;
+    if (last && !port.beginLast()) { port.failed(); return; }
+    closingMember = target;
+    usedCloses.add(command.closeOperationId);
+    operations.delete(binding.operationId);
+    clearTimeout(target.timeout);
+    if (active?.grant.tabId === tabId) endView(active, false);
+    if (last) {
+      closing = true;
+      tabsDriver?.();
+      stopPhase?.();
+    }
+    target.abort.abort();
+    const signal = AbortSignal.any([lifetime, ...(last ? [] : [worker.signal]),
+      AbortSignal.timeout(Math.max(1, command.deadlineAtMs - entered))]);
+    const exact = () => !closed && !signal.aborted && closingMember === target &&
+      Date.now() >= entered && Date.now() < command.deadlineAtMs &&
+      socket.readyState === WebSocket.OPEN && (last ? closing && operations.size === 0 :
+        live() && operations.size === 1 && !!other && admitted(other) && !other.abort.signal.aborted);
+    void (async () => {
+      if (!exact() || !await port.page(command, signal) || !exact() ||
+          (last && (!await port.reaped(signal) || !exact() || !await port.off(signal))) || !exact()) {
+        port.failed(); return;
+      }
+      const wire = encodeBrowserOnlyCloseResultV2(command, command.expectedRetirement);
+      if (!wire || !exact() || socket.bufferedAmount > MAX_INBOUND_BYTES) { port.failed(); return; }
+      try {
+        socket.send(wire, error => { if (error) port.failed(); });
+        if (!last) closingMember = undefined;
+      } catch { port.failed(); }
+    })().catch(() => port.failed());
+  }
   function receive(raw: RawData, binary: boolean) {
+    if (closing) return;
     if (!live()) { stop(); return; }
     if (binary || !Buffer.isBuffer(raw) || raw.byteLength > MAX_INBOUND_BYTES) return;
     let text: string;
     try { text = textDecoder.decode(raw); } catch { return; }
+    if (text.startsWith('{"type":"close-site",')) { if (!closeV2) startClose(text); return; }
+    if (text.startsWith('{"type":"close-site-v2",')) { if (closeV2) startCloseV2(text); return; }
     if (text.startsWith('{"type":"desktop-input",')) {
       const packet = parseBrowserOnlyDesktopWire(text);
       if (packet?.type === "desktop-input") startDesktop(packet);
@@ -263,8 +380,9 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     if (text.startsWith('{"type":"open-')) {
       const packet = readOpenEnvelope(text);
       if (packet?.type === "open-site") startSite(packet.command);
-      else if (packet?.type === "open-cancel" && operation?.command.operationId === packet.operationId) {
-        endSite(operation, true);
+      else if (packet?.type === "open-cancel") {
+        const member = operations.get(packet.operationId);
+        if (member) endSite(member, true);
       }
       return;
     }
@@ -273,13 +391,13 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     else if (packet?.type === "cancel" && active?.grant.grantId === packet.grantId) endView(active, false);
   }
   const tabAdmissionCurrent = (selected: SiteOperation, opened: Opened) => {
-    if (!authorizeTabs || !live() || operation !== selected || selected.opened !== opened ||
+    if (!authorizeTabs || !live() || !admitted(selected) || selected.opened !== opened ||
         selected.abort.signal.aborted || !(Date.now() < selected.command.leaseExpiresAtMs)) return false;
-    try { return authorizeTabs(opened) === true && live() && operation === selected && !selected.abort.signal.aborted; }
+    try { return authorizeTabs(opened) === true && live() && admitted(selected) && !selected.abort.signal.aborted; }
     catch { return false; }
   };
   const listTabs: BrowserOnlyPassiveTabsRead = async signal => {
-    const current = operation;
+    const current = anchor();
     const opened = current?.opened;
     if (!current || !opened || !authorizeTabs || !worker.listTabs || !(signal instanceof AbortSignal)) return null;
     const terminal = AbortSignal.any([signal, lifetime, worker.signal, current.abort.signal]);
@@ -295,7 +413,7 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
       signal: lifetime,
       peerDispatch: {
         authorizeResult() {
-          const selected = operation;
+          const selected = anchor();
           return !!selected?.opened && tabAdmissionCurrent(selected, selected.opened);
         },
         send,
@@ -306,13 +424,13 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
   if (observeWorkerPhase) {
     stopPhase = createBrowserOnlyPhaseRelay(phaseChannel.link, AbortSignal.any([lifetime, worker.signal]),
       async (requested, signal) => {
-        const current = operation;
+        const current = lookupPage(requested.tabId, requested.selectionRevision);
         const opened = current?.opened;
         if (!current || !opened ||
             JSON.stringify(requested.binding) !== JSON.stringify(projectBrowserOnlyPassiveTabsBinding(current.command)) ||
             requested.tabId !== opened.ack.tabId || requested.selectionRevision !== opened.ack.selectionRevision) return null;
         const terminal = AbortSignal.any([signal, lifetime, worker.signal, current.abort.signal]);
-        const currentSelection = () => !terminal.aborted && live() && operation === current &&
+        const currentSelection = () => !terminal.aborted && live() && admitted(current) &&
           current.opened === opened && Date.now() >= current.startedAt && Date.now() < current.command.leaseExpiresAtMs;
         if (!currentSelection()) return null;
         const observed = await observeWorkerPhase(requested, terminal, currentSelection);
@@ -324,7 +442,7 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
   socket.once("close", stop);
   socket.once("error", stop);
   lifetime.addEventListener("abort", stop, { once: true });
-  worker.signal.addEventListener("abort", stop, { once: true });
+  worker.signal.addEventListener("abort", onWorkerEnd, { once: true });
   // No await between listener registration and transport relinquishing the
   // inbox. This callback feeds only this peer, never EventEmitter replay.
   if (!live() || (drainEarly && !drainEarly(receive))) { stop(); return null; }

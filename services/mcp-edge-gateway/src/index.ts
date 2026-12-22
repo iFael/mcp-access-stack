@@ -18,7 +18,10 @@ import {
 import { authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrowserOnlyIngress,
   type BrowserOnlyProtectedWireGate } from "./control-plane/browser-only-wire.js";
 
+import { authorizeBrowserOnlyLaunchRelay, isBrowserOnlyLaunchRelayRequest } from "./control-plane/browser-only-launch-relay.js";
+
 export { McpSession };
+export { Vm2LaunchAuthority } from "./vm2-launch-authority.js";
 
 export function createEdgeWorker(browserOnlyGate?: BrowserOnlyProtectedWireGate) {
   return {
@@ -33,6 +36,15 @@ export default createEdgeWorker();
 async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOnlyGate?: BrowserOnlyProtectedWireGate): Promise<Response> {
     const latencyEntry = { monotonic: performance.now(), wall: Date.now() };
     const url = new URL(request.url);
+    if (url.pathname === "/v1/reserved") {
+      return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    }
+    if (isBrowserOnlyLaunchRelayRequest(request)) {
+      if (!(await authorizeBrowserOnlyLaunchRelay(request, env))) {
+        return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+      }
+      return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
+    }
     if (url.pathname === BROWSER_ONLY_DESKTOP_SETUP_PATH) {
       if (!acceptsBrowserOnlyDesktopSetup(request, readBrowserOnlyDesktopOrigin(env))) {
         return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
@@ -324,7 +336,8 @@ async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOn
       if (env.MCP_EDGE_ENABLED !== "true") {
         return jsonResponse({ error: "edge_not_enabled" }, 503);
       }
-      return url.pathname === "/mcp" ? measureEdgeMcpRequest(request, r => session.fetch(r), latencyEntry) : session.fetch(request);
+      return url.pathname === "/mcp" ? measureEdgeMcpRequest(request, r => session.fetch(r), latencyEntry,
+        env.MCP_VM2_LAUNCH_RELAY_ENABLED === "true" && !!env.MCP_VM2_LAUNCH_SIGNER) : session.fetch(request);
     }
 
     return jsonResponse({ error: "not_found" }, 404);

@@ -6,6 +6,9 @@ import { isDeepStrictEqual } from "node:util";
 import type { BrowserContext, Page } from "playwright";
 import type { AuthorizedSitePolicy } from "../../domain/authorized-site-policy.js";
 import type { BrowserOnlyNativeAllowRule } from "../../services/vm2-native-site-policy.js";
+// The OFF packager also imports this module directly in Node before running
+// the installed Worker. The Worker build rewrites this source path to .js.
+import { createVm2NativeRuleBook } from "../../services/vm2-native-tab-rules.ts";
 
 const BROWSER_ONLY_DNR_SCOPE_RULESET = "deny_unless_owned";
 
@@ -164,9 +167,13 @@ export type LocalNativeGroup = Readonly<{
   member(page: Page): AbortSignal | null;
   bind(page: Page): Promise<Readonly<{ tabId: number; windowId: number; groupId: number }> | null>;
   networkCurrent?(page: Page): boolean;
+  confirmNetworkMember?(page: Page): Promise<boolean>;
   authorizeNetwork?(page: Page, policy: AuthorizedSitePolicy, isCurrent: () => boolean):
-    Promise<(() => Promise<void>) | null>;
+    Promise<((requireReadback?: true) => Promise<void>) | null>;
 }>;
+
+type NativeRuleBook = ReturnType<typeof createVm2NativeRuleBook>;
+type NativeRulePlan = NonNullable<ReturnType<NativeRuleBook["reserve"]>>;
 
 function nativeRuleReadbackMatches(
   actual: readonly BrowserOnlyNativeAllowRule[] | null, expected: readonly BrowserOnlyNativeAllowRule[],
@@ -209,9 +216,8 @@ export async function observeBrowserOnlyNativeGroup(
   }
   const byPage = new WeakMap<Page, AbortSignal>();
   const byNativePage = new WeakMap<Page, number>();
-  let nativeRules: readonly BrowserOnlyNativeAllowRule[] = [];
-  let nativeBusy = false;
-  let networkOwner: Page | undefined;
+  let ruleBook: NativeRuleBook | undefined;
+  const networkOwners = new Map<Page, NativeRulePlan["binding"]>();
   const byTab = new Map<number, { abort: AbortController; groupId: number; windowId: number }>();
   let group: { id: number; windowId: number } | undefined;
   let binding = false;
@@ -222,6 +228,8 @@ export async function observeBrowserOnlyNativeGroup(
     clearTimeout(checkDeadline);
     lifetime.removeEventListener("abort", stop);
     context.off("close", stop);
+    ruleBook?.end();
+    networkOwners.clear();
     for (const item of byTab.values()) item.abort.abort();
     byTab.clear();
     void observer.close().catch(() => {});
@@ -231,10 +239,11 @@ export async function observeBrowserOnlyNativeGroup(
   const live = () => !lifetime.aborted && !ended.signal.aborted && !observer.isClosed() && observer.url() === observerUrl;
   observer.once("close", stop);
   observer.once("crash", stop);
-  const retire = (tabId: number) => {
+  const retire = (tabId: number, expected?: AbortController) => {
     const item = byTab.get(tabId);
-    item?.abort.abort();
+    if (!item || (expected !== undefined && item.abort !== expected)) return;
     byTab.delete(tabId);
+    item.abort.abort();
   };
   try {
     await observer.goto(observerUrl);
@@ -308,28 +317,37 @@ export async function observeBrowserOnlyNativeGroup(
   };
   void check();
 
-  const writeNativeRules = async (next: readonly BrowserOnlyNativeAllowRule[]) => {
-    const actual = await observer.evaluate(async ({ previous, next, ruleset, id }) => {
+  const writeNativeRules = async (plan: NativeRulePlan, book: NativeRuleBook) => {
+    const actual = await observer.evaluate(async ({ before, add, remove, ruleset, id }) => {
       const chrome = (globalThis as GroupChrome).chrome;
       const dnr = chrome.declarativeNetRequest;
       if (chrome.runtime.id !== id || !dnr) return null;
       const enabled = await dnr.getEnabledRulesets();
       if (enabled.length !== 1 || enabled[0] !== ruleset) return null;
-      const current = (await dnr.getSessionRules()).sort((a, b) => a.id - b.id);
-      if (current.length !== previous.length || current.some((rule, index) => rule.id !== previous[index])) return null;
-      for (const { condition } of next) {
+      const normalize = (value: unknown, key = ""): unknown => {
+        if (Array.isArray(value)) return key === "resourceTypes" || key === "requestMethods"
+          ? [...value].sort() : value.map(item => normalize(item));
+        if (value && typeof value === "object") {
+          return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+            .map(([field, item]) => [field, normalize(item, field)]));
+        }
+        return value;
+      };
+      for (const { condition } of add) {
         const check = await dnr.isRegexSupported({ regex: condition.regexFilter, isCaseSensitive: true });
         if (!check.isSupported) return null;
       }
-      await dnr.updateSessionRules({ removeRuleIds: previous, addRules: next });
-      return (await dnr.getSessionRules()).sort((a, b) => a.id - b.id);
-    }, { previous: nativeRules.map(rule => rule.id), next, ruleset: BROWSER_ONLY_DNR_SCOPE_RULESET,
-      id: extensionOrigin.slice("chrome-extension://".length) });
-    if (!live() || !nativeRuleReadbackMatches(actual, next)) {
+      const current = (await dnr.getSessionRules()).sort((a, b) => a.id - b.id);
+      if (JSON.stringify(normalize(current)) !== JSON.stringify(normalize(before))) return null;
+      await dnr.updateSessionRules({ removeRuleIds: [...remove], addRules: add });
+      return await dnr.getSessionRules();
+    }, { before: plan.expectedBefore, add: plan.addRules, remove: plan.removeRuleIds,
+      ruleset: BROWSER_ONLY_DNR_SCOPE_RULESET, id: extensionOrigin.slice("chrome-extension://".length) });
+    if (!live() || ruleBook !== book || !book.confirm(plan, actual)) {
+      book.abort(plan);
       stop();
       throw new Error("Native request policy not observed");
     }
-    nativeRules = next;
   };
 
   return Object.freeze({
@@ -338,36 +356,84 @@ export async function observeBrowserOnlyNativeGroup(
     ...(compileNetworkPolicy ? {
       networkCurrent(page: Page) {
         const membership = byPage.get(page);
-        return live() && networkOwner === page && page.context() === context &&
-          !page.isClosed() && membership !== undefined && !membership.aborted;
+        const owner = networkOwners.get(page);
+        return live() && !!owner && ruleBook?.current(owner) === true &&
+          page.context() === context && !page.isClosed() && membership !== undefined && !membership.aborted;
+      },
+      async confirmNetworkMember(page: Page): Promise<boolean> {
+        const owner = networkOwners.get(page);
+        const book = ruleBook;
+        if (!owner || !book) return false;
+        const membership = byTab.get(owner.tabId);
+        const liveWitness = () => live() && ruleBook === book && networkOwners.get(page) === owner &&
+          byNativePage.get(page) === owner.tabId && byTab.get(owner.tabId) === membership &&
+          !!membership && byPage.get(page) === membership.abort.signal && !membership.abort.signal.aborted &&
+          page.context() === context && !page.isClosed() &&
+          group?.id === owner.groupId && group?.windowId === owner.windowId &&
+          membership.groupId === owner.groupId && membership.windowId === owner.windowId &&
+          book.current(owner);
+        const verify = book.captureReadback(owner);
+        if (!verify || !liveWitness()) return false;
+        try {
+          const actual = await observer.evaluate(async ({ tabId, id, ruleset }) => {
+            const chrome = (globalThis as GroupChrome).chrome;
+            const dnr = chrome.declarativeNetRequest;
+            if (chrome.runtime.id !== id || !dnr) return null;
+            const enabled = await dnr.getEnabledRulesets();
+            if (enabled.length !== 1 || enabled[0] !== ruleset) return null;
+            const rules = await dnr.getSessionRules();
+            // Poll/queued observer events are not a current group witness.
+            const tab = await chrome.tabs.get(tabId);
+            return { tabId: tab.id, groupId: tab.groupId, windowId: tab.windowId, rules };
+          }, { tabId: owner.tabId, id: extensionOrigin.slice("chrome-extension://".length),
+            ruleset: BROWSER_ONLY_DNR_SCOPE_RULESET });
+          return !!actual && liveWitness() && actual.tabId === owner.tabId && actual.groupId === owner.groupId &&
+            actual.windowId === owner.windowId && verify(actual.rules);
+        } catch { return false; }
       },
       async authorizeNetwork(page: Page, policy: AuthorizedSitePolicy, isCurrent: () => boolean) {
         const tabId = byNativePage.get(page);
+        const observed = tabId === undefined ? undefined : byTab.get(tabId);
         const membership = byPage.get(page);
-        if (!live() || nativeBusy || networkOwner || tabId === undefined || !membership ||
-            membership.aborted || page.isClosed() || page.context() !== context ||
+        if (!live() || networkOwners.has(page) || tabId === undefined || !observed || observed.abort.signal !== membership ||
+            !membership || membership.aborted || page.isClosed() || page.context() !== context ||
             page.url() !== bindUrl || !isCurrent()) return null;
-        const rules = compileNetworkPolicy(policy, tabId);
-        if (!rules) return null;
-        nativeBusy = true;
+        const book = ruleBook ??= createVm2NativeRuleBook(observed, policy);
+        const plan = book.reserve({ tabId, groupId: observed.groupId, windowId: observed.windowId }, policy);
+        if (!plan) return null;
         try {
-          await writeNativeRules(rules);
+          const compiled = compileNetworkPolicy(policy, tabId);
+          if (!compiled || !nativeRuleReadbackMatches(compiled, plan.addRules.map((rule, index) =>
+            ({ ...rule, id: compiled[index]?.id ?? -1 })))) {
+            book.abort(plan); stop(); return null;
+          }
+          await writeNativeRules(plan, book);
+          networkOwners.set(page, plan.binding);
+          let release: Promise<void> | undefined;
+          const retireNetwork = (requireReadback?: true) => {
+            if (requireReadback && release) return Promise.reject(new Error("Native rule retirement already attempted"));
+            return release ??= (async () => {
+              if (!live()) {
+                if (requireReadback) throw new Error("Native rule retirement readback unavailable");
+                return;
+              }
+              const removal = book.retire(plan.binding);
+              if (!removal || networkOwners.get(page) !== plan.binding ||
+                  (requireReadback && (page.isClosed() || membership.aborted))) {
+                stop();
+                throw new Error("Native rule retirement is not exact");
+              }
+              try { await writeNativeRules(removal, book); }
+              catch (error) { stop(); throw error; }
+              finally { networkOwners.delete(page); }
+            })();
+          };
           if (!isCurrent() || page.isClosed() || membership.aborted) {
-            await writeNativeRules([]);
+            await retireNetwork();
             return null;
           }
-          networkOwner = page;
-          let release: Promise<void> | undefined;
-          return () => release ??= (async () => {
-            // Existing network connections are fenced by the opener before
-            // releasing rules. Never issue a second lease while retiring one.
-            nativeBusy = true;
-            try { if (live()) await writeNativeRules([]); }
-            catch (error) { stop(); throw error; }
-            finally { networkOwner = undefined; nativeBusy = false; }
-          })();
-        } catch { stop(); return null; }
-        finally { nativeBusy = false; }
+          return retireNetwork;
+        } catch { book.abort(plan); stop(); return null; }
       },
     } : {}),
     member(page: Page) {
@@ -397,13 +463,13 @@ export async function observeBrowserOnlyNativeGroup(
         byTab.set(tabId, { abort, groupId, windowId: tab.windowId });
         byPage.set(page, abort.signal);
         byNativePage.set(page, tabId);
-        const close = () => retire(tabId);
+        const close = () => retire(tabId, abort);
         page.once("close", close);
         page.once("crash", close);
         const confirmed = await observer.evaluate(id => (globalThis as GroupChrome).chrome.tabs.get(id), tabId);
         if (!live() || abort.signal.aborted || page.url() !== bindUrl ||
             confirmed.windowId !== tab.windowId || confirmed.groupId !== groupId) {
-          retire(tabId); return null;
+          retire(tabId, abort); return null;
         }
         group ??= { id: groupId, windowId: tab.windowId };
         return Object.freeze({ tabId, windowId: tab.windowId, groupId });

@@ -4,7 +4,10 @@ import { sealReceiptSnapshotPage, receiveReceiptSnapshot } from "@vs-code-gpt/sh
 import { createOraclePrivateReceiptReader } from "../../oracle-release-orchestrator/src/oracle-private-receipt-reader.js";
 import { handleReceiptReader, RECEIPT_READER_PATH, type ReceiptReaderEnv } from "../src/control-plane/receipt-reader.js";
 
-jest.unstable_mockModule("cloudflare:workers",()=>({DurableObject:class{}}),{virtual:true});
+jest.unstable_mockModule("cloudflare:workers", () => ({
+  DurableObject: class {},
+  WorkerEntrypoint: class {},
+}), { virtual: true });
 let edge: (typeof import("../src/index.js"))["default"];
 beforeAll(async()=>{edge=(await import("../src/index.js")).default;},60_000);
 const endpoint="https://fixture.workers.dev"+RECEIPT_READER_PATH;

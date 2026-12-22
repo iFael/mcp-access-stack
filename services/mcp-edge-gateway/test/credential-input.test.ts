@@ -6,6 +6,7 @@ const CREDENTIAL_DATA = CREDENTIAL_PAGE + "/input";
 import { isAllowedEdgeRequest, parseCredentialInput, importCredentialServiceKey, signCredentialServiceFrame, verifyCredentialServiceFrame } from "@mcp-access-stack/edge-protocol";
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
+  WorkerEntrypoint: class {},
   DurableObject: class {
     constructor(protected ctx: unknown) {}
   },

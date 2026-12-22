@@ -13,6 +13,10 @@
     "./browser-only-desktop-input": {
       "types": "./dist/browser-only-desktop-input.d.ts",
       "import": "./dist/browser-only-desktop-input.js"
+    },
+    "./browser-only-launch-contract": {
+      "types": "./dist/browser-only-launch-contract.d.ts",
+      "import": "./dist/browser-only-launch-contract.js"
     }
   },
   "scripts": {
