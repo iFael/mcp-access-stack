@@ -1,4 +1,4 @@
-import { isNativeBrowserProviderToolCall } from "@mcp-access-stack/edge-protocol";
+import { isNativeBrowserProviderToolCall } from "@mcp-access-stack/edge-protocol/browser-provider-tools";
 
 export type NativeBrowserProviderTarget = Readonly<{
   runtimeId: string;

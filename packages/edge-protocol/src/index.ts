@@ -403,6 +403,3 @@ export function parseAuthenticatedEdgePrincipal(value: unknown): AuthenticatedEd
 function isStringRecord(value: unknown): value is Record<string, string> {
   return isRecord(value) && Object.values(value).every((entry) => typeof entry === "string");
 }
-
-export { NATIVE_BROWSER_PROVIDER_TOOLS, isNativeBrowserProviderTool, isNativeBrowserProviderToolCall,
-  type NativeBrowserProviderTool } from "./browser-provider-tools.js";

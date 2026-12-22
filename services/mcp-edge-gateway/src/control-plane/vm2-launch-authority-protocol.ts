@@ -3,6 +3,7 @@ import {
   readVm2OffInstallIntent, vm2OffInstallIntentSha256, type Vm2OffInstallIntent,
   readVm2OffAcquirePlan,vm2OffAcquirePlanSha256,type Vm2OffAcquirePlan,
   readVm2OffPrepareIntent,vm2OffPrepareIntentSha256,type Vm2OffPrepareIntent,
+  readVm2LaunchBootBinding,type Vm2LaunchBootIntent,
 } from "@vs-code-gpt/shared/browser-only-launch-contract";
 
 export const authorityUrl = "https://vm2-launch-authority.internal/v1/reserved";
@@ -308,5 +309,49 @@ export async function signVm2OffPrepareThroughBinding(binding:Readonly<{fetch(in
     const reply=await binding.fetch(offPrepareSignerUrl,{method:"POST",redirect:"error",signal,headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify(b)});
     const x=await offInstallPrivateReply(reply,signal);
     return !signal.aborted&&currentVm2OffPrepareRequest(b)&&exactVm2Keys(x,["signature"])&&typeof x.signature==="string"&&/^[a-f0-9]{128}$/u.test(x.signature)?x.signature:null;
+  }catch{return null;}
+}
+
+export const nativeSignerRotationUrl="https://vm2-launch-authority.internal/v1/native-signer-rotation";
+type NativeSignerBinding=Vm2LaunchBootIntent["binding"];
+export type NativeSignerRotationRequest=Readonly<{genesisBinding:NativeSignerBinding;targetBinding:NativeSignerBinding;policyRevision:number;notBeforeAtMs:number}>;
+export function readNativeSignerRotationRequest(raw:unknown):NativeSignerRotationRequest|null{
+  if(!exactVm2Keys(raw,["genesisBinding","targetBinding","policyRevision","notBeforeAtMs"])||
+    typeof raw.policyRevision!=="number"||!Number.isSafeInteger(raw.policyRevision)||raw.policyRevision<=0||
+    typeof raw.notBeforeAtMs!=="number"||!Number.isSafeInteger(raw.notBeforeAtMs)||raw.notBeforeAtMs<=0)return null;
+  const genesisBinding=readVm2LaunchBootBinding(raw.genesisBinding),targetBinding=readVm2LaunchBootBinding(raw.targetBinding);
+  if(!genesisBinding||!targetBinding||genesisBinding.sourceCommit===targetBinding.sourceCommit||
+    genesisBinding.archiveSha256===targetBinding.archiveSha256)return null;
+  const stable=(b:NativeSignerBinding)=>Object.fromEntries(Object.entries(b).filter(([k])=>!["sourceCommit","archiveSha256","unitSha256"].includes(k)));
+  return JSON.stringify(stable(genesisBinding))===JSON.stringify(stable(targetBinding))?
+    {genesisBinding,targetBinding,policyRevision:raw.policyRevision,notBeforeAtMs:raw.notBeforeAtMs}:null;
+}
+export function isNativeSignerRotationRequest(r:Pick<Request,"method"|"url">):boolean{
+  return r.method==="POST"&&r.url===nativeSignerRotationUrl;
+}
+async function nativeSignerRequestSha(r:NativeSignerRotationRequest):Promise<string>{
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(r)))),
+    v=>v.toString(16).padStart(2,"0")).join("");
+}
+export async function nativeSignerRotationEvidence(x:unknown,r:NativeSignerRotationRequest):Promise<string|null>{
+  return exactVm2Keys(x,["state","requestSha256","placementSha256"])&&x.state==="rotated"&&
+    x.requestSha256===await nativeSignerRequestSha(r)&&typeof x.placementSha256==="string"&&HEX64.test(x.placementSha256)?x.placementSha256:null;
+}
+export async function handleNativeSignerRotationRequest(r:Request,token:unknown,read:(q:NativeSignerRotationRequest)=>Promise<string|null>):Promise<Response>{
+  try{
+    const json=await readVm2PrivateJson(r,nativeSignerRotationUrl,token),q=json&&readNativeSignerRotationRequest(json.value);
+    if(!json||!q||json.raw!==JSON.stringify(q)||r.signal.aborted)return vm2PrivateReply();
+    const placementSha256=await read(q);
+    if(!placementSha256||!HEX64.test(placementSha256)||r.signal.aborted)return vm2PrivateReply();
+    return vm2PrivateReply({state:"rotated",requestSha256:await nativeSignerRequestSha(q),placementSha256},200);
+  }catch{return vm2PrivateReply();}
+}
+export async function readNativeSignerRotationThroughStub(stub:Readonly<{fetch(r:Request):Promise<Response>}>,token:string,payload:unknown,signal:AbortSignal):Promise<unknown>{
+  try{
+    const q=readNativeSignerRotationRequest(payload);if(!q||!matchesVm2LaunchPrivateToken(token,token)||signal.aborted)return null;
+    const reply=await stub.fetch(new Request(nativeSignerRotationUrl,{method:"POST",redirect:"error",signal,
+      headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify(q)}));
+    const value=await offInstallPrivateReply(reply,signal);
+    return !signal.aborted&&await nativeSignerRotationEvidence(value,q)?value:null;
   }catch{return null;}
 }

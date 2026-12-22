@@ -39,7 +39,7 @@ async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOn
     const latencyEntry = { monotonic: performance.now(), wall: Date.now() };
     const url = new URL(request.url);
     if (url.pathname === "/v1/reserved" || url.pathname === "/v1/install-off-reserved" ||
-        url.pathname === "/v1/acquire-artifact-reserved" || url.pathname === "/v1/prepare-off-grant-reserved") {
+        url.pathname === "/v1/acquire-artifact-reserved" || url.pathname === "/v1/prepare-off-grant-reserved" || url.pathname === "/v1/native-signer-rotation") {
       return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
     }
     if (isNativeArtifactAcquireRequest(request)) {

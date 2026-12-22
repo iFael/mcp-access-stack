@@ -8,6 +8,8 @@ import { createNativeOffInstallController, type NativeOffInstallApprovedSource }
 import { signVm2OffInstallThroughBinding, signVm2OffAcquireThroughBinding,
   signVm2OffPrepareThroughBinding } from "./vm2-launch-authority-protocol.js";
 import { createNativeOffAcquireController } from "./native-off-acquire-controller.js";
+import { readNativeSignerRotation } from "./native-signer-rotation.js";
+import type { NativeSignerRotationRequest } from "./vm2-launch-authority-protocol.js";
 import { readNativeRotationReceiptOnce } from "./native-browser-rotation-authority.js";
 import type { NativeRotationReceiptAuthorization, NativeRotationReceiptRequest, NativeArtifactAcquireAuthorization } from "./native-browser-rotation-receipt.js";
 import {
@@ -365,7 +367,15 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
     finally{lastPollWork=Date.now()+wait;pollWork=false;}
   }
 
-  return { port, readRotationOnce, authorizeReleaseObservation, wakeVerifiedNativeMaintenance,
+  async function readSignerRotation(q:NativeSignerRotationRequest):Promise<string|null>{
+    try{return await storage.transaction(async tx=>{
+      const policy=policyNow(),boot=expectedBoot();
+      if(!policy||!boot||activeCatalogRevision()===null)return null;
+      const evidence=await readNativeSignerRotation(tx,policy,boot,q);
+      return evidence&&same(expectedBoot(),boot)&&activeCatalogRevision()!==null?evidence:null;
+    });}catch{return null;}
+  }
+  return { port, readRotationOnce, authorizeReleaseObservation, wakeVerifiedNativeMaintenance,readSignerRotation,
     authorizeOffInstallRelay: offInstall.authorizeRelay, readReservedOffInstall: offInstall.readReserved,
     readReservedOffPrepare: offInstall.readReservedOffPrepare,
     authorizeAcquireRelay: acquire.authorizeRelay, readReservedOffAcquire: acquire.readReserved,

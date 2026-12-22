@@ -4,7 +4,7 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { JSONRPCRequestSchema, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import {
   NATIVE_BROWSER_PROVIDER_TOOLS, isNativeBrowserProviderToolCall,
-} from "@mcp-access-stack/edge-protocol";
+} from "@mcp-access-stack/edge-protocol/browser-provider-tools";
 import { registerBrowserTools, type BrowserExecutor } from "@vs-code-gpt/shared";
 import { createGatewayOperationContextFactory, McpOperationRegistry } from "../mcp/operation-registry.js";
 import type { NativeBrowserProviderPeerContext } from "./native-browser-provider-peer.js";

@@ -64,6 +64,7 @@ it("native viewer rechecks real PoP after the physical control ACK, rotates expi
   };
   const first={};
   let confirmation=await begin(first);
+  expect(control.controlFrameDigestRequired(first)).toBeNull();
   // Pending transport cannot authorize input, even from the same PoP socket.
   expect(await control.dispatchControl(first,()=>{throw new Error("input before ACK");})).toBe(false);
   confirmation.ack.resolve(true);
@@ -74,10 +75,12 @@ it("native viewer rechecks real PoP after the physical control ACK, rotates expi
   confirmation=await begin(second);
   confirmation.ack.resolve(true);
   expect(await confirmation.pending).toBe(true);
+  expect(control.controlFrameDigestRequired(second)).toBe(true);
   expect(await control.dispatchControl(second,()=>true)).toBe(true);
   expect(await control.dispatchControl(first,()=>{throw new Error("stale peer");})).toBe(false);
   expect(await control.revoke(setup,pair!.nextRevision,"revoke-this-desktop","test-only-owner-password")).toBe(true);
   expect(retired).toEqual([first,second]);
+  expect(control.controlFrameDigestRequired(second)).toBeNull();
   expect(await control.dispatchControl(second,()=>{throw new Error("revoked peer");})).toBe(false);
 });
 

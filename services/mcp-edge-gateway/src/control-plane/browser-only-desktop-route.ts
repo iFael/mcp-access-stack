@@ -79,7 +79,7 @@ export type BrowserOnlyDesktopRoutePorts = Readonly<{
     desktopId: string; lifetime: AbortSignal; retire(reason: "expired" | "retired"): void;
   }>): (() => void) | null;
   authority: Pick<BrowserOnlyDesktopControl, "beginPairing" | "confirmPairing" | "revoke" |
-    "beginControl" | "confirmControl" | "dispatchControl" | "closeConnection">;
+    "beginControl" | "confirmControl" | "controlFrameDigestRequired" | "dispatchControl" | "closeConnection">;
   // Must send synchronously on the exact current admitted B wire before it
   // returns the ACK promise. This forbids an await between the parent's
   // authorization fence and transmission; no A/legacy fallback or retries.
@@ -216,16 +216,19 @@ export async function serveBrowserOnlyDesktopSocket(
         if (!authenticated) {
           if (parsed.type !== "proof" || parsed.id !== challenge.id ||
               !await ports.authority.confirmControl(socket, parsed.id, parsed.signature) || closed) { stop(); return; }
+          const frameDigestRequired = ports.authority.controlFrameDigestRequired(socket);
+          if (frameDigestRequired === null) { stop(); return; }
           authenticated = true;
           clearTimeout(timer);
           timer = setTimeout(stop, MAX_SOCKET_MS);
-          socket.send(JSON.stringify({ type: "ready" }));
+          socket.send(JSON.stringify({ type: "ready", frameDigestRequired }));
           return;
         }
         if (parsed.type !== "input" || !order.begin(parsed.sequence)) { stop(); return; }
         const outbound: { pending: Promise<"applied" | "refused" | null> | null; expiresAtMs: number } = { pending: null, expiresAtMs: 0 };
         const admitted = await ports.authority.dispatchControl(socket, s => {
           if (closed || life.signal.aborted || !selected(s, scope) || !ports.enabled()) return false;
+          if (s.nativeProvider === true && !parsed.event.frameDigest) return false;
           const binding = project(s);
           if (!binding) return false;
           const expiresAtMs = Math.min(Date.now() + MAX_BROWSER_ONLY_DESKTOP_INPUT_MS, s.leaseExpiresAtMs, s.expiresAtMs);

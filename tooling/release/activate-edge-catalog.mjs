@@ -1,3 +1,4 @@
+import {readVm2AutomationBindings,vm2AutomationCommitment} from "./edge-vm2-launch-rollout.mjs";
 import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -87,6 +88,8 @@ export function parseInput(env, mode) {
       env.CLOUDFLARE_API_TOKEN.length < 12) deny("INPUT_INVALID");
   if (mode === "deploy" && (!UUID.test(env.EDGE_CATALOG_STAGE_OPERATION_ID ?? "") || env.EDGE_CATALOG_STAGE_OPERATION_ID === env.EDGE_CATALOG_OPERATION_ID)) deny("STAGE_OPERATION_INVALID");
   const vm2Lane = vm2RolloutLane(env);
+  const vm2Automation=readVm2AutomationBindings(env);
+  if(vm2AutomationCommitment(vm2Automation)!==(env.VM2_STAGE_AUTOMATION_SHA256??""))deny("VM2_AUTOMATION_STAGE_MISMATCH");
   if (mode === "prepare" &&
       (!UUID.test(env.NEW_DEPLOYMENT_ID ?? "") ||
        vm2Lane === "none" && (typeof env.MCP_CONTRACT_PREPARE_TOKEN !== "string" ||
@@ -95,7 +98,7 @@ export function parseInput(env, mode) {
   return {
     accountId: env.CLOUDFLARE_ACCOUNT_ID,
     token: env.CLOUDFLARE_API_TOKEN,
-    vm2Lane, vm2Rotation: vm2NativeRotation(env),
+    vm2Lane, vm2Rotation: vm2NativeRotation(env),vm2Automation,
     deployment: env.EXPECTED_ACTIVE_DEPLOYMENT_ID,
     activeVersion: env.EXPECTED_ACTIVE_VERSION_ID,
     targetVersion: env.STAGED_VERSION_ID,
@@ -210,7 +213,7 @@ async function health(fetchImpl) {
 }
 const provenance = (input, compare) =>
   compare({ accountId: input.accountId, token: input.token, referenceVersionId: input.targetVersion,
-    ...(!input.vm2Lane || input.vm2Lane === "none" ? {} : { vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation === true }),
+    ...(!input.vm2Lane || input.vm2Lane === "none" ? {} : { vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation === true,vm2Automation:input.vm2Automation??null }),
     ...(CATALOG.plannedPlainVarAddition === undefined ? {} : { plannedPlainVarAddition: CATALOG.plannedPlainVarAddition }),
     ...(CATALOG.plannedRequestSignalOptIn === undefined ? {} : { plannedRequestSignalOptIn: CATALOG.plannedRequestSignalOptIn }) });
 const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));

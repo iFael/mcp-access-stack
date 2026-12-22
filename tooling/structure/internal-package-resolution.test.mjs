@@ -31,6 +31,7 @@ test("uses one canonical source-resolution contract for internal packages", asyn
     "@vs-code-gpt/shared/browser-only-desktop-input": ["./packages/mcp-core/src/browser-only-desktop-input.ts"],
     "@vs-code-gpt/local-agent": ["./services/workspace-agent/src/index.ts"],
     "@mcp-access-stack/edge-protocol": ["./packages/edge-protocol/src/index.ts"],
+    "@mcp-access-stack/edge-protocol/browser-provider-tools": ["./packages/edge-protocol/src/browser-provider-tools.ts"],
     "@mcp-access-stack/update-control-contract": ["./packages/update-control-contract/src/index.ts"],
     "@mcp-access-stack/mcp-owner-auth": ["./packages/mcp-owner-auth/src/index.ts"],
   });
@@ -58,6 +59,10 @@ test("removes edge-protocol source escape hatches and test prebuild coupling", a
   const edgeProtocolPackage = await readJson("packages/edge-protocol/package.json");
 
   assert.equal(edgeProtocolPackage.exports["./source"], undefined);
+  assert.deepEqual(edgeProtocolPackage.exports["./browser-provider-tools"], {
+    types: "./dist/browser-provider-tools.d.ts",
+    import: "./dist/browser-provider-tools.js",
+  });
   assert.equal(rootPackage.scripts["pretest:mcp-gateway"], undefined);
   assert.match(rootPackage.scripts["test:typescript"], /test:mcp-edge-gateway/u);
   assert.match(rootPackage.scripts["ci:main:edge"], /test:mcp-edge-gateway/u);

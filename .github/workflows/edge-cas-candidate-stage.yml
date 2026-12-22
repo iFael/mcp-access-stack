@@ -117,6 +117,10 @@ jobs:
       EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
       EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
       EDGE_VM2_ACQUIRE_ONLY: ${{ inputs.vm2_acquire_only }}
+      MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
+      MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS || '' }}
     permissions:
       contents: read
       actions: read
@@ -180,6 +184,7 @@ jobs:
           EXPECTED_CONTRACT_REVISION: ${{ steps.pins.outputs.revision }}
         run: |
           set -euo pipefail
+          node --input-type=module -e 'import {verifyVm2AutomationJob} from "./tooling/release/vm2-native-rotation-witness.mjs"; await verifyVm2AutomationJob(process.env,"stage")'
           node tooling/release/stage-edge-cas-candidate.mjs preflight
           config="services/mcp-edge-gateway/wrangler.jsonc"
           if [[ "$EDGE_VM2_ROLLOUT_LANE" == "native" || "$EDGE_VM2_ROLLOUT_LANE" == "launch" ]]; then

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@jest/globals";
-import { isNativeBrowserProviderToolCall } from "@mcp-access-stack/edge-protocol";
+import { isNativeBrowserProviderToolCall } from "@mcp-access-stack/edge-protocol/browser-provider-tools";
 import { prepareNativeBrowserProviderRequest, runNativeBrowserProvider } from "../src/control-plane/browser-native-provider.js";
 
 const runtimeId = "rt_4b46ac28-5b15-4c70-9093-982ef52520fe";

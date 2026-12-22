@@ -118,6 +118,7 @@ test("portable staged browser worker carries only its locked dependency closure 
     await put(base + "/package.json", JSON.stringify({ name, version: "1.2.3", main: "./dist/" + entry }));
     await put(base + "/dist/" + entry, "module.exports = 1;");
   }
+  await put("packages/edge-protocol/dist/browser-provider-tools.js", "module.exports = 2;");
   for (const name of observerFiles) {
     const file = browserOnlyNativeGroupArtifactPath + "/" + name;
     await put(file, await readFile(join(root, file)));
@@ -154,6 +155,8 @@ test("portable staged browser worker carries only its locked dependency closure 
   assert.equal(local("playwright"), 42);
   assert.equal(local("@vs-code-gpt/shared"), 1);
   assert.equal(local("@mcp-access-stack/edge-protocol"), 1);
+  assert.equal(await readFile(join(moved, "node_modules/@mcp-access-stack/edge-protocol/dist/browser-provider-tools.js"), "utf8"),
+    "module.exports = 2;");
   assert.equal(local("ws"), 3);
   await assert.rejects(lstat(join(moved, "services/mcp-gateway/dist/edge-connector-cli.js")), { code: "ENOENT" });
   assert.equal((await lstat(join(moved, "node_modules/playwright"))).isSymbolicLink(), false);

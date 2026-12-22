@@ -103,6 +103,8 @@ describe("VM2 desktop authority (no route or transport installed)", () => {
     const next = (await f.control.beginControl(f.controlRequest, f.connection))!;
     expect(await f.control.confirmControl({}, next.id, await key.sign(next.statement))).toBe(false);
     expect(await f.control.confirmControl(f.connection, next.id, await key.sign(next.statement))).toBe(true);
+    expect(f.control.controlFrameDigestRequired(f.connection)).toBe(false);
+    expect(f.control.controlFrameDigestRequired({})).toBeNull();
     expect(await f.control.dispatchControl(f.connection, f.send)).toBe(true);
     expect([...f.calls]).toEqual(["b-tab"]);
     f.setReceipt({ ...f.snapshot, selectionRevision: 8 });

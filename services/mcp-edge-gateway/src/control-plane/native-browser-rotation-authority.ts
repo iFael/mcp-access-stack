@@ -1,3 +1,5 @@
+import { readCurrentVm2NativeOffIntentInTransaction } from "./browser-only-launch-intent.js";
+import { recordNativeSignerRotation } from "./native-signer-rotation.js";
 import type { AccountStorage } from "./account-store.js";
 import type { BrowserOnlyInitialEnrollmentPolicy } from "./runtime.js";
 import { readCurrentObservedBrowserOnlyEnrollment } from "./browser-only-pending-enrollment.js";
@@ -93,6 +95,12 @@ export async function readNativeRotationReceiptOnce(storage:Store,a:NativeRotati
         // verifyNativeRotationOffPlacement does not write in activate, but
         // rollback on any uncertainty keeps all future changes atomic.
         throw new Error("native_rotation_stage_proof_changed");
+      }
+      if(r.phase==="activate"){
+        const priorIntent=await readCurrentVm2NativeOffIntentInTransaction(tx,pre.prior.bootIntentSha256,pre.prior.connectionGeneration);
+        if(!priorIntent||!await recordNativeSignerRotation(tx,witness.consent,priorIntent,pre.prior.bootIntentSha256,
+          pre.prior.connectionGeneration,witness.installedBinding,witnessSha256,r.candidateVersionId))
+          throw new Error("native_signer_rotation_unconfirmed");
       }
       await tx.put(nonceKey(r),{version:1,phase:r.phase,runId:authorization.runId,expiresAtMs:authorization.expiresAtMs,
         verifiedDeploymentEvidenceSha256:r.deploymentObservation.apiEvidenceSha256,

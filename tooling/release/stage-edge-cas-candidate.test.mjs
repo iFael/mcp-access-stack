@@ -289,7 +289,7 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   const yaml = parsed.toJS();
   assert.deepEqual(Object.keys(yaml.on.workflow_dispatch.inputs), [
     "expected_main_sha", "expected_active_deployment_id", "expected_active_version_id",
-    "expected_contract_revision", "vm2_rollout_lane", "vm2_native_rotation", "operation_id",
+    "expected_contract_revision", "vm2_rollout_lane", "vm2_native_rotation", "vm2_acquire_only", "operation_id",
   ]);
   for (const name of ["expected_active_deployment_id", "expected_active_version_id",
     "expected_contract_revision"]) {
@@ -298,6 +298,10 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   assert.deepEqual(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch"]);
   assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
   assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.required, false);
+  const acquisitionInput=yaml.on.workflow_dispatch.inputs.vm2_acquire_only;
+  assert.equal(acquisitionInput.required,false);
+  assert.equal(acquisitionInput.default,false);
+  assert.equal(acquisitionInput.type,"boolean");
   assert.equal(yaml.on.workflow_dispatch.inputs.operation_id.required, true);
   assert.equal(yaml["run-name"], "mcp-edge-stage-${{ inputs.operation_id }}");
   assert.match(workflow, /"mcp-edge-stage-" \+ env\.OPERATION_ID/u);
@@ -315,7 +319,20 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   const upload = steps.findIndex(s => s.id === "upload");
   const verify = steps.findIndex(s => s.id === "verify");
   const pins = steps.findIndex(s => s.id === "pins");
-  assert.ok(build >= 0 && build < pins && pins < check && check < pre && pre < upload && upload < verify);
+  const acquire=steps.findIndex(s=>s.name==="Acquire official signed artifact without Edge write or installation");
+  assert.ok(build >= 0 && build < pins && pins < check && check < pre && pre < acquire && acquire < upload && upload < verify);
+  assert.equal(steps[acquire].if,"${{ inputs.vm2_acquire_only }}");
+  assert.equal(steps[upload].if,"${{ !inputs.vm2_acquire_only }}");
+  assert.equal(steps[verify].if,"${{ !inputs.vm2_acquire_only }}");
+  assert.equal(steps.find(s=>s.name==="Return immutable version ID, NOT a traffic deployment").if,
+    "${{ steps.verify.outcome == 'success' }}");
+  assert.match(steps[acquire].run,/await acquireStageNativeArtifact\(process.env\)/u);
+  assert.doesNotMatch(steps[acquire].run,/wrangler|secret-file|--install|systemctl|sudo/u);
+  assert.ok(!Object.values(steps[acquire].env).some(v=>/secrets\.MCP_/u.test(v)));
+  const guard=yaml.jobs.preflight.steps.find(s=>s.env?.EDGE_VM2_ACQUIRE_ONLY);
+  assert.ok(guard);
+  assert.equal(guard.env.EDGE_VM2_ACQUIRE_ONLY,"${{ inputs.vm2_acquire_only }}");
+  assert.ok(guard.run.includes('[[ "$EDGE_VM2_ACQUIRE_ONLY" == false || ( "$EDGE_VM2_ACQUIRE_ONLY" == true && "$EDGE_VM2_NATIVE_ROTATION" == true && "$EDGE_VM2_ROLLOUT_LANE" == native ) ]]'));
   assert.match(steps[pins].run, /stage-edge-cas-candidate\.mjs pins/u);
   for (const step of [steps[check], steps[pre], steps[upload], steps[verify]]) {
     assert.equal(step.env.EXPECTED_ACTIVE_DEPLOYMENT_ID, "${{ steps.pins.outputs.deployment_id }}");
@@ -678,4 +695,36 @@ test("rotation OIDC request binds exact protected workflow, operation and artifa
   let count=0;
   await assert.rejects(readRotationReceipt(env,locator,"stage",{nonce,evidence,fetchImpl:async()=>++count===1?
     Response.json({value:"t".repeat(40)}):Response.json({version:1,request:{...expected,nonce:"wrong"},witness})}));
+});
+
+import {readVm2AutomationBindings,vm2AutomationCommitment} from "./edge-vm2-launch-rollout.mjs";
+test("one-time protected launch adds exact automation policy; rotation only preserves",()=>{
+  const env={EDGE_VM2_ROLLOUT_LANE:"launch",MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED:"true",
+    MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT:"repo:iFael@185357494/mcp-access-stack@1379020190:environment:public-release",
+    MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID:"EN_fixture",MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS:"123"};
+  assert.equal(readVm2AutomationBindings({EDGE_VM2_ROLLOUT_LANE:"launch"}),null);
+  assert.throws(()=>readVm2AutomationBindings({...env,EDGE_VM2_ROLLOUT_LANE:"native"}));
+  assert.throws(()=>readVm2AutomationBindings({...env,MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS:"123,123"}));
+  assert.throws(()=>readVm2AutomationBindings({...env,MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT:"repo:other"}));
+  assert.throws(()=>readVm2AutomationBindings({...env,MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID:"x\n"}));
+  const policy=readVm2AutomationBindings(env);
+  assert.equal(Object.keys(policy).length,6);
+  assert.match(vm2AutomationCommitment(policy),/^[0-9a-f]{64}$/u);
+  const base={main:"src/index.ts",vars:{base:"yes"},secrets:{required:["MCP_CONTRACT_PREPARE_TOKEN"]}};
+  const toBindings=cfg=>{
+    const bindings=Object.fromEntries(cfg.secrets.required.map(name=>[name,{type:"secret_text"}]));
+    for(const [name,text] of Object.entries(cfg.vars))bindings[name]={type:"plain_text",text};
+    if(cfg.services)bindings.MCP_VM2_LAUNCH_SIGNER={type:"service",service:"mcp-vm2-launch-signer"};
+    return bindings;
+  };
+  const prior=toBindings(guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","native"));
+  const next=toBindings(guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","native",true,policy));
+  assert.equal(observeVm2LaunchSourceBindings(prior,"launch",false,policy),"ready");
+  assert.equal(observeVm2LaunchBindingDelta(prior,next,"launch",false,policy),"added");
+  assert.equal(observeVm2LaunchBindingDelta(next,next,"launch",false,policy),"unchanged");
+  assert.equal(observeVm2LaunchBindingDelta(next,next,"native",true,policy),"unchanged");
+  assert.notEqual(observeVm2LaunchBindingDelta(prior,next,"launch",false,null),"added");
+  const wrong={...next,MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS:{type:"plain_text",text:"999"}};
+  assert.notEqual(observeVm2LaunchBindingDelta(prior,wrong,"launch",false,policy),"added");
+  assert.notEqual(observeVm2LaunchBindingDelta(next,wrong,"native",true,policy),"unchanged");
 });

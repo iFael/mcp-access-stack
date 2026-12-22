@@ -68,7 +68,7 @@ type Pairing = Challenge & Readonly<{
   anchor: string; publicKey: string;
 }>;
 type ControlRequest = Challenge & Readonly<{ revision: number; scopeDigest: string; publicKey: string }>;
-type ControlSession = Readonly<{ revision: number; scopeDigest: string; expiresAtMs: number }>;
+type ControlSession = Readonly<{ revision: number; scopeDigest: string; expiresAtMs: number; nativeProvider: boolean }>;
 
 function positive(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -329,7 +329,7 @@ export class BrowserOnlyDesktopControl {
           if (!s || !isScope(s, this.ports.origin) || !row || row.state !== "approved" || row.revision !== c.revision ||
               row.ownerUserId !== s.ownerUserId || row.publicKey !== c.publicKey || row.anchor !== await anchor(s) ||
               c.scopeDigest !== await selection(s) || Date.now() >= c.expiresAtMs || !this.ports.enabled()) return null;
-          return { scope: Object.freeze({ ...s }), permit: { revision: row.revision, scopeDigest: c.scopeDigest,
+          return { scope: Object.freeze({ ...s }), permit: { revision: row.revision, scopeDigest: c.scopeDigest, nativeProvider: s.nativeProvider === true,
             expiresAtMs: Math.min(s.expiresAtMs, s.leaseExpiresAtMs, Date.now() + SESSION_MS) } };
         });
         if (!result || this.#closed.has(connection) || Date.now() >= Math.min(c.expiresAtMs, result.permit.expiresAtMs) ||
@@ -390,6 +390,16 @@ export class BrowserOnlyDesktopControl {
       if (opening && this.#opening === opening) this.drop(connection);
       return false;
     }
+  }
+
+  // Available only after the independently confirmed control handshake, never
+  // from a client-supplied mode, a viewer grant or the route's tab string.
+  controlFrameDigestRequired(connection: object): boolean | null {
+    const permit = this.#sessions.get(connection);
+    if (this.#closed.has(connection) || this.#active !== connection || !permit ||
+        Date.now() >= permit.expiresAtMs || !this.ports.enabled()) return null;
+    if (permit.nativeProvider !== (this.#nativeActive?.connection === connection)) return null;
+    return permit.nativeProvider;
   }
 
   async dispatchControl(connection: object, dispatch: (scope: DesktopControlSnapshot) => boolean): Promise<boolean> {

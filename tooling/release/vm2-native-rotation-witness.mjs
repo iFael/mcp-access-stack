@@ -1,3 +1,4 @@
+import {readVm2AutomationBindings,vm2AutomationCommitment} from "./edge-vm2-launch-rollout.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -105,6 +106,33 @@ async function getIdentityToken(env, audience, fetchImpl) {
   return reply.value;
 }
 
+export async function verifyVm2AutomationJob(env,phase) {
+  const policy=readVm2AutomationBindings(env);
+  if(!policy)return true;
+  const workflow=phase==="stage"?"edge-cas-candidate-stage.yml":phase==="activate"?"edge-catalog-activate.yml":null;
+  if(!workflow||!SHA.test(env.GITHUB_SHA??"")||!ID.test(env.GITHUB_RUN_ID??"")||
+      env.GITHUB_REPOSITORY!=="iFael/mcp-access-stack"||env.GITHUB_REF!=="refs/heads/main"||
+      env.GITHUB_REF_PROTECTED!=="true"||env.GITHUB_RUN_ATTEMPT!=="1"||env.GITHUB_EVENT_NAME!=="workflow_dispatch")deny();
+  const ref="iFael/mcp-access-stack/.github/workflows/"+workflow+"@refs/heads/main"; if(env.GITHUB_WORKFLOW_REF!==ref||env.GITHUB_WORKFLOW_SHA!==env.GITHUB_SHA||env.GITHUB_REPOSITORY_ID!=="1379020190")deny();
+  const audience="mcp-vm2-native-automation-bootstrap:v1:"+jsonHash({phase,runId:env.GITHUB_RUN_ID,sourceCommit:env.GITHUB_SHA,policySha256:vm2AutomationCommitment(policy)});
+  // Received directly over authenticated TLS from fixed Actions token endpoint,
+  // never from the caller, environment variable, artifact or stage log.
+  const token=await getIdentityToken(env,audience,fetch);
+  const parts=token.split(".");
+  if(parts.length!==3||!parts.every(x=>/^[A-Za-z0-9_-]+$/u.test(x)))deny();
+  let c; try{c=JSON.parse(Buffer.from(parts[1],"base64url").toString("utf8"));}catch{deny();}
+  if(c.iss!=="https://token.actions.githubusercontent.com"||c.aud!==audience||
+      c.sub!==policy.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT||
+      c.repository!=="iFael/mcp-access-stack"||c.repository_id!=="1379020190"||c.repository_owner_id!=="185357494"||
+      c.environment!=="public-release"||c.environment_node_id!==policy.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID||
+      !policy.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS.split(",").includes(c.actor_id)||
+      c.workflow_ref!==ref||c.workflow_sha!==env.GITHUB_SHA||c.sha!==env.GITHUB_SHA||
+      c.ref!=="refs/heads/main"||c.ref_type!=="branch"||(c.ref_protected!=="true"&&c.ref_protected!==true)||
+      c.event_name!=="workflow_dispatch"||c.run_id!==env.GITHUB_RUN_ID||c.run_attempt!=="1"||
+      c.runner_environment!=="github-hosted"||(c.job_workflow_ref!==undefined&&c.job_workflow_ref!==ref)||(c.job_workflow_sha!==undefined&&c.job_workflow_sha!==env.GITHUB_SHA)||!Number.isSafeInteger(c.iat)||!Number.isSafeInteger(c.nbf)||!Number.isSafeInteger(c.exp)||
+      c.iat*1000>Date.now()||c.nbf*1000>Date.now()||Date.now()-c.iat*1000>60000||c.exp*1000<=Date.now()||c.exp<=c.iat||c.exp<=c.nbf)deny();
+  return true;
+}
 export async function readRotationReceipt(env, locator, phase, {fetchImpl = fetch, nonce, evidence} = {}) {
   try {
     const request = rotationReceiptRequest(env, locator, phase, nonce, evidence);
@@ -132,7 +160,7 @@ async function observeDeployment(env, locator, phase) {
   const target = phase === "activate" ? env.STAGED_VERSION_ID : locator.activeVersionId;
   const proof = await compareWorkerVersions({
     accountId:env.CLOUDFLARE_ACCOUNT_ID, token:env.CLOUDFLARE_API_TOKEN,
-    referenceVersionId:target, vm2Lane:"native", vm2Rotation:true,
+    referenceVersionId:target, vm2Lane:"native", vm2Rotation:true,vm2Automation:readVm2AutomationBindings(env),
   });
   if (proof?.worker !== "mcp-access-stack" || proof.activeDeploymentId !== locator.activeDeploymentId ||
       proof.activeVersionId !== locator.activeVersionId || proof.referenceVersionId !== target ||

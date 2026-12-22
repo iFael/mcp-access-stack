@@ -1,3 +1,4 @@
+import {readVm2AutomationBindings,vm2AutomationCommitment} from "./edge-vm2-launch-rollout.mjs";
 import { readFile, writeFile, appendFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -160,6 +161,7 @@ export function parseInput(mode, env) {
     expectedVersion: env.EXPECTED_ACTIVE_VERSION_ID,
     expectedRevision: env.EXPECTED_CONTRACT_REVISION,
     temp: env.RUNNER_TEMP, vm2Lane: vm2RolloutLane(env), vm2Rotation: vm2NativeRotation(env),
+    vm2Automation:readVm2AutomationBindings(env),
   };
 }
 async function validateLocal(expectedRevision) {
@@ -173,7 +175,7 @@ async function activeSnapshot(input) {
   const comparison = await compareWorkerVersions({
     accountId: input.accountId, token: input.token,
     referenceVersionId: input.expectedVersion,
-    ...(input.vm2Lane === "none" ? {} : { vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation }),
+    ...(input.vm2Lane === "none" ? {} : { vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation,vm2Automation:input.vm2Automation }),
     ...(runtimePlan === undefined ? {} : { plannedRequestSignalOptIn: runtimePlan }),
   });
   const baseline = validateActiveProvenance(comparison, input.expectedDeployment, input.expectedVersion);
@@ -285,7 +287,7 @@ async function main() {
   if (mode === "preflight") {
     if (vm2) {
       const file = path.join(path.dirname(path.join(ROOT, WRANGLER_CONFIG)), VM2_LAUNCH_STAGE_CONFIG);
-      await writeFile(file, JSON.stringify(guardedVm2LaunchConfig(config, path.join(ROOT, WRANGLER_CONFIG), input.vm2Lane, input.vm2Rotation)),
+      await writeFile(file, JSON.stringify(guardedVm2LaunchConfig(config, path.join(ROOT, WRANGLER_CONFIG), input.vm2Lane, input.vm2Rotation,input.vm2Automation)),
         { flag: "wx", mode: 0o600 });
     }
     console.log("EDGE_CAS_STAGE_LOCAL_CONTRACT_VERIFIED");
@@ -318,6 +320,7 @@ async function main() {
     verifyNoTrafficChange(first, second);
     await writeFile(path.join(input.temp, BASELINE), JSON.stringify({
       ...first, revision: input.expectedRevision, operationId, vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation,
+      vm2AutomationSha256:vm2AutomationCommitment(input.vm2Automation),
     }), { flag: "wx", mode: 0o600 });
     console.log("EDGE_CAS_STAGE_SAFE_BASELINE_VERIFIED");
     return;
@@ -326,7 +329,8 @@ async function main() {
   if (baseline.operationId !== operationId || baseline.revision !== input.expectedRevision ||
       baseline.deploymentId !== input.expectedDeployment ||
       baseline.activeVersionId !== input.expectedVersion || baseline.vm2Lane !== input.vm2Lane ||
-      baseline.vm2Rotation !== input.vm2Rotation) deny("BASELINE_MISMATCH");
+      baseline.vm2Rotation !== input.vm2Rotation ||
+      baseline.vm2AutomationSha256!==vm2AutomationCommitment(input.vm2Automation)) deny("BASELINE_MISMATCH");
   const uploadLog = await readFile(path.join(input.temp, LOG), "utf8");
   const uploaded = readUploadedVersionId(uploadLog, input.expectedVersion);
   // An immutable version ID is not a secret; keep it in sanitized CI output so
@@ -335,13 +339,14 @@ async function main() {
   await immutableVersion(input, uploaded, { runtimePlan: CATALOG.plannedRequestSignalOptIn });
   if (vm2) {
     const comparison = await compareWorkerVersions({ accountId: input.accountId, token: input.token,
-      referenceVersionId: uploaded, vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation });
+      referenceVersionId: uploaded, vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation,vm2Automation:input.vm2Automation });
     verifyNoTrafficChange(baseline, { deploymentId: comparison.activeDeploymentId, activeVersionId: comparison.activeVersionId });
     if (comparison.vm2BindingDelta !== (input.vm2Rotation ? "unchanged" : "added") || comparison.runtimeMetadataParity !== "matching" ||
         (input.vm2Rotation ? typeof comparison.scriptEtagEqual !== "boolean" ||
           comparison.status !== (comparison.scriptEtagEqual ? "matching_script" : "different_script") :
           comparison.scriptEtagEqual !== true || comparison.status !== "matching_script"))
       deny("VM2_ADDITIVE_CONFIG_UNVERIFIED");
+    if(input.vm2Automation)console.log("EDGE_CAS_STAGE_VM2_AUTOMATION_VERIFIED sha256="+vm2AutomationCommitment(input.vm2Automation));
     console.log("EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=" + input.vm2Lane +
       (input.vm2Rotation ? " rotation=true" : "") + " version_id=" + uploaded);
   }

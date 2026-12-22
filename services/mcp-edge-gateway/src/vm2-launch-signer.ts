@@ -5,6 +5,7 @@ import {
   readVm2OffInstallPrivateRequest,currentVm2OffInstallRequest,exactVm2OffInstallEvidence,offInstallSignerUrl,type Vm2OffInstallSignRequest,
   readVm2OffAcquirePrivateRequest,currentVm2OffAcquireRequest,exactVm2OffAcquireEvidence,offAcquireSignerUrl,type Vm2OffAcquireSignRequest,
   readVm2OffPreparePrivateRequest,currentVm2OffPrepareRequest,exactVm2OffPrepareEvidence,offPrepareSignerUrl,type Vm2OffPrepareSignRequest,
+  readNativeSignerRotationRequest,nativeSignerRotationEvidence,type NativeSignerRotationRequest,
 } from "./control-plane/vm2-launch-authority-protocol.js";
 
 type SignerEnv = {
@@ -15,10 +16,12 @@ type SignerEnv = {
   MCP_VM2_OFF_INSTALL_SIGNING_ENABLED?:string;
   MCP_VM2_OFF_ACQUIRE_SIGNING_ENABLED?:string;
   MCP_VM2_OFF_PREPARE_SIGNING_ENABLED?:string;
+  MCP_VM2_NATIVE_SIGNER_ROTATION_ENABLED?:string;
   MCP_VM2_LAUNCH_AUTHORITY?: {readReservedLaunch(body: Vm2LaunchSignRequest, token: string): Promise<unknown>;
     readReservedOffInstall?(body:Vm2OffInstallSignRequest,token:string):Promise<unknown>;
     readReservedOffAcquire?(body:Vm2OffAcquireSignRequest,token:string):Promise<unknown>;
-    readReservedOffPrepare?(body:Vm2OffPrepareSignRequest,token:string):Promise<unknown>};
+    readReservedOffPrepare?(body:Vm2OffPrepareSignRequest,token:string):Promise<unknown>;
+    readNativeSignerRotation?(body:NativeSignerRotationRequest,token:string):Promise<unknown>};
 };
 const SPKI = /^302a300506032b6570032100[a-f0-9]{64}$/u;
 const PKCS8 = /^[a-f0-9]{96}$/u;
@@ -37,14 +40,39 @@ function policyFor(env: SignerEnv, body: Vm2LaunchSignRequest) {
   if (JSON.stringify(value) !== raw || !exactVm2Keys(value, keys) ||
     value.version !== body.intent.version || value.enabled !== true ||
     value.policyRevision !== body.intent.policyRevision ||
-    JSON.stringify(value.binding) !== JSON.stringify(body.intent.binding) ||
     typeof value.issuerSpkiHex !== "string" || !SPKI.test(value.issuerSpkiHex) ||
     typeof value.issuerSpkiSha256 !== "string" || !SHA.test(value.issuerSpkiSha256) ||
     typeof value.notBeforeAtMs !== "number" || !Number.isSafeInteger(value.notBeforeAtMs) ||
     value.notBeforeAtMs <= 0 || value.notBeforeAtMs > body.intent.issuedAtMs ||
     (v1 && (typeof value.expiresAtMs !== "number" || !Number.isSafeInteger(value.expiresAtMs) ||
       value.expiresAtMs < body.intent.expiresAtMs))) return null;
-  return {spki: unhex(value.issuerSpkiHex), fingerprint: value.issuerSpkiSha256};
+  let rotation:NativeSignerRotationRequest|null=null;
+  if(JSON.stringify(value.binding)!==JSON.stringify(body.intent.binding)){
+    if(v1||env.MCP_VM2_NATIVE_SIGNER_ROTATION_ENABLED!=="true")return null;
+    rotation=readNativeSignerRotationRequest({genesisBinding:value.binding,targetBinding:body.intent.binding,
+      policyRevision:value.policyRevision,notBeforeAtMs:value.notBeforeAtMs});
+    if(!rotation)return null;
+  }
+  return {spki:unhex(value.issuerSpkiHex),fingerprint:value.issuerSpkiSha256,rotation,raw};
+}
+function rotationObserver(env:SignerEnv,policy:NonNullable<ReturnType<typeof policyFor>>,end:number){
+  let previous:string|undefined;
+  return async()=>{
+    if(Date.now()>=end||env.MCP_VM2_LAUNCH_SIGNER_POLICY!==policy.raw)return false;
+    if(!policy.rotation)return true;
+    const request=policy.rotation;
+    if(env.MCP_VM2_NATIVE_SIGNER_ROTATION_ENABLED!=="true"||!env.MCP_VM2_LAUNCH_AUTHORITY?.readNativeSignerRotation||
+      !env.MCP_VM2_LAUNCH_AUTHORITY_TOKEN)return false;
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    try{
+      const result=await Promise.race([env.MCP_VM2_LAUNCH_AUTHORITY.readNativeSignerRotation(request,env.MCP_VM2_LAUNCH_AUTHORITY_TOKEN),
+        new Promise<null>(resolve=>{timer=setTimeout(()=>resolve(null),Math.max(0,end-Date.now()));})]);
+      const evidence=await nativeSignerRotationEvidence(result,request);
+      if(!evidence||Date.now()>=end||env.MCP_VM2_LAUNCH_SIGNER_POLICY!==policy.raw||
+        env.MCP_VM2_NATIVE_SIGNER_ROTATION_ENABLED!=="true"||(previous!==undefined&&previous!==evidence))return false;
+      previous=evidence;return true;
+    }finally{clearTimeout(timer);}
+  };
 }
 
 async function observe(
@@ -72,7 +100,9 @@ async function signScopedOff(request:Request,env:SignerEnv,acquire:boolean):Prom
     const policy=policyFor(env,{intent:prior.priorIntent,intentSha256:prior.priorIntentSha256});
     const token=env.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,authority=env.MCP_VM2_LAUNCH_AUTHORITY,keyHex=env.MCP_VM2_LAUNCH_SIGNER_PKCS8_HEX;
     const current=()=>!request.signal.aborted&&Date.now()<end&&enabled()&&(body?currentVm2OffInstallRequest(body):!!acquisition&&currentVm2OffAcquireRequest(acquisition));
+    const observePlacement=policy?rotationObserver(env,policy,end):async()=>false;
     const observeOff=async()=>{
+      if(!await observePlacement())return false;
       if(!authority||!token||!current())return false;
       const receipt=body?authority.readReservedOffInstall?.(body,token):acquisition?authority.readReservedOffAcquire?.(acquisition,token):undefined;
       if(!receipt)return false;
@@ -108,7 +138,9 @@ async function signPrepare(request:Request,env:SignerEnv):Promise<Response>{
     const policy=policyFor(env,{intent:prior.priorIntent,intentSha256:prior.priorIntentSha256});
     const token=env.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,authority=env.MCP_VM2_LAUNCH_AUTHORITY,keyHex=env.MCP_VM2_LAUNCH_SIGNER_PKCS8_HEX;
     const current=()=>!request.signal.aborted&&Date.now()<end&&enabled()&&!!body&&currentVm2OffPrepareRequest(body);
+    const observePlacement=policy?rotationObserver(env,policy,end):async()=>false;
     const observeOff=async()=>{
+      if(!await observePlacement())return false;
       if(!authority||!token||!current())return false;
       const receipt=body?authority.readReservedOffPrepare?.(body,token):undefined;
       if(!receipt)return false;
@@ -147,10 +179,11 @@ export default {
       const authority = env.MCP_VM2_LAUNCH_AUTHORITY;
       const keyHex = env.MCP_VM2_LAUNCH_SIGNER_PKCS8_HEX;
       const current = () => !request.signal.aborted && Date.now() < end && currentVm2LaunchRequest(body);
+      const observePlacement=policy?rotationObserver(env,policy,end):async()=>false;
       if (!policy || typeof token !== "string" || !matchesVm2LaunchPrivateToken(token,token) ||
           token === env.MCP_VM2_LAUNCH_SIGNER_TOKEN || !authority || typeof authority.readReservedLaunch !== "function" ||
           typeof keyHex !== "string" || !PKCS8.test(keyHex) || !current() ||
-          !await observe(authority,body,token,end) || !current()) return vm2PrivateReply();
+          !await observe(authority,body,token,end) || !await observePlacement() || !current()) return vm2PrivateReply();
       if (hex(await crypto.subtle.digest("SHA-256",policy.spki)) !== policy.fingerprint) return vm2PrivateReply();
       privateBytes = unhex(keyHex);
       const key = await crypto.subtle.importKey("pkcs8",privateBytes,"Ed25519",false,["sign"]);
@@ -161,7 +194,7 @@ export default {
       const message = encoder.encode(canonical);
       const signature = await crypto.subtle.sign("Ed25519",key,message);
       if (signature.byteLength !== 64 || !await crypto.subtle.verify("Ed25519",publicKey,signature,message) ||
-          !current() || !await observe(authority,body,token,end) || !current()) return vm2PrivateReply();
+          !current() || !await observe(authority,body,token,end) || !await observePlacement() || !current()) return vm2PrivateReply();
       return vm2PrivateReply({signature:hex(signature)},200);
     } catch { return vm2PrivateReply(); }
     finally { privateBytes?.fill(0); }

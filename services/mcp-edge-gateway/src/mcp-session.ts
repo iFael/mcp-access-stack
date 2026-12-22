@@ -1,3 +1,4 @@
+import { isNativeSignerRotationRequest,handleNativeSignerRotationRequest } from "./control-plane/vm2-launch-authority-protocol.js";
 import { DurableObject } from "cloudflare:workers";
 import { parseCompanionToEdgeMessage, type CompanionUpdateStatus } from "@mcp-access-stack/edge-protocol/companion-update-attempt";
 import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL, COMPANION_RECEIPT_ORIGIN_SCOPE } from "@mcp-access-stack/edge-protocol/receipt-origin";
@@ -275,6 +276,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   readonly #nativeBrowserMembers: NativeBrowserMemberAuthority;
   readonly #nativeViewerWire: NativeBrowserViewerWire;
   readonly #pendingNativeMemberAcks = new Map<string, Readonly<{ socket: WebSocket; complete: Promise<void>; expires: number }>>();
+  readonly #readNativeSignerRotation: ReturnType<typeof createNativeBrowserProviderComposition>["readSignerRotation"] | undefined;
   readonly #readNativeRotationOnce: ReturnType<typeof createNativeBrowserProviderComposition>["readRotationOnce"] | undefined;
   readonly #readReservedNativeOffInstall: ReturnType<typeof createNativeBrowserProviderComposition>["readReservedOffInstall"] | undefined;
   readonly #readNativeAcquireOnce: ReturnType<typeof createNativeBrowserProviderComposition>["readNativeAcquireOnce"] | undefined;
@@ -328,6 +330,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         return typeof revision === "string" ? revision : null;
       }) : undefined;
     this.#readNativeRotationOnce = native?.readRotationOnce;
+    this.#readNativeSignerRotation=native?.readSignerRotation;
     this.#readReservedNativeOffInstall = native?.readReservedOffInstall;
     this.#readNativeAcquireOnce = native?.readNativeAcquireOnce;
     this.#readReservedNativeOffAcquire = native?.readReservedOffAcquire;
@@ -1003,6 +1006,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       const work=this.#wakeVerifiedNativeMaintenance?.(()=>this.#browserOnlyLane?.isNativeProviderQuiescent()===true);
       if(work)this.ctx.waitUntil(work);
     });
+    if(isNativeSignerRotationRequest(request)){
+      return handleNativeSignerRotationRequest(request,this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
+        q=>this.#readNativeSignerRotation?.(q)??Promise.resolve(null));
+    }
     if (isVm2OffPrepareAuthorityRequest(request)) {
       return handleVm2OffPrepareAuthorityRequest(request,this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
         (intent,digest) => this.#readReservedNativeOffPrepare?.(intent,digest) ?? Promise.resolve(false));

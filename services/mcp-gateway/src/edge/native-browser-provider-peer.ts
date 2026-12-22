@@ -5,7 +5,7 @@ import {
   EDGE_PROTOCOL_VERSION, EDGE_RELAY_TIMEOUT_MS, MAX_EDGE_REQUEST_BODY_BYTES, MAX_EDGE_RESPONSE_BODY_BYTES,
   parseEdgeToConnectorMessage, utf8ByteLength, type AuthenticatedEdgePrincipal, type EdgeHttpResponseMessage,
 } from "@mcp-access-stack/edge-protocol";
-import { isNativeBrowserProviderToolCall } from "@mcp-access-stack/edge-protocol";
+import { isNativeBrowserProviderToolCall } from "@mcp-access-stack/edge-protocol/browser-provider-tools";
 import type { BrowserOnlyAttachmentReceipt } from "./browser-only-bootstrap.js";
 import type { NativeMemberCommand, NativeMemberObservation, NativeViewerTransport } from "../browser/vm2-native-browser-control.js";
 import type { BrowserOnlyEarlyMessageDrain } from "./browser-only-wss-transport.js";

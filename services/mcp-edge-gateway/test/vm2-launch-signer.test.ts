@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "@jest/globals";
 import { canonicalVm2LaunchIntent, readVm2AnyLaunchIntent, vm2LaunchIntentSha256,canonicalVm2OffInstallIntent,readVm2OffInstallIntent,vm2OffInstallIntentSha256,readVm2OffAcquirePlan,vm2OffAcquirePlanSha256,canonicalVm2OffAcquirePlan } from "@vs-code-gpt/shared/browser-only-launch-contract";
 import signer from "../src/vm2-launch-signer.js";
+import {readNativeSignerRotationRequest,handleNativeSignerRotationRequest,readNativeSignerRotationThroughStub,nativeSignerRotationUrl} from "../src/control-plane/vm2-launch-authority-protocol.js";
+import {recordNativeSignerRotation} from "../src/control-plane/native-signer-rotation.js";
+import type {AccountStorage} from "../src/control-plane/account-store.js";
 import { authorityUrl, makeVm2LaunchRequest, signerUrl,offInstallSignerUrl,evidenceForVm2OffInstall,offInstallAuthorityUrl,readReservedVm2OffInstallThroughStub,signVm2OffInstallThroughBinding,handleVm2OffInstallAuthorityRequest,offAcquireSignerUrl,offAcquireAuthorityUrl,evidenceForVm2OffAcquire,readReservedVm2OffAcquireThroughStub,handleVm2OffAcquireAuthorityRequest } from "../src/control-plane/vm2-launch-authority-protocol.js";
 
 const signerToken = "A".repeat(43), authorityToken = "B".repeat(43);
@@ -189,4 +192,71 @@ test("acquisition uses the same issuer only in its own scope and exact private r
  assert.ok(await crypto.subtle.verify("Ed25519",x.keys.publicKey,Buffer.from(result.signature,"hex"),new TextEncoder().encode(canonicalVm2OffAcquirePlan(plan)!)));
  deny=true;assert.equal((await signer.fetch(request(),env)).status,404);
  assert.equal(reads,3);
+});
+
+test("rotation signer requires exact terminal lineage twice, stable owner and explicit scope",async()=>{
+  const x=await fixture(2),now=Date.now();
+  if(x.intent.version!==2)throw new Error("fixture");
+  const boot=x.intent,policy=JSON.parse(x.env.MCP_VM2_LAUNCH_SIGNER_POLICY);
+  const target=readVm2AnyLaunchIntent({...boot,kind:"relaunch",priorGeneration:2,priorChallengeExpiresAtMs:now-1,
+    binding:{...boot.binding,sourceCommit:"a".repeat(40),archiveSha256:"b".repeat(64),unitSha256:"d".repeat(64)},
+    issuedAtMs:now,expiresAtMs:now+30_000});
+  assert.ok(target&&target.version===2);const intentSha256=await vm2LaunchIntentSha256(target);assert.ok(intentSha256);
+  const request=()=>makeVm2LaunchRequest(signerUrl,signerToken,{intent:target,intentSha256},AbortSignal.timeout(1000));
+  let reserved=0,placement=0,deny=false,drift=false;
+  const env={...x.env,MCP_VM2_NATIVE_SIGNER_ROTATION_ENABLED:"true",
+    MCP_VM2_LAUNCH_AUTHORITY:{
+      async readReservedLaunch(payload:unknown,token:string){
+        assert.equal(token,authorityToken);assert.deepEqual(payload,{intent:target,intentSha256});reserved++;
+        return {state:"reserved",intentSha256,policyRevision:target.policyRevision,expiresAtMs:target.expiresAtMs};
+      },
+      async readNativeSignerRotation(payload:unknown,token:string){
+        assert.equal(token,authorityToken);placement++;
+        const q=readNativeSignerRotationRequest(payload);assert.ok(q);
+        assert.deepEqual(q,{genesisBinding:boot.binding,targetBinding:target.binding,policyRevision:target.policyRevision,notBeforeAtMs:policy.notBeforeAtMs});
+        const stub={async fetch(r:Request){
+          assert.equal(r.url,nativeSignerRotationUrl);
+          return handleNativeSignerRotationRequest(r,authorityToken,async observed=>{
+            assert.deepEqual(observed,q);return deny?null:(drift&&placement===2?"6":"5").repeat(64);
+          });
+        }};
+        return readNativeSignerRotationThroughStub(stub,token,q,AbortSignal.timeout(1000));
+      },
+    }};
+  assert.equal((await signer.fetch(request(),{...env,MCP_VM2_NATIVE_SIGNER_ROTATION_ENABLED:"false"})).status,404);
+  assert.equal(reserved,0);assert.equal(placement,0);
+  let reply=await signer.fetch(request(),env);assert.equal(reply.status,200);assert.equal(reserved,2);assert.equal(placement,2);
+  const signed=await reply.json() as {signature:string};
+  assert.ok(await crypto.subtle.verify("Ed25519",x.keys.publicKey,Buffer.from(signed.signature,"hex"),new TextEncoder().encode(canonicalVm2LaunchIntent(target)!)));
+  placement=0;reserved=0;deny=true;assert.equal((await signer.fetch(request(),env)).status,404);assert.equal(placement,1);
+  placement=0;reserved=0;deny=false;drift=true;assert.equal((await signer.fetch(request(),env)).status,404);assert.equal(placement,2);
+  const changed=readVm2AnyLaunchIntent({...target,binding:{...target.binding,profileId:"other"}});assert.ok(changed);
+  const changedSha=await vm2LaunchIntentSha256(changed);assert.ok(changedSha);
+  const previous=reserved;
+  reply=await signer.fetch(makeVm2LaunchRequest(signerUrl,signerToken,{intent:changed,intentSha256:changedSha},AbortSignal.timeout(1000)),env);
+  assert.equal(reply.status,404);assert.equal(reserved,previous);
+});
+
+test("activation lineage is immutable, anchors exact previous release and preserves genesis across rotations",async()=>{
+  const x=await fixture(2);if(x.intent.version!==2)throw new Error("fixture");
+  const old=x.intent,at=Date.now()-10;
+  const consent={version:1 as const,state:"approved" as const,operationId:uuid,revision:1,decidedAtMs:at,observedAtMs:at,
+    facts:{ownerUserId:old.binding.ownerUserId,registrationId:old.binding.registrationId,runtimeId:old.binding.runtimeId,
+      slotRevision:old.binding.slotRevision,keyFingerprint:old.binding.keyFingerprint,enrollmentOperationId:uuid,
+      credentialVersion:"credential",clientId:old.binding.mcpClientId,redirectUri:"https://example.com/callback",
+      profileId:old.binding.profileId,scope:"personal-public-https-v1" as const,policyRevision:old.policyRevision}};
+  const records=new Map<string,unknown>();
+  const store={async get(key:string){return records.get(key);},async put(key:string,value:unknown){records.set(key,value);}} as unknown as AccountStorage;
+  const first={...old.binding,sourceCommit:"a".repeat(40),archiveSha256:"b".repeat(64)};
+  assert.equal(await recordNativeSignerRotation(store,consent,old,x.intentSha256,1,first,"c".repeat(64),uuid),true);
+  assert.equal(await recordNativeSignerRotation(store,consent,old,x.intentSha256,1,first,"c".repeat(64),uuid),false);
+  const now=Date.now(),prior=readVm2AnyLaunchIntent({...old,operationId:"12345678-1234-4321-9234-123456789013",
+    kind:"relaunch",binding:first,priorGeneration:1,priorChallengeExpiresAtMs:now-1,issuedAtMs:now,expiresAtMs:now+30_000});
+  assert.ok(prior&&prior.version===2);const priorSha=await vm2LaunchIntentSha256(prior);assert.ok(priorSha);
+  const next={...first,sourceCommit:"d".repeat(40),archiveSha256:"e".repeat(64)};
+  assert.equal(await recordNativeSignerRotation(store,consent,prior,priorSha,2,{...next,profileId:"other"},"f".repeat(64),uuid),false);
+  assert.equal(await recordNativeSignerRotation(store,consent,prior,priorSha,2,next,"f".repeat(64),uuid),true);
+  const head=records.get("account:vm2-native-signer-lineage:v1:"+old.binding.registrationId) as {genesis:unknown;current:unknown;sequence:number};
+  assert.deepEqual(head.genesis,old.binding);assert.deepEqual(head.current,next);assert.equal(head.sequence,2);
+  assert.equal(await recordNativeSignerRotation(store,consent,prior,priorSha,2,{...next,sourceCommit:"1".repeat(40)},"f".repeat(64),uuid),false);
 });

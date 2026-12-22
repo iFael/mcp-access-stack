@@ -24,6 +24,41 @@ const ENABLE_NAME = "MCP_VM2_LAUNCH_RELAY_ENABLED";
 const SIGNER_NAME = "MCP_VM2_LAUNCH_SIGNER";
 const SIGNER_SERVICE = "mcp-vm2-launch-signer";
 const ADDITIONS = new Set([ENABLE_NAME, SIGNER_NAME, ...VM2_LAUNCH_STAGE_SECRETS]);
+const AUTO_FLAGS=["MCP_VM2_NATIVE_ROTATION_RECEIPT_ENABLED","MCP_VM2_NATIVE_ARTIFACT_ACQUIRE_ENABLED","MCP_VM2_OFF_INSTALL_AUTOMATION_ENABLED"];
+const AUTO_PINS=["MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT","MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID","MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS"];
+const AUTO_NAMES=[...AUTO_FLAGS,...AUTO_PINS];
+const SUBJECTS=["repo:iFael@185357494/mcp-access-stack@1379020190:environment:public-release",
+  "repo:iFael/mcp-access-stack:environment:public-release"];
+function validAutomation(v) {
+  if(!record(v)||Object.keys(v).length!==AUTO_NAMES.length||!AUTO_FLAGS.every(k=>v[k]==="true")||
+      !SUBJECTS.includes(v[AUTO_PINS[0]])||typeof v[AUTO_PINS[1]]!=="string"||
+      !/^[A-Za-z0-9_+=/-]{1,128}(?![\s\S])/u.test(v[AUTO_PINS[1]])||typeof v[AUTO_PINS[2]]!=="string")return false;
+  const actors=v[AUTO_PINS[2]].split(",");
+  return actors.length>=1&&actors.length<=8&&actors.every(x=>/^[1-9][0-9]{0,14}(?![\s\S])/u.test(x))&&new Set(actors).size===actors.length;
+}
+// One-time protected Environment opt-in, never dispatch-supplied values.
+// Launch can add these exact six bindings; subsequent rotation only preserves.
+export function readVm2AutomationBindings(env,lane=vm2RolloutLane(env),rotation=vm2NativeRotation(env)) {
+  const enabled=env.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED??"";
+  const present=AUTO_PINS.some(k=>typeof env[k]==="string"&&env[k]!=="");
+  if(enabled===""||enabled==="false"){
+    if(present||rotation)deny("AUTOMATION_POLICY_INVALID");
+    return null;
+  }
+  if(enabled!=="true"||(lane!=="launch"&&!rotation))deny("AUTOMATION_POLICY_INVALID");
+  const v=Object.fromEntries([...AUTO_FLAGS.map(k=>[k,"true"]),...AUTO_PINS.map(k=>[k,env[k]])]);
+  if(!validAutomation(v))deny("AUTOMATION_POLICY_INVALID");
+  return Object.freeze(v);
+}
+export function vm2AutomationCommitment(v) {
+  if(v==null)return "";
+  if(!validAutomation(v))deny("AUTOMATION_POLICY_INVALID");
+  return createHash("sha256").update(JSON.stringify(Object.fromEntries(AUTO_NAMES.map(k=>[k,v[k]])))).digest("hex");
+}
+function automationComplete(bindings,expected){
+  return expected==null?!AUTO_NAMES.some(k=>bindings.has(k)):
+    validAutomation(expected)&&AUTO_NAMES.every(k=>same(bindings.get(k),{type:"plain_text",text:expected[k]}));
+}
 const SHA256 = /^[0-9a-f]{64}(?![\s\S])/u;
 const TOKEN = /^[A-Za-z0-9_-]{43}(?![\s\S])/u;
 const record = x => x !== null && typeof x === "object" && !Array.isArray(x);
@@ -46,16 +81,17 @@ const laneSecrets = (lane, rotation) => rotation ? [...NATIVE_SECRETS, ...VM2_LA
 const laneFlags = (lane, rotation) => rotation ? [...NATIVE_FLAGS, ENABLE_NAME] :
   lane === "native" ? NATIVE_FLAGS : [ENABLE_NAME];
 
-export function guardedVm2LaunchConfig(config, sourcePath, lane, rotation = false) {
+export function guardedVm2LaunchConfig(config, sourcePath, lane, rotation = false, automation = null) {
   if (rotation && lane !== "native" || !["native", "launch"].includes(lane) || !record(config) ||
       !path.isAbsolute(sourcePath) || config.main !== "src/index.ts" ||
       config.services !== undefined || config.env !== undefined || config.alias !== undefined ||
       config.route !== undefined || config.routes !== undefined ||
       !record(config.vars) || JSON.stringify(config.secrets?.required) !== '["MCP_CONTRACT_PREPARE_TOKEN"]' ||
-      [...ADDITIONS, ...NATIVE].some(name => Object.hasOwn(config.vars, name))) deny("BASE_CONFIG_DRIFT");
+      [...ADDITIONS, ...NATIVE,...AUTO_NAMES].some(name => Object.hasOwn(config.vars, name)) ||
+      automation!==null&&(!validAutomation(automation)||(lane!=="launch"&&!rotation))) deny("BASE_CONFIG_DRIFT");
   const { $schema: _ignoredSchema, ...base } = config;
   return { ...base,
-    vars: { ...config.vars, ...Object.fromEntries(laneFlags(lane, rotation).map(name => [name, "true"])) },
+    vars: { ...config.vars, ...Object.fromEntries(laneFlags(lane, rotation).map(name => [name, "true"])), ...(automation??{}) },
     secrets: { ...config.secrets, required: [...config.secrets.required, ...laneSecrets(lane, rotation)] },
     ...(lane === "launch" || rotation ? { services: [{ binding: SIGNER_NAME, service: SIGNER_SERVICE }] } : {}) };
 }
@@ -376,10 +412,10 @@ function prerequisites(bindings, lane) { return lane === "native" ? !hasAnyLaunc
 /** Only exact additive metadata for the authorized lane. Return a label and
  * never expose provider binding contents. Existing metadata (including A) is
  * normalized only for map/array descriptors and otherwise exact to compare. */
-export function observeVm2LaunchBindingDelta(activeValue, targetValue, lane, rotation = false) {
+export function observeVm2LaunchBindingDelta(activeValue, targetValue, lane, rotation = false, automation = null) {
   if (rotation && lane !== "native" || !["native", "launch"].includes(lane)) return "unverified";
   const active = byName(activeValue), target = byName(targetValue);
-  if (!active || !target) return "unverified";
+  if (!active || !target || automation!==null&&(!validAutomation(automation)||(lane!=="launch"&&!rotation))) return "unverified";
   if (rotation) {
     // Rotation is allowed only with both lanes already complete; every
     // descriptor (including non-VM2 bindings) must be unchanged. This is
@@ -387,14 +423,16 @@ export function observeVm2LaunchBindingDelta(activeValue, targetValue, lane, rot
     // authorized inputs, never provider metadata alone.
     if (!nativePrerequisites(active) || !complete(active) ||
         !nativePrerequisites(target) || !complete(target) ||
+        !automationComplete(active,automation) || !automationComplete(target,automation) ||
         [...NATIVE_SECRETS, ...VM2_LAUNCH_STAGE_SECRETS].some(
           name => !same(active.get(name), { type: "secret_text" }) ||
             !same(target.get(name), { type: "secret_text" }))) return "unverified";
     return active.size === target.size && [...active].every(([name, value]) => same(value, target.get(name)))
       ? "unchanged" : "different";
   }
-  const names = lane === "native" ? NATIVE : ADDITIONS;
-  const eligible = lane === "native" ? nativePrerequisites : complete;
+  const names = lane === "native" ? NATIVE : new Set([...ADDITIONS,...(automation===null?[]:AUTO_NAMES)]);
+  if (!automationComplete(target,automation) || !(automationComplete(active,null)||automationComplete(active,automation))) return "different";
+  const eligible = lane === "native" ? nativePrerequisites : bindings=>complete(bindings)&&automationComplete(bindings,automation);
   if (!prerequisites(active, lane) || !prerequisites(target, lane)) return "native-prerequisites-missing";
   const absent = ![...names].some(name => active.has(name));
   if ((!absent && !eligible(active)) || !eligible(target)) return "different";
@@ -404,10 +442,11 @@ export function observeVm2LaunchBindingDelta(activeValue, targetValue, lane, rot
   if (active.size !== target.size || [...active].some(([name, value]) => !same(value, target.get(name)))) return "different";
   return absent ? "added" : "unchanged";
 }
-export function observeVm2LaunchSourceBindings(activeValue, lane, rotation = false) {
+export function observeVm2LaunchSourceBindings(activeValue, lane, rotation = false, automation = null) {
   if (rotation && lane !== "native" || !["native", "launch"].includes(lane)) return "unverified";
   const active = byName(activeValue);
-  if (rotation) return observeVm2LaunchBindingDelta(activeValue, activeValue, lane, true) === "unchanged" ? "ready" : "unverified";
+  if (rotation) return observeVm2LaunchBindingDelta(activeValue, activeValue, lane, true,automation) === "unchanged" ? "ready" : "unverified";
   const names = lane === "native" ? NATIVE : ADDITIONS;
-  return active && prerequisites(active, lane) && ![...names].some(name => active.has(name)) ? "ready" : "unverified";
+  return active && prerequisites(active, lane) && automationComplete(active,null) &&
+    (automation===null||lane==="launch"&&validAutomation(automation)) && ![...names].some(name => active.has(name)) ? "ready" : "unverified";
 }

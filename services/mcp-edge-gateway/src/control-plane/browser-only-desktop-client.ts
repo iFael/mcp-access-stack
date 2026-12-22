@@ -64,6 +64,7 @@ let ready = false;
 let pending = false;
 let sequence = 0;
 let lastFrameDigest;
+let frameDigestRequired;
 let armed;
 let refreshTimer;
 const status = value => { info.textContent = value; };
@@ -74,7 +75,7 @@ const canContinue = expected => armed === expected && !!expected && !document.hi
   Date.now() < expected.until && matchMedia("(pointer:fine)").matches;
 const clearSocket = () => {
   const current = socket;
-  socket = null; ready = false; pending = false; sequence = 0; lastFrameDigest = undefined;
+  socket = null; ready = false; pending = false; sequence = 0; lastFrameDigest = undefined; frameDigestRequired = undefined;
   try { current?.close(); } catch {}
   canvas.tabIndex = -1;
   delete canvas.dataset.mcpVm2ControlIdle;
@@ -91,12 +92,20 @@ function offer(event) {
   if (!canContinue(armed) || !ready || pending || !socket || socket.readyState !== WebSocket.OPEN ||
       canvas.dataset.mcpVm2FrameCurrent !== "true") return false;
   if (sequence >= 65535) { stop(); return false; }
-  const digest=canvas.dataset.mcpVm2FrameDigest;
-  if(typeof digest!=="string" || !/^[a-f0-9]{64}$/u.test(digest) || digest===lastFrameDigest) return false;
-  lastFrameDigest=digest;
+  // Only the authenticated native control handshake requires the newly
+  // stamped, one-use frame witness. Legacy B JPEGs can legitimately repeat
+  // byte-for-byte while the page is idle; its existing input gate remains.
+  if (typeof frameDigestRequired !== "boolean") return false;
+  let input=event;
+  if (frameDigestRequired) {
+    const digest=canvas.dataset.mcpVm2FrameDigest;
+    if(typeof digest!=="string" || !/^[a-f0-9]{64}$/u.test(digest) || digest===lastFrameDigest) return false;
+    lastFrameDigest=digest;
+    input={...event,frameDigest:digest};
+  }
   pending = true;
   delete canvas.dataset.mcpVm2ControlIdle;
-  try { socket.send(JSON.stringify({ type:"input", sequence:++sequence, event:{...event,frameDigest:digest} })); return true; }
+  try { socket.send(JSON.stringify({ type:"input", sequence:++sequence, event:input })); return true; }
   catch { stop(); return false; }
 }
 function point(event) {
@@ -150,10 +159,11 @@ function startControl(expected) {
         if (!canContinue(expected) || Date.now() >= m.expiresAtMs || current.readyState !== WebSocket.OPEN) { stop(); return; }
         current.send(JSON.stringify({ type:"proof", id:m.id, signature }));
       } else if (m.type === "ready" && !ready && pendingProof) {
-        if (!canContinue(expected)) { stop(); return; }
-        // Require a fresh painted frame after each proof; never reuse an
-        // image from the retired selection or replay a pending user action.
-        lastFrameDigest = canvas.dataset.mcpVm2FrameDigest;
+        if (!canContinue(expected) || typeof m.frameDigestRequired !== "boolean") { stop(); return; }
+        frameDigestRequired = m.frameDigestRequired;
+        // Native requires a fresh painted witness after each proof. Legacy
+        // remains on the independently authorized current-page input gate.
+        lastFrameDigest = frameDigestRequired ? canvas.dataset.mcpVm2FrameDigest : undefined;
         ready = true; canvas.tabIndex = 0;
         toggle.textContent = "Encerrar o controle";
         canvas.dataset.mcpVm2ControlIdle = "true";

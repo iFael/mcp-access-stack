@@ -310,8 +310,8 @@ describe("BrowserNetworkGuardProxy", () => {
     const { guard, url, credentials } = await protectedGuard([publicOrigin]);
     guard.endQuarantine();
     guard.enableOrigin(publicOrigin, later());
-    const peer = tlsPeer("1.1.1.1", 443);
-    protectedDial.mockReturnValue(peer);
+    let peer: Duplex | undefined;
+    protectedDial.mockImplementation((port, address) => (peer = tlsPeer(address, port)));
     answer.mockImplementation(async family => family === 4 ? ["1.1.1.1"] : []);
     const socket = netConnect(Number(url.port), url.hostname);
     try {
@@ -325,7 +325,7 @@ describe("BrowserNetworkGuardProxy", () => {
       expect(answer).toHaveBeenCalledTimes(2);
       guard.disableOrigin(publicOrigin);
       await closed;
-      expect(peer.destroyed).toBe(true);
+      expect(peer?.destroyed).toBe(true);
       await expect(connectStatus(url, "www.example.com", credentials)).resolves.toBe(403);
     } finally { socket.destroy(); }
   });
@@ -335,11 +335,11 @@ describe("BrowserNetworkGuardProxy", () => {
     guard.endQuarantine();
     guard.enableOrigin(publicOrigin, later());
     answer.mockImplementation(async family => family === 4 ? [] : ["2606:4700:4700::1111"]);
-    const peer = tlsPeer("2606:4700:4700::1001", 443);
-    protectedDial.mockReturnValue(peer);
+    let peer: Duplex | undefined;
+    protectedDial.mockImplementation(port => (peer = tlsPeer("2606:4700:4700::1001", port)));
     await expect(connectStatus(url, "www.example.com", credentials)).resolves.toBe(0);
     expect(protectedDial.mock.calls).toEqual([[443, "2606:4700:4700::1111"]]);
-    expect(peer.destroyed).toBe(true);
+    expect(peer?.destroyed).toBe(true);
   });
 
   it("cancels resolution and never dials after revocation even if a late public answer arrives", async () => {

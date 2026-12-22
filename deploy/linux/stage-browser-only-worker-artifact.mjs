@@ -56,6 +56,7 @@ const requiredEntrypoints = [
   "services/browser-worker/dist/browser-only-inherited-server.js",
   "services/browser-worker/dist/drivers/direct/vm2-native-chromium-context.js",
   edgeProtocolLocation + "/dist/index.js",
+  edgeProtocolLocation + "/dist/browser-provider-tools.js",
   ...gatewayRuntimeFiles,
   ...browserOnlyVm2OffEntrypoints.slice(1),
   ...groupObserverFiles,
