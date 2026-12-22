@@ -970,6 +970,7 @@ function ownerPost(cookie: string, origin = ownerOrigin, site = "same-origin", t
 
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
+  WorkerEntrypoint: class {},
   DurableObject: class { constructor(protected ctx: unknown) {} },
 }), { virtual: true });
 

@@ -21,6 +21,7 @@ import {
 } from "../src/control-plane/browser-only-proof-verifier.js";
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
+  WorkerEntrypoint: class {},
   DurableObject: class { constructor(protected readonly ctx: unknown) {} },
 }), { virtual: true });
 

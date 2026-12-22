@@ -4,6 +4,7 @@ import { EXPECTED_MCP_CONTRACT_REVISION } from "../src/contract-compatibility.js
 import type { EdgeRuntimeTelemetryV1 } from "../src/connector-telemetry.js";
 
 jest.unstable_mockModule("cloudflare:workers", () => ({
+  WorkerEntrypoint: class {},
   DurableObject: class {},
 }), { virtual: true });
 
