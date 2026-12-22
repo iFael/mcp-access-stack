@@ -1,7 +1,7 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { compareWorkerVersions } from "./compare-cloudflare-worker-versions.mjs";
+import { compareWorkerVersions, validRequestSignalRollout } from "./compare-cloudflare-worker-versions.mjs";
 import { readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
 
 const REVISION = /^[a-f0-9]{64}$/u;
@@ -35,8 +35,18 @@ export function loadCatalogRollout(value) {
       typeof addition.value !== "string" || addition.value.length < 1 || addition.value.length > 256)) {
     throw new CatalogActivationRefused("ROLLOUT_CONFIG_INVALID");
   }
+  const requestSignal = value.plannedRequestSignalOptIn;
+  if (requestSignal !== undefined && (!validRequestSignalRollout(requestSignal) ||
+      value.mode !== "catalog" || addition !== undefined ||
+      requestSignal.previousRevision !== value.previousRevision ||
+      requestSignal.targetRevision !== value.targetRevision)) {
+    throw new CatalogActivationRefused("ROLLOUT_CONFIG_INVALID");
+  }
   return Object.freeze({ ...value, requiredTools: Object.freeze([...value.requiredTools]),
-    ...(addition === undefined ? {} : { plannedPlainVarAddition: Object.freeze({ ...addition }) }) });
+    ...(addition === undefined ? {} : { plannedPlainVarAddition: Object.freeze({ ...addition }) }),
+    ...(requestSignal === undefined ? {} : { plannedRequestSignalOptIn: Object.freeze({
+      ...requestSignal, previousFlags: Object.freeze([...requestSignal.previousFlags]),
+    }) }) });
 }
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
 const ACCOUNT = /^[a-f0-9]{32}$/u;
@@ -97,6 +107,15 @@ export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
   const bindingParity = catalog.plannedPlainVarAddition === undefined
     ? ["matching", "unverified"].includes(p?.bindingMetadataParity)
     : p?.plannedPlainVarAddition === (phase === "before" ? "added" : "unchanged");
+  const runtimePlan = catalog.plannedRequestSignalOptIn;
+  const runtime = p?.plannedRequestSignalOptIn;
+  const runtimeMatches = runtimePlan === undefined ?
+    ["matching", "unverified"].includes(p?.runtimeMetadataParity) :
+    validRequestSignalRollout(runtimePlan) && runtimePlan.previousRevision === catalog.previousRevision &&
+      runtimePlan.targetRevision === catalog.targetRevision && runtime?.referenceTarget === true &&
+      (phase === "before"
+        ? runtime.activePrevious === true && runtime.activeTarget === false && p.runtimeMetadataParity === "different"
+        : phase === "after" && runtime.activePrevious === false && runtime.activeTarget === true && p.runtimeMetadataParity === "matching");
   if (!record(p) || p.worker !== catalog.worker ||
       p.referenceVersionId !== input.targetVersion ||
       p.activeDeploymentId !== (phase === "before" ? input.deployment : receipt) ||
@@ -105,7 +124,7 @@ export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
       p.referenceVersionSource !== "wrangler" ||
       p.referenceBindingInspection?.namePresence !== "present" ||
       p.referenceBindingInspection?.type !== "secret_text" ||
-      !["matching", "unverified"].includes(p.runtimeMetadataParity) ||
+      !runtimeMatches ||
       !bindingParity ||
       p.status !== (phase === "before" ? "different_script" : "matching_script") ||
       p.scriptEtagEqual !== (phase !== "before")) deny("DEPLOYMENT_CAS_MISMATCH");
@@ -180,7 +199,8 @@ async function health(fetchImpl) {
 }
 const provenance = (input, compare) =>
   compare({ accountId: input.accountId, token: input.token, referenceVersionId: input.targetVersion,
-    ...(CATALOG.plannedPlainVarAddition === undefined ? {} : { plannedPlainVarAddition: CATALOG.plannedPlainVarAddition }) });
+    ...(CATALOG.plannedPlainVarAddition === undefined ? {} : { plannedPlainVarAddition: CATALOG.plannedPlainVarAddition }),
+    ...(CATALOG.plannedRequestSignalOptIn === undefined ? {} : { plannedRequestSignalOptIn: CATALOG.plannedRequestSignalOptIn }) });
 const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /** "deployed" when an earlier activation of the same code already deployed it and only its

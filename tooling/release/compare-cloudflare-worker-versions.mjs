@@ -179,6 +179,32 @@ function plannedPlainVarAdditionStatus(activeBindings, referenceBindings, additi
   return present ? "unchanged" : "added";
 }
 
+// This is a single bounded policy transition, not arbitrary compatibility edits.
+const REQUEST_SIGNAL_DATE = "2026-08-17";
+const REQUEST_SIGNAL_FLAG = "enable_request_signal";
+const CONTRACT_REVISION = /^[a-f0-9]{64}$/u;
+
+export function validRequestSignalRollout(plan) {
+  return record(plan) &&
+    Object.keys(plan).sort().join(",") === "addedFlag,compatibilityDate,previousFlags,previousRevision,targetRevision" &&
+    plan.compatibilityDate === REQUEST_SIGNAL_DATE && plan.addedFlag === REQUEST_SIGNAL_FLAG &&
+    Array.isArray(plan.previousFlags) && plan.previousFlags.length === 0 &&
+    typeof plan.previousRevision === "string" && CONTRACT_REVISION.test(plan.previousRevision) &&
+    typeof plan.targetRevision === "string" && CONTRACT_REVISION.test(plan.targetRevision) &&
+    plan.previousRevision !== plan.targetRevision;
+}
+
+export function matchesRequestSignalRuntime(runtime, plan, target) {
+  if (!validRequestSignalRollout(plan) || !record(runtime) ||
+      ![plan.compatibilityDate, plan.compatibilityDate + "T00:00:00Z",
+        plan.compatibilityDate + "T00:00:00.000Z"].includes(runtime.compatibility_date) ||
+      !Array.isArray(runtime.compatibility_flags)) return false;
+  const expected = target ? [...plan.previousFlags, plan.addedFlag] : plan.previousFlags;
+  const flags = runtime.compatibility_flags;
+  return flags.length === expected.length && new Set(flags).size === flags.length &&
+    flags.every(flag => expected.includes(flag));
+}
+
 function version(payload, requestedId) {
   const data = unwrap(payload);
   if (data.id !== requestedId || !record(data.resources)) {
@@ -211,7 +237,7 @@ function version(payload, requestedId) {
     }
   }
   return {
-    scriptEtag, runtimeConfig, bindingMetadata, bindings,
+    scriptEtag, runtimeConfig, runtime, bindingMetadata, bindings,
     bindingInspection: inspectVersionBinding(bindings),
     source: safeSource(data.metadata?.source),
     createdOn: safeTimestamp(data.metadata?.created_on),
@@ -295,6 +321,13 @@ export async function compareWorkerVersions(input, fetchImpl = fetch) {
     // created the deployment, nor evidence that secret VALUES are equal.
     scriptEtagEqual,
     runtimeMetadataParity: parity(active.runtimeConfig, reference.runtimeConfig),
+    ...(input.plannedRequestSignalOptIn === undefined ? {} : {
+      plannedRequestSignalOptIn: {
+        activePrevious: matchesRequestSignalRuntime(active.runtime, input.plannedRequestSignalOptIn, false),
+        activeTarget: matchesRequestSignalRuntime(active.runtime, input.plannedRequestSignalOptIn, true),
+        referenceTarget: matchesRequestSignalRuntime(reference.runtime, input.plannedRequestSignalOptIn, true),
+      },
+    }),
     bindingMetadataParity: parity(active.bindingMetadata, reference.bindingMetadata),
     ...(input.plannedPlainVarAddition === undefined ? {} : {
       plannedPlainVarAddition: plannedPlainVarAdditionStatus(active.bindings, reference.bindings, input.plannedPlainVarAddition),

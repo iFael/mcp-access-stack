@@ -3,7 +3,7 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { userInfo } from "node:os";
 import {
-  cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild,
+  cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild, retireBrowserOnlyPageOnChild, type BrowserOnlyCloseCommand,
   createBrowserOnlyDesktopIpcSender, createBrowserOnlyPassiveTabsSender, createBrowserOnlyPhaseSender,
   type BrowserOnlyDesktopWireRequest,
   type BrowserOnlyInheritedGrant, type BrowserOnlyPassiveTabsIpcBinding, type BrowserOnlyOpenAck, type BrowserOnlyOpenCommand,
@@ -37,6 +37,7 @@ type InstalledWorker = Readonly<{
   localScope?: WorkerBinding;
   openSite?(command: BrowserOnlyOpenCommand, signal: AbortSignal): Promise<BrowserOnlyOpenAck | null>;
   cancelSite?(operationId: string): void;
+  retirePage?(command: BrowserOnlyCloseCommand, signal: AbortSignal): Promise<boolean>;
   read: NonNullable<ReturnType<typeof createBrowserOnlyInheritedWorkerFrameSource>>["read"];
   listTabs(binding: BrowserOnlyPassiveTabsIpcBinding, signal: AbortSignal, isCurrent: () => boolean): Promise<readonly string[] | null>;
   observePhase?(request: BrowserOnlyPhaseRequest, signal: AbortSignal, isCurrent: () => boolean): Promise<BrowserOnlyPhaseObservation | null>;
@@ -327,6 +328,12 @@ export async function launchBrowserOnlyInstalledWorker(input?: Bootstrap): Promi
       },
     } : {}),
     read: source.read,
+    ...(supervised && bound ? { async retirePage(command: BrowserOnlyCloseCommand, signal: AbortSignal) {
+      const target = command.binding;
+      if (target.ownerUserId !== bound.ownerScope || target.sessionId !== bound.sessionId || target.taskId !== bound.taskId ||
+          terminal.signal.aborted || lifetime.aborted || signal.aborted) return false;
+      return retireBrowserOnlyPageOnChild(child, command, AbortSignal.any([terminal.signal, lifetime, signal]));
+    } } : {}),
     ...(supervised && bound && desktopSender ? {
       async desktopInput(request: BrowserOnlyDesktopWireRequest, signal: AbortSignal, isCurrent: () => boolean) {
         const sender = desktopSender;

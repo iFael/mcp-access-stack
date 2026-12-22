@@ -1,0 +1,307 @@
+name: VM2 isolated request-signal and exact rollout qualification
+on:
+  push:
+    branches: [validation/vm2-browser-request-signal]
+permissions:
+  contents: read
+concurrency:
+  group: vm2-browser-request-signal-once
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: >-
+      github.repository_id == '1379020190' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/validation/vm2-browser-request-signal' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_BASE: 0a179c8c08967da00e0adab19c8a013be509912f
+      EXPECTED_INPUTS: 4ed726e595e4c14e74cf5ea0c90874f3168639c425088f98dcfb677a1b73cf47
+      WORKERD_TEST_SHA256: 6e6388b859507e6ac3a44429b70e47c599e94ff8ea4dec0efe13a53d2fcdaeab
+      RECIPE: .github/workflows/vm2-browser-request-signal.yml
+      MANIFEST: services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts
+      ROLLOUT: tooling/release/edge-catalog-rollout.json
+      WORKERD_TEST: services/mcp-edge-gateway/test/workerd/vm2-read.qualification.ts
+      LOCK_SHA256: 496e3638d92292da6868cb1c56fe72643c41ed2cf21b99c273900a74268afe43
+      QUALIFICATION_SHA256: 0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3
+      QUALIFICATION_SOURCE_SHA: 5035775ce0eb0c1a459ed0615693213a7f32837c
+      QUALIFICATION_RUN_ID: '50989526133'
+      QUALIFICATION_JOB_ID: '157416501751'
+      PREVIOUS_LINUX_INPUTS: 40d160ff3e5209dbe0c649bcf1118942d5d790b52c68189fc320a29da17bbee2
+      PREVIOUS_LINUX_RUN_ID: '50990140147'
+      REUSED_LINUX_RUN_ID: '50990585292'
+      REUSED_CLOSE_RUN_ID: '50991397494'
+      REUSED_CLOSE_INPUTS: e8501e79345455300458ab535304d955deb7b6f203e0898b98ab158a6779c5f6
+      REUSED_LINUX_INPUTS: 83b656771abe511a72faf0648f21adde4c939423363d2c29f1086f7e0741f7f5
+      DERIVER_SHA256: 9b104c4f72b11a4f1c80317a88967c77935da43fb0991b9779036707cc95960f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the one reviewed source tree
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_BASE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_INPUTS" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$WORKERD_TEST_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $EXPECTED_BASE" ]]
+          jq -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg base "$EXPECTED_BASE" \
+            '.created == false and .deleted == false and .forced == false and
+             .before == $base and .after == $sha and .ref == $ref' \
+            "$GITHUB_EVENT_PATH" >/dev/null
+          [[ "$(git diff --name-only "$EXPECTED_BASE" HEAD -- .github/workflows)" == "$RECIPE" ]]
+          [[ "$(git diff --diff-filter=A --name-only "$EXPECTED_BASE" HEAD -- "$RECIPE")" == "$RECIPE" ]]
+          git diff --quiet "$EXPECTED_BASE" HEAD -- "$MANIFEST" "$ROLLOUT" package-lock.json
+          printf '%s  %s\n' "$LOCK_SHA256" package-lock.json | sha256sum -c -
+          printf '%s  %s\n' "$WORKERD_TEST_SHA256" "$WORKERD_TEST" | sha256sum -c -
+          python3 - <<'PY'
+          import hashlib, os, subprocess
+          keys = ("RECIPE", "MANIFEST", "ROLLOUT")
+          excluded = {os.fsencode(os.environ[key]) for key in keys}
+          raw = subprocess.check_output(["git", "ls-tree", "-r", "-z", "--full-tree", "HEAD"])
+          payload = b"".join(row + b"\0" for row in raw.split(b"\0") if row
+                             and row.split(b"\t", 1)[1] not in excluded)
+          if hashlib.sha256(payload).hexdigest() != os.environ["EXPECTED_INPUTS"]:
+              raise SystemExit("Reviewed consolidated source tree mismatch")
+          for path, old, new in (
+              ("services/mcp-edge-gateway/src/browser-latency.ts", "2a1af2d8c8af86fadc5f7a98d0e60d8139a94f4c", "0bc1d1b2f7fcaeb74ccbd19a62aec567daead6d7"),
+              ("services/mcp-edge-gateway/test/workerd/vm2-read.qualification.ts", "1d6f2eab7c97c29cf92f8ba25f8a301a91670c73", "c6b3c2f6bd61c6b132b6685a9dc80691545c19c6"),
+              ("services/mcp-edge-gateway/wrangler.jsonc", "dea3adb0709acb58754622e37d4d258c47cfc821", "58999b79ead4103a0708aaa061e1d977ca96f3d9"),
+              ("tooling/release/activate-edge-catalog.mjs", "e23a5f58858134268e56aff23e1f459cd068f89b", "212c72db2d99bfab2aa38ea7a98ffb8b47125b50"),
+              ("tooling/release/activate-edge-catalog.test.mjs", "05b6ec3da4eb92eed3292c796787729abe1a759b", "0082eb677790e12aee0f611c94133ddb3675c162"),
+              ("tooling/release/compare-cloudflare-worker-versions.mjs", "cb2d55bcec40243c31e74361798d8523ef5ffe0e", "a5fc76df6be406d9c443523db283705030caee2b"),
+              ("tooling/release/compare-cloudflare-worker-versions.test.mjs", "1fac1e1e38ff4da38e2a9d582f18fc96ad7c542f", "59ee3943ab932f3a140e86e333c748b9d752bc47"),
+              ("tooling/release/stage-edge-cas-candidate.mjs", "7c317c68795994ebcbe63e076b9cb178dbb2ffd7", "2530775b190af9633fd9b92399776738bc25793d"),
+              ("tooling/release/stage-edge-cas-candidate.test.mjs", "86204131d0c6c0502121dea63d886f0bf9b2fe4e", "1aa055dc888b3f465a28d3df3fd38b9114e5442d"),
+          ):
+              suffix = b"\t" + os.fsencode(path) + b"\0"
+              entry = b"100644 blob " + os.fsencode(new) + suffix
+              previous = b"100644 blob " + os.fsencode(old) + suffix
+              if payload.count(entry) != 1:
+                  raise SystemExit("Reviewed test preimage missing in tree")
+              payload = payload.replace(entry, previous, 1)
+          if hashlib.sha256(payload).hexdigest() != os.environ["REUSED_CLOSE_INPUTS"]:
+              raise SystemExit("Prior close success source not reusable outside exact reviewed corrections")
+          PY
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Verify exact source closure of the passing Windows qualification
+        run: |
+          set -euo pipefail
+          while read -r expected path; do
+            [[ "$(git rev-parse "HEAD:$path")" == "$expected" ]]
+          done <<'WINDOWS_STOCK_INPUTS'
+          18bfae44e6957b99b8df2f5d703d1331f86efb16 packages/edge-protocol/src/browser-latency.ts
+          1ff0d2af1bf138e01e5d4086def38453ef458484 packages/edge-protocol/src/companion-update.ts
+          3cb515316c1baaaf15241dfdc92b9d56ae40b5d2 packages/edge-protocol/src/companion.ts
+          2b6960b5236207ffa33a5833f96d863c23988325 packages/edge-protocol/src/credential-handoff.ts
+          90c28f592b2b85f29dfef0e94abebe2b8380455d packages/edge-protocol/src/credential-service-auth.ts
+          d437015a2eed6a966dc2b5d61b795ca826460640 packages/edge-protocol/src/index.ts
+          6992e3192839f8d2905b46182c25d56fd994340e packages/edge-protocol/src/progress-events.ts
+          e98715a75b24e627b2c35a1f15d7192279a41e44 packages/edge-protocol/src/wake-events.ts
+          d2d2ca72b0017624cef530321ad4f5e469054b48 services/mcp-gateway/src/credentials/qualification-service-cli.ts
+          cb94897c7d9d3aee2fdeb1768b130bb47d2aaade services/mcp-gateway/src/credentials/qualification-service.ts
+          216f3890a07426203be1e8da74224c5445c26738 services/workspace-agent/src/credentials/credential-handoff.ts
+          d6d394293c1da2d8966fd646b5cbde5d447b03ea tooling/release/build-credential-qualification-runtime.mjs
+          5920d6c5a4c2d406c5e3401e954eb38280247e60 tooling/ci/install-windows-dependencies.sh
+          803b8c9d02104187a2e94b1748f3734dc4eb40a0 tsconfig.base.json
+          b3a7537474f6be1fc27fbac402e0c450d6210a9c package-lock.json
+          WINDOWS_STOCK_INPUTS
+          printf 'Reusing stock Windows qualification run %s job %s source %s pin %s\n' \
+            "$QUALIFICATION_RUN_ID" "$QUALIFICATION_JOB_ID" "$QUALIFICATION_SOURCE_SHA" "$QUALIFICATION_SHA256"
+      - name: Install locked Linux dependencies for the focused suite
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          [[ "$(node -p "require('esbuild').version")" == 0.28.1 ]]
+      - name: Generate catalog and derive exact rollout target offline
+        id: catalog
+        run: |
+          set -euo pipefail
+          npm run build --workspace @vs-code-gpt/shared
+          npm run build --workspace @mcp-access-stack/edge-protocol
+          npm run build --workspace @vs-code-gpt/local-agent
+          npm run build --workspace @mcp-access-stack/mcp-owner-auth
+          tmp="$RUNNER_TEMP/vm2-consolidated-validation"
+          mkdir -m 0700 -- "$tmp"
+          git show "$EXPECTED_BASE:$MANIFEST" > "$tmp/baseline-manifest.ts"
+          git show "$EXPECTED_BASE:$ROLLOUT" > "$tmp/baseline-rollout.json"
+          node --import tsx tooling/mcp/generate-edge-control-plane-manifest.ts
+          node --import tsx tooling/mcp/generate-edge-control-plane-manifest.ts --check
+          cat > "$tmp/derive-rollout.mjs" <<'DERIVER'
+          // Temporary offline CI recipe only; not part of the deployable product.
+          import assert from "node:assert/strict";
+          import { readFileSync, writeFileSync } from "node:fs";
+          const [baselineManifestPath, finalManifestPath, baselineRolloutPath, outputPath] = process.argv.slice(2);
+          assert.ok(baselineManifestPath && finalManifestPath && baselineRolloutPath && outputPath && process.argv.length === 6);
+          const previousRevision = "e06684aeebfd824d581ac112189e94dd8b856282b6226dbed27bc26a266ddbf0";
+          const previousToolCount = 149;
+          const added = ["browser_vm2_close", "browser_vm2_read"];
+          const sha = /^[a-f0-9]{64}$/u;
+          const marker = "// GENERATED FILE. DO NOT EDIT.\n";
+          function literal(source, name) {
+            const points = source.split("export const " + name + " = ");
+            assert.equal(points.length, 2, "Generated export must exist exactly once");
+            const value = points[1].split(/(?: as const)?;\n/u)[0];
+            return JSON.parse(value);
+          }
+          function catalog(file) {
+            const source = readFileSync(file, "utf8");
+            assert.ok(source.startsWith(marker) && !source.includes("\r"), "Not the untouched generated format");
+            const list = literal(source, "EDGE_MCP_TOOL_MANIFEST");
+            const meta = literal(source, "EDGE_MCP_CATALOG_METADATA");
+            const scope = literal(source, "EDGE_MCP_REQUIRED_SCOPE");
+            assert.ok(Array.isArray(list) && sha.test(meta.contractRevision) && meta.toolCount === list.length);
+            const tools = new Map(list.map(tool => [tool.name, tool]));
+            assert.equal(tools.size, meta.toolCount, "Duplicate tool");
+            assert.equal(scope, "workspaces:read", "MCP scope changed");
+            return { ...meta, tools };
+          }
+          function strictObject(schema, expectedProperties, expectedRequired) {
+            assert.equal(schema.type, "object");
+            assert.equal(schema.additionalProperties, false);
+            assert.deepEqual(Object.keys(schema.properties).sort(), [...expectedProperties].sort());
+            assert.deepEqual([...schema.required].sort(), [...expectedRequired].sort());
+          }
+          const oldCatalog = catalog(baselineManifestPath);
+          const finalCatalog = catalog(finalManifestPath);
+          assert.equal(oldCatalog.toolCount, previousToolCount);
+          assert.notEqual(finalCatalog.contractRevision, previousRevision);
+          assert.notEqual(finalCatalog.contractRevision, oldCatalog.contractRevision);
+          for (const [name, tool] of oldCatalog.tools) {
+            assert.deepEqual(finalCatalog.tools.get(name), tool, "Existing tool definition changed: " + name);
+          }
+          assert.deepEqual([...finalCatalog.tools.keys()].filter(name => !oldCatalog.tools.has(name)).sort(), added);
+          const close = finalCatalog.tools.get("browser_vm2_close");
+          strictObject(close.inputSchema, ["tabId", "closeOperationId"], ["tabId", "closeOperationId"]);
+          assert.ok(close.inputSchema.properties.tabId.pattern.includes("vm2-tab:"));
+          assert.equal(close.inputSchema.properties.closeOperationId.type, "string");
+          strictObject(close.outputSchema, ["tabId", "completed"], ["tabId", "completed"]);
+          assert.equal(close.outputSchema.properties.completed.const, true);
+          const read = finalCatalog.tools.get("browser_vm2_read").inputSchema;
+          strictObject(read, ["operation", "openOperationId", "captureId"], ["operation", "openOperationId"]);
+          assert.deepEqual([...read.properties.operation.enum].sort(), ["screenshot", "tabs"]);
+          assert.equal(read.anyOf.length, 2);
+          for (const branch of read.anyOf) {
+            const names = branch.properties.operation.const === "tabs" ? ["operation", "openOperationId"] : ["operation", "openOperationId", "captureId"];
+            strictObject(branch, names, names);
+          }
+          const rollout = JSON.parse(readFileSync(baselineRolloutPath, "utf8"));
+          assert.deepEqual(Object.keys(rollout).sort(), ["mode", "origin", "previousRevision", "previousToolCount", "requiredTools", "targetRevision", "targetToolCount", "worker"]);
+          assert.equal(rollout.worker, "mcp-access-stack");
+          assert.equal(rollout.mode, "catalog");
+          assert.equal(rollout.previousRevision, previousRevision);
+          assert.equal(rollout.previousToolCount, previousToolCount);
+          assert.equal(rollout.targetRevision, oldCatalog.contractRevision);
+          assert.equal(rollout.targetToolCount, oldCatalog.toolCount);
+          assert.equal(new Set(rollout.requiredTools).size, rollout.requiredTools.length);
+          assert.ok(rollout.requiredTools.every(name => oldCatalog.tools.has(name)));
+          const candidate = {
+            ...rollout,
+            targetRevision: finalCatalog.contractRevision,
+            targetToolCount: finalCatalog.toolCount,
+            requiredTools: [...rollout.requiredTools, ...added],
+            // Staging still requires independent GET proof of the live previous set.
+            plannedRequestSignalOptIn: { compatibilityDate: "2026-08-17", previousFlags: [],
+              addedFlag: "enable_request_signal", previousRevision,
+              targetRevision: finalCatalog.contractRevision },
+          };
+          writeFileSync(outputPath, JSON.stringify(candidate, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+          console.log(JSON.stringify({ previousRevision, previousToolCount, targetRevision: candidate.targetRevision,
+            targetToolCount: candidate.targetToolCount, added }));
+          DERIVER
+          printf '%s  %s\n' "$DERIVER_SHA256" "$tmp/derive-rollout.mjs" | sha256sum -c -
+          node "$tmp/derive-rollout.mjs" "$tmp/baseline-manifest.ts" "$MANIFEST" \
+            "$tmp/baseline-rollout.json" "$tmp/edge-catalog-rollout.json"
+          test -f "$ROLLOUT" && test ! -L "$ROLLOUT"
+          cp -- "$tmp/edge-catalog-rollout.json" "$ROLLOUT"
+      - name: Qualify the exact request-signal rollout and unchanged CAS protections
+        id: rollout
+        if: ${{ !cancelled() && steps.catalog.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          tmp="$RUNNER_TEMP/vm2-consolidated-validation"
+          node --test --test-reporter=tap \
+            --test-name-pattern 'GET provenance attests only the exact single request signal opt-in|catalog CAS permits only the revision-bound request signal opt-in|candidate runtime must match the exact configured request signal opt-in|release rollout is pinned to the generated MCP catalog|rollout config is strict and the source must match its target catalog|candidate config must contain the exact planned new plain variable|CAS checks require exact staging version' \
+            tooling/release/compare-cloudflare-worker-versions.test.mjs \
+            tooling/release/activate-edge-catalog.test.mjs \
+            tooling/release/stage-edge-cas-candidate.test.mjs | tee "$tmp/runtime-rollout.tap"
+          node --input-type=module - "$tmp/runtime-rollout.tap" <<'TAP'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          const report = readFileSync(process.argv[2], "utf8");
+          const count = name => Number(new RegExp("^# " + name + "\\s+(\\d+)$", "mu").exec(report)?.[1]);
+          for (const key of ["tests", "pass"]) assert.equal(count(key), 7, "Expected seven exact rollout/CAS tests");
+          for (const key of ["fail", "skipped", "cancelled", "todo"]) assert.equal(count(key), 0);
+          TAP
+      - name: Qualify Workerd abort and revocation on loopback
+        id: workerd
+        if: ${{ !cancelled() && steps.catalog.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          command -v openssl >/dev/null
+          tmp="$RUNNER_TEMP/vm2-consolidated-validation"
+          node --import tsx --test --test-reporter=tap "$WORKERD_TEST" | tee "$tmp/workerd.tap"
+          node --input-type=module - "$tmp/workerd.tap" <<'TAP'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          const report = readFileSync(process.argv[2], "utf8");
+          const count = name => Number(new RegExp("^# " + name + "\\s+(\\d+)$", "mu").exec(report)?.[1]);
+          assert(count("tests") > 0 && count("pass") === count("tests") &&
+            count("fail") === 0 && count("skipped") === 0 &&
+            count("cancelled") === 0 && count("todo") === 0,
+          "Workerd must execute the qualification instead of skipping or deferring it");
+          TAP
+      - name: Require every focused gate before sealing evidence
+        if: ${{ always() }}
+        id: required-gates
+        env:
+          CATALOG: ${{ steps.catalog.outcome }}
+          ROLLOUT: ${{ steps.rollout.outcome }}
+          WORKERD: ${{ steps.workerd.outcome }}
+        run: |
+          set -euo pipefail
+          printf 'catalog=%s runtime_rollout=%s workerd=%s\n' \
+            "$CATALOG" "$ROLLOUT" "$WORKERD"
+          [[ "$CATALOG/$ROLLOUT/$WORKERD" == success/success/success ]]
+      - name: Seal only the generated manifest, rollout and exact provenance
+        if: ${{ success() && steps.required-gates.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          expected="$(printf ' M %s\n M %s\n' "$MANIFEST" "$ROLLOUT")"
+          [[ "$(git status --porcelain=v1 --untracked-files=all)" == "$expected" ]]
+          test -f "$MANIFEST" && test ! -L "$MANIFEST"
+          test -f "$ROLLOUT" && test ! -L "$ROLLOUT"
+          out="$RUNNER_TEMP/vm2-consolidated-evidence"
+          mkdir -m 0700 -- "$out"
+          install -m 0644 -- "$MANIFEST" "$out/mcp-tool-manifest.ts"
+          install -m 0644 -- "$ROLLOUT" "$out/edge-catalog-rollout.json"
+          mblob="$(git hash-object -- "$MANIFEST")"
+          rblob="$(git hash-object -- "$ROLLOUT")"
+          (
+            cd "$out"
+            printf 'base_sha=%s\nsource_sha=%s\ninputs_sha256=%s\nlock_sha256=%s\nqualification_sha256=%s\nworkerd_source_sha256=%s\nnode_version=%s\nqualification_runner=windows-latest\nqualification_node=v26.15.1\nqualification_source_sha=%s\nqualification_run_id=%s\nqualification_job_id=%s\nprevious_linux_run_id=%s\nprevious_linux_inputs_sha256=%s\nreused_linux_run_id=%s\nreused_linux_inputs_sha256=%s\nreused_close_run_id=%s\nreused_close_inputs_sha256=%s\ncompat_plan_source=offline_previous_live_get_required\nmanifest_blob=%s\nrollout_blob=%s\nrun_id=%s\nrun_attempt=%s\n' \
+              "$EXPECTED_BASE" "$GITHUB_SHA" "$EXPECTED_INPUTS" "$LOCK_SHA256" "$QUALIFICATION_SHA256" \
+              "$WORKERD_TEST_SHA256" "$(node --version)" "$QUALIFICATION_SOURCE_SHA" "$QUALIFICATION_RUN_ID" "$QUALIFICATION_JOB_ID" "$PREVIOUS_LINUX_RUN_ID" "$PREVIOUS_LINUX_INPUTS" "$REUSED_LINUX_RUN_ID" "$REUSED_LINUX_INPUTS" "$REUSED_CLOSE_RUN_ID" "$REUSED_CLOSE_INPUTS" "$mblob" "$rblob" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            sha256sum mcp-tool-manifest.ts edge-catalog-rollout.json
+          ) > "$out/evidence.txt"
+      - if: ${{ success() && steps.required-gates.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vm2-consolidated-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/vm2-consolidated-evidence/mcp-tool-manifest.ts
+            ${{ runner.temp }}/vm2-consolidated-evidence/edge-catalog-rollout.json
+            ${{ runner.temp }}/vm2-consolidated-evidence/evidence.txt
+          if-no-files-found: error
+          retention-days: 1

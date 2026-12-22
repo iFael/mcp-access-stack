@@ -1,7 +1,9 @@
 import { readFile, writeFile, appendFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { compareWorkerVersions, readActiveDeployment } from "./compare-cloudflare-worker-versions.mjs";
+import {
+  compareWorkerVersions, readActiveDeployment, matchesRequestSignalRuntime,
+} from "./compare-cloudflare-worker-versions.mjs";
 import { inspectPublisherReadOnly } from "./inspect-cloudflare-publisher-policy.mjs";
 import { validateActiveProvenance, readUploadedVersionId, verifyUploadedVersion } from "./stage-edge-beta84-bridge-guard.mjs";
 import { classifyUploadLogFile } from "./diagnose-edge-beta84-stage-upload.mjs";
@@ -31,7 +33,9 @@ export function verifyLocalCandidate(config, source, expectedRevision, catalog =
       JSON.stringify(config.migrations[0]?.new_sqlite_classes) !== '["McpSession"]' ||
       JSON.stringify(config?.secrets?.required) !== '["MCP_CONTRACT_PREPARE_TOKEN"]' ||
       (catalog.plannedPlainVarAddition !== undefined &&
-       config?.vars?.[catalog.plannedPlainVarAddition.name] !== catalog.plannedPlainVarAddition.value)) {
+       config?.vars?.[catalog.plannedPlainVarAddition.name] !== catalog.plannedPlainVarAddition.value) ||
+      (catalog.plannedRequestSignalOptIn !== undefined &&
+       !matchesRequestSignalRuntime(config, catalog.plannedRequestSignalOptIn, true))) {
     deny("CONFIG_DRIFT");
   }
   const match = /"contractRevision":\s*"([a-f0-9]{64})"/u.exec(source);
@@ -155,11 +159,18 @@ async function validateLocal(expectedRevision) {
   return config;
 }
 async function activeSnapshot(input) {
+  const runtimePlan = CATALOG.plannedRequestSignalOptIn;
   const comparison = await compareWorkerVersions({
     accountId: input.accountId, token: input.token,
     referenceVersionId: input.expectedVersion,
+    ...(runtimePlan === undefined ? {} : { plannedRequestSignalOptIn: runtimePlan }),
   });
-  return validateActiveProvenance(comparison, input.expectedDeployment, input.expectedVersion);
+  const baseline = validateActiveProvenance(comparison, input.expectedDeployment, input.expectedVersion);
+  if (runtimePlan !== undefined &&
+      (comparison.plannedRequestSignalOptIn?.activePrevious !== true ||
+       comparison.plannedRequestSignalOptIn?.activeTarget !== false ||
+       comparison.runtimeMetadataParity !== "matching")) deny("ACTIVE_RUNTIME_UNVERIFIED");
+  return baseline;
 }
 // Stable, response-body-free diagnoses for a read-only Cloudflare lookup.
 export function classifyVersionLookupStatus(status) {
@@ -178,6 +189,7 @@ const VERSION_READ_DELAYS_MS = [1000, 2000, 4000, 8000, 16000];
 export async function immutableVersion(input, id, {
   fetchImpl = fetch,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  runtimePlan,
 } = {}) {
   const url = "https://api.cloudflare.com/client/v4/accounts/" + input.accountId +
     "/workers/scripts/" + WORKER + "/versions/" + id;
@@ -204,6 +216,10 @@ export async function immutableVersion(input, id, {
       try { payload = JSON.parse(raw); } catch { deny("VERSION_RESPONSE_INVALID"); }
       verifyUploadedVersion(payload, id);
       verifyVersionSecretBinding(payload);
+      if (runtimePlan !== undefined &&
+          !matchesRequestSignalRuntime(payload.result.resources.script_runtime, runtimePlan, true)) {
+        deny("VERSION_RUNTIME_UNVERIFIED");
+      }
       return id;
     }
     const transient = networkError || status === 404 || status === 408 || status === 429 ||
@@ -284,7 +300,7 @@ async function main() {
   // An immutable version ID is not a secret; keep it in sanitized CI output so
   // a failed read-only verification can be reconciled without another upload.
   console.log("EDGE_CAS_STAGE_RECONCILE_VERSION_ID " + uploaded);
-  await immutableVersion(input, uploaded);
+  await immutableVersion(input, uploaded, { runtimePlan: CATALOG.plannedRequestSignalOptIn });
   if (addition !== undefined) {
     const comparison = await compareWorkerVersions({
       accountId: input.accountId, token: input.token,

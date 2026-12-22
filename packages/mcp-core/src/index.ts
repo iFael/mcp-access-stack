@@ -83,3 +83,6 @@ export * from "./windows-credential-broker.js";
 export * from "./mcp-tool-next-steps.js";
 
 export { createOracleProtectedApprovalReader, type OracleApprovalFileIO } from "./oracle-protected-approval-reader.js";
+
+export * from "./browser-only-lifecycle-close.js";
+export * from "./browser-only-close-ipc.js";
