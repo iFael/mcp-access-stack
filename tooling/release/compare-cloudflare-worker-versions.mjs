@@ -195,15 +195,22 @@ export function validRequestSignalRollout(plan) {
     plan.previousRevision !== plan.targetRevision;
 }
 
-export function matchesRequestSignalRuntime(runtime, plan, target) {
-  if (!validRequestSignalRollout(plan) || !record(runtime) ||
-      ![plan.compatibilityDate, plan.compatibilityDate + "T00:00:00Z",
-        plan.compatibilityDate + "T00:00:00.000Z"].includes(runtime.compatibility_date) ||
-      !Array.isArray(runtime.compatibility_flags)) return false;
-  const expected = target ? [...plan.previousFlags, plan.addedFlag] : plan.previousFlags;
+function runtimeFlags(runtime) {
+  if (!record(runtime)) return null;
+  // Get Version Details omits compatibility_flags when there are no explicit flags.
+  if (!Object.hasOwn(runtime, "compatibility_flags")) return [];
   const flags = runtime.compatibility_flags;
-  return flags.length === expected.length && new Set(flags).size === flags.length &&
-    flags.every(flag => expected.includes(flag));
+  return Array.isArray(flags) && flags.every(flag => typeof flag === "string") &&
+    new Set(flags).size === flags.length ? flags : null;
+}
+
+export function matchesRequestSignalRuntime(runtime, plan, target) {
+  const flags = runtimeFlags(runtime);
+  if (!validRequestSignalRollout(plan) || flags === null ||
+      ![plan.compatibilityDate, plan.compatibilityDate + "T00:00:00Z",
+        plan.compatibilityDate + "T00:00:00.000Z"].includes(runtime.compatibility_date)) return false;
+  const expected = target ? [...plan.previousFlags, plan.addedFlag] : plan.previousFlags;
+  return flags.length === expected.length && flags.every(flag => expected.includes(flag));
 }
 
 function version(payload, requestedId) {
@@ -215,13 +222,12 @@ function version(payload, requestedId) {
   const scriptEtag = typeof etag === "string" && /^[a-fA-F0-9]{16,128}$/u.test(etag)
     ? etag.toLowerCase() : null;
   const runtime = data.resources.script_runtime;
+  const flags = runtimeFlags(runtime);
   let runtimeConfig = null;
-  if (record(runtime) && typeof runtime.compatibility_date === "string" &&
-      Array.isArray(runtime.compatibility_flags) &&
-      runtime.compatibility_flags.every((flag) => typeof flag === "string")) {
+  if (flags !== null && typeof runtime.compatibility_date === "string") {
     runtimeConfig = JSON.stringify([
       runtime.compatibility_date,
-      [...runtime.compatibility_flags].sort(),
+      [...flags].sort(),
     ]);
   }
   const bindings = data.resources.bindings;

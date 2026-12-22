@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { compareWorkerVersions, ProvenanceError } from "./compare-cloudflare-worker-versions.mjs";
+import { compareWorkerVersions, matchesRequestSignalRuntime, ProvenanceError } from "./compare-cloudflare-worker-versions.mjs";
 
 const ACCOUNT = "a".repeat(32);
 const CURRENT = "7b536d5f-1111-4111-8111-111111111111";
@@ -30,7 +30,7 @@ function fixture(options = {}) {
       script: etag === null ? {} : { etag },
       script_runtime: opts.missingRuntime ? undefined : {
         compatibility_date: opts.date ?? "2026-08-17T00:00:00Z",
-        compatibility_flags: opts.flags ?? ["nodejs_compat"],
+        ...(opts.omitFlags ? {} : { compatibility_flags: opts.flags === undefined ? ["nodejs_compat"] : opts.flags }),
       },
       ...(opts.omitBindings ? {} : { bindings: opts.bindings === undefined ? {
         MCP_SESSION: { type: "durable_object_namespace", secret_value: "private-binding-value" },
@@ -78,6 +78,7 @@ function fixture(options = {}) {
         flags: options.currentFlags,
         date: options.currentDate,
         missingRuntime: options.missingRuntime,
+        omitFlags: options.omitCurrentFlags,
         bindings: options.currentBindings,
         badSource: options.badSource,
       } : {
@@ -101,6 +102,44 @@ async function errorCode(run, code) {
   await assert.rejects(run, (error) =>
     error instanceof ProvenanceError && error.code === code);
 }
+
+const requestSignalPlan = {
+  compatibilityDate: "2026-08-17", previousFlags: [], addedFlag: "enable_request_signal",
+  previousRevision: "a".repeat(64), targetRevision: "b".repeat(64),
+};
+
+test("treats omitted legacy flags as the documented empty list", async () => {
+  const f = fixture({ omitCurrentFlags: true, referenceFlags: [] });
+  const result = await compareWorkerVersions({
+    ...f.input, plannedRequestSignalOptIn: requestSignalPlan,
+  }, f.fetchImpl);
+  assert.equal(result.runtimeMetadataParity, "matching");
+  assert.equal(result.plannedRequestSignalOptIn.activePrevious, true);
+  assert.equal(result.plannedRequestSignalOptIn.activeTarget, false);
+  assert.equal(result.plannedRequestSignalOptIn.referenceTarget, false);
+});
+
+test("still requires a date and the explicit target opt-in and rejects invalid flags", () => {
+  const validDate = { compatibility_date: "2026-08-17" };
+  assert.equal(matchesRequestSignalRuntime({}, requestSignalPlan, false), false);
+  assert.equal(matchesRequestSignalRuntime({ compatibility_date: "2026-08-18" }, requestSignalPlan, false), false);
+  for (const flags of [null, undefined, "", {}, [42], ["enable_request_signal", "enable_request_signal"]]) {
+    const runtime = { ...validDate, compatibility_flags: flags };
+    assert.equal(matchesRequestSignalRuntime(runtime, requestSignalPlan, false), false);
+    assert.equal(matchesRequestSignalRuntime(runtime, requestSignalPlan, true), false);
+  }
+  assert.equal(matchesRequestSignalRuntime({
+    ...validDate, compatibility_flags: ["enable_request_signal"],
+  }, requestSignalPlan, true), true);
+});
+
+test("keeps runtime parity unverified when explicit flags are null or duplicated", async () => {
+  for (const currentFlags of [null, ["nodejs_compat", "nodejs_compat"]]) {
+    const f = fixture({ currentFlags });
+    const result = await compareWorkerVersions(f.input, f.fetchImpl);
+    assert.equal(result.runtimeMetadataParity, "unverified");
+  }
+});
 
 test("identical script and safe metadata; never expose binding or secret values", async () => {
   const f = fixture();
