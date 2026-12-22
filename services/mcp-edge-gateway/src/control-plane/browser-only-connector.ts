@@ -9,12 +9,18 @@ import { readBrowserOnlyInheritedGrant, type BrowserOnlyInheritedGrant } from
 import { decodeBrowserOnlyJpeg, encodeBrowserOnlyFrameWire, MAX_BROWSER_ONLY_FRAME_WIRE_BYTES,
   MAX_BROWSER_ONLY_JPEG_BYTES, readBrowserOnlyFrameWire } from "../../../../packages/mcp-core/src/browser-only-frame-wire.js";
 import { hashBrowserOnlySiteOrigin, readBrowserOnlyOpenAck, type BrowserOnlyOpenAck } from "../../../../packages/mcp-core/src/browser-only-site-open.js";
+import { browserVm2ReadDeadline, browserVm2TabRef } from "../../../../packages/mcp-core/src/browser-only-mcp-read-contract.js";
+import {
+  browserOnlyCloseBudgetMs, encodeBrowserOnlyCloseSite, readBrowserOnlyCloseResult, type BrowserOnlyCloseCommand,
+} from "../../../../packages/mcp-core/src/browser-only-lifecycle-close.js";
 import { browserOnlyConnectorUnavailable, classifyConnectorIngress, jsonResponse } from "../protocol.js";
 import type { AccountStorage } from "./account-store.js";
 import { isBrowserOnlyPhaseWireMessage, type BrowserOnlyPhaseObservation } from
   "../../../../packages/mcp-core/src/browser-only-phase-ipc.js";
 import { projectBrowserOnlyPassiveTabsBinding } from "../../../../packages/mcp-core/src/browser-only-tabs-ipc.js";
 import { createBrowserOnlyViewerPhase } from "./browser-only-viewer-phase.js";
+import { MCP_SCREENSHOT_CLAIMS_KEY, matchesBrowserOnlyMcpScreenshotClaim, planBrowserOnlyMcpScreenshotClaim } from
+  "./browser-only-mcp-screenshot-ledger.js";
 import type { BrowserOnlyWatchReceipt } from "./browser-only-viewer-sessions.js";
 import type { BrowserOnlyViewerSelection } from "./browser-only-viewer-consent.js";
 import { createBrowserOnlyViewerWireResponse } from "./browser-only-viewer-wire-response.js";
@@ -119,6 +125,10 @@ type BrowserOnlyViewerWireAuthority = Readonly<{
   claimGrant(tx: AccountStorage, grant: BrowserOnlyViewerFrameGrant): Promise<boolean>;
   phaseRevoked: AbortSignal;
   continuous?: true;
+  // Trusted internal MCP adapter only. At most one synchronous emission
+  // inside the same last fence used by the Viewer stream.
+  consumeFirst?(jpeg: Uint8Array<ArrayBuffer>): boolean;
+  checkClaim?(tx: Pick<AccountStorage, "get">, grant: BrowserOnlyViewerFrameGrant): Promise<boolean>;
 }>;
 
 type PendingBrowserOnlyViewerFrame = {
@@ -173,6 +183,13 @@ type PendingBrowserOnlyOpen = {
   resolveNative?(reply: BrowserOnlyOpenReply | null): void;
 };
 
+type BrowserOnlyCloseRow = Readonly<{
+  state: "closing" | "closed"; close: BrowserOnlyCloseCommand;
+  receipt: BrowserOnlyOpenReceipt; subject: string;
+}>;
+type PendingBrowserOnlyClose = Readonly<{
+  lease: BrowserOnlyLease; command: BrowserOnlyCloseCommand; complete(ok: boolean): void;
+}>;
 const OPEN_MAX_MS = 10_000;
 const MAX_OPEN_REPLY_BYTES = 16_384;
 const wireEncoder = new TextEncoder();
@@ -206,6 +223,14 @@ async function readBrowserOnlySitePolicyRevision(tx: Pick<AccountStorage, "get">
 }
 
 const openOperationKey = (id: string) => "browser-only:open-operation:v1:" + id;
+const closeOperationKey = (id: string) => "browser-only:close-operation:v1:" + id;
+
+// The native tab ID is never an A target, including after lease revocation.
+// Keep its marker with the durable opened receipt, not in the live lane.
+const nativeTabMarkerKey = (tabId: string) => "browser-only:native-tab:v1:" + tabId;
+export async function hasReservedBrowserOnlyNativeTab(tx: Pick<AccountStorage, "get">, tabId: string): Promise<boolean> {
+  return VIEW_GRANT_ID.test(tabId) && await tx.get<unknown>(nativeTabMarkerKey(tabId)) !== undefined;
+}
 const openLeaseKey = (attemptId: string) => "browser-only:open-attempt:v1:" + attemptId;
 
 const VIEW_GRANT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -226,6 +251,7 @@ export class BrowserOnlyConnectorLane {
   #lease: BrowserOnlyLease | undefined;
   #pendingTabs: PendingBrowserOnlyTabs | undefined;
   #pendingOpen: PendingBrowserOnlyOpen | undefined;
+  #pendingClose: PendingBrowserOnlyClose | undefined;
   #scopeReady: BrowserOnlyScopeReady | undefined;
   #openedByOwner: Readonly<{ lease: BrowserOnlyLease; receipt: BrowserOnlyOpenReceipt }> | undefined;
   #pendingViewerFrame: PendingBrowserOnlyViewerFrame | undefined;
@@ -308,6 +334,7 @@ export class BrowserOnlyConnectorLane {
     this.#openedByOwner = undefined;
     this.#desktop.retire(socket);
     if (this.#pendingOpen?.lease.socket === socket) this.#pendingOpen.stop();
+    if (this.#pendingClose?.lease.socket === socket) this.#pendingClose.complete(false);
     if (this.#pendingTabs?.lease.socket === socket) this.#completeTabs(this.#pendingTabs, unavailableBrowserOnlyTabs);
     if (this.#pendingViewerFrame?.lease.socket === socket) this.#pendingViewerFrame.stop();
     if (this.#viewerPhase?.lease.socket === socket) {
@@ -394,7 +421,7 @@ export class BrowserOnlyConnectorLane {
         ownerUserId: actor.ownerUserId, capability: "browser_tabs" as const });
       const checkSession = (tx: Pick<AccountStorage, "get">) => authority.checkSession(tx, session);
       const sent = await this.#run(async () => {
-        if (this.#pendingTabs || this.#lease !== lease || lease.socket.readyState !== 1 ||
+        if (this.#pendingClose || this.#pendingTabs || this.#lease !== lease || lease.socket.readyState !== 1 ||
             !await this.#current(lease.observed, checkSession) || this.#lease !== lease || lease.socket.readyState !== 1) return null;
         const selected = selectRegisteredBrowserOnlyRuntime({
           principal: { ownerScope: "owner", userId: session.ownerUserId },
@@ -446,8 +473,279 @@ export class BrowserOnlyConnectorLane {
     if (!approved) return null;
     const originSha256 = await hashBrowserOnlySiteOrigin(approved.origin);
     return ingress.stillConfigured() && this.config.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED === "true" &&
-      this.config.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY === ceilingRaw
+      this.config.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY === ceilingRaw && Date.now() < approved.consentExpiresAtMs
       ? { ...approved, redirectUri: ceiling.redirectUri, originSha256 } : null;
+  }
+
+  /** Read admission only. A live site-open receipt is not permission to
+   * read it: require the new opt-in in the explicitly observed site decision
+   * and reauthenticate the same pinned MCP bearer inside this transaction. */
+  async #readMcpTarget(tx: Pick<AccountStorage, "get">, lease: BrowserOnlyLease,
+    openOperationId: string, signal: AbortSignal, principal: AuthenticatedEdgePrincipal,
+    verifyClient: BrowserOnlyPinnedClientProof): Promise<Readonly<{
+      receipt: BrowserOnlyOpenReceipt; expiresAtMs: number;
+    }> | null> {
+    const selected = this.#openedByOwner;
+    const ceilingRaw = this.config.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY;
+    const live = () => this.config.MCP_BROWSER_ONLY_MCP_READ_ENABLED === "true" &&
+      this.config.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED === "true" &&
+      this.config.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY === ceilingRaw &&
+      !signal.aborted && this.#lease === lease && this.#openedByOwner === selected &&
+      lease.socket.readyState === 1 && this.#deploymentStillCurrent(lease.observed) &&
+      this.#withinLeaseWindow(lease.observed);
+    if (!live() || !selected || selected.lease !== lease || selected.receipt.operationId !== openOperationId ||
+        principal.ownerScope !== "owner" || principal.userId !== lease.observed.binding.ownerUserId || !principal.subject) return null;
+    const receipt = await this.readBrowserOnlyOpenedSite(tx);
+    if (!receipt?.originSha256 || receipt.operationId !== openOperationId ||
+        receipt.selectionRevision !== selected.receipt.selectionRevision || !live()) return null;
+    const approved = await this.#readObservedSite(tx, lease.observed.binding, receipt.siteId);
+    if (!approved?.mcpRead || approved.policyRevision !== receipt.policyRevision ||
+        approved.originSha256 !== receipt.originSha256 || !live()) return null;
+    const actor = await verifyClient(tx, { ...approved, ownerUserId: receipt.ownerUserId });
+    if (!actor || actor.ownerUserId !== receipt.ownerUserId || actor.clientId !== approved.clientId ||
+        actor.subject !== principal.subject || !live()) return null;
+    const expiresAtMs = browserVm2ReadDeadline(Date.now(), receipt.leaseExpiresAtMs, actor.expiresAtMs,
+      approved.consentExpiresAtMs);
+    return expiresAtMs === null ? null : Object.freeze({ receipt, expiresAtMs });
+  }
+
+  /** MCP-only pass over the existing passive wire. Never consults a Viewer
+   * cookie or returns refs outside the single explicitly opened site. */
+  async requestBrowserOnlyOwnerTabs(openOperationId: string, signal: AbortSignal,
+    principal: AuthenticatedEdgePrincipal, verifyClient: BrowserOnlyPinnedClientProof,
+    emit: (stillLive: () => boolean) => boolean): Promise<boolean> {
+    const lease = this.#lease;
+    if (!lease || !VIEW_GRANT_ID.test(openOperationId) || this.config.MCP_BROWSER_ONLY_MCP_READ_ENABLED !== "true" ||
+        signal.aborted || !principal.userId || !principal.subject) return false;
+    const session = Object.freeze({ sessionRef: crypto.randomUUID(), ownerUserId: principal.userId,
+      subject: principal.subject, capability: "browser_tabs" as const });
+    const target = (tx: Pick<AccountStorage, "get">) => this.#readMcpTarget(tx, lease, openOperationId, signal, principal, verifyClient);
+    const result = await this.requestBrowserTabs({
+      authenticate: async () => await this.#current(lease.observed, async tx => !!await target(tx)) ? session : null,
+      checkSession: async (tx, expected) => expected.sessionRef === session.sessionRef && !!await target(tx),
+    }, lease.observed.binding.runtimeId);
+    if (result.status !== "ok") return false;
+    return this.#run(async () => {
+      let expiresAtMs = 0;
+      const selected = this.#openedByOwner;
+      const ceiling = this.config.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY;
+      const current = await this.#current(lease.observed, async tx => {
+        const match = await target(tx);
+        if (!match || !result.tabRefs.includes(match.receipt.tabId)) return false;
+        expiresAtMs = match.expiresAtMs;
+        return true;
+      });
+      const stillLive = () => current && this.#lease === lease && this.#openedByOwner === selected &&
+        this.config.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY === ceiling && !signal.aborted &&
+        lease.socket.readyState === 1 && this.#deploymentStillCurrent(lease.observed) &&
+        this.#withinLeaseWindow(lease.observed, expiresAtMs) &&
+        this.config.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED === "true" &&
+        this.config.MCP_BROWSER_ONLY_MCP_READ_ENABLED === "true";
+      return stillLive() && emit(stillLive) === true;
+    });
+  }
+
+  /** One JPEG on the existing scoped wire, without a Viewer session, file
+   * handle or cached frame. A caller-supplied retry cannot release a second
+   * image after an uncertain response. */
+  async requestBrowserOnlyOwnerScreenshot(openOperationId: string, captureId: string, expectedProfile: string,
+    signal: AbortSignal, principal: AuthenticatedEdgePrincipal,
+    verifyClient: BrowserOnlyPinnedClientProof,
+    emit: (jpeg: Uint8Array<ArrayBuffer>, stillLive: () => boolean) => boolean): Promise<boolean> {
+    const lease = this.#lease;
+    if (!lease || !VIEW_GRANT_ID.test(openOperationId) || !VIEW_GRANT_ID.test(captureId) ||
+        !/^[A-Za-z0-9_-]{1,128}$/u.test(expectedProfile) ||
+        signal.aborted || this.config.MCP_BROWSER_ONLY_MCP_READ_ENABLED !== "true") return false;
+    const target = (tx: Pick<AccountStorage, "get">) => this.#readMcpTarget(tx, lease, openOperationId, signal, principal, verifyClient);
+    const outer = await this.storage.transaction(target).catch(() => null);
+    if (!outer) return false;
+    const { receipt } = outer;
+    const scope = { runtimeId: receipt.runtimeId, browserEpoch: receipt.browserEpoch,
+      taskId: receipt.taskId, tabId: receipt.tabId };
+    const controller = new AbortController();
+    const lifetime = AbortSignal.any([signal, controller.signal]);
+    const phase = await this.requestBrowserOnlyViewerPhase(scope, lifetime, async (tx, current) =>
+      current.operationId === openOperationId && current.selectionRevision === receipt.selectionRevision && !!await target(tx));
+    if (!phase) return false;
+    try {
+      const observed = phase.current();
+      if (!observed || observed.profileId !== expectedProfile || lifetime.aborted) return false;
+      const expiresAtMs = Math.min(outer.expiresAtMs, observed.expiresAtMs, Date.now() + BROWSER_ONLY_VIEWER_WIRE_MAX_MS);
+      const grant = Object.freeze({ ...scope, purpose: "view-frame" as const, slotId: "auxiliary" as const,
+        ownerUserId: receipt.ownerUserId, registrationId: receipt.registrationId, slotRevision: receipt.slotRevision,
+        selectionRevision: receipt.selectionRevision, connectionGeneration: receipt.connectionGeneration,
+        attemptId: receipt.attemptId, leaseExpiresAtMs: receipt.leaseExpiresAtMs, expiresAtMs,
+        sessionRef: crypto.randomUUID(), grantId: crypto.randomUUID() });
+      const selected = this.#openedByOwner;
+      const ceiling = this.config.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY;
+      const attempt = { attemptId: receipt.attemptId, leaseExpiresAtMs: receipt.leaseExpiresAtMs,
+        boundAtMs: lease.observed.binding.boundAtMs };
+      const claim = { captureId, grantId: grant.grantId };
+      let currentGrantExpiryMs = expiresAtMs;
+      const live = () => !lifetime.aborted && !phase.ended.aborted && this.#lease === lease &&
+        this.#openedByOwner === selected && this.config.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY === ceiling &&
+        lease.socket.readyState === 1 && this.#deploymentStillCurrent(lease.observed) &&
+        this.#withinLeaseWindow(lease.observed, currentGrantExpiryMs) &&
+        phase.current()?.profileId === expectedProfile && this.config.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED === "true" &&
+        this.config.MCP_BROWSER_ONLY_MCP_READ_ENABLED === "true";
+      const check = async (tx: Pick<AccountStorage, "get">, exact: BrowserOnlyViewerFrameGrant) => {
+        if (JSON.stringify(exact) !== JSON.stringify(grant) || !live()) return false;
+        const approved = await target(tx);
+        if (approved?.receipt.selectionRevision !== receipt.selectionRevision) return false;
+        currentGrantExpiryMs = Math.min(currentGrantExpiryMs, approved.expiresAtMs);
+        return live();
+      };
+      const response = await this.requestBrowserOnlyViewerFrame(scope, {
+        authenticate: async () => await this.storage.transaction(tx => check(tx, grant)) ? grant : null,
+        checkGrant: (tx, exact) => check(tx, exact),
+      }, undefined, lifetime, {
+        phaseRevoked: phase.ended,
+        async claimGrant(tx, exact) {
+          const row = planBrowserOnlyMcpScreenshotClaim(await tx.get<unknown>(MCP_SCREENSHOT_CLAIMS_KEY), attempt, claim);
+          if (!row || !await check(tx, exact)) return false;
+          await tx.put(MCP_SCREENSHOT_CLAIMS_KEY, row);
+          // Never roll back a durable claim to retry an uncertain capture.
+          if (!live()) throw new Error("MCP screenshot claim ended before commit");
+          return true;
+        },
+        async checkClaim(tx) {
+          return matchesBrowserOnlyMcpScreenshotClaim(await tx.get<unknown>(MCP_SCREENSHOT_CLAIMS_KEY), attempt, claim) && live();
+        },
+        consumeFirst: jpeg => live() && emit(jpeg, live) === true,
+      });
+      return response.status === 204;
+    } catch { return false; }
+    finally { controller.abort(); phase.close(); }
+  }
+
+  /** Private owner-close lane. The public tool must authenticate the exact
+   * B operation first. Store intent once; neither timeout nor lost ACK can
+   * re-dispatch it, clear its A quarantine marker, or authorize a new lease. */
+  async requestBrowserOnlyOwnerClose(openOperationId: string, closeOperationId: string, signal: AbortSignal,
+    principal: AuthenticatedEdgePrincipal, verifyClient: BrowserOnlyPinnedClientProof,
+    emit: (stillLive: () => boolean) => boolean): Promise<boolean> {
+    if (signal.aborted || this.config.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED !== "true" ||
+        principal.ownerScope !== "owner" || !principal.userId || !principal.subject ||
+        !VIEW_GRANT_ID.test(openOperationId) || !VIEW_GRANT_ID.test(closeOperationId) ||
+        openOperationId === closeOperationId) return false;
+    const closeConsentPolicy = this.config.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY;
+    const reportLive = () => !signal.aborted && this.config.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED === "true" &&
+      this.config.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY === closeConsentPolicy;
+    const subject = principal.subject;
+    const key = openOperationKey(openOperationId);
+    const closeKey = closeOperationKey(closeOperationId);
+    const readActorCeiling = async (tx: Pick<AccountStorage, "get">, receipt: BrowserOnlyOpenReceipt) => {
+      if (receipt.ownerUserId !== principal.userId || !receipt.originSha256 ||
+          this.config.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED !== "true") return null;
+      const approved = await this.#readObservedSite(tx, receipt, receipt.siteId);
+      if (!approved?.mcpClose || approved.policyRevision !== receipt.policyRevision || approved.originSha256 !== receipt.originSha256) return null;
+      const actor = await verifyClient(tx, { ...approved, ownerUserId: receipt.ownerUserId });
+      return actor?.subject === subject && actor.ownerUserId === receipt.ownerUserId && actor.clientId === approved.clientId
+        ? Math.min(actor.expiresAtMs, approved.consentExpiresAtMs) : null;
+    };
+    const started = await this.#run(async () => {
+      if (signal.aborted) return null;
+      // A lost caller response can be read back, not performed again. Current
+      // owner/client consent must still allow a result to be disclosed.
+      const prior = await this.storage.transaction<number | false | null>(async tx => {
+        const row = await tx.get<BrowserOnlyCloseRow>(key);
+        if (row?.state !== "closed") return null;
+        if (row.close?.closeOperationId !== closeOperationId || row.receipt?.operationId !== openOperationId ||
+            row.subject !== subject || await tx.get(closeKey) !== openOperationId ||
+            await tx.get(nativeTabMarkerKey(row.receipt.tabId)) === undefined) return false;
+        return await readActorCeiling(tx, row.receipt) ?? false;
+      });
+      if (prior !== null) {
+        const stillLive = () => reportLive() && prior !== false && Date.now() < prior;
+        return { replay: true as const, published: stillLive() && emit(stillLive) === true };
+      }
+      const lease = this.#lease;
+      const selected = this.#openedByOwner;
+      if (!lease || selected?.lease !== lease || selected.receipt.operationId !== openOperationId ||
+          this.#pendingClose || this.#pendingOpen) return null;
+      const live = (deadline?: number) => this.#lease === lease && lease.socket.readyState === 1 &&
+        this.#deploymentStillCurrent(lease.observed) && this.#withinLeaseWindow(lease.observed, deadline);
+      let reserved: BrowserOnlyCloseRow | undefined;
+      const claimed = await this.#current(lease.observed, async tx => {
+        if (signal.aborted || !live() || this.#openedByOwner !== selected) return false;
+        const receipt = await this.readBrowserOnlyOpenedSite(tx);
+        if (!receipt?.originSha256 || JSON.stringify(receipt) !== JSON.stringify(selected.receipt) ||
+            await tx.get(closeKey) !== undefined || await tx.get(nativeTabMarkerKey(receipt.tabId)) === undefined) return false;
+        const actorCeiling = await readActorCeiling(tx, receipt);
+        if (actorCeiling === null || signal.aborted || !live()) return false;
+        const now = Date.now();
+        const deadlineAtMs = Math.min(now + browserOnlyCloseBudgetMs, receipt.leaseExpiresAtMs, actorCeiling);
+        const { expiresAtMs: _openDeadline, originSha256, ...binding } = receipt;
+        const command = Object.freeze({ closeOperationId, deadlineAtMs, binding: Object.freeze({ ...binding, originSha256 }) });
+        if (!encodeBrowserOnlyCloseSite(command, now) || !live(deadlineAtMs)) return false;
+        reserved = Object.freeze({ state: "closing", receipt, close: command, subject });
+        await tx.put(key, reserved);
+        await tx.put(closeKey, openOperationId);
+        if (signal.aborted || !live(deadlineAtMs)) throw new Error("Dedicated close claim ended before decision");
+        return true;
+      });
+      if (!claimed || !reserved || signal.aborted || !live(reserved.close.deadlineAtMs)) {
+        if (reserved) this.#retire(lease);
+        return null;
+      }
+      const row = reserved;
+      const deferred = Promise.withResolvers<boolean>();
+      const pending: PendingBrowserOnlyClose = { lease, command: row.close, complete: deferred.resolve };
+      this.#pendingClose = pending;
+      this.#scopeReady = undefined;
+      this.#openedByOwner = undefined;
+      this.#desktop.retire(lease.socket);
+      if (this.#pendingTabs?.lease === lease) this.#completeTabs(this.#pendingTabs, unavailableBrowserOnlyTabs);
+      if (this.#pendingViewerFrame?.lease === lease) this.#pendingViewerFrame.stop();
+      if (this.#viewerPhase?.lease === lease) {
+        this.#viewerPhase.stop.abort();
+        this.#viewerPhase = undefined;
+      }
+      try {
+        const wire = encodeBrowserOnlyCloseSite(row.close);
+        if (!wire || !live(row.close.deadlineAtMs)) pending.complete(false);
+        else lease.socket.send(wire);
+      } catch { pending.complete(false); }
+      return { replay: false as const, pending, row, live, result: deferred.promise };
+    }).catch(() => null);
+    if (!started) return false;
+    if (started.replay) return started.published;
+    const { pending, row, live } = started;
+    const timer = setTimeout(() => pending.complete(false), Math.max(0, row.close.deadlineAtMs - Date.now()));
+    try {
+      // After dispatch, transport loss or an HTTP abort does not roll back the
+      // close intent. A complete authenticated ACK may settle it only once.
+      if (!await started.result) return false;
+      return await this.#run(async () => {
+        if (this.#pendingClose !== pending || !live()) return false;
+        // A matched ACK arrived inside its deadline. Record factual cleanup
+        // even if OAuth revocation or the close deadline wins during commit.
+        const written = await this.#current(pending.lease.observed, async tx => {
+          const current = await tx.get<BrowserOnlyCloseRow>(key);
+          if (JSON.stringify(current) !== JSON.stringify(row) || !live() ||
+              await tx.get(closeKey) !== openOperationId ||
+              await tx.get(openLeaseKey(row.close.binding.attemptId)) !== openOperationId ||
+              await tx.get(nativeTabMarkerKey(row.receipt.tabId)) === undefined || !live()) return false;
+          await tx.put(key, { ...row, state: "closed" });
+          return true;
+        });
+        if (!written || !reportLive()) return false;
+        const currentConsent = await this.storage.transaction(tx => readActorCeiling(tx, row.receipt));
+        const cap = currentConsent === null ? row.close.deadlineAtMs : Math.min(currentConsent, row.close.deadlineAtMs);
+        const stillLive = () => currentConsent !== null && Date.now() < cap && reportLive() &&
+          this.#pendingClose === pending && live(cap);
+        return stillLive() && emit(stillLive) === true;
+      });
+    } catch { return false; }
+    finally {
+      clearTimeout(timer);
+      await this.#run(async () => {
+        if (this.#pendingClose === pending) {
+          this.#pendingClose = undefined;
+          this.#retire(pending.lease);
+        }
+      });
+    }
   }
 
   /** Official opener: request identity, observed policy and local task are
@@ -577,6 +875,7 @@ export class BrowserOnlyConnectorLane {
           if (prior?.state !== "reserved" || JSON.stringify(prior.command) !== JSON.stringify(started.command)) return false;
           if (!await started.pending.check(tx) || !live()) return false;
           await tx.put(operationKey, { state: "opened", command: started.command, receipt });
+          await tx.put(nativeTabMarkerKey(receipt.tabId), true);
           if (!live()) throw new Error("B site opening no longer current");
           return true;
         });
@@ -641,7 +940,8 @@ export class BrowserOnlyConnectorLane {
     if (!receipt?.originSha256 || selected.receipt.operationId !== receipt.operationId ||
         selected.receipt.selectionRevision !== receipt.selectionRevision ||
         scope && (receipt.runtimeId !== scope.runtimeId || receipt.browserEpoch !== scope.browserEpoch ||
-          receipt.taskId !== scope.taskId || receipt.tabId !== scope.tabId)) return null;
+          receipt.taskId !== scope.taskId || (receipt.tabId !== scope.tabId &&
+            browserVm2TabRef(receipt.operationId) !== scope.tabId))) return null;
     const { lease } = selected;
     const { keyFingerprint } = lease.observed.binding;
     const policy = this.#readPolicy();
@@ -693,13 +993,13 @@ export class BrowserOnlyConnectorLane {
     if (!receipt || this.#lease !== lease || this.#openedByOwner?.receipt.operationId !== receipt.operationId ||
         this.#openedByOwner.receipt.selectionRevision !== receipt.selectionRevision ||
         receipt.runtimeId !== scope.runtimeId || receipt.browserEpoch !== scope.browserEpoch ||
-        receipt.taskId !== scope.taskId || receipt.tabId !== scope.tabId) return null;
+        receipt.taskId !== scope.taskId || browserVm2TabRef(receipt.operationId) !== scope.tabId) return null;
     const { ownerUserId, registrationId, runtimeId, browserEpoch, taskId, tabId, slotRevision,
       selectionRevision, connectionGeneration, attemptId, leaseExpiresAtMs, policyRevision } = receipt;
     const keyFingerprint = lease.observed.binding.keyFingerprint;
     if (!/^[0-9a-f]{64}$/u.test(keyFingerprint)) return null;
     return Object.freeze({
-      watch: Object.freeze({ ownerUserId, registrationId, runtimeId, browserEpoch, taskId, tabId, slotRevision,
+      watch: Object.freeze({ ownerUserId, registrationId, runtimeId, browserEpoch, taskId, tabId: scope.tabId, slotRevision,
         policyRevision, keyFingerprint, viewerProfileId: expectedProfile }),
       selection: Object.freeze({ slotId: "auxiliary", ownerUserId, registrationId, runtimeId, browserEpoch, taskId, tabId,
         slotRevision, selectionRevision, connectionGeneration, attemptId, leaseExpiresAtMs }),
@@ -772,7 +1072,8 @@ export class BrowserOnlyConnectorLane {
     wire?: BrowserOnlyViewerWireAuthority,
   ): Promise<Response> {
     const lease = this.#lease;
-    if (!lease || (!source && !wire) || viewerSignal.aborted || wire?.phaseRevoked.aborted) {
+    if (!lease || (!source && !wire) || viewerSignal.aborted || wire?.phaseRevoked.aborted ||
+        wire?.consumeFirst && wire.continuous) {
       return unavailableBrowserOnlyViewerFrame();
     }
     const bound = lease.observed.binding;
@@ -802,7 +1103,7 @@ export class BrowserOnlyConnectorLane {
         return unavailableBrowserOnlyViewerFrame();
       }
       const checkCurrentGrant = authority.checkGrant.bind(authority);
-      const checkGrant = async (tx: Pick<AccountStorage, "get">) => {
+      const checkGrant = async (tx: Pick<AccountStorage, "get">, beforeClaim = false) => {
         if (nativeGrant) {
           // Never hand off a frame grant for an inventory tab or an older
           // selection. The opened-site receipt is independently authoritative.
@@ -810,11 +1111,12 @@ export class BrowserOnlyConnectorLane {
           if (!opened || opened.taskId !== nativeGrant.taskId || opened.tabId !== nativeGrant.tabId ||
               opened.selectionRevision !== nativeGrant.selectionRevision) return false;
         }
-        return checkCurrentGrant(tx, grant);
+        if (!await checkCurrentGrant(tx, grant)) return false;
+        return beforeClaim || !wire?.checkClaim || await wire.checkClaim(tx, grant) === true;
       };
       const opening = await this.#run(async () => {
         const claim = wire
-          ? async (tx: AccountStorage) => await checkGrant(tx) && await wire.claimGrant(tx, grant) === true
+          ? async (tx: AccountStorage) => await checkGrant(tx, true) && await wire.claimGrant(tx, grant) === true
           : checkGrant;
         if (this.#pendingViewerFrame || this.#lease !== lease || viewerSignal.aborted || wire?.phaseRevoked.aborted ||
             lease.socket.readyState !== 1 || !await this.#current(lease.observed, claim)) return null;
@@ -906,6 +1208,12 @@ export class BrowserOnlyConnectorLane {
           return emit(jpeg) === true;
         });
       };
+      if (wire?.consumeFirst) {
+        const captured = await releaseFirst(wire.consumeFirst);
+        pending.stop();
+        return captured ? new Response(null, { status: 204, headers: { "cache-control": "no-store" } })
+          : unavailableBrowserOnlyViewerFrame();
+      }
       if (wire) return createBrowserOnlyViewerWireResponse({
         signal: opening.signal, deadline: opening.deadline, stop: pending.stop, releaseFirst,
         ...(wire.continuous === true ? { releaseNext } : {}),
@@ -956,6 +1264,13 @@ export class BrowserOnlyConnectorLane {
    * Inbound messages can settle only an existing, independently claimed grant. */
   async receiveBrowserOnlyMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (!this.ownsSocket(socket)) return;
+    const closing = this.#pendingClose;
+    if (closing?.lease.socket === socket) {
+      if (typeof message === "string" && socket.readyState === 1 &&
+          this.#withinLeaseWindow(closing.lease.observed, closing.command.deadlineAtMs) &&
+          readBrowserOnlyCloseResult(message, closing.command)) closing.complete(true);
+      return;
+    }
     if (typeof message !== "string") {
       await this.receiveBrowserTabs(socket, message);
       return;

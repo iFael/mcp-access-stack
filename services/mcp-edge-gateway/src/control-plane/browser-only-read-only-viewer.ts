@@ -1,5 +1,6 @@
 import type { AccountStorage } from "./account-store.js";
 import type { BrowserOnlyConnectorLane } from "./browser-only-connector.js";
+import { browserVm2TabRef } from "../../../../packages/mcp-core/src/browser-only-mcp-read-contract.js";
 import { readBrowserOnlyDesktopSocketScope } from "./browser-only-desktop-route.js";
 import type { BrowserOnlyViewerConsentGrant } from "./browser-only-viewer-consent.js";
 import { createBrowserOnlyWatchFanout } from "./browser-only-viewer-fanout.js";
@@ -43,8 +44,10 @@ export class BrowserOnlyReadOnlyViewer {
     return this.ports.readProfile() === profile ? result : null;
   }
 
-  async link(scope: Scope): Promise<string | null> {
-    const target = await this.ports.storage.transaction(tx => this.#readTarget(tx, scope));
+  async link(receipt: Scope & Readonly<{ operationId: string }>): Promise<string | null> {
+    const publicScope = { runtimeId: receipt.runtimeId, browserEpoch: receipt.browserEpoch, taskId: receipt.taskId,
+      tabId: browserVm2TabRef(receipt.operationId) };
+    const target = await this.ports.storage.transaction(tx => this.#readTarget(tx, publicScope));
     return target ? this.ports.origin + browserOnlyViewerPath(target.watch) : null;
   }
 
@@ -131,7 +134,7 @@ export class BrowserOnlyReadOnlyViewer {
       const session = current && await this.#sessions.current(tx, request, current.watch);
       return session?.sessionRef === actor.sessionRef && !!current && JSON.stringify(current.selection) === selectionKey;
     };
-    const proof = await this.ports.lane.requestBrowserOnlyViewerPhase(scope, abort.signal, readActor);
+    const proof = await this.ports.lane.requestBrowserOnlyViewerPhase(target.selection, abort.signal, readActor);
     const phase = proof?.current();
     if (!proof || !phase || phase.profileId !== target.watch.viewerProfileId) { proof?.close(); return null; }
     const stopped = () => abort.abort();
@@ -166,7 +169,7 @@ export class BrowserOnlyReadOnlyViewer {
       return JSON.stringify(claimed) === identity && !abort.signal.aborted && Date.now() < expiresAtMs &&
         await readActor(tx) && (await tx.get<CaptureRow>(CAPTURE))?.identity === identity && proof!.current() !== null;
     }
-    const response = await this.ports.lane.requestBrowserOnlyViewerFrame(scope, {
+    const response = await this.ports.lane.requestBrowserOnlyViewerFrame(target.selection, {
       authenticate: async () => await this.ports.storage.transaction(tx => check(tx, grant)) ? grant : null,
       checkGrant: check,
     }, undefined, abort.signal, {

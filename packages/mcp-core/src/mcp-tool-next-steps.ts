@@ -1,3 +1,4 @@
+import { BROWSER_VM2_CLOSE_NEXT_STEP } from "./browser-only-mcp-close-contract.js";
 import type { MCP_FULL_TOOL_CATALOG_NAMES } from "./mcp-tool-catalog.js";
 
 // What comes after each tool, in one line. It ends every tool's description and
@@ -133,6 +134,8 @@ export const MCP_TOOL_NEXT_STEPS: Record<McpToolName, string> = {
   browser_select_tab: "browser_snapshot.",
   browser_open: "browser_snapshot for refs, or browser_extract to read the page.",
   browser_open_authorized_site: "call it again with the returned confirmationId once the user approves, then browser_snapshot.",
+  browser_vm2_read: "Use the authorized VM2 tab result or image in chat. Do not retarget to a local or managed browser.",
+  browser_vm2_close: BROWSER_VM2_CLOSE_NEXT_STEP,
   browser_navigate: "act on the returned state; browser_snapshot when you need fresh refs.",
   browser_snapshot: "browser_click, browser_fill or browser_sequence with its refs.",
   browser_find: "browser_click or browser_fill with the returned refs.",

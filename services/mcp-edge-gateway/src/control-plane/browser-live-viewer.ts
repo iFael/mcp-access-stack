@@ -3,6 +3,8 @@ import {
   BROWSER_ONLY_VIEWER_WIRE_RETRY_HEADER, readBrowserOnlyViewerRetryMs,
 } from "./browser-only-viewer-wire-protocol.js";
 
+import { BROWSER_VM2_TAB_REF_PREFIX } from "../../../../packages/mcp-core/src/browser-only-mcp-read-contract.js";
+
 export type BrowserViewerScope =
   | {
       kind: "runtime";
@@ -42,6 +44,7 @@ export type BrowserLiveViewerDependencies = {
   viewerDeviceAuthorized(userId: string, viewerDeviceId: string): Promise<boolean>;
   // Server-side isolation veto, never authority to view a frame or log in.
   blockLegacyRuntime?(scope: Extract<BrowserViewerScope, { kind: "runtime" }>): Promise<boolean>;
+  blockLegacyTab?(tabId: string): Promise<boolean>;
   // Off unless a trusted composition supplies its own B view authority.
   browserOnlyFrame?(request: Request, scope: Extract<BrowserViewerScope, { kind: "runtime" }>): Promise<Response>;
   // Trusted B-only authority; not supplied by the production Viewer.
@@ -79,6 +82,8 @@ export class BrowserLiveViewer {
     const parsed = parseViewerPath(url.pathname);
     if (!parsed) return new Response(null, { status: 404 });
     const { scope, isFrame, isControl, pagePath } = parsed;
+    const dedicatedAlias = scope.tabId.startsWith(BROWSER_VM2_TAB_REF_PREFIX);
+    if (dedicatedAlias && scope.kind !== "runtime") return withPrivateHeaders(new Response(null, { status: 404 }));
     if (request.headers.get("accept") === BROWSER_ONLY_VIEWER_WIRE_MEDIA) {
       const unavailable = () => withPrivateHeaders(new Response(null, { status: 404 }));
       const wire = this.dependencies.browserOnlyWireFrame;
@@ -109,10 +114,10 @@ export class BrowserLiveViewer {
       } catch { return unavailable(); }
     }
     const blockLegacyRuntime = this.dependencies.blockLegacyRuntime;
-    if (scope.kind === "runtime" && blockLegacyRuntime) {
+    if (scope.kind === "runtime" && (dedicatedAlias || blockLegacyRuntime)) {
       const unavailable = () => withPrivateHeaders(new Response(null, { status: 404 }));
       try {
-        if (await blockLegacyRuntime(scope)) {
+        if (dedicatedAlias || await blockLegacyRuntime?.(scope)) {
           // A private B page may have its own owner session; never fall back to A.
           if (!isFrame && !isControl && url.protocol === "https:" && url.pathname === pagePath && !url.search &&
               (request.method === "GET" || request.method === "POST") && this.dependencies.browserOnlyPage) {
@@ -130,6 +135,9 @@ export class BrowserLiveViewer {
         }
       } catch { return unavailable(); }
     }
+    try {
+      if (await this.dependencies.blockLegacyTab?.(scope.tabId)) return withPrivateHeaders(new Response(null, { status: 404 }));
+    } catch { return withPrivateHeaders(new Response(null, { status: 404 })); }
     const session = await this.readSession(request, scope);
 
     if (isControl) {

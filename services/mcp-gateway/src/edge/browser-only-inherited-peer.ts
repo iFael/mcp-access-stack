@@ -4,6 +4,7 @@ import {
   decodeBrowserOnlyJpeg, encodeBrowserOnlyFrameWire, MAX_BROWSER_ONLY_FRAME_WIRE_BYTES, MAX_BROWSER_ONLY_JPEG_BYTES,
   matchBrowserOnlyDesktopBinding, parseBrowserOnlyDesktopWire, parseBrowserOnlySiteOpen,
   projectBrowserOnlyPassiveTabsBinding, readBrowserOnlyFrameWire, readBrowserOnlyOpenAck,
+  createBrowserOnlyCloseLatch, readBrowserOnlyCloseSite, type BrowserOnlyCloseCommand,
   type BrowserOnlyDesktopWireRequest, type BrowserOnlyDesktopWireResult,
   type BrowserOnlyInheritedGrant, type BrowserOnlyOpenAck, type BrowserOnlyOpenCommand,
 } from "@vs-code-gpt/shared";
@@ -23,6 +24,13 @@ export type BrowserOnlyInheritedPeerContext = Readonly<{
   worker: Worker;
   // Independent deployment authority, not a viewer/open grant or a WSS opcode.
   authorizeTabs?(opened: Opened): boolean;
+  close?: Readonly<{
+    begin(): boolean;
+    page(command: BrowserOnlyCloseCommand, signal: AbortSignal): Promise<boolean>;
+    reaped(signal: AbortSignal): Promise<boolean>;
+    off(signal: AbortSignal): Promise<boolean>;
+    failed(): void;
+  }>;
   site: Readonly<{
     // Backed by protected live state, never by data from the socket or viewer cookie.
     authorizeOpen(command: BrowserOnlyOpenCommand): boolean;
@@ -65,11 +73,12 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
       context.worker.signal.aborted || typeof context.worker.read !== "function" ||
       typeof context.site?.authorizeOpen !== "function" || typeof context.site.authorizeFrame !== "function" ||
       typeof context.site.open !== "function" || typeof context.site.cancel !== "function") return null;
-  const { lifetime, site, worker, authorizeTabs } = context;
+  const { lifetime, site, worker, authorizeTabs, close } = context;
   const { ownerUserId, sessionId, taskId } = context.binding;
   if (!ownerUserId || !sessionId || !taskId) return null;
   serving.add(socket);
   let closed = false;
+  let closing = false;
   let consumed = false;
   type SiteOperation = {
     command: BrowserOnlyOpenCommand; startedAt: number; abort: AbortController;
@@ -88,8 +97,9 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
   const grants = new Set<string>();
 
   function live(): boolean {
-    return !closed && !lifetime.aborted && !worker.signal.aborted && socket.readyState === WebSocket.OPEN;
+    return !closed && !closing && !lifetime.aborted && !worker.signal.aborted && socket.readyState === WebSocket.OPEN;
   }
+  const onWorkerEnd = () => { if (!closing) stop(); };
   function send(payload: string): boolean {
     if (!live() || Buffer.byteLength(payload) > MAX_BROWSER_ONLY_FRAME_WIRE_BYTES ||
         socket.bufferedAmount > MAX_BROWSER_ONLY_FRAME_WIRE_BYTES) return false;
@@ -114,7 +124,7 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
     if (closed) return;
     closed = true;
     lifetime.removeEventListener("abort", stop);
-    worker.signal.removeEventListener("abort", stop);
+    worker.signal.removeEventListener("abort", onWorkerEnd);
     socket.off("message", receive);
     socket.off("close", stop);
     tabsDriver?.();
@@ -245,11 +255,48 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
       if (acting === request) acting = undefined;
     });
   }
+  function startClose(raw: string): void {
+    const current = operation;
+    const opened = current?.opened;
+    if (!close || !current || !opened || !live() || !opened.command.originSha256 || !readBrowserOnlyCloseSite(raw)) return;
+    const { expiresAtMs: _openDeadline, originSha256, ...binding } = opened.command;
+    const { tabId, selectionRevision } = opened.ack;
+    const latch = createBrowserOnlyCloseLatch({ ...binding, originSha256, tabId, selectionRevision }, {
+      closeTransportLifetime: lifetime,
+    }, {
+      fenceData() {
+        if (!live() || operation !== current || !close.begin()) return false;
+        closing = true;
+        operation = undefined;
+        clearTimeout(current.timeout);
+        if (active) endView(active, false);
+        tabsDriver?.();
+        stopPhase?.();
+        // Fence old data requests without sending the unrelated cancel
+        // opcode: the admitted Page is about to retire via exact IPC.
+        current.abort.abort();
+        return true;
+      },
+      proveOwnedPageAndRulesRetired: (command, signal) => close.page(command, signal),
+      proveDedicatedWorkerReaped: signal => close.reaped(signal),
+      proveInstalledSlotOff: signal => close.off(signal),
+    });
+    void latch.accept(raw).then(reply => {
+      if (!closing) return;
+      if (!reply || closed || lifetime.aborted || socket.readyState !== WebSocket.OPEN ||
+          socket.bufferedAmount > MAX_INBOUND_BYTES) { close.failed(); return; }
+      // Leave this socket in close-only mode until the Edge closes it after
+      // commit, or the original lease expires. A local send is not durable ACK.
+      try { socket.send(reply, error => { if (error) close.failed(); }); } catch { close.failed(); }
+    });
+  }
   function receive(raw: RawData, binary: boolean) {
+    if (closing) return;
     if (!live()) { stop(); return; }
     if (binary || !Buffer.isBuffer(raw) || raw.byteLength > MAX_INBOUND_BYTES) return;
     let text: string;
     try { text = textDecoder.decode(raw); } catch { return; }
+    if (text.startsWith('{"type":"close-site",')) { startClose(text); return; }
     if (text.startsWith('{"type":"desktop-input",')) {
       const packet = parseBrowserOnlyDesktopWire(text);
       if (packet?.type === "desktop-input") startDesktop(packet);
@@ -324,7 +371,7 @@ export function serveBrowserOnlyInheritedPeer(socket: WebSocket, context?: Brows
   socket.once("close", stop);
   socket.once("error", stop);
   lifetime.addEventListener("abort", stop, { once: true });
-  worker.signal.addEventListener("abort", stop, { once: true });
+  worker.signal.addEventListener("abort", onWorkerEnd, { once: true });
   // No await between listener registration and transport relinquishing the
   // inbox. This callback feeds only this peer, never EventEmitter replay.
   if (!live() || (drainEarly && !drainEarly(receive))) { stop(); return null; }
