@@ -24,7 +24,7 @@ describe("Edge MCP generated manifest parity", () => {
       expect(tool).toBeDefined();
       return tool!._meta as Record<string, unknown>;
     };
-    for (const name of ["list_workspaces", "read_file", "browser_open", "browser_snapshot", "github_get_commit_checks"]) {
+    for (const name of ["list_workspaces", "read_file", "browser_open", "browser_vm2_read", "browser_snapshot", "github_get_commit_checks"]) {
       const meta = metaFor(name);
       expect(meta).not.toHaveProperty("ui");
       expect(meta).not.toHaveProperty("openai/outputTemplate");

@@ -29,7 +29,7 @@ function fixture(options = {}) {
     resources: {
       script: etag === null ? {} : { etag },
       script_runtime: opts.missingRuntime ? undefined : {
-        compatibility_date: "2026-08-17T00:00:00Z",
+        compatibility_date: opts.date ?? "2026-08-17T00:00:00Z",
         compatibility_flags: opts.flags ?? ["nodejs_compat"],
       },
       ...(opts.omitBindings ? {} : { bindings: opts.bindings === undefined ? {
@@ -76,11 +76,14 @@ function fixture(options = {}) {
         options.referenceEtag === undefined ? "a".repeat(64) : options.referenceEtag,
       id === CURRENT ? {
         flags: options.currentFlags,
+        date: options.currentDate,
         missingRuntime: options.missingRuntime,
         bindings: options.currentBindings,
         badSource: options.badSource,
       } : {
         flags: options.referenceFlags,
+        date: options.referenceDate,
+        missingRuntime: options.missingReferenceRuntime,
         bindings: options.referenceBindings,
         omitBindings: options.omitReferenceBindings,
         badSource: options.badSource,
@@ -332,4 +335,28 @@ test("missing runtime metadata is not treated as equal", async () => {
   const f = fixture({ missingRuntime: true });
   const result = await compareWorkerVersions(f.input, f.fetchImpl);
   assert.equal(result.runtimeMetadataParity, "unverified");
+});
+
+test("GET provenance attests only the exact single request signal opt-in", async () => {
+  const plan = { compatibilityDate: "2026-08-17", previousFlags: [], addedFlag: "enable_request_signal",
+    previousRevision: "a".repeat(64), targetRevision: "b".repeat(64) };
+  const flag = plan.addedFlag;
+  const check = async (changes) => {
+    const f = fixture({ currentFlags: [], referenceFlags: [flag], ...changes });
+    return compareWorkerVersions({ ...f.input, plannedRequestSignalOptIn: plan }, f.fetchImpl);
+  };
+  const matching = await check({ currentDate: "2026-08-17", referenceDate: "2026-08-17T00:00:00.000Z" });
+  assert.deepEqual(matching.plannedRequestSignalOptIn, { activePrevious: true, activeTarget: false, referenceTarget: true });
+  assert.equal(matching.runtimeMetadataParity, "different");
+  assert.equal(Object.hasOwn(matching, "runtime"), false);
+  for (const changes of [
+    { referenceFlags: [] }, { referenceFlags: [flag, flag] },
+    { referenceFlags: [flag, "request_signal_passthrough"] },
+    { referenceFlags: ["request_signal_passthrough", flag] },
+    { referenceDate: "2026-08-18" }, { missingReferenceRuntime: true },
+  ]) assert.equal((await check(changes)).plannedRequestSignalOptIn.referenceTarget, false);
+  for (const changes of [
+    { currentFlags: [flag] }, { currentFlags: ["request_signal_passthrough"] },
+    { currentDate: "2026-08-18" }, { missingRuntime: true },
+  ]) assert.equal((await check(changes)).plannedRequestSignalOptIn.activePrevious, false);
 });

@@ -16,6 +16,8 @@ export interface OwnerOAuthStorage {
   delete(key: string): Promise<boolean>;
 }
 
+export type OwnerOAuthAuthorityMutation = <T>(commit: () => Promise<T>) => Promise<T>;
+
 export interface EdgeOwnerOAuthConfig {
   ownerSecret?: string;
   publicBaseUrl: URL;
@@ -91,6 +93,12 @@ type OwnerCredentialMaterial = {
 const OWNER_CREDENTIAL_MATERIAL_KEY = "owner:credential-material:v1";
 const OWNER_USER_ID_KEY = "owner:user-id:v1";
 
+function assertValidOwnerPassword(password: string): void {
+  if (password.length === 0 || password.length > 2048 || /[\r\n\0]/u.test(password)) {
+    throw new Error("Owner password is invalid.");
+  }
+}
+
 // The browser-only approval transaction must not inherit locate-or-repin
 // behavior, the environment-secret fallback, or the legacy "initial" epoch.
 async function readPinnedVersionedOwnerCredential(
@@ -161,6 +169,7 @@ export class EdgeOwnerOAuth {
     private readonly storage: OwnerOAuthStorage,
     private readonly config: EdgeOwnerOAuthConfig,
     accounts: OwnerIdentityStore,
+    private readonly authorityMutation?: OwnerOAuthAuthorityMutation,
   ) {
     if (config.ownerSecret !== undefined && config.ownerSecret.length < 16) throw new Error("Owner secret must contain at least 16 characters.");
     if (config.scopes.length === 0 || config.scopes.length > MAX_SCOPES) throw new Error("Owner OAuth scopes are invalid.");
@@ -169,6 +178,12 @@ export class EdgeOwnerOAuth {
     this.requiredScope = config.scopes[0] ?? "mcp:tools";
     this.challenge = createBearerChallenge(this.resourceMetadataUrl, this.requiredScope);
     this.accounts = accounts;
+  }
+
+  /** The host calls this with the same authority lane as final B delivery.
+   * Transaction-local instances intentionally have no hook: their caller holds the lane. */
+  protected runOwnerAuthorityMutation<T>(commit: () => Promise<T>): Promise<T> {
+    return this.authorityMutation ? this.authorityMutation(commit) : commit();
   }
 
   async authenticate(request: Request): Promise<AuthenticatedEdgePrincipal> {
@@ -182,7 +197,15 @@ export class EdgeOwnerOAuth {
         if (revoked.expiresAt > nowSeconds()) {
           throw new EdgeAuthenticationError(401, "invalid_token", this.challenge);
         }
-        await this.storage.delete(revokedAccessKey(claims.jti));
+        const key = revokedAccessKey(claims.jti);
+        await this.runOwnerAuthorityMutation(async () => {
+          const current = await this.storage.get<RevokedAccessRecord>(key);
+          if (!current) return;
+          if (!Number.isSafeInteger(current.expiresAt) || current.expiresAt > nowSeconds()) {
+            throw new EdgeAuthenticationError(401, "invalid_token", this.challenge);
+          }
+          await this.storage.delete(key);
+        });
       }
       const scopes = parseScopes(claims.scope);
       if (!scopes.includes(this.requiredScope)) {
@@ -253,9 +276,11 @@ export class EdgeOwnerOAuth {
   }
 
   async rotateOwnerPassword(password: string): Promise<void> {
-    if (password.length === 0 || password.length > 2048 || /[\r\n\0]/u.test(password)) {
-      throw new Error("Owner password is invalid.");
-    }
+    assertValidOwnerPassword(password);
+    return this.runOwnerAuthorityMutation(() => this.rotateOwnerPasswordDirect(password));
+  }
+
+  private async rotateOwnerPasswordDirect(password: string): Promise<void> {
     const material = await deriveOwnerCredentialMaterial(password);
     material.credentialVersion = crypto.randomUUID();
     await this.storage.put(OWNER_CREDENTIAL_MATERIAL_KEY, material);
@@ -263,21 +288,26 @@ export class EdgeOwnerOAuth {
   }
 
   async recoverAccess(password: string): Promise<{ userId: string; displayName: string }> {
-    const user = await this.resolveOwnerUser();
-    await this.rotateOwnerPassword(password);
-    return { userId: user.id, displayName: user.displayName };
+    assertValidOwnerPassword(password);
+    return this.runOwnerAuthorityMutation(async () => {
+      const user = await this.resolveOwnerUserDirect();
+      await this.rotateOwnerPasswordDirect(password);
+      return { userId: user.id, displayName: user.displayName };
+    });
   }
 
   async activateSingleUser(userId: string): Promise<{ userId: string; displayName: string }> {
-    const users = await this.accounts.listUsers();
-    const user = users.length === 1 && users[0]?.id === userId ? users[0] : undefined;
-    if (!user) throw new Error("Canonical single-user identity is not available.");
-    const pinnedUserId = await this.storage.get<string>(OWNER_USER_ID_KEY);
-    if (pinnedUserId !== user.id) {
-      await this.storage.put(OWNER_USER_ID_KEY, user.id);
-      await this.bumpCredentialVersion();
-    }
-    return { userId: user.id, displayName: user.displayName };
+    return this.runOwnerAuthorityMutation(async () => {
+      const users = await this.accounts.listUsers();
+      const user = users.length === 1 && users[0]?.id === userId ? users[0] : undefined;
+      if (!user) throw new Error("Canonical single-user identity is not available.");
+      const pinnedUserId = await this.storage.get<string>(OWNER_USER_ID_KEY);
+      if (pinnedUserId !== user.id) {
+        await this.bumpCredentialVersion();
+        await this.storage.put(OWNER_USER_ID_KEY, user.id);
+      }
+      return { userId: user.id, displayName: user.displayName };
+    });
   }
 
   async handle(request: Request): Promise<Response | null> {
@@ -423,19 +453,26 @@ export class EdgeOwnerOAuth {
     return new Response(null, { status: 302, headers: { location: target.href, "cache-control": "no-store" } });
   }
 
-  private async resolveOwnerUser() {
+  private async resolveOwnerUser(): Promise<OwnerIdentity> {
     const pinnedUserId = await this.storage.get<string>(OWNER_USER_ID_KEY);
-    if (pinnedUserId) {
-      const pinnedUser = await this.accounts.getUser(pinnedUserId);
-      if (pinnedUser) return pinnedUser;
-      await this.storage.delete(OWNER_USER_ID_KEY);
-    }
+    const pinned = pinnedUserId ? await this.accounts.getUser(pinnedUserId) : null;
+    return pinned ?? this.runOwnerAuthorityMutation(() => this.resolveOwnerUserDirect());
+  }
+
+  private async resolveOwnerUserDirect(): Promise<OwnerIdentity> {
+    const pinnedUserId = await this.storage.get<string>(OWNER_USER_ID_KEY);
+    const pinned = pinnedUserId ? await this.accounts.getUser(pinnedUserId) : null;
+    if (pinned) return pinned;
 
     const users = await this.accounts.listUsers();
     if (users.length !== 1 || !users[0]) {
+      if (pinnedUserId) await this.storage.delete(OWNER_USER_ID_KEY);
       throw new Error("Single-user identity requires explicit administrative migration.");
     }
 
+    // A missing/stale pin may not silently restore a previously issued B epoch.
+    // The legacy no-material bootstrap still does not create signing material.
+    if (await this.currentCredentialVersion() !== undefined) await this.bumpCredentialVersion();
     await this.storage.put(OWNER_USER_ID_KEY, users[0].id);
     return users[0];
   }
@@ -486,7 +523,8 @@ export class EdgeOwnerOAuth {
 
     const claims = await this.verifyAccessToken(token).catch(() => null);
     if (claims) {
-      await this.storage.put(revokedAccessKey(claims.jti), { expiresAt: claims.exp } satisfies RevokedAccessRecord);
+      await this.runOwnerAuthorityMutation(() =>
+        this.storage.put(revokedAccessKey(claims.jti), { expiresAt: claims.exp } satisfies RevokedAccessRecord));
     } else {
       const hash = await sha256Base64Url(token);
       await this.storage.delete(refreshKey(hash));

@@ -470,12 +470,17 @@ export class EdgeAccountStore {
 
   async migrateSingleUserIdentity(
     input: SingleUserIdentityMigrationInput,
+    updateOwner?: (storage: AccountStorage, result: SingleUserIdentityMigrationResult) => Promise<void>,
   ): Promise<SingleUserIdentityMigrationResult> {
-    const transaction = storageTransaction(this.storage);
+    const transaction = this.transaction;
     if (transaction) {
-      return transaction(async (storage) =>
-        new EdgeAccountStore(storage).migrateSingleUserIdentityDirect(input));
+      return transaction(async (storage) => {
+        const result = await new EdgeAccountStore(storage, true).migrateSingleUserIdentityDirect(input);
+        await updateOwner?.(storage, result);
+        return result;
+      });
     }
+    if (updateOwner) throw new Error("Canonical owner migration requires transaction support.");
     return this.migrateSingleUserIdentityDirect(input);
   }
 
