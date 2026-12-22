@@ -16,6 +16,7 @@ export const BROWSER_LATENCY_OPERATIONS = [
   "browser_viewport",
   "browser_open",
   "browser_open_authorized_site",
+  "browser_vm2_read",
   "browser_navigate",
   "browser_snapshot",
   "browser_find",

@@ -133,6 +133,7 @@ export const MCP_TOOL_NEXT_STEPS: Record<McpToolName, string> = {
   browser_select_tab: "browser_snapshot.",
   browser_open: "browser_snapshot for refs, or browser_extract to read the page.",
   browser_open_authorized_site: "call it again with the returned confirmationId once the user approves, then browser_snapshot.",
+  browser_vm2_read: "Use the authorized VM2 tab result or image in chat. Do not retarget to a local or managed browser.",
   browser_navigate: "act on the returned state; browser_snapshot when you need fresh refs.",
   browser_snapshot: "browser_click, browser_fill or browser_sequence with its refs.",
   browser_find: "browser_click or browser_fill with the returned refs.",
