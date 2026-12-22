@@ -18,7 +18,7 @@ class ArtifactAcquisition(unittest.TestCase):
         self.assertTrue(m.public_unicast("8.8.8.8"));self.assertTrue(m.public_unicast("2607:f8b0::1"))
     def test_three_exact_members_hashes_and_no_extra_path(self):
         source="a"*40
-        files={"mcp-vm2-browser-only-off.manifest.json":b"manifest","mcp-vm2-browser-only-off.manifest.json.bundle.json":b"bundle",
+        files={"mcp-vm2-browser-only-off.manifest.json":b"manifest","mcp-vm2-browser-only-off.manifest.bundle.json":b"bundle",
                "mcp-vm2-browser-only-off-"+source+".tar.gz":b"archive"}
         a={"sourceCommit":source,"manifestSha256":hashlib.sha256(b"manifest").hexdigest(),
             "bundleSha256":hashlib.sha256(b"bundle").hexdigest(),"archiveSha256":hashlib.sha256(b"archive").hexdigest(),"archiveLength":7}
@@ -31,5 +31,13 @@ class ArtifactAcquisition(unittest.TestCase):
             with zipfile.ZipFile(p,"a") as z:z.writestr("../other",b"x")
             other=d/"other";other.mkdir()
             with self.assertRaises(m.Refused):m.extract_verified_members(p,other,a)
+            self.assertEqual(list(other.iterdir()),[])
+            # Actual signed stock name only; the previous double-json alias
+            # must be refused before any member is extracted.
+            alias=d/"alias.zip"
+            with zipfile.ZipFile(alias,"w") as z:
+                for k,v in files.items():
+                    z.writestr(k.replace(".manifest.bundle.json",".manifest.json.bundle.json"),v)
+            with self.assertRaises(m.Refused):m.extract_verified_members(alias,other,a)
             self.assertEqual(list(other.iterdir()),[])
 if __name__=="__main__":unittest.main()
