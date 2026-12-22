@@ -28,6 +28,7 @@ test("uses one canonical source-resolution contract for internal packages", asyn
   const tsconfig = await readJson("tsconfig.json");
   assert.deepEqual(tsconfig.compilerOptions.paths, {
     "@vs-code-gpt/shared": ["./packages/mcp-core/src/index.ts"],
+    "@vs-code-gpt/shared/browser-only-desktop-input": ["./packages/mcp-core/src/browser-only-desktop-input.ts"],
     "@vs-code-gpt/local-agent": ["./services/workspace-agent/src/index.ts"],
     "@mcp-access-stack/edge-protocol": ["./packages/edge-protocol/src/index.ts"],
     "@mcp-access-stack/update-control-contract": ["./packages/update-control-contract/src/index.ts"],
@@ -146,5 +147,34 @@ test("builds edge-protocol before invoking Wrangler without nested custom builds
     assert.ok(edgeBuildIndex < wranglerIndex, `${scriptName} must build edge-protocol before Wrangler`);
     assert.match(script, /--cwd \.\.\/\.\./u);
     assert.match(script, /--config services\/mcp-edge-gateway\/wrangler\.jsonc/u);
+  }
+});
+
+test("Edge compiles and bundles the portable desktop contract without importing the Node-only shared barrel", async () => {
+  const edge = await readJson("services/mcp-edge-gateway/package.json");
+  const shared = await readJson("packages/mcp-core/package.json");
+  const lock = await readJson("package-lock.json");
+  const modulePath = "@vs-code-gpt/shared/browser-only-desktop-input";
+  const build = "npm run build --workspace @vs-code-gpt/shared";
+  assert.equal(edge.dependencies["@vs-code-gpt/shared"], shared.version);
+  assert.equal(lock.packages["services/mcp-edge-gateway"].dependencies["@vs-code-gpt/shared"], shared.version);
+  assert.deepEqual(shared.exports["./browser-only-desktop-input"], {
+    types: "./dist/browser-only-desktop-input.d.ts",
+    import: "./dist/browser-only-desktop-input.js",
+  });
+  assert.deepEqual((await readJson("tsconfig.json")).compilerOptions.paths[modulePath], ["./packages/mcp-core/src/browser-only-desktop-input.ts"]);
+  const route = await readFile(path.join(repoRoot, "services/mcp-edge-gateway/src/control-plane/browser-only-desktop-route.ts"), "utf8");
+  assert.ok(route.includes('from "' + modulePath + '"'));
+  for (const name of ["check", "deploy", "dev"]) {
+    assert.ok(edge.scripts[name].includes(build) && edge.scripts[name].indexOf(build) < edge.scripts[name].indexOf("wrangler"), name);
+  }
+  for (const [file, step] of [
+    [".github/workflows/ci.yml", "Prepare clean Linux dependency graph, no credentials"],
+    [".github/workflows/edge-beta84-bridge-stage.yml", "Build Edge bundle dependencies"],
+    [".github/workflows/edge-cas-candidate-stage.yml", "Build Edge package dependencies"],
+  ]) {
+    const workflow = await readFile(path.join(repoRoot, file), "utf8");
+    const body = workflow.split("- name: " + step)[1]?.split(/\n      - name:/u)[0];
+    assert.ok(body?.includes(build), file);
   }
 });

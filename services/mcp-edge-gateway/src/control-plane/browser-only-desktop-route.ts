@@ -1,7 +1,7 @@
 import {
   createBrowserOnlyDesktopInputSequence, MAX_BROWSER_ONLY_DESKTOP_INPUT_MS, parseBrowserOnlyDesktopBinding,
   parseBrowserOnlyDesktopClient, type BrowserOnlyDesktopWireRequest,
-} from "@vs-code-gpt/shared";
+} from "@vs-code-gpt/shared/browser-only-desktop-input";
 import type { BrowserOnlyDesktopControl, DesktopControlSnapshot } from "./browser-only-desktop-control.js";
 import { browserOnlyViewerPath } from "./browser-only-viewer-sessions.js";
 
