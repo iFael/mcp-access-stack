@@ -66,12 +66,15 @@ describe("personal Chrome SPA navigation", () => {
   });
   it("does not claim navigation readiness when Chrome never confirms the document load", async () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
-    const start = serviceWorker.indexOf("async function navigate(input, signal) {");
+    const start = serviceWorker.indexOf("async function navigate(input, signal, requestId) {");
     const end = serviceWorker.indexOf("\n}\n", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
     let updates = 0;
     let metadataSaved = false;
     const context = vm.createContext({
       URL,
+      CLOUD_MODE: false,
       axTargetsByTab: new Map(),
       chromeTabIdFrom: () => 7,
       requireOwnedMetadata: async () => ({ sticky: false }),
@@ -99,7 +102,7 @@ describe("personal Chrome SPA navigation", () => {
 
   it("observes DOM stabilization after tab load before reporting navigation ready", async () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
-    const source = serviceWorker.indexOf("async function navigate(input, signal) {");
+    const source = serviceWorker.indexOf("async function navigate(input, signal, requestId) {");
     const end = serviceWorker.indexOf("\n}\n", source);
     expect(source).toBeGreaterThanOrEqual(0);
     expect(end).toBeGreaterThan(source);
@@ -107,6 +110,7 @@ describe("personal Chrome SPA navigation", () => {
     const target = "https://example.test/app";
     const context = vm.createContext({
       URL,
+      CLOUD_MODE: false,
       axTargetsByTab: new Map(),
       chromeTabIdFrom: () => 7,
       requireOwnedMetadata: async () => ({ sticky: false }),

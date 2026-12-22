@@ -1,8 +1,19 @@
-import vm from "node:vm";
+import nodeVm, { type Context as VmContext } from "node:vm";
 import { browserActionResultSchema } from "@vs-code-gpt/shared";
 import { describe, expect, it } from "@jest/globals";
 import { buildPersonalBrowserExtensionAssets, sanitizePersonalDiagnosticText, PERSONAL_BROWSER_MUTATING_OPERATIONS } from "../../../src/companion/personal-browser-extension-assets.js";
 import { summarizeCdpAccessibility } from "../../../src/companion/personal-browser-accessibility.js";
+
+// These isolated VM fixtures load selected pieces of the ordinary local worker.
+const localWorkerMode = extractConst(buildPersonalBrowserExtensionAssets("x".repeat(43), 3361).serviceWorker, "CLOUD_MODE");
+const vm = {
+  ...nodeVm,
+  createContext(bindings: Record<string, unknown>) {
+    const context = nodeVm.createContext(bindings);
+    nodeVm.runInContext(localWorkerMode, context);
+    return context;
+  },
+};
 
 type FakeElement = ReturnType<typeof fakeElement>;
 
@@ -1877,7 +1888,7 @@ describe("personal browser extension assets", () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
     const sent: Array<Record<string, unknown>> = [];
     let clock = 0;
-    const context = vm.createContext({ URL, AbortController, TextEncoder, performance: { now: () => clock },
+    const context = nodeVm.createContext({ URL, AbortController, TextEncoder, performance: { now: () => clock },
       setTimeout, clearTimeout, setInterval: () => 0,
       WebSocket: class { static OPEN = 1; static CONNECTING = 0; readyState = 1; send(raw: string) { sent.push(JSON.parse(raw) as Record<string, unknown>); } },
       chrome: { tabs: { onRemoved: { addListener() {} } }, runtime: { onStartup: { addListener() {} }, onInstalled: { addListener() {} } },
@@ -3673,16 +3684,17 @@ describe("personal browser extension assets", () => {
   it("types international text as native keystrokes and composes CJK runs through an IME", async () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
     const events: Array<{ method: string; params: Record<string, unknown> }> = [];
-    let checks = 0;
-    let abortAfter = Number.POSITIVE_INFINITY;
+    let cancelAfterComposition = false;
     const context = vm.createContext({
       setTimeout: (callback: () => void, ms: number) => ms === 15 ? (callback(), 0) : setTimeout(callback, ms),
       clearTimeout,
       chromeTabIdFrom: () => 7,
       requireOwnedMetadata: async () => ({}),
       throwIfAborted: () => {
-        checks += 1;
-        if (checks > abortAfter) throw Object.assign(new Error("cancelled"), { code: "CANCELLED" });
+        if (cancelAfterComposition && events.some(event =>
+          event.method === "Input.imeSetComposition" && event.params.text === "東")) {
+          throw Object.assign(new Error("cancelled"), { code: "CANCELLED" });
+        }
       },
       chrome: {
         tabs: { get: async () => ({ url: "https://example.com/" }) },
@@ -3725,10 +3737,13 @@ describe("personal browser extension assets", () => {
     expect(events[3]?.params).toEqual({ text: "東", selectionStart: 1, selectionEnd: 1 });
 
     events.length = 0;
-    checks = 0;
-    abortAfter = 3;
+    // Interrupt an actual acknowledged composition, not an incidental count of guards.
+    cancelAfterComposition = true;
     await expect(typeText({ tabId: "personal:7", text: "東京都", slowly: true, guard }))
       .rejects.toMatchObject({ code: "CANCELLED" });
+    expect(events).toContainEqual({
+      method: "Input.imeSetComposition", params: { text: "東", selectionStart: 1, selectionEnd: 1 },
+    });
     expect(events.map((event) => event.method)).not.toContain("Input.insertText");
     expect(events.at(-1)).toEqual({
       method: "Input.imeSetComposition", params: { text: "", selectionStart: 0, selectionEnd: 0 },
@@ -5449,10 +5464,13 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
         return {};
       } } },
     });
+    vm.runInContext(extractConst(serviceWorker, "MAX_SCREENSHOT_BASE64_CHARS"), context);
     vm.runInContext(extractFunction(serviceWorker, "screenshot"), context);
     const screenshot = vm.runInContext("screenshot", context) as (input: unknown) => Promise<unknown>;
     const result = screenshot({ tabId: "personal:7" }).catch((error: { code: string }) => error.code);
-    await captureStarted.promise;
+    await Promise.race([captureStarted.promise, result.then(code => {
+      throw new Error("Screenshot ended before starting capture: " + code);
+    })]);
     for (const callback of [...timers.values()]) callback();
     await detachStarted.promise;
     for (const callback of [...timers.values()]) callback();
@@ -5547,6 +5565,7 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
       } },
     });
     vm.runInContext("const mutationQueues = new Map();", context);
+    vm.runInContext(extractConst(serviceWorker, "MAX_SCREENSHOT_BASE64_CHARS"), context);
     vm.runInContext(extractFunction(serviceWorker, "screenshot"), context);
     vm.runInContext(extractFunction(serviceWorker, "enqueueMutation"), context);
     const screenshot = vm.runInContext("screenshot", context) as (input: unknown, signal: AbortSignal) => Promise<unknown>;
@@ -5554,7 +5573,9 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
     const signal = new AbortController();
     const first = enqueue("tab:personal:7", () => screenshot({ tabId: "personal:7" }, signal.signal));
     const result = first.catch((error: { code: string }) => error.code);
-    await captureStarted.promise;
+    await Promise.race([captureStarted.promise, result.then(code => {
+      throw new Error("Screenshot ended before starting capture: " + code);
+    })]);
     const second = enqueue("tab:personal:7", async () => { events.push("next"); return "ready"; });
     for (const callback of [...timers.values()]) callback();
     // The CDP capture itself never settles until after the queue recovers.
@@ -6313,7 +6334,8 @@ const PERSONAL_DEBUGGER_IDLE_MS = 600000;`, ctx);
   it("accepts legacy tab controls only from the extension options page", async () => {
     const { serviceWorker } = buildPersonalBrowserExtensionAssets("x".repeat(43), 3361);
     const marker = 'message.type.startsWith("mcp-tab-")';
-    const start = serviceWorker.lastIndexOf("if (chrome.runtime.onMessage", serviceWorker.indexOf(marker));
+    const start = serviceWorker.lastIndexOf("\nif (!CLOUD_MODE && chrome.runtime.onMessage", serviceWorker.indexOf(marker));
+    expect(start).toBeGreaterThan(-1);
     const listenerSource = serviceWorker.slice(start, serviceWorker.indexOf("\n});\n", start) + 4);
     let handler: ((message: unknown, sender: Record<string, unknown>, reply: (value: unknown) => void) => boolean) | undefined;
     const dispatched: unknown[] = [];
@@ -7446,7 +7468,7 @@ function extractFunction(source: string, name: string): string {
       depth -= 1;
       if (depth === 0) {
         const original = source.slice(start, index + 1);
-        const dependencies = ["executeOwnedPersonalScript", "guardLocalHtmlOperation", "acquireLocalHtmlScope", "sendScopedPersonalCommand"]
+        const dependencies = ["executeOwnedPersonalScript", "guardLocalHtmlOperation", "acquireLocalHtmlScope", "sendScopedPersonalCommand", "assertCloudDisplayedFrame"]
           .filter(helper => name !== helper && original.includes(helper + "("))
           .map(helper => extractFunction(source, helper));
         const body = [...dependencies, original].join("\n");
@@ -7605,7 +7627,7 @@ const GROUP_SUPPORT_FUNCTIONS = ["readSessionMap", "changeSessionMap", "remember
 
 // The task group helpers (sharing by group, the task's first tab, pausing) for a
 // test that runs only part of the service worker.
-function loadGroupSupport(context: vm.Context, serviceWorker: string, skip: readonly string[] = []): void {
+function loadGroupSupport(context: VmContext, serviceWorker: string, skip: readonly string[] = []): void {
   for (const name of GROUP_SUPPORT_CONSTANTS) {
     if (!skip.includes(name)) vm.runInContext(extractConst(serviceWorker, name), context);
   }
