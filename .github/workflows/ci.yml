@@ -95,6 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
+          npm run build --workspace @vs-code-gpt/shared
           npm run build --workspace @mcp-access-stack/edge-protocol
           npm run build --workspace @mcp-access-stack/mcp-owner-auth
 

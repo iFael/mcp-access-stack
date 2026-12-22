@@ -7,6 +7,9 @@
       "@vs-code-gpt/shared": [
         "./packages/mcp-core/src/index.ts"
       ],
+      "@vs-code-gpt/shared/browser-only-desktop-input": [
+        "./packages/mcp-core/src/browser-only-desktop-input.ts"
+      ],
       "@vs-code-gpt/local-agent": [
         "./services/workspace-agent/src/index.ts"
       ],
