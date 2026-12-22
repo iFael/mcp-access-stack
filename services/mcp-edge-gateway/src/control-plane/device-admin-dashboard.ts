@@ -89,6 +89,7 @@ type InitialEnrollmentDraft = Readonly<{
   keyFingerprint: string;
   publicKeySpkiDer: Uint8Array<ArrayBuffer>;
   pinExpiresAt: string;
+  deploymentIngressSha256?: string;
 }>;
 
 type InitialEnrollmentDisplay = Readonly<{
@@ -782,13 +783,17 @@ export class DeviceAdminDashboard {
       if (!transact || !sessionStorageKey || !session || session.userId !== policy.slot.ownerUserId) return null;
       const spki = await validateCanonicalBrowserOnlyPublicKey(publicKeySpkiDer, keyFingerprint);
       if (!spki) return null;
+      const ingress = policy.deploymentIngress;
+      if (ingress && (!ingress.stillConfigured() || ingress.keyFingerprint !== keyFingerprint)) return null;
       const issuedAtMs = Date.now();
       const draft: InitialEnrollmentDraft = {
         version: 1, state: "pending", purpose: "browser-only-initial-enrollment",
-        operationId: crypto.randomUUID(), issuedAtMs,
+        // Protected setup already commits to this one enrollment operation.
+        operationId: ingress?.enrollmentOperationId ?? crypto.randomUUID(), issuedAtMs,
         expiresAtMs: Math.min(issuedAtMs + BROWSER_ONLY_SLOT_PREPARATION_MS, session.expiresAt, Date.parse(policy.expiresAt)),
         sessionStorageKey, credentialVersion: session.credentialVersion, ownerUserId: session.userId,
         slotRevision: policy.slot.revision, keyFingerprint, publicKeySpkiDer: spki, pinExpiresAt: policy.expiresAt,
+        ...(ingress ? { deploymentIngressSha256: ingress.ingressSha256 } : {}),
       };
       const snapshot = await this.initialEnrollmentSnapshot(request, policy, draft);
       if (!snapshot) return null;
@@ -938,7 +943,7 @@ export class DeviceAdminDashboard {
     const markedAtMs = await transact(async tx => {
       const draftAtCommit = readInitialEnrollmentDraft(await tx.get<unknown>(BROWSER_ONLY_INITIAL_ENROLLMENT_DRAFT_KEY));
       if (!draftAtCommit || !sameInitialEnrollmentDraft(draftAtCommit, { ...draft, state: "consumed" }) ||
-          !isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ||
+          !isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) || !matchesInitialEnrollmentIngress(policy, draft) ||
           !(await this.currentBrowserOnlyApprovalSession(tx, draft.sessionStorageKey, policy.slot,
             draft.credentialVersion, draft.expiresAtMs))) return null;
       const receipt = await tx.get<BrowserOnlyEnrollmentReceipt & { consumedAtMs: number }>(BROWSER_ONLY_APPROVAL_KEY);
@@ -962,6 +967,7 @@ export class DeviceAdminDashboard {
   ): Promise<boolean> {
     return isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) && draft.ownerUserId === policy.slot.ownerUserId &&
       draft.slotRevision === policy.slot.revision && draft.pinExpiresAt === policy.expiresAt &&
+      matchesInitialEnrollmentIngress(policy, draft) &&
       await this.currentBrowserOnlyApprovalSession(tx, draft.sessionStorageKey, policy.slot,
         draft.credentialVersion, draft.expiresAtMs) &&
       await new EdgeAccountStore(tx).hasNoBrowserOnlyGrantOrPin(policy.slot.registrationId);
@@ -972,6 +978,7 @@ export class DeviceAdminDashboard {
   ): Promise<{ intent: BrowserOnlyConsentIntent; display: BrowserOnlyConsentDisplay; initialDigest: string } | null> {
     if (draft.state !== "pending" || draft.ownerUserId !== policy.slot.ownerUserId ||
         draft.slotRevision !== policy.slot.revision || draft.pinExpiresAt !== policy.expiresAt ||
+        !matchesInitialEnrollmentIngress(policy, draft) ||
         !(await validateCanonicalBrowserOnlyPublicKey(draft.publicKeySpkiDer, draft.keyFingerprint))) return null;
     const { ownerUserId, registrationId, runtimeId, slotId, purpose, audience } = policy.slot;
     const intent: BrowserOnlyConsentIntent = {
@@ -983,7 +990,9 @@ export class DeviceAdminDashboard {
     const snapshot = await this.browserOnlyEnrollmentSnapshot(request, policy.slot, intent);
     if (!snapshot || snapshot.sessionStorageKey !== draft.sessionStorageKey ||
         snapshot.credentialVersion !== draft.credentialVersion) return null;
-    const initialDigest = await hashHex(JSON.stringify([draft.purpose, snapshot.display.confirmationDigest]));
+    const initialDigest = await hashHex(JSON.stringify([draft.purpose, snapshot.display.confirmationDigest,
+      ...(draft.deploymentIngressSha256 ? [draft.deploymentIngressSha256] : []),
+    ]));
     return { intent, display: snapshot.display, initialDigest };
   }
 
@@ -1160,9 +1169,17 @@ function exactInitialFields(value: unknown, keys: readonly string[]): value is R
     Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
+function matchesInitialEnrollmentIngress(policy: BrowserOnlyInitialEnrollmentPolicy, draft: InitialEnrollmentDraft): boolean {
+  const ingress = policy.deploymentIngress;
+  return ingress ? ingress.stillConfigured() && draft.operationId === ingress.enrollmentOperationId &&
+    draft.keyFingerprint === ingress.keyFingerprint && draft.deploymentIngressSha256 === ingress.ingressSha256 :
+    draft.deploymentIngressSha256 === undefined;
+}
+
 function readInitialEnrollmentDraft(value: unknown): InitialEnrollmentDraft | null {
-  if (!exactInitialFields(value, ["version", "state", "purpose", "operationId", "issuedAtMs", "expiresAtMs",
-    "sessionStorageKey", "credentialVersion", "ownerUserId", "slotRevision", "keyFingerprint", "publicKeySpkiDer", "pinExpiresAt"])) return null;
+  const fields = ["version", "state", "purpose", "operationId", "issuedAtMs", "expiresAtMs",
+    "sessionStorageKey", "credentialVersion", "ownerUserId", "slotRevision", "keyFingerprint", "publicKeySpkiDer", "pinExpiresAt"];
+  if (!exactInitialFields(value, fields) && !exactInitialFields(value, [...fields, "deploymentIngressSha256"])) return null;
   const draft = value as InitialEnrollmentDraft;
   if (draft.version !== 1 || (draft.state !== "pending" && draft.state !== "consumed") ||
       draft.purpose !== "browser-only-initial-enrollment" || !isSlotOperationId(draft.operationId) ||
@@ -1173,7 +1190,9 @@ function readInitialEnrollmentDraft(value: unknown): InitialEnrollmentDraft | nu
       typeof draft.ownerUserId !== "string" || !Number.isSafeInteger(draft.slotRevision) || draft.slotRevision < 1 ||
       typeof draft.keyFingerprint !== "string" || !/^[0-9a-f]{64}$/u.test(draft.keyFingerprint) ||
       !(draft.publicKeySpkiDer instanceof Uint8Array) || draft.publicKeySpkiDer.byteLength !== 44 ||
-      typeof draft.pinExpiresAt !== "string") return null;
+      typeof draft.pinExpiresAt !== "string" ||
+      (Object.hasOwn(draft, "deploymentIngressSha256") && (typeof draft.deploymentIngressSha256 !== "string" ||
+        !/^[0-9a-f]{64}$/u.test(draft.deploymentIngressSha256)))) return null;
   return draft;
 }
 

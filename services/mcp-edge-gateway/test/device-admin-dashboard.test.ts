@@ -1334,8 +1334,20 @@ describe("dedicated VM2 connection route, independent of the admin panel", () =>
     const currentCookie = await t.signIn(replacementPassword);
     expect((await t.get(enrolled.headers.get("location")!, currentCookie)).status).toBe(404);
   });
-  it("requires an independent explicit sites decision and can revoke it without a connector", async () => {
+  it("uses the protected ingress enrollment and requires an independent sites decision without starting a connector", async () => {
     const t = await setup();
+    const { ownerUserId, registrationId, runtimeId, revision: slotRevision } = t.f.setting;
+    const enrollmentOperationId = "be6effed-d66c-43be-a007-655dadedb83b";
+    const ingress = {
+      version: 1, enabled: true, slotId: "auxiliary", purpose: "browser-only",
+      ownerUserId, registrationId, runtimeId, slotRevision, audience: ownerOrigin + "/connector",
+      enrollmentOperationId, keyVersion: 1, keyFingerprint: t.e.candidate.keyFingerprint,
+      ingressSha256: "9".repeat(64), expiresAt: t.e.expiresAt,
+    };
+    const setIngress = (value: typeof ingress) => Object.assign(t.env, {
+      MCP_BROWSER_ONLY_PROTECTED_INGRESS: JSON.stringify(value),
+    });
+    setIngress(ingress);
     const cookie = await t.signIn();
     const siteKey = "account:browser-only-site-authority:v1:auxiliary";
     const redirectUri = "https://chatgpt.com/connector/oauth/synthetic-vm2";
@@ -1352,8 +1364,26 @@ describe("dedicated VM2 connection route, independent of the admin panel", () =>
     expect((await t.post({ action: "begin_sites" }, cookie)).status).toBe(404);
     configure(ceiling);
     expect((await t.post({ action: "begin_sites" }, cookie)).status).toBe(404);
-    const pin = await t.readConfirmation(await t.post({ action: "begin_pin", fingerprint: t.e.candidate.keyFingerprint }, cookie));
-    expect((await t.post({ action: "confirm_pin", ...pin, owner_password: ownerPassword }, cookie)).status).toBe(303);
+    const beginPin = () => t.post({ action: "begin_pin", fingerprint: t.e.candidate.keyFingerprint }, cookie);
+    setIngress({ ...ingress, keyFingerprint: "8".repeat(64) });
+    expect((await beginPin()).status).toBe(404);
+    expect(await t.f.storage.get(t.e.draftKey)).toBeUndefined();
+    setIngress(ingress);
+    const pin = await t.readConfirmation(await beginPin());
+    expect(pin.operation_id).toBe(enrollmentOperationId);
+    const confirmPin = (operation_id = pin.operation_id) =>
+      t.post({ action: "confirm_pin", ...pin, operation_id, owner_password: ownerPassword }, cookie);
+    expect((await confirmPin("53b8c6ce-2f0c-4acf-b47b-b38563238f64")).status).toBe(403);
+    setIngress({ ...ingress, ingressSha256: "7".repeat(64) });
+    expect((await confirmPin()).status).toBe(403);
+    expect(await t.f.storage.get(t.e.enrollmentKey)).toBeUndefined();
+    setIngress(ingress);
+    const confirmedPin = await confirmPin();
+    expect(confirmedPin.status).toBe(303);
+    const pinStatus = await t.get(confirmedPin.headers.get("location")!, cookie);
+    expect(pinStatus.status).toBe(200);
+    expect(await pinStatus.text()).toContain("Aguardando prova da VM2");
+    expect((await confirmPin()).status).toBe(403);
     expect(await t.f.storage.get(siteKey)).toBeUndefined();
     configure({ ...ceiling, clientId: "mcp-" + crypto.randomUUID() });
     expect((await t.post({ action: "begin_sites" }, cookie)).status).toBe(404);
