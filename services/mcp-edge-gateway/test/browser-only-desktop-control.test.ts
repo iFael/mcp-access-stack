@@ -39,12 +39,14 @@ function fixture() {
   let enabled = true;
   const proofGate = jest.fn(async () => true);
   const calls = new Set<string>();
+  const readOwner = async (_tx: AdminStorage, request: Request) =>
+    request.headers.get("cookie") === "setup=fixture" ? {
+      ...currentOwner, setupSessionExpiresAtMs: Date.now() + 60_000, sessionId: "setup-a",
+    } : null;
   const control = new BrowserOnlyDesktopControl({
     enabled: () => enabled, origin,
     runSerialized: serialize, transact: async fn => fn(tx),
-    readExplicitOwnerSession: async (_tx, request) => request.headers.get("cookie") === "setup=fixture" ? {
-      ...currentOwner, setupSessionExpiresAtMs: Date.now() + 60_000, sessionId: "setup-a",
-    } : null,
+    readExplicitOwnerSession: readOwner, readRevocationOwnerSession: readOwner,
     confirmOwnerPassword: async (_tx, _owner, candidate) => candidate === "test-only-owner-password",
     readCurrentControlScope: async (_tx, candidate) => candidate === connection ? current : null,
     readInputAdmission: proofGate,

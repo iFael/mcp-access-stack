@@ -4,8 +4,8 @@
   "origin": "https://mcp-access-stack.rafaeldamasio77.workers.dev",
   "previousRevision": "e06684aeebfd824d581ac112189e94dd8b856282b6226dbed27bc26a266ddbf0",
   "previousToolCount": 149,
-  "targetRevision": "d6d31b9088f39025036fc981144b9777457822aa2754b5b4502e551772ece1a6",
-  "targetToolCount": 149,
+  "targetRevision": "f97ec0edde14a8c1f78dd443bf987264b528c0ec9dbd7c18c3807bff23851d86",
+  "targetToolCount": 151,
   "requiredTools": [
     "browser_open",
     "credential_qualification",
@@ -53,6 +53,15 @@
     "rename_repository",
     "http_get",
     "write_file",
-    "mcp_fluxo"
-  ]
+    "mcp_fluxo",
+    "browser_vm2_close",
+    "browser_vm2_read"
+  ],
+  "plannedRequestSignalOptIn": {
+    "compatibilityDate": "2026-08-17",
+    "previousFlags": [],
+    "addedFlag": "enable_request_signal",
+    "previousRevision": "e06684aeebfd824d581ac112189e94dd8b856282b6226dbed27bc26a266ddbf0",
+    "targetRevision": "f97ec0edde14a8c1f78dd443bf987264b528c0ec9dbd7c18c3807bff23851d86"
+  }
 }

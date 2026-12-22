@@ -32,12 +32,14 @@ export async function prepareBrowserOnlyLocalSite(
     scope.addEventListener("abort", stop, { once: true });
     const pages = new Map<string, { page: Page; origin: string; isCurrent: () => boolean }>();
     let opening = false;
+    let closingMember = false;
 
     return Object.freeze({
       driver,
       viewProfileId,
       group: Object.freeze({
         ended: scope,
+        memberLifecycleVersion: 2 as const,
         member(id: string) {
           const opened = pages.get(id);
           return !scope.aborted && opened?.isCurrent() ? nativeGroup.member(opened.page) : null;
@@ -55,32 +57,42 @@ export async function prepareBrowserOnlyLocalSite(
         } catch { return null; }
       },
       async open(policy: AuthorizedSitePolicy, signal: AbortSignal, stillAuthorized: () => boolean, leaseExpiresAtMs?: number) {
-        if (opening || pages.size !== 0 || !nativeGroup.authorizeNetwork || leaseExpiresAtMs === undefined ||
+        if (opening || closingMember || pages.size >= 2 || !nativeGroup.authorizeNetwork || leaseExpiresAtMs === undefined ||
             !Number.isSafeInteger(leaseExpiresAtMs) || leaseExpiresAtMs <= Date.now() ||
             scope.aborted || signal.aborted || !qualification.isCurrent() || !stillAuthorized()) return null;
         opening = true;
         const abort = AbortSignal.any([scope, signal]);
+        const survivingPage = (remoteId: string) => [...pages].filter(([id]) => id !== remoteId);
         let owned: Page | undefined;
         let remoteId: string | undefined;
-        let releaseRules: (() => Promise<void>) | undefined;
+        let releaseRules: ((requireReadback?: true) => Promise<void>) | undefined;
         let disableNetwork: (() => void) | undefined;
         let stopOnMembership: (() => void) | undefined;
         let cleanup: Promise<void> | undefined;
         let promoted = false;
         const stillLive = () => !abort.aborted && qualification.isCurrent() &&
           Date.now() < leaseExpiresAtMs && (promoted || stillAuthorized());
-        const retire = () => cleanup ??= (async () => {
+        const retire = (proof?: true) => cleanup ??= (async () => {
           abort.removeEventListener("abort", retireOnAbort);
           stopOnMembership?.();
           disableNetwork?.();
           if (remoteId) pages.delete(remoteId);
           const candidate = owned;
-          const cleanupResults = await Promise.allSettled([
-            releaseRules?.(),
-            candidate && !candidate.isClosed() ? candidate.close({ runBeforeUnload: false }) : undefined,
-          ]);
-          if (cleanupResults.some(result => result.status === "rejected") ||
-              candidate && !candidate.isClosed()) {
+          const closePage = () => candidate && !candidate.isClosed() ? candidate.close({ runBeforeUnload: false }) : undefined;
+          if (proof) {
+            // Last-tab removal retires the native group and observer. Prove
+            // its exact DNR cleanup first, before Page.close can remove it.
+            try {
+              if (!candidate || candidate.isClosed() || !releaseRules || scope.aborted) throw new Error("Native page unavailable");
+              await releaseRules(true);
+              if (candidate.isClosed() || scope.aborted) throw new Error("Native page changed during retirement");
+              await closePage();
+              if (!candidate.isClosed()) throw new Error("Native page close not observed");
+              return;
+            } catch (error) { stop(); throw error; }
+          }
+          const cleanupResults = await Promise.allSettled([releaseRules?.(), closePage()]);
+          if (cleanupResults.some(result => result.status === "rejected") || candidate && !candidate.isClosed()) {
             stop();
             throw new Error("Could not verify dedicated native Page retirement");
           }
@@ -129,7 +141,35 @@ export async function prepareBrowserOnlyLocalSite(
           remoteId = remoteTabIdFor("direct", remote);
           pages.set(remoteId, { page, origin: policy.allowedOrigins[0], isCurrent: localNow });
           promoted = true;
-          return { remote, close: retire };
+          const confirmMemberRetirement = async (remaining: 0 | 1) => {
+            if (opening || closingMember || cleanup || !promoted || !owned || owned.isClosed() ||
+                !remoteId || scope.aborted || !localNow()) return false;
+            const survivors = survivingPage(remoteId);
+            if (survivors.length !== remaining || survivors.some(([, item]) => !item.isCurrent())) return false;
+            closingMember = true;
+            try {
+              await retire(true);
+              const survivor = survivors[0];
+              const currentSurvivor = () => !!survivor && !scope.aborted &&
+                pages.get(survivor[0]) === survivor[1] && survivor[1].isCurrent() &&
+                nativeGroup.networkCurrent?.(survivor[1].page) === true;
+              // A fresh observer readback after the target closes is required.
+              // The local Page/AbortSignal alone can precede a Chrome event.
+              const survived = remaining === 0 || (!!survivor && currentSurvivor() &&
+                await nativeGroup.confirmNetworkMember?.(survivor[1].page) === true && currentSurvivor());
+              if (pages.size !== remaining || pages.has(remoteId) || !page.isClosed() || !survived) {
+                stop();
+                return false;
+              }
+              return true;
+            } finally { closingMember = false; }
+          };
+          return { remote, close: () => retire(),
+            // The existing one-member IPC still must reap the Worker and
+            // verify slot OFF. This proof alone says only what the Page did.
+            confirmRetirement: () => confirmMemberRetirement(0),
+            confirmMemberRetirement,
+          };
         } catch { return null; }
         finally {
           try { if (!promoted) await retire(); }

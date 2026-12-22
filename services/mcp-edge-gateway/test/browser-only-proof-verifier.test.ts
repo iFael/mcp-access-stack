@@ -615,7 +615,23 @@ describe("browser-only Viewer wire lifetime on the bound Durable Object socket",
           await f.lane.runAuthorityMutation(() => f.storage.transaction(tx => tx.put(viewKey, grant)));
           expect((await viewer.handle(request())).status).toBe(404);
         }
-        expect(source).toHaveBeenCalledTimes(outcome === "view consent" ? 2 : 1);
+        if (outcome === "view consent") {
+          const once = Object.freeze({ ...grant, grantId: crypto.randomUUID(), expiresAtMs: observedAt + 4_000 });
+          selectedGrant = once;
+          await f.lane.runAuthorityMutation(() => f.storage.transaction(tx => tx.put(viewKey, once)));
+          const consumeFirst = jest.fn(() => true);
+          const scope = { runtimeId: once.runtimeId, browserEpoch: once.browserEpoch, taskId: once.taskId, tabId: once.tabId };
+          const signal = new AbortController().signal;
+          const capture = () => f.lane.requestBrowserOnlyViewerFrame(scope, authority, source, signal, { ...wire, consumeFirst });
+          const captured = await capture();
+          expect(captured.status).toBe(204);
+          expect(captured.body).toBeNull();
+          expect(consumeFirst).toHaveBeenCalledTimes(1);
+          expect(consumeFirst).toHaveBeenCalledWith(jpeg);
+          expect((await capture()).status).toBe(404);
+          expect(consumeFirst).toHaveBeenCalledTimes(1);
+        }
+        expect(source).toHaveBeenCalledTimes(outcome === "view consent" ? 3 : 1);
         for (const [socket] of source.mock.calls) expect(socket).toBe(f.auxiliary);
         expect(legacy).not.toHaveBeenCalled();
         expect(f.primary.send).not.toHaveBeenCalled();

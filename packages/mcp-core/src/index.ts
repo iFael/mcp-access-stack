@@ -18,10 +18,11 @@ export {
   MAX_BROWSER_ONLY_JPEG_BYTES, readBrowserOnlyFrameWire, type BrowserOnlyFrameWire,
 } from "./browser-only-frame-wire.js";
 export {
-  createBrowserOnlyOpenedSiteReader, type BrowserOnlyOpenedSitePorts,
+  createBrowserOnlyOpenedSiteReader, bindBrowserOnlyOpenedSiteSelection, type BrowserOnlyOpenedSitePorts,
 } from "./browser-only-opened-site-selection.js";
 export {
-  bindBrowserOnlySiteOpenReceiver, cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild,
+  bindBrowserOnlySiteOpenReceiver, bindBrowserOnlyMemberOpenReceiver, sameBrowserOnlyMemberLease,
+  cancelBrowserOnlySiteOnChild, openBrowserOnlySiteOnChild,
   parseBrowserOnlySiteOpen, readBrowserOnlyOpenAck,
   type BrowserOnlyOpenCommand, type BrowserOnlyOpenAck,
 } from "./browser-only-site-open.js";
@@ -83,3 +84,6 @@ export * from "./windows-credential-broker.js";
 export * from "./mcp-tool-next-steps.js";
 
 export { createOracleProtectedApprovalReader, type OracleApprovalFileIO } from "./oracle-protected-approval-reader.js";
+
+export * from "./browser-only-lifecycle-close.js";
+export * from "./browser-only-close-ipc.js";
