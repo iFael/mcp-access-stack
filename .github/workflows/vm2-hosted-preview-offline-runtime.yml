@@ -1,0 +1,229 @@
+name: VM2 hosted preview offline runtime
+
+on:
+  push:
+    branches: [validation/vm2-hosted-preview-offline-runtime]
+    paths: [.github/workflows/vm2-hosted-preview-offline-runtime.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm2-hosted-preview-offline-runtime-once
+  cancel-in-progress: false
+
+jobs:
+  package-runtime:
+    if: >-
+      github.repository_id == '1379020190' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/validation/vm2-hosted-preview-offline-runtime' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      RECIPE_REF: refs/heads/validation/vm2-hosted-preview-offline-runtime
+      RECIPE_PATH: .github/workflows/vm2-hosted-preview-offline-runtime.yml
+      RECIPE_BASE: a3d0b682d7c327a3132e4672b66b270deef1d452
+      RECIPE_BASE_TREE: b18a3288729c6858372207acdd0bd853b69a85f6
+      SOURCE_SHA: e9af0da5d7fb420913a1399345fa63ef365400df
+      SOURCE_TREE: e7b1bf89a1c887ad39358c44548d4b28d85cda1a
+      LOCK_BLOB: b3a7537474f6be1fc27fbac402e0c450d6210a9c
+      LOCK_SHA256: 496e3638d92292da6868cb1c56fe72643c41ed2cf21b99c273900a74268afe43
+      EXPECTED_NODE: v26.15.0
+      EXPECTED_NPM: 11.21.3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: recipe
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify one recipe-only, non-forced validation commit
+        working-directory: recipe
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "$RECIPE_REF" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $RECIPE_BASE" ]]
+          [[ "$(git rev-parse "$RECIPE_BASE^{tree}")" == "$RECIPE_BASE_TREE" ]]
+          [[ "$(git log -1 --format=%B)" == "$GITHUB_REF_NAME" ]]
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+          [[ "$(git diff --no-renames --name-status "$RECIPE_BASE" HEAD)" == "$(printf 'A\t%s' "$RECIPE_PATH")" ]]
+          jq -e --arg sha "$GITHUB_SHA" --arg ref "$RECIPE_REF" --arg base "$RECIPE_BASE" '
+            .deleted == false and .forced == false and .after == $sha and .ref == $ref and
+            ((.created == true and .before == "0000000000000000000000000000000000000000") or
+             (.created == false and .before == $base))
+          ' "$GITHUB_EVENT_PATH" >/dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '26.15.0'
+          architecture: x64
+          package-manager-cache: false
+      - name: Build exact locked runtime, without install scripts or broad tests
+        working-directory: source
+        env:
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/vm2-offline-user.npmrc
+          NPM_CONFIG_GLOBALCONFIG: ${{ runner.temp }}/vm2-offline-global.npmrc
+          NPM_CONFIG_CACHE: ${{ runner.temp }}/vm2-offline-npm-cache
+        run: |
+          set -euo pipefail
+          umask 022
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          [[ "$(git rev-parse HEAD^{tree})" == "$SOURCE_TREE" ]]
+          [[ "$(git rev-parse HEAD:package-lock.json)" == "$LOCK_BLOB" ]]
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+          printf '%s  package-lock.json\n' "$LOCK_SHA256" | sha256sum -c -
+          [[ "$(node -p 'process.platform+"/"+process.arch')" == linux/x64 ]]
+          [[ "$(node --version)" == "$EXPECTED_NODE" && "$(npm --version)" == "$EXPECTED_NPM" ]]
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build --workspace @vs-code-gpt/shared
+          npm run build --workspace @mcp-access-stack/edge-protocol
+          npm run build --workspace @vs-code-gpt/local-agent
+          npm run build --workspace @mcp-access-stack/mcp-owner-auth
+          node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          import { build, version } from "esbuild";
+          import WebSocket from "ws";
+          const pinned = {
+            "tsx":"4.22.5", "typescript":"6.0.3", "esbuild":"0.28.1", "@esbuild/linux-x64":"0.28.1",
+            "ws":"8.21.0", "@types/ws":"8.18.1", "@types/node":"26.4.1"
+          };
+          const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
+          for (const [name,want] of Object.entries(pinned)) {
+            const p = "node_modules/" + name;
+            assert.equal(lock.packages[p].version, want);
+            assert.equal(JSON.parse(readFileSync(p + "/package.json", "utf8")).version, want);
+          }
+          assert.equal(JSON.parse(readFileSync("services/mcp-edge-gateway/node_modules/@cloudflare/workers-types/package.json")).version, "5.20260817.1");
+          assert.equal(typeof WebSocket, "function");
+          assert.equal(version, "0.28.1");
+          assert.equal((await build({ stdin:{ contents:"export const valid = 1;" }, bundle:true, write:false, logLevel:"silent" })).outputFiles.length, 1);
+          NODE
+          git diff --exit-code HEAD
+      - name: Package only Node, locked dependencies and required build outputs
+        working-directory: source
+        run: |
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C
+          tmp="$(mktemp -d "$RUNNER_TEMP/vm2-offline-pack.XXXXXXXX")"
+          trap 'rm -rf -- "$tmp"' EXIT
+          out="$(mktemp -d "$RUNNER_TEMP/vm2-offline-parts.XXXXXXXX")"
+          install -d -m 0755 -- "$tmp/runtime"
+          install -m 0755 -- "$(node -p 'process.execPath')" "$tmp/runtime/node"
+          [[ "$("$tmp/runtime/node" --version)" == "$EXPECTED_NODE" ]]
+          (( $(stat -c %s -- "$tmp/runtime/node") <= 160 * 1024 * 1024 ))
+          roots=(
+            node_modules
+            services/mcp-edge-gateway/node_modules
+            packages/mcp-core/dist
+            packages/edge-protocol/dist
+            packages/mcp-owner-auth/dist
+            packages/update-control-contract/dist
+            services/workspace-agent/dist
+          )
+          for member in "${roots[@]}"; do [[ -d "$member" && ! -L "$member" ]]; done
+          export BUNDLE_STAGE="$tmp" BUNDLE_OUTPUT="$out" BUNDLE_SOURCE="$PWD"
+          sha256sum "../recipe/$RECIPE_PATH" | cut -d ' ' -f1 > "$tmp/recipe.sha256"
+          getconf GNU_LIBC_VERSION > "$tmp/build-libc.txt"
+          tar --sort=name --mtime=@0 --numeric-owner --owner=0 --group=0 --hard-dereference \
+            -cf - -C "$tmp" runtime/node -C "$PWD" "${roots[@]}" | gzip -n -6 > "$tmp/runtime.tar.gz"
+          (( $(stat -c %s -- "$tmp/runtime.tar.gz") <= 256 * 1024 * 1024 ))
+          split -b 16777216 -d -a2 -- "$tmp/runtime.tar.gz" "$out/runtime.part-"
+          python3 - "${roots[@]}" <<'PY'
+          import hashlib, json, os, pathlib, posixpath, sys, tarfile
+
+          stage = pathlib.Path(os.environ["BUNDLE_STAGE"])
+          out = pathlib.Path(os.environ["BUNDLE_OUTPUT"])
+          src = pathlib.Path(os.environ["BUNDLE_SOURCE"]).resolve(strict=True)
+          roots = tuple(sys.argv[1:])
+          env = os.environ
+          lock = json.loads((src / "package-lock.json").read_bytes())
+          workspaces = {entry["resolved"] for entry in lock["packages"].values() if entry.get("link") is True}
+          asset_paths = (*roots, *workspaces, "runtime/node")
+
+          def within(p, allowed):
+              return any(p == base or p.startswith(base + "/") for base in allowed)
+
+          def checked_path(p):
+              parts = p.split("/")
+              assert p and all(c not in ("", ".", "..", ".git", ".npmrc") for c in parts)
+              assert not p.startswith("/") and "\\" not in p and not any(ord(c) < 32 for c in p)
+              return p
+
+          def sha(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+
+          members = {}
+          unpacked_bytes = 0
+          with tarfile.open(stage / "runtime.tar.gz", "r|gz") as stream:
+              for row in stream:
+                  name = checked_path(row.name)
+                  assert name not in members and within(name, ("runtime/node", *roots))
+                  mode = row.mode & 0o7777
+                  assert mode & (0o7000 if row.issym() else 0o7022) == 0
+                  if row.isdir():
+                      entry = {"type":"directory", "mode":mode}
+                  elif row.issym():
+                      target = row.linkname
+                      assert target and not target.startswith("/") and "\\" not in target and all(ord(c) >= 32 for c in target)
+                      resolved = checked_path(posixpath.normpath(posixpath.join(posixpath.dirname(name), target)))
+                      actual = (src / posixpath.dirname(name) / target).resolve(strict=True).relative_to(src).as_posix()
+                      assert within(resolved, asset_paths) and within(checked_path(actual), asset_paths)
+                      entry = {"type":"symlink", "mode":mode, "target":target}
+                  elif row.isreg():
+                      handle = stream.extractfile(row)
+                      assert handle is not None
+                      with handle:
+                          h = hashlib.file_digest(handle, "sha256").hexdigest()
+                      unpacked_bytes += row.size
+                      assert unpacked_bytes <= 1536 * 1024 * 1024
+                      entry = {"type":"file", "mode":mode, "bytes":row.size, "sha256":h}
+                  else:
+                      raise ValueError("Unexpected archive member type")
+                  members[name] = entry
+
+          parts = [{"name":p.name, "bytes":p.stat().st_size, "sha256":sha(p)} for p in sorted(out.glob("runtime.part-*"))]
+          packed = stage / "runtime.tar.gz"
+          assert 1 <= len(parts) <= 16 and sum(part["bytes"] for part in parts) == packed.stat().st_size
+          metadata = {
+              "schema":"mcp-vm2-offline-toolchain/v1", "scope":"offline-runtime-only", "releaseEligible":False,
+              "repositoryId":env["GITHUB_REPOSITORY_ID"], "workflowRef":env["GITHUB_WORKFLOW_REF"],
+              "recipeCommit":env["GITHUB_SHA"], "recipeSha256":(stage / "recipe.sha256").read_text().strip(),
+              "runId":env["GITHUB_RUN_ID"], "runAttempt":int(env["GITHUB_RUN_ATTEMPT"]),
+              "sourceSha":env["SOURCE_SHA"], "sourceTree":env["SOURCE_TREE"], "lockBlob":env["LOCK_BLOB"],
+              "lockSha256":env["LOCK_SHA256"], "node":env["EXPECTED_NODE"], "npm":env["EXPECTED_NPM"],
+              "platform":"linux/x64", "imageVersion":env.get("ImageVersion", "unreported"),
+              "buildLibc":(stage / "build-libc.txt").read_text().strip(),
+              "nodeSha256":members["runtime/node"]["sha256"],
+              "archive":{"sha256":sha(packed), "bytes":packed.stat().st_size},
+              "uncompressedFileBytes":unpacked_bytes, "parts":parts, "members":members,
+          }
+          manifest = out / "manifest.json"
+          manifest.write_text(json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+          assert manifest.stat().st_size <= 16 * 1024 * 1024
+          print("OFFLINE_RUNTIME_PACKED archives_bytes=%d unpacked_file_bytes=%d parts=%d manifest_sha256=%s node_sha256=%s" %
+                (packed.stat().st_size, unpacked_bytes, len(parts), sha(manifest), metadata["nodeSha256"]))
+          PY
+          printf 'runtime_artifact_path=%s\n' "$out" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vm2-offline-runtime-e9af0da5-${{ github.run_id }}
+          path: |
+            ${{ env.runtime_artifact_path }}/manifest.json
+            ${{ env.runtime_artifact_path }}/runtime.part-*
+          if-no-files-found: error
+          overwrite: false
+          compression-level: 0
+          retention-days: 1
