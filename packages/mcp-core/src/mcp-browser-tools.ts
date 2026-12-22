@@ -3,6 +3,7 @@ import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import * as c from "./browser-contracts.js";
+import { BROWSER_VM2_READ_TOOL, browserVm2ReadInputSchema, browserVm2ReadOutputSchema } from "./browser-only-mcp-read-contract.js";
 import * as l from "./legacy-browser-contracts.js";
 import { AppError, asAppError } from "./errors.js";
 import { deviceIdSchema, runtimeIdSchema } from "./repository-contracts.js";
@@ -21,7 +22,7 @@ import { userMessagesNotice } from "./mcp-user-messages.js";
 
 export const BROWSER_TOOL_NAMES = [
   "browser_status", "browser_connect", "browser_tabs", "browser_select_tab", "browser_dialog", "browser_viewport", "browser_open",
-  "browser_open_authorized_site",
+  "browser_open_authorized_site", BROWSER_VM2_READ_TOOL,
   "browser_navigate", "browser_snapshot", "browser_find", "browser_evaluate", "browser_click", "browser_hover", "browser_drag", "browser_scroll", "browser_fill", "browser_form_input", "browser_type",
   "browser_press", "browser_wait", "browser_extract", "browser_sequence", "browser_frame_extract",
   "browser_frame_click", "browser_frame_fill", "browser_profile_page", "browser_dom_index",
@@ -315,7 +316,7 @@ export function registerBrowserTools(
         description: definition.description,
         inputSchema: definition.name === "browser_open"
           ? browserOpenCatalogInputSchema
-          : withBrowserRuntimeSelectors(definition.input),
+          : definition.name === BROWSER_VM2_READ_TOOL ? definition.input : withBrowserRuntimeSelectors(definition.input),
         outputSchema: definition.output,
         annotations: {
           readOnlyHint: definition.readOnly,
@@ -331,7 +332,7 @@ export function registerBrowserTools(
         try {
           const explicitVm2Open = definition.name === "browser_open" && requestsBrowserOnlyOpen(input);
           const parsedInputResult = definition.input.safeParse(
-            explicitVm2Open ? input : stripBrowserRuntimeSelectors(input),
+            explicitVm2Open || definition.name === BROWSER_VM2_READ_TOOL ? input : stripBrowserRuntimeSelectors(input),
           );
           if (!parsedInputResult.success) {
             throw new AppError(
@@ -519,6 +520,7 @@ function definitions(
       () => e.openAuthorizedSite(assumeParsed(v)),
       (activeContext) => e.openAuthorizedSite(assumeParsed(v), activeContext),
     )),
+    d(BROWSER_VM2_READ_TOOL, "Reads the explicitly authorized VM2 site for the original browser-only openOperationId. Use tabs for the selected tab reference or screenshot with a new captureId for a single JPEG in chat. Requires a current owner grant. At most 16 screenshot claims per VM2 attempt, including uncertain captures. Never reuse a captureId for another capture in that attempt. No other tabs, file handle, direct navigation or fallback.", browserVm2ReadInputSchema, browserVm2ReadOutputSchema, true, () => edgeOnly(BROWSER_VM2_READ_TOOL)),
     d("browser_navigate", "Navigates an explicit MCP-owned tab and returns its updated semantic state in the same call. For an opened or shared local file, navigate to its exact current URL to reload it; use browser_open for a different file. Common Chrome internal pages support navigation only. Batch additional known steps in browser_sequence only when no intermediate observation is needed; obtain fresh refs after navigation.", c.browserNavigateInputSchema, c.browserTabResultSchema, false, (v, context) => callWithOptionalContext(
       context,
       () => e.navigate(assumeParsed(v)),

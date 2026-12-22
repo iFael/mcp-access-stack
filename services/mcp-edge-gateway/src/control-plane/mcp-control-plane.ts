@@ -1,10 +1,17 @@
 import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
+import { BROWSER_VM2_READ_TOOL, BROWSER_VM2_TAB_REF_PREFIX, browserVm2ReadOutputSchema, browserVm2TabRef,
+  readBrowserVm2Input, type BrowserVm2ReadInput } from
+  "../../../../packages/mcp-core/src/browser-only-mcp-read-contract.js";
+import { MAX_BROWSER_ONLY_JPEG_BYTES } from "../../../../packages/mcp-core/src/browser-only-frame-wire.js";
 import { EdgeAuthenticationError, type EdgeAuthenticator } from "./auth.js";
 import { attachNextStep, nextStepsOf } from "./next-step.js";
 import { uiResourceForRead, uiResourcesForManifest } from "./user-messages-card.js";
 
 const MCP_TOOL_CATALOG_META_KEY = "io.github.ifael/mcp-tool-catalog";
 const AGENT_UNAVAILABLE_ERROR_CODE = -32001;
+const BROWSER_ONLY_OPEN_NEXT_STEPS = new Map([["browser_open",
+  "Open the VM2 viewerUrl if present. Do not use managed or personal browser tools with this tab.",
+]]);
 
 type EdgeMcpResponseDiagnostic = {
   mcpErrorCode?: number;
@@ -74,6 +81,9 @@ export interface EdgeMcpControlPlaneOptions extends EdgeMcpCatalog {
   /** Trusted composition only. Absent means all explicit B opens remain OFF. */
   browserOnlyOpen?: (input: EdgeBrowserOnlyOpenInput, principal: AuthenticatedEdgePrincipal,
     request: Request) => Promise<EdgeBrowserOnlyOpenResult | null>;
+  browserOnlyRead?: (input: BrowserVm2ReadInput, principal: AuthenticatedEdgePrincipal,
+    request: Request, signal: AbortSignal, emit: BrowserOnlyMcpEmitter) => Promise<boolean>;
+  blockLegacyBrowserTab?: (tabId: string) => Promise<boolean>;
   finishToolCall?: EdgeToolCallFinisher;
   instructions?: string;
 }
@@ -83,6 +93,116 @@ export type EdgeBrowserOnlyOpenInput = Readonly<{
 }>;
 
 type EdgeBrowserOnlyOpenResult = Readonly<import("../../../../packages/mcp-core/src/browser-contracts.js").BrowserTabResult>;
+
+type EdgeBrowserOnlyReadResult =
+  | Readonly<{ operation: "tabs"; tabRefs: readonly string[] }>
+  | Readonly<{ operation: "screenshot"; tabId: string; jpeg: Uint8Array }>;
+
+// This emitter is a synchronous publication callback, invoked by the
+// dedicated lane at its final authority fence. No result crosses an await.
+type BrowserOnlyMcpEmitter = (result: EdgeBrowserOnlyReadResult, stillLive: () => boolean) => boolean;
+const dedicatedReadResponses = new WeakSet<Response>();
+
+export function isDedicatedBrowserOnlyReadResponse(response: Response): boolean {
+  return dedicatedReadResponses.has(response);
+}
+
+function markDedicatedReadResponse(response: Response): Response {
+  dedicatedReadResponses.add(response);
+  return response;
+}
+
+function collectBrowserTabRefs(value: unknown): Set<string> {
+  const refs = new Set<string>();
+  const pending: unknown[] = [value];
+  while (pending.length) {
+    const next = pending.pop();
+    if (Array.isArray(next)) {
+      for (const child of next) if (typeof child === "object" && child !== null) pending.push(child);
+    } else if (isRecord(next)) {
+      for (const [key, child] of Object.entries(next)) {
+        if (key === "tabId" || key === "tabIds" || key === "tabRef" || key === "tabRefs" ||
+            /Tab(?:Id|Ids|Ref|Refs)$/u.test(key)) {
+          for (const ref of Array.isArray(child) ? child : [child]) {
+            if (typeof ref === "string") refs.add(ref);
+          }
+        }
+        if (typeof child === "object" && child !== null) pending.push(child);
+      }
+    }
+  }
+  return refs;
+}
+
+async function blocksLegacyBrowserTarget(value: unknown, block?: EdgeMcpControlPlaneOptions["blockLegacyBrowserTab"]): Promise<boolean> {
+  const refs = collectBrowserTabRefs(value);
+  if (refs.size > 128) return true;
+  for (const ref of refs) if (ref.startsWith(BROWSER_VM2_TAB_REF_PREFIX)) return true;
+  if (!block) return false;
+  try {
+    return (await Promise.all([...refs].map(block))).some(Boolean);
+  } catch { return true; } // A cannot be selected if reserved B identity is unreadable.
+}
+
+function dedicatedReadResponse(
+  id: string | number | null,
+  input: BrowserVm2ReadInput,
+  request: Request,
+  run: (signal: AbortSignal, emit: BrowserOnlyMcpEmitter) => Promise<boolean>,
+): Response {
+  const closed = new AbortController();
+  const signal = AbortSignal.any([request.signal, closed.signal]);
+  const encoder = new TextEncoder();
+  const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    async pull(controller) {
+      let emitted = false;
+      try {
+        if (!signal.aborted) await run(signal, (read, stillLive) => {
+          if (emitted || signal.aborted || read.operation !== input.operation) return false;
+          const result = vm2ReadResult(read);
+          if (!result) return false;
+          const bytes = encoder.encode(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          // Includes expiry after synchronous encoding and cancellation.
+          // Never enqueue sensitive data in a later microtask.
+          if (signal.aborted || !stillLive()) return false;
+          controller.enqueue(bytes);
+          emitted = true;
+          return true;
+        });
+      } catch { /* Unavailable; never include provider exceptions or bytes. */ }
+      finally {
+        if (!closed.signal.aborted) {
+          if (!emitted && !request.signal.aborted) controller.enqueue(encoder.encode(JSON.stringify({
+            jsonrpc: "2.0", id, error: { code: -32001, message: "Dedicated browser read unavailable",
+              data: { code: "BROWSER_ONLY_OPERATION_UNAVAILABLE" } },
+          })));
+          controller.close();
+        }
+      }
+    },
+    cancel() { closed.abort(); },
+  }, { highWaterMark: 0 });
+  return markDedicatedReadResponse(new Response(body, {
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+  }));
+}
+
+function vm2ReadResult(result: EdgeBrowserOnlyReadResult) {
+  if (result.operation === "tabs") {
+    const checked = browserVm2ReadOutputSchema.safeParse(result);
+    return checked.success ? { structuredContent: checked.data,
+      content: [{ type: "text", text: JSON.stringify(checked.data) }] } : null;
+  }
+  const { jpeg } = result;
+  if (!(jpeg instanceof Uint8Array) || jpeg.byteLength < 4 || jpeg.byteLength > MAX_BROWSER_ONLY_JPEG_BYTES ||
+      jpeg[0] !== 255 || jpeg[1] !== 216 || jpeg.at(-2) !== 255 || jpeg.at(-1) !== 217) return null;
+  const checked = browserVm2ReadOutputSchema.safeParse({ operation: "screenshot", tabId: result.tabId,
+    mimeType: "image/jpeg", sizeBytes: jpeg.byteLength });
+  if (!checked.success) return null;
+  let binary = "";
+  for (let i = 0; i < jpeg.byteLength; i += 8192) binary += String.fromCharCode(...jpeg.subarray(i, i + 8192));
+  return { structuredContent: checked.data, content: [{ type: "image", mimeType: "image/jpeg", data: btoa(binary) }] };
+}
 
 function readBrowserOnlyOpen(value: Record<string, unknown>): EdgeBrowserOnlyOpenInput | null {
   const { siteId, operationId, browserMode } = value;
@@ -171,6 +291,30 @@ export function createMcpControlPlane(options: EdgeMcpControlPlaneOptions): Edge
         });
       }
 
+      // This tool name is reserved for B. Do not invoke generic finishers or
+      // relay even if the active catalog, scope or adapter does not permit it.
+      if (parsed.method === "tools/call" && isRecord(parsed.params) && parsed.params.name === BROWSER_VM2_READ_TOOL) {
+        const input = readBrowserVm2Input(parsed.params.arguments);
+        const read = options.browserOnlyRead;
+        if (toolNames.has(BROWSER_VM2_READ_TOOL) && input && read &&
+            principal.ownerScope === "owner" && principal.userId && !request.signal.aborted) {
+          return dedicatedReadResponse(parsed.id, input, request, (signal, emit) => read(input, principal, request, signal, emit));
+        }
+        return markDedicatedReadResponse(jsonRpcError(parsed.id, -32001, "Dedicated browser read unavailable", {
+          code: "BROWSER_ONLY_OPERATION_UNAVAILABLE",
+        }));
+      }
+
+      // A VM2 reference is never a usable tab identifier in an A tool, even
+      // when a client omits browserMode or claims another mode explicitly.
+      if (parsed.method === "tools/call" && isRecord(parsed.params) && typeof parsed.params.name === "string" &&
+          parsed.params.name.startsWith("browser_") &&
+          await blocksLegacyBrowserTarget(parsed.params.arguments, options.blockLegacyBrowserTab)) {
+        return markDedicatedReadResponse(jsonRpcError(parsed.id, -32001, "Dedicated browser reference unavailable here", {
+          code: "BROWSER_ONLY_OPERATION_UNAVAILABLE",
+        }));
+      }
+
       if (parsed.method === "tools/call" && isRecord(parsed.params) &&
           typeof parsed.params.name === "string" && !toolNames.has(parsed.params.name)) {
         const response = jsonRpcError(parsed.id, -32602,
@@ -182,25 +326,33 @@ export function createMcpControlPlane(options: EdgeMcpControlPlaneOptions): Edge
         return response;
       }
 
-      const finish = async (response: Response): Promise<Response> => {
+      const finish = async (response: Response, steps: ReadonlyMap<string, string> = nextSteps): Promise<Response> => {
         if (parsed.method !== "tools/call") return response;
-        const next = await attachNextStep(parsed.raw, response, nextSteps);
+        const next = await attachNextStep(parsed.raw, response, steps);
         return options.finishToolCall ? options.finishToolCall(parsed.raw, principal, next, request) : next;
       };
 
-      // Explicit B requests can never fall through to the managed opener.
+      // Explicit B requests never fall through to the primary or Companion lane.
       if (parsed.method === "tools/call" && isRecord(parsed.params) &&
-          (parsed.params.name === "browser_open" || parsed.params.name === "browser_open_authorized_site") &&
+          typeof parsed.params.name === "string" && parsed.params.name.startsWith("browser_") &&
           isRecord(parsed.params.arguments) &&
           parsed.params.arguments.browserMode === "browser-only") {
+        if (parsed.params.name !== "browser_open" && parsed.params.name !== "browser_open_authorized_site") {
+          return finish(jsonRpcError(parsed.id, -32001, "Dedicated browser operation unavailable", {
+            code: "BROWSER_ONLY_OPERATION_UNAVAILABLE",
+          }));
+        }
         if (parsed.params.name === "browser_open" && options.browserOnlyOpen && principal.ownerScope === "owner" &&
             principal.userId && !request.signal.aborted) {
           const input = readBrowserOnlyOpen(parsed.params.arguments);
           if (input) {
             const opened = await options.browserOnlyOpen(input, principal, request).catch(() => null);
-            if (opened && !request.signal.aborted) return finish(jsonRpcResult(parsed.id, {
-              content: [{ type: "text", text: JSON.stringify(opened) }], structuredContent: opened,
-            }));
+            if (opened && !request.signal.aborted) {
+              const publicOpened = { ...opened, tab: { ...opened.tab, tabId: browserVm2TabRef(input.operationId) } };
+              return finish(jsonRpcResult(parsed.id, {
+                content: [{ type: "text", text: JSON.stringify(publicOpened) }], structuredContent: publicOpened,
+              }), BROWSER_ONLY_OPEN_NEXT_STEPS);
+            }
           }
         }
         return finish(jsonRpcError(parsed.id, -32001, "Dedicated browser site opening unavailable", {
