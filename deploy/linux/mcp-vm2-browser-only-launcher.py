@@ -137,13 +137,16 @@ def start_gateway(release, shared):
     # FD 3 must be obtained from our fixed file. Never consume an inherited
     # FD or replace an unexplained one (service is not socket activated).
     need(shared == FD and not os.get_inheritable(shared))
-    # Pass only the exact systemd-provided directory, never inherited node
-    # options or credential data. The Gateway still verifies the cgroup,
-    # directory ancestry, and read-only mount before opening fixed names.
+    # The Gateway verifies the cgroup and read-only credential mount again.
+    # Only the protected deployment may opt in to desktop input; the OFF
+    # proof never inherits this setting or any other service environment.
     need(os.environ.get("CREDENTIALS_DIRECTORY") == CREDENTIALS_DIRECTORY)
+    env = {**SAFE, "CREDENTIALS_DIRECTORY": CREDENTIALS_DIRECTORY}
+    if os.environ.get("MCP_VM2_DESKTOP_INPUT_ENABLED") == "true":
+        env["MCP_VM2_DESKTOP_INPUT_ENABLED"] = "true"
     return subprocess.Popen(
         [str(NODE), str(release / ENTRY), "--run-protected-installed"],
-        cwd="/", env={**SAFE, "CREDENTIALS_DIRECTORY": CREDENTIALS_DIRECTORY}, pass_fds=(FD,), stdin=subprocess.DEVNULL,
+        cwd="/", env=env, pass_fds=(FD,), stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 

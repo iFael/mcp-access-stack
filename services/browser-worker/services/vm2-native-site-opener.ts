@@ -62,25 +62,34 @@ export async function prepareBrowserOnlyLocalSite(
         const abort = AbortSignal.any([scope, signal]);
         let owned: Page | undefined;
         let remoteId: string | undefined;
-        let releaseRules: (() => Promise<void>) | undefined;
+        let releaseRules: ((requireReadback?: true) => Promise<void>) | undefined;
         let disableNetwork: (() => void) | undefined;
         let stopOnMembership: (() => void) | undefined;
         let cleanup: Promise<void> | undefined;
         let promoted = false;
         const stillLive = () => !abort.aborted && qualification.isCurrent() &&
           Date.now() < leaseExpiresAtMs && (promoted || stillAuthorized());
-        const retire = () => cleanup ??= (async () => {
+        const retire = (proof?: true) => cleanup ??= (async () => {
           abort.removeEventListener("abort", retireOnAbort);
           stopOnMembership?.();
           disableNetwork?.();
           if (remoteId) pages.delete(remoteId);
           const candidate = owned;
-          const cleanupResults = await Promise.allSettled([
-            releaseRules?.(),
-            candidate && !candidate.isClosed() ? candidate.close({ runBeforeUnload: false }) : undefined,
-          ]);
-          if (cleanupResults.some(result => result.status === "rejected") ||
-              candidate && !candidate.isClosed()) {
+          const closePage = () => candidate && !candidate.isClosed() ? candidate.close({ runBeforeUnload: false }) : undefined;
+          if (proof) {
+            // Last-tab removal retires the native group and observer. Prove
+            // its exact DNR cleanup first, before Page.close can remove it.
+            try {
+              if (!candidate || candidate.isClosed() || !releaseRules || scope.aborted) throw new Error("Native page unavailable");
+              await releaseRules(true);
+              if (candidate.isClosed() || scope.aborted) throw new Error("Native page changed during retirement");
+              await closePage();
+              if (!candidate.isClosed()) throw new Error("Native page close not observed");
+              return;
+            } catch (error) { stop(); throw error; }
+          }
+          const cleanupResults = await Promise.allSettled([releaseRules?.(), closePage()]);
+          if (cleanupResults.some(result => result.status === "rejected") || candidate && !candidate.isClosed()) {
             stop();
             throw new Error("Could not verify dedicated native Page retirement");
           }
@@ -129,7 +138,11 @@ export async function prepareBrowserOnlyLocalSite(
           remoteId = remoteTabIdFor("direct", remote);
           pages.set(remoteId, { page, origin: policy.allowedOrigins[0], isCurrent: localNow });
           promoted = true;
-          return { remote, close: retire };
+          return { remote, close: () => retire(), confirmRetirement: async () => {
+            if (cleanup || !promoted || !owned || owned.isClosed() || scope.aborted) return false;
+            await retire(true);
+            return true;
+          } };
         } catch { return null; }
         finally {
           try { if (!promoted) await retire(); }

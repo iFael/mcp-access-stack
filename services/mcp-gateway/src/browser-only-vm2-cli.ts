@@ -49,6 +49,7 @@ type SupervisedComposition = Readonly<{
   enrollment: Enrollment;
   lifetime: AbortSignal;
   prepareOwnedWorker(ownerUserId: string, signal: AbortSignal): Promise<PreparedWorker | null>;
+  verifyClosedSlot?(ownerUserId: string, signal: AbortSignal): Promise<boolean>;
   isCurrentScope(scope: BrowserOnlyInheritedPeerContext["binding"]): boolean;
   site: BrowserOnlyInheritedPeerContext["site"];
   passiveTabs?: Composition["passiveTabs"];
@@ -311,9 +312,15 @@ export async function runBrowserOnlyVm2Service(input?: Composition | SupervisedC
     // Do not await worker startup inside the authenticated early inbox budget.
     worker = prepared.bind(receipt, attachedLifetime);
     if (!worker || !scopeCurrent() || attachedLifetime.aborted || worker.signal.aborted) return "blocked";
-    const peerLifetime = AbortSignal.any([attachedLifetime, worker.signal]);
-    void worker.closed.then(retire, retire);
-    const current = () => !peerLifetime.aborted && scopeCurrent() && Date.now() < receipt.leaseCeilingAtMs;
+    const local = worker;
+    const peerLifetime = attachedLifetime;
+    let closeOnly = false;
+    const ended = () => { if (!closeOnly) retire(); };
+    local.signal.addEventListener("abort", ended, { once: true });
+    void local.closed.then(ended, retire);
+    if (local.signal.aborted) ended();
+    const current = () => !closeOnly && !peerLifetime.aborted && !local.signal.aborted &&
+      scopeCurrent() && Date.now() < receipt.leaseCeilingAtMs;
     const scopedSite: BrowserOnlyInheritedPeerContext["site"] = {
       authorizeOpen(command) {
         return current() && command.ownerUserId === receipt.ownerUserId && command.registrationId === receipt.registrationId &&
@@ -336,6 +343,23 @@ export async function runBrowserOnlyVm2Service(input?: Composition | SupervisedC
     };
     const peer = serveBrowserOnlyInheritedPeer(socket, {
       binding: scope, lifetime: peerLifetime, worker, site: scopedSite,
+      ...(installed && input.verifyClosedSlot && local.retirePage ? {
+        close: {
+          begin() {
+            if (!current()) return false;
+            closeOnly = true;
+            return true;
+          },
+          page: (command, signal) => local.retirePage!(command, signal),
+          async reaped(signal) {
+            if (signal.aborted) return false;
+            await local.close();
+            return !signal.aborted;
+          },
+          off: signal => input.verifyClosedSlot!(receipt.ownerUserId, signal),
+          failed: retire,
+        },
+      } : {}),
       ...(passiveTabs ? { authorizeTabs: opened => current() && passiveTabs.authorizeTabs(opened) === true && current() } : {}),
     }, connected.drainEarly);
     if (!peer) return "blocked";
@@ -464,6 +488,11 @@ function protectedInstalledComposition(
       const local = selected?.localScope;
       return current() && !!local && local.ownerScope === scope.ownerUserId && local.sessionId === scope.sessionId &&
         local.taskId === scope.taskId;
+    },
+    async verifyClosedSlot(ownerUserId: string, signal: AbortSignal) {
+      return !signal.aborted && ownerUserId === enrollment.binding.ownerUserId && await currentMaintenance() &&
+        await checkBrowserOnlyVm2InstalledSlotOff({ releaseRoot, ownerScope: ownerUserId, lifetime: signal }) &&
+        await currentMaintenance() && !signal.aborted;
     },
     async prepareOwnedWorker(ownerUserId: string, signal: AbortSignal) {
       if (selected || signal.aborted || ownerUserId !== enrollment.binding.ownerUserId || !await currentMaintenance()) return null;

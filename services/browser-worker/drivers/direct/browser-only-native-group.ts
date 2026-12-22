@@ -165,7 +165,7 @@ export type LocalNativeGroup = Readonly<{
   bind(page: Page): Promise<Readonly<{ tabId: number; windowId: number; groupId: number }> | null>;
   networkCurrent?(page: Page): boolean;
   authorizeNetwork?(page: Page, policy: AuthorizedSitePolicy, isCurrent: () => boolean):
-    Promise<(() => Promise<void>) | null>;
+    Promise<((requireReadback?: true) => Promise<void>) | null>;
 }>;
 
 function nativeRuleReadbackMatches(
@@ -358,14 +358,19 @@ export async function observeBrowserOnlyNativeGroup(
           }
           networkOwner = page;
           let release: Promise<void> | undefined;
-          return () => release ??= (async () => {
-            // Existing network connections are fenced by the opener before
-            // releasing rules. Never issue a second lease while retiring one.
-            nativeBusy = true;
-            try { if (live()) await writeNativeRules([]); }
-            catch (error) { stop(); throw error; }
-            finally { networkOwner = undefined; nativeBusy = false; }
-          })();
+          return (requireReadback?: true) => {
+            if (requireReadback && release) return Promise.reject(new Error("Native rule retirement already attempted"));
+            return release ??= (async () => {
+              // Existing network connections are fenced by the opener first.
+              // An early group loss must not satisfy an explicit close ACK.
+              nativeBusy = true;
+              try {
+                if (live()) await writeNativeRules([]);
+                else if (requireReadback) throw new Error("Native rule retirement readback unavailable");
+              } catch (error) { stop(); throw error; }
+              finally { networkOwner = undefined; nativeBusy = false; }
+            })();
+          };
         } catch { stop(); return null; }
         finally { nativeBusy = false; }
       },

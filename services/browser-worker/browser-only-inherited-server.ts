@@ -3,7 +3,7 @@ import { dispatchBrowserOnlyDesktopPageInput } from "./services/browser-only-des
 import { bindBrowserOnlyDesktopIpc, matchBrowserOnlyDesktopBinding, type BrowserOnlyDesktopWireRequest,
   bindBrowserOnlySiteOpenReceiver, createBrowserOnlyAuthorityReceiver, createBrowserOnlyOpenedSiteReader,
   createBrowserOnlyPassiveTabsReceiver, createBrowserOnlyPhaseReceiver, projectBrowserOnlyPassiveTabsBinding,
-  type BrowserOnlyOpenCommand, type BrowserOnlyOpenedSitePorts } from "@vs-code-gpt/shared";
+  bindBrowserOnlyPageRetirement, type BrowserOnlyOpenCommand, type BrowserOnlyOpenedSitePorts } from "@vs-code-gpt/shared";
 import { loadBrowserWorkerConfig, type BrowserWorkerConfig } from "./config/browser-worker-config.js";
 import { B_FRAME_HTTP_TYPE, BrowserWorkerApplication } from "./controllers/browser-worker-application.js";
 import { DirectPlaywrightDriver } from "./drivers/direct/direct-playwright-driver.js";
@@ -33,17 +33,20 @@ type BrowserOnlyLocalSite = NonNullable<Awaited<ReturnType<BrowserOnlyOpenedSite
 export function createBrowserOnlyInheritedWorkerData(
   config: BrowserWorkerConfig, bound: BrowserRuntime, browserOnlyPassiveTabs: BrowserOnlyPassiveTabBinding,
   lifetime: AbortSignal, local?: BrowserOnlyLocalSite | null, telemetry?: BrowserOperationTelemetry,
+  nativeRetirement?: Readonly<{ begin(): void; finish(): void }>,
 ) {
   let stopSite: (() => void) | undefined;
   let stopTabs: (() => void) | null = null;
   let stopPhase: (() => void) | null = null;
   let stopDesktop: (() => void) | null = null;
+  let stopRetirement: (() => void) | undefined;
   // No caller-visible configuration activates site authority. An ordinary
   // installed child can be ready for IPC while all frame offers fail closed.
   let opened: Readonly<{
     admission: NonNullable<ReturnType<BrowserOnlyOpenedSitePorts["resolveAuthorizedOpen"]>>;
     receipt: NonNullable<ReturnType<BrowserOnlyOpenedSitePorts["readOpenedSite"]>>;
     command: BrowserOnlyOpenCommand;
+    confirmRetirement?(): Promise<boolean>;
   }> | undefined;
   const selected = createBrowserOnlyOpenedSiteReader(browserOnlyPassiveTabs, lifetime, local ? {
     readOpenedSite: () => opened?.receipt ?? null,
@@ -65,10 +68,25 @@ export function createBrowserOnlyInheritedWorkerData(
       opened = Object.freeze({ command,
         admission: Object.freeze({ ...issued, expiresAtMs: command.leaseExpiresAtMs, ended: live }),
         receipt: Object.freeze({ ...issued, tabId: selection.tabId, selectionRevision: selection.selectionRevision, ended: selection.ended }),
+        ...(openedTab.confirmRetirement ? { confirmRetirement: openedTab.confirmRetirement } : {}),
       });
       if (!selected()) return null;
       return { tabId: openedTab.result.tab.tabId, selectionRevision: selection.selectionRevision, tab: openedTab.result.tab };
     });
+    if (nativeRetirement) stopRetirement = bindBrowserOnlyPageRetirement(process, lifetime, candidate => {
+      const current = opened;
+      if (!current?.confirmRetirement || !current.command.originSha256 || !pinned(current.command) ||
+          current.admission.ended.aborted || current.receipt.ended.aborted || !selected()) return null;
+      const { expiresAtMs: _openDeadline, originSha256, ...binding } = current.command;
+      const { tabId, selectionRevision } = current.receipt;
+      if (!matchBrowserOnlyDesktopBinding(candidate.binding, { ...binding, originSha256, tabId, selectionRevision })) return null;
+      nativeRetirement.begin();
+      opened = undefined;
+      stopDesktop?.();
+      stopPhase?.();
+      stopTabs?.();
+      return current.confirmRetirement;
+    }, nativeRetirement.finish);
     if (local.viewProfileId) stopPhase = createBrowserOnlyPhaseReceiver(process,
       AbortSignal.any([lifetime, local.group.ended]), local.viewProfileId, requested => {
         const current = opened;
@@ -124,7 +142,7 @@ export function createBrowserOnlyInheritedWorkerData(
       });
   }
   const authority = createBrowserOnlyAuthorityReceiver(process, selected);
-  if (!authority) { stopDesktop?.(); stopPhase?.(); stopTabs?.(); stopSite?.(); throw new Error("Dedicated Linux Worker authority is unavailable"); }
+  if (!authority) { stopRetirement?.(); stopDesktop?.(); stopPhase?.(); stopTabs?.(); stopSite?.(); throw new Error("Dedicated Linux Worker authority is unavailable"); }
   const application = new BrowserWorkerApplication(config, bound, telemetry, undefined, undefined, authority.current);
   const listener = createBrowserWorkerHttpServer({
     async handle(request, response) {
@@ -139,7 +157,7 @@ export function createBrowserOnlyInheritedWorkerData(
     },
   });
 
-  return Object.freeze({ listener, close() { stopDesktop?.(); stopPhase?.(); stopTabs?.(); stopSite?.(); authority.close(); } });
+  return Object.freeze({ listener, close() { stopRetirement?.(); stopDesktop?.(); stopPhase?.(); stopTabs?.(); stopSite?.(); authority.close(); } });
 }
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -229,6 +247,8 @@ export async function startBrowserOnlyInheritedWorker(
   const onStop = () => {
     void stop().finally(() => { if (supervised && process.connected === true) process.disconnect?.(); });
   };
+  let retiringExactPage = false;
+  const onNativeEnd = () => { if (!retiringExactPage) onStop(); };
   process.once("disconnect", onStop);
   process.once("SIGINT", onStop);
   process.once("SIGTERM", onStop);
@@ -257,8 +277,8 @@ export async function startBrowserOnlyInheritedWorker(
       if (!installed || !qualification || qualification.ownerScope !== owner || !qualification.isCurrent() ||
           installed.group.ended.aborted || lifetime.signal.aborted) throw new Error("Installed Chromium or native group unavailable");
       const qualified = qualification;
-      installed.group.ended.addEventListener("abort", onStop, { once: true });
-      qualified.ended.addEventListener("abort", onStop, { once: true });
+      installed.group.ended.addEventListener("abort", onNativeEnd, { once: true });
+      qualified.ended.addEventListener("abort", onNativeEnd, { once: true });
       local = Object.freeze({ ...installed, isCurrent: () => !lifetime.signal.aborted &&
         !installed.group.ended.aborted && qualified.isCurrent() });
     } else if (composition && browserOnlyPassiveTabs) {
@@ -277,7 +297,11 @@ export async function startBrowserOnlyInheritedWorker(
     if (!browserOnlyPassiveTabs || lifetime.signal.aborted || process.connected !== true) {
       throw new Error("Dedicated Linux Worker authority ended during startup");
     }
-    data = createBrowserOnlyInheritedWorkerData(config, bound, browserOnlyPassiveTabs, lifetime.signal, local, telemetry);
+    data = createBrowserOnlyInheritedWorkerData(config, bound, browserOnlyPassiveTabs, lifetime.signal, local, telemetry,
+      supervised ? {
+        begin: () => { retiringExactPage = true; },
+        finish: () => { retiringExactPage = false; onStop(); },
+      } : undefined);
     const { listener } = data;
     server = listener;
     await new Promise<void>((resolve, reject) => {
