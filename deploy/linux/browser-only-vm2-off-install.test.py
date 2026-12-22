@@ -1,4 +1,5 @@
 """Filesystem-only OFF installation tests. No signature, UID or Snap proof is simulated."""
+from contextlib import contextmanager
 import fcntl
 import gzip
 import hashlib
@@ -494,5 +495,289 @@ class BoundaryTests(unittest.TestCase):
         self.assertFalse((self.root / "current").is_symlink())
 
 
-if __name__ == "__main__":
+
+    def once_install_fixture(self):
+        self.policy["enabled"] = False
+        candidate = self.root / "quarantine" / "candidate-fixture"
+        candidate.mkdir(mode=0o700)
+        manifest, bundle = b"fixture manifest", b"fixture bundle"
+        archive = self.location.read_bytes()
+        source = {"schemaVersion": 1, "machineId": self.machine, "uid": self.fixture_uid,
+                  "gid": self.fixture_gid, "slotId": "auxiliary", "ownerScope": "fixture",
+                  "repositoryId": "1379020190", "sourceCommit": self.source,
+                  "archiveLength": len(archive), "archiveSha256": hash_bytes(archive),
+                  "manifestSha256": hash_bytes(manifest), "bundleSha256": hash_bytes(bundle),
+                  "runId": "50977912261", "runAttempt": 1, "artifactId": "17514103173",
+                  "candidate": candidate.name, "expectedCurrent": None,
+                  "issuedAt": 100, "expiresAt": 200}
+        journal = self.root / "off-install-journal"
+        journal.mkdir(mode=0o700)
+        active = self.root / "grant.json"
+        active.touch()
+
+        def read_policy(path):
+            if path == installer.ARTIFACT_POLICY:
+                return {"sourceCommit": self.source, "repositoryId": "1379020190"}
+            return self.read_policy(path)
+
+        def ingest(location, copied, name):
+            self.assertEqual(location, str(candidate))
+            (copied / name).write_bytes(archive)
+            (copied / installer.MANIFEST).write_bytes(manifest)
+            (copied / installer.BUNDLE).write_bytes(bundle)
+
+        def trusted_path(path, file=False):
+            if path == candidate:
+                meta = path.stat()
+                return SimpleNamespace(st_gid=0, st_mode=meta.st_mode, st_dev=meta.st_dev)
+            return self.protect_path(path, file=file)
+
+        # Root metadata and GitHub verification are simulated. The maintenance flock,
+        # consumption filesystem, canonical extraction and current pointer are real.
+        for name, value in [("ONCE_GRANT", active), ("read_once_file", lambda _: source.copy()),
+                            ("once_journal", lambda: journal), ("read_policy", read_policy),
+                            ("quarantine_input", ingest), ("protect_path", trusted_path),
+                            ("time", SimpleNamespace(time=lambda: 101, monotonic=installer.time.monotonic))]:
+            change = mock.patch.object(installer, name, value)
+            change.start()
+            self.addCleanup(change.stop)
+        return source, active, journal
+
+    def test_full_once_holds_same_lock_and_claims_before_current(self):
+        grant, active, journal = self.once_install_fixture()
+        def qualify():
+            with self.lock.open("rb") as fd:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.assertTrue((journal / installer.once_key(grant) / "claim.json").is_file())
+            self.assertFalse((self.root / "current").is_symlink())
+        self.qualify = qualify
+        version = installer.install(once=True, expected_once=(installer.once_key(grant), installer.grant_digest(grant)))
+        self.assertEqual(os.readlink(self.root / "current"), "releases/" + version)
+        self.assertTrue((journal / installer.once_key(grant) / "settled.json").is_file())
+        self.assertFalse(active.exists())
+        self.assertFalse(self.policy["enabled"])
+
+    def test_full_once_refuses_a_different_active_grant_before_ingest_or_claim(self):
+        grant, active, journal = self.once_install_fixture()
+        expected = (installer.once_key(grant), installer.grant_digest(grant))
+        with mock.patch.object(installer, "quarantine_input") as ingest:
+            with self.assertRaisesRegex(installer.Refused, "VM2_OFF_ONCE_EXPECTED_GRANT_REQUIRED"):
+                installer.install(once=True)
+            for replacement in ({**grant, "archiveSha256": "0" * 64},
+                                {**grant, "artifactId": "17514103174"}):
+                with self.subTest(replacement=replacement), mock.patch.object(
+                        installer, "read_once_file", return_value=replacement):
+                    self.reads = 0  # Start a simulated invocation without altering the host fixture.
+                    with self.assertRaisesRegex(installer.Refused, "VM2_OFF_ONCE_ACTIVE_GRANT_CHANGED"):
+                        installer.install(once=True, expected_once=expected)
+            ingest.assert_not_called()
+        self.assertTrue(active.exists())
+        self.assertEqual(list(journal.iterdir()), [])
+        self.assertFalse((self.root / "current").is_symlink())
+        self.assertFalse(self.policy["enabled"])
+
+    def test_full_once_failed_preflight_is_not_replayed(self):
+        grant, _, journal = self.once_install_fixture()
+        self.qualify = mock.Mock(side_effect=subprocess.SubprocessError("fixture failure"))
+        with self.assertRaisesRegex(installer.Refused, "VM2_OFF_PREFLIGHT"):
+            installer.install(once=True, expected_once=(installer.once_key(grant), installer.grant_digest(grant)))
+        self.assertTrue((journal / installer.once_key(grant) / "claim.json").is_file())
+        self.assertFalse((self.root / "current").is_symlink())
+        self.assertFalse((journal / installer.once_key(grant) / "settled.json").exists())
+        self.reads = 0  # Start a new simulated process; keep the durable fixture state.
+        with self.assertRaisesRegex(installer.Refused, "VM2_OFF_ONCE_ALREADY_RESERVED"):
+            installer.install(once=True, expected_once=(installer.once_key(grant), installer.grant_digest(grant)))
+        self.qualify.assert_called_once_with()
+
+class OnceGrantTests(unittest.TestCase):
+    def grant(self):
+        return {"schemaVersion": 1, "machineId": "b" * 32, "uid": 993, "gid": 985,
+                "slotId": "auxiliary", "ownerScope": "usr-test", "repositoryId": "1379020190",
+                "sourceCommit": SOURCE, "archiveLength": 100, "archiveSha256": "a" * 64,
+                "manifestSha256": "b" * 64, "bundleSha256": "c" * 64, "runId": "50977912261",
+                "runAttempt": 1, "artifactId": "17514103173", "candidate": "candidate-fixture",
+                "expectedCurrent": None, "issuedAt": 100, "expiresAt": 200}
+
+    def snapshot(self, grant):
+        return {key: grant[key] for key in ("machineId", "uid", "gid", "slotId",
+                                             "ownerScope", "repositoryId", "sourceCommit")}
+
+    def test_once_grant_is_strict_about_host_expiry_and_directory(self):
+        source = self.grant()
+        expected = self.snapshot(source)
+        self.assertEqual(installer.check_once_grant(source, expected, 100), source)
+        for altered, now in [({"machineId": "e" * 32}, 101), ({"candidate": "../other"}, 101),
+                             ({"artifactId": 17514103173}, 101), ({}, 200),
+                             ({"expectedCurrent": "releases/unknown"}, 101)]:
+            with self.subTest(altered=altered, now=now), self.assertRaises(installer.Refused):
+                installer.check_once_grant({**source, **altered}, expected, now)
+
+    def test_one_claim_prevents_replay_after_ambiguous_failure(self):
+        grant = self.grant()
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp)
+            key = installer.once_key(grant)
+            entry = installer.reserve_once(journal, grant, "claimed")
+            self.assertEqual(entry, journal / key)
+            self.assertEqual(json.loads((entry / "claim.json").read_bytes())["state"], "claimed")
+            reissued = {**grant, "runId": "60000000061", "artifactId": "17514103174", "expiresAt": 300}
+            self.assertEqual(installer.once_key(reissued), key)
+            with self.assertRaisesRegex(installer.Refused, "VM2_OFF_ONCE_ALREADY_RESERVED"):
+                installer.reserve_once(journal, reissued, "claimed")
+
+    def test_revocation_and_incomplete_reservation_cannot_be_reopened(self):
+        grant = self.grant()
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp)
+            entry = installer.reserve_once(journal, grant, "revoked")
+            with self.assertRaises(installer.Refused):
+                installer.reserve_once(journal, grant, "claimed")
+            (entry / "claim.json").unlink()  # Model crash before claim write.
+            with self.assertRaises(installer.Refused):
+                installer.reserve_once(journal, grant, "claimed")
+
+    def test_once_binds_attested_hashes_and_current_before_release(self):
+        grant = self.grant()
+        proof = {"archiveLength": grant["archiveLength"], "archiveSha256": grant["archiveSha256"]}
+        actual = {"manifestSha256": grant["manifestSha256"], "bundleSha256": grant["bundleSha256"]}
+        installer.check_once_release(grant, proof, actual, None)
+        for p, a, cur in [({**proof, "archiveSha256": "0"*64}, actual, None),
+                          (proof, {**actual, "bundleSha256": "0"*64}, None),
+                          (proof, actual, "releases/release-" + SOURCE + "-" + "0"*64)]:
+            with self.subTest(current=cur), self.assertRaises(installer.Refused):
+                installer.check_once_release(grant, p, a, cur)
+
+
+    @contextmanager
+    def administrative_fixture(self, root):
+        grant = self.grant()
+        pending, active, journal = root / "pending.json", root / "active.json", root / "journal"
+        journal.mkdir(mode=0o700)
+        lock = root / "maintenance.lock"
+        lock.touch(mode=0o440)
+        lock.chmod(0o440)
+        account = SimpleNamespace(pw_gid=os.getegid())
+        expected = self.snapshot(grant)
+        host = {k: expected[k] for k in ("machineId", "uid", "gid")}
+        slot = {k: expected[k] for k in ("slotId", "ownerScope")}
+        artifact = {k: expected[k] for k in ("repositoryId", "sourceCommit")}
+        now = [110]
+        current = [None]
+
+        def local_path(path, file=False):
+            actual = path.lstat()
+            return SimpleNamespace(st_gid=0, st_mode=actual.st_mode, st_dev=actual.st_dev)
+
+        def local_read(path):
+            return installer.parse_json(path.read_bytes())
+
+        with mock.patch.multiple(installer, ROOT=root, ONCE_PENDING=pending, ONCE_GRANT=active,
+                                 ONCE_JOURNAL=journal, MAINTENANCE_UID=os.geteuid(),
+                                 host_context=lambda _: (host, slot, artifact, account),
+                                 prove_unit_inactive=lambda: None, protect_path=local_path,
+                                 read_policy=local_read, read_current=lambda _: current[0]), \
+                mock.patch.object(installer.time, "time", side_effect=lambda: now[0]):
+            yield grant, pending, active, journal, now, current
+
+    def test_admin_publish_and_revoke_ack_reconciliation(self):
+        with tempfile.TemporaryDirectory() as tmp, self.administrative_fixture(Path(tmp)) as f:
+            grant, pending, active, journal, _, _ = f
+            key, exact = installer.once_key(grant), installer.grant_digest(grant)
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "not_reserved"})
+            installer.once_record(pending, grant)
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "pending_unpublished"})
+            self.assertEqual(installer.inspect_once(key, "d" * 64), {"state": "reconciliation_required"})
+            self.assertEqual(installer.once_admin("publish", key, exact), "published_unclaimed")
+            inode = active.stat().st_ino
+            # Lost ACK: already published exact lease is neither a new mutation nor absent.
+            self.assertEqual(installer.once_admin("publish", key, exact), "published_unclaimed")
+            self.assertEqual(active.stat().st_ino, inode)
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "published_unclaimed"})
+            self.assertFalse((journal / key).exists())
+            self.assertEqual(installer.once_admin("revoke", key, exact), "revoked")
+            self.assertEqual(installer.once_admin("revoke", key, exact), "revoked")
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "revoked"})
+            self.assertFalse(active.exists())
+            reissue = {**grant, "expiresAt": 230}
+            installer.once_record(pending, reissue)
+            with self.assertRaises(installer.Refused):
+                installer.once_admin("publish", key, installer.grant_digest(reissue))
+            self.assertTrue(pending.is_file())
+
+    def test_inspect_expiry_and_partial_claim_are_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp, self.administrative_fixture(Path(tmp)) as f:
+            grant, pending, active, journal, now, _ = f
+            key, exact = installer.once_key(grant), installer.grant_digest(grant)
+            installer.once_record(pending, grant)
+            now[0] = grant["expiresAt"]
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "pending_expired"})
+            with self.assertRaisesRegex(installer.Refused, "VM2_OFF_ONCE_GRANT_EXPIRED"):
+                installer.once_admin("publish", key, exact)
+            self.assertFalse(active.exists())
+            (journal / key).mkdir(mode=0o700)
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "reconciliation_required"})
+            (journal / key / "claim.json").write_text("{")
+            (journal / key / "claim.json").chmod(0o400)
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "reconciliation_required"})
+
+    def test_readback_distinguishes_claimed_unsettled_and_historical(self):
+        with tempfile.TemporaryDirectory() as tmp, self.administrative_fixture(Path(tmp)) as f:
+            grant, _, _, journal, _, current = f
+            key, exact = installer.once_key(grant), installer.grant_digest(grant)
+            entry = installer.reserve_once(journal, grant, "claimed")
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "claimed"})
+            current[0] = "releases/release-" + grant["sourceCommit"] + "-" + grant["archiveSha256"]
+            release = Path(tmp) / current[0]
+            release.mkdir(parents=True)
+            record = {"schemaVersion": 1, "sourceCommit": grant["sourceCommit"],
+                      "archiveLength": grant["archiveLength"], "archiveSha256": grant["archiveSha256"]}
+            installer.once_record(release / installer.RECORD, record)
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "current_matches_claim"})
+            installer.once_record(entry / "settled.json", record)
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "installed_off"})
+            current[0] = None
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "settled_not_current"})
+
+    def test_journal_record_fsync_error_cannot_publish_partial_final(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "claim.json"
+            with mock.patch.object(installer.os, "fsync", side_effect=OSError("fixture interrupted")):
+                with self.assertRaises(OSError):
+                    installer.once_record(target, {"state": "claimed"})
+            self.assertFalse(target.exists())
+
+
+    def test_only_the_first_signing_workflow_attempt_is_eligible(self):
+        grant = self.grant()
+        expected = self.snapshot(grant)
+        self.assertEqual(installer.check_once_grant(grant, expected, 110), grant)
+        for wrong_attempt in (2, True):
+            with self.subTest(signing_attempt=wrong_attempt), self.assertRaisesRegex(
+                    installer.Refused, "VM2_OFF_ONCE_GRANT_INVALID"):
+                installer.check_once_grant({**grant, "runAttempt": wrong_attempt}, expected, 110)
+
+    def test_revoke_exact_active_despite_conflicting_pending_and_preserve_pending(self):
+        with tempfile.TemporaryDirectory() as tmp, self.administrative_fixture(Path(tmp)) as f:
+            grant, pending, active, journal, _, _ = f
+            key, exact = installer.once_key(grant), installer.grant_digest(grant)
+            installer.once_record(pending, grant)
+            self.assertEqual(installer.once_admin("publish", key, exact), "published_unclaimed")
+            conflicting = {**grant, "expiresAt": grant["expiresAt"] + 10}
+            self.assertEqual(installer.once_key(conflicting), key)
+            installer.once_record(pending, conflicting)
+            original_pending = pending.read_bytes()
+            self.assertEqual(installer.inspect_once(key, exact), {"state": "reconciliation_required"})
+            self.assertEqual(installer.once_admin("revoke", key, exact), "revoked")
+            self.assertFalse(active.exists())
+            self.assertEqual(pending.read_bytes(), original_pending)
+            self.assertEqual(json.loads((journal / key / "claim.json").read_bytes()),
+                             {"state": "revoked", "grant": grant})
+            self.assertEqual(installer.once_admin("revoke", key, exact), "revoked")
+            with self.assertRaises(installer.Refused):
+                installer.once_admin("publish", key, installer.grant_digest(conflicting))
+            self.assertEqual(pending.read_bytes(), original_pending)
+
+
+if __name__ == '__main__':
     unittest.main()
