@@ -4,7 +4,7 @@
   "origin": "https://mcp-access-stack.rafaeldamasio77.workers.dev",
   "previousRevision": "e06684aeebfd824d581ac112189e94dd8b856282b6226dbed27bc26a266ddbf0",
   "previousToolCount": 149,
-  "targetRevision": "f97ec0edde14a8c1f78dd443bf987264b528c0ec9dbd7c18c3807bff23851d86",
+  "targetRevision": "bdf8036c2a7e6fb1e38494b04b60324657b9abc705b6531de8576d3b947c4f41",
   "targetToolCount": 151,
   "requiredTools": [
     "browser_open",
@@ -62,6 +62,6 @@
     "previousFlags": [],
     "addedFlag": "enable_request_signal",
     "previousRevision": "e06684aeebfd824d581ac112189e94dd8b856282b6226dbed27bc26a266ddbf0",
-    "targetRevision": "f97ec0edde14a8c1f78dd443bf987264b528c0ec9dbd7c18c3807bff23851d86"
+    "targetRevision": "bdf8036c2a7e6fb1e38494b04b60324657b9abc705b6531de8576d3b947c4f41"
   }
 }

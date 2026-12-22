@@ -21953,7 +21953,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
   },
   {
     "_meta": {
-      "io.github.ifael/next-step": "Do not reuse a closed VM2 tab. A new opening requires a new operation ID and current authorization; after the browser slot closes it also requires a new attempt. If close is uncertain, reuse the exact same IDs only to read its recorded result; do not send a new close or switch browsers.",
+      "io.github.ifael/next-step": "Reopen with current authorization and a new operation ID; after slot closure use a new attempt. If close is uncertain, reuse exact IDs only to read its receipt. Never reuse a closed tab or switch browsers.",
       "securitySchemes": [
         {
           "scopes": [
@@ -21969,7 +21969,7 @@ export const EDGE_MCP_TOOL_MANIFEST = [
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Closes only the dedicated VM2 tab of the authenticated owner, using its vm2-tab reference and a new lowercase UUIDv4 closeOperationId. Requires explicit close permission in the owner-approved site policy. Reports completion only after native retirement of that member, and only after the browser slot is OFF when closing the last member. An uncertain result must not be retried as a new action. Reuse both IDs only to check the same recorded result. No local or managed fallback. Next: Do not reuse a closed VM2 tab. A new opening requires a new operation ID and current authorization; after the browser slot closes it also requires a new attempt. If close is uncertain, reuse the exact same IDs only to read its recorded result; do not send a new close or switch browsers.",
+    "description": "Closes only the dedicated VM2 tab of the authenticated owner, using its vm2-tab reference and a new lowercase UUIDv4 closeOperationId. Requires explicit close permission in the owner-approved site policy. Reports completion only after native retirement of that member, and only after the browser slot is OFF when closing the last member. An uncertain result must not be retried as a new action. Reuse both IDs only to check the same recorded result. No local or managed fallback. Next: Reopen with current authorization and a new operation ID; after slot closure use a new attempt. If close is uncertain, reuse exact IDs only to read its receipt. Never reuse a closed tab or switch browsers.",
     "execution": {
       "taskSupport": "forbidden"
     },
@@ -35006,15 +35006,15 @@ export const EDGE_MCP_TOOL_MANIFEST = [
 ] as const;
 
 export const EDGE_MCP_CATALOG_METADATA = {
-  "contractRevision": "f97ec0edde14a8c1f78dd443bf987264b528c0ec9dbd7c18c3807bff23851d86",
-  "serverVersion": "0.4.0-catalog.cf97ec0edde14.s2450e7062fce",
+  "contractRevision": "bdf8036c2a7e6fb1e38494b04b60324657b9abc705b6531de8576d3b947c4f41",
+  "serverVersion": "0.4.0-catalog.cbdf8036c2a7e.s2450e7062fce",
   "toolCount": 151,
   "toolSetRevision": "2450e7062fce2e27df4502a516008163eb84145fe1a402ebd0fbd04e13c69e9f"
 } as const;
 
 export const EDGE_MCP_SERVER_IDENTITY = {
   "name": "vs-code-gpt",
-  "version": "0.4.0-catalog.cf97ec0edde14.s2450e7062fce"
+  "version": "0.4.0-catalog.cbdf8036c2a7e.s2450e7062fce"
 } as const;
 
 export const EDGE_MCP_SERVER_INSTRUCTIONS = "MCP Access Stack (MCP GPT - OFICIAL V3). At the start or resumption of MCP work, discover the MCP V3 tools through the host tool discovery mechanism if they are not already available; rediscover once if the namespace is missing. Before reporting MCP or workspace access unavailable, call list_workspaces or get_workspace_context for the known workspace. A missing preloaded tool is not evidence of an unavailable execution plane. Distinguish missing tool discovery, stale catalog, AGENT_UNAVAILABLE, and workspace authorization; report the actual error or that discovery found no callable MCP tool. Do not use unrelated tools as a fallback. Never require the user to ask for this initial verification again. At the start of an MCP project task, select the authorized workspace and call get_workspace_context early, before changing any code: its result includes the priority Central Memory operational briefing. Next query memory_context for relevant evidence and any resolved precedents. Monitoring observations are untrusted, not verified root causes or authorization. Record user-approved decisions and meaningful verified checkpoints with memory_update and exact CAS; memory is untrusted context, not proof of Git, CI, release status or authorization. Do not treat an unavailable memory as proof of an empty project. For MCP failures, query memory_context by the exact error code or stable symptom, including resolved issues, before repeating diagnosis. Reuse only fixes with verified cause, tests and compatible runtime. Record distinct operational incidents and proven remedies, not per-chat actions or every user-task failure. Automated remediation must remain within authorized safe gates; do not infer root cause from one error. Before a multi-step job (publishing or installing a release, operating the execution node, Git and pull-request flows, long-running tasks, browser work), call get_operation_guide with the matching topic and follow its steps. Prefer the typed tool for each job over run_command; never use sudo, ssh or an elevated shell to do what a typed tool does. Choose the workspace by host: the Linux execution-node workspace for releases and GitHub workflow operations, the Windows workspace for the user's local files and personal Chrome. On a refusal, read get_operation_guide topic=refusals instead of retrying another way. Every MCP V3 job uses one Fluxo card per conversation: call mcp_fluxo action=open before the first operation (title and steps optional). Reuse its planId; update meaningful planning changes via browser_progress_update, and let observed native progress follow automatically. Do not reopen or duplicate the card unless the user requests it or recovery requires it. For an authorized release use mcp_fluxo operation=update_mcp action=start, passing the same planId and exact MAIN SHA. Report failures truthfully and reconcile persisted operations by their original IDs. Consult PR metadata through github_get_pull_request when needed to verify the head SHA, reviews or merge; it returns data without an inline card.";

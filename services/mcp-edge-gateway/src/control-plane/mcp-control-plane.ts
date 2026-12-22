@@ -6,7 +6,9 @@ import { BROWSER_VM2_CLOSE_TOOL, BROWSER_VM2_CLOSE_NEXT_STEP, readBrowserVm2Clos
   "../../../../packages/mcp-core/src/browser-only-mcp-close-contract.js";
 import { MAX_BROWSER_ONLY_JPEG_BYTES } from "../../../../packages/mcp-core/src/browser-only-frame-wire.js";
 import { EdgeAuthenticationError, type EdgeAuthenticator } from "./auth.js";
-import { attachNextStep, nextStepsOf } from "./next-step.js";
+import { attachNextStep, nextStepsOf, PLAN_CARD_REMINDER } from "./next-step.js";
+import { acceptsVm2OpenSse, readBrowserOnlyOpen, vm2OpenEventStream,
+  type EdgeBrowserOnlyOpenInput, type Vm2OpenSseWire } from "./browser-only-open-sse.js";
 import { uiResourceForRead, uiResourcesForManifest } from "./user-messages-card.js";
 
 const MCP_TOOL_CATALOG_META_KEY = "io.github.ifael/mcp-tool-catalog";
@@ -82,7 +84,8 @@ export interface EdgeMcpControlPlaneOptions extends EdgeMcpCatalog {
   localTools?: EdgeLocalMcpToolHandler;
   /** Trusted composition only. Absent means all explicit B opens remain OFF. */
   browserOnlyOpen?: (input: EdgeBrowserOnlyOpenInput, principal: AuthenticatedEdgePrincipal,
-    request: Request) => Promise<EdgeBrowserOnlyOpenResult | null>;
+    request: Request, openWire?: Vm2OpenSseWire<EdgeBrowserOnlyOpenResult>) => Promise<EdgeBrowserOnlyOpenResult | null>;
+  browserOnlyOpenSse?: true;
   browserOnlyRead?: (input: BrowserVm2ReadInput, principal: AuthenticatedEdgePrincipal,
     request: Request, signal: AbortSignal, emit: BrowserOnlyMcpEmitter) => Promise<boolean>;
   browserOnlyClose?: (input: BrowserVm2CloseInput, principal: AuthenticatedEdgePrincipal,
@@ -93,9 +96,7 @@ export interface EdgeMcpControlPlaneOptions extends EdgeMcpCatalog {
   instructions?: string;
 }
 
-export type EdgeBrowserOnlyOpenInput = Readonly<{
-  browserMode: "browser-only"; siteId: string; operationId: string;
-}>;
+export type { EdgeBrowserOnlyOpenInput } from "./browser-only-open-sse.js";
 
 type EdgeBrowserOnlyOpenResult = Readonly<import("../../../../packages/mcp-core/src/browser-contracts.js").BrowserTabResult>;
 
@@ -214,14 +215,6 @@ function vm2ReadResult(result: EdgeBrowserOnlyReadResult) {
   let binary = "";
   for (let i = 0; i < jpeg.byteLength; i += 8192) binary += String.fromCharCode(...jpeg.subarray(i, i + 8192));
   return { structuredContent: checked.data, content: [{ type: "image", mimeType: "image/jpeg", data: btoa(binary) }] };
-}
-
-function readBrowserOnlyOpen(value: Record<string, unknown>): EdgeBrowserOnlyOpenInput | null {
-  const { siteId, operationId, browserMode } = value;
-  if (browserMode !== "browser-only" || Object.keys(value).length !== 3 ||
-      typeof siteId !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}(?![\s\S])/u.test(siteId) ||
-      typeof operationId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/u.test(operationId)) return null;
-  return Object.freeze({ browserMode, siteId, operationId });
 }
 
 export interface EdgeMcpControlPlane {
@@ -383,6 +376,26 @@ export function createMcpControlPlane(options: EdgeMcpControlPlaneOptions): Edge
             principal.userId && !request.signal.aborted) {
           const input = readBrowserOnlyOpen(parsed.params.arguments);
           if (input) {
+            if (options.browserOnlyOpenSse) {
+              if (!acceptsVm2OpenSse(request)) {
+                return finish(jsonRpcError(parsed.id, -32001, "Dedicated browser site opening requires a live MCP stream", {
+                  code: "BROWSER_ONLY_OPEN_SSE_REQUIRED",
+                }));
+              }
+              const runOpen = options.browserOnlyOpen;
+              return markDedicatedReadResponse(vm2OpenEventStream<EdgeBrowserOnlyOpenResult>(
+                request.signal, parsed.id,
+                async wire => { await runOpen(input, principal, request, wire); },
+                opened => {
+                  const publicOpened = { ...opened, tab: { ...opened.tab, tabId: browserVm2TabRef(input.operationId) } };
+                  return { structuredContent: publicOpened, content: [
+                    { type: "text", text: JSON.stringify(publicOpened) },
+                    { type: "text", text: "Next: " + BROWSER_ONLY_OPEN_NEXT_STEPS.get("browser_open") },
+                    { type: "text", text: PLAN_CARD_REMINDER },
+                  ] };
+                },
+              ));
+            }
             const opened = await options.browserOnlyOpen(input, principal, request).catch(() => null);
             if (opened && !request.signal.aborted) {
               const publicOpened = { ...opened, tab: { ...opened.tab, tabId: browserVm2TabRef(input.operationId) } };

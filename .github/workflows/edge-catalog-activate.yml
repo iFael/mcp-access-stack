@@ -23,6 +23,15 @@ on:
         required: false
         default: ""
         type: string
+      vm2_rollout_lane:
+        description: "Owner-approved one-time VM2 metadata only; none is the standard/dark rollout"
+        required: false
+        default: none
+        type: choice
+        options:
+          - none
+          - native
+          - launch
       operation_id:
         description: Stable UUID identifying the one-shot Edge catalog operation
         required: true
@@ -57,6 +66,7 @@ jobs:
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ inputs.expected_active_deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ inputs.expected_active_version_id }}
           OPERATION_ID: ${{ inputs.operation_id }}
+          EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "iFael/mcp-access-stack" ]]
@@ -102,6 +112,15 @@ jobs:
           tagged="$(awk 'match($0, /EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=/) { print substr($0,RSTART) }' <<< "$stage_log")"
           [[ "$tagged" == "EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=mcp-edge-stage-$stage_operation_id version_id=$version_id" ]] || { echo "::error::EDGE_CATALOG_STAGE_TAG_RECEIPT_UNVERIFIED"; exit 1; }
 
+          vm2_stage_receipt="$(awk 'match($0, /EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=/) { print substr($0,RSTART) }' <<< "$stage_log")"
+          case "$EDGE_VM2_ROLLOUT_LANE" in
+            none|"") [[ -z "$vm2_stage_receipt" ]] ;;
+            native|launch)
+              [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid && "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]]
+              [[ "$vm2_stage_receipt" == "EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=$EDGE_VM2_ROLLOUT_LANE version_id=$version_id" ]]
+              ;;
+            *) exit 1 ;;
+          esac
           # The Cloudflare pins the stage verified; explicit inputs must agree with them.
           pinned="$(grep -oE 'EDGE_CAS_STAGE_PINNED_ACTIVE deployment_id=[a-f0-9-]+ version_id=[a-f0-9-]+' <<< "$stage_log" | sort -u || true)"
           [[ "$(grep -c . <<< "$pinned")" == "1" ]]
@@ -127,6 +146,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     environment: public-release
+    env:
+      EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
     permissions:
       contents: read
       actions: read
@@ -200,7 +221,7 @@ jobs:
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
-          MCP_CONTRACT_PREPARE_TOKEN: ${{ secrets.MCP_CONTRACT_PREPARE_TOKEN }}
+          MCP_CONTRACT_PREPARE_TOKEN: ${{ (inputs.vm2_rollout_lane == '' || inputs.vm2_rollout_lane == 'none') && secrets.MCP_CONTRACT_PREPARE_TOKEN || '' }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ needs.preflight.outputs.active_deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ needs.preflight.outputs.active_version_id }}
           STAGED_VERSION_ID: ${{ needs.preflight.outputs.staged_version_id }}

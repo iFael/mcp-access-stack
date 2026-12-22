@@ -33,11 +33,24 @@ import type { BrowserOnlyWirePossession } from "./browser-only-wire.js";
 import { selectRegisteredBrowserOnlyRuntime } from "./browser-only-route-policy.js";
 import { parseBrowserOnlyTabsReply, unavailableBrowserOnlyTabs, type BrowserOnlyTabsResult } from "./browser-only-tabs.js";
 import {
-  browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, matchesBrowserOnlyChallengeRequestCursor,
+  BROWSER_ONLY_PROOF_MAX_AGE_SECONDS, browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey,
+  matchesBrowserOnlyChallengeRequestCursor,
   matchesBrowserOnlyInactiveBinding, readBrowserOnlyChallengeRequestLedger,
-  readCurrentObservedBrowserOnlyEnrollment, sameObservedBrowserOnlyEnrollment,
+  readBrowserOnlyLaunchProofCursor, readCurrentObservedBrowserOnlyEnrollment, sameObservedBrowserOnlyEnrollment,
 } from "./browser-only-pending-enrollment.js";
 import type { TimelyBrowserOnlyBinding } from "./browser-only-proof-verifier.js";
+import { readVm2LaunchAuthority, type Vm2LaunchAuthority, type Vm2LaunchIntent } from
+  "../../../../packages/mcp-core/src/browser-only-launch-contract.js";
+import type { BrowserOnlyLaunchProofCursor } from "./browser-only-pending-enrollment.js";
+import {
+  readVm2LaunchReservedInTransaction, readVm2LaunchSlotCursorInTransaction,
+  reserveVm2Launch, recordVm2LaunchReceipt, cancelVm2LaunchBeforeDispatch,
+  markVm2LaunchUnconfirmed,
+} from "./browser-only-launch-intent.js";
+import {
+  launchVm2AndOpenOnce, matchesVm2HostOff, sameVm2LaunchBinding,
+  type Vm2LaunchOffSelector, type Vm2ReservedLaunch,
+} from "./browser-only-launch-orchestration.js";
 import { readBrowserOnlyInitialEnrollmentPolicy, type BrowserOnlyInitialEnrollmentPolicy, type EdgeControlPlaneEnv } from "./runtime.js";
 
 type SlotStorage = AccountStorage & {
@@ -51,7 +64,24 @@ type BrowserOnlyAdmissionSocket = WebSocket & {
   deserializeAttachment(): unknown;
 };
 
+export type BrowserOnlyHostLaunchPort = Readonly<{
+  /** Separately provisioned deployment authority; not site consent. */
+  policy(): unknown;
+  profileId(): string | undefined;
+  inspectOff(selector: Vm2LaunchOffSelector, signal: AbortSignal): Promise<unknown>;
+  sign(prepared: Vm2ReservedLaunch, signal: AbortSignal): Promise<string | null>;
+  submit(intent: Vm2LaunchIntent, signature: string, signal: AbortSignal): Promise<unknown>;
+}>;
+
+type BrowserOnlyLaunchRequest = Readonly<{
+  prepared: Vm2ReservedLaunch;
+  signal: AbortSignal;
+  checkAuthority(tx: Pick<AccountStorage, "get">, intent: Vm2LaunchIntent): Promise<Vm2LaunchAuthority | null>;
+  checkOff(tx: Pick<AccountStorage, "get">, intent: Vm2LaunchIntent): Promise<boolean>;
+}>;
+
 type BrowserOnlyConnectorTransport = Readonly<{
+  hostLaunch?: BrowserOnlyHostLaunchPort;
   // Selectors only. The installed verifier, not this adapter, recognizes proof.
   readProof(request: Request): { attemptId: unknown; proof: unknown } | null;
   // Production uses the exact captured deployment selector. No fallback
@@ -169,6 +199,7 @@ type BrowserOnlyOpenReply = BrowserOnlyOpenAck & Readonly<{ socket: WebSocket }>
 type BrowserOnlyOpenPorts = Readonly<{
   readonly principal: AuthenticatedEdgePrincipal;
   readonly useObservedSitePolicy?: true;
+  readonly fixedNativeLease?: BrowserOnlyLease;
   readAuthorization(tx: Pick<AccountStorage, "get">, siteId: string): Promise<BrowserOnlyOpenAuthorization | null>;
   // This adapter only transports the already-claimed operation on the matching
   // socket. It must not dispatch after an abort or retry unknown results.
@@ -214,6 +245,24 @@ function matchesClose(message: string, command: ExactCloseCommand): boolean {
     ? readBrowserOnlyCloseResultV2(message, command) : readBrowserOnlyCloseResult(message, command));
 }
 const OPEN_MAX_MS = 10_000;
+
+async function awaitVm2LaunchCooldown(until: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted || !Number.isSafeInteger(until)) return false;
+  const waitMs = until - Date.now();
+  if (waitMs <= 0) return true;
+  if (waitMs > BROWSER_ONLY_PROOF_MAX_AGE_SECONDS * 1_000) return false;
+  return new Promise(resolve => {
+    const stop = () => finish(false);
+    const timer = setTimeout(() => finish(!signal.aborted && Date.now() >= until), waitMs);
+    function finish(ready: boolean) {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+      resolve(ready);
+    }
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
+  });
+}
 const MAX_OPEN_REPLY_BYTES = 16_384;
 const wireEncoder = new TextEncoder();
 const SITE_ID = /^[a-z0-9][a-z0-9-]{0,63}(?![\s\S])/u;
@@ -283,6 +332,9 @@ export class BrowserOnlyConnectorLane {
     pipe: NonNullable<ReturnType<typeof createBrowserOnlyViewerPhase>> }> | undefined;
   // Remain fail-closed across wall clock setbacks within this instance.
   #lastSample = 0;
+  #launchWake: (() => void) | undefined;
+  #launchedPeer: Readonly<{ scope: BrowserOnlyScopeReady; intent: Vm2LaunchIntent }> | undefined;
+  #launchRequest: BrowserOnlyLaunchRequest | undefined;
 
   constructor(
     private readonly storage: SlotStorage,
@@ -355,6 +407,7 @@ export class BrowserOnlyConnectorLane {
     if (this.#lease?.socket !== socket) return false;
     this.#lease = undefined;
     this.#scopeReady = undefined;
+    this.#launchedPeer = undefined;
     this.#openedByOwner.clear();
     this.#viewerSelectedMember = undefined;
     this.#desktop.retire(socket);
@@ -836,17 +889,237 @@ export class BrowserOnlyConnectorLane {
     }
   }
 
+  /** Local relay/signer only. No public owner assertion can mint host authority.
+   * For the relay pass its existing claim transaction; no nested tx or callout. */
+  async authorizeVm2LaunchClaim(intent: Vm2LaunchIntent, intentSha256: string,
+    existingTx?: Pick<AccountStorage, "get">): Promise<boolean> {
+    const request = this.#launchRequest;
+    const live = () => request !== undefined && this.#launchRequest === request &&
+      !request.signal.aborted && Date.now() < request.prepared.intent.expiresAtMs && !this.#lease;
+    if (!request || !live() || request.prepared.intentSha256 !== intentSha256 ||
+        request.prepared.intent.operationId !== intent.operationId) return false;
+    try {
+      const verify = async (tx: Pick<AccountStorage, "get">) => live() &&
+        await readVm2LaunchReservedInTransaction(tx, intent.operationId, intentSha256,
+          { readAuthority: request.checkAuthority }) !== null && await request.checkOff(tx, request.prepared.intent) && live();
+      return existingTx ? await verify(existingTx) : await this.#run(() => this.storage.transaction(verify));
+    } catch { return false; }
+  }
+
+  async #readHostLaunchOwner(tx: Pick<AccountStorage, "get">, siteId: string, signal: AbortSignal,
+    principal: AuthenticatedEdgePrincipal, verifyClient: BrowserOnlyPinnedClientProof,
+    port: BrowserOnlyHostLaunchPort): Promise<Vm2LaunchAuthority | null> {
+    const protectedPolicy = this.#readPolicy(), ingress = protectedPolicy?.deploymentIngress;
+    const dedicated = readVm2LaunchAuthority(port.policy());
+    const b = dedicated?.binding;
+    if (signal.aborted || !protectedPolicy || !ingress?.stillConfigured() || !dedicated || !b ||
+        this.transport.hostLaunch !== port || principal.ownerScope !== "owner" || principal.userId !== b.ownerUserId ||
+        b.ownerUserId !== protectedPolicy.slot.ownerUserId || b.registrationId !== protectedPolicy.slot.registrationId ||
+        b.runtimeId !== protectedPolicy.slot.runtimeId || b.slotRevision !== protectedPolicy.slot.revision ||
+        b.siteId !== siteId || b.keyFingerprint !== ingress.keyFingerprint || b.profileId !== port.profileId() ||
+        Date.now() < dedicated.notBeforeMs || Date.now() >= dedicated.expiresAtMs) return null;
+    const selected = await this.#readObservedSite(tx, b, siteId);
+    if (!selected || selected.clientId !== b.mcpClientId || selected.policyRevision !== b.sitePolicyRevision ||
+        selected.originSha256 !== b.originSha256) return null;
+    const actor = await verifyClient(tx, { ...selected, ownerUserId: b.ownerUserId });
+    const expiresAtMs = Math.min(dedicated.expiresAtMs, Date.parse(protectedPolicy.expiresAt),
+      selected.consentExpiresAtMs, actor?.expiresAtMs ?? 0);
+    const current = readVm2LaunchAuthority(port.policy());
+    if (!actor || actor.ownerUserId !== b.ownerUserId || actor.clientId !== b.mcpClientId ||
+        actor.subject !== principal.subject || signal.aborted || !ingress.stillConfigured() ||
+        !Number.isSafeInteger(expiresAtMs) || Date.now() >= expiresAtMs || !current ||
+        current.policyRevision !== dedicated.policyRevision || current.notBeforeMs !== dedicated.notBeforeMs ||
+        current.expiresAtMs !== dedicated.expiresAtMs || !sameVm2LaunchBinding(b, current.binding)) return null;
+    return { ...dedicated, expiresAtMs };
+  }
+
+  async #launchOwnerPeer(operationId: string, siteId: string, signal: AbortSignal,
+    principal: AuthenticatedEdgePrincipal, verifyClient: BrowserOnlyPinnedClientProof): Promise<BrowserOnlyScopeReady | null> {
+    const port = this.transport.hostLaunch;
+    if (!port || this.#lease || this.#launchRequest || signal.aborted || !VIEW_GRANT_ID.test(operationId) ||
+        !SITE_ID.test(siteId)) return null;
+    const readAuth = (tx: Pick<AccountStorage, "get">) =>
+      this.#readHostLaunchOwner(tx, siteId, signal, principal, verifyClient, port);
+    let ours: BrowserOnlyLaunchRequest | undefined;
+    let priorProof: BrowserOnlyLaunchProofCursor | undefined;
+    let submissionStarted = false;
+    const scopeFor = (intent: Vm2LaunchIntent) => {
+      const scope = this.#scopeReady, lease = this.#lease, prior = priorProof;
+      const next = lease?.observed.binding;
+      return scope && lease && scope.lease === lease && scope.siteLifecycleVersion === 2 &&
+        lease.socket.readyState === 1 && next && prior && this.#withinLeaseWindow(lease.observed) &&
+        next.ownerUserId === intent.binding.ownerUserId && next.registrationId === intent.binding.registrationId &&
+        next.runtimeId === intent.binding.runtimeId && next.slotRevision === intent.binding.slotRevision &&
+        next.keyFingerprint === intent.binding.keyFingerprint && next.connectionGeneration === intent.priorGeneration + 1 &&
+        next.issuedAtMs >= intent.issuedAtMs && next.browserEpoch !== prior.browserEpoch &&
+        next.attemptId !== prior.attemptId ? scope : null;
+    };
+    try {
+      return await launchVm2AndOpenOnce<BrowserOnlyScopeReady, BrowserOnlyScopeReady>(signal, {
+        reserve: async () => {
+          if (!this.#readPolicy()?.deploymentIngress) return { kind: "denied" };
+          const readInitial = () => this.#run(() => this.storage.transaction(async tx => {
+            const deployment = this.#readPolicy();
+            if (this.#lease || this.#launchRequest || signal.aborted || !deployment) return null;
+            const authority = await readAuth(tx), proof = await readBrowserOnlyLaunchProofCursor(tx, deployment);
+            const cursor = await readVm2LaunchSlotCursorInTransaction(tx);
+            if (!authority || !proof) return null;
+            if (proof.connectionGeneration === 0 && cursor.kind === "empty") {
+              return { authority, proof, selector: null, needsOffReceipt: false } as const;
+            }
+            if (proof.connectionGeneration === 0 || cursor.kind !== "observed" ||
+                (cursor.state.phase !== "peer-ready" && cursor.state.phase !== "slot-off")) return null;
+            return { authority, proof, selector: { operationId: cursor.state.operationId,
+              intentSha256: cursor.state.intentSha256, connectionGeneration: proof.connectionGeneration },
+              needsOffReceipt: cursor.state.phase === "peer-ready" } as const;
+          }));
+          const observed = await readInitial();
+          if (!observed || signal.aborted) return { kind: "denied" };
+          let initial = observed;
+          const cooldown = observed.proof.challengeExpiresAtMs;
+          if (Date.now() < cooldown) {
+            // Wait on this request without a lane lock, a broker job or an intent.
+            // Never extend the real proof cooldown or an existing owner grant.
+            if (cooldown >= observed.authority.expiresAtMs ||
+                !await awaitVm2LaunchCooldown(cooldown, signal)) return { kind: "denied" };
+            const current = await readInitial();
+            if (!current || signal.aborted || Date.now() < cooldown ||
+                JSON.stringify(current.proof) !== JSON.stringify(observed.proof) ||
+                JSON.stringify(current.selector) !== JSON.stringify(observed.selector) ||
+                current.authority.policyRevision !== observed.authority.policyRevision ||
+                !sameVm2LaunchBinding(current.authority.binding, observed.authority.binding)) return { kind: "denied" };
+            initial = current;
+          }
+          const off = await port.inspectOff(initial.selector, signal);
+          const offIsFresh = () => matchesVm2HostOff(initial.authority.binding, initial.authority.policyRevision, initial.selector, off);
+          if (!offIsFresh() || signal.aborted) return { kind: "denied" };
+          const verifyPrior = async (tx: Pick<AccountStorage, "get">) => {
+            const current = this.#readPolicy();
+            const proof = current && await readBrowserOnlyLaunchProofCursor(tx, current);
+            return !this.#lease && !signal.aborted && proof !== null && JSON.stringify(proof) === JSON.stringify(initial.proof) &&
+              Date.now() >= initial.proof.challengeExpiresAtMs && offIsFresh();
+          };
+          return this.#run(async () => {
+            if (this.#lease || this.#launchRequest || signal.aborted) return { kind: "denied" };
+            if (initial.needsOffReceipt && initial.selector &&
+                matchesVm2HostOff(initial.authority.binding, initial.authority.policyRevision, initial.selector, off)) {
+              const recorded = await recordVm2LaunchReceipt(this.storage, {
+                version: 1, kind: "slot-off", ...initial.selector, observedAtMs: off.observedAtMs,
+                attemptId: initial.proof.attemptId, browserEpoch: initial.proof.browserEpoch,
+                challengeExpiresAtMs: initial.proof.challengeExpiresAtMs,
+              }, { readAuthority: readAuth, verifyReceipt: verifyPrior });
+              if ((recorded.kind !== "recorded" && recorded.kind !== "observed") ||
+                  recorded.state.phase !== "slot-off") return { kind: "denied" };
+            }
+            const now = Date.now();
+            const intent: Vm2LaunchIntent = { version: 1, operationId,
+              kind: initial.proof.connectionGeneration === 0 ? "start" : "relaunch",
+              policyRevision: initial.authority.policyRevision, binding: initial.authority.binding,
+              priorGeneration: initial.proof.connectionGeneration, priorChallengeExpiresAtMs: initial.proof.challengeExpiresAtMs,
+              issuedAtMs: now, expiresAtMs: Math.min(initial.authority.expiresAtMs, now + 60_000),
+            };
+            const prepared = await reserveVm2Launch(this.storage, intent,
+              { readAuthority: readAuth, verifyPriorOff: verifyPrior });
+            if (prepared.kind !== "reserved") return prepared;
+            priorProof = initial.proof;
+            ours = { prepared, signal, checkAuthority: readAuth, checkOff: verifyPrior };
+            this.#launchRequest = ours;
+            return prepared;
+          });
+        },
+        dispatchOnce: async (prepared, bounded) => {
+          const signature = await port.sign(prepared, bounded);
+          if (!signature || bounded.aborted ||
+              !await this.authorizeVm2LaunchClaim(prepared.intent, prepared.intentSha256) ||
+              bounded.aborted || Date.now() >= prepared.intent.expiresAtMs) return null;
+          submissionStarted = true;
+          return port.submit(prepared.intent, signature, bounded);
+        },
+        recordHostClaim: (prepared, raw, bounded) => this.#run(async () => {
+          if (bounded.aborted || this.#launchRequest !== ours) return false;
+          const result = await recordVm2LaunchReceipt(this.storage, raw, { readAuthority: readAuth,
+            verifyReceipt: async (_tx, intent, receipt) => !bounded.aborted && this.#launchRequest === ours &&
+              intent.operationId === prepared.intent.operationId && receipt.kind === "host-claimed" &&
+              receipt.intentSha256 === prepared.intentSha256 });
+          return (result.kind === "recorded" || result.kind === "observed") && result.state.phase === "host-claimed";
+        }),
+        waitForPeer: (prepared, bounded) => new Promise(resolve => {
+          const finish = (peer: BrowserOnlyScopeReady | null) => {
+            if (this.#launchWake === wake) this.#launchWake = undefined;
+            bounded.removeEventListener("abort", abort);
+            resolve(peer);
+          };
+          const abort = () => finish(null);
+          const wake = () => {
+            if (bounded.aborted || this.#launchRequest !== ours) return finish(null);
+            const peer = scopeFor(prepared.intent);
+            if (peer) finish(peer);
+          };
+          this.#launchWake = wake;
+          bounded.addEventListener("abort", abort, { once: true });
+          wake();
+        }),
+        recordPeerReady: (prepared, scope, bounded) => this.#run(async () => {
+          const live = () => !bounded.aborted && this.#launchRequest === ours && scopeFor(prepared.intent) === scope;
+          if (!live()) return false;
+          const b = scope.lease.observed.binding;
+          const result = await recordVm2LaunchReceipt(this.storage, {
+            version: 1, kind: "peer-ready", operationId: prepared.intent.operationId,
+            intentSha256: prepared.intentSha256, observedAtMs: Date.now(), attemptId: b.attemptId,
+            browserEpoch: b.browserEpoch, connectionGeneration: b.connectionGeneration, leaseExpiresAtMs: b.reservedUntilMs,
+          }, { readAuthority: readAuth, verifyReceipt: async (tx, intent, receipt) => live() &&
+              intent.operationId === prepared.intent.operationId && receipt.kind === "peer-ready" &&
+              await this.#matchesAuthority(tx, scope.lease.observed) && live() });
+          if ((result.kind !== "recorded" && result.kind !== "observed") ||
+              result.state.phase !== "peer-ready" || !live()) return false;
+          this.#launchedPeer = { scope, intent: prepared.intent };
+          return true;
+        }),
+        openOnPeer: async (peer, bounded) => !bounded.aborted && this.#scopeReady === peer &&
+          this.#lease === peer.lease ? peer : null,
+        cancelNeverSubmitted: ({ intent, intentSha256 }) => this.#run(async () =>
+          !submissionStarted && this.#launchRequest === ours &&
+          cancelVm2LaunchBeforeDispatch(this.storage, intent.operationId, intentSha256,
+            async (_tx, reserved) => !submissionStarted && this.#launchRequest === ours &&
+              reserved.operationId === intent.operationId)),
+        markUnconfirmed: ({ intent, intentSha256 }) =>
+          this.#run(() => markVm2LaunchUnconfirmed(this.storage, intent.operationId, intentSha256)),
+      });
+    } finally {
+      if (ours && this.#launchRequest === ours) {
+        this.#launchRequest = undefined;
+        this.#launchWake?.();
+      }
+    }
+  }
+
   /** Official opener: request identity, observed policy and local task are
    * independently proved and checked at the same lease transaction. */
   async requestBrowserOnlyOwnerOpen(operationId: string, siteId: string, signal: AbortSignal,
-    principal: AuthenticatedEdgePrincipal, verifyClient: BrowserOnlyPinnedClientProof): Promise<BrowserOnlyOpenResult | null> {
-    const lease = this.#lease;
-    const scope = this.#scopeReady;
-    if (this.config.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED !== "true" || !lease || scope?.lease !== lease ||
+    principal: AuthenticatedEdgePrincipal, verifyClient: BrowserOnlyPinnedClientProof,
+    allowColdLaunch = false): Promise<BrowserOnlyOpenResult | null> {
+    if (this.config.MCP_BROWSER_ONLY_SITE_OPEN_ENABLED !== "true" || signal.aborted ||
+        principal.ownerScope !== "owner") return null;
+    // Never retry an attempted open or fall through to A. A fresh cold request
+    // only proceeds after its dedicated host claim and a proved new B peer.
+    // The automatic cold start requires its own opt-in, cancelable SSE wire.
+    const scope = this.#lease ? this.#scopeReady : allowColdLaunch
+      ? await this.#launchOwnerPeer(operationId, siteId, signal, principal, verifyClient) : null;
+    if (!scope || this.#lease !== scope.lease || this.#scopeReady !== scope ||
         scope.ownerUserId !== principal.userId) return null;
+    const lease = scope.lease;
+    if (this.transport.hostLaunch && this.#launchedPeer?.scope !== scope) return null;
     return this.requestBrowserOnlyOpen(operationId, siteId, signal, {
-      principal, useObservedSitePolicy: true,
+      principal, useObservedSitePolicy: true, fixedNativeLease: lease,
       readAuthorization: async (tx, site) => {
+        const broker = this.transport.hostLaunch;
+        const launched = this.#launchedPeer;
+        if (broker) {
+          if (!launched || launched.scope !== scope) return null;
+          const grant = await this.#readHostLaunchOwner(tx, site, signal, principal, verifyClient, broker);
+          if (!grant || grant.policyRevision !== launched.intent.policyRevision ||
+              !sameVm2LaunchBinding(launched.intent.binding, grant.binding)) return null;
+        }
         const selected = await this.#readObservedSite(tx, lease.observed.binding, site);
         if (!selected || signal.aborted || this.#lease !== lease || this.#scopeReady !== scope) return null;
         const actor = await verifyClient(tx, { ...selected, ownerUserId: scope.ownerUserId });
@@ -860,12 +1133,49 @@ export class BrowserOnlyConnectorLane {
     });
   }
 
+  /** Publication for an opt-in live MCP response. The exact owner proof and
+   * current receipt must still hold when downstream asks for the last event. */
+  async emitBrowserOnlyOwnerOpen(receipt: BrowserOnlyOpenReceipt, signal: AbortSignal,
+    principal: AuthenticatedEdgePrincipal, verifyClient: BrowserOnlyPinnedClientProof,
+    emit: (stillLive: () => boolean) => boolean): Promise<boolean> {
+    const lease = this.#lease, member = this.#openedByOwner.get(receipt.operationId);
+    if (!lease || member?.lease !== lease || member.receipt !== receipt ||
+        principal.ownerScope !== "owner" || principal.userId !== receipt.ownerUserId) return false;
+    return this.#run(async () => {
+      const live = () => !signal.aborted && this.#lease === lease && lease.socket.readyState === 1 &&
+        this.#openedByOwner.get(receipt.operationId) === member && this.#withinLeaseWindow(lease.observed, receipt.expiresAtMs);
+      let authenticatedUntil = 0;
+      if (!live() || !await this.#current(lease.observed, async tx => {
+        if (!live() || !await this.readBrowserOnlyOpenedSite(tx, receipt.operationId)) return false;
+        const launch = this.transport.hostLaunch, launched = this.#launchedPeer;
+        if (launch) {
+          const accepted = launched?.scope === this.#scopeReady &&
+            await this.#readHostLaunchOwner(tx, receipt.siteId, signal, principal, verifyClient, launch);
+          if (!accepted || !launched || accepted.policyRevision !== launched.intent.policyRevision ||
+              !sameVm2LaunchBinding(launched.intent.binding, accepted.binding)) return false;
+        }
+        const approved = await this.#readObservedSite(tx, lease.observed.binding, receipt.siteId);
+        if (!approved || approved.policyRevision !== receipt.policyRevision ||
+            approved.originSha256 !== receipt.originSha256) return false;
+        const actor = await verifyClient(tx, { ...approved, ownerUserId: receipt.ownerUserId });
+        if (!actor || actor.ownerUserId !== receipt.ownerUserId || actor.clientId !== approved.clientId ||
+            actor.subject !== principal.subject) return false;
+        authenticatedUntil = Math.min(actor.expiresAtMs, approved.consentExpiresAtMs);
+        return Number.isSafeInteger(authenticatedUntil) && Date.now() < authenticatedUntil && live();
+      })) return false;
+      const canPublish = () => Date.now() < authenticatedUntil && live();
+      // Never enqueue in a retryable storage transaction or after a second await.
+      return canPublish() && emit(canPublish);
+    });
+  }
+
   /** V1 admits a single operation. Negotiated v2 has one bounded same-site
    * group and a durable one-transition CAS; an uncertain claim is never retried. */
   async requestBrowserOnlyOpen(operationId: string, siteId: string, signal: AbortSignal,
     ports?: BrowserOnlyOpenPorts): Promise<BrowserOnlyOpenResult | null> {
     const lease = this.#lease;
-    if (!ports || !lease || signal.aborted || operationId.length !== 36 || !VIEW_GRANT_ID.test(operationId) ||
+    if (!ports || !lease || (ports.fixedNativeLease && ports.fixedNativeLease !== lease) ||
+        signal.aborted || operationId.length !== 36 || !VIEW_GRANT_ID.test(operationId) ||
         !SITE_ID.test(siteId)) return null;
 
     const b = lease.observed.binding;
@@ -1528,6 +1838,7 @@ export class BrowserOnlyConnectorLane {
                   await this.#current(lease.observed) && this.#lease === lease && this.#withinLeaseWindow(lease.observed)) {
                 this.#scopeReady = Object.freeze({ lease, ownerUserId: binding.ownerUserId, sessionId, taskId,
                   siteLifecycleVersion: v2 ? 2 : 1 });
+                this.#launchWake?.();
               }
             });
           }

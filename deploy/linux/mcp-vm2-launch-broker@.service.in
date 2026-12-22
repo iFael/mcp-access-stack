@@ -1,0 +1,24 @@
+# Inert template. Fixed command, no externally selected unit, path or argument.
+[Unit]
+Description=MCP VM2 launch broker single connection
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I -B /opt/mcp-vm2-browser-only/bootstrap/mcp-vm2-launch-broker.py
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+WorkingDirectory=/
+UMask=0077
+TimeoutStartSec=40s
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mcp-vm2-launch-broker
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+PrivateTmp=yes

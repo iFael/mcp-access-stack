@@ -136,7 +136,12 @@ import {
   type EdgeHttpRequestMessage,
 } from "./protocol.js";
 
-import { BrowserOnlyConnectorLane, hasReservedBrowserOnlyNativeTab } from "./control-plane/browser-only-connector.js";
+import { BrowserOnlyConnectorLane, hasReservedBrowserOnlyNativeTab, type BrowserOnlyHostLaunchPort } from
+  "./control-plane/browser-only-connector.js";
+import { BrowserOnlyLaunchRelay, isBrowserOnlyLaunchRelayRequest } from "./control-plane/browser-only-launch-relay.js";
+import { signVm2LaunchThroughBinding } from "./control-plane/browser-only-launch-orchestration.js";
+import { handleVm2LaunchAuthorityRequest, isVm2LaunchAuthorityRequest } from
+  "./control-plane/vm2-launch-authority-protocol.js";
 import { BrowserOnlyReadOnlyViewer } from "./control-plane/browser-only-read-only-viewer.js";
 import { createBrowserOnlyDesktopComposition } from "./control-plane/browser-only-desktop-composition.js";
 import { BROWSER_ONLY_DESKTOP_SETUP_PATH, readBrowserOnlyDesktopSocketScope } from "./control-plane/browser-only-desktop-route.js";
@@ -181,6 +186,13 @@ export type EdgeGatewayEnv = EdgeControlPlaneEnv & ReceiptReaderEnv & BrowserOnl
   // Both are trusted deployment settings. Neither is a view permission.
   MCP_BROWSER_ONLY_WATCH_ENABLED?: string;
   MCP_BROWSER_ONLY_WATCH_PROFILE_ID?: string;
+  // All are separate protected deployment bindings. Unconfigured means no host launch.
+  MCP_VM2_HOST_LAUNCH_POLICY?: string;
+  MCP_VM2_LAUNCH_RELAY_ENABLED?: string;
+  MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256?: string;
+  MCP_VM2_LAUNCH_SIGNER?: Fetcher;
+  MCP_VM2_LAUNCH_SIGNER_TOKEN?: string;
+  MCP_VM2_LAUNCH_AUTHORITY_TOKEN?: string;
   // Remains off until the isolated synthetic consumer is qualified.
   MCP_CREDENTIAL_HANDOFF_ENABLED?: string;
   // Native mode is mutually exclusive with the legacy environment secret.
@@ -236,6 +248,7 @@ type PendingRelay = {
 
 export class McpSession extends DurableObject<EdgeGatewayEnv> {
   readonly #browserOnlyLane: BrowserOnlyConnectorLane | undefined;
+  readonly #vm2LaunchRelay: BrowserOnlyLaunchRelay;
   #browserOnlyWatch: { origin: string; viewer: BrowserOnlyReadOnlyViewer } | undefined;
   #browserOnlyDesktop: ReturnType<typeof createBrowserOnlyDesktopComposition> | undefined;
   readonly #browserOnlyWireGate: BrowserOnlyProtectedWireGate | undefined;
@@ -266,10 +279,27 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     const deployment = browserOnlyLane || browserOnlyWireGate ? null
       : createDeploymentBrowserOnlyIngress(edgeEnv, { stage: "durable-object", storage: this.ctx.storage });
     const gate = browserOnlyWireGate ?? deployment?.gate;
+    const relay = new BrowserOnlyLaunchRelay(this.ctx.storage, edgeEnv, (intent, sha, tx) =>
+      this.#browserOnlyLane?.authorizeVm2LaunchClaim(intent, sha, tx) ?? Promise.resolve(false));
+    this.#vm2LaunchRelay = relay;
     const selectedLane = browserOnlyLane ?? (gate === undefined ? undefined :
       new BrowserOnlyConnectorLane(this.ctx.storage, edgeEnv, {
         readProof: () => null, // Only the protected, existing wire carrier is allowed.
         ...(deployment ? { readPolicy: deployment.readPolicy } : {}),
+        ...(deployment && edgeEnv.MCP_VM2_LAUNCH_RELAY_ENABLED === "true" && edgeEnv.MCP_VM2_LAUNCH_SIGNER ? {
+          hostLaunch: {
+            policy: () => {
+              const raw = edgeEnv.MCP_VM2_HOST_LAUNCH_POLICY;
+              if (edgeEnv.MCP_VM2_LAUNCH_RELAY_ENABLED !== "true" || !raw || raw.length > 8192) return null;
+              try { return JSON.parse(raw) as unknown; } catch { return null; }
+            },
+            profileId: () => edgeEnv.MCP_BROWSER_ONLY_WATCH_PROFILE_ID,
+            inspectOff: (selector, signal) => relay.inspectOff(selector, signal),
+            sign: (prepared, signal) => signVm2LaunchThroughBinding(edgeEnv.MCP_VM2_LAUNCH_SIGNER,
+              edgeEnv.MCP_VM2_LAUNCH_SIGNER_TOKEN, prepared, signal),
+            submit: (intent, signature, signal) => relay.submitLaunch({ intent, signature }, signal),
+          } satisfies BrowserOnlyHostLaunchPort,
+        } : {}),
         openPair() {
           const pair = new WebSocketPair();
           return { socket: pair[1], response: new Response(null, { status: 101, webSocket: pair[0] }) };
@@ -895,6 +925,11 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    if (isBrowserOnlyLaunchRelayRequest(request)) return this.#vm2LaunchRelay.fetch(request);
+    if (isVm2LaunchAuthorityRequest(request)) {
+      return handleVm2LaunchAuthorityRequest(request, this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
+        (intent, sha) => this.#browserOnlyLane?.authorizeVm2LaunchClaim(intent, sha) ?? Promise.resolve(false));
+    }
     this.requestEntries.set(request, performance.now());
     const url = new URL(request.url);
 
@@ -1771,16 +1806,23 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           ? this.appendCentralMemoryOnWorkspaceContext(request,body,principal,response,catalog)
           : response;
       },
-      this.#browserOnlyLane ? async (owner, input, principal, request) => {
-        const opened = await this.#browserOnlyLane?.requestBrowserOnlyOwnerOpen(
-          input.operationId, input.siteId, request.signal, principal,
-          (tx, expected) => owner.authenticatePinnedBrowserOnlyClient(request, tx, expected),
-        );
+      this.#browserOnlyLane ? async (owner, input, principal, request, wire) => {
+        const lane = this.#browserOnlyLane;
+        if (!lane) return null;
+        const verifyClient: Parameters<typeof lane.requestBrowserOnlyOwnerOpen>[4] =
+          (tx, expected) => owner.authenticatePinnedBrowserOnlyClient(request, tx, expected);
+        const signal = wire?.signal ?? request.signal;
+        const opened = await lane.requestBrowserOnlyOwnerOpen(input.operationId, input.siteId, signal, principal, verifyClient,
+          wire !== undefined);
         if (!opened) return null;
-        // A completed opening must not be reported as failed just because
-        // watching is disabled or a receipt became unavailable afterward.
         const viewerUrl = await this.getBrowserOnlyReadOnlyViewer()?.link(opened.receipt).catch(() => null);
-        return { tab: viewerUrl ? { ...opened.tab, viewerUrl } : opened.tab };
+        const result = { tab: viewerUrl ? { ...opened.tab, viewerUrl } : opened.tab };
+        if (!wire) return result;
+        if (await wire.waitForDemand(opened.receipt.expiresAtMs)) {
+          await lane.emitBrowserOnlyOwnerOpen(opened.receipt, signal, principal, verifyClient,
+            live => wire.emit(result, live));
+        }
+        return null;
       } : undefined,
       this.#browserOnlyLane ? async (owner, input, principal, request, signal, emit) => {
         const lane = this.#browserOnlyLane;
@@ -1810,6 +1852,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         return lane.requestBrowserOnlyOwnerClose(operationId, input.closeOperationId, signal, principal,
           (tx, expected) => owner.authenticatePinnedBrowserOnlyClient(request, tx, expected), emit);
       } : undefined,
+      this.#browserOnlyLane && this.edgeEnv.MCP_VM2_LAUNCH_RELAY_ENABLED === "true" && this.edgeEnv.MCP_VM2_LAUNCH_SIGNER
+        ? true : undefined,
     );
     return this.controlRuntime;
   }

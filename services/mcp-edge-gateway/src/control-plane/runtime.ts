@@ -314,6 +314,7 @@ export function createEdgeControlPlaneRuntime(
   ownerAuthorityMutation?: OwnerOAuthAuthorityMutation,
   browserOnlyClose?: (owner: EdgeOwnerOAuth, ...args: Parameters<NonNullable<EdgeMcpControlPlaneOptions["browserOnlyClose"]>>) =>
     ReturnType<NonNullable<EdgeMcpControlPlaneOptions["browserOnlyClose"]>>,
+  browserOnlyOpenSse?: true,
 ): EdgeControlPlaneRuntime {
   const publicBaseUrl = parsePublicBaseUrl(requireValue(env.MCP_PUBLIC_BASE_URL, "MCP_PUBLIC_BASE_URL"));
 
@@ -339,6 +340,7 @@ export function createEdgeControlPlaneRuntime(
     ...(localTools === undefined ? {} : { localTools }),
     ...(finishToolCall === undefined ? {} : { finishToolCall }),
     ...(browserOnlyOpen === undefined ? {} : { browserOnlyOpen: (...args) => browserOnlyOpen(owner, ...args) }),
+    ...(browserOnlyOpenSse === true ? { browserOnlyOpenSse: true } : {}),
     ...(browserOnlyRead === undefined ? {} : { browserOnlyRead: (...args) => browserOnlyRead(owner, ...args) }),
     ...(browserOnlyClose === undefined ? {} : { browserOnlyClose: (...args) => browserOnlyClose(owner, ...args) }),
     ...(blockLegacyBrowserTab === undefined ? {} : { blockLegacyBrowserTab }),

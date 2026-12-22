@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
 import path from "node:path";
+import { observeVm2LaunchBindingDelta, observeVm2LaunchSourceBindings } from "./edge-vm2-launch-rollout.mjs";
 
 const API = "https://api.cloudflare.com/client/v4/accounts/";
 const SCRIPT = "mcp-access-stack";
@@ -288,10 +289,18 @@ export async function readActiveDeployment(input, fetchImpl = fetch) {
   return { deploymentId: first.id, versionId: first.versionId };
 }
 
+function verifyPrimaryVersionUrlsOff(payload) {
+  const result = unwrap(payload);
+  if (result.enabled !== true || result.previews_enabled !== false) {
+    throw new ProvenanceError("VM2_VERSION_URLS_NOT_CONFINED");
+  }
+}
+
 export async function compareWorkerVersions(input, fetchImpl = fetch) {
   const read = scriptReader(input, fetchImpl);
   const referenceVersionId = requireString(
     input.referenceVersionId, UUID, "REFERENCE_VERSION_INVALID");
+  if (input.vm2Lane !== undefined) verifyPrimaryVersionUrlsOff(await read("/subdomain"));
 
   const first = deployment(await read("/deployments"));
   const active = version(
@@ -304,6 +313,7 @@ export async function compareWorkerVersions(input, fetchImpl = fetch) {
       first.createdOn !== second.createdOn || first.source !== second.source) {
     throw new ProvenanceError("DEPLOYMENT_CHANGED_DURING_READ");
   }
+  if (input.vm2Lane !== undefined) verifyPrimaryVersionUrlsOff(await read("/subdomain"));
   const scriptEtagEqual = active.scriptEtag && reference.scriptEtag
     ? active.scriptEtag === reference.scriptEtag : null;
   return {
@@ -331,6 +341,10 @@ export async function compareWorkerVersions(input, fetchImpl = fetch) {
     bindingMetadataParity: parity(active.bindingMetadata, reference.bindingMetadata),
     ...(input.plannedPlainVarAddition === undefined ? {} : {
       plannedPlainVarAddition: plannedPlainVarAdditionStatus(active.bindings, reference.bindings, input.plannedPlainVarAddition),
+    }),
+    ...(input.vm2Lane === undefined ? {} : {
+      vm2BindingDelta: observeVm2LaunchBindingDelta(active.bindings, reference.bindings, input.vm2Lane),
+      vm2SourceBindings: observeVm2LaunchSourceBindings(active.bindings, input.vm2Lane),
     }),
     referenceBindingInspection: reference.bindingInspection,
     secretValueParity: "unverified",

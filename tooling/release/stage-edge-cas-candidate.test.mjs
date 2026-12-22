@@ -289,12 +289,15 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   const yaml = parsed.toJS();
   assert.deepEqual(Object.keys(yaml.on.workflow_dispatch.inputs), [
     "expected_main_sha", "expected_active_deployment_id", "expected_active_version_id",
-    "expected_contract_revision", "operation_id",
+    "expected_contract_revision", "vm2_rollout_lane", "operation_id",
   ]);
   for (const name of ["expected_active_deployment_id", "expected_active_version_id",
     "expected_contract_revision"]) {
     assert.equal(yaml.on.workflow_dispatch.inputs[name].required, false, name);
   }
+  assert.deepEqual(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch"]);
+  assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
+  assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.required, false);
   assert.equal(yaml.on.workflow_dispatch.inputs.operation_id.required, true);
   assert.equal(yaml["run-name"], "mcp-edge-stage-${{ inputs.operation_id }}");
   assert.match(workflow, /"mcp-edge-stage-" \+ env\.OPERATION_ID/u);
@@ -328,7 +331,7 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   assert.match(steps[upload].run, /--secrets-file ["']?\$RUNNER_TEMP\/edge-cas-candidate-secrets\.json/u);
   assert.match(steps[upload].run, /stage-edge-cas-candidate\.mjs secret-file/u);
   assert.match(steps[upload].run, /trap .*rm -f.*edge-cas-candidate-secrets\.json/u);
-  assert.equal(steps[upload].env.MCP_CONTRACT_PREPARE_TOKEN, "${{ secrets.MCP_CONTRACT_PREPARE_TOKEN }}");
+  assert.equal(steps[upload].env.MCP_CONTRACT_PREPARE_TOKEN, "${{ (inputs.vm2_rollout_lane == '' || inputs.vm2_rollout_lane == 'none') && secrets.MCP_CONTRACT_PREPARE_TOKEN || '' }}");
   assert.ok(steps.every((step, index) =>
     index === upload || !JSON.stringify(step).includes("secrets.MCP_CONTRACT_PREPARE_TOKEN")));
   assert.doesNotMatch(steps[upload].run, /set -x|echo.*MCP_CONTRACT_PREPARE_TOKEN|cat .*secrets/u);

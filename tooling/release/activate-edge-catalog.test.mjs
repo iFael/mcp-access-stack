@@ -414,8 +414,11 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
   const workflow=parsed.toJS();
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs),[
     "expected_main_sha","stage_run_id","expected_active_deployment_id",
-    "expected_active_version_id","operation_id",
+    "expected_active_version_id","vm2_rollout_lane", "operation_id",
   ]);
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch"]);
+  assert.equal(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
+  assert.equal(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.required, false);
   assert.equal(workflow.concurrency.group,"public-release-edge");
   assert.equal(workflow.concurrency["cancel-in-progress"],false);
   assert.equal(workflow.jobs.publish.environment,"public-release");
@@ -435,7 +438,7 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
   assert.equal((source.match(/activate-edge-catalog\.mjs deploy/g)??[]).length,1);
   assert.equal((source.match(/activate-edge-catalog\.mjs prepare/g)??[]).length,1);
   assert.equal(steps[prep].env.MCP_CONTRACT_PREPARE_TOKEN,
-    "${{ secrets.MCP_CONTRACT_PREPARE_TOKEN }}");
+    "${{ (inputs.vm2_rollout_lane == '' || inputs.vm2_rollout_lane == 'none') && secrets.MCP_CONTRACT_PREPARE_TOKEN || '' }}");
   assert.equal(steps[deploy].env.MCP_CONTRACT_PREPARE_TOKEN,undefined);
   assert.equal(steps[deploy].env.EDGE_CATALOG_STAGE_OPERATION_ID,"${{ needs.preflight.outputs.stage_operation_id }}");
   assert.match(source,/EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=/u);

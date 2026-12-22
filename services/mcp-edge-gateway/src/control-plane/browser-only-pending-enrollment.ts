@@ -341,6 +341,12 @@ export function planBrowserOnlyAuthenticatedProofChallenge(
       (previous as { state?: unknown }).state === "pending-proof")) {
     return planBrowserOnlyInitialProofChallenge(enrollment, previous, now, latestExpiry);
   }
+  const base = readBrowserOnlyTerminalAuthenticatedChallenge(previous, enrollment);
+  return base ? planBrowserOnlyInitialProofChallenge(enrollment, base, now, latestExpiry) : null;
+}
+
+function readBrowserOnlyTerminalAuthenticatedChallenge(previous: unknown,
+  enrollment: PendingBrowserOnlyEnrollment): BrowserOnlyInitialProofChallenge | null {
   if (previous === null || typeof previous !== "object" || Array.isArray(previous)) return null;
   const { state, reservationId, consumedAtMs, signedDeadlineMs, reservedUntilMs, boundAtMs, ...fields } =
     previous as Omit<BrowserOnlyInitialProofReservation, "state"> & { state: unknown; boundAtMs?: unknown };
@@ -354,5 +360,36 @@ export function planBrowserOnlyAuthenticatedProofChallenge(
       consumedAtMs >= reservedUntilMs ||
       (state === "reserved-unattached" && Object.hasOwn(previous, "boundAtMs")) ||
       (state === "bound-inactive" && (!positiveInteger(boundAtMs) || boundAtMs < consumedAtMs || boundAtMs >= reservedUntilMs))) return null;
-  return planBrowserOnlyInitialProofChallenge(enrollment, base, now, latestExpiry);
+  return base;
+}
+
+export type BrowserOnlyLaunchProofCursor = Readonly<{
+  connectionGeneration: number;
+  challengeExpiresAtMs: number;
+  attemptId: string | null;
+  browserEpoch: string | null;
+}>;
+
+/** A genuine authenticated proof cursor, not a declaration of host OFF. */
+export async function readBrowserOnlyLaunchProofCursor(storage: Pick<AccountStorage, "get">,
+  policy: BrowserOnlyInitialEnrollmentPolicy): Promise<BrowserOnlyLaunchProofCursor | null> {
+  const enrollment = await readCurrentObservedBrowserOnlyEnrollment(storage, policy);
+  if (!enrollment || !policy.deploymentIngress?.stillConfigured()) return null;
+  const id = enrollment.binding.registrationId;
+  const [ledgerRaw, challengeRaw, legacyRaw] = await Promise.all([
+    storage.get<unknown>(browserOnlyChallengeRequestLedgerKey(id)),
+    storage.get<unknown>(browserOnlyAuthenticatedProofChallengeKey(id)),
+    storage.get<unknown>(browserOnlyInitialProofChallengeKey(id)),
+  ]);
+  if (ledgerRaw === undefined && challengeRaw === undefined) {
+    // A prior legacy challenge can advance the generation used by issuance.
+    // It needs an explicit OFF adoption, not a fabricated genesis cursor.
+    if (legacyRaw !== undefined) return null;
+    return { connectionGeneration: 0, challengeExpiresAtMs: 0, attemptId: null, browserEpoch: null };
+  }
+  const ledger = readBrowserOnlyChallengeRequestLedger(ledgerRaw, enrollment);
+  const proof = readBrowserOnlyTerminalAuthenticatedChallenge(challengeRaw, enrollment);
+  if (!ledger || !proof || !matchesBrowserOnlyChallengeRequestCursor(ledger, proof)) return null;
+  return { connectionGeneration: proof.connectionGeneration, challengeExpiresAtMs: proof.expiresAtMs,
+    attemptId: proof.attemptId, browserEpoch: proof.browserEpoch };
 }

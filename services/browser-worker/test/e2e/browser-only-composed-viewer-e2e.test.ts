@@ -19,7 +19,9 @@ import {
 } from "./browser-only-composed-desktop-fixture.js";
 import { createBrowserOnlyDesktopComposition } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-composition.js";
 import { BROWSER_ONLY_DESKTOP_SETUP_PATH } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-route.js";
-import { readBrowserOnlyDesktopOrigin } from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-setup-page.js";
+import {
+  readBrowserOnlyDesktopOrigin, readBrowserOnlyDesktopSetupSlot,
+} from "../../../mcp-edge-gateway/src/control-plane/browser-only-desktop-setup-page.js";
 import { DeviceAdminDashboard } from "../../../mcp-edge-gateway/src/control-plane/device-admin-dashboard.js";
 import { createBrowserOnlyDesktopIpcSender } from "../../../../packages/mcp-core/src/browser-only-desktop-ipc.js";
 import { readBrowserOnlyWorkerFrame } from "../../../mcp-gateway/src/browser/browser-only-worker-frame-client.js";
@@ -913,6 +915,7 @@ async function exerciseNativeViewer(automatic: boolean, openFromChat = false): P
       const desktop = createBrowserOnlyDesktopComposition({
         origin, lane: edge.lane, store: edge.storage,
         enabled: () => readBrowserOnlyDesktopOrigin(desktopConfig) === origin,
+        readProtectedSetupSlot: () => readBrowserOnlyDesktopSetupSlot(desktopConfig),
         setup: new DeviceAdminDashboard(edge.storage, {
           authenticate: value => edge.oauth.authenticateViewer(value),
           credentialVersion: () => edge.oauth.viewerCredentialVersion(),
