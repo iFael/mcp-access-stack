@@ -1,0 +1,129 @@
+name: VM2 hosted preview source bundle
+
+on:
+  push:
+    branches: [validation/vm2-hosted-preview-offline-runtime]
+    paths: [.github/workflows/vm2-hosted-preview-source-bundle.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm2-hosted-preview-source-bundle-once
+  cancel-in-progress: false
+
+jobs:
+  package-source:
+    if: >-
+      github.repository_id == '1379020190' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/validation/vm2-hosted-preview-offline-runtime' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    env:
+      RECIPE_REF: refs/heads/validation/vm2-hosted-preview-offline-runtime
+      RECIPE_PATH: .github/workflows/vm2-hosted-preview-source-bundle.yml
+      RECIPE_BASE: cc1a4723be41adf86e198ab810a5b158b7c1e47f
+      RECIPE_BASE_TREE: 2bc91201a64896d5d36ffe4eb6d7a055764ece97
+      SOURCE_URL: https://github.com/iFael/mcp-access-stack.git
+      SOURCE_REF: refs/heads/validation/vm2-browser-native-executable
+      SOURCE_SHA: e9af0da5d7fb420913a1399345fa63ef365400df
+      SOURCE_TREE: e7b1bf89a1c887ad39358c44548d4b28d85cda1a
+      LOCK_BLOB: b3a7537474f6be1fc27fbac402e0c450d6210a9c
+      LOCK_SHA256: 496e3638d92292da6868cb1c56fe72643c41ed2cf21b99c273900a74268afe43
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          fetch-tags: false
+          persist-credentials: false
+      - name: Verify one file and the fixed non-forced parent
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "$RECIPE_REF" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $RECIPE_BASE" ]]
+          [[ "$(git rev-parse "$RECIPE_BASE^{tree}")" == "$RECIPE_BASE_TREE" ]]
+          [[ "$(git log -1 --format=%B)" == "$GITHUB_REF_NAME" ]]
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+          [[ "$(git diff --no-renames --name-status "$RECIPE_BASE" HEAD)" == "$(printf 'A\t%s' "$RECIPE_PATH")" ]]
+          jq -e --arg sha "$GITHUB_SHA" --arg ref "$RECIPE_REF" --arg base "$RECIPE_BASE" '
+            .created == false and .deleted == false and .forced == false and
+            .before == $base and .after == $sha and .ref == $ref
+          ' "$GITHUB_EVENT_PATH" >/dev/null
+      - name: Produce and verify a self-contained bundle of the pinned public ref
+        id: bundle
+        run: |
+          set -euo pipefail
+          umask 077
+          temp="$(mktemp -d "$RUNNER_TEMP/vm2-source-work.XXXXXXXX")"
+          trap 'rm -rf -- "$temp"' EXIT
+          out="$(mktemp -d "$RUNNER_TEMP/vm2-source-output.XXXXXXXX")"
+          src="$temp/source.git"
+          verify="$temp/verify.git"
+          branch="${SOURCE_REF#refs/heads/}"
+          bundle="$out/source.bundle"
+          g() {
+            env -i PATH=/usr/bin:/bin LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 \
+              /usr/bin/git -c credential.helper= -c core.hooksPath=/dev/null "$@"
+          }
+          g init -q --bare --object-format=sha1 --initial-branch="$branch" "$src"
+          # Bundle v2 does not encode a shallow boundary. Fetch only this ref's ancestry,
+          # with no tags or submodules and no checkout of candidate code.
+          g -C "$src" -c http.followRedirects=false fetch --quiet --no-tags --no-recurse-submodules \
+            "$SOURCE_URL" "$SOURCE_REF:$SOURCE_REF"
+          [[ "$(g -C "$src" rev-parse --is-shallow-repository)" == false ]]
+          [[ "$(g -C "$src" symbolic-ref HEAD)" == "$SOURCE_REF" ]]
+          [[ "$(g -C "$src" for-each-ref --format='%(refname)')" == "$SOURCE_REF" ]]
+          [[ "$(g -C "$src" rev-parse HEAD "$SOURCE_REF")" == "$(printf '%s\n%s' "$SOURCE_SHA" "$SOURCE_SHA")" ]]
+          [[ "$(g -C "$src" rev-parse HEAD^{tree})" == "$SOURCE_TREE" ]]
+          [[ "$(g -C "$src" rev-parse HEAD:package-lock.json)" == "$LOCK_BLOB" ]]
+          lock_sha="$(g -C "$src" show HEAD:package-lock.json | sha256sum | cut -d ' ' -f1)"
+          [[ "$lock_sha" == "$LOCK_SHA256" ]]
+          g -C "$src" bundle create --version=2 "$bundle" "$SOURCE_REF"
+          bytes="$(stat -c %s -- "$bundle")"
+          (( bytes > 0 && bytes <= 64 * 1024 * 1024 ))
+          [[ "$(g bundle list-heads "$bundle")" == "$SOURCE_SHA $SOURCE_REF" ]]
+
+          # Prove the file stands alone before publication, without running source code.
+          g init -q --bare --object-format=sha1 --initial-branch="$branch" "$verify"
+          g -C "$verify" bundle verify "$bundle"
+          g -C "$verify" fetch --quiet --no-tags --no-recurse-submodules "$bundle" "$SOURCE_REF:$SOURCE_REF"
+          [[ "$(g -C "$verify" rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          [[ "$(g -C "$verify" rev-parse HEAD^{tree})" == "$SOURCE_TREE" ]]
+          [[ "$(g -C "$verify" rev-parse --is-shallow-repository)" == false ]]
+          g -C "$verify" fsck --connectivity-only --no-reflogs
+
+          bundle_sha="$(sha256sum "$bundle" | cut -d ' ' -f1)"
+          recipe_sha="$(sha256sum "$RECIPE_PATH" | cut -d ' ' -f1)"
+          jq -nS \
+            --arg repository_id "$GITHUB_REPOSITORY_ID" --arg workflow_ref "$GITHUB_WORKFLOW_REF" \
+            --arg recipe_sha "$recipe_sha" --arg recipe_commit "$GITHUB_SHA" --arg run_id "$GITHUB_RUN_ID" \
+            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" --arg git_version "$(g --version)" \
+            --arg source_url "$SOURCE_URL" --arg source_ref "$SOURCE_REF" --arg source_sha "$SOURCE_SHA" \
+            --arg source_tree "$SOURCE_TREE" --arg lock_blob "$LOCK_BLOB" --arg lock_sha "$LOCK_SHA256" \
+            --arg bundle_sha "$bundle_sha" --argjson bundle_bytes "$bytes" \
+            '{schema:"mcp-vm2-offline-source/v1",scope:"offline-source-only",releaseEligible:false,
+              repositoryId:$repository_id,workflowRef:$workflow_ref,recipeCommit:$recipe_commit,recipeSha256:$recipe_sha,
+              runId:$run_id,runAttempt:$run_attempt,gitVersion:$git_version,sourceUrl:$source_url,
+              sourceRef:$source_ref,sourceSha:$source_sha,sourceTree:$source_tree,lockBlob:$lock_blob,
+              lockSha256:$lock_sha,bundle:{name:"source.bundle",sha256:$bundle_sha,bytes:$bundle_bytes}}' > "$out/manifest.json"
+          manifest_sha="$(sha256sum "$out/manifest.json" | cut -d ' ' -f1)"
+          printf 'OFFLINE_SOURCE_BUNDLE_READY bytes=%s bundle_sha256=%s manifest_sha256=%s source_sha=%s source_tree=%s\n' \
+            "$bytes" "$bundle_sha" "$manifest_sha" "$SOURCE_SHA" "$SOURCE_TREE"
+          printf 'artifact_dir=%s\n' "$out" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vm2-offline-source-e9af0da5-${{ github.run_id }}
+          path: |
+            ${{ steps.bundle.outputs.artifact_dir }}/source.bundle
+            ${{ steps.bundle.outputs.artifact_dir }}/manifest.json
+          if-no-files-found: error
+          overwrite: false
+          compression-level: 0
+          retention-days: 1
