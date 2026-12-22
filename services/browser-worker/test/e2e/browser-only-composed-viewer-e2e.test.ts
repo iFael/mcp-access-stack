@@ -434,6 +434,8 @@ const NATIVE_RETIREMENT_STEPS = new Set([
 ]);
 const NATIVE_CHILD_CLEANUP_STEPS = new Set([
   ...NATIVE_RETIREMENT_STEPS, "drain-exact-page", "worker-listener", "fixture-https", "browser-shutdown", "fixture-files",
+  "browser-observer-close", "browser-driver-close", "browser-context-close",
+  "browser-driver-finalize", "browser-context-close-event",
 ]);
 const NATIVE_CHILD_CLEANUP_CODES = new Set(["deadline", "assertion", "failed"]);
 const NATIVE_RETIREMENT_PROGRESS_PREFIX = "[vm2-native-child-retirement] ";

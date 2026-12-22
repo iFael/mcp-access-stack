@@ -36,6 +36,7 @@ let driver;
 let runtime;
 let finishOwnedBrowser;
 let disposeOwnedBrowser;
+let browserShutdownStep = "browser-shutdown";
 let dnrUpstream;
 const dnrSockets = new Set();
 const mark = phase => process.stderr.write("DNR fixture: " + phase + "\n");
@@ -251,10 +252,15 @@ box.addEventListener("input", () => { if (box.value === "x") mark.style.backgrou
     // value, consuming its rejection, or sending a second close.
     const watchClose = function (...args) {
       const watching = this === browser && ++closeAttempts === 1;
+      if (watching) browserShutdownStep = "browser-context-close";
       const closing = closeContext.apply(this, args);
       if (watching) {
         void closing.then(
-          () => { closeSettled = true; closeFulfilled = true; },
+          () => {
+            closeSettled = true;
+            closeFulfilled = true;
+            browserShutdownStep = "browser-driver-finalize";
+          },
           () => { closeSettled = true; },
         );
       }
@@ -272,11 +278,14 @@ box.addEventListener("input", () => { if (box.value === "x") mark.style.backgrou
     finishOwnedBrowser = async shutdown => {
       // Lifetime abort already asked to close this exact observer. Join its
       // existing close before requesting the whole-context shutdown.
+      browserShutdownStep = "browser-observer-close";
       await observerClosed;
       assert.equal(observer.isClosed(), true);
       mark("owned observer closed before browser shutdown");
+      browserShutdownStep = "browser-driver-close";
       await shutdown();
       assert.ok(closeAttempts === 1 && closeFulfilled && !closeWasEarly, "Expected one fulfilled owned persistent Chromium close");
+      browserShutdownStep = "browser-context-close-event";
       await contextClosed;
       assert.ok(closeObservedInFlight, "Expected the owned persistent context close event during its close");
     };
@@ -838,8 +847,9 @@ box.addEventListener("input", () => { if (box.value === "x") mark.style.backgrou
   } catch (error) {
     // A failed/timed-out observer join still leaves normal cleanup responsible
     // for the browser; initiate it once without extending the failed deadline.
+    const failedStep = browserShutdownStep;
     void beginShutdown().catch(() => {});
-    reportCleanup("browser-shutdown", error);
+    reportCleanup(failedStep, error);
     cleanupErrors.push(error);
   } finally {
     try { disposeOwnedBrowser?.(); }
