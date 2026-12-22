@@ -1,0 +1,95 @@
+name: VM2 catalog generation only
+on:
+  push:
+    branches: [validation/vm2-catalog-generation]
+permissions:
+  contents: read
+concurrency:
+  group: vm2-catalog-generation-once
+  cancel-in-progress: false
+jobs:
+  generate:
+    if: >-
+      github.repository_id == '1379020190' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/validation/vm2-catalog-generation' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_BASE: 0a179c8c08967da00e0adab19c8a013be509912f
+      EXPECTED_INPUTS: 78d1839f650b94ba203095d99821a7fcf49e231e9d3dc805d467241a92dc461a
+      RECIPE: .github/workflows/vm2-catalog-generation-once.yml
+      MANIFEST: services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the reviewed inputs before executing code
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_BASE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_INPUTS" =~ ^[a-f0-9]{64}$ ]]
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $EXPECTED_BASE" ]]
+          jq -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg base "$EXPECTED_BASE" \
+            '.created == false and .deleted == false and .forced == false and
+             .before == $base and .after == $sha and .ref == $ref' \
+             "$GITHUB_EVENT_PATH" >/dev/null
+          [[ "$(git diff --name-only "$EXPECTED_BASE" HEAD -- .github/workflows)" == "$RECIPE" ]]
+          [[ "$(git diff --diff-filter=A --name-only "$EXPECTED_BASE" HEAD -- "$RECIPE")" == "$RECIPE" ]]
+          git diff --quiet "$EXPECTED_BASE" HEAD -- "$MANIFEST"
+          python3 - <<'PY'
+          import hashlib, os, subprocess
+          excluded = {os.fsencode(os.environ[key]) for key in ("RECIPE", "MANIFEST")}
+          raw = subprocess.check_output(["git", "ls-tree", "-r", "-z", "--full-tree", "HEAD"])
+          payload = b"".join(row + b"\0" for row in raw.split(b"\0") if row
+                             and row.split(b"\t", 1)[1] not in excluded)
+          if hashlib.sha256(payload).hexdigest() != os.environ["EXPECTED_INPUTS"]:
+              raise SystemExit("Reviewed source tree mismatch")
+          PY
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Generate and check the canonical catalog
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build --workspace @vs-code-gpt/shared
+          npm run build --workspace @mcp-access-stack/edge-protocol
+          npm run build --workspace @vs-code-gpt/local-agent
+          npm run build --workspace @mcp-access-stack/mcp-owner-auth
+          node --import tsx tooling/mcp/generate-edge-control-plane-manifest.ts
+          node --import tsx tooling/mcp/generate-edge-control-plane-manifest.ts --check
+          ./node_modules/.bin/tsc --noEmit -p services/mcp-edge-gateway/tsconfig.json
+          node tooling/testing/run-jest.mjs \
+            --config services/mcp-edge-gateway/jest.config.ts --runInBand --runTestsByPath \
+            services/mcp-edge-gateway/test/manifest-parity.test.ts \
+            services/mcp-edge-gateway/test/browser-latency.test.ts
+          [[ "$(git status --porcelain=v1 --untracked-files=all)" == " M $MANIFEST" ]]
+          test -f "$MANIFEST" && test ! -L "$MANIFEST"
+          out="$RUNNER_TEMP/vm2-catalog-only"
+          mkdir -m 0700 -- "$out"
+          install -m 0644 -- "$MANIFEST" "$out/mcp-tool-manifest.ts"
+          lock_sha="$(sha256sum package-lock.json | cut -d' ' -f1)"
+          blob="$(git hash-object -- "$MANIFEST")"
+          (
+            cd "$out"
+            printf 'base_sha=%s\nsource_sha=%s\ninputs_sha256=%s\nlock_sha256=%s\nmanifest_blob=%s\nrun_id=%s\nrun_attempt=%s\n' \
+              "$EXPECTED_BASE" "$GITHUB_SHA" "$EXPECTED_INPUTS" "$lock_sha" "$blob" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            sha256sum mcp-tool-manifest.ts
+          ) > "$out/evidence.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vm2-catalog-generation-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/vm2-catalog-only/mcp-tool-manifest.ts
+            ${{ runner.temp }}/vm2-catalog-only/evidence.txt
+          if-no-files-found: error
+          retention-days: 1

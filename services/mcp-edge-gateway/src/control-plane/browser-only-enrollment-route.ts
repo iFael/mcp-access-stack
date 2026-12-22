@@ -176,11 +176,16 @@ export class BrowserOnlyEnrollmentRoute {
         const shown = await this.sites.begin(request, revoke ? "revoke" : "approve");
         if (!shown) return empty(404);
         const destinations = shown.ceiling.sites.map(site => "<li><code>" + textValue(site.siteId) +
-          "</code> " + textValue(site.origin) + "</li>").join("");
-        return page((revoke ? "<p>Revogar a autorização de navegação da VM2, mesmo desconectada.</p>" :
+          "</code> " + textValue(site.origin) + (!revoke && site.mcpRead ?
+            " (listar somente a aba autorizada e enviar uma imagem da aba ao chat, a pedido do proprietário)" : "") +
+          "</li>").join("");
+        const limits = shown.ceiling.sites.some(site => site.mcpRead)
+          ? "não abre uma aba nem autoriza controle ou acesso ao visualizador. Somente os sites marcados permitem leitura no chat."
+          : "não abre uma aba e não autoriza imagem ou controle.";
+        return page((revoke ? "<p>Revogar a autorização de navegação e leitura da VM2, mesmo desconectada.</p>" :
           "<p>Permitir ao cliente MCP registrado <code>" + textValue(shown.ceiling.clientId) +
           "</code> abrir somente os seguintes sites na VM2 auxiliar. Esta ação não liga o dispositivo, " +
-          "não abre uma aba e não autoriza imagem ou controle.</p><ul>" + destinations + "</ul>") +
+          limits + "</p><ul>" + destinations + "</ul>") +
           form(revoke ? "confirm_sites_revoke" : "confirm_sites", choiceFields(shown) + password,
             revoke ? "Confirmar revogação" : "Autorizar estes sites"));
       }
