@@ -1,0 +1,317 @@
+name: VM2 corrected consolidated isolated qualification
+on:
+  push:
+    branches: [validation/vm2-browser-consolidated-pin]
+permissions:
+  contents: read
+concurrency:
+  group: vm2-browser-consolidated-pin-once
+  cancel-in-progress: false
+jobs:
+  qualification-pin:
+    if: >-
+      github.repository_id == '1379020190' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/validation/vm2-browser-consolidated-pin' &&
+      github.run_attempt == '1'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_BASE: 0a179c8c08967da00e0adab19c8a013be509912f
+      EXPECTED_INPUTS: a095f694fd6bec65ccf123fa348c8c245115f4c5518532c23f47881d0229eaea
+      WORKERD_TEST_SHA256: abde3b134ba2a1d2749f667ec6ad7aa5172abe0ee9e9463324f59da105277e1d
+      RECIPE: .github/workflows/vm2-browser-consolidated-pin.yml
+      MANIFEST: services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts
+      ROLLOUT: tooling/release/edge-catalog-rollout.json
+      WORKERD_TEST: services/mcp-edge-gateway/test/workerd/vm2-read.qualification.ts
+      LOCK_SHA256: 496e3638d92292da6868cb1c56fe72643c41ed2cf21b99c273900a74268afe43
+      QUALIFICATION_SHA256: 0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3
+      DERIVER_SHA256: 17be795c097bb584fb575f364f4891d6b76b2731081c6524d43479f8a6ba4062
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - name: Verify reviewed tree and single non-forced branch push
+        run: |
+          set -euo pipefail
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $EXPECTED_BASE" ]]
+          [[ "$(git diff --name-only "$EXPECTED_BASE" HEAD -- .github/workflows)" == "$RECIPE" ]]
+          [[ "$(git diff --diff-filter=A --name-only "$EXPECTED_BASE" HEAD -- "$RECIPE")" == "$RECIPE" ]]
+          git diff --quiet "$EXPECTED_BASE" HEAD -- "$MANIFEST" "$ROLLOUT" package-lock.json \
+            tooling/release/build-credential-qualification-runtime.mjs tooling/ci/install-windows-dependencies.sh
+          node --input-type=module <<'AUTH'
+          import assert from "node:assert/strict";
+          import { execFileSync } from "node:child_process";
+          import { createHash } from "node:crypto";
+          import { readFileSync } from "node:fs";
+          const env = process.env;
+          const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+          assert(event.created === false && event.deleted === false && event.forced === false &&
+            event.before === env.EXPECTED_BASE && event.after === env.GITHUB_SHA && event.ref === env.GITHUB_REF);
+          const git = (...args) => execFileSync("git", args, { maxBuffer: 4 * 1024 * 1024 });
+          const payload = git("ls-tree", "-r", "-z", "--full-tree", "HEAD").toString("utf8").split("\0")
+            .filter(row => row && ![env.RECIPE, env.MANIFEST, env.ROLLOUT].includes(row.split("\t")[1]))
+            .map(row => row + "\0").join("");
+          const hash = value => createHash("sha256").update(value).digest("hex");
+          assert.equal(hash(payload), env.EXPECTED_INPUTS);
+          assert.equal(hash(git("cat-file", "blob", "HEAD:package-lock.json")), env.LOCK_SHA256);
+          AUTH
+      - name: Match the stock synthetic runtime historical pin (same Windows lane)
+        run: |
+          set -euo pipefail
+          [[ "$(node --version)" == v26.15.1 ]]
+          bash tooling/ci/install-windows-dependencies.sh
+          [[ "$(node -p "require('esbuild').version")" == 0.28.1 ]]
+          node tooling/release/build-credential-qualification-runtime.mjs
+          printf '%s  %s\n' "$QUALIFICATION_SHA256" \
+            services/mcp-gateway/dist/credentials/qualification-runtime.js | sha256sum -c -
+  qualify:
+    needs: qualification-pin
+    if: >-
+      github.repository_id == '1379020190' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/validation/vm2-browser-consolidated-pin' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_BASE: 0a179c8c08967da00e0adab19c8a013be509912f
+      EXPECTED_INPUTS: a095f694fd6bec65ccf123fa348c8c245115f4c5518532c23f47881d0229eaea
+      WORKERD_TEST_SHA256: abde3b134ba2a1d2749f667ec6ad7aa5172abe0ee9e9463324f59da105277e1d
+      RECIPE: .github/workflows/vm2-browser-consolidated-pin.yml
+      MANIFEST: services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts
+      ROLLOUT: tooling/release/edge-catalog-rollout.json
+      WORKERD_TEST: services/mcp-edge-gateway/test/workerd/vm2-read.qualification.ts
+      LOCK_SHA256: 496e3638d92292da6868cb1c56fe72643c41ed2cf21b99c273900a74268afe43
+      QUALIFICATION_SHA256: 0df47cd36d156afc400089204ed701c99a86a8aad04e71fd0d494d97b205a5c3
+      DERIVER_SHA256: 17be795c097bb584fb575f364f4891d6b76b2731081c6524d43479f8a6ba4062
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the one reviewed source tree
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_BASE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$EXPECTED_INPUTS" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$WORKERD_TEST_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $EXPECTED_BASE" ]]
+          jq -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg base "$EXPECTED_BASE" \
+            '.created == false and .deleted == false and .forced == false and
+             .before == $base and .after == $sha and .ref == $ref' \
+            "$GITHUB_EVENT_PATH" >/dev/null
+          [[ "$(git diff --name-only "$EXPECTED_BASE" HEAD -- .github/workflows)" == "$RECIPE" ]]
+          [[ "$(git diff --diff-filter=A --name-only "$EXPECTED_BASE" HEAD -- "$RECIPE")" == "$RECIPE" ]]
+          git diff --quiet "$EXPECTED_BASE" HEAD -- "$MANIFEST" "$ROLLOUT" package-lock.json
+          printf '%s  %s\n' "$LOCK_SHA256" package-lock.json | sha256sum -c -
+          printf '%s  %s\n' "$WORKERD_TEST_SHA256" "$WORKERD_TEST" | sha256sum -c -
+          python3 - <<'PY'
+          import hashlib, os, subprocess
+          keys = ("RECIPE", "MANIFEST", "ROLLOUT")
+          excluded = {os.fsencode(os.environ[key]) for key in keys}
+          raw = subprocess.check_output(["git", "ls-tree", "-r", "-z", "--full-tree", "HEAD"])
+          payload = b"".join(row + b"\0" for row in raw.split(b"\0") if row
+                             and row.split(b"\t", 1)[1] not in excluded)
+          if hashlib.sha256(payload).hexdigest() != os.environ["EXPECTED_INPUTS"]:
+              raise SystemExit("Reviewed consolidated source tree mismatch")
+          PY
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Install locked Linux dependencies for the focused suite
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          [[ "$(node -p "require('esbuild').version")" == 0.28.1 ]]
+      - name: Generate catalog and derive exact rollout target offline
+        run: |
+          set -euo pipefail
+          npm run build --workspace @vs-code-gpt/shared
+          npm run build --workspace @mcp-access-stack/edge-protocol
+          npm run build --workspace @vs-code-gpt/local-agent
+          npm run build --workspace @mcp-access-stack/mcp-owner-auth
+          tmp="$RUNNER_TEMP/vm2-consolidated-validation"
+          mkdir -m 0700 -- "$tmp"
+          git show "$EXPECTED_BASE:$MANIFEST" > "$tmp/baseline-manifest.ts"
+          git show "$EXPECTED_BASE:$ROLLOUT" > "$tmp/baseline-rollout.json"
+          node --import tsx tooling/mcp/generate-edge-control-plane-manifest.ts
+          node --import tsx tooling/mcp/generate-edge-control-plane-manifest.ts --check
+          cat > "$tmp/derive-rollout.mjs" <<'DERIVER'
+          // Temporary offline CI recipe only; not part of the deployable product.
+          import assert from "node:assert/strict";
+          import { readFileSync, writeFileSync } from "node:fs";
+          const [baselineManifestPath, finalManifestPath, baselineRolloutPath, outputPath] = process.argv.slice(2);
+          assert.ok(baselineManifestPath && finalManifestPath && baselineRolloutPath && outputPath && process.argv.length === 6);
+          const previousRevision = "e06684aeebfd824d581ac112189e94dd8b856282b6226dbed27bc26a266ddbf0";
+          const previousToolCount = 149;
+          const added = ["browser_vm2_close", "browser_vm2_read"];
+          const sha = /^[a-f0-9]{64}$/u;
+          const marker = "// GENERATED FILE. DO NOT EDIT.\n";
+          function literal(source, name) {
+            const points = source.split("export const " + name + " = ");
+            assert.equal(points.length, 2, "Generated export must exist exactly once");
+            const value = points[1].split(/(?: as const)?;\n/u)[0];
+            return JSON.parse(value);
+          }
+          function catalog(file) {
+            const source = readFileSync(file, "utf8");
+            assert.ok(source.startsWith(marker) && !source.includes("\r"), "Not the untouched generated format");
+            const list = literal(source, "EDGE_MCP_TOOL_MANIFEST");
+            const meta = literal(source, "EDGE_MCP_CATALOG_METADATA");
+            const scope = literal(source, "EDGE_MCP_REQUIRED_SCOPE");
+            assert.ok(Array.isArray(list) && sha.test(meta.contractRevision) && meta.toolCount === list.length);
+            const tools = new Map(list.map(tool => [tool.name, tool]));
+            assert.equal(tools.size, meta.toolCount, "Duplicate tool");
+            assert.equal(scope, "workspaces:read", "MCP scope changed");
+            return { ...meta, tools };
+          }
+          function strictObject(schema, expectedProperties, expectedRequired) {
+            assert.equal(schema.type, "object");
+            assert.equal(schema.additionalProperties, false);
+            assert.deepEqual(Object.keys(schema.properties).sort(), [...expectedProperties].sort());
+            assert.deepEqual([...schema.required].sort(), [...expectedRequired].sort());
+          }
+          const oldCatalog = catalog(baselineManifestPath);
+          const finalCatalog = catalog(finalManifestPath);
+          assert.equal(oldCatalog.toolCount, previousToolCount);
+          assert.notEqual(finalCatalog.contractRevision, previousRevision);
+          assert.notEqual(finalCatalog.contractRevision, oldCatalog.contractRevision);
+          for (const [name, tool] of oldCatalog.tools) {
+            assert.deepEqual(finalCatalog.tools.get(name), tool, "Existing tool definition changed: " + name);
+          }
+          assert.deepEqual([...finalCatalog.tools.keys()].filter(name => !oldCatalog.tools.has(name)).sort(), added);
+          const close = finalCatalog.tools.get("browser_vm2_close");
+          strictObject(close.inputSchema, ["tabId", "closeOperationId"], ["tabId", "closeOperationId"]);
+          assert.ok(close.inputSchema.properties.tabId.pattern.includes("vm2-tab:"));
+          assert.equal(close.inputSchema.properties.closeOperationId.type, "string");
+          strictObject(close.outputSchema, ["tabId", "completed"], ["tabId", "completed"]);
+          assert.equal(close.outputSchema.properties.completed.const, true);
+          const read = finalCatalog.tools.get("browser_vm2_read").inputSchema;
+          strictObject(read, ["operation", "openOperationId", "captureId"], ["operation", "openOperationId"]);
+          assert.deepEqual([...read.properties.operation.enum].sort(), ["screenshot", "tabs"]);
+          assert.equal(read.anyOf.length, 2);
+          for (const branch of read.anyOf) {
+            const names = branch.properties.operation.const === "tabs" ? ["operation", "openOperationId"] : ["operation", "openOperationId", "captureId"];
+            strictObject(branch, names, names);
+          }
+          const rollout = JSON.parse(readFileSync(baselineRolloutPath, "utf8"));
+          assert.deepEqual(Object.keys(rollout).sort(), ["mode", "origin", "previousRevision", "previousToolCount", "requiredTools", "targetRevision", "targetToolCount", "worker"]);
+          assert.equal(rollout.worker, "mcp-access-stack");
+          assert.equal(rollout.mode, "catalog");
+          assert.equal(rollout.previousRevision, previousRevision);
+          assert.equal(rollout.previousToolCount, previousToolCount);
+          assert.equal(rollout.targetRevision, oldCatalog.contractRevision);
+          assert.equal(rollout.targetToolCount, oldCatalog.toolCount);
+          assert.equal(new Set(rollout.requiredTools).size, rollout.requiredTools.length);
+          assert.ok(rollout.requiredTools.every(name => oldCatalog.tools.has(name)));
+          const candidate = {
+            ...rollout,
+            targetRevision: finalCatalog.contractRevision,
+            targetToolCount: finalCatalog.toolCount,
+            requiredTools: [...rollout.requiredTools, ...added],
+          };
+          writeFileSync(outputPath, JSON.stringify(candidate, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+          console.log(JSON.stringify({ previousRevision, previousToolCount, targetRevision: candidate.targetRevision,
+            targetToolCount: candidate.targetToolCount, added }));
+          DERIVER
+          printf '%s  %s\n' "$DERIVER_SHA256" "$tmp/derive-rollout.mjs" | sha256sum -c -
+          node "$tmp/derive-rollout.mjs" "$tmp/baseline-manifest.ts" "$MANIFEST" \
+            "$tmp/baseline-rollout.json" "$tmp/edge-catalog-rollout.json"
+          test -f "$ROLLOUT" && test ! -L "$ROLLOUT"
+          cp -- "$tmp/edge-catalog-rollout.json" "$ROLLOUT"
+      - name: Test catalog, close and previously failing rollout checks
+        run: |
+          set -euo pipefail
+          ./node_modules/.bin/tsc --noEmit -p services/mcp-edge-gateway/tsconfig.json
+          node tooling/testing/run-jest.mjs \
+            --config packages/mcp-core/jest.config.ts --runInBand --runTestsByPath \
+            packages/mcp-core/test/browser-only-close-ipc.test.ts \
+            packages/mcp-core/test/browser-only-lifecycle-close.test.ts
+          node tooling/testing/run-jest.mjs \
+            --config services/mcp-edge-gateway/jest.config.ts --runInBand --runTestsByPath \
+            services/mcp-edge-gateway/test/manifest-parity.test.ts \
+            services/mcp-edge-gateway/test/browser-latency.test.ts \
+            services/mcp-edge-gateway/test/browser-only-close-authority.test.ts
+          tmp="$RUNNER_TEMP/vm2-consolidated-validation"
+          node tooling/testing/run-jest.mjs \
+            --config services/mcp-edge-gateway/jest.config.ts --runInBand --runTestsByPath \
+            services/mcp-edge-gateway/test/control-plane.test.ts \
+            services/mcp-edge-gateway/test/device-admin-dashboard.test.ts \
+            --testNamePattern 'reserves authenticated VM2 close|requires an independent explicit sites decision and can revoke it without a connector' \
+            --json --outputFile "$tmp/close-focused.json"
+          node --input-type=module - "$tmp/close-focused.json" <<'JEST'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          const results = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          const passed = results.testResults.flatMap(item => item.assertionResults)
+            .filter(item => item.status === "passed").map(item => item.fullName);
+          for (const expected of [/reserves authenticated VM2 close/u, /requires an independent explicit sites decision and can revoke it without a connector/u]) {
+            assert(passed.some(name => expected.test(name)), "Required close test did not pass");
+          }
+          JEST
+          node --test \
+            --test-name-pattern 'release rollout is pinned to the generated MCP catalog|rollout config is strict and the source must match its target catalog|candidate config must contain the exact planned new plain variable' \
+            tooling/release/activate-edge-catalog.test.mjs \
+            tooling/release/stage-edge-cas-candidate.test.mjs
+      - name: Qualify Workerd abort and revocation on loopback
+        run: |
+          set -euo pipefail
+          command -v openssl >/dev/null
+          tmp="$RUNNER_TEMP/vm2-consolidated-validation"
+          node --import tsx --test --test-reporter=tap "$WORKERD_TEST" | tee "$tmp/workerd.tap"
+          node --input-type=module - "$tmp/workerd.tap" <<'TAP'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          const report = readFileSync(process.argv[2], "utf8");
+          const count = name => Number(new RegExp("^# " + name + "\\s+(\\d+)$", "mu").exec(report)?.[1]);
+          assert(count("tests") > 0 && count("pass") === count("tests") &&
+            count("fail") === 0 && count("skipped") === 0 &&
+            count("cancelled") === 0 && count("todo") === 0,
+          "Workerd must execute the qualification instead of skipping or deferring it");
+          TAP
+      - name: Seal only the generated manifest, rollout and exact provenance
+        run: |
+          set -euo pipefail
+          expected="$(printf ' M %s\n M %s\n' "$MANIFEST" "$ROLLOUT")"
+          [[ "$(git status --porcelain=v1 --untracked-files=all)" == "$expected" ]]
+          test -f "$MANIFEST" && test ! -L "$MANIFEST"
+          test -f "$ROLLOUT" && test ! -L "$ROLLOUT"
+          out="$RUNNER_TEMP/vm2-consolidated-evidence"
+          mkdir -m 0700 -- "$out"
+          install -m 0644 -- "$MANIFEST" "$out/mcp-tool-manifest.ts"
+          install -m 0644 -- "$ROLLOUT" "$out/edge-catalog-rollout.json"
+          mblob="$(git hash-object -- "$MANIFEST")"
+          rblob="$(git hash-object -- "$ROLLOUT")"
+          (
+            cd "$out"
+            printf 'base_sha=%s\nsource_sha=%s\ninputs_sha256=%s\nlock_sha256=%s\nqualification_sha256=%s\nworkerd_source_sha256=%s\nnode_version=%s\nqualification_runner=windows-latest\nqualification_node=v26.15.1\nmanifest_blob=%s\nrollout_blob=%s\nrun_id=%s\nrun_attempt=%s\n' \
+              "$EXPECTED_BASE" "$GITHUB_SHA" "$EXPECTED_INPUTS" "$LOCK_SHA256" "$QUALIFICATION_SHA256" \
+              "$WORKERD_TEST_SHA256" "$(node --version)" "$mblob" "$rblob" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            sha256sum mcp-tool-manifest.ts edge-catalog-rollout.json
+          ) > "$out/evidence.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vm2-consolidated-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/vm2-consolidated-evidence/mcp-tool-manifest.ts
+            ${{ runner.temp }}/vm2-consolidated-evidence/edge-catalog-rollout.json
+            ${{ runner.temp }}/vm2-consolidated-evidence/evidence.txt
+          if-no-files-found: error
+          retention-days: 1
