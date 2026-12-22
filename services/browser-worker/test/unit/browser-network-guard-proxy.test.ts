@@ -154,6 +154,38 @@ describe("BrowserNetworkGuardProxy", () => {
     } finally { socket.destroy(); }
   });
 
+  it("closes its active CONNECT tunnels when the guard stops", async () => {
+    const target = createNetServer(socket => socket.on("error", () => {}));
+    netServers.push(target);
+    const targetPort = await listenNet(target);
+    const authority = "127.0.0.1:" + targetPort;
+    const guard = new BrowserNetworkGuardProxy({ privateOrigins: [], deniedOrigins: [] });
+    guards.push(guard);
+    const url = await guard.start();
+    const client = netConnect(Number(url.port), url.hostname);
+    const upstreamClosed = once(target, "connection").then(([socket]) => once(socket as Socket, "close"));
+    const clientClosed = once(client, "close");
+    let stopping: Promise<void> | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await once(client, "connect");
+      const response = once(client, "data");
+      client.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n` +
+        `Proxy-Authorization: ${authorization(guard.credentials())}\r\n\r\n`);
+      expect(String((await response)[0])).toMatch(/^HTTP\/1\.1 200 /u);
+      stopping = guard.stop();
+      const result = await Promise.race([
+        Promise.all([stopping, clientClosed, upstreamClosed]).then(() => "closed"),
+        new Promise(resolve => { timer = setTimeout(() => resolve("deadline"), 1_000); }),
+      ]);
+      expect(result).toBe("closed");
+    } finally {
+      clearTimeout(timer);
+      client.destroy();
+      await stopping;
+    }
+  });
+
   it("survives an abrupt CONNECT upstream reset and remains usable", async () => {
     const resetTarget = createNetServer((socket) => {
       socket.on("error", () => undefined);
@@ -198,7 +230,7 @@ describe("BrowserNetworkGuardProxy", () => {
     guards.push(guard);
     await guard.start();
 
-    const server = (guard as unknown as { server?: Server }).server;
+    const server = (guard as unknown as { listener?: { server: Server } }).listener?.server;
     if (!server) throw new Error("Expected proxy server.");
     const clientError = server.listeners("clientError")[0] as (
       error: Error,
