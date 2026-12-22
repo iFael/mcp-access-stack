@@ -217,3 +217,27 @@ test("optional CI binding keeps stock transport separate and follows the protect
   assert.match(stock.with.path, /\/vm2-off-in$/u);
   assert.ok(steps.indexOf(extra) < steps.indexOf(stock));
 });
+
+test("bundle builds the complete internal dependency graph before packaging", async () => {
+  const { jobs } = await workflow();
+  const step = jobs.bundle.steps.find(item => item.run?.includes("browser-only-vm2-off-artifact.mjs build"));
+  assert.ok(step);
+  const lines = step.run.split("\n").map(line => line.trim());
+  const builds = lines.map(line => /^npm run build --workspace (\S+)$/u.exec(line)?.[1]).filter(Boolean);
+  const manifests = await Promise.all([
+    "packages/mcp-core", "packages/edge-protocol", "packages/update-control-contract",
+    "services/workspace-agent", "services/mcp-gateway", "services/browser-worker",
+  ].map(path => readFile(new URL(`../../${path}/package.json`, import.meta.url), "utf8").then(JSON.parse)));
+  assert.deepEqual(new Set(builds), new Set(manifests.map(manifest => manifest.name)));
+  assert.equal(builds.length, manifests.length, "no repeated internal build");
+  for (const manifest of manifests) {
+    const position = builds.indexOf(manifest.name);
+    for (const dependency of Object.keys(manifest.dependencies ?? {})) {
+      if (!/^@(?:vs-code-gpt|mcp-access-stack)\//u.test(dependency)) continue;
+      const earlier = builds.indexOf(dependency);
+      assert.ok(earlier >= 0 && earlier < position, `${dependency} must build before ${manifest.name}`);
+    }
+  }
+  const packageAt = lines.findIndex(line => line.startsWith("node deploy/linux/browser-only-vm2-off-artifact.mjs build "));
+  assert.ok(packageAt > lines.findLastIndex(line => /^npm run build --workspace /u.test(line)));
+});
