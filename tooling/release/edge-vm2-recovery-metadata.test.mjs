@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import * as shared from "../../packages/mcp-core/src/browser-only-launch-contract.ts";
-import {composeRecoveryPlacementMetadata,exactRecoveryBindingDelta,recoveryGuardedConfig} from "./edge-vm2-recovery-metadata.mjs";
+import {composeRecoveryPlacementMetadata,exactRecoveryBindingDelta,recoveryGuardedConfig,recoveryBindingDelta,recoverySourceBindingState} from "./edge-vm2-recovery-metadata.mjs";
 const u="12345678-1234-4321-9234-123456789012",id=n=>"12345678-1234-4321-9234-1234567890"+String(n).padStart(2,"0");
 const h=c=>c.repeat(64),issuer="03d80030c70857d1bf8645448ebbe316e066010982b2ab1f2aa23555bc129e28";
 const NATIVE="MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY",BOOT="MCP_VM2_HOST_LAUNCH_POLICY",REC="MCP_VM2_NATIVE_RECOVERY_ENABLED",PLACEMENT="MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY";
@@ -69,4 +69,11 @@ test("observe-only and placement metadata deltas add exact bindings and preserve
  assert.equal(exactRecoveryBindingDelta(before,pl,"observe",comparePreserve),false);
  assert.equal(exactRecoveryBindingDelta(obs,{...pl,MCP_SESSION:{type:"durable_object_namespace",namespace_id:"changed"}},"placement",comparePreserve),false);
  assert.equal(exactRecoveryBindingDelta(obs,{...pl,[PLACEMENT]:{type:"plain_text",text:"anything"}},"placement",comparePreserve),false);
+ assert.equal(recoveryBindingDelta(obs,obs,"preserve",comparePreserve),"unchanged");
+ assert.equal(recoverySourceBindingState(obs,"preserve",comparePreserve),"ready");
+ for(const bad of [before,pl,{...obs,[REC]:{type:"plain_text",text:"false"}},{...obs,unrelated:{type:"secret_text"}}]){
+   assert.notEqual(recoveryBindingDelta(obs,bad,"preserve",comparePreserve),"unchanged");
+ }
+ assert.notEqual(recoverySourceBindingState(before,"preserve",comparePreserve),"ready");
+ assert.notEqual(recoverySourceBindingState(pl,"preserve",comparePreserve),"ready");
 });

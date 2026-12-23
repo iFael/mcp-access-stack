@@ -34,6 +34,7 @@ on:
           - launch
           - preserve
           - recovery-observe
+          - recovery-preserve
           - recovery-placement
       vm2_native_rotation:
         description: Activate an independently verified atomic V2 native + launch rotation
@@ -133,7 +134,7 @@ jobs:
           rotation_receipt="$(awk 'match($0, /EDGE_CAS_STAGE_VM2_ROTATION_WITNESS_VERIFIED operation_id=/) { print substr($0,RSTART) }' <<< "$stage_log")"
           automation_receipt="$(awk 'match($0, /EDGE_CAS_STAGE_VM2_AUTOMATION_VERIFIED sha256=/) { print substr($0,RSTART) }' <<< "$stage_log")"
           if [[ -n "$automation_receipt" ]]; then
-            [[ "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve || "$EDGE_VM2_ROLLOUT_LANE" == recovery-observe || "$EDGE_VM2_ROLLOUT_LANE" == recovery-placement || "$EDGE_VM2_NATIVE_ROTATION" == true ]]
+            [[ "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve || "$EDGE_VM2_ROLLOUT_LANE" == recovery-observe || "$EDGE_VM2_ROLLOUT_LANE" == recovery-preserve || "$EDGE_VM2_ROLLOUT_LANE" == recovery-placement || "$EDGE_VM2_NATIVE_ROTATION" == true ]]
             [[ "$automation_receipt" =~ ^EDGE_CAS_STAGE_VM2_AUTOMATION_VERIFIED\ sha256=([a-f0-9]{64})$ ]]
             echo "vm2_automation_sha256=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
           fi
@@ -164,7 +165,7 @@ jobs:
           fi
           case "$EDGE_VM2_ROLLOUT_LANE" in
             none|"") [[ -z "$vm2_stage_receipt" ]] ;;
-            native|launch|preserve|recovery-observe|recovery-placement)
+            native|launch|preserve|recovery-observe|recovery-preserve|recovery-placement)
               [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid && "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]]
               [[ "$vm2_stage_receipt" == "EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=$EDGE_VM2_ROLLOUT_LANE$suffix version_id=$version_id" ]]
               ;;
@@ -198,10 +199,10 @@ jobs:
     env:
       EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
       EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
-      MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
-      MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
-      MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
-      MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS || '' }}
+      MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-preserve' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-preserve' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
+      MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-preserve' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-preserve' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS || '' }}
       VM2_STAGE_AUTOMATION_SHA256: ${{ needs.preflight.outputs.vm2_automation_sha256 }}
     permissions:
       contents: read

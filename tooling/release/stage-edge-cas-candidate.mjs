@@ -291,7 +291,7 @@ async function main() {
   const vm2 = input.vm2Lane !== "none";
   const addition = vm2 ? undefined : CATALOG.plannedPlainVarAddition;
   if (mode === "secret-file") {
-    if (["preserve","recovery-observe","recovery-terminal"].includes(input.vm2Lane)) deny("PRESERVE_SECRET_FILE_FORBIDDEN");
+    if (["preserve","recovery-observe","recovery-terminal","recovery-preserve"].includes(input.vm2Lane)) deny("PRESERVE_SECRET_FILE_FORBIDDEN");
     let verified,recovery;
     await writeStageSecretFile(process.env.MCP_CONTRACT_PREPARE_TOKEN, input.temp, { lane: input.vm2Lane,
       rotation: input.vm2Rotation, readRotationWitness: async locator => {
@@ -372,8 +372,8 @@ async function main() {
     const comparison = await compareWorkerVersions({ accountId: input.accountId, token: input.token,
       referenceVersionId: uploaded, vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation,vm2Automation:input.vm2Automation });
     verifyNoTrafficChange(baseline, { deploymentId: comparison.activeDeploymentId, activeVersionId: comparison.activeVersionId });
-    if (comparison.vm2BindingDelta !== (input.vm2Rotation || input.vm2Lane === "preserve" ? "unchanged" : "added") || comparison.runtimeMetadataParity !== "matching" ||
-        (input.vm2Lane === "preserve" ? comparison.scriptEtagEqual !== false || comparison.status !== "different_script" :
+    if (comparison.vm2BindingDelta !== (input.vm2Rotation || ["preserve","recovery-preserve"].includes(input.vm2Lane) ? "unchanged" : "added") || comparison.runtimeMetadataParity !== "matching" ||
+        (["preserve","recovery-preserve"].includes(input.vm2Lane) ? comparison.scriptEtagEqual !== false || comparison.status !== "different_script" :
           input.vm2Rotation ? typeof comparison.scriptEtagEqual !== "boolean" ||
           comparison.status !== (comparison.scriptEtagEqual ? "matching_script" : "different_script") :
           comparison.scriptEtagEqual !== true || comparison.status !== "matching_script"))
