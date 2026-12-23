@@ -4,8 +4,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { compareWorkerVersions, validRequestSignalRollout } from "./compare-cloudflare-worker-versions.mjs";
 import { readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
-import { vm2NativeRotation, vm2RolloutLane } from "./edge-vm2-launch-rollout.mjs";
-import { assertActivationNativeRotationWitness } from "./vm2-native-rotation-witness.mjs";
+import { vm2NativeRotation, vm2RolloutLane,isRecoveryLane } from "./edge-vm2-launch-rollout.mjs";
+import { assertActivationNativeRotationWitness,assertActivationRecoveryPlacementMetadata } from "./vm2-native-rotation-witness.mjs";
 
 const REVISION = /^[a-f0-9]{64}$/u;
 const TOOL = /^[a-z][a-z0-9_]{0,63}$/u;
@@ -88,6 +88,7 @@ export function parseInput(env, mode) {
       env.CLOUDFLARE_API_TOKEN.length < 12) deny("INPUT_INVALID");
   if (mode === "deploy" && (!UUID.test(env.EDGE_CATALOG_STAGE_OPERATION_ID ?? "") || env.EDGE_CATALOG_STAGE_OPERATION_ID === env.EDGE_CATALOG_OPERATION_ID)) deny("STAGE_OPERATION_INVALID");
   const vm2Lane = vm2RolloutLane(env);
+  if(vm2Lane==="recovery-terminal")deny("RECOVERY_TERMINAL_READ_ONLY");
   const vm2Automation=readVm2AutomationBindings(env);
   if(vm2AutomationCommitment(vm2Automation)!==(env.VM2_STAGE_AUTOMATION_SHA256??""))deny("VM2_AUTOMATION_STAGE_MISMATCH");
   if (mode === "prepare" &&
@@ -111,7 +112,7 @@ export function parseInput(env, mode) {
   };
 }
 export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
-  const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch" || input.vm2Lane === "preserve";
+  const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch" || input.vm2Lane === "preserve" || isRecoveryLane(input.vm2Lane);
   const bindingParity = vm2 ? p?.vm2BindingDelta === (phase === "before" && !input.vm2Rotation && input.vm2Lane !== "preserve" ? "added" : "unchanged") :
     catalog.plannedPlainVarAddition === undefined
     ? ["matching", "unverified"].includes(p?.bindingMetadataParity)
@@ -224,7 +225,7 @@ const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));
  * preparation failed: the pinned deployment then runs a script identical to the staged one. */
 export async function preflight(input, {compare = compareWorkerVersions, fetchImpl = fetch, codeOnly = false} = {}) {
   const first = await provenance(input, compare);
-  const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch" || input.vm2Lane === "preserve";
+  const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch" || input.vm2Lane === "preserve" || isRecoveryLane(input.vm2Lane);
   // Metadata-only VM2 transitions intentionally retain the same deployed JS.
   // "matching_script" alone can never mean the requested metadata is live.
   if (first?.status === "matching_script" && (!vm2 || first.activeVersionId === input.targetVersion)) {
@@ -257,7 +258,7 @@ export async function deployOnce(input, {
     }, {fetchImpl});
   } catch { deny("STAGE_INVENTORY_UNVERIFIED"); }
   if (observed?.count !== 1 || observed.versionId !== input.targetVersion) deny("STAGE_INVENTORY_UNVERIFIED");
-  if (input.vm2Rotation && phase !== "deployed") {
+  if ((input.vm2Rotation||input.vm2Lane==="recovery-placement") && phase !== "deployed") {
     if (typeof verifyRotation !== "function") deny("VM2_ROTATION_WITNESS_UNVERIFIED");
     try { await verifyRotation(); } catch { deny("VM2_ROTATION_WITNESS_UNVERIFIED"); }
   }
@@ -354,7 +355,7 @@ const BUILD_MISMATCH_ATTEMPTS = 20;
 const BUILD_MISMATCH_DELAY_MS = 30000;
 
 export async function prepareOnce(input, {compare = compareWorkerVersions, fetchImpl = fetch, sleep = sleepDefault, codeOnly = false} = {}) {
-  const metadataOnly = input.vm2Lane === "native" || input.vm2Lane === "launch" || input.vm2Lane === "preserve";
+  const metadataOnly = input.vm2Lane === "native" || input.vm2Lane === "launch" || input.vm2Lane === "preserve" || isRecoveryLane(input.vm2Lane);
   if (!UUID.test(input.newDeployment ?? "") ||
       !metadataOnly && (typeof input.prepareToken !== "string" || input.prepareToken.length < 43 ||
       input.prepareToken === input.token)) deny("PREPARE_INPUT_INVALID");
@@ -409,8 +410,12 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
     } else if (mode === "deploy") {
       const receipt = await deployOnce(input, {codeOnly: CATALOG.mode === "code-only" || input.vm2Lane !== "none", onWriteAcknowledged: id => console.log("EDGE_CATALOG_DEPLOYMENT_WRITE_ACK id=" + id),
         verifyRotation: async () => {
-          try { await assertActivationNativeRotationWitness(process.env); }
+          try { if(input.vm2Lane==="recovery-placement")await assertActivationRecoveryPlacementMetadata({...process.env,EXPECTED_CONTRACT_REVISION:CATALOG.targetRevision});
+            else await assertActivationNativeRotationWitness(process.env); }
           finally {
+            delete process.env.MCP_VM2_RECOVERY_METADATA_PLAN;
+            delete process.env.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY;
+            delete process.env.MCP_VM2_HOST_LAUNCH_POLICY;
             delete process.env.GH_TOKEN;
             delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
             delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;

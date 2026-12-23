@@ -34,6 +34,9 @@ on:
           - native
           - launch
           - preserve
+          - recovery-observe
+          - recovery-terminal
+          - recovery-placement
       vm2_native_rotation:
         description: Atomic rotation of existing V2 native + launch policy after authenticated OFF/owner witness
         required: false
@@ -90,7 +93,7 @@ jobs:
           case "$EDGE_VM2_ROLLOUT_LANE" in
             none|"") ;;
             native|launch) [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid && "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]] ;;
-            preserve)
+            preserve|recovery-observe|recovery-terminal|recovery-placement)
               [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid && "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]]
               [[ "$EXPECTED_CONTRACT_REVISION" =~ ^[a-f0-9]{64}$ ]]
               ;;
@@ -122,10 +125,10 @@ jobs:
       EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
       EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
       EDGE_VM2_ACQUIRE_ONLY: ${{ inputs.vm2_acquire_only }}
-      MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
-      MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
-      MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
-      MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS || '' }}
+      MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-terminal' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-terminal' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
+      MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-terminal' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-terminal' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS || '' }}
     permissions:
       contents: read
       actions: read
@@ -192,7 +195,7 @@ jobs:
           node --input-type=module -e 'import {verifyVm2AutomationJob} from "./tooling/release/vm2-native-rotation-witness.mjs"; await verifyVm2AutomationJob(process.env,"stage")'
           node tooling/release/stage-edge-cas-candidate.mjs preflight
           config="services/mcp-edge-gateway/wrangler.jsonc"
-          if [[ "$EDGE_VM2_ROLLOUT_LANE" == native || "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve ]]; then
+          if [[ "$EDGE_VM2_ROLLOUT_LANE" == native || "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve || "$EDGE_VM2_ROLLOUT_LANE" == recovery-observe || "$EDGE_VM2_ROLLOUT_LANE" == recovery-terminal || "$EDGE_VM2_ROLLOUT_LANE" == recovery-placement ]]; then
             config="services/mcp-edge-gateway/edge-vm2-launch-guarded.json"
           fi
           npx wrangler deploy --cwd . --config "$config" --dry-run \
@@ -212,7 +215,7 @@ jobs:
           node tooling/release/stage-edge-cas-candidate.mjs before
 
       - name: Prepare pinned public trust anchor for final VM2 artifact verification
-        if: ${{ inputs.vm2_native_rotation }}
+        if: ${{ inputs.vm2_native_rotation || inputs.vm2_rollout_lane == 'recovery-placement' }}
         shell: bash
         env:
           MCP_VM2_PUBLISHER_TRUSTED_ROOT_JSONL: ${{ vars.MCP_VM2_PUBLISHER_TRUSTED_ROOT_JSONL }}
@@ -261,8 +264,27 @@ jobs:
           console.log("EDGE_VM2_CANDIDATE_VERIFIED_OFF operation_id="+reply.operationId+" plan_sha256="+reply.planSha256);
           NODE
 
+      - name: Read exact recovery terminal without Edge write or launch
+        if: ${{ inputs.vm2_rollout_lane == 'recovery-terminal' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EDGE_CAS_STAGE_OPERATION_ID: ${{ inputs.operation_id }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
+          EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ steps.pins.outputs.deployment_id }}
+          EXPECTED_ACTIVE_VERSION_ID: ${{ steps.pins.outputs.version_id }}
+          EXPECTED_CONTRACT_REVISION: ${{ steps.pins.outputs.revision }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import {readRecoveryTerminalOnce} from './tooling/release/vm2-native-rotation-witness.mjs';
+          const t=await readRecoveryTerminalOnce(process.env);
+          console.log('EDGE_VM2_FAILED_TERMINAL_VERIFIED operation_id='+t.operationId+' intent_sha256='+t.intentSha256+' host_quiescent_sha256='+t.hostQuiescentSha256+' terminal_sha256='+t.terminalSha256+' generation='+t.connectionGeneration);
+          NODE
+
       - name: Upload tagged CAS Worker candidate without moving traffic
-        if: ${{ !inputs.vm2_acquire_only }}
+        if: ${{ !inputs.vm2_acquire_only && inputs.vm2_rollout_lane != 'recovery-terminal' }}
         id: upload
         shell: bash
         env:
@@ -273,24 +295,25 @@ jobs:
           MCP_BROWSER_ONLY_AUX_SLOT: ${{ inputs.vm2_rollout_lane == 'native' && secrets.MCP_BROWSER_ONLY_AUX_SLOT || '' }}
           MCP_BROWSER_ONLY_PROTECTED_INGRESS: ${{ inputs.vm2_rollout_lane == 'native' && secrets.MCP_BROWSER_ONLY_PROTECTED_INGRESS || '' }}
           MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT: ${{ inputs.vm2_rollout_lane == 'native' && secrets.MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT || '' }}
-          MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY: ${{ inputs.vm2_rollout_lane == 'native' && secrets.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY || '' }}
+          MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY: ${{ (inputs.vm2_rollout_lane == 'native' || inputs.vm2_rollout_lane == 'recovery-placement') && secrets.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY || '' }}
           MCP_BROWSER_ONLY_WATCH_PROFILE_ID: ${{ inputs.vm2_rollout_lane == 'native' && secrets.MCP_BROWSER_ONLY_WATCH_PROFILE_ID || '' }}
           MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI: ${{ inputs.vm2_rollout_lane == 'native' && secrets.MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI || '' }}
-          MCP_VM2_HOST_LAUNCH_POLICY: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && secrets.MCP_VM2_HOST_LAUNCH_POLICY || '' }}
+          MCP_VM2_HOST_LAUNCH_POLICY: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation || inputs.vm2_rollout_lane == 'recovery-placement') && secrets.MCP_VM2_HOST_LAUNCH_POLICY || '' }}
+          MCP_VM2_RECOVERY_METADATA_PLAN: ${{ inputs.vm2_rollout_lane == 'recovery-placement' && secrets.MCP_VM2_RECOVERY_METADATA_PLAN || '' }}
           MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && secrets.MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256 || '' }}
           MCP_VM2_LAUNCH_SIGNER_TOKEN: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && secrets.MCP_VM2_LAUNCH_SIGNER_TOKEN || '' }}
           MCP_VM2_LAUNCH_AUTHORITY_TOKEN: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && secrets.MCP_VM2_LAUNCH_AUTHORITY_TOKEN || '' }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ steps.pins.outputs.deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ steps.pins.outputs.version_id }}
           EXPECTED_CONTRACT_REVISION: ${{ steps.pins.outputs.revision }}
-          GH_TOKEN: ${{ inputs.vm2_native_rotation && github.token || '' }}
+          GH_TOKEN: ${{ (inputs.vm2_native_rotation || inputs.vm2_rollout_lane == 'recovery-placement') && github.token || '' }}
           MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256: ${{ vars.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256 }}
           MCP_VM2_PUBLISHER_GH_SHA256: ${{ vars.MCP_VM2_PUBLISHER_GH_SHA256 }}
         run: |
           set -euo pipefail
           umask 077
           secret_args=()
-          if [[ "$EDGE_VM2_ROLLOUT_LANE" != preserve ]]; then
+          if [[ "$EDGE_VM2_ROLLOUT_LANE" != preserve && "$EDGE_VM2_ROLLOUT_LANE" != recovery-observe ]]; then
             trap 'rm -f "$RUNNER_TEMP/edge-cas-candidate-secrets.json"' EXIT
             # The secret exists only in this protected step, not in checkout or artifacts.
             node tooling/release/stage-edge-cas-candidate.mjs secret-file
@@ -299,9 +322,9 @@ jobs:
           unset MCP_CONTRACT_PREPARE_TOKEN MCP_BROWSER_ONLY_AUX_SLOT MCP_BROWSER_ONLY_PROTECTED_INGRESS \
             MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY \
             MCP_BROWSER_ONLY_WATCH_PROFILE_ID MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI MCP_VM2_HOST_LAUNCH_POLICY \
-            MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256 MCP_VM2_LAUNCH_SIGNER_TOKEN MCP_VM2_LAUNCH_AUTHORITY_TOKEN GH_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+            MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256 MCP_VM2_LAUNCH_SIGNER_TOKEN MCP_VM2_LAUNCH_AUTHORITY_TOKEN MCP_VM2_RECOVERY_METADATA_PLAN GH_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           config="services/mcp-edge-gateway/wrangler.jsonc"
-          if [[ "$EDGE_VM2_ROLLOUT_LANE" == native || "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve ]]; then
+          if [[ "$EDGE_VM2_ROLLOUT_LANE" == native || "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve || "$EDGE_VM2_ROLLOUT_LANE" == recovery-observe || "$EDGE_VM2_ROLLOUT_LANE" == recovery-terminal || "$EDGE_VM2_ROLLOUT_LANE" == recovery-placement ]]; then
             config="services/mcp-edge-gateway/edge-vm2-launch-guarded.json"
           fi
           if ! npx wrangler versions upload --strict --keep-vars \
@@ -315,7 +338,7 @@ jobs:
           fi
 
       - name: Verify immutable version and unchanged active 100-percent deployment
-        if: ${{ !inputs.vm2_acquire_only }}
+        if: ${{ !inputs.vm2_acquire_only && inputs.vm2_rollout_lane != 'recovery-terminal' }}
         id: verify
         shell: bash
         env:

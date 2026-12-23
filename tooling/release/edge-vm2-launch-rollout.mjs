@@ -1,3 +1,4 @@
+import {recoveryGuardedConfig,recoveryBindingDelta,recoverySourceBindingState} from "./edge-vm2-recovery-metadata.mjs";
 import { createHash, createPublicKey } from "node:crypto";
 import path from "node:path";
 
@@ -27,6 +28,7 @@ const ADDITIONS = new Set([ENABLE_NAME, SIGNER_NAME, ...VM2_LAUNCH_STAGE_SECRETS
 const AUTO_FLAGS=["MCP_VM2_NATIVE_ROTATION_RECEIPT_ENABLED","MCP_VM2_NATIVE_ARTIFACT_ACQUIRE_ENABLED","MCP_VM2_OFF_INSTALL_AUTOMATION_ENABLED"];
 const AUTO_PINS=["MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT","MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID","MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS"];
 const AUTO_NAMES=[...AUTO_FLAGS,...AUTO_PINS];
+export const isRecoveryLane=lane=>["recovery-observe","recovery-terminal","recovery-placement"].includes(lane);
 const SUBJECTS=["repo:iFael@185357494/mcp-access-stack@1379020190:environment:public-release",
   "repo:iFael/mcp-access-stack:environment:public-release"];
 function validAutomation(v) {
@@ -42,10 +44,10 @@ export function readVm2AutomationBindings(env,lane=vm2RolloutLane(env),rotation=
   const enabled=env.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED??"";
   const present=AUTO_PINS.some(k=>typeof env[k]==="string"&&env[k]!=="");
   if(enabled===""||enabled==="false"){
-    if(present||rotation)deny("AUTOMATION_POLICY_INVALID");
+    if(present||rotation||isRecoveryLane(lane))deny("AUTOMATION_POLICY_INVALID");
     return null;
   }
-  if(enabled!=="true"||(lane!=="launch"&&lane!=="preserve"&&!rotation))deny("AUTOMATION_POLICY_INVALID");
+  if(enabled!=="true"||(lane!=="launch"&&lane!=="preserve"&&!isRecoveryLane(lane)&&!rotation))deny("AUTOMATION_POLICY_INVALID");
   const v=Object.fromEntries([...AUTO_FLAGS.map(k=>[k,"true"]),...AUTO_PINS.map(k=>[k,env[k]])]);
   if(!validAutomation(v))deny("AUTOMATION_POLICY_INVALID");
   return Object.freeze(v);
@@ -67,7 +69,7 @@ const deny = code => { throw new Error("EDGE_VM2_LAUNCH_" + code); };
 export function vm2RolloutLane(env = process.env) {
   const lane = env[VM2_ROLLOUT_LANE];
   if (lane === undefined || lane === "" || lane === "none") return "none";
-  if (lane === "native" || lane === "launch" || lane === "preserve") return lane;
+  if (lane === "native" || lane === "launch" || lane === "preserve" || isRecoveryLane(lane)) return lane;
   deny("LANE_INVALID");
 }
 export function vm2NativeRotation(env = process.env) {
@@ -82,12 +84,16 @@ const laneFlags = (lane, rotation) => rotation || lane === "preserve" ? [...NATI
   lane === "native" ? NATIVE_FLAGS : [ENABLE_NAME];
 
 export function guardedVm2LaunchConfig(config, sourcePath, lane, rotation = false, automation = null) {
+  if(isRecoveryLane(lane)){
+    if(rotation||!validAutomation(automation))deny("RECOVERY_LANE_INVALID");
+    return recoveryGuardedConfig(guardedVm2LaunchConfig(config,sourcePath,"preserve",false,automation),lane==="recovery-placement"?"placement":"observe");
+  }
   if (rotation && lane !== "native" || !["native", "launch", "preserve"].includes(lane) || !record(config) ||
       !path.isAbsolute(sourcePath) || config.main !== "src/index.ts" ||
       config.services !== undefined || config.env !== undefined || config.alias !== undefined ||
       config.route !== undefined || config.routes !== undefined ||
       !record(config.vars) || JSON.stringify(config.secrets?.required) !== '["MCP_CONTRACT_PREPARE_TOKEN"]' ||
-      [...ADDITIONS, ...NATIVE,...AUTO_NAMES].some(name => Object.hasOwn(config.vars, name)) ||
+      [...ADDITIONS, ...NATIVE,...AUTO_NAMES,"MCP_VM2_NATIVE_RECOVERY_ENABLED","MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY"].some(name => Object.hasOwn(config.vars, name)) ||
       automation!==null&&(!validAutomation(automation)||(lane!=="launch"&&lane!=="preserve"&&!rotation))) deny("BASE_CONFIG_DRIFT");
   const { $schema: _ignoredSchema, ...base } = config;
   return { ...base,
@@ -413,6 +419,7 @@ function prerequisites(bindings, lane) { return lane === "native" ? !hasAnyLaunc
  * never expose provider binding contents. Existing metadata (including A) is
  * normalized only for map/array descriptors and otherwise exact to compare. */
 export function observeVm2LaunchBindingDelta(activeValue, targetValue, lane, rotation = false, automation = null) {
+  if(isRecoveryLane(lane))return !rotation&&validAutomation(automation)?recoveryBindingDelta(activeValue,targetValue,lane.slice(9),observeVm2LaunchBindingDelta,automation):"unverified";
   if (rotation && lane !== "native" || !["native", "launch", "preserve"].includes(lane)) return "unverified";
   const active = byName(activeValue), target = byName(targetValue);
   if (!active || !target || automation!==null&&(!validAutomation(automation)||(lane!=="launch"&&lane!=="preserve"&&!rotation))) return "unverified";
@@ -451,6 +458,7 @@ export function observeVm2LaunchBindingDelta(activeValue, targetValue, lane, rot
   return absent ? "added" : "unchanged";
 }
 export function observeVm2LaunchSourceBindings(activeValue, lane, rotation = false, automation = null) {
+  if(isRecoveryLane(lane))return !rotation&&validAutomation(automation)?recoverySourceBindingState(activeValue,lane.slice(9),observeVm2LaunchBindingDelta,automation):"unverified";
   if (rotation && lane !== "native" || !["native", "launch", "preserve"].includes(lane)) return "unverified";
   const active = byName(activeValue);
   if (rotation || lane === "preserve") return observeVm2LaunchBindingDelta(activeValue, activeValue, lane, rotation,automation) === "unchanged" ? "ready" : "unverified";

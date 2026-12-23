@@ -1,11 +1,11 @@
 import { vm2LaunchDiagnostic, type Vm2LaunchDiagnosticStage } from "./vm2-launch-diagnostics.js";
-import type { Vm2AnyLaunchIntent, Vm2LaunchBinding, Vm2LaunchBootBinding, Vm2LaunchIntent } from
+import type { Vm2AnyLaunchIntent, Vm2RecoveryLaunchIntent, Vm2LaunchBinding, Vm2LaunchBootBinding, Vm2LaunchIntent } from
   "../../../../packages/mcp-core/src/browser-only-launch-contract.js";
 
-type Reservation<I extends Vm2AnyLaunchIntent> = Readonly<{ kind: "reserved"; intent: I; intentSha256: string }> |
+type Reservation<I extends Vm2AnyLaunchIntent | Vm2RecoveryLaunchIntent> = Readonly<{ kind: "reserved"; intent: I; intentSha256: string }> |
   Readonly<{ kind: "denied" | "unconfirmed" }>;
-export type Vm2ReservedLaunch<I extends Vm2AnyLaunchIntent = Vm2LaunchIntent> = Extract<Reservation<I>, { kind: "reserved" }>;
-export type Vm2LaunchOrchestration<Peer, Opened, I extends Vm2AnyLaunchIntent = Vm2LaunchIntent> = Readonly<{
+export type Vm2ReservedLaunch<I extends Vm2AnyLaunchIntent | Vm2RecoveryLaunchIntent = Vm2LaunchIntent> = Extract<Reservation<I>, { kind: "reserved" }>;
+export type Vm2LaunchOrchestration<Peer, Opened, I extends Vm2AnyLaunchIntent | Vm2RecoveryLaunchIntent = Vm2LaunchIntent> = Readonly<{
   reserve(): Promise<Reservation<I>>;
   dispatchOnce(reservation: Vm2ReservedLaunch<I>, signal: AbortSignal): Promise<unknown>;
   recordHostClaim(reservation: Vm2ReservedLaunch<I>, raw: unknown, signal: AbortSignal): Promise<boolean>;
@@ -31,7 +31,7 @@ function raceAbort<T>(value: Promise<T>, signal: AbortSignal): Promise<T | null>
 
 /** One owner request may arm exactly one host dispatch. Neither an ACK nor
  * an expired wait grants site access. Mutating transport is never retried. */
-export async function launchVm2AndOpenOnce<Peer, Opened, I extends Vm2AnyLaunchIntent = Vm2LaunchIntent>(
+export async function launchVm2AndOpenOnce<Peer, Opened, I extends Vm2AnyLaunchIntent | Vm2RecoveryLaunchIntent = Vm2LaunchIntent>(
   requestSignal: AbortSignal, ports: Vm2LaunchOrchestration<Peer, Opened, I>): Promise<Opened | null> {
   if (requestSignal.aborted) return null;
   let reservation: Vm2ReservedLaunch<I> | undefined;

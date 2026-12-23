@@ -1,3 +1,4 @@
+import { BrowserOnlyFirstAdmissionRecoveryConsent, type ReadFirstAdmissionRecoveryContext } from "./browser-only-first-admission-recovery-consent.js";
 import { BrowserOnlyNativeProviderConsent } from "./browser-only-native-provider-consent.js";
 import {
   DeviceAdminDashboard, hasFormFields, readSlotForm, type AdminDependencies, type AdminStorage,
@@ -56,7 +57,8 @@ const refresh = '<p><a href="' + BROWSER_ONLY_ENROLLMENT_PATH + '">Voltar à con
 const password = '<label>Senha da conta <input name="owner_password" type="password" autocomplete="current-password" maxlength="2048" required></label>';
 const form = (action: "login" | "begin_slot" | "approve_slot" | "begin_pin" | "confirm_pin" |
   "begin_sites" | "confirm_sites" | "begin_sites_revoke" | "confirm_sites_revoke" |
-  "begin_native" | "confirm_native" | "begin_native_revoke" | "confirm_native_revoke", body: string, label: string) =>
+  "begin_native" | "confirm_native" | "begin_native_revoke" | "confirm_native_revoke" |
+  "begin_recovery" | "confirm_recovery", body: string, label: string) =>
   '<form method="post" action="' + BROWSER_ONLY_ENROLLMENT_PATH + '"><input type="hidden" name="action" value="' +
   action + '">' + body + '<button type="submit">' + label + '</button></form>';
 function redirect(location: string, cookie?: string): Response {
@@ -91,13 +93,18 @@ export class BrowserOnlyEnrollmentRoute {
   private readonly owner: DeviceAdminDashboard;
   private readonly sites: BrowserOnlySiteConsent;
   private readonly native: BrowserOnlyNativeProviderConsent;
+  private readonly recovery: BrowserOnlyFirstAdmissionRecoveryConsent | null;
 
   constructor(storage: AdminStorage, deps: Pick<AdminDependencies, "authenticate" | "credentialVersion" | "runBrowserOnlyAuthorityMutation">,
-    private readonly readPolicy: () => RoutePolicy | null) {
+    private readonly readPolicy: () => RoutePolicy | null, readRecoveryContext?: ReadFirstAdmissionRecoveryContext) {
     this.owner = new DeviceAdminDashboard(storage, { ...deps, devices: async () => [] }, "vm2-connection");
     this.native = new BrowserOnlyNativeProviderConsent(storage,this.owner,()=>this.readPolicy()?.policy??null,
       commit=>{if(!deps.runBrowserOnlyAuthorityMutation)throw new Error("native_authority_mutation_unavailable");
         return deps.runBrowserOnlyAuthorityMutation(commit);});
+    this.recovery = readRecoveryContext ? new BrowserOnlyFirstAdmissionRecoveryConsent(storage, this.owner,
+      () => this.readPolicy()?.policy ?? null, readRecoveryContext,
+      commit => { if (!deps.runBrowserOnlyAuthorityMutation) throw new Error("native_authority_mutation_unavailable");
+        return deps.runBrowserOnlyAuthorityMutation(commit); }) : null;
     this.sites = new BrowserOnlySiteConsent(storage, this.owner, async () => {
       const current = this.readPolicy();
       if (!current?.siteCeiling) return null;
@@ -160,6 +167,7 @@ export class BrowserOnlyEnrollmentRoute {
           (isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ? form("begin_pin", '<label>Impressão digital local (SHA-256) <input name="fingerprint" maxlength="64" required></label>',
             "Conferir chave da VM2") : "") + (policy.nativeProvider ?
               (isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ? form("begin_native","","Conferir autorização do navegador") : "") +
+              (this.recovery && await this.recovery.available(request) ? form("begin_recovery","","Conferir recuperação da primeira conexão VM2") : "") +
               form("begin_native_revoke","","Revogar autorização do navegador") : "") + (route.siteCeiling ?
               form("begin_sites", "", "Conferir autorização de sites") +
               form("begin_sites_revoke", "", "Revogar autorização de sites") : "")) : page(form("login", password, "Entrar"));
@@ -195,6 +203,28 @@ export class BrowserOnlyEnrollmentRoute {
         if (!hasFormFields(fields, ["action", "operation_id", "confirmation_digest", "owner_password"]) || !operationId) return empty(400);
         const state = await this.owner.confirmBrowserOnlySlotAuthority(request, slot, operationId, confirmationDigest, passwordInput);
         return state === "denied" ? empty(403) : reconciliation("slot", operationId);
+      }
+      if (action === "begin_recovery") {
+        if (!policy.nativeProvider || !this.recovery || !hasFormFields(fields, ["action"])) return empty(404);
+        const shown = await this.recovery.begin(request);
+        if (!shown) return empty(404);
+        return page("<p>A primeira conexão da VM2 falhou antes de estabelecer uma sessão. A autorização original expirou e continua encerrada.</p>" +
+          "<p>Autorizar <strong>uma única nova tentativa</strong>, válida por até 10 minutos, para a mesma conta, dispositivo e perfil, " +
+          "com a versão verificada abaixo. Não renova a autorização anterior e não concede acesso ao PC, terminal ou arquivos.</p>" +
+          "<p>Cliente: <code>" + textValue(shown.facts.binding.mcpClientId) + "</code>; perfil: <code>" +
+          textValue(shown.facts.binding.profileId) + "</code>.</p><p>Operação anterior: <code>" +
+          textValue(shown.facts.oldOperationId) + "</code>; geração: " + shown.facts.priorGeneration +
+          "; versão: <code>" + textValue(shown.facts.binding.sourceCommit) + "</code>.</p><p>SHA-256 do pacote: <code>" +
+          textValue(shown.facts.binding.archiveSha256) + "</code>.</p><p>Chave pública do assinador (SHA-256): <code>" +
+          textValue(shown.facts.issuerSpkiSha256) + "</code>.</p>" +
+          form("confirm_recovery", choiceFields(shown) + password, "Autorizar recuperação única da VM2"));
+      }
+      if (action === "confirm_recovery") {
+        if (!policy.nativeProvider || !this.recovery || !operationId ||
+          !hasFormFields(fields, ["action","operation_id","confirmation_digest","owner_password"])) return empty(400);
+        const state = await this.recovery.confirm(request, operationId, confirmationDigest, passwordInput);
+        return state === "recorded" ? page("<p>Recuperação única autorizada. A conexão ainda depende das verificações do serviço; nenhuma sessão foi criada por esta página.</p>" + refresh)
+          : state === "unconfirmed" ? page("<p>Decisão ainda não confirmada. Não reenvie.</p>",503) : empty(403);
       }
       if (action === "begin_native" || action === "begin_native_revoke") {
         if (!policy.nativeProvider || !hasFormFields(fields, ["action"])) return empty(404);
@@ -266,3 +296,4 @@ export class BrowserOnlyEnrollmentRoute {
     } catch { return empty(404); }
   }
 }
+

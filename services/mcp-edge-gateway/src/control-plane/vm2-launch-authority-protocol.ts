@@ -4,6 +4,7 @@ import {
   readVm2OffAcquirePlan,vm2OffAcquirePlanSha256,type Vm2OffAcquirePlan,
   readVm2OffPrepareIntent,vm2OffPrepareIntentSha256,type Vm2OffPrepareIntent,
   readVm2LaunchBootBinding,type Vm2LaunchBootIntent,
+  readVm2RecoveryLaunchIntent,vm2RecoveryLaunchIntentSha256,type Vm2RecoveryLaunchIntent,type Vm2LaunchBootBinding,
 } from "@vs-code-gpt/shared/browser-only-launch-contract";
 
 export const authorityUrl = "https://vm2-launch-authority.internal/v1/reserved";
@@ -164,11 +165,11 @@ export async function handleVm2OffInstallAuthorityRequest(request:Request,author
 
 /** Small, bounded private reply decoder; a service binding is not permission
  * to trust an arbitrary response, path, redirect or token. */
-async function offInstallPrivateReply(response:Response,signal:AbortSignal):Promise<unknown>{
+async function offInstallPrivateReply(response:Response,signal:AbortSignal,maxBytes=512):Promise<unknown>{
   if(response.status!==200||signal.aborted||!response.body){
     void response.body?.cancel().catch(()=>undefined);return null;
   }
-  const reader=response.body.getReader(),bytes=new Uint8Array(512),deadline=Date.now()+3000;
+  const reader=response.body.getReader(),bytes=new Uint8Array(maxBytes),deadline=Date.now()+3000;
   let n=0;
   try{
     for(;;){
@@ -354,5 +355,135 @@ export async function readNativeSignerRotationThroughStub(stub:Readonly<{fetch(r
       headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify(q)}));
     const value=await offInstallPrivateReply(reply,signal);
     return !signal.aborted&&await nativeSignerRotationEvidence(value,q)?value:null;
+  }catch{return null;}
+}
+
+export const recoverySignerUrl="https://vm2-launch-signing.internal/v3/recovery-sign";
+export const recoveryAuthorityUrl="https://vm2-launch-authority.internal/v3/recovery-reserved";
+export type Vm2RecoveryLaunchSignRequest=Readonly<{intent:Vm2RecoveryLaunchIntent;intentSha256:string}>;
+export type Vm2RecoveryLaunchReservedEvidence=Readonly<{
+  state:"reserved-recovery-launch";intentSha256:string;policyRevision:number;expiresAtMs:number;priorGeneration:number;
+  predecessorOperationId:string;predecessorIntentSha256:string;hostQuiescentSha256:string;terminalSha256:string;
+}>;
+export function isVm2RecoveryLaunchAuthorityRequest(r:Pick<Request,"url"|"method">):boolean{
+  return r.url===recoveryAuthorityUrl&&r.method==="POST";
+}
+export async function readVm2RecoveryLaunchSignRequest(value:unknown):Promise<Vm2RecoveryLaunchSignRequest|null>{
+  if(!exactVm2Keys(value,["intent","intentSha256"])||typeof value.intentSha256!=="string"||!HEX64.test(value.intentSha256))return null;
+  const intent=readVm2RecoveryLaunchIntent(value.intent);
+  return intent&&await vm2RecoveryLaunchIntentSha256(intent)===value.intentSha256?{intent,intentSha256:value.intentSha256}:null;
+}
+export function currentVm2RecoveryRequest(b:Vm2RecoveryLaunchSignRequest,now=Date.now()):boolean{
+  return Number.isSafeInteger(now)&&now>=b.intent.issuedAtMs&&now<b.intent.expiresAtMs;
+}
+export async function readVm2RecoveryPrivateRequest(r:Request,url:typeof recoverySignerUrl|typeof recoveryAuthorityUrl,token:unknown):Promise<Vm2RecoveryLaunchSignRequest|null>{
+  const json=await readVm2PrivateJson(r,url,token);
+  if(!json)return null;
+  const b=await readVm2RecoveryLaunchSignRequest(json.value);
+  return b&&json.raw===JSON.stringify(b)&&currentVm2RecoveryRequest(b)?b:null;
+}
+export function evidenceForVm2RecoveryLaunch(b:Vm2RecoveryLaunchSignRequest):Vm2RecoveryLaunchReservedEvidence{
+  const i=b.intent,p=i.predecessor;
+  return {state:"reserved-recovery-launch",intentSha256:b.intentSha256,policyRevision:i.policyRevision,expiresAtMs:i.expiresAtMs,
+    priorGeneration:i.priorGeneration,predecessorOperationId:p.operationId,predecessorIntentSha256:p.intentSha256,
+    hostQuiescentSha256:p.hostQuiescentSha256,terminalSha256:p.terminalSha256};
+}
+export function exactVm2RecoveryEvidence(x:unknown,b:Vm2RecoveryLaunchSignRequest):x is Vm2RecoveryLaunchReservedEvidence{
+  const e=evidenceForVm2RecoveryLaunch(b);
+  return exactVm2Keys(x,Object.keys(e))&&Object.entries(e).every(([k,v])=>x[k]===v);
+}
+export function makeVm2RecoveryLaunchRequest(url:typeof recoverySignerUrl|typeof recoveryAuthorityUrl,token:string,b:Vm2RecoveryLaunchSignRequest,signal:AbortSignal):Request{
+  return new Request(url,{method:"POST",redirect:"manual",signal,headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify(b)});
+}
+export async function handleVm2RecoveryLaunchAuthorityRequest(r:Request,token:unknown,authorize:(intent:Vm2RecoveryLaunchIntent,digest:string)=>Promise<boolean>):Promise<Response>{
+  try{
+    const b=await readVm2RecoveryPrivateRequest(r,recoveryAuthorityUrl,token);
+    if(b&&!r.signal.aborted&&currentVm2RecoveryRequest(b)&&await authorize(b.intent,b.intentSha256)===true&&
+      !r.signal.aborted&&currentVm2RecoveryRequest(b))return vm2PrivateReply(evidenceForVm2RecoveryLaunch(b),200);
+  }catch{}
+  return vm2PrivateReply();
+}
+export async function readReservedVm2RecoveryLaunchThroughStub(stub:Readonly<{fetch(r:Request):Promise<Response>}>,token:string,payload:unknown,signal:AbortSignal):Promise<Vm2RecoveryLaunchReservedEvidence|null>{
+  if(!matchesVm2LaunchPrivateToken(token,token)||signal.aborted)return null;
+  try{
+    const b=await readVm2RecoveryLaunchSignRequest(payload);if(!b||!currentVm2RecoveryRequest(b)||signal.aborted)return null;
+    const reply=await stub.fetch(makeVm2RecoveryLaunchRequest(recoveryAuthorityUrl,token,b,signal));
+    if(reply.redirected){void reply.body?.cancel().catch(()=>undefined);return null;}
+    const x=await offInstallPrivateReply(reply,signal,1024);
+    return !signal.aborted&&currentVm2RecoveryRequest(b)&&exactVm2RecoveryEvidence(x,b)?x:null;
+  }catch{return null;}
+}
+export async function signVm2RecoveryLaunchThroughBinding(binding:Readonly<{fetch(input:string,init:RequestInit):Promise<Response>}>|undefined,
+  token:string|undefined,prepared:Vm2RecoveryLaunchSignRequest,signal:AbortSignal):Promise<string|null>{
+  if(!binding||typeof token!=="string"||!matchesVm2LaunchPrivateToken(token,token)||signal.aborted)return null;
+  try{
+    const b=await readVm2RecoveryLaunchSignRequest(prepared);if(!b||!currentVm2RecoveryRequest(b)||signal.aborted)return null;
+    const reply=await binding.fetch(recoverySignerUrl,{method:"POST",redirect:"manual",signal,
+      headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify(b)});
+    if(reply.redirected){void reply.body?.cancel().catch(()=>undefined);return null;}
+    const x=await offInstallPrivateReply(reply,signal,1024);
+    return !signal.aborted&&currentVm2RecoveryRequest(b)&&exactVm2Keys(x,["signature"])&&typeof x.signature==="string"&&/^[a-f0-9]{128}$/u.test(x.signature)?x.signature:null;
+  }catch{return null;}
+}
+
+export const recoverySignerPlacementUrl="https://vm2-launch-authority.internal/v3/recovery-placement";
+export type Vm2RecoverySignerPlacementRequest=Readonly<{
+  genesisBinding:Vm2LaunchBootBinding;request:Vm2RecoveryLaunchSignRequest;policyNotBeforeAtMs:number;issuerSpkiSha256:string;
+}>;
+export type Vm2RecoverySignerPlacementProof=Readonly<{placementSha256:string;grantSha256:string}>;
+const RECOVERY_PLACEMENT_DOMAIN="mcp-vm2-recovery-signer-placement/v1\n";
+export function isVm2RecoverySignerPlacementRequest(r:Pick<Request,"url"|"method">):boolean{
+  return r.url===recoverySignerPlacementUrl&&r.method==="POST";
+}
+export async function readVm2RecoverySignerPlacementRequest(raw:unknown):Promise<Vm2RecoverySignerPlacementRequest|null>{
+  if(!exactVm2Keys(raw,["genesisBinding","request","policyNotBeforeAtMs","issuerSpkiSha256"])||
+    typeof raw.policyNotBeforeAtMs!=="number"||!Number.isSafeInteger(raw.policyNotBeforeAtMs)||raw.policyNotBeforeAtMs<=0||
+    typeof raw.issuerSpkiSha256!=="string"||!HEX64.test(raw.issuerSpkiSha256))return null;
+  const genesisBinding=readVm2LaunchBootBinding(raw.genesisBinding),request=await readVm2RecoveryLaunchSignRequest(raw.request);
+  if(!genesisBinding||!request||raw.policyNotBeforeAtMs>request.intent.issuedAtMs)return null;
+  const target=request.intent.binding;
+  const stable=(b:Vm2LaunchBootBinding)=>Object.fromEntries(Object.entries(b).filter(([k])=>!["sourceCommit","archiveSha256","unitSha256"].includes(k)));
+  // Never permit identity, key, client, profile, slot, or launcher changes through placement.
+  // A new release must change both source and archive; unit-only swaps aren't a release.
+  if(JSON.stringify(stable(genesisBinding))!==JSON.stringify(stable(target))||
+    (JSON.stringify(genesisBinding)!==JSON.stringify(target)&&(genesisBinding.sourceCommit===target.sourceCommit||
+      genesisBinding.archiveSha256===target.archiveSha256)))return null;
+  return {genesisBinding,request,policyNotBeforeAtMs:raw.policyNotBeforeAtMs,issuerSpkiSha256:raw.issuerSpkiSha256};
+}
+export async function vm2RecoverySignerPlacementRequestSha256(q:Vm2RecoverySignerPlacementRequest):Promise<string>{
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(RECOVERY_PLACEMENT_DOMAIN+JSON.stringify(q)))),
+    v=>v.toString(16).padStart(2,"0")).join("");
+}
+function validVm2RecoverySignerPlacementProof(x:unknown):x is Vm2RecoverySignerPlacementProof{
+  return exactVm2Keys(x,["placementSha256","grantSha256"])&&typeof x.placementSha256==="string"&&HEX64.test(x.placementSha256)&&
+    x.placementSha256!=="0".repeat(64)&&typeof x.grantSha256==="string"&&HEX64.test(x.grantSha256)&&x.grantSha256!=="0".repeat(64);
+}
+export async function vm2RecoverySignerPlacementEvidence(x:unknown,q:Vm2RecoverySignerPlacementRequest):Promise<Vm2RecoverySignerPlacementProof|null>{
+  if(!exactVm2Keys(x,["state","requestSha256","placementSha256","grantSha256"])||x.state!=="recovery-placement-verified"||
+    x.requestSha256!==await vm2RecoverySignerPlacementRequestSha256(q))return null;
+  const proof={placementSha256:x.placementSha256,grantSha256:x.grantSha256};
+  return validVm2RecoverySignerPlacementProof(proof)?proof:null;
+}
+export async function handleVm2RecoverySignerPlacementRequest(r:Request,token:unknown,
+  read:(q:Vm2RecoverySignerPlacementRequest)=>Promise<Vm2RecoverySignerPlacementProof|null>):Promise<Response>{
+  try{
+    const json=await readVm2PrivateJson(r,recoverySignerPlacementUrl,token),q=json&&await readVm2RecoverySignerPlacementRequest(json.value);
+    if(!json||!q||json.raw!==JSON.stringify(q)||r.signal.aborted||!currentVm2RecoveryRequest(q.request))return vm2PrivateReply();
+    const proof=await read(q);
+    if(!validVm2RecoverySignerPlacementProof(proof)||r.signal.aborted||!currentVm2RecoveryRequest(q.request))return vm2PrivateReply();
+    const requestSha256=await vm2RecoverySignerPlacementRequestSha256(q);
+    return !r.signal.aborted&&currentVm2RecoveryRequest(q.request)?vm2PrivateReply({state:"recovery-placement-verified",requestSha256,...proof},200):vm2PrivateReply();
+  }catch{return vm2PrivateReply();}
+}
+export async function readVm2RecoverySignerPlacementThroughStub(stub:Readonly<{fetch(r:Request):Promise<Response>}>,
+  token:string,payload:unknown,signal:AbortSignal):Promise<unknown>{
+  try{
+    const q=await readVm2RecoverySignerPlacementRequest(payload);
+    if(!q||!matchesVm2LaunchPrivateToken(token,token)||signal.aborted||!currentVm2RecoveryRequest(q.request))return null;
+    const reply=await stub.fetch(new Request(recoverySignerPlacementUrl,{method:"POST",redirect:"manual",signal,
+      headers:{"content-type":"application/json",authorization:"Bearer "+token},body:JSON.stringify(q)}));
+    if(reply.redirected){void reply.body?.cancel().catch(()=>undefined);return null;}
+    const x=await offInstallPrivateReply(reply,signal,1024);
+    return !signal.aborted&&currentVm2RecoveryRequest(q.request)&&await vm2RecoverySignerPlacementEvidence(x,q)?x:null;
   }catch{return null;}
 }

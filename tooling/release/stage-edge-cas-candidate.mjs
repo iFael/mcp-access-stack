@@ -10,9 +10,9 @@ import { validateActiveProvenance, readUploadedVersionId, verifyUploadedVersion 
 import { classifyUploadLogFile } from "./diagnose-edge-beta84-stage-upload.mjs";
 import { CATALOG } from "./activate-edge-catalog.mjs";
 import { guardedVm2LaunchConfig, readVm2LaunchStageSecrets, readVm2NativeStageSecrets,
-  readVm2NativeRotationStageSecrets, vm2NativeRotation, vm2RolloutLane, VM2_LAUNCH_STAGE_CONFIG } from "./edge-vm2-launch-rollout.mjs";
+  readVm2NativeRotationStageSecrets, vm2NativeRotation, vm2RolloutLane,isRecoveryLane, VM2_LAUNCH_STAGE_CONFIG } from "./edge-vm2-launch-rollout.mjs";
 import { operationTag, readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
-import { readStageNativeRotationWitness, witnessCommitment } from "./vm2-native-rotation-witness.mjs";
+import { readStageNativeRotationWitness,readStageRecoveryPlacementMetadata,witnessCommitment } from "./vm2-native-rotation-witness.mjs";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const HEX32 = /^[a-f0-9]{32}$/u;
@@ -68,16 +68,23 @@ export function requirePublisherPrerequisites(report, expectedDeployment, expect
   // GET-only token introspection cannot prove effective WRITE access.
   return true;
 }
-export async function writeStageSecretFile(rawSecret, runnerTemp, { lane = "none", rotation = false, env = process.env, readRotationWitness } = {}) {
+export async function writeStageSecretFile(rawSecret, runnerTemp, { lane = "none", rotation = false, env = process.env, readRotationWitness,readRecoveryMetadata } = {}) {
   // The GH environment secret is injected only into the upload step; no output
   // includes the secret, and this path is outside the checkout/artifacts.
   if (lane === "none" && (typeof rawSecret !== "string" ||
       !/^[A-Za-z0-9+/_=-]{43,256}$/u.test(rawSecret)) ||
-      rotation && lane !== "native" || !["none", "native", "launch"].includes(lane) ||
+      rotation && lane !== "native" || !["none", "native", "launch","recovery-placement"].includes(lane) ||
       typeof runnerTemp !== "string" || !path.isAbsolute(runnerTemp)) {
     deny("SECRET_INVALID");
   }
-  const extra = rotation ? await readVm2NativeRotationStageSecrets(env, { readRotationWitness }) :
+  let recovery;
+  if(lane==="recovery-placement"){
+    if(rotation||typeof readRecoveryMetadata!=="function")deny("RECOVERY_WITNESS_UNVERIFIED");
+    recovery=await readRecoveryMetadata();
+    const allowed=["MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY","MCP_VM2_HOST_LAUNCH_POLICY","MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY"];
+    if(!recovery?.secretValues||Object.keys(recovery.secretValues).length!==allowed.length||!allowed.every(k=>typeof recovery.secretValues[k]==="string"&&recovery.secretValues[k].length>0&&recovery.secretValues[k].length<=8192))deny("RECOVERY_WITNESS_UNVERIFIED");
+  }
+  const extra = recovery?recovery.secretValues:rotation ? await readVm2NativeRotationStageSecrets(env, { readRotationWitness }) :
     lane === "launch" ? await readVm2LaunchStageSecrets(env) :
     lane === "native" ? await readVm2NativeStageSecrets(env) : {};
   const filepath = path.join(runnerTemp, SECRET_FILE);
@@ -269,13 +276,20 @@ async function main() {
   const vm2 = input.vm2Lane !== "none";
   const addition = vm2 ? undefined : CATALOG.plannedPlainVarAddition;
   if (mode === "secret-file") {
-    if (input.vm2Lane === "preserve") deny("PRESERVE_SECRET_FILE_FORBIDDEN");
-    let verified;
+    if (["preserve","recovery-observe","recovery-terminal"].includes(input.vm2Lane)) deny("PRESERVE_SECRET_FILE_FORBIDDEN");
+    let verified,recovery;
     await writeStageSecretFile(process.env.MCP_CONTRACT_PREPARE_TOKEN, input.temp, { lane: input.vm2Lane,
       rotation: input.vm2Rotation, readRotationWitness: async locator => {
         verified = await readStageNativeRotationWitness(process.env, locator);
         return verified;
+      },readRecoveryMetadata:async()=>{
+        recovery=await readStageRecoveryPlacementMetadata(process.env);return recovery;
       } });
+    if(input.vm2Lane==="recovery-placement"){
+      if(!recovery||!REVISION.test(recovery.witnessSha256??""))deny("RECOVERY_WITNESS_UNVERIFIED");
+      console.log("EDGE_CAS_STAGE_VM2_RECOVERY_WITNESS_VERIFIED operation_id="+process.env.EDGE_CAS_STAGE_OPERATION_ID+
+        " signer_run_id="+recovery.artifact.runId+" signed_artifact_id="+recovery.artifact.artifactId+" witness_sha256="+recovery.witnessSha256);
+    }
     if (input.vm2Rotation) {
       if (!verified) deny("VM2_ROTATION_WITNESS_UNVERIFIED");
       console.log("EDGE_CAS_STAGE_VM2_ROTATION_WITNESS_VERIFIED operation_id=" + process.env.EDGE_CAS_STAGE_OPERATION_ID +
@@ -298,8 +312,9 @@ async function main() {
   const tag = operationTag(operationId);
   if (mode === "before") {
     const first = await activeSnapshot(input);
-    const publisherConfig = input.vm2Lane === "preserve"
-      ? guardedVm2LaunchConfig(config, path.join(ROOT, WRANGLER_CONFIG), input.vm2Lane, false, input.vm2Automation) : config;
+    const publisherConfig = input.vm2Lane === "preserve"||isRecoveryLane(input.vm2Lane)
+      ? guardedVm2LaunchConfig(config, path.join(ROOT, WRANGLER_CONFIG),
+        isRecoveryLane(input.vm2Lane)?input.vm2Lane==="recovery-observe"?"preserve":"recovery-terminal":input.vm2Lane,false,input.vm2Automation) : config;
     const report = await inspectPublisherReadOnly({
       accountId: input.accountId, token: input.token,
       deploymentId: input.expectedDeployment, versionId: input.expectedVersion,

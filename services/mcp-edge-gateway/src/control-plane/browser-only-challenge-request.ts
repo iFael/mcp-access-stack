@@ -1,7 +1,7 @@
 import { readCurrentNativeBrowserProviderConsent } from "./native-browser-provider-authority.js";
 import type { AccountStorage } from "./account-store.js";
 import {
-  capBrowserOnlyProofDeadline, hasVerifiedNativeAdmission, sameNativeProofAdmission,
+  capBrowserOnlyProofDeadline, hasVerifiedNativeAdmission, recoveryProofAdmission, sameNativeProofAdmission,
   BROWSER_ONLY_CHALLENGE_REQUEST_MAX_LIVE_JTIS,
   browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, browserOnlyInitialProofChallengeKey,
   isBrowserOnlyChallengeRequestId, matchesBrowserOnlyChallengeRequestCursor, planBrowserOnlyAuthenticatedProofChallenge,
@@ -154,7 +154,7 @@ export async function issueBrowserOnlyChallengeFromRequest(
       const uses = ledger === null ? [] : ledger.uses.filter(use => decidedAt < use.expiresAtMs);
       if (uses.length >= BROWSER_ONLY_CHALLENGE_REQUEST_MAX_LIVE_JTIS ||
           uses.some(use => use.requestId === approved.requestId)) return null;
-      const challenge = planBrowserOnlyAuthenticatedProofChallenge(current, previous, decidedAt, hasVerifiedNativeAdmission(current)?decidedAt+60_000:Date.parse(policy.expiresAt));
+      const challenge = planBrowserOnlyAuthenticatedProofChallenge(current, previous, decidedAt, hasVerifiedNativeAdmission(current)||recoveryProofAdmission(current)?decidedAt+60_000:Date.parse(policy.expiresAt));
       if (!challenge) return null;
       if(!mayIssue())return null;
       attempted = true;

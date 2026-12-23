@@ -416,7 +416,7 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
     "expected_main_sha","stage_run_id","expected_active_deployment_id",
     "expected_active_version_id","vm2_rollout_lane", "vm2_native_rotation", "operation_id",
   ]);
-  assert.deepEqual(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch", "preserve"]);
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch", "preserve","recovery-observe","recovery-placement"]);
   assert.equal(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
   assert.equal(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.required, false);
   assert.equal(workflow.concurrency.group,"public-release-edge");
@@ -442,7 +442,7 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
   assert.equal(steps[deploy].env.MCP_CONTRACT_PREPARE_TOKEN,undefined);
   assert.equal(steps[deploy].env.EDGE_CATALOG_STAGE_OPERATION_ID,"${{ needs.preflight.outputs.stage_operation_id }}");
   assert.match(source,/EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=/u);
-  assert.match(source,/native\|launch\|preserve\)\n\s+\[\[ "\$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ \$uuid && "\$EXPECTED_ACTIVE_VERSION_ID" =~ \$uuid \]\]/u);
+  assert.match(source,/native\|launch\|preserve\|recovery-observe\|recovery-placement\)\n\s+\[\[ "\$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ \$uuid && "\$EXPECTED_ACTIVE_VERSION_ID" =~ \$uuid \]\]/u);
   assert.match(source,/EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=\$EDGE_VM2_ROLLOUT_LANE\$suffix version_id=\$version_id/u);
   assert.doesNotMatch(source,/secrets\.CLOUDFLARE_API_TOKEN\b/u);
   for(const step of [steps[pre],steps[deploy],steps[prep]]) assert.equal(step.env.CLOUDFLARE_API_TOKEN,"${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}");
@@ -573,4 +573,26 @@ test("preserve admits only changed code and unchanged VM2 metadata under same co
     {vm2BindingDelta:"added"},{vm2BindingDelta:"different"},{runtimeMetadataParity:"unverified"},
     {scriptEtagEqual:true,status:"matching_script"},
   ]) assert.throws(() => verifyProvenance({...same("before"),...bad},p,"before"));
+});
+
+test("recovery placement must revalidate exact protected witness before one metadata deployment",async()=>{
+ const recovering={...input,vm2Lane:"recovery-placement",vm2Rotation:false};
+ const before={...provenance(),status:"matching_script",scriptEtagEqual:true,vm2BindingDelta:"added",runtimeMetadataParity:"matching",
+   ...(CATALOG.plannedRequestSignalOptIn?{plannedRequestSignalOptIn:{activePrevious:false,activeTarget:true,referenceTarget:true}}:{})};
+ assert.equal(verifyProvenance(before,recovering,"before"),true);
+ const readStageInventory=async()=>({count:1,versionId:TARGET});
+ const codeHealth={...health("deployed"),activeContractRevision:CATALOG.targetRevision,expectedContractRevision:CATALOG.targetRevision,
+   runtime:{catalogContractRevision:CATALOG.targetRevision,toolCount:CATALOG.targetToolCount}};
+ for(const verifyRotation of [undefined,async()=>{throw Error("changed terminal/placement");}]){
+   let posts=0;
+   await assert.rejects(deployOnce(recovering,{compare:async()=>before,codeOnly:true,verifyRotation,readStageInventory,
+     fetchImpl:async(_url,request)=>{if(request.method==="POST")posts++;return response(codeHealth);}
+   }),/EDGE_CATALOG_VM2_ROTATION_WITNESS_UNVERIFIED/u);
+   assert.equal(posts,0);
+ }
+ let posts=0,reads=0;
+ await assert.rejects(deployOnce(recovering,{compare:async()=>++reads<=2?before:{...before,activeDeploymentId:RECEIPT},
+   codeOnly:true,verifyRotation:async()=>{},readStageInventory,fetchImpl:async(_url,request)=>{if(request.method==="POST")posts++;return response(codeHealth);}
+ }),/EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/u);
+ assert.equal(posts,0);
 });

@@ -1,5 +1,6 @@
 import { createRemoteJWKSet, customFetch, jwtVerify } from "edge-browser-jose";
 import { readNativeApprovedArtifact,type NativeApprovedArtifact } from "./runtime.js";
+import {readVm2LaunchBootBinding,type Vm2LaunchBootBinding} from "@vs-code-gpt/shared/browser-only-launch-contract";
 
 export const VM2_NATIVE_ROTATION_RECEIPT_PATH = "/internal/vm2-native/v1/rotation-receipt";
 const ISSUER = "https://token.actions.githubusercontent.com";
@@ -40,6 +41,8 @@ export interface NativeRotationReceiptEnv {
   MCP_PUBLIC_BASE_URL?:string;
   MCP_VM2_NATIVE_ROTATION_RECEIPT_ENABLED?:string;
   MCP_VM2_NATIVE_ARTIFACT_ACQUIRE_ENABLED?:string;
+  MCP_VM2_NATIVE_RECOVERY_ENABLED?:string;
+  MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY?:string;
   MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT?:string;
   MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID?:string;
   MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS?:string;
@@ -313,5 +316,108 @@ export async function serveNativeArtifactAcquire(r:NativeRotationRequestReader,e
       result.candidate!=="candidate-"+artifact.sourceCommit+"-"+artifact.archiveSha256.slice(0,16)||
       result.catalogContractRevision!==a.request.catalogContractRevision||JSON.stringify(result.artifact)!==JSON.stringify(artifact))return hidden();
     return Response.json(result,{headers:{"cache-control":"no-store","x-content-type-options":"nosniff"}});
+  }catch{return hidden();}
+}
+
+export const VM2_NATIVE_RECOVERY_METADATA_PATH="/internal/vm2-native/v1/recovery-metadata-receipt";
+const RECOVERY_METADATA_AUDIENCE="mcp-vm2-native-recovery-metadata:v1:";
+type RecoveryApproval=Readonly<{version:1;kind:"approved-recovery-placement";operationId:string;intentSha256:string;hostQuiescentSha256:string;
+  terminalSha256:string;binding:Vm2LaunchBootBinding;issuerSpkiSha256:string;artifact:NativeApprovedArtifact;approvedMigrationSha256:string}>;
+export type NativeRecoveryMetadataRequest=Readonly<{receipt:NativeRotationReceiptRequest;kind:"terminal"|"placement";
+  approval:RecoveryApproval|null;catalogContractRevision:string}>;
+export type NativeRecoveryMetadataAuthorization=Readonly<{request:NativeRecoveryMetadataRequest;authorization:NativeRotationOidcAuthorization}>;
+function recoveryMetadataPolicy(env:NativeRotationReceiptEnv):OidcPolicy|null{
+  // Observe-only mode has no placement approval and cannot reserve or sign recovery.
+  return env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"&&env.MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY===undefined?policy(env):null;
+}
+export function readNativeRecoveryMetadataRequest(x:unknown):NativeRecoveryMetadataRequest|null{
+  if(!exact(x,["receipt","kind","approval","catalogContractRevision"])||!matches(x.catalogContractRevision,HEX64))return null;
+  const receipt=readNativeRotationReceiptRequest(x.receipt);
+  if(!receipt)return null;
+  if(x.kind==="terminal"&&x.approval===null&&receipt.phase==="stage")
+    return Object.freeze({receipt,kind:"terminal",approval:null,catalogContractRevision:x.catalogContractRevision});
+  if(x.kind!=="placement"||!exact(x.approval,["version","kind","operationId","intentSha256","hostQuiescentSha256","terminalSha256",
+    "binding","issuerSpkiSha256","artifact","approvedMigrationSha256"]))return null;
+  const a=x.approval,binding=readVm2LaunchBootBinding(a.binding),artifact=binding&&readNativeApprovedArtifact(a.artifact,binding.sourceCommit,binding.archiveSha256);
+  if(a.version!==1||a.kind!=="approved-recovery-placement"||!matches(a.operationId,OPERATION)||!matches(a.intentSha256,HEX64)||
+    !matches(a.hostQuiescentSha256,HEX64)||!matches(a.terminalSha256,HEX64)||!matches(a.issuerSpkiSha256,HEX64)||
+    !matches(a.approvedMigrationSha256,HEX64)||!binding||!artifact||binding.sourceCommit!==receipt.sourceCommit||
+    artifact.runId!==receipt.runId||artifact.artifactId!==receipt.artifactId)return null;
+  const approval:RecoveryApproval=Object.freeze({version:1,kind:"approved-recovery-placement",operationId:a.operationId,intentSha256:a.intentSha256,
+    hostQuiescentSha256:a.hostQuiescentSha256,terminalSha256:a.terminalSha256,binding,issuerSpkiSha256:a.issuerSpkiSha256,
+    artifact:Object.freeze({repositoryId:artifact.repositoryId,sourceCommit:artifact.sourceCommit,archiveLength:artifact.archiveLength,archiveSha256:artifact.archiveSha256,
+      manifestSha256:artifact.manifestSha256,bundleSha256:artifact.bundleSha256,runId:artifact.runId,runAttempt:artifact.runAttempt,artifactId:artifact.artifactId}),
+    approvedMigrationSha256:a.approvedMigrationSha256});
+  return Object.freeze({receipt,kind:"placement",approval,catalogContractRevision:x.catalogContractRevision});
+}
+export async function nativeRecoveryMetadataAudience(q:NativeRecoveryMetadataRequest):Promise<string>{
+  const h=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(q)));
+  return RECOVERY_METADATA_AUDIENCE+Array.from(new Uint8Array(h),n=>n.toString(16).padStart(2,"0")).join("");
+}
+export function readNativeRecoveryMetadataOidcClaims(x:unknown,q:NativeRecoveryMetadataRequest,audience:string,p:OidcPolicy,now=Date.now()):NativeRotationOidcAuthorization|null{
+  return readProtectedWorkflowClaims(x,q.receipt,audience,p,RECOVERY_METADATA_AUDIENCE,now);
+}
+export function isNativeRecoveryMetadataReceiptRequest(r:NativeRotationRequestReader):boolean{
+  return new URL(r.url).pathname===VM2_NATIVE_RECOVERY_METADATA_PATH;
+}
+function recoveryMetadataRoute(r:NativeRotationRequestReader,env:NativeRotationReceiptEnv):boolean{
+  try{
+    const u=new URL(r.url),base=new URL(env.MCP_PUBLIC_BASE_URL??"");
+    return base.protocol==="https:"&&!base.username&&!base.password&&!base.port&&u.origin===base.origin&&
+      u.pathname===VM2_NATIVE_RECOVERY_METADATA_PATH&&!u.search&&r.method==="POST"&&
+      r.headers.get("content-type")==="application/json"&&!r.headers.has("content-encoding")&&!r.signal.aborted;
+  }catch{return false;}
+}
+const recoveryMetadataVerified=new WeakSet<object>();
+export function isVerifiedNativeRecoveryMetadataAuthorization(x:unknown):x is NativeRecoveryMetadataAuthorization{
+  return !!x&&typeof x==="object"&&recoveryMetadataVerified.has(x);
+}
+async function recoveryMetadataBody(r:NativeRotationRequestReader):Promise<NativeRecoveryMetadataRequest|null>{
+  const declared=r.headers.get("content-length"),max=8192,end=Date.now()+3000;
+  if(declared!==null&&(!/^[1-9][0-9]{0,3}$/.test(declared)||Number(declared)>max))return null;
+  const reader=r.body?.getReader();if(!reader)return null;
+  const data=new Uint8Array(max);let size=0;
+  try{
+    for(;;){
+      if(r.signal.aborted||Date.now()>=end)return null;
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      const next=await Promise.race([reader.read(),new Promise<null>(resolve=>{timer=setTimeout(()=>resolve(null),Math.max(0,end-Date.now()));})]).finally(()=>clearTimeout(timer));
+      if(!next||r.signal.aborted||Date.now()>=end)return null;
+      if(next.done)break;
+      if(size+next.value.byteLength>max)return null;data.set(next.value,size);size+=next.value.byteLength;
+    }
+    if(declared!==null&&size!==Number(declared))return null;
+    const raw=new TextDecoder("utf-8",{fatal:true}).decode(data.subarray(0,size)),q=readNativeRecoveryMetadataRequest(JSON.parse(raw));
+    return q&&JSON.stringify(q)===raw?q:null;
+  }catch{return null;}finally{data.fill(0);void reader.cancel().catch(()=>undefined);}
+}
+export async function authorizeNativeRecoveryMetadataReceipt(r:NativeRotationRequestReader,env:NativeRotationReceiptEnv):Promise<NativeRecoveryMetadataAuthorization|null>{
+  const p=recoveryMetadataPolicy(env);if(!p||!recoveryMetadataRoute(r,env))return null;
+  const token=r.headers.get("authorization")?.match(/^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/)?.[1];
+  if(!token||token.length>16384)return null;
+  try{
+    const request=await recoveryMetadataBody(r);if(!request)return null;
+    const audience=await nativeRecoveryMetadataAudience(request);
+    const {payload,protectedHeader}=await jwtVerify(token,jwks,{issuer:ISSUER,audience,subject:p.subject,
+      algorithms:["RS256"],requiredClaims:["iss","aud","sub","iat","nbf","exp","jti"],maxTokenAge:60});
+    const authorization=readNativeRecoveryMetadataOidcClaims(payload,request,audience,p),current=recoveryMetadataPolicy(env);
+    if(protectedHeader.alg!=="RS256"||!matches(protectedHeader.kid,/^[A-Za-z0-9_-]{1,128}$/)||
+      !authorization||!current||JSON.stringify(current)!==JSON.stringify(p)||!recoveryMetadataRoute(r,env))return null;
+    const admitted=Object.freeze({request,authorization});recoveryMetadataVerified.add(admitted);return admitted;
+  }catch{return null;}
+}
+export async function serveNativeRecoveryMetadataReceipt(r:NativeRotationRequestReader,env:NativeRotationReceiptEnv,
+  readOnce:(a:NativeRecoveryMetadataAuthorization,signal:AbortSignal)=>Promise<unknown>):Promise<Response>{
+  const initial=recoveryMetadataPolicy(env),a=await authorizeNativeRecoveryMetadataReceipt(r,env);
+  if(!initial||!a)return hidden();
+  try{
+    const witness=await readOnce(a,r.signal);
+    if(r.signal.aborted||Date.now()>=a.authorization.expiresAtMs||JSON.stringify(recoveryMetadataPolicy(env))!==JSON.stringify(initial)||
+      !exact(witness,["activeDeploymentId","activeVersionId","catalogContractRevision","priorIntent","priorIntentSha256","terminal","consent","placementWitness"])||
+      witness.activeDeploymentId!==a.request.receipt.activeDeploymentId||witness.activeVersionId!==a.request.receipt.activeVersionId||
+      witness.catalogContractRevision!==a.request.catalogContractRevision||
+      (a.request.kind==="terminal"?witness.placementWitness!==null:!witness.placementWitness))return hidden();
+    const body=JSON.stringify({version:1,request:a.request,witness});
+    return new TextEncoder().encode(body).length<=16384?new Response(body,{status:200,headers:{"content-type":"application/json","cache-control":"no-store","x-content-type-options":"nosniff"}}):hidden();
   }catch{return hidden();}
 }

@@ -33,6 +33,8 @@ on:
           - native
           - launch
           - preserve
+          - recovery-observe
+          - recovery-placement
       vm2_native_rotation:
         description: Activate an independently verified atomic V2 native + launch rotation
         required: false
@@ -64,6 +66,9 @@ jobs:
       rotation_artifact_run_id: ${{ steps.stage.outputs.rotation_artifact_run_id }}
       rotation_artifact_id: ${{ steps.stage.outputs.rotation_artifact_id }}
       rotation_witness_sha256: ${{ steps.stage.outputs.rotation_witness_sha256 }}
+      recovery_artifact_run_id: ${{ steps.stage.outputs.recovery_artifact_run_id }}
+      recovery_artifact_id: ${{ steps.stage.outputs.recovery_artifact_id }}
+      recovery_witness_sha256: ${{ steps.stage.outputs.recovery_witness_sha256 }}
       vm2_automation_sha256: ${{ steps.stage.outputs.vm2_automation_sha256 }}
     steps:
       - name: Pin one main CI and independently successful staged version without credentials
@@ -128,7 +133,7 @@ jobs:
           rotation_receipt="$(awk 'match($0, /EDGE_CAS_STAGE_VM2_ROTATION_WITNESS_VERIFIED operation_id=/) { print substr($0,RSTART) }' <<< "$stage_log")"
           automation_receipt="$(awk 'match($0, /EDGE_CAS_STAGE_VM2_AUTOMATION_VERIFIED sha256=/) { print substr($0,RSTART) }' <<< "$stage_log")"
           if [[ -n "$automation_receipt" ]]; then
-            [[ "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve || "$EDGE_VM2_NATIVE_ROTATION" == true ]]
+            [[ "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve || "$EDGE_VM2_ROLLOUT_LANE" == recovery-observe || "$EDGE_VM2_ROLLOUT_LANE" == recovery-placement || "$EDGE_VM2_NATIVE_ROTATION" == true ]]
             [[ "$automation_receipt" =~ ^EDGE_CAS_STAGE_VM2_AUTOMATION_VERIFIED\ sha256=([a-f0-9]{64})$ ]]
             echo "vm2_automation_sha256=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
           fi
@@ -145,9 +150,21 @@ jobs:
           else
             [[ -z "$rotation_receipt" ]]
           fi
+          recovery_receipt="$(awk 'match($0, /EDGE_CAS_STAGE_VM2_RECOVERY_WITNESS_VERIFIED operation_id=/) { print substr($0,RSTART) }' <<< "$stage_log")"
+          if [[ "$EDGE_VM2_ROLLOUT_LANE" == recovery-placement ]]; then
+            pattern="^EDGE_CAS_STAGE_VM2_RECOVERY_WITNESS_VERIFIED operation_id=$stage_operation_id signer_run_id=([1-9][0-9]{0,14}) signed_artifact_id=([1-9][0-9]{0,14}) witness_sha256=([a-f0-9]{64})$"
+            [[ "$recovery_receipt" =~ $pattern ]]
+            {
+              echo "recovery_artifact_run_id=${BASH_REMATCH[1]}"
+              echo "recovery_artifact_id=${BASH_REMATCH[2]}"
+              echo "recovery_witness_sha256=${BASH_REMATCH[3]}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            [[ -z "$recovery_receipt" ]]
+          fi
           case "$EDGE_VM2_ROLLOUT_LANE" in
             none|"") [[ -z "$vm2_stage_receipt" ]] ;;
-            native|launch|preserve)
+            native|launch|preserve|recovery-observe|recovery-placement)
               [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid && "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]]
               [[ "$vm2_stage_receipt" == "EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=$EDGE_VM2_ROLLOUT_LANE$suffix version_id=$version_id" ]]
               ;;
@@ -181,10 +198,10 @@ jobs:
     env:
       EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
       EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
-      MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
-      MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
-      MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
-      MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS || '' }}
+      MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
+      MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS || '' }}
       VM2_STAGE_AUTOMATION_SHA256: ${{ needs.preflight.outputs.vm2_automation_sha256 }}
     permissions:
       contents: read
@@ -220,6 +237,7 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
+          if [[ "$EDGE_VM2_ROLLOUT_LANE" == recovery-placement ]]; then npm run build --workspace @vs-code-gpt/shared; fi
           node --test tooling/release/activate-edge-catalog.test.mjs \
             tooling/release/stage-edge-cas-candidate.test.mjs
       - name: Read-only dual Cloudflare CAS and active contract health
@@ -246,6 +264,12 @@ jobs:
           VM2_ROTATION_ARTIFACT_RUN_ID: ${{ needs.preflight.outputs.rotation_artifact_run_id }}
           VM2_ROTATION_ARTIFACT_ID: ${{ needs.preflight.outputs.rotation_artifact_id }}
           VM2_ROTATION_WITNESS_SHA256: ${{ needs.preflight.outputs.rotation_witness_sha256 }}
+          VM2_RECOVERY_ARTIFACT_RUN_ID: ${{ needs.preflight.outputs.recovery_artifact_run_id }}
+          VM2_RECOVERY_ARTIFACT_ID: ${{ needs.preflight.outputs.recovery_artifact_id }}
+          VM2_RECOVERY_WITNESS_SHA256: ${{ needs.preflight.outputs.recovery_witness_sha256 }}
+          MCP_VM2_RECOVERY_METADATA_PLAN: ${{ inputs.vm2_rollout_lane == 'recovery-placement' && secrets.MCP_VM2_RECOVERY_METADATA_PLAN || '' }}
+          MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY: ${{ inputs.vm2_rollout_lane == 'recovery-placement' && secrets.MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY || '' }}
+          MCP_VM2_HOST_LAUNCH_POLICY: ${{ inputs.vm2_rollout_lane == 'recovery-placement' && secrets.MCP_VM2_HOST_LAUNCH_POLICY || '' }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ needs.preflight.outputs.active_deployment_id }}
@@ -257,7 +281,7 @@ jobs:
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$EXPECTED_MAIN_SHA" ]]
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
-          if [[ "$EDGE_VM2_NATIVE_ROTATION" != true ]]; then unset GH_TOKEN; fi
+          if [[ "$EDGE_VM2_NATIVE_ROTATION" != true && "$EDGE_VM2_ROLLOUT_LANE" != recovery-placement ]]; then unset GH_TOKEN; fi
           node tooling/release/activate-edge-catalog.mjs deploy
       - name: ONE authenticated candidate preparation after verified deployment
         shell: bash

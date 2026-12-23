@@ -133,9 +133,10 @@ test("portable staged browser worker carries only its locked dependency closure 
     ["node_modules/playwright/node_modules/playwright-core", "playwright-core", {}, "module.exports = 42;"],
     ["node_modules/@modelcontextprotocol/sdk", "@modelcontextprotocol/sdk", {}, "module.exports = 1;"],
     ["node_modules/ws", "ws", {}, "module.exports = 3;"],
+    ["node_modules/edge-browser-jose", "jose", {}, "exports.SignJWT = 4;"],
     ["node_modules/unrelated", "unrelated", {}, "throw Error('out of closure');"],
   ]) {
-    packages[location] = { version: "1.0.0", dependencies,
+    packages[location] = { name, version: "1.0.0", dependencies,
       integrity: "sha512-" + createHash("sha512").update(location).digest("base64") };
     await put(location + "/package.json", JSON.stringify({ name, version: "1.0.0", dependencies }));
     await put(location + "/index.js", code);
@@ -158,6 +159,10 @@ test("portable staged browser worker carries only its locked dependency closure 
   assert.equal(await readFile(join(moved, "node_modules/@mcp-access-stack/edge-protocol/dist/browser-provider-tools.js"), "utf8"),
     "module.exports = 2;");
   assert.equal(local("ws"), 3);
+  const signer = createRequire(pathToFileURL(join(moved, "services/mcp-gateway/dist/edge/browser-only-initial-proof-signer.js")));
+  const joseEntry = signer.resolve("edge-browser-jose");
+  assert.equal(joseEntry, join(moved, "node_modules/edge-browser-jose/index.js"));
+  assert.equal(signer("edge-browser-jose").SignJWT, 4);
   await assert.rejects(lstat(join(moved, "services/mcp-gateway/dist/edge-connector-cli.js")), { code: "ENOENT" });
   assert.equal((await lstat(join(moved, "node_modules/playwright"))).isSymbolicLink(), false);
   await assert.rejects(lstat(join(moved, "node_modules/unrelated")), { code: "ENOENT" });
@@ -287,6 +292,13 @@ test("the installed Linux Worker leaves B off and starts B only on an inherited 
   const manifestPath = join(release, browserOnlyFixtureManifestName);
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   assert.equal(manifest.kind, "browser-only-worker-ci-fixture");
+  const signer = createRequire(pathToFileURL(join(release, gateway, "dist/edge/browser-only-initial-proof-signer.js")));
+  const joseEntry = signer.resolve("edge-browser-jose");
+  assert.ok(joseEntry.startsWith(join(release, "node_modules/edge-browser-jose") + "/"));
+  const lockedJose = manifest.dependencies["node_modules/edge-browser-jose"];
+  assert.equal(lockedJose.name, "jose");
+  assert.equal(lockedJose.version, "6.3.1");
+  assert.equal(typeof (await import(pathToFileURL(joseEntry).href)).SignJWT, "function");
   assert.equal(typeof manifest.files["services/mcp-gateway/dist/companion/personal-browser-bridge.js"], "string");
   assert.equal(typeof manifest.files["services/mcp-gateway/dist/edge/native-browser-provider-peer.js"], "string");
   assert.equal(typeof manifest.files["services/mcp-gateway/dist/edge/native-cloud-viewer-peer.js"], "string");

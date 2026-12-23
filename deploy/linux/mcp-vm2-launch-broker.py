@@ -48,6 +48,8 @@ NATIVE_WITNESS_KEYS = ("schemaVersion", "kind", "uid", "bootId", "cgroupPath", "
 ENTRY = "services/mcp-gateway/dist/browser-only-vm2-cli.js"
 DOMAIN = b"mcp-vm2-launch-intent/v1\n"
 BOOT_DOMAIN = b"mcp-vm2-launch-intent/v2\n"
+RECOVERY_DOMAIN = b"mcp-vm2-launch-intent/v3\n"
+FAILED_HOST_DOMAIN = b"mcp-vm2-host-failed-quiescent/v1\n"
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/"}
 OPEN = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 MAX_SAFE = 2**53 - 1
@@ -65,6 +67,11 @@ BOOT_BINDING = ("slotId", "slotRevision", "ownerUserId", "registrationId", "runt
                 "browserProfile")
 INTENT = ("version", "operationId", "kind", "policyRevision", "binding", "priorGeneration",
           "priorChallengeExpiresAtMs", "issuedAtMs", "expiresAtMs")
+RECOVERY_INTENT=("version","operationId","kind","policyRevision","binding","priorGeneration","predecessor","issuedAtMs","expiresAtMs")
+RECOVERY_PREDECESSOR=("kind","operationId","intentSha256","hostQuiescentSha256","terminalSha256")
+FAILED_HOST=("version","kind","operationId","intentSha256","policyRevision","binding","connectionGeneration","intentExpiresAtMs","observedAtMs","reason")
+RECOVERY_APPROVAL=("version","kind","operationId","intentSha256","hostQuiescentSha256","terminalSha256","binding","issuerSpkiSha256","artifact","approvedMigrationSha256")
+RECOVERY_INSTALL_RECORD=("version","kind","approval","candidateKey","grantSha256","claimSha256","settledSha256","installedRecordSha256","observedAtMs")
 PIN = ("schemaVersion", "enabled", "policyRevision", "machineId", "submitterUid", "issuerSpkiSha256",
        "snapPolicySha256", "enrollmentSha256", "binding")
 
@@ -135,6 +142,17 @@ def bound(binding, version=1):
 
 
 def intent_bytes(v):
+    if type(v) is dict and type(v.get("version")) is int and v["version"]==3:
+        need(exact(v,RECOVERY_INTENT) and match(v["operationId"],UUID) and v["kind"]=="recovery-relaunch" and
+             integer(v["policyRevision"],1) and integer(v["priorGeneration"],1) and v["priorGeneration"]<MAX_SAFE and
+             integer(v["issuedAtMs"],1) and integer(v["expiresAtMs"],1) and 0<v["expiresAtMs"]-v["issuedAtMs"]<=MAX_INTENT_MS)
+        pre=v["predecessor"]
+        need(exact(pre,RECOVERY_PREDECESSOR) and pre["kind"]=="failed-before-peer" and
+             match(pre["operationId"],UUID) and pre["operationId"]!=v["operationId"] and
+             all(hexstr(pre[k],64) for k in ("intentSha256","hostQuiescentSha256","terminalSha256")))
+        row={k:bound(v[k],2) if k=="binding" else {p:v[k][p] for p in RECOVERY_PREDECESSOR}
+             if k=="predecessor" else v[k] for k in RECOVERY_INTENT}
+        return RECOVERY_DOMAIN+compact(row)
     need(exact(v, INTENT) and type(v["version"]) is int and v["version"] in (1, 2) and
          match(v["operationId"], UUID) and v["kind"] in ("start", "relaunch") and
          integer(v["policyRevision"], 1) and integer(v["priorGeneration"]) and
@@ -149,7 +167,7 @@ def intent_bytes(v):
 
 
 def active_intent(v, policy, now):
-    need(policy["enabled"] is True and v["version"] == policy["schemaVersion"] and
+    need(policy["enabled"] is True and (2 if v["version"]==3 else v["version"]) == policy["schemaVersion"] and
          v["policyRevision"] == policy["policyRevision"] and
          v["binding"] == policy["binding"] and v["issuedAtMs"] <= now < v["expiresAtMs"])
 
@@ -161,13 +179,53 @@ def receipt(kind, op, digest, at, generation=None):
     return row
 
 
+def failed_host(row):
+    need(exact(row,FAILED_HOST) and type(row["version"]) is int and row["version"]==1 and
+         row["kind"]=="host-failed-quiescent" and match(row["operationId"],UUID) and hexstr(row["intentSha256"],64) and
+         integer(row["policyRevision"],1) and integer(row["connectionGeneration"],1) and
+         integer(row["intentExpiresAtMs"],1) and integer(row["observedAtMs"],1) and
+         row["observedAtMs"]>=row["intentExpiresAtMs"] and row["reason"]=="startup-exit-before-peer")
+    return {k:bound(row[k],2) if k=="binding" else row[k] for k in FAILED_HOST}
+
+
+def failed_host_sha(row):
+    return sha(FAILED_HOST_DOMAIN+compact(failed_host(row)))
+
+
+def placement_approval(q):
+    need(exact(q,RECOVERY_APPROVAL) and type(q["version"]) is int and q["version"]==1 and
+         q["kind"]=="approved-recovery-placement" and match(q["operationId"],UUID) and
+         all(hexstr(q[k],64) for k in ("intentSha256","hostQuiescentSha256","terminalSha256","issuerSpkiSha256","approvedMigrationSha256")))
+    b=bound(q["binding"],2);a=q["artifact"]
+    need(exact(a,OFF_INSTALL_ARTIFACT) and a["repositoryId"]=="1379020190" and a["sourceCommit"]==b["sourceCommit"] and
+         a["archiveSha256"]==b["archiveSha256"] and integer(a["archiveLength"],1) and a["archiveLength"]<=128*1024*1024 and
+         all(hexstr(a[k],64) for k in ("manifestSha256","bundleSha256")) and match(a["runId"],TRANSITION_ID) and
+         match(a["artifactId"],TRANSITION_ID) and type(a["runAttempt"]) is int and a["runAttempt"]==1)
+    return {k:b if k=="binding" else {x:a[x] for x in OFF_INSTALL_ARTIFACT} if k=="artifact" else q[k] for k in RECOVERY_APPROVAL}
+
+
+def placement_witness(q,at):
+    q=placement_approval(q);need(integer(at,1))
+    return {"version":1,"kind":"recovery-placement-off","operationId":q["operationId"],"intentSha256":q["intentSha256"],
+            "hostQuiescentSha256":q["hostQuiescentSha256"],"terminalSha256":q["terminalSha256"],"binding":q["binding"],
+            "issuerSpkiSha256":q["issuerSpkiSha256"],"artifactAttestationSha256":q["artifact"]["bundleSha256"],
+            "approvedMigrationSha256":q["approvedMigrationSha256"],"observedAtMs":at}
+
+
+def recovery_binding_compatible(old,new):
+    old,new=bound(old,2),bound(new,2)
+    return all(old[k]==new[k] for k in BOOT_BINDING if k not in ("sourceCommit","archiveSha256","unitSha256")) and (
+        old==new or (old["sourceCommit"]!=new["sourceCommit"] and old["archiveSha256"]!=new["archiveSha256"]))
+
+
 def validate_state(s):
     need(exact(s, ("schemaVersion", "generation", "phase", "activeOperationId", "lastIssuedAtMs", "history")) and
          type(s["schemaVersion"]) is int and s["schemaVersion"] == 1 and integer(s["generation"]) and
-         integer(s["lastIssuedAtMs"]) and s["phase"] in ("off", "dispatching", "claimed") and
+         integer(s["lastIssuedAtMs"]) and s["phase"] in ("off", "dispatching", "claimed", "failed-before-peer") and
          type(s["history"]) is dict and len(s["history"]) <= MAX_HISTORY)
     a = s["activeOperationId"]
-    need((s["phase"] == "off" and a is None) or (match(a, UUID) and a in s["history"]))
+    need((s["phase"] in ("off","failed-before-peer") and a is None) or
+         (s["phase"] in ("dispatching","claimed") and match(a,UUID) and a in s["history"]))
     if s["generation"] == 0:
         need(s["phase"] == "off" and a is None and not s["history"] and s["lastIssuedAtMs"] == 0)
         return s
@@ -175,7 +233,10 @@ def validate_state(s):
     latest = None
     generations = set()
     for op, row in s["history"].items():
-        need(match(op, UUID) and exact(row, ("intentSha256", "generation", "hostClaimed", "slotOff")) and
+        allowed=("intentSha256","generation","hostClaimed","slotOff")
+        if type(row) is dict and "failedQuiescent" in row: allowed+=("failedQuiescent",)
+        if type(row) is dict and "recoveryPlacement" in row: allowed+=("recoveryPlacement",)
+        need(match(op, UUID) and exact(row,allowed) and
              hexstr(row["intentSha256"], 64) and integer(row["generation"], 1) and
              row["generation"] <= s["generation"] and row["generation"] not in generations)
         generations.add(row["generation"])
@@ -188,18 +249,80 @@ def validate_state(s):
             need(type(r) is dict and integer(r.get("observedAtMs"), 1) and
                  r == receipt(kind, op, row["intentSha256"], r["observedAtMs"],
                               row["generation"] if field == "slotOff" else None))
+        failed=row.get("failedQuiescent")
+        if "failedQuiescent" in row:
+            f=failed_host(failed)
+            need(f["operationId"]==op and f["intentSha256"]==row["intentSha256"] and f["connectionGeneration"]==row["generation"] and
+                 row["hostClaimed"] is not None and row["hostClaimed"]["observedAtMs"]<f["intentExpiresAtMs"] and row["slotOff"] is None)
+        if "recoveryPlacement" in row:
+            p=row["recoveryPlacement"];need(failed is not None and exact(p,("approval","witness")))
+            q=placement_approval(p["approval"]);w=p["witness"]
+            need(q["operationId"]==op and q["intentSha256"]==row["intentSha256"] and q["hostQuiescentSha256"]==failed_host_sha(failed) and
+                 recovery_binding_compatible(failed["binding"],q["binding"]) and type(w) is dict and integer(w.get("observedAtMs"),1) and
+                 w["observedAtMs"]>=failed["observedAtMs"] and w==placement_witness(q,w["observedAtMs"]))
         if row["generation"] < s["generation"]:
-            need(row["hostClaimed"] is not None and row["slotOff"] is not None)
+            need(row["hostClaimed"] is not None and (row["slotOff"] is not None or (failed is not None and "recoveryPlacement" in row)))
     row = s["history"][latest]
     if s["phase"] == "off":
-        need(row["hostClaimed"] is not None and row["slotOff"] is not None)
+        need(row["hostClaimed"] is not None and row["slotOff"] is not None and "failedQuiescent" not in row)
+    elif s["phase"]=="failed-before-peer":
+        need(row["hostClaimed"] is not None and row["slotOff"] is None and "failedQuiescent" in row)
     else:
-        need(a == latest and row["slotOff"] is None and
-             (row["hostClaimed"] is None) == (s["phase"] == "dispatching"))
+        need(a==latest and row["slotOff"] is None and "failedQuiescent" not in row and
+             (row["hostClaimed"] is None)==(s["phase"]=="dispatching"))
     return s
 
 
-def submit(v, body, policy, state, save, assert_off, dispatch, now):
+def failed_quiescent(q,policy,state,save,assert_failed,now):
+    need(exact(q,("intent","intentSha256","connectionGeneration")) and hexstr(q["intentSha256"],64) and
+         integer(q["connectionGeneration"],1) and q["connectionGeneration"]==state["generation"] and policy["schemaVersion"]==2)
+    old=q["intent"];body=intent_bytes(old);op=old["operationId"];digest=sha(body)
+    need(old["version"] in (2,3) and digest==q["intentSha256"] and old["priorGeneration"]+1==q["connectionGeneration"] and
+         old["policyRevision"]==policy["policyRevision"] and old["binding"]==policy["binding"] and
+         state["lastIssuedAtMs"]==old["issuedAtMs"] and now()>=old["expiresAtMs"])
+    item=state["history"].get(op)
+    need(item is not None and item["generation"]==state["generation"] and item["intentSha256"]==digest and
+         item["hostClaimed"] is not None and item["slotOff"] is None and
+         old["issuedAtMs"]<=item["hostClaimed"]["observedAtMs"]<old["expiresAtMs"])
+    need(state["phase"] in ("claimed","failed-before-peer"))
+    assert_failed()
+    if state["phase"]=="failed-before-peer":
+        f=failed_host(item["failedQuiescent"]);need(f["operationId"]==op and f["intentSha256"]==digest and f["binding"]==old["binding"])
+        at=now();need(at>=f["observedAtMs"])
+        return {"version":1,"kind":"host-failed-quiescent-readback","observedAtMs":at,"receipt":f}
+    need(state["activeOperationId"]==op and "failedQuiescent" not in item)
+    at=now();need(at>=old["expiresAtMs"])
+    f={"version":1,"kind":"host-failed-quiescent","operationId":op,"intentSha256":digest,"policyRevision":old["policyRevision"],
+       "binding":bound(old["binding"],2),"connectionGeneration":state["generation"],"intentExpiresAtMs":old["expiresAtMs"],
+       "observedAtMs":at,"reason":"startup-exit-before-peer"}
+    item["failedQuiescent"]=f;state["phase"],state["activeOperationId"]="failed-before-peer",None
+    validate_state(state);save(state);return f
+
+
+def recovered_prior(q,policy,state):
+    q=placement_approval(q)
+    need(policy["schemaVersion"]==2 and state["phase"]=="failed-before-peer" and state["activeOperationId"] is None and
+         q["binding"]==policy["binding"] and q["issuerSpkiSha256"]==policy.get("issuerSpkiSha256"))
+    item=state["history"].get(q["operationId"])
+    need(item is not None and item["generation"]==state["generation"] and item["intentSha256"]==q["intentSha256"] and
+         item["hostClaimed"] is not None and item["slotOff"] is None and "failedQuiescent" in item)
+    f=failed_host(item["failedQuiescent"])
+    need(q["hostQuiescentSha256"]==failed_host_sha(f) and f["policyRevision"]==policy["policyRevision"] and
+         recovery_binding_compatible(f["binding"],q["binding"]))
+    return q,item,f
+
+
+def recovery_placement(q,policy,state,save,assert_off,verified_placement,now):
+    q,item,f=recovered_prior(q,policy,state);need(verified_placement(q) is True);assert_off()
+    if "recoveryPlacement" in item:
+        p=item["recoveryPlacement"];need(p["approval"]==q)
+        at=now();need(at>=p["witness"]["observedAtMs"])
+        return {"version":1,"kind":"recovery-placement-readback","observedAtMs":at,"receipt":p["witness"]}
+    at=now();need(at>=f["observedAtMs"]);w=placement_witness(q,at)
+    item["recoveryPlacement"]={"approval":q,"witness":w};validate_state(state);save(state);return w
+
+
+def submit(v, body, policy, state, save, assert_off, dispatch, now, verify_recovery=None):
     """Called inside the exclusive state lock and shared installed-release lock."""
     active_intent(v, policy, now())
     op = v["operationId"]
@@ -212,8 +335,15 @@ def submit(v, body, policy, state, save, assert_off, dispatch, now):
         return prior["hostClaimed"]
     if state["phase"] == "dispatching":
         raise Uncertain()
-    need(state["phase"] == "off" and state["generation"] == v["priorGeneration"] and
-         v["issuedAtMs"] > state["lastIssuedAtMs"] and len(state["history"]) < MAX_HISTORY)
+    need(state["generation"]==v["priorGeneration"] and v["issuedAtMs"]>state["lastIssuedAtMs"] and len(state["history"])<MAX_HISTORY)
+    if v["version"]==3:
+        pre=v["predecessor"];old=state["history"].get(pre["operationId"])
+        need(old is not None and "recoveryPlacement" in old and verify_recovery is not None)
+        q,item,f=recovered_prior(old["recoveryPlacement"]["approval"],policy,state)
+        need(item is old and q["operationId"]==pre["operationId"] and
+             all(q[k]==pre[k] for k in ("intentSha256","hostQuiescentSha256","terminalSha256")) and
+             v["issuedAtMs"]>=old["recoveryPlacement"]["witness"]["observedAtMs"] and verify_recovery(v,q) is True)
+    else: need(state["phase"]=="off")
     assert_off()
     active_intent(v, policy, now())
     generation = state["generation"] + 1
@@ -1145,6 +1275,21 @@ def verify_signature(key, body, signature):
                 os.close(fd)
 
 
+def systemd_failed_before_peer():
+    # A precise startup-exit witness, not a generic failure/off conversion.
+    # The ordinary dedicated-browser Snap slot probe independently confirms quiescence.
+    want={"LoadState":"loaded","ActiveState":"failed","SubState":"failed","MainPID":"0","ControlPID":"0",
+          "Result":"exit-code","ExecMainCode":"1","ExecMainStatus":"2","FragmentPath":str(UNIT_FILE),
+          "DropInPaths":"","TriggeredBy":"","NeedDaemonReload":"no","User":ACCOUNT,"Restart":"no"}
+    extras={"UnitFileState":("disabled","static"),"Job":("","0")}
+    raw=command([str(SYSTEMCTL),"--system","show","--all","--property="+",".join([*want,*extras]),"--",UNIT],3).decode("ascii")
+    rows=[line.split("=",1) for line in raw.splitlines()]
+    need(len(rows)==len(want)+len(extras) and all(len(x)==2 for x in rows))
+    observed=dict(rows)
+    need(exact(observed,(*want,*extras)) and all(observed[k]==v for k,v in want.items()) and
+         all(observed[k] in choices for k,choices in extras.items()))
+
+
 def systemd_off():
     want = {"LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
             "FragmentPath": str(UNIT_FILE), "DropInPaths": "", "TriggeredBy": "", "NeedDaemonReload": "no",
@@ -1382,7 +1527,7 @@ def prepare_native_witness_off():
                 Path(temporary).unlink(missing_ok=True)
 
 
-def validate_host(policy, runtime, now):
+def validate_host(policy, runtime, now, off_check=systemd_off):
     binding = policy["binding"]
     path = ROOT / "current"
     trusted_dir(ROOT)
@@ -1426,7 +1571,7 @@ def validate_host(policy, runtime, now):
     p = parse(snap)
     need(p.get("schemaVersion") == 1 and p.get("uid") == runtime.pw_uid and p.get("slotId") == "auxiliary" and
          p.get("ownerScope") == binding["ownerUserId"])
-    systemd_off()
+    off_check()
     # Existing proof never opens a browser or receives any runtime credentials here.
     with trusted_file(NODE):
         q = subprocess.run([str(NODE), str(release / ENTRY), "--check-installed-slot-off"], timeout=8,
@@ -1434,7 +1579,7 @@ def validate_host(policy, runtime, now):
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            user=runtime.pw_uid, group=runtime.pw_gid, extra_groups=(), check=False)
     need(q.returncode == 0 and q.stdout == b"VM2_BROWSER_ONLY_VERIFIED_OFF\n")
-    systemd_off()
+    off_check()
 
 
 def load_policy(uid):
@@ -1446,6 +1591,79 @@ def load_policy(uid):
     need(read(Path("/etc/machine-id"), 64).decode("ascii").strip() == p["machineId"])
     p["binding"] = bound(p["binding"], p["schemaVersion"])
     return p
+
+
+RECOVERY_PLAN_KEYS=("version","kind","operationId","intentSha256","hostQuiescentSha256","terminalSha256",
+                    "oldGeneration","oldCurrent","binding","issuerSpkiSha256","artifact","machineId","validFromMs","validUntilMs")
+RECOVERY_MIGRATION_DOMAIN=b"mcp-vm2-owner-recovery-placement/v1\n"
+
+
+def read_recovery_root_record(path,limit):
+    with trusted_file(path,mode=0o400) as (f,st):
+        need(st.st_gid==0 and 0<st.st_size<=limit)
+        raw=f.read(limit+1);need(len(raw)==st.st_size)
+        return raw,parse(raw)
+
+
+def verify_recovery_placement_records(q,policy,state,runtime,plan_raw,record_raw,claim_raw,settled_raw,installed_raw,artifact_policy,now):
+    q,item,f=recovered_prior(q,policy,state)
+    plan=parse(plan_raw);record=parse(record_raw);claim=parse(claim_raw);settled=parse(settled_raw);installed=parse(installed_raw)
+    need(exact(plan,RECOVERY_PLAN_KEYS) and type(plan["version"]) is int and plan["version"]==1 and
+         plan["kind"]=="vm2-owner-recovery-placement" and type(plan["oldGeneration"]) is int and
+         plan["oldGeneration"]==item["generation"] and plan["machineId"]==policy["machineId"] and
+         integer(plan["validFromMs"],1) and integer(plan["validUntilMs"],1) and
+         plan["validFromMs"]%1000==plan["validUntilMs"]%1000==0 and
+         f["observedAtMs"]<=plan["validFromMs"]<plan["validUntilMs"] and plan["validUntilMs"]-plan["validFromMs"]<=600_000 and
+         plan["oldCurrent"]==f"releases/release-{f['binding']['sourceCommit']}-{f['binding']['archiveSha256']}" and
+         all(plan[k]==q[k] for k in ("operationId","intentSha256","hostQuiescentSha256","terminalSha256","binding","issuerSpkiSha256","artifact")))
+    canonical={k:bound(plan[k],2) if k=="binding" else {a:plan[k][a] for a in OFF_INSTALL_ARTIFACT}
+               if k=="artifact" else plan[k] for k in RECOVERY_PLAN_KEYS}
+    need(plan_raw==compact(canonical)+b"\n" and sha(RECOVERY_MIGRATION_DOMAIN+compact(canonical))==q["approvedMigrationSha256"])
+    need(exact(record,RECOVERY_INSTALL_RECORD) and type(record["version"]) is int and record["version"]==1 and
+         record["kind"]=="recovery-placement-install-record" and placement_approval(record["approval"])==q and
+         all(hexstr(record[k],64) for k in ("candidateKey","grantSha256","claimSha256","settledSha256","installedRecordSha256")) and
+         integer(record["observedAtMs"],1) and plan["validFromMs"]<=record["observedAtMs"]<plan["validUntilMs"] and
+         record["observedAtMs"]<=now and compact({k:record[k] for k in RECOVERY_INSTALL_RECORD})+b"\n"==record_raw)
+    need(exact(claim,("state","grant")) and claim["state"]=="claimed")
+    g=claim["grant"];a=q["artifact"];b=q["binding"]
+    need(exact(g,TRANSITION_GRANT) and type(g["schemaVersion"]) is int and g["schemaVersion"]==1 and
+         g["machineId"]==policy["machineId"] and type(g["uid"]) is int and g["uid"]==runtime.pw_uid>0 and
+         type(g["gid"]) is int and g["gid"]==runtime.pw_gid>0 and g["slotId"]==b["slotId"] and g["ownerScope"]==b["ownerUserId"] and
+         g["expectedCurrent"]==plan["oldCurrent"] and all(type(g[k]) is type(v) and g[k]==v for k,v in a.items()) and
+         match(g["candidate"],TRANSITION_CANDIDATE) and g["candidate"]=="candidate-"+a["sourceCommit"]+"-"+a["archiveSha256"][:16] and
+         integer(g["issuedAt"],1) and integer(g["expiresAt"],1) and 0<g["expiresAt"]-g["issuedAt"]<=600 and
+         plan["validFromMs"]<=g["issuedAt"]*1000<=record["observedAtMs"]<g["expiresAt"]*1000<=plan["validUntilMs"])
+    key=sha(compact([g[k] for k in ("machineId","slotId","repositoryId","sourceCommit","archiveSha256")]))
+    gd=sha(json.dumps(g,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii"))
+    identity={"schemaVersion":1,"sourceCommit":a["sourceCommit"],"archiveLength":a["archiveLength"],"archiveSha256":a["archiveSha256"]}
+    need(record["candidateKey"]==key and record["grantSha256"]==gd and record["claimSha256"]==sha(claim_raw) and
+         record["settledSha256"]==sha(settled_raw) and record["installedRecordSha256"]==sha(installed_raw) and
+         settled==installed==identity and type(settled["schemaVersion"]) is int and type(installed["schemaVersion"]) is int and
+         type(settled["archiveLength"]) is int and type(installed["archiveLength"]) is int and
+         artifact_policy=={"repositoryId":a["repositoryId"],"sourceCommit":a["sourceCommit"]})
+    return True
+
+
+def verified_recovery_placement_on_host(q,policy,state,runtime,now):
+    q,_,_=recovered_prior(q,policy,state)
+    directory=STATE/"recovery-placement";trusted_dir(directory);st=directory.lstat()
+    need(st.st_gid==0 and stat.S_IMODE(st.st_mode)==0o700 and st.st_dev==STATE.lstat().st_dev)
+    plan_raw,_=read_recovery_root_record(directory/(q["operationId"]+".plan.json"),8192)
+    record_raw,record=read_recovery_root_record(directory/(q["operationId"]+".json"),8192)
+    need(exact(record,RECOVERY_INSTALL_RECORD) and hexstr(record["candidateKey"],64))
+    journal=ROOT/"off-install-journal";entry=journal/record["candidateKey"]
+    for d in (journal,entry):
+        trusted_dir(d);st=d.lstat()
+        need(st.st_gid==0 and stat.S_IMODE(st.st_mode)==0o700 and st.st_dev==ROOT.lstat().st_dev)
+    claim_raw,_=read_recovery_root_record(entry/"claim.json",8192)
+    settled_raw,_=read_recovery_root_record(entry/"settled.json",4096)
+    b=policy["binding"];target=f"releases/release-{b['sourceCommit']}-{b['archiveSha256']}"
+    native_witness_release_is_current(policy)
+    installed_raw=read(ROOT/target/".vm2-off-install-record.json",4096)
+    artifact_policy=parse(read(CONF/"off-artifact-verifier/policy.v1.json",4096))
+    need(os.readlink(ROOT/"current")==target)
+    need(verify_recovery_placement_records(q,policy,state,runtime,plan_raw,record_raw,claim_raw,settled_raw,installed_raw,artifact_policy,now))
+    return True
 
 
 def serve(conn):
@@ -1490,7 +1708,15 @@ def serve(conn):
                 raise Uncertain()
             with locked(ROOT / "maintenance.lock", fcntl.LOCK_SH, 0o440, runtime.pw_gid):
                 prove = lambda: validate_host(policy, runtime, now())
-                if exact(req, ("status",)):
+                if exact(req,("failedQuiescent",)):
+                    need(not os.path.lexists(OFF_INSTALL_DIR/"active.json"))
+                    out=failed_quiescent(req["failedQuiescent"],policy,state,persist,
+                                         lambda:validate_host(policy,runtime,now(),systemd_failed_before_peer),now)
+                elif exact(req,("recoveryPlacement",)):
+                    need(not os.path.lexists(OFF_INSTALL_DIR/"active.json"))
+                    out=recovery_placement(req["recoveryPlacement"],policy,state,persist,prove,
+                                           lambda q:verified_recovery_placement_on_host(q,policy,state,runtime,now()),now)
+                elif exact(req, ("status",)):
                     out = status(req["status"], policy, state, persist, prove, now)
                 elif exact(req, ("releasePendingGrant",)):
                     out = release_grant(req["releasePendingGrant"], policy, state, runtime, now, pending=True)
@@ -1505,7 +1731,7 @@ def serve(conn):
                     if os.path.lexists(maintenance):
                         need(acquisition_maintenance_allows_boot(policy["binding"],parse(read(maintenance,4096,0o600))))
                     body = intent_bytes(v)
-                    need(compact(v) == body[len(DOMAIN if v["version"] == 1 else BOOT_DOMAIN):])
+                    need(compact(v) == body[len(DOMAIN if v["version"]==1 else BOOT_DOMAIN if v["version"]==2 else RECOVERY_DOMAIN):])
                     active_intent(v, policy, now())
                     key = read(CONF / "launch-issuer.spki.der", 44, 0o644)
                     need(sha(key) == policy["issuerSpkiSha256"])
@@ -1514,7 +1740,7 @@ def serve(conn):
                     def dispatch():
                         need(load_policy(uid) == policy)
                         active_intent(v, policy, now())
-                        if v["version"] == 2:
+                        if v["version"] in (2,3):
                             native_qualifier_pinned(policy)
                             active_intent(v, policy, now())
                             observed_since = now()
@@ -1532,7 +1758,8 @@ def serve(conn):
                             active_intent(v, policy, now())
                         command([str(SYSTEMCTL), "--system", "--no-ask-password", "start", "--", UNIT], 5)
 
-                    out = submit(v, body, policy, state, persist, prove, dispatch, now)
+                    out = submit(v, body, policy, state, persist, prove, dispatch, now,
+                                 verify_recovery=lambda _v,q:verified_recovery_placement_on_host(q,policy,state,runtime,now()))
     except (OSError, KeyError, TypeError, ValueError, Refused, subprocess.SubprocessError) as e:
         if transition_attempted:
             raise Uncertain() from e

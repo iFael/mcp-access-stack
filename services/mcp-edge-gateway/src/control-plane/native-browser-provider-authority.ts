@@ -1,9 +1,13 @@
-import { readVm2AnyLaunchIntent, readVm2LaunchBootBinding, readVm2LaunchReceipt, vm2LaunchIntentSha256,readVm2OffInstallIntent,vm2OffInstallIntentSha256,readVm2OffAcquirePlan,vm2OffAcquirePlanSha256,
+import { readVm2NativeLaunchIntent,vm2NativeLaunchIntentSha256,type Vm2NativeLaunchIntent, readVm2AnyLaunchIntent, readVm2LaunchBootBinding, readVm2LaunchReceipt, vm2LaunchIntentSha256,readVm2OffInstallIntent,vm2OffInstallIntentSha256,readVm2OffAcquirePlan,vm2OffAcquirePlanSha256,
   type Vm2LaunchBootIntent,type Vm2OffInstallIntent,type Vm2OffAcquirePlan, type Vm2LaunchBootAuthority, type Vm2LaunchHostClaim, type Vm2LaunchPeerReady } from "@vs-code-gpt/shared/browser-only-launch-contract";
 import { hasPinnedBrowserOnlyOAuthClient, readPinnedOwnerCredentialVersion } from "@mcp-access-stack/mcp-owner-auth";
 import { EdgeAccountStore, pendingBrowserOnlyEnrollmentKey, type AccountStorage } from "./account-store.js";
 import { matchesDurableBrowserOnlySlotAuthority, readNativeApprovedArtifact, type BrowserOnlyInitialEnrollmentPolicy, type NativeApprovedArtifact } from "./runtime.js";
-import { browserOnlyAuthenticatedProofChallengeKey,browserOnlyChallengeRequestLedgerKey,readCurrentObservedBrowserOnlyEnrollment,
+import { readCurrentVm2RecoveryReservation, readVm2FailedLaunchSnapshot,readRecoveryGenesisBinding,readHistoricalFailedIntent } from "./browser-only-launch-intent.js";
+import { recordNativeSignerRecoveryLineage } from "./native-signer-rotation.js";
+import { readVerifiedRecoveryPlacementContext } from "./native-recovery-placement.js";
+import { consumeFirstAdmissionRecoveryGrant,readReservedFirstAdmissionRecoveryGrant,readFirstAdmissionRecoveryGrant,firstAdmissionRecoveryGrantSha256 } from "./browser-only-first-admission-recovery-consent.js";
+import { recoveryProofAdmission, readHistoricalVm2RecoveryEnrollment, browserOnlyAuthenticatedProofChallengeKey,browserOnlyChallengeRequestLedgerKey,readCurrentObservedBrowserOnlyEnrollment,
   readPendingBrowserOnlyEnrollment,type PendingBrowserOnlyEnrollment } from "./browser-only-pending-enrollment.js";
 import type { TimelyBrowserOnlyBinding } from "./browser-only-proof-verifier.js";
 import { isVerifiedNativeArtifactAcquireAuthorization,type NativeArtifactAcquireAuthorization } from "./native-browser-rotation-receipt.js";
@@ -111,7 +115,7 @@ export async function readNativeBrowserProviderAuthority(tx:Pick<AccountStorage,
  * Caller must independently verify current exact socket/lease/catalog before using
  * this port, in the same transaction. */
 export type NativeBootWitness = Readonly<{
-  intent:Vm2LaunchBootIntent; intentSha256:string; hostClaimed:Vm2LaunchHostClaim; peerReady:Vm2LaunchPeerReady;
+  intent:Vm2NativeLaunchIntent; intentSha256:string; hostClaimed:Vm2LaunchHostClaim; peerReady:Vm2LaunchPeerReady;
 }>;
 export async function acknowledgeNativeBrowserProviderPeer(tx:AccountStorage,policy:BrowserOnlyInitialEnrollmentPolicy,
   observation:TimelyBrowserOnlyBinding,witness:NativeBootWitness):Promise<boolean>{
@@ -126,10 +130,10 @@ export async function acknowledgeNativeBrowserProviderPeer(tx:AccountStorage,pol
     if(!consent)return false;
     // Caller must load these receipts from the independently current launch CAS,
     // not from the peer or a reconstructed readback. Check all signed bindings here.
-    const intent=readVm2AnyLaunchIntent(witness?.intent),host=readVm2LaunchReceipt(witness?.hostClaimed),
+    const intent=readVm2NativeLaunchIntent(witness?.intent),host=readVm2LaunchReceipt(witness?.hostClaimed),
       peer=readVm2LaunchReceipt(witness?.peerReady),digest=witness?.intentSha256;
-    if(intent?.version!==2||host?.kind!=="host-claimed"||peer?.kind!=="peer-ready"||
-      digest!==await vm2LaunchIntentSha256(intent)||host.intentSha256!==digest||peer.intentSha256!==digest||
+    if(!intent||host?.kind!=="host-claimed"||peer?.kind!=="peer-ready"||
+      digest!==await vm2NativeLaunchIntentSha256(intent)||host.intentSha256!==digest||peer.intentSha256!==digest||
       host.operationId!==intent.operationId||peer.operationId!==intent.operationId||
       host.observedAtMs<intent.issuedAtMs||peer.observedAtMs<host.observedAtMs||peer.observedAtMs>now||
       peer.leaseExpiresAtMs>intent.expiresAtMs||peer.leaseExpiresAtMs>binding.reservedUntilMs||now>=peer.leaseExpiresAtMs||
@@ -148,7 +152,22 @@ export async function acknowledgeNativeBrowserProviderPeer(tx:AccountStorage,pol
       prior=readHistoricalAuthority(raw,consent);
       if(!prior)return false;
     }
-    if(prior?binding.connectionGeneration<=prior.connectionGeneration:now>=Date.parse(policy.expiresAt))return false;
+    if(prior?binding.connectionGeneration<=prior.connectionGeneration:intent.version!==3&&now>=Date.parse(policy.expiresAt))return false;
+    if(intent.version===3){
+      if(prior||!recoveryProofAdmission(enrollment))return false;
+      const recovery=await readCurrentVm2RecoveryReservation(tx);
+      const ctx=recovery&&await readVerifiedRecoveryPlacementContext(tx,policy,recovery.terminal,intent.binding);
+      if(!ctx||!recovery||recovery.phase!=="peer-ready"||recovery.intentSha256!==digest)return false;
+      const grant=await readReservedFirstAdmissionRecoveryGrant(tx,policy,enrollment,ctx,intent.operationId,digest);
+      const grantSha256=grant&&await firstAdmissionRecoveryGrantSha256(grant);
+      const genesis=await readRecoveryGenesisBinding(tx,recovery.terminal);
+      const priorIntent=await readHistoricalFailedIntent(tx,recovery.terminal);
+      if(!grantSha256||!genesis||!priorIntent)return false;
+      if(!await recordNativeSignerRecoveryLineage(tx,consent,genesis,priorIntent.binding,intent,digest,ctx.placementSha256,grantSha256,peer))
+        throw Error("VM2 recovery signer lineage not recorded");
+      if(!await consumeFirstAdmissionRecoveryGrant(tx,policy,enrollment,ctx,intent.operationId,digest))
+        throw Error("VM2 recovery grant not consumed");
+    }
     const record:NativeAuthority={version:1,state:"admitted",consentOperationId:consent.operationId,consentRevision:consent.revision,
       facts:consent.facts,sourceCommit:n.sourceCommit,archiveSha256:n.archiveSha256,catalogContractRevision:n.catalogContractRevision,
       firstObservedAtMs:prior?.firstObservedAtMs??now,lastObservedAtMs:now,connectionGeneration:binding.connectionGeneration,
@@ -167,8 +186,8 @@ export async function acknowledgeNativeBrowserProviderPeer(tx:AccountStorage,pol
  * The independently protected boot authority includes exact launcher/unit digests;
  * they cannot be constructed from requested browser data. */
 export async function readNativeLaunchAuthority(tx:Pick<AccountStorage,"get">, policy:BrowserOnlyInitialEnrollmentPolicy,
-  intent:Vm2LaunchBootIntent, expectedBoot:Vm2LaunchBootAuthority):Promise<Vm2LaunchBootAuthority|null>{
-  const pending=await readCurrentObservedBrowserOnlyEnrollment(tx,policy);
+  intent:Vm2NativeLaunchIntent, expectedBoot:Vm2LaunchBootAuthority, allowApprovedRecovery=false):Promise<Vm2LaunchBootAuthority|null>{
+  const pending=await (intent.version===3?readHistoricalVm2RecoveryEnrollment(tx,policy):readCurrentObservedBrowserOnlyEnrollment(tx,policy));
   if(!pending||!policy.nativeProvider)return null;
   const consent=await readCurrentNativeBrowserProviderConsent(tx,policy,pending);
   if(!consent)return null;
@@ -178,12 +197,24 @@ export async function readNativeLaunchAuthority(tx:Pick<AccountStorage,"get">, p
   if(!same(b,expectedBoot.binding)||expectedBoot.version!==2||expectedBoot.enabled!==true||
      expectedBoot.policyRevision!==intent.policyRevision||expectedBoot.notBeforeMs!==consent.observedAtMs||
      intent.issuedAtMs<expectedBoot.notBeforeMs||now<intent.issuedAtMs||now>=intent.expiresAtMs||
-     (!durable&&!placement&&intent.expiresAtMs>Date.parse(policy.expiresAt))||
+     (intent.version!==3&&!durable&&!placement&&intent.expiresAtMs>Date.parse(policy.expiresAt))||
      (placement&&(!same(placement.binding,b)||intent.priorGeneration!==placement.priorGeneration))||
      b.ownerUserId!==f.ownerUserId||b.registrationId!==f.registrationId||b.runtimeId!==f.runtimeId||
      b.slotRevision!==f.slotRevision||b.keyFingerprint!==f.keyFingerprint||b.mcpClientId!==f.clientId||
      b.profileId!==f.profileId||b.browserProfile!==f.scope||b.sourceCommit!==n.sourceCommit||
      b.archiveSha256!==n.archiveSha256||!n.stillConfigured()||!policy.deploymentIngress?.stillConfigured())return null;
+  if(intent.version===3){
+    if(durable||placement)return null;
+    const current=await readCurrentVm2RecoveryReservation(tx);
+    const terminal=current&&current.intent.operationId===intent.operationId?current.terminal:
+      allowApprovedRecovery?(await readVm2FailedLaunchSnapshot(tx))?.terminal:null;
+    if(!terminal || terminal.operationId!==intent.predecessor.operationId||terminal.intentSha256!==intent.predecessor.intentSha256)return null;
+    const ctx=await readVerifiedRecoveryPlacementContext(tx,policy,terminal,intent.binding);
+    const grant=ctx&&(current?await readReservedFirstAdmissionRecoveryGrant(tx,policy,pending,ctx,intent.operationId,current.intentSha256):
+      allowApprovedRecovery?await readFirstAdmissionRecoveryGrant(tx,policy,pending,ctx):null);
+    if(!current&&grant?.state!=="approved")return null;
+    if(!grant||intent.expiresAtMs>grant.expiresAtMs)return null;
+  }
   return expectedBoot;
 }
 

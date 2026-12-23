@@ -33,7 +33,7 @@ import {
 import { prepareNativeBrowserProviderRequest, runNativeBrowserProvider } from "./control-plane/browser-native-provider.js";
 import { createNativeBrowserProviderComposition } from "./control-plane/native-browser-provider-composition.js";
 import { isNativeVm2RotationReceiptRequest, serveNativeVm2RotationReceipt,
-  isNativeArtifactAcquireRequest, serveNativeArtifactAcquire } from "./control-plane/native-browser-rotation-receipt.js";
+  isNativeArtifactAcquireRequest, serveNativeArtifactAcquire,isNativeRecoveryMetadataReceiptRequest,serveNativeRecoveryMetadataReceipt } from "./control-plane/native-browser-rotation-receipt.js";
 import { NativeBrowserViewerWire, readNativeViewerObservation } from "./control-plane/native-browser-viewer-wire.js";
 import { NativeBrowserMemberAuthority, nativeMemberRequestedOrigin, readNativeMemberObservation,
   type NativeMemberActor, type NativeMemberObservation } from "./control-plane/native-browser-member-authority.js";
@@ -152,7 +152,9 @@ import { BrowserOnlyLaunchRelay, isBrowserOnlyLaunchRelayRequest } from "./contr
 import { signVm2LaunchThroughBinding } from "./control-plane/browser-only-launch-orchestration.js";
 import { handleVm2LaunchAuthorityRequest, isVm2LaunchAuthorityRequest, handleVm2OffInstallAuthorityRequest,
   isVm2OffInstallAuthorityRequest, isVm2OffAcquireAuthorityRequest, handleVm2OffAcquireAuthorityRequest,
-  isVm2OffPrepareAuthorityRequest, handleVm2OffPrepareAuthorityRequest } from
+  isVm2OffPrepareAuthorityRequest, handleVm2OffPrepareAuthorityRequest,
+  isVm2RecoveryLaunchAuthorityRequest,handleVm2RecoveryLaunchAuthorityRequest,
+  isVm2RecoverySignerPlacementRequest,handleVm2RecoverySignerPlacementRequest } from
   "./control-plane/vm2-launch-authority-protocol.js";
 import { BrowserOnlyReadOnlyViewer } from "./control-plane/browser-only-read-only-viewer.js";
 import { createNativeBrowserViewerEdge, type NativeBrowserViewerEdgePorts } from "./control-plane/native-browser-viewer-edge.js";
@@ -208,6 +210,7 @@ export type EdgeGatewayEnv = EdgeControlPlaneEnv & ReceiptReaderEnv & BrowserOnl
   MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256?: string;
   MCP_VM2_LAUNCH_SIGNER?: Fetcher;
   MCP_VM2_LAUNCH_SIGNER_TOKEN?: string;
+  MCP_VM2_NATIVE_RECOVERY_ENABLED?: string;
   MCP_VM2_LAUNCH_AUTHORITY_TOKEN?: string;
   // Remains off until the isolated synthetic consumer is qualified.
   MCP_CREDENTIAL_HANDOFF_ENABLED?: string;
@@ -276,7 +279,11 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   readonly #nativeBrowserMembers: NativeBrowserMemberAuthority;
   readonly #nativeViewerWire: NativeBrowserViewerWire;
   readonly #pendingNativeMemberAcks = new Map<string, Readonly<{ socket: WebSocket; complete: Promise<void>; expires: number }>>();
+  readonly #wakeFailedRecoveryObservation:ReturnType<typeof createNativeBrowserProviderComposition>["wakeFailedRecoveryObservation"]|undefined;
+  readonly #readRecoveryContext:ReturnType<typeof createNativeBrowserProviderComposition>["readRecoveryContext"]|undefined;
+  readonly #readRecoverySignerPlacement:ReturnType<typeof createNativeBrowserProviderComposition>["readRecoverySignerPlacement"]|undefined;
   readonly #readNativeSignerRotation: ReturnType<typeof createNativeBrowserProviderComposition>["readSignerRotation"] | undefined;
+  readonly #readRecoveryMetadataOnce: ReturnType<typeof createNativeBrowserProviderComposition>["readRecoveryMetadataOnce"] | undefined;
   readonly #readNativeRotationOnce: ReturnType<typeof createNativeBrowserProviderComposition>["readRotationOnce"] | undefined;
   readonly #readReservedNativeOffInstall: ReturnType<typeof createNativeBrowserProviderComposition>["readReservedOffInstall"] | undefined;
   readonly #readNativeAcquireOnce: ReturnType<typeof createNativeBrowserProviderComposition>["readNativeAcquireOnce"] | undefined;
@@ -328,7 +335,11 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       () => {
         const revision = this.activeMcpCatalog?.catalogMetadata.contractRevision;
         return typeof revision === "string" ? revision : null;
-      }) : undefined;
+      },()=>this.#browserOnlyLane?.isNativeProviderQuiescent()===true) : undefined;
+    this.#readRecoveryContext=native?.readRecoveryContext;
+    this.#wakeFailedRecoveryObservation=native?.wakeFailedRecoveryObservation;
+    this.#readRecoverySignerPlacement=native?.readRecoverySignerPlacement;
+    this.#readRecoveryMetadataOnce = native?.readRecoveryMetadataOnce;
     this.#readNativeRotationOnce = native?.readRotationOnce;
     this.#readNativeSignerRotation=native?.readSignerRotation;
     this.#readReservedNativeOffInstall = native?.readReservedOffInstall;
@@ -993,6 +1004,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    if(isNativeRecoveryMetadataReceiptRequest(request)){
+      return serveNativeRecoveryMetadataReceipt(request,this.edgeEnv,(auth,signal)=>
+        this.#readRecoveryMetadataOnce?.(auth,signal,()=>this.#browserOnlyLane?.isNativeProviderQuiescent()===true)??Promise.resolve(null));
+    }
     if (isNativeArtifactAcquireRequest(request)) {
       return serveNativeArtifactAcquire(request,this.edgeEnv,(auth,signal) =>
         this.#readNativeAcquireOnce?.(auth,signal,()=>this.#browserOnlyLane?.isNativeProviderQuiescent()===true) ?? Promise.resolve(null));
@@ -1005,6 +1020,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (isBrowserOnlyLaunchRelayRequest(request)) return this.#vm2LaunchRelay.fetch(request,()=>{
       const work=this.#wakeVerifiedNativeMaintenance?.(()=>this.#browserOnlyLane?.isNativeProviderQuiescent()===true);
       if(work)this.ctx.waitUntil(work);
+      const recovery=this.#wakeFailedRecoveryObservation?.();if(recovery)this.ctx.waitUntil(recovery);
     });
     if(isNativeSignerRotationRequest(request)){
       return handleNativeSignerRotationRequest(request,this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
@@ -1022,6 +1038,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       return handleVm2OffInstallAuthorityRequest(request,this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
         (intent,digest) => this.#readReservedNativeOffInstall?.(intent,digest) ?? Promise.resolve(false));
     }
+    if(isVm2RecoveryLaunchAuthorityRequest(request))return handleVm2RecoveryLaunchAuthorityRequest(request,this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
+      (intent,sha)=>this.#browserOnlyLane?.authorizeVm2LaunchClaim(intent,sha)??Promise.resolve(false));
+    if(isVm2RecoverySignerPlacementRequest(request))return handleVm2RecoverySignerPlacementRequest(request,this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
+      q=>this.#readRecoverySignerPlacement?.(q)??Promise.resolve(null));
     if (isVm2LaunchAuthorityRequest(request)) {
       return handleVm2LaunchAuthorityRequest(request, this.edgeEnv.MCP_VM2_LAUNCH_AUTHORITY_TOKEN,
         (intent, sha) => this.#browserOnlyLane?.authorizeVm2LaunchClaim(intent, sha) ?? Promise.resolve(false));
@@ -1121,7 +1141,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         authenticate: password => ownerOAuth.authenticateViewer(password),
         credentialVersion: () => ownerOAuth.viewerCredentialVersion(),
         ...(lane ? { runBrowserOnlyAuthorityMutation: <T>(commit: () => Promise<T>) => lane.runAuthorityMutation(commit) } : {}),
-      }, readPolicy).handle(request);
+      }, readPolicy,this.#readRecoveryContext).handle(request);
     } catch { return unavailable(); }
   }
 
