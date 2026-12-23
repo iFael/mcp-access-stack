@@ -63,6 +63,29 @@ async function rootPin(file) {
   }
 }
 
+// Ubuntu's official Info-ZIP package installs zipinfo as the sole hardlink
+// to unzip. Do not relax the generic single-link pin used by gh/trust roots.
+// Only this exact fixed pair is accepted, and never follow symlinks.
+export async function verifySystemUnzipPin(stat = lstat) {
+  const file = "/usr/bin/unzip";
+  for (let p = dirname(file);; p = dirname(p)) {
+    const s = await stat(p, { bigint: true });
+    demand(s.isDirectory() && s.uid === 0n && s.gid === 0n && !(s.mode & 0o022n));
+    if (dirname(p) === p) break;
+  }
+  const protectedExecutable = s => s.isFile() && s.uid === 0n && s.gid === 0n &&
+    !(s.mode & 0o7022n) && (s.mode & 0o111n) !== 0n && s.size > 0n;
+  // BigInt inode/device IDs avoid precision loss for high inode values.
+  const identity = s => [s.dev,s.ino,s.mode,s.nlink,s.size,s.mtimeNs,s.ctimeNs].join(":");
+  const s = await stat(file, { bigint: true });
+  demand(protectedExecutable(s) && (s.nlink === 1n || s.nlink === 2n));
+  if (s.nlink === 2n) {
+    const alias = await stat("/usr/bin/zipinfo", { bigint: true });
+    demand(protectedExecutable(alias) && alias.nlink === 2n && identity(alias) === identity(s));
+  }
+  return identity(s);
+}
+
 async function pinnedDigest(file, expected, maxBytes) {
   await rootPin(file);
   const s = await lstat(file);
@@ -85,7 +108,7 @@ export async function readFinalVm2OffArtifact(expected, { token, trustedRoot, tr
     phase = "TRUST_ROOT_PIN";
     await pinnedDigest(trustedRoot, trustedRootSha256, 4 * 1024 * 1024);
     phase = "UNZIP_PIN";
-    await rootPin("/usr/bin/unzip");
+    const unzipIdentity = await verifySystemUnzipPin();
     phase = "SCRATCH";
     scratch = await mkdtemp("/tmp/mcp-vm2-final-witness-");
     const env = { PATH: "/usr/bin:/bin", LC_ALL: "C", HOME:scratch, GH_CONFIG_DIR:scratch,
@@ -144,6 +167,7 @@ export async function readFinalVm2OffArtifact(expected, { token, trustedRoot, tr
     demand(first.zipBytes===again.zipBytes && first.zipSha256===again.zipSha256);
     phase = "PIN_RECHECK";
     await Promise.all([pinnedDigest(gh,ghSha256,128*1024*1024),pinnedDigest(trustedRoot,trustedRootSha256,4*1024*1024)]);
+    demand(await verifySystemUnzipPin() === unzipIdentity);
     const approvedArtifact=Object.freeze({repositoryId:repoId,sourceCommit:expected.sourceCommit,archiveLength:manifest.archiveLength,
       archiveSha256:manifest.archiveSha256,manifestSha256,bundleSha256:hash(bundleBytes),
       runId:expected.runId,runAttempt:1,artifactId:expected.artifactId});
