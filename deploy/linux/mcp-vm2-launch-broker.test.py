@@ -65,6 +65,50 @@ class HostBroker(unittest.TestCase):
             with self.assertRaises(broker.Refused):
                 broker.match_nft_native_acl(invalid, cgroup, "1019")
 
+    def test_kernel_witness_legacy_ubuntu_json_requires_same_atomic_text_semantics(self):
+        relative = "user.slice/user-993.slice"
+        inode = "711559"
+        # Kernel readback from Ubuntu's pinned nftables 1.0.9: JSON omits the socket level.
+        legacy = b'{"nftables":[{"metainfo":{"version":"1.0.9","release_name":"Old Doc Yak #3","json_schema_version":1}},{"table":{"family":"inet","name":"mcp_vm2_native_egress","handle":6}},{"chain":{"family":"inet","table":"mcp_vm2_native_egress","name":"output","handle":1,"type":"filter","hook":"output","prio":90,"policy":"accept"}},{"rule":{"family":"inet","table":"mcp_vm2_native_egress","chain":"output","handle":3,"expr":[{"match":{"op":"==","left":{"socket":{"key":"cgroupv2"}},"right":"user.slice/user-993.slice"}},{"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"lo"}},{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"127.0.0.1"}},{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":{"set":[3361,3362]}}},{"accept":null}]}},{"rule":{"family":"inet","table":"mcp_vm2_native_egress","chain":"output","handle":4,"expr":[{"match":{"op":"==","left":{"socket":{"key":"cgroupv2"}},"right":"user.slice/user-993.slice"}},{"drop":null}]}}]}'
+        text = (
+            b'table inet mcp_vm2_native_egress { # handle 6\n'
+            b'\tchain output { # handle 1\n'
+            b'\t\ttype filter hook output priority 90; policy accept;\n'
+            b'\t\tsocket cgroupv2 level 2 "user.slice/user-993.slice" oifname "lo" ip daddr '
+            b'127.0.0.1 tcp dport { 3361, 3362 } accept # handle 3\n'
+            b'\t\tsocket cgroupv2 level 2 "user.slice/user-993.slice" drop # handle 4\n'
+            b'\t}\n}\n'
+        )
+        expected = broker.sha(broker.compact(["mcp-vm2-native-verified-nft-v1", relative, inode, 3361, 3362]))
+        known = "3f1c21553e62716ef1abfcf31f51ff94eb73ff4234a6653bac754a42f936d1c7"
+        want_json, want_text = (("-n", "-j", "list", "table", "inet", "mcp_vm2_native_egress"),
+                               ("-n", "-a", "list", "table", "inet", "mcp_vm2_native_egress"))
+        with self.assertRaises(broker.Refused):
+            broker.match_nft_native_acl(broker.parse(legacy), relative, inode)
+        dump = mock.Mock(side_effect=[legacy, text, legacy])
+        self.assertEqual(broker.observe_nft_native_acl(dump, (relative, "31", inode), known), expected)
+        self.assertEqual(dump.call_args_list, [mock.call(want_json), mock.call(want_text), mock.call(want_json)])
+        for alternate in (text.replace(b"level 2", b"level 1", 1),
+                          text.replace(b"handle 4", b"handle 99"),
+                          text.replace(b"tcp dport { 3361, 3362 }", b"tcp dport { 3361, 3362, 22 }"),
+                          text.replace(b"slice/user-993.slice", b"slice/user-992.slice"),
+                          text + b"\n"):
+            with self.subTest(alternate=alternate):
+                with self.assertRaises(broker.Refused):
+                    broker.observe_nft_native_acl(mock.Mock(side_effect=[legacy, alternate, legacy]),
+                                                  (relative, "31", inode), known)
+        with self.assertRaises(broker.Refused):
+            broker.observe_nft_native_acl(mock.Mock(side_effect=[legacy, text, legacy + b" "]),
+                                          (relative, "31", inode), known)
+        unpinned = mock.Mock(return_value=legacy)
+        with self.assertRaises(broker.Refused):
+            broker.observe_nft_native_acl(unpinned, (relative, "31", inode), "f"*64)
+        unpinned.assert_called_once_with(want_json)
+        modern = legacy.replace(b'"key":"cgroupv2"', b'"key":"cgroupv2","level":2')
+        current = mock.Mock(return_value=modern)
+        self.assertEqual(broker.observe_nft_native_acl(current, (relative, "31", inode), "f"*64), expected)
+        current.assert_called_once_with(want_json)
+
     def test_readmission_rotates_release_metadata_and_renders_the_exact_protected_unit(self):
         prior={k:v for k,v in BIND.items() if k not in ("siteId","sitePolicyRevision","originSha256")}
         prior["browserProfile"]="personal-public-https-v1"

@@ -39,6 +39,9 @@ NATIVE_QUALIFIER = "mcp-vm2-native-egress-qualify.service"
 NATIVE_QUALIFIER_UNIT = Path("/etc/systemd/system") / NATIVE_QUALIFIER
 NATIVE_FRESH_MS = 120_000
 NATIVE_PORTS = (3361, 3362)
+# Official Ubuntu 24.04 nftables 1.0.9-1ubuntu0.1. Its JSON omits
+# NFT_SOCKET_CGROUPV2 level; only the same binary's exact text can prove it.
+NATIVE_NFT_LEGACY_SHA = "3f1c21553e62716ef1abfcf31f51ff94eb73ff4234a6653bac754a42f936d1c7"
 NATIVE_WITNESS_KEYS = ("schemaVersion", "kind", "uid", "bootId", "cgroupPath", "cgroupDevice", "cgroupInode",
                        "sourceCommit", "archiveSha256", "runtimeConfigSha256", "bridgePort", "proxyPort",
                        "policyCommitment", "observedAtMs")
@@ -1175,7 +1178,7 @@ def native_cgroup_identity(uid):
         return relative, str(info.st_dev), str(info.st_ino)
 
 
-def match_nft_native_acl(rows, relative, cgroup_inode):
+def match_nft_native_acl(rows, relative, cgroup_inode, *, legacy_text=None):
     """Decode only the installed kernel table, not an intent JSON or text file.
     Unrecognized packet expressions, priorities, or table objects fail closed."""
     need(exact(rows, ("nftables",)) and isinstance(rows["nftables"], list))
@@ -1202,17 +1205,56 @@ def match_nft_native_acl(rows, relative, cgroup_inode):
     need(len(a) == 5 and len(d) == 2 and a[0] == d[0] and d[1] == {"drop": None} and a[-1] == {"accept": None})
     need(exact(a[0], ("match",)))
     ancestry = a[0]["match"]
-    need(exact(ancestry, ("op", "left", "right")) and ancestry["op"] == "==" and
-         ancestry["left"] == {"socket": {"key": "cgroupv2", "level": 2}})
+    need(exact(ancestry, ("op", "left", "right")) and ancestry["op"] == "==")
+    legacy = legacy_text is not None
+    expected_socket = {"key": "cgroupv2"} if legacy else {"key": "cgroupv2", "level": 2}
+    need(ancestry["left"] == {"socket": expected_socket})
     entered = ancestry["right"]
     need((type(entered) is str and entered == relative) or
-         (type(entered) is int and str(entered) == cgroup_inode))
+         (not legacy and type(entered) is int and str(entered) == cgroup_inode))
     need(a[1] == {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "lo"}} and
          a[2] == {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}},
                            "right": "127.0.0.1"}})
     need(a[3] == {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}},
                            "right": {"set": list(NATIVE_PORTS)}}})
+    if legacy:
+        # Refuse even syntactically valid text for a different dump, level or
+        # ruleset. Handles correlate both actual kernel observations.
+        need(match(relative, r"user\.slice/user-[1-9][0-9]*\.slice"))
+        handles = tuple(row.get("handle") for row in (table, chain, allow, deny))
+        need(all(integer(x, 1) for x in handles) and handles[2] != handles[3])
+        th, ch, ah, dh = handles
+        scope = f'socket cgroupv2 level 2 "{relative}"'
+        ports = ", ".join(str(port) for port in NATIVE_PORTS)
+        wanted_text = (
+            f"table inet {NATIVE_TABLE} {{ # handle {th}\n"
+            f"\tchain {NATIVE_CHAIN} {{ # handle {ch}\n"
+            f"\t\ttype filter hook output priority 90; policy accept;\n"
+            f'\t\t{scope} oifname "lo" ip daddr 127.0.0.1 tcp dport {{ {ports} }} accept # handle {ah}\n'
+            f"\t\t{scope} drop # handle {dh}\n"
+            "\t}\n}\n"
+        ).encode("ascii")
+        need(type(legacy_text) is bytes and legacy_text == wanted_text)
     return sha(compact(["mcp-vm2-native-verified-nft-v1", relative, cgroup_inode, *NATIVE_PORTS]))
+
+
+def observe_nft_native_acl(dump, cgroup, nft_sha):
+    # The caller pins the opened executable and independently revalidates
+    # cgroup device/inode after this observation, under the existing locks.
+    tail = ("list", "table", "inet", NATIVE_TABLE)
+    json_args = ("-n", "-j", *tail)
+    initial = dump(json_args)
+    rows = parse(initial)
+    try:
+        return match_nft_native_acl(rows, cgroup[0], cgroup[2])
+    except Refused:
+        need(nft_sha == NATIVE_NFT_LEGACY_SHA and
+             exact(rows, ("nftables",)) and type(rows["nftables"]) is list and len(rows["nftables"]) == 5 and
+             rows["nftables"][0] == {"metainfo": {"version": "1.0.9", "release_name": "Old Doc Yak #3", "json_schema_version": 1}})
+    text = dump(("-n", "-a", *tail))
+    commitment = match_nft_native_acl(rows, cgroup[0], cgroup[2], legacy_text=text)
+    need(initial == dump(json_args))
+    return commitment
 
 
 def native_deployment_config(policy):
@@ -1299,10 +1341,21 @@ def prepare_native_witness_off():
             native_witness_release_is_current(policy)
             cgroup = native_cgroup_identity(runtime.pw_uid)
             config, pins = native_qualifier_pinned(policy)
-            need(sha(read(NFT, 16 * 1024 * 1024)) == pins["nftBinarySha256"])
-            with trusted_file(NFT):
-                raw = command([str(NFT), "-n", "-j", "list", "table", "inet", NATIVE_TABLE], 3)
-            commitment = match_nft_native_acl(parse(raw), cgroup[0], cgroup[2])
+            with trusted_file(NFT, mode=0o755) as (program, info):
+                need(info.st_gid == 0 and 0 < info.st_size <= 16 * 1024 * 1024)
+                image = program.read(info.st_size + 1)
+                nft_sha = sha(image)
+                need(len(image) == info.st_size and nft_sha == pins["nftBinarySha256"])
+                fd = program.fileno()
+
+                def dump(args):
+                    process = subprocess.run([str(NFT), *args], executable=f"/proc/self/fd/{fd}", cwd="/",
+                                             env=ENV, pass_fds=(fd,), timeout=3, check=False,
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    need(process.returncode == 0 and len(process.stdout) <= 4096)
+                    return process.stdout
+
+                commitment = observe_nft_native_acl(dump, cgroup, nft_sha)
             need(cgroup == native_cgroup_identity(runtime.pw_uid))
             systemd_off()
             need(load_policy(uid) == policy and cgroup == native_cgroup_identity(runtime.pw_uid) and
