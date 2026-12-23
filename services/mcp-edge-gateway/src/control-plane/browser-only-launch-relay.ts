@@ -1,9 +1,12 @@
 import { vm2LaunchDiagnostic, type Vm2LaunchDiagnosticStage } from "./vm2-launch-diagnostics.js";
-import { readVm2LaunchBinding, readVm2LaunchBootBinding, readVm2AnyLaunchIntent, readVm2LaunchReceipt, vm2LaunchIntentSha256,
+import { readVm2LaunchBinding, readVm2LaunchBootBinding, readVm2AnyLaunchIntent, readVm2RecoveryLaunchIntent,
+  readVm2HostFailedQuiescent,vm2RecoveryLaunchIntentSha256,type Vm2RecoveryLaunchIntent,type Vm2HostFailedQuiescent, readVm2LaunchReceipt, vm2LaunchIntentSha256,
   isVm2LaunchDigest, isVm2LaunchOperationId, type Vm2AnyLaunchIntent, type Vm2LaunchBinding, type Vm2LaunchBootBinding,
   readVm2OffInstallIntent, vm2OffInstallIntentSha256, readVm2OffPrepareIntent, vm2OffPrepareIntentSha256, type Vm2OffPrepareIntent,
   type Vm2OffInstallIntent, type Vm2LaunchBootIntent, type Vm2LaunchHostClaim } from "@vs-code-gpt/shared/browser-only-launch-contract";
 
+import { readVm2RecoveryPlacementApproval,matchesVm2RecoveryPlacementWitness,type Vm2RecoveryPlacementApproval } from "./native-recovery-placement.js";
+import type { Vm2RecoveryPlacement } from "./browser-only-launch-intent.js";
 import { Vm2EphemeralOffAcquireRelay, type OffAcquireReceipt, type OffAcquireStateAuthority } from "./native-off-acquire-ephemeral-relay.js";
 
 export const BROWSER_ONLY_LAUNCH_RELAY_PATH = "/internal/vm2-launch/v1/relay";
@@ -16,6 +19,7 @@ export interface BrowserOnlyLaunchRelayEnv {
   MCP_EDGE_ENABLED?: string;
   MCP_PUBLIC_BASE_URL?: string;
   MCP_VM2_LAUNCH_RELAY_ENABLED?: string;
+  MCP_VM2_NATIVE_RECOVERY_ENABLED?: string;
   MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256?: string;
 }
 
@@ -24,7 +28,10 @@ export type LaunchRelayOff =
   | { version: 1; kind: "host-off"; policyRevision: number; binding: Vm2LaunchBinding; connectionGeneration: 0; observedAtMs: number }
   | { version: 2; kind: "host-off"; policyRevision: number; binding: Vm2LaunchBootBinding; connectionGeneration: 0; observedAtMs: number }
   | { version: 1; kind: "slot-off"; operationId: string; intentSha256: string; connectionGeneration: number; observedAtMs: number };
-export type LaunchRelayEnvelope = { intent: Vm2AnyLaunchIntent; signature: string };
+export type LaunchRelayFailedQuery=Readonly<{intent:Exclude<RelayLaunchIntent,{version:1}>;intentSha256:string;connectionGeneration:number}>;
+type RelayLaunchIntent=Vm2AnyLaunchIntent|Vm2RecoveryLaunchIntent;
+const relayIntentDigest=(i:RelayLaunchIntent)=>i.version===3?vm2RecoveryLaunchIntentSha256(i):vm2LaunchIntentSha256(i);
+export type LaunchRelayEnvelope = { intent: RelayLaunchIntent; signature: string };
 type StatusQuery = LaunchRelayPrior | { operationId: null; intentSha256: null; connectionGeneration: 0 };
 export type LaunchRelayReleaseQuery = Readonly<{
   nonce: string;
@@ -68,6 +75,8 @@ type InstallWork =
   | { kind:"observe-install-off"; payload:{offInstallStatus:LaunchRelayInstallSelector} };
 type Work = InstallWork
   | { kind: "observe-off"; payload: { status: StatusQuery } }
+  | {kind:"observe-failed-quiescent";payload:{failedQuiescent:LaunchRelayFailedQuery}}
+  | {kind:"observe-recovery-placement";payload:{recoveryPlacement:Vm2RecoveryPlacementApproval}}
   | { kind: "observe-release-transition"; payload: { releaseTransition: LaunchRelayReleaseQuery } }
   | { kind: "launch"; payload: LaunchRelayEnvelope };
 type Job = Work & { version: 1; requestId: string; issuedAtMs: number; expiresAtMs: number };
@@ -76,7 +85,7 @@ type Row = {
   state: "queued" | "claimed" | "done" | "cancelled";
   result?: unknown;
 };
-type ClaimAuthorizer = (intent: Vm2AnyLaunchIntent, intentSha256: string, tx: DurableObjectTransaction) => Promise<boolean>;
+type ClaimAuthorizer = (intent: RelayLaunchIntent, intentSha256: string, tx: DurableObjectTransaction) => Promise<boolean>;
 /** Recheck the independently authorized exact one-use observation; relay bearer is never authority. */
 type ReleaseObserverAuthorizer = (query: LaunchRelayReleaseQuery, tx: DurableObjectTransaction) => Promise<boolean>;
 /** Only a separately authorized exact local operation may queue, claim or finish
@@ -85,6 +94,32 @@ type ReleaseObserverAuthorizer = (query: LaunchRelayReleaseQuery, tx: DurableObj
 export type OffInstallRelayAuthorize = (work:InstallWork,tx:DurableObjectTransaction,
   step:"enqueue"|"claim"|"finish")=>Promise<boolean>;
 
+type AuthenticatedFailedObservation=Readonly<{receipt:Vm2HostFailedQuiescent;readbackObservedAtMs:number}>;
+function recoveryObservationEnvelope(raw:unknown,kind:"host-failed-quiescent-readback"|"recovery-placement-readback",job:Job):
+  {receipt:unknown;readbackObservedAtMs:number}|null{
+  if(shape(raw,["version","kind","observedAtMs","receipt"])){
+    if(raw.version!==1||raw.kind!==kind||!fresh(raw.observedAtMs,job)||!raw.receipt||typeof raw.receipt!=="object"||
+      !Object.hasOwn(raw.receipt,"observedAtMs"))return null;
+    const inner=(raw.receipt as {observedAtMs?:unknown}).observedAtMs;
+    if(typeof inner!=="number"||!positiveInt(inner)||inner>raw.observedAtMs)return null;
+    return {receipt:raw.receipt,readbackObservedAtMs:raw.observedAtMs};
+  }
+  if(!raw||typeof raw!=="object"||!Object.hasOwn(raw,"observedAtMs"))return null;
+  const stamp=(raw as {observedAtMs?:unknown}).observedAtMs;
+  return fresh(stamp,job)?{receipt:raw,readbackObservedAtMs:stamp}:null;
+}
+function readFailedQuiescentWitness(raw:unknown,q:LaunchRelayFailedQuery,job:Job):AuthenticatedFailedObservation|null{
+  const observation=recoveryObservationEnvelope(raw,"host-failed-quiescent-readback",job);
+  const w=observation&&readVm2HostFailedQuiescent(observation.receipt);
+  return observation&&w&&w.operationId===q.intent.operationId&&w.intentSha256===q.intentSha256&&
+    w.intentExpiresAtMs===q.intent.expiresAtMs&&w.policyRevision===q.intent.policyRevision&&
+    JSON.stringify(w.binding)===JSON.stringify(q.intent.binding)&&w.connectionGeneration===q.connectionGeneration
+    ?{receipt:w,readbackObservedAtMs:observation.readbackObservedAtMs}:null;
+}
+function readRecoveryPlacementWitness(raw:unknown,q:Vm2RecoveryPlacementApproval,job:Job):Vm2RecoveryPlacement|null{
+  const observation=recoveryObservationEnvelope(raw,"recovery-placement-readback",job);
+  return observation&&matchesVm2RecoveryPlacementWitness(observation.receipt,q)?observation.receipt:null;
+}
 export class Vm2LaunchRelayUncertain extends Error {
   constructor() { super("VM2_LAUNCH_RELAY_RECONCILIATION_REQUIRED"); }
 }
@@ -384,12 +419,27 @@ export class BrowserOnlyLaunchRelay {
     return result&&!signal.aborted?readInstallResult(result.result,q):null;
   }
 
+  async inspectFailedQuiescent(prior:LaunchRelayFailedQuery,signal:AbortSignal):Promise<AuthenticatedFailedObservation|null>{
+    if(this.env.MCP_VM2_NATIVE_RECOVERY_ENABLED!=="true"||!shape(prior,["intent","intentSha256","connectionGeneration"])||
+      !isVm2LaunchDigest(prior.intentSha256)||!positiveInt(prior.connectionGeneration))return null;
+    const intent=readVm2AnyLaunchIntent(prior.intent)??readVm2RecoveryLaunchIntent(prior.intent);
+    if(!intent||intent.version===1||await relayIntentDigest(intent)!==prior.intentSha256||intent.priorGeneration+1!==prior.connectionGeneration||
+      Date.now()<intent.expiresAtMs)return null;
+    const result=await this.roundTrip({kind:"observe-failed-quiescent",payload:{failedQuiescent:prior}},Date.now()+OBSERVE_MS,signal);
+    return result?readFailedQuiescentWitness(result.result,prior,result.job):null;
+  }
+  async inspectRecoveryPlacement(approval:Vm2RecoveryPlacementApproval,signal:AbortSignal):Promise<Vm2RecoveryPlacement|null>{
+    if(this.env.MCP_VM2_NATIVE_RECOVERY_ENABLED!=="true"||signal.aborted)return null;
+    const q=readVm2RecoveryPlacementApproval(approval);if(!q)return null;
+    const result=await this.roundTrip({kind:"observe-recovery-placement",payload:{recoveryPlacement:q}},Date.now()+OBSERVE_MS,signal);
+    return result?readRecoveryPlacementWitness(result.result,q,result.job):null;
+  }
   async submitLaunch(envelope: LaunchRelayEnvelope, signal: AbortSignal): Promise<Vm2LaunchHostClaim | null> {
     if (!shape(envelope, ["intent", "signature"]) || typeof envelope.signature !== "string" ||
         !signaturePattern.test(envelope.signature) || !this.authorizeClaim) return null;
-    const intent = readVm2AnyLaunchIntent(envelope.intent);
+    const intent = readVm2AnyLaunchIntent(envelope.intent) ?? (this.env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"?readVm2RecoveryLaunchIntent(envelope.intent):null);
     if (!intent || intent.issuedAtMs > Date.now()) return null;
-    const digest = await vm2LaunchIntentSha256(intent);
+    const digest = await relayIntentDigest(intent);
     const finished = await this.roundTrip({ kind: "launch", payload: { intent, signature: envelope.signature } },
       intent.expiresAtMs, signal);
     if (!finished) return null;
@@ -429,9 +479,11 @@ export class BrowserOnlyLaunchRelay {
     const job = await this.storage.transaction(async (txn) => {
       const current = await txn.get<Row>(RECORD);
       if (!current || current.state !== "queued" || Date.now() >= current.job.expiresAtMs || signal.aborted) return null;
+      if((current.job.kind==="observe-failed-quiescent"||current.job.kind==="observe-recovery-placement")&&this.env.MCP_VM2_NATIVE_RECOVERY_ENABLED!=="true")return null;
       if (current.job.kind === "launch") {
+        if(current.job.payload.intent.version===3&&this.env.MCP_VM2_NATIVE_RECOVERY_ENABLED!=="true")return null;
         const intent = current.job.payload.intent;
-        const digest = await vm2LaunchIntentSha256(intent);
+        const digest = await relayIntentDigest(intent);
         // The owner/authority ledger, not the relay credential, gives permission.
         // Read the current grant+operation via this transaction's view so concurrent
         // revocation or newer reservations invalidate the claim before delivery.
@@ -467,6 +519,10 @@ export class BrowserOnlyLaunchRelay {
         if (work.kind === "observe-off") {
           const prior = work.payload.status;
           if (!readOff(result, prior.operationId === null ? null : prior, work)) return false;
+        } else if(work.kind==="observe-failed-quiescent"){
+          if(this.env.MCP_VM2_NATIVE_RECOVERY_ENABLED!=="true"||!readFailedQuiescentWitness(result,work.payload.failedQuiescent,work))return false;
+        } else if(work.kind==="observe-recovery-placement"){
+          if(this.env.MCP_VM2_NATIVE_RECOVERY_ENABLED!=="true"||!readRecoveryPlacementWitness(result,work.payload.recoveryPlacement,work))return false;
         } else if (work.kind === "observe-release-transition") {
           const witness = readReleaseWitness(result, work.payload.releaseTransition, work);
           if (!witness) return false;
@@ -492,7 +548,7 @@ export class BrowserOnlyLaunchRelay {
           const receipt = readVm2LaunchReceipt(result);
           if (receipt?.kind !== "host-claimed" || !fresh(receipt.observedAtMs, work) ||
               receipt.operationId !== work.payload.intent.operationId ||
-              receipt.intentSha256 !== await vm2LaunchIntentSha256(work.payload.intent)) return false;
+              receipt.intentSha256 !== await relayIntentDigest(work.payload.intent)) return false;
         }
       }
       if (Date.now() >= work.expiresAtMs || signal.aborted) return false;

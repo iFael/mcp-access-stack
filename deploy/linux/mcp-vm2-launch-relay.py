@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Unprivileged transport for the sole VM2 browser launch socket. No command execution."""
+import hashlib
 import http.client
 import json
 import os
@@ -91,6 +92,158 @@ def epoch_ms():
     return time.time_ns() // 1_000_000
 
 
+# These checks only decode/compare transport frames. The fixed root broker
+# independently validates its policy, original intent/signature, physical OFF,
+# durable receipt and migration evidence. No relay-supplied field grants authority.
+MAX_SAFE_INTEGER = 2**53 - 1
+LOWER_HEX_40 = re.compile(r"[0-9a-f]{40}")
+RUNTIME_ID = re.compile(r"rt_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+PROFILE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+DECIMAL_ID = re.compile(r"[1-9][0-9]{0,19}")
+BOOT_FIELDS = ("slotId", "slotRevision", "ownerUserId", "registrationId",
+    "runtimeId", "keyFingerprint", "mcpClientId", "profileId", "sourceCommit",
+    "archiveSha256", "launcherSha256", "unitSha256", "browserProfile")
+NATIVE_PREFIX = ("version", "operationId", "kind", "policyRevision", "binding", "priorGeneration")
+RECOVERY_PREDECESSOR_FIELDS = ("kind", "operationId", "intentSha256",
+    "hostQuiescentSha256", "terminalSha256")
+PLACEMENT_FIELDS = ("version", "kind", "operationId", "intentSha256", "hostQuiescentSha256",
+    "terminalSha256", "binding", "issuerSpkiSha256", "artifact", "approvedMigrationSha256")
+ARTIFACT_FIELDS = ("repositoryId", "sourceCommit", "archiveLength", "archiveSha256",
+    "manifestSha256", "bundleSha256", "runId", "runAttempt", "artifactId")
+
+
+def matched(value, pattern):
+    return type(value) is str and bool(pattern.fullmatch(value))
+
+
+def integer(value, minimum=1, maximum=MAX_SAFE_INTEGER):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def tagged_uuid(value, prefix):
+    return type(value) is str and value.startswith(prefix) and bool(UUID_V4.fullmatch(value[len(prefix):]))
+
+
+def boot_binding(value):
+    return (fields(value, BOOT_FIELDS) and value["slotId"] == "auxiliary"
+        and integer(value["slotRevision"]) and tagged_uuid(value["ownerUserId"], "usr_")
+        and tagged_uuid(value["registrationId"], "brg_")
+        and matched(value["runtimeId"], RUNTIME_ID)
+        and tagged_uuid(value["mcpClientId"], "mcp-")
+        and matched(value["profileId"], PROFILE_ID) and matched(value["sourceCommit"], LOWER_HEX_40)
+        and all(matched(value[k], LOWER_HEX_64) for k in
+            ("keyFingerprint", "archiveSha256", "launcherSha256", "unitSha256"))
+        and value["browserProfile"] == "personal-public-https-v1")
+
+
+def native_intent_digest(value):
+    # Interoperate byte-for-byte with the shared V2/V3 canonical dialects;
+    # existing V1/V2 launch forwarding is unchanged.
+    if type(value) is not dict or not integer(value.get("version"), 2, 3):
+        return None
+    version = value["version"]
+    keys = NATIVE_PREFIX + (("priorChallengeExpiresAtMs",) if version == 2 else ("predecessor",)) + ("issuedAtMs", "expiresAtMs")
+    if (not fields(value, keys) or not matched(value["operationId"], UUID_V4)
+        or not integer(value["policyRevision"]) or not boot_binding(value["binding"])
+        or not integer(value["priorGeneration"], 0, MAX_SAFE_INTEGER - 1)
+        or not integer(value["issuedAtMs"]) or not integer(value["expiresAtMs"])
+        or not 0 < value["expiresAtMs"] - value["issuedAtMs"] <= 60000):
+        return None
+    generation = value["priorGeneration"]
+    if version == 2:
+        prior_expiry = value["priorChallengeExpiresAtMs"]
+        if (value["kind"] not in ("start", "relaunch") or not integer(prior_expiry, 0)
+            or (value["kind"] == "start" and (generation != 0 or prior_expiry != 0))
+            or (value["kind"] == "relaunch" and (generation == 0 or not 0 < prior_expiry <= value["issuedAtMs"]))):
+            return None
+    else:
+        predecessor = value["predecessor"]
+        if (value["kind"] != "recovery-relaunch" or generation == 0
+            or not fields(predecessor, RECOVERY_PREDECESSOR_FIELDS)
+            or predecessor["kind"] != "failed-before-peer"
+            or not matched(predecessor["operationId"], UUID_V4)
+            or predecessor["operationId"] == value["operationId"]
+            or not all(matched(predecessor[k], LOWER_HEX_64) for k in
+                ("intentSha256", "hostQuiescentSha256", "terminalSha256"))):
+            return None
+    canonical = {k: value[k] for k in keys}
+    canonical["binding"] = {k: value["binding"][k] for k in BOOT_FIELDS}
+    if version == 3:
+        canonical["predecessor"] = {k: value["predecessor"][k] for k in RECOVERY_PREDECESSOR_FIELDS}
+    raw = encode(canonical)
+    if raw != encode(value):
+        return None
+    return hashlib.sha256(("mcp-vm2-launch-intent/v" + str(version) + "\n").encode("ascii") + raw).hexdigest()
+
+
+def recovery_placement_approval(value):
+    if (not fields(value, PLACEMENT_FIELDS) or type(value["version"]) is not int
+        or value["version"] != 1 or value["kind"] != "approved-recovery-placement"
+        or not matched(value["operationId"], UUID_V4) or not boot_binding(value["binding"])
+        or not all(matched(value[k], LOWER_HEX_64) for k in
+            ("intentSha256", "hostQuiescentSha256", "terminalSha256", "issuerSpkiSha256", "approvedMigrationSha256"))):
+        return False
+    a, b = value["artifact"], value["binding"]
+    return (fields(a, ARTIFACT_FIELDS) and a["repositoryId"] == "1379020190"
+        and a["sourceCommit"] == b["sourceCommit"] and a["archiveSha256"] == b["archiveSha256"]
+        and integer(a["archiveLength"], 1, 128 * 1024 * 1024)
+        and all(matched(a[k], LOWER_HEX_64) for k in ("manifestSha256", "bundleSha256"))
+        and matched(a["runId"], DECIMAL_ID) and matched(a["artifactId"], DECIMAL_ID)
+        and type(a["runAttempt"]) is int and a["runAttempt"] == 1)
+
+
+def accepted_recovery_reply(job, result):
+    if fields(result, ("status",)) and result["status"] in ("blocked", "reconciliation-required"):
+        return True
+    kind, payload = job["kind"], job["payload"]
+    observed = result.get("observedAtMs") if type(result) is dict else None
+    if (not integer(observed) or not job["issuedAtMs"] - 2000 <= observed < job["expiresAtMs"]
+        or observed > epoch_ms() + 2000):
+        return False
+    # The authenticated job is fresh; the inner immutable receipt keeps its
+    # original timestamp and commitment. Only the fixed root broker may return
+    # this typed re-observation after repeating its physical readback.
+    if fields(result, ("version", "kind", "observedAtMs", "receipt")):
+        wrapper = {"observe-failed-quiescent": "host-failed-quiescent-readback",
+                   "observe-recovery-placement": "recovery-placement-readback"}.get(kind)
+        if (wrapper is None or type(result["version"]) is not int or result["version"] != 1
+            or result["kind"] != wrapper or type(result["receipt"]) is not dict):
+            return False
+        receipt_time = result["receipt"].get("observedAtMs")
+        if not integer(receipt_time) or receipt_time > observed:
+            return False
+        result, observed = result["receipt"], receipt_time
+    if kind == "observe-failed-quiescent":
+        q, i = payload["failedQuiescent"], payload["failedQuiescent"]["intent"]
+        return (fields(result, ("version", "kind", "operationId", "intentSha256", "policyRevision",
+            "binding", "connectionGeneration", "intentExpiresAtMs", "observedAtMs", "reason"))
+            and type(result["version"]) is int and result["version"] == 1
+            and result["kind"] == "host-failed-quiescent" and result["reason"] == "startup-exit-before-peer"
+            and result["operationId"] == i["operationId"] and result["intentSha256"] == q["intentSha256"]
+            and integer(result["policyRevision"]) and result["policyRevision"] == i["policyRevision"]
+            and boot_binding(result["binding"]) and result["binding"] == i["binding"]
+            and integer(result["connectionGeneration"]) and result["connectionGeneration"] == q["connectionGeneration"]
+            and integer(result["intentExpiresAtMs"]) and result["intentExpiresAtMs"] == i["expiresAtMs"]
+            and observed >= i["expiresAtMs"])
+    if kind == "observe-recovery-placement":
+        q = payload["recoveryPlacement"]
+        return (fields(result, ("version", "kind", "operationId", "intentSha256", "hostQuiescentSha256",
+            "terminalSha256", "binding", "issuerSpkiSha256", "artifactAttestationSha256",
+            "approvedMigrationSha256", "observedAtMs"))
+            and type(result["version"]) is int and result["version"] == 1 and result["kind"] == "recovery-placement-off"
+            and all(result[k] == q[k] for k in ("operationId", "intentSha256", "hostQuiescentSha256",
+                "terminalSha256", "issuerSpkiSha256", "approvedMigrationSha256"))
+            and boot_binding(result["binding"]) and result["binding"] == q["binding"]
+            and result["artifactAttestationSha256"] == q["artifact"]["bundleSha256"])
+    if kind == "launch" and payload["intent"].get("version") == 3:
+        i = payload["intent"]
+        return (fields(result, ("version", "kind", "operationId", "intentSha256", "observedAtMs"))
+            and type(result["version"]) is int and result["version"] == 1 and result["kind"] == "host-claimed"
+            and result["operationId"] == i["operationId"] and result["intentSha256"] == native_intent_digest(i)
+            and observed >= i["issuedAtMs"])
+    return False
+
+
 def accepted_job(value):
     if (not fields(value, ("version", "requestId", "issuedAtMs", "expiresAtMs", "kind", "payload"))
             or type(value["version"]) is not int or value["version"] != 1
@@ -101,6 +254,17 @@ def accepted_job(value):
             or not 0 < expiry - issued <= 60000 or issued > now + 2000 or expiry <= now):
         return False
     payload = value["payload"]
+    if value["kind"] == "observe-failed-quiescent":
+        if not fields(payload, ("failedQuiescent",)) or not fields(payload["failedQuiescent"],
+            ("intent", "intentSha256", "connectionGeneration")):
+            return False
+        q = payload["failedQuiescent"]
+        digest = native_intent_digest(q["intent"])
+        return (digest is not None and digest == q["intentSha256"]
+            and integer(q["connectionGeneration"]) and q["connectionGeneration"] == q["intent"]["priorGeneration"] + 1
+            and q["intent"]["expiresAtMs"] <= now)
+    if value["kind"] == "observe-recovery-placement":
+        return fields(payload, ("recoveryPlacement",)) and recovery_placement_approval(payload["recoveryPlacement"])
     if value["kind"] == "observe-off":
         if not fields(payload, ("status",)) or not fields(payload["status"], ("operationId", "intentSha256", "connectionGeneration")):
             return False
@@ -176,9 +340,13 @@ def accepted_job(value):
             and all(type(q[k]) is str and LOWER_HEX_64.fullmatch(q[k])
                     for k in ("intentSha256", "candidateKey", "grantSha256")))
     if value["kind"] == "launch":
-        return (fields(payload, ("intent", "signature")) and type(payload["intent"]) is dict
-            and payload["intent"].get("expiresAtMs") == expiry and type(payload["signature"]) is str
-            and bool(LOWER_HEX_128.fullmatch(payload["signature"])))
+        if not (fields(payload, ("intent", "signature")) and type(payload["intent"]) is dict
+            and payload["intent"].get("expiresAtMs") == expiry and matched(payload["signature"], LOWER_HEX_128)):
+            return False
+        intent = payload["intent"]
+        if intent.get("version") == 3:
+            return native_intent_digest(intent) is not None and intent["issuedAtMs"] <= now + 2000
+        return True  # Legacy V1/V2 transport; broker independently validates exact dialect.
     return False
 
 
@@ -242,7 +410,12 @@ def send_to_host(job):
             result.extend(chunk)
         if epoch_ms() >= expires_at_ms or not result.endswith(b"\n") or result.count(b"\n") != 1:
             raise ValueError("invalid host response frame")
-        return parse(result[:-1])
+        reply = parse(result[:-1])
+        if (job["kind"] in ("observe-failed-quiescent", "observe-recovery-placement")
+            or job["kind"] == "launch" and job["payload"]["intent"].get("version") == 3):
+            if not accepted_recovery_reply(job, reply):
+                raise ValueError("invalid recovery response")
+        return reply
 
 
 def run():

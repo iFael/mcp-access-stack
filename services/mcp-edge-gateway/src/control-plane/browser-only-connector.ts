@@ -40,12 +40,12 @@ import {
   readBrowserOnlyLaunchProofCursor, readCurrentObservedBrowserOnlyEnrollment, sameObservedBrowserOnlyEnrollment,
 } from "./browser-only-pending-enrollment.js";
 import type { TimelyBrowserOnlyBinding } from "./browser-only-proof-verifier.js";
-import { readVm2LaunchAuthority, type Vm2AnyLaunchIntent, type Vm2LaunchAuthority,
-  type Vm2LaunchBootIntent, type Vm2LaunchIntent } from
+import { readVm2LaunchAuthority, type Vm2AnyLaunchIntent, type Vm2RecoveryLaunchIntent, type Vm2LaunchAuthority,
+  type Vm2NativeLaunchIntent, type Vm2LaunchIntent } from
   "../../../../packages/mcp-core/src/browser-only-launch-contract.js";
 import type { BrowserOnlyLaunchProofCursor } from "./browser-only-pending-enrollment.js";
 import {
-  readVm2LaunchReservedInTransaction, readVm2NativeLaunchReservedInTransaction, readVm2LaunchSlotCursorInTransaction,
+  readVm2LaunchReservedInTransaction, readVm2NativeLaunchReservedInTransaction, readVm2RecoveryLaunchReservedInTransaction, readVm2LaunchSlotCursorInTransaction,
   reserveVm2Launch, recordVm2LaunchReceipt, cancelVm2LaunchBeforeDispatch,
   markVm2LaunchUnconfirmed,
 } from "./browser-only-launch-intent.js";
@@ -94,15 +94,15 @@ export type BrowserOnlyNativeProviderPort = Readonly<{
   renew(tx: Pick<AccountStorage, "get">, observed: TimelyBrowserOnlyBinding): Promise<boolean>;
   // This rechecks current consent, bootstrap-vs-durable identity, exact
   // live reservation and OFF predecessor. It never dispatches here.
-  readLaunchAuthority(tx: Pick<AccountStorage, "get">, intent: Vm2LaunchBootIntent): Promise<unknown>;
-  confirmLaunchReservation(tx: Pick<AccountStorage, "get">, intent: Vm2LaunchBootIntent,
+  readLaunchAuthority(tx: Pick<AccountStorage, "get">, intent: Vm2NativeLaunchIntent): Promise<unknown>;
+  confirmLaunchReservation(tx: Pick<AccountStorage, "get">, intent: Vm2NativeLaunchIntent,
     intentSha256: string): Promise<boolean>;
   authenticate(tx: AccountStorage, observed: TimelyBrowserOnlyBinding,
     principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof): Promise<boolean>;
   canStart(runtimeId: string, principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof): Promise<boolean>;
   start(operationId: string, runtimeId: string, signal: AbortSignal, principal: AuthenticatedEdgePrincipal,
     verify: BrowserOnlyPinnedClientProof,
-    waitForLeasedPeer: (intent: Vm2LaunchBootIntent, bounded: AbortSignal) => Promise<boolean>,
+    waitForLeasedPeer: (intent: Vm2NativeLaunchIntent, bounded: AbortSignal) => Promise<boolean>,
     resumeAdmission: () => Promise<void>): Promise<boolean>;
 }>;
 
@@ -503,7 +503,7 @@ export class BrowserOnlyConnectorLane {
     } catch { return null; }
   }
 
-  #waitForNativeLaunchLease(intent: Vm2LaunchBootIntent, signal: AbortSignal): Promise<boolean> {
+  #waitForNativeLaunchLease(intent: Vm2NativeLaunchIntent, signal: AbortSignal): Promise<boolean> {
     const remaining = intent.expiresAtMs - Date.now();
     if (signal.aborted || this.#nativeLaunchWake || !Number.isSafeInteger(remaining) ||
         remaining <= 0 || remaining > 60_000) return Promise.resolve(false);
@@ -1199,15 +1199,17 @@ export class BrowserOnlyConnectorLane {
 
   /** Local relay/signer only. No public owner assertion can mint host authority.
    * For the relay pass its existing claim transaction; no nested tx or callout. */
-  async authorizeVm2LaunchClaim(intent: Vm2AnyLaunchIntent, intentSha256: string,
+  async authorizeVm2LaunchClaim(intent: Vm2AnyLaunchIntent|Vm2RecoveryLaunchIntent, intentSha256: string,
     existingTx?: Pick<AccountStorage, "get">): Promise<boolean> {
-    if (intent.version === 2) {
+    if (intent.version !== 1) {
       const native = this.transport.nativeProvider;
       if (!native || this.#lease) return false;
       const check = async (tx: Pick<AccountStorage, "get">) => !this.#lease &&
-        await readVm2NativeLaunchReservedInTransaction(tx, intent.operationId, intentSha256, {
+        await (intent.version===3?readVm2RecoveryLaunchReservedInTransaction(tx,intent.operationId,intentSha256,{
+          readAuthority:(readTx,reserved)=>native.readLaunchAuthority(readTx,reserved)}):
+          readVm2NativeLaunchReservedInTransaction(tx, intent.operationId, intentSha256, {
           readAuthority: (readTx, reserved) => native.readLaunchAuthority(readTx, reserved),
-        }) !== null && await native.confirmLaunchReservation(tx, intent, intentSha256) === true && !this.#lease;
+        })) !== null && await native.confirmLaunchReservation(tx, intent, intentSha256) === true && !this.#lease;
       try { return existingTx ? await check(existingTx) : await this.#run(() => this.storage.transaction(check)); }
       catch { return false; }
     }

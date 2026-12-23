@@ -296,3 +296,120 @@ export async function vm2OffPrepareIntentSha256(raw:unknown):Promise<string|null
   if(!canonical)return null;
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",encode.encode(canonical))),x=>x.toString(16).padStart(2,"0")).join("");
 }
+
+// Recovery is intentionally opt-in. Legacy v1/v2 parsers and canonical bytes
+// remain unchanged; merely parsing a recovery record grants no authority.
+export const VM2_RECOVERY_LAUNCH_INTENT_DOMAIN = "mcp-vm2-launch-intent/v3\n";
+export const VM2_HOST_FAILED_QUIESCENT_DOMAIN = "mcp-vm2-host-failed-quiescent/v1\n";
+export const VM2_FAILED_BEFORE_PEER_DOMAIN = "mcp-vm2-failed-before-peer/v1\n";
+
+export type Vm2FailedBeforePeerPredecessor = Readonly<{
+  kind: "failed-before-peer"; operationId: string; intentSha256: string;
+  hostQuiescentSha256: string; terminalSha256: string;
+}>;
+export type Vm2RecoveryLaunchIntent = Readonly<{
+  version: 3; operationId: string; kind: "recovery-relaunch"; policyRevision: number;
+  binding: Vm2LaunchBootBinding; priorGeneration: number;
+  predecessor: Vm2FailedBeforePeerPredecessor; issuedAtMs: number; expiresAtMs: number;
+}>;
+export type Vm2NativeLaunchIntent = Vm2LaunchBootIntent | Vm2RecoveryLaunchIntent;
+
+// This is a physical host observation only. Edge must separately establish
+// no admitted peer, live lease, or outstanding challenge; a digest is not proof
+// that the observation was authenticated.
+export type Vm2HostFailedQuiescent = Readonly<{
+  version: 1; kind: "host-failed-quiescent"; operationId: string; intentSha256: string;
+  policyRevision: number; binding: Vm2LaunchBootBinding; connectionGeneration: number;
+  intentExpiresAtMs: number; observedAtMs: number; reason: "startup-exit-before-peer";
+}>;
+export type Vm2FailedBeforePeerTerminal = Readonly<{
+  version: 1; kind: "failed-before-peer"; operationId: string; intentSha256: string;
+  connectionGeneration: number; hostQuiescentSha256: string; proofCursorSha256: string; observedAtMs: number;
+}>;
+
+const recoveryKeys = ["version", "operationId", "kind", "policyRevision", "binding", "priorGeneration",
+  "predecessor", "issuedAtMs", "expiresAtMs"] as const;
+const recoveryPredecessorKeys = ["kind", "operationId", "intentSha256", "hostQuiescentSha256", "terminalSha256"] as const;
+const failedHostKeys = ["version", "kind", "operationId", "intentSha256", "policyRevision", "binding",
+  "connectionGeneration", "intentExpiresAtMs", "observedAtMs", "reason"] as const;
+const failedTerminalKeys = ["version", "kind", "operationId", "intentSha256", "connectionGeneration",
+  "hostQuiescentSha256", "proofCursorSha256", "observedAtMs"] as const;
+
+export function readVm2RecoveryLaunchIntent(raw: unknown): Vm2RecoveryLaunchIntent | null {
+  if (!exact(raw, recoveryKeys)) return null;
+  const { version, operationId, kind, policyRevision, priorGeneration, issuedAtMs, expiresAtMs } = raw;
+  const binding = readVm2LaunchBootBinding(raw.binding), p = raw.predecessor;
+  if (version !== 3 || kind !== "recovery-relaunch" || !isVm2LaunchOperationId(operationId) ||
+      !positive(policyRevision) || !binding || !positive(priorGeneration) ||
+      priorGeneration >= Number.MAX_SAFE_INTEGER || !positive(issuedAtMs) || !positive(expiresAtMs) ||
+      expiresAtMs <= issuedAtMs || expiresAtMs - issuedAtMs > VM2_LAUNCH_MAX_INTENT_MS ||
+      !exact(p, recoveryPredecessorKeys) || p.kind !== "failed-before-peer" ||
+      !isVm2LaunchOperationId(p.operationId) || p.operationId === operationId ||
+      !isVm2LaunchDigest(p.intentSha256) || !isVm2LaunchDigest(p.hostQuiescentSha256) ||
+      !isVm2LaunchDigest(p.terminalSha256)) return null;
+  const predecessor = Object.freeze({ kind: p.kind, operationId: p.operationId, intentSha256: p.intentSha256,
+    hostQuiescentSha256: p.hostQuiescentSha256, terminalSha256: p.terminalSha256 });
+  return Object.freeze({ version, operationId, kind, policyRevision, binding, priorGeneration,
+    predecessor, issuedAtMs, expiresAtMs });
+}
+export function canonicalVm2RecoveryLaunchIntent(raw: unknown): string | null {
+  const value = readVm2RecoveryLaunchIntent(raw);
+  return value ? VM2_RECOVERY_LAUNCH_INTENT_DOMAIN + JSON.stringify(value) : null;
+}
+async function recoveryCommitment(value: string | null): Promise<string | null> {
+  if (value === null) return null;
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", encode.encode(value))),
+    byte => byte.toString(16).padStart(2, "0")).join("");
+}
+export async function vm2RecoveryLaunchIntentSha256(raw: unknown): Promise<string | null> {
+  return recoveryCommitment(canonicalVm2RecoveryLaunchIntent(raw));
+}
+export function readVm2NativeLaunchIntent(raw: unknown): Vm2NativeLaunchIntent | null {
+  const legacy = readVm2AnyLaunchIntent(raw);
+  return legacy?.version === 2 ? legacy : readVm2RecoveryLaunchIntent(raw);
+}
+export function canonicalVm2NativeLaunchIntent(raw: unknown): string | null {
+  const intent = readVm2NativeLaunchIntent(raw);
+  return intent ? intent.version === 2 ? canonicalVm2LaunchIntent(intent) : canonicalVm2RecoveryLaunchIntent(intent) : null;
+}
+export async function vm2NativeLaunchIntentSha256(raw: unknown): Promise<string | null> {
+  return recoveryCommitment(canonicalVm2NativeLaunchIntent(raw));
+}
+
+export function readVm2HostFailedQuiescent(raw: unknown): Vm2HostFailedQuiescent | null {
+  if (!exact(raw, failedHostKeys)) return null;
+  const { version, kind, operationId, intentSha256, policyRevision, connectionGeneration,
+    intentExpiresAtMs, observedAtMs, reason } = raw;
+  const binding = readVm2LaunchBootBinding(raw.binding);
+  if (version !== 1 || kind !== "host-failed-quiescent" || !isVm2LaunchOperationId(operationId) ||
+      !isVm2LaunchDigest(intentSha256) || !positive(policyRevision) || !binding || !positive(connectionGeneration) ||
+      !positive(intentExpiresAtMs) || !positive(observedAtMs) || observedAtMs < intentExpiresAtMs ||
+      reason !== "startup-exit-before-peer") return null;
+  return Object.freeze({ version, kind, operationId, intentSha256, policyRevision, binding, connectionGeneration,
+    intentExpiresAtMs, observedAtMs, reason });
+}
+export function canonicalVm2HostFailedQuiescent(raw: unknown): string | null {
+  const witness = readVm2HostFailedQuiescent(raw);
+  return witness ? VM2_HOST_FAILED_QUIESCENT_DOMAIN + JSON.stringify(witness) : null;
+}
+export async function vm2HostFailedQuiescentSha256(raw: unknown): Promise<string | null> {
+  return recoveryCommitment(canonicalVm2HostFailedQuiescent(raw));
+}
+export function readVm2FailedBeforePeerTerminal(raw: unknown): Vm2FailedBeforePeerTerminal | null {
+  if (!exact(raw, failedTerminalKeys)) return null;
+  const { version, kind, operationId, intentSha256, connectionGeneration, hostQuiescentSha256,
+    proofCursorSha256, observedAtMs } = raw;
+  if (version !== 1 || kind !== "failed-before-peer" || !isVm2LaunchOperationId(operationId) ||
+      !isVm2LaunchDigest(intentSha256) || !positive(connectionGeneration) ||
+      !isVm2LaunchDigest(hostQuiescentSha256) || !isVm2LaunchDigest(proofCursorSha256) ||
+      !positive(observedAtMs)) return null;
+  return Object.freeze({ version, kind, operationId, intentSha256, connectionGeneration, hostQuiescentSha256,
+    proofCursorSha256, observedAtMs });
+}
+export function canonicalVm2FailedBeforePeerTerminal(raw: unknown): string | null {
+  const terminal = readVm2FailedBeforePeerTerminal(raw);
+  return terminal ? VM2_FAILED_BEFORE_PEER_DOMAIN + JSON.stringify(terminal) : null;
+}
+export async function vm2FailedBeforePeerTerminalSha256(raw: unknown): Promise<string | null> {
+  return recoveryCommitment(canonicalVm2FailedBeforePeerTerminal(raw));
+}

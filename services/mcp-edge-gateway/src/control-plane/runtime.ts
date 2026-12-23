@@ -29,6 +29,8 @@ import {
 export interface EdgeControlPlaneEnv {
   MCP_PUBLIC_BASE_URL?: string;
   MCP_EDGE_ENABLED?: string;
+  MCP_VM2_NATIVE_RECOVERY_ENABLED?: string;
+  MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY?:string;
   MCP_BROWSER_ONLY_AUX_SLOT?: string;
   MCP_BROWSER_ONLY_SLOT_APPROVAL_ENABLED?: string;
   MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT?: string;
@@ -146,6 +148,9 @@ export type BrowserOnlyInitialEnrollmentPolicy = Readonly<{
   expiresAt: string;
   deploymentIngress?: BrowserOnlyDeploymentIngress;
   nativeProvider?: BrowserOnlyNativeProviderPolicy;
+  nativeRecoveryEnabled?:()=>boolean;
+  recoveryPlacementApproval?:string;
+  recoveryPlacementStillConfigured?:()=>boolean;
 }>;
 
 const ENROLLMENT_OPERATION_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}(?![\s\S])/u;
@@ -250,6 +255,7 @@ export function readBrowserOnlyNativeEnrollmentPolicy(env: EdgeControlPlaneEnv):
   const nativeProvider = readBrowserOnlyNativeProviderPolicy(env);
   const expiresAt = env.MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT;
   const raw = env.MCP_BROWSER_ONLY_PROTECTED_INGRESS;
+  const recoveryPlacementApproval=env.MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY;
   if (!slot || !nativeProvider || typeof expiresAt !== "string" || expiresAt.length !== 24 ||
       typeof raw !== "string") return null;
   const expiry=Date.parse(expiresAt);
@@ -258,6 +264,8 @@ export function readBrowserOnlyNativeEnrollmentPolicy(env: EdgeControlPlaneEnv):
     const deploymentIngress=readBrowserOnlyDeploymentIngress(env,raw,slot,expiresAt);
     return deploymentIngress?.stillConfigured() ? Object.freeze({
       [BROWSER_ONLY_INITIAL_ENROLLMENT_POLICY]:true as const,slot,expiresAt,deploymentIngress,nativeProvider,
+      ...(env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"?{nativeRecoveryEnabled:()=>env.MCP_EDGE_ENABLED==="true"&&env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"}:{}),
+      ...(env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"&&typeof recoveryPlacementApproval==="string"?{recoveryPlacementApproval,recoveryPlacementStillConfigured:()=>env.MCP_EDGE_ENABLED==="true"&&env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"&&env.MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY===recoveryPlacementApproval}:{}),
     }):null;
   } catch { return null; }
 }

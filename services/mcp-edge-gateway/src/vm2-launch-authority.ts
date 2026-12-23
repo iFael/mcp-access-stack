@@ -7,10 +7,21 @@ import {
   readReservedVm2OffInstallThroughStub,type Vm2OffInstallReservedEvidence,
   readReservedVm2OffAcquireThroughStub,type Vm2OffAcquireReservedEvidence,
   readReservedVm2OffPrepareThroughStub,type Vm2OffPrepareReservedEvidence,readNativeSignerRotationThroughStub,
+  readReservedVm2RecoveryLaunchThroughStub,readVm2RecoverySignerPlacementThroughStub,
 } from "./control-plane/vm2-launch-authority-protocol.js";
 
 // Export as a named entrypoint only. The public Worker explicitly rejects the private path.
 export class Vm2LaunchAuthority extends WorkerEntrypoint<EdgeGatewayEnv & {MCP_VM2_LAUNCH_AUTHORITY_TOKEN?: string}> {
+  async readReservedRecoveryLaunch(payload:unknown,suppliedToken:unknown){
+    const token=this.env.MCP_VM2_LAUNCH_AUTHORITY_TOKEN;
+    if(typeof token!=="string"||!matchesVm2LaunchPrivateToken(suppliedToken,token))return null;
+    try{return await readReservedVm2RecoveryLaunchThroughStub(this.env.MCP_SESSION.get(this.env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)),token,payload,AbortSignal.timeout(3000));}catch{return null;}
+  }
+  async readRecoverySignerPlacement(payload:unknown,suppliedToken:unknown){
+    const token=this.env.MCP_VM2_LAUNCH_AUTHORITY_TOKEN;
+    if(typeof token!=="string"||!matchesVm2LaunchPrivateToken(suppliedToken,token))return null;
+    try{return await readVm2RecoverySignerPlacementThroughStub(this.env.MCP_SESSION.get(this.env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)),token,payload,AbortSignal.timeout(3000));}catch{return null;}
+  }
   async readNativeSignerRotation(payload:unknown,suppliedToken:unknown):Promise<unknown>{
     const token=this.env.MCP_VM2_LAUNCH_AUTHORITY_TOKEN;
     if(typeof token!=="string"||!matchesVm2LaunchPrivateToken(suppliedToken,token))return null;

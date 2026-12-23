@@ -1,3 +1,4 @@
+import "./edge-vm2-recovery-metadata.test.mjs";
 import assert from "node:assert/strict";
 import { readFile, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -314,7 +315,7 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
     "expected_contract_revision"]) {
     assert.equal(yaml.on.workflow_dispatch.inputs[name].required, false, name);
   }
-  assert.deepEqual(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch", "preserve"]);
+  assert.deepEqual(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch", "preserve","recovery-observe","recovery-terminal","recovery-placement"]);
   assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
   assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.required, false);
   const acquisitionInput=yaml.on.workflow_dispatch.inputs.vm2_acquire_only;
@@ -338,11 +339,15 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   const upload = steps.findIndex(s => s.id === "upload");
   const verify = steps.findIndex(s => s.id === "verify");
   const pins = steps.findIndex(s => s.id === "pins");
+  const terminal=steps.findIndex(s=>s.name==="Read exact recovery terminal without Edge write or launch");
   const acquire=steps.findIndex(s=>s.name==="Acquire official signed artifact without Edge write or installation");
   assert.ok(build >= 0 && build < pins && pins < check && check < pre && pre < acquire && acquire < upload && upload < verify);
+  assert.ok(terminal>acquire&&terminal<upload);
+  assert.equal(steps[terminal].if,"${{ inputs.vm2_rollout_lane == 'recovery-terminal' }}");
+  assert.doesNotMatch(steps[terminal].run,/wrangler|secret-file|--install|systemctl|sudo/u);
   assert.equal(steps[acquire].if,"${{ inputs.vm2_acquire_only }}");
-  assert.equal(steps[upload].if,"${{ !inputs.vm2_acquire_only }}");
-  assert.equal(steps[verify].if,"${{ !inputs.vm2_acquire_only }}");
+  assert.equal(steps[upload].if,"${{ !inputs.vm2_acquire_only && inputs.vm2_rollout_lane != 'recovery-terminal' }}");
+  assert.equal(steps[verify].if,"${{ !inputs.vm2_acquire_only && inputs.vm2_rollout_lane != 'recovery-terminal' }}");
   assert.equal(steps.find(s=>s.name==="Return immutable version ID, NOT a traffic deployment").if,
     "${{ steps.verify.outcome == 'success' }}");
   assert.match(steps[acquire].run,/await acquireStageNativeArtifact\(process.env\)/u);
@@ -365,9 +370,9 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
     assert.equal(step.env.EDGE_CAS_STAGE_OPERATION_ID, "${{ inputs.operation_id }}");
   }
   assert.match(steps[upload].run, /--secrets-file ["']?\$RUNNER_TEMP\/edge-cas-candidate-secrets\.json/u);
-  assert.match(steps[upload].run, /if \[\[ "\$EDGE_VM2_ROLLOUT_LANE" != preserve \]\]; then\n\s+trap .*?\n\s+#.*?\n\s+node tooling\/release\/stage-edge-cas-candidate\.mjs secret-file\n\s+secret_args=\(--secrets-file .*?\)\n[ \t]*fi/u);
+  assert.match(steps[upload].run, /if \[\[ "\$EDGE_VM2_ROLLOUT_LANE" != preserve && "\$EDGE_VM2_ROLLOUT_LANE" != recovery-observe \]\]; then\n\s+trap .*?\n\s+#.*?\n\s+node tooling\/release\/stage-edge-cas-candidate\.mjs secret-file\n\s+secret_args=\(--secrets-file .*?\)\n[ \t]*fi/u);
   assert.ok(steps[upload].run.includes('"${secret_args[@]}"'));
-  assert.match(guard.run,/preserve\)\n\s+\[\[ "\$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ \$uuid && "\$EXPECTED_ACTIVE_VERSION_ID" =~ \$uuid \]\]\n\s+\[\[ "\$EXPECTED_CONTRACT_REVISION" =~ \^\[a-f0-9\]\{64\}\$ \]\]/u);
+  assert.match(guard.run,/preserve\|recovery-observe\|recovery-terminal\|recovery-placement\)\n\s+\[\[ "\$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ \$uuid && "\$EXPECTED_ACTIVE_VERSION_ID" =~ \$uuid \]\]\n\s+\[\[ "\$EXPECTED_CONTRACT_REVISION" =~ \^\[a-f0-9\]\{64\}\$ \]\]/u);
   for (const [name, expression] of Object.entries(steps[upload].env)) {
     if (/^MCP_(?:CONTRACT_PREPARE_TOKEN|BROWSER_ONLY_|VM2_(?:HOST_LAUNCH_POLICY|LAUNCH_))/.test(name)) {
       assert.doesNotMatch(expression, /'preserve'/u);
@@ -791,4 +796,37 @@ test("preserve keeps full deployed binding set and can never write a secret file
   } finally {
     await rm(dir,{recursive:true,force:true});
   }
+});
+
+test("recovery observation is read-only metadata, placement adds exact approval and no unrelated binding",async()=>{
+ const env={EDGE_VM2_ROLLOUT_LANE:"recovery-observe",MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED:"true",
+    MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT:"repo:iFael@185357494/mcp-access-stack@1379020190:environment:public-release",
+    MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID:"EN_fixture",MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS:"123"};
+ const auto=readVm2AutomationBindings(env);
+ assert.throws(()=>readVm2AutomationBindings({EDGE_VM2_ROLLOUT_LANE:"recovery-observe"}));
+ const base={name:"mcp-access-stack",main:"src/index.ts",workers_dev:true,vars:{base:"yes"},secrets:{required:["MCP_CONTRACT_PREPARE_TOKEN"]}};
+ const bindings=cfg=>{const b=Object.fromEntries(cfg.secrets.required.map(n=>[n,{type:"secret_text"}]));
+   for(const [n,text] of Object.entries(cfg.vars))b[n]={type:"plain_text",text};
+   b.MCP_VM2_LAUNCH_SIGNER={type:"service",service:"mcp-vm2-launch-signer"};b.MCP_SESSION={type:"durable_object_namespace",class_name:"McpSession",namespace_id:"a".repeat(32)};return b;};
+ const dark=bindings(guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","preserve",false,auto));
+ const obs=bindings(guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","recovery-observe",false,auto));
+ const place=bindings(guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","recovery-placement",false,auto));
+ assert.equal(observeVm2LaunchSourceBindings(dark,"recovery-observe",false,auto),"ready");
+ assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-observe",false,auto),"unverified");
+ assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-placement",false,auto),"ready");
+ assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-terminal",false,auto),"ready");
+ assert.equal(observeVm2LaunchBindingDelta(dark,obs,"recovery-observe",false,auto),"added");
+ assert.equal(observeVm2LaunchBindingDelta(obs,place,"recovery-placement",false,auto),"added");
+ assert.equal(observeVm2LaunchBindingDelta(place,place,"recovery-placement",false,auto),"unchanged");
+ assert.notEqual(observeVm2LaunchBindingDelta(dark,place,"recovery-observe",false,auto),"added");
+ assert.notEqual(observeVm2LaunchBindingDelta(obs,{...place,extra:{type:"plain_text",text:"true"}},"recovery-placement",false,auto),"added");
+ const dir=await mkdtemp(path.join(tmpdir(),"edge-recovery-"));
+ try{
+   await assert.rejects(writeStageSecretFile("",dir,{lane:"recovery-observe",env:{}}),/EDGE_CAS_STAGE_SECRET_INVALID/u);
+   await assert.rejects(writeStageSecretFile("",dir,{lane:"recovery-placement",env:{}}),/RECOVERY_WITNESS_UNVERIFIED/u);
+   await assert.rejects(writeStageSecretFile("",dir,{lane:"recovery-placement",env:{},readRecoveryMetadata:async()=>({secretValues:{x:"bad"}})}),/RECOVERY_WITNESS_UNVERIFIED/u);
+   const values={MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:"typed native",MCP_VM2_HOST_LAUNCH_POLICY:"typed boot",MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY:"typed approval"};
+   const file=await writeStageSecretFile("",dir,{lane:"recovery-placement",env:{},readRecoveryMetadata:async()=>({secretValues:values})});
+   assert.deepEqual(JSON.parse(await readFile(file,"utf8")),values);
+ }finally{await rm(dir,{recursive:true,force:true});}
 });

@@ -36,3 +36,27 @@ test("acquisition-only request commits exact independently verified final artifa
  expect(readNativeArtifactAcquireRequest({...acquire,expiresAtMs:now+60_001})).toBeNull();
  expect(readNativeArtifactAcquireRequest({...acquire,downloadUrl:"https://example"})).toBeNull();
 });
+
+test("recovery metadata OIDC is separate, exact and cannot be mistaken for normal rotation",async()=>{
+ const {readNativeRecoveryMetadataRequest,nativeRecoveryMetadataAudience,readNativeRecoveryMetadataOidcClaims}=await import("../src/control-plane/native-browser-rotation-receipt.js");
+ const terminal=readNativeRecoveryMetadataRequest({receipt:req,kind:"terminal",approval:null,catalogContractRevision:"9".repeat(64)});
+ expect(terminal).not.toBeNull();const audience=await nativeRecoveryMetadataAudience(terminal!);
+ expect(audience).toMatch(/^mcp-vm2-native-recovery-metadata:v1:[a-f0-9]{64}$/u);
+ expect(readNativeRotationReceiptRequest(terminal)).toBeNull();
+ expect(readNativeRecoveryMetadataOidcClaims({...claims,aud:audience},terminal!,audience,policy,now)?.runId).toBe(req.stageRunId);
+ expect(readNativeRecoveryMetadataOidcClaims({...claims,aud:audience,actor_id:"999"},terminal!,audience,policy,now)).toBeNull();
+ expect(readNativeRecoveryMetadataOidcClaims(claims,terminal!,aud,policy,now)).toBeNull();
+ const u="12345678-1234-4234-8234-123456789012";
+ const binding={slotId:"auxiliary",slotRevision:4,ownerUserId:"usr_"+u,registrationId:"brg_"+u,runtimeId:"rt_"+u,keyFingerprint:"1".repeat(64),
+   mcpClientId:"mcp-"+u,profileId:"fixture",sourceCommit,archiveSha256:"2".repeat(64),launcherSha256:"3".repeat(64),unitSha256:"4".repeat(64),browserProfile:"personal-public-https-v1"};
+ const approval={version:1,kind:"approved-recovery-placement",operationId:u,intentSha256:"5".repeat(64),hostQuiescentSha256:"6".repeat(64),
+   terminalSha256:"7".repeat(64),binding,issuerSpkiSha256:"8".repeat(64),artifact:{repositoryId:"1379020190",sourceCommit,archiveLength:100,
+     archiveSha256:binding.archiveSha256,manifestSha256:"a".repeat(64),bundleSha256:"b".repeat(64),runId:req.runId,runAttempt:1,artifactId:req.artifactId},
+   approvedMigrationSha256:"c".repeat(64)};
+ const q={receipt:req,kind:"placement",approval,catalogContractRevision:"9".repeat(64)};
+ const parsed=readNativeRecoveryMetadataRequest(q);expect(parsed).not.toBeNull();
+ expect(await nativeRecoveryMetadataAudience(parsed!)).not.toBe(audience);
+ expect(readNativeRecoveryMetadataRequest({...q,approval:{...approval,artifact:{...approval.artifact,artifactId:"999"}}})).toBeNull();
+ expect(readNativeRecoveryMetadataRequest({...q,approval:{...approval,binding:{...binding,sourceCommit:"d".repeat(40)}}})).toBeNull();
+ expect(readNativeRecoveryMetadataRequest({...q,extra:"anything"})).toBeNull();
+});

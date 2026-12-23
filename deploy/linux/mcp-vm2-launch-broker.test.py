@@ -391,5 +391,184 @@ class HostBroker(unittest.TestCase):
                 os.close(fd)
 
 
+class RecoveryBroker(unittest.TestCase):
+    # No sockets, systemd, credentials, or real mutation. Every physical proof
+    # port is an injected stub; independent root helper verification is separate.
+    def setUp(self):
+        self.boot = {k: v for k, v in BIND.items() if k not in ("siteId", "sitePolicyRevision", "originSha256")}
+        self.boot["browserProfile"] = "personal-public-https-v1"
+        self.boot = {k: self.boot[k] for k in broker.BOOT_BINDING}
+        self.target = {**self.boot, "sourceCommit": "1"*40, "archiveSha256": "2"*64, "unitSha256": "3"*64}
+        self.old_policy = {**POL, "schemaVersion": 2, "binding": self.boot, "issuerSpkiSha256": "4"*64}
+        self.new_policy = {**self.old_policy, "binding": self.target}
+        self.old = dict(zip(broker.INTENT, (2, OP, "start", 1, self.boot, 0, 0, NOW-3000, NOW-1000)))
+        self.old_body = broker.intent_bytes(self.old)
+        self.old_digest = broker.sha(self.old_body)
+        self.query = {"intent": self.old, "intentSha256": self.old_digest, "connectionGeneration": 1}
+        self.state = genesis()
+        self.writes = []
+        self.dispatch = mock.Mock()
+        self.assert_off = mock.Mock()
+        self.assert_failed = mock.Mock()
+        self.approved = mock.Mock(return_value=True)
+        self.verify_recovery = mock.Mock(return_value=True)
+        broker.submit(self.old, self.old_body, self.old_policy, self.state,
+            self.save, self.assert_off, self.dispatch, lambda: NOW-2000)
+        self.dispatch.reset_mock()
+        self.assert_off.reset_mock()
+        self.writes.clear()
+
+    def save(self, state):
+        self.writes.append(deepcopy(broker.validate_state(deepcopy(state))))
+
+    def observe_failure(self):
+        return broker.failed_quiescent(self.query, self.old_policy, self.state,
+            self.save, self.assert_failed, lambda: NOW)
+
+    def placement(self, failed):
+        import hashlib
+        import json
+        # Independent canonical wire digest, not a digest produced by the function under test.
+        def commit(domain, obj):
+            return hashlib.sha256(domain + json.dumps(obj, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+        self.host_hash = commit(b"mcp-vm2-host-failed-quiescent/v1\n", failed)
+        terminal = dict(version=1, kind="failed-before-peer", operationId=OP, intentSha256=self.old_digest,
+            connectionGeneration=1, hostQuiescentSha256=self.host_hash, proofCursorSha256="5"*64, observedAtMs=NOW)
+        self.terminal_hash = commit(b"mcp-vm2-failed-before-peer/v1\n", terminal)
+        self.approval = dict(version=1, kind="approved-recovery-placement", operationId=OP,
+            intentSha256=self.old_digest, hostQuiescentSha256=self.host_hash, terminalSha256=self.terminal_hash,
+            binding=self.target, issuerSpkiSha256="4"*64,
+            artifact=dict(repositoryId="1379020190", sourceCommit=self.target["sourceCommit"], archiveLength=8380000,
+                archiveSha256=self.target["archiveSha256"], manifestSha256="6"*64, bundleSha256="7"*64,
+                runId="100", runAttempt=1, artifactId="101"), approvedMigrationSha256="8"*64)
+        return self.approval
+
+    def observe_placement(self, approval):
+        return broker.recovery_placement(approval, self.new_policy, self.state,
+            self.save, self.assert_off, self.approved, lambda: NOW+100)
+
+    def successor(self):
+        return dict(version=3, operationId=OP[:-1]+"2", kind="recovery-relaunch", policyRevision=1,
+            binding=self.target, priorGeneration=1, predecessor=dict(kind="failed-before-peer",
+                operationId=OP, intentSha256=self.old_digest, hostQuiescentSha256=self.host_hash,
+                terminalSha256=self.terminal_hash), issuedAtMs=NOW+200, expiresAtMs=NOW+30200)
+
+    def legacy_relaunch(self, generation=1, op=OP[:-1]+"3", at=NOW+300):
+        return dict(zip(broker.INTENT, (2, op, "relaunch", 1, self.target, generation, NOW+250, at, at+30000)))
+
+    def test_recovery_failed_terminal_is_distinct_and_never_reuses_generation(self):
+        snapshot=deepcopy(self.state)
+        for bad in ({**self.query, "intentSha256":"f"*64}, {**self.query, "connectionGeneration":2},
+                    {**self.query, "connectionGeneration":True}):
+            with self.assertRaises(broker.Refused):
+                broker.failed_quiescent(bad, self.old_policy, self.state,
+                    self.save, self.assert_failed, lambda: NOW)
+        with self.assertRaises(broker.Refused):
+            broker.failed_quiescent(self.query, self.old_policy, self.state,
+                self.save, self.assert_failed, lambda: NOW-1500)
+        self.assertEqual(self.state, snapshot)
+        self.assertEqual(self.writes, [])
+        self.assert_failed.side_effect = broker.Refused()
+        with self.assertRaises(broker.Refused):
+            self.observe_failure()
+        self.assertEqual(self.state, snapshot)
+        self.assertEqual(self.writes, [])
+        self.assert_failed.side_effect = None
+        failed = self.observe_failure()
+        self.assertEqual(failed, dict(version=1, kind="host-failed-quiescent", operationId=OP,
+            intentSha256=self.old_digest, policyRevision=1, binding=self.boot, connectionGeneration=1,
+            intentExpiresAtMs=self.old["expiresAtMs"], observedAtMs=NOW, reason="startup-exit-before-peer"))
+        self.assertEqual(self.state["generation"],1)
+        self.assertEqual(self.state["phase"],"failed-before-peer")
+        self.assertIsNone(self.state["activeOperationId"])
+        self.assertIsNone(self.state["history"][OP]["slotOff"])
+        self.assertEqual(self.state["history"][OP]["failedQuiescent"],failed)
+        self.assertEqual(len(self.writes),1)
+        calls=self.assert_failed.call_count
+        self.assertEqual(broker.failed_quiescent(self.query,self.old_policy,self.state,
+            self.save,self.assert_failed,lambda:NOW+1),
+            dict(version=1,kind="host-failed-quiescent-readback",observedAtMs=NOW+1,receipt=failed))
+        self.assertEqual(self.assert_failed.call_count,calls+1)
+        self.assertEqual(len(self.writes),1)
+        with self.assertRaises(broker.Refused):
+            broker.status({"operationId": OP,"intentSha256":self.old_digest,"connectionGeneration":1},
+                self.old_policy,self.state,self.save,self.assert_off,lambda:NOW+1)
+        v=self.legacy_relaunch()
+        with self.assertRaises(broker.Refused):
+            broker.submit(v,broker.intent_bytes(v),self.new_policy,self.state,
+                self.save,self.assert_off,self.dispatch,lambda:NOW+300)
+        self.dispatch.assert_not_called()
+        self.assertEqual(len(self.writes),1)
+
+    def test_recovery_placement_and_v3_successor_require_exact_authenticated_predecessor(self):
+        failed=self.observe_failure()
+        approval=self.placement(failed)
+        before=deepcopy(self.state);writes=len(self.writes)
+        for altered in ({**approval,"hostQuiescentSha256":"f"*64},
+                        {**approval,"intentSha256":"f"*64},
+                        {**approval,"issuerSpkiSha256":"f"*64},
+                        {**approval,"artifact":{**approval["artifact"],"archiveSha256":"f"*64}}):
+            with self.assertRaises(broker.Refused):
+                self.observe_placement(altered)
+        self.approved.return_value=False
+        with self.assertRaises(broker.Refused):
+            self.observe_placement(approval)
+        self.assertEqual(self.state,before);self.assertEqual(len(self.writes),writes)
+        self.approved.return_value=True
+        physical=self.observe_placement(approval)
+        self.assertEqual(physical,dict(version=1,kind="recovery-placement-off",operationId=OP,
+            intentSha256=self.old_digest,hostQuiescentSha256=self.host_hash,terminalSha256=self.terminal_hash,
+            binding=self.target,issuerSpkiSha256="4"*64,artifactAttestationSha256="7"*64,
+            approvedMigrationSha256="8"*64,observedAtMs=NOW+100))
+        self.assertEqual(self.state["history"][OP]["recoveryPlacement"],{"approval":approval,"witness":physical})
+        self.assertEqual(self.state["generation"],1);self.assertIsNone(self.state["history"][OP]["slotOff"])
+        calls=self.approved.call_count
+        self.assertEqual(broker.recovery_placement(approval,self.new_policy,self.state,self.save,
+            self.assert_off,self.approved,lambda:NOW+101),
+            dict(version=1,kind="recovery-placement-readback",observedAtMs=NOW+101,receipt=physical))
+        self.assertEqual(self.approved.call_count,calls+1)
+        self.assertEqual(len(self.writes),writes+1)
+        v=self.successor();body=broker.intent_bytes(v)
+        import json
+        self.assertEqual(body,b"mcp-vm2-launch-intent/v3\n"+json.dumps(v,separators=(",",":"),ensure_ascii=True).encode("ascii"))
+        self.assertNotEqual(body,broker.intent_bytes(self.old))
+        for changed in ({**v,"priorGeneration":2}, {**v,"predecessor":{**v["predecessor"],"terminalSha256":"f"*64}},
+                        {**v,"predecessor":{**v["predecessor"],"hostQuiescentSha256":"f"*64}}):
+            with self.assertRaises(broker.Refused):
+                broker.submit(changed,broker.intent_bytes(changed),self.new_policy,self.state,
+                    self.save,self.assert_off,self.dispatch,lambda:NOW+300,verify_recovery=self.verify_recovery)
+        self.verify_recovery.return_value=False
+        with self.assertRaises(broker.Refused):
+            broker.submit(v,body,self.new_policy,self.state,self.save,self.assert_off,self.dispatch,
+                lambda:NOW+300,verify_recovery=self.verify_recovery)
+        self.dispatch.assert_not_called()
+        self.assertEqual(self.state["generation"],1);self.assertEqual(len(self.writes),writes+1)
+        self.verify_recovery.return_value=True
+        claimed=broker.submit(v,body,self.new_policy,self.state,self.save,self.assert_off,self.dispatch,
+            lambda:NOW+300,verify_recovery=self.verify_recovery)
+        self.verify_recovery.assert_any_call(v,approval)
+        self.assertEqual(claimed["kind"],"host-claimed")
+        self.assertEqual(claimed["intentSha256"],broker.sha(body))
+        self.assertEqual(self.state["generation"],2)
+        self.dispatch.assert_called_once()
+        # Same receipt is a readback, never a second effect. Old receipt remains distinct.
+        self.assertEqual(broker.submit(v,body,self.new_policy,self.state,self.save,self.assert_off,self.dispatch,
+            lambda:NOW+400,verify_recovery=self.verify_recovery),claimed)
+        self.dispatch.assert_called_once()
+        self.assertIsNone(self.state["history"][OP]["slotOff"])
+        self.assertEqual(self.state["history"][OP]["failedQuiescent"],failed)
+        # The ordinary path returns only after a real subsequent host OFF observation.
+        off=broker.status({"operationId":v["operationId"],"intentSha256":claimed["intentSha256"],"connectionGeneration":2},
+            self.new_policy,self.state,self.save,self.assert_off,lambda:NOW+400)
+        self.assertEqual(off["kind"],"slot-off")
+        normal=self.legacy_relaunch(generation=2,at=NOW+500)
+        broker.submit(normal,broker.intent_bytes(normal),self.new_policy,self.state,self.save,self.assert_off,self.dispatch,
+            lambda:NOW+500)
+        self.assertEqual(self.state["generation"],3)
+        self.assertEqual(self.dispatch.call_count,2)
+        self.assertEqual(self.state["history"][OP]["failedQuiescent"],failed)
+        self.assertIsNone(self.state["history"][OP]["slotOff"])
+
+
 if __name__ == "__main__":
     unittest.main()

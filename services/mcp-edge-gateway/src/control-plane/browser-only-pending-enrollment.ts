@@ -1,3 +1,6 @@
+import { readVerifiedRecoveryPlacementContext,historicalRecoveryProofCeiling } from "./native-recovery-placement.js";
+import { readCurrentVm2RecoveryReservation,readRecoveryHistoricalProofCeiling } from "./browser-only-launch-intent.js";
+import { readReservedFirstAdmissionRecoveryGrant } from "./browser-only-first-admission-recovery-consent.js";
 import { readNativeBrowserProviderAuthority, readCurrentNativeBrowserProviderConsent, readNativeProviderReleasePlacement } from "./native-browser-provider-authority.js";
 import { readPinnedOwnerCredentialVersion } from "@mcp-access-stack/mcp-owner-auth";
 import { EdgeAccountStore, pendingBrowserOnlyEnrollmentKey, type AccountStorage } from "./account-store.js";
@@ -8,12 +11,15 @@ import { isCurrentBrowserOnlyInitialEnrollmentPolicy, matchesDurableBrowserOnlyS
 export const BROWSER_ONLY_PROOF_MAX_AGE_SECONDS = 60;
 // Never serialized: only a transaction that read the durable provider authority
 // can mark this exact validated snapshot eligible for post-bootstrap challenge.
+const recoveryAdmissions = new WeakMap<PendingBrowserOnlyEnrollment,{identity:string;deadline:number;generation:number;priorGeneration:number}>();
+export function recoveryProofAdmission(e:PendingBrowserOnlyEnrollment){return recoveryAdmissions.get(e)??null;}
 const verifiedNativeAdmissions = new WeakMap<PendingBrowserOnlyEnrollment,string>();
 export function hasVerifiedNativeAdmission(enrollment:PendingBrowserOnlyEnrollment):boolean{
   return verifiedNativeAdmissions.has(enrollment);
 }
 export function capBrowserOnlyProofDeadline(enrollment:PendingBrowserOnlyEnrollment,deadline:number):number{
-  return hasVerifiedNativeAdmission(enrollment)?deadline:Math.min(deadline,Date.parse(enrollment.grant.expiresAt));
+  const recovery=recoveryAdmissions.get(enrollment);
+  return hasVerifiedNativeAdmission(enrollment)?deadline:Math.min(deadline,recovery?.deadline??Date.parse(enrollment.grant.expiresAt));
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -144,7 +150,7 @@ export function isBrowserOnlyInitialProofAttemptId(id: unknown): id is string {
 }
 
 function readBrowserOnlyInitialProofChallenge(
-  value: unknown, record: PendingBrowserOnlyEnrollment,
+  value: unknown, record: PendingBrowserOnlyEnrollment,historicalCeiling?:number,
 ): BrowserOnlyInitialProofChallenge | null {
   if (value === null || typeof value !== "object") return null;
   const prior = value as BrowserOnlyInitialProofChallenge;
@@ -158,7 +164,7 @@ function readBrowserOnlyInitialProofChallenge(
     positiveInteger(prior.connectionGeneration) && positiveInteger(prior.issuedAtMs) &&
     positiveInteger(prior.expiresAtMs) && prior.issuedAtMs < prior.expiresAtMs &&
     prior.expiresAtMs - prior.issuedAtMs <= BROWSER_ONLY_PROOF_MAX_AGE_SECONDS * 1000 &&
-    prior.expiresAtMs <= capBrowserOnlyProofDeadline(record,prior.expiresAtMs) &&
+    prior.expiresAtMs <= (historicalCeiling??capBrowserOnlyProofDeadline(record,prior.expiresAtMs)) &&
     record.commitObservation !== undefined && prior.issuedAtMs >= record.commitObservation.observedAtMs ? prior : null;
 }
 
@@ -217,8 +223,9 @@ export type BrowserOnlyInitialProofContext = Readonly<{
 
 /** Common recheck for proof and reservation transactions. The current canonical
  * owner and exact approved slot are required before loading public key material. */
-export async function readCurrentObservedBrowserOnlyEnrollment(
+async function readObservedEnrollment(
   storage: Pick<AccountStorage, "get">, policy: BrowserOnlyInitialEnrollmentPolicy | null,
+  historicalRecoveryOnly:boolean,
 ): Promise<PendingBrowserOnlyEnrollment | null> {
   const nativeConfigured=policy?.nativeProvider?.stillConfigured()&&policy.deploymentIngress?.stillConfigured();
   const bootstrapCurrent:boolean=isCurrentBrowserOnlyInitialEnrollmentPolicy(policy);
@@ -246,11 +253,35 @@ export async function readCurrentObservedBrowserOnlyEnrollment(
         archiveSha256:authority.archiveSha256,catalogContractRevision:authority.catalogContractRevision,
         firstObservedAtMs:authority.firstObservedAtMs}));
       else if(placement)verifiedNativeAdmissions.set(enrollment,JSON.stringify({placement}));
-      if(!authority&&!placement&&!isCurrentBrowserOnlyInitialEnrollmentPolicy(policy))return null;
+      if(!authority&&!placement){
+        if(historicalRecoveryOnly)return enrollment;
+        const reserved=policy.nativeRecoveryEnabled?.()===true?await readCurrentVm2RecoveryReservation(storage):null;
+        if(reserved && (reserved.phase==="reserved" || reserved.phase==="host-claimed")){
+          // No peer admission is inferred. The challenge endpoint separately
+          // requires the same in-memory active submitted attempt; attach waits
+          // for the authenticated host claim receipt before recording peer.
+          const context=await readVerifiedRecoveryPlacementContext(storage,policy,reserved.terminal,reserved.intent.binding);
+          const grant=context&&await readReservedFirstAdmissionRecoveryGrant(storage,policy,enrollment,context,reserved.intent.operationId,reserved.intentSha256);
+          if(grant&&Date.now()<reserved.intent.expiresAtMs&&reserved.intent.expiresAtMs<=grant.expiresAtMs){
+            recoveryAdmissions.set(enrollment,{identity:JSON.stringify([grant.grantId,reserved.intent.operationId,reserved.intent.predecessor.terminalSha256]),
+              deadline:reserved.intent.expiresAtMs,generation:reserved.intent.priorGeneration+1,priorGeneration:reserved.intent.priorGeneration});
+            return enrollment;
+          }
+        }
+        if(!isCurrentBrowserOnlyInitialEnrollmentPolicy(policy))return null;
+      }
       return enrollment;
     }
     return isCurrentBrowserOnlyInitialEnrollmentPolicy(policy)?enrollment:null;
   } catch { return null; }
+}
+
+export function readCurrentObservedBrowserOnlyEnrollment(storage:Pick<AccountStorage,"get">,policy:BrowserOnlyInitialEnrollmentPolicy|null){
+ return readObservedEnrollment(storage,policy,false);
+}
+/** Historical identity only; callers must independently verify exact failed terminal and fresh owner grant. Never authorize proof using this object. */
+export function readHistoricalVm2RecoveryEnrollment(storage:Pick<AccountStorage,"get">,policy:BrowserOnlyInitialEnrollmentPolicy|null){
+ return readObservedEnrollment(storage,policy,true);
 }
 
 /** Server-side snapshot only. */
@@ -293,7 +324,8 @@ export function sameObservedBrowserOnlyEnrollment(
 /** Strict admission equality for proof transaction CAS; live peer-ready can
  * promote a previously verified pending proof in its own exact transaction. */
 export function sameNativeProofAdmission(a:PendingBrowserOnlyEnrollment,b:PendingBrowserOnlyEnrollment):boolean{
-  return verifiedNativeAdmissions.get(a)===verifiedNativeAdmissions.get(b);
+  return verifiedNativeAdmissions.get(a)===verifiedNativeAdmissions.get(b) &&
+    JSON.stringify(recoveryAdmissions.get(a)??null)===JSON.stringify(recoveryAdmissions.get(b)??null);
 }
 export function sameBrowserOnlyInitialProofContext(
   current: BrowserOnlyInitialProofContext, expected: BrowserOnlyInitialProofContext,
@@ -353,6 +385,11 @@ export function planBrowserOnlyInitialProofChallenge(
     if (!prior || prior.connectionGeneration >= Number.MAX_SAFE_INTEGER || now < prior.expiresAtMs) return null;
     connectionGeneration = prior.connectionGeneration + 1;
   }
+  const recovery=recoveryAdmissions.get(record);
+  if(recovery){
+    if(connectionGeneration>recovery.generation || (previous!==undefined && connectionGeneration-1>recovery.priorGeneration))return null;
+    connectionGeneration=recovery.generation;
+  }
   const attemptUuid = crypto.randomUUID();
   const nonceUuid = crypto.randomUUID();
   if (nonceUuid === attemptUuid) return null;
@@ -377,17 +414,17 @@ export function planBrowserOnlyAuthenticatedProofChallenge(
 }
 
 function readBrowserOnlyTerminalAuthenticatedChallenge(previous: unknown,
-  enrollment: PendingBrowserOnlyEnrollment): BrowserOnlyInitialProofChallenge | null {
+  enrollment: PendingBrowserOnlyEnrollment,historicalCeiling?:number): BrowserOnlyInitialProofChallenge | null {
   if (previous === null || typeof previous !== "object" || Array.isArray(previous)) return null;
   const { state, reservationId, consumedAtMs, signedDeadlineMs, reservedUntilMs, boundAtMs, ...fields } =
     previous as Omit<BrowserOnlyInitialProofReservation, "state"> & { state: unknown; boundAtMs?: unknown };
-  const base = readBrowserOnlyInitialProofChallenge({ ...fields, state: "pending-proof" }, enrollment);
+  const base = readBrowserOnlyInitialProofChallenge({ ...fields, state: "pending-proof" }, enrollment,historicalCeiling);
   // Validate the terminal row, not just its generation field.
   if (!base || (state !== "reserved-unattached" && state !== "bound-inactive") ||
       typeof reservationId !== "string" || reservationId.length !== 40 || !reservationId.startsWith("blr_") ||
       !uuid.test(reservationId.slice(4)) || !positiveInteger(consumedAtMs) || consumedAtMs < base.issuedAtMs ||
       !positiveInteger(signedDeadlineMs) || signedDeadlineMs > base.expiresAtMs ||
-      !positiveInteger(reservedUntilMs) || reservedUntilMs !== capBrowserOnlyProofDeadline(enrollment,Math.min(signedDeadlineMs, base.expiresAtMs)) ||
+      !positiveInteger(reservedUntilMs) || reservedUntilMs !== (historicalCeiling===undefined?capBrowserOnlyProofDeadline(enrollment,Math.min(signedDeadlineMs, base.expiresAtMs)):Math.min(historicalCeiling,signedDeadlineMs,base.expiresAtMs)) ||
       consumedAtMs >= reservedUntilMs ||
       (state === "reserved-unattached" && Object.hasOwn(previous, "boundAtMs")) ||
       (state === "bound-inactive" && (!positiveInteger(boundAtMs) || boundAtMs < consumedAtMs || boundAtMs >= reservedUntilMs))) return null;
@@ -423,4 +460,37 @@ export async function readBrowserOnlyLaunchProofCursor(storage: Pick<AccountStor
   if (!ledger || !proof || !matchesBrowserOnlyChallengeRequestCursor(ledger, proof)) return null;
   return { connectionGeneration: proof.connectionGeneration, challengeExpiresAtMs: proof.expiresAtMs,
     attemptId: proof.attemptId, browserEpoch: proof.browserEpoch };
+}
+
+/** A historical, expired, genuine proof cursor is a fact, not permission to
+ * reuse the generation. Require terminal / expired challenge and no lease in
+ * caller's serialized slot lane. Zero remains zero when no proof was issued. */
+export async function readVm2FailedProofCursor(storage:Pick<AccountStorage,"get">,
+  policy:BrowserOnlyInitialEnrollmentPolicy,spent:number, now=Date.now()):Promise<{cursor:BrowserOnlyLaunchProofCursor;sha256:string}|null>{
+  const e=await readHistoricalVm2RecoveryEnrollment(storage,policy);
+  if(!e||!positiveInteger(spent)||!positiveInteger(now))return null;
+  const id=e.binding.registrationId;
+  const [l,h,legacy]=await Promise.all([storage.get<unknown>(browserOnlyChallengeRequestLedgerKey(id)),
+    storage.get<unknown>(browserOnlyAuthenticatedProofChallengeKey(id)),storage.get<unknown>(browserOnlyInitialProofChallengeKey(id))]);
+  let cursor:BrowserOnlyLaunchProofCursor;
+  if(l===undefined&&h===undefined){
+    if(legacy!==undefined)return null;
+    cursor={connectionGeneration:0,challengeExpiresAtMs:0,attemptId:null,browserEpoch:null};
+  }else{
+    const ledger=readBrowserOnlyChallengeRequestLedger(l,e);
+    const generation=ledger?.currentGeneration;
+    const history=positiveInteger(generation)&&generation<=spent?await readRecoveryHistoricalProofCeiling(storage,spent,generation,now):null;
+    const historicalCeiling=history?await historicalRecoveryProofCeiling(storage,policy,e,history):null;
+    if(history&&!historicalCeiling)return null;
+    const proof=readBrowserOnlyInitialProofChallenge(h,e,historicalCeiling??undefined)??readBrowserOnlyTerminalAuthenticatedChallenge(h,e,historicalCeiling??undefined);
+    if(!ledger||!proof||!matchesBrowserOnlyChallengeRequestCursor(ledger,proof)||now<proof.expiresAtMs||
+      proof.connectionGeneration>spent)return null;
+    // The current incident cannot have an admitted peer. Terminal proof alone
+    // is insufficient to establish that; caller must check admission/lease.
+    cursor={connectionGeneration:proof.connectionGeneration,challengeExpiresAtMs:proof.expiresAtMs,
+      attemptId:proof.attemptId,browserEpoch:proof.browserEpoch};
+  }
+  const sha256=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(
+    "mcp-vm2-failed-proof-cursor/v1\n"+JSON.stringify(cursor)))),x=>x.toString(16).padStart(2,"0")).join("");
+  return {cursor,sha256};
 }

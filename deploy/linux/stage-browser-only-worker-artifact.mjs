@@ -137,6 +137,8 @@ function dependencyClosure(lockBytes) {
   }
   for (const name of dependencyRoots) add("", name);
   add(gateway, "ws");
+  // The protected Gateway challenge signer dynamically imports this exact locked npm alias.
+  add(gateway, "edge-browser-jose");
   return new Map([...included].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
 }
 

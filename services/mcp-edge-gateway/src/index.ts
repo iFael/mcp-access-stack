@@ -20,7 +20,7 @@ import { authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrow
 
 import { authorizeBrowserOnlyLaunchRelay, isBrowserOnlyLaunchRelayRequest } from "./control-plane/browser-only-launch-relay.js";
 import { authorizeNativeVm2RotationReceipt, isNativeVm2RotationReceiptRequest,
-  authorizeNativeArtifactAcquire, isNativeArtifactAcquireRequest } from "./control-plane/native-browser-rotation-receipt.js";
+  authorizeNativeArtifactAcquire, isNativeArtifactAcquireRequest,authorizeNativeRecoveryMetadataReceipt,isNativeRecoveryMetadataReceiptRequest } from "./control-plane/native-browser-rotation-receipt.js";
 
 export { McpSession };
 export { Vm2LaunchAuthority } from "./vm2-launch-authority.js";
@@ -38,9 +38,14 @@ export default createEdgeWorker();
 async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOnlyGate?: BrowserOnlyProtectedWireGate): Promise<Response> {
     const latencyEntry = { monotonic: performance.now(), wall: Date.now() };
     const url = new URL(request.url);
-    if (url.pathname === "/v1/reserved" || url.pathname === "/v1/install-off-reserved" ||
+    if (url.pathname === "/v3/recovery-reserved" || url.pathname === "/v3/recovery-placement" || url.pathname === "/v1/reserved" || url.pathname === "/v1/install-off-reserved" ||
         url.pathname === "/v1/acquire-artifact-reserved" || url.pathname === "/v1/prepare-off-grant-reserved" || url.pathname === "/v1/native-signer-rotation") {
       return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    }
+    if(isNativeRecoveryMetadataReceiptRequest(request)){
+      if(!await authorizeNativeRecoveryMetadataReceipt(request.clone(),env))
+        return new Response(null,{status:404,headers:{"cache-control":"no-store"}});
+      return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
     }
     if (isNativeArtifactAcquireRequest(request)) {
       // Exact protected producer audience. Do not give this request to
