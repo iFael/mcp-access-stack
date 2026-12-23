@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { test } from "@jest/globals";
 import { vm2FailedBeforePeerTerminalSha256,vm2HostFailedQuiescentSha256,type Vm2LaunchBootBinding,type Vm2LaunchBootIntent,
  type Vm2RecoveryLaunchIntent,type Vm2HostFailedQuiescent } from "@vs-code-gpt/shared/browser-only-launch-contract";
 import { reserveVm2NativeLaunch,recordVm2NativeLaunchReceipt,markVm2LaunchUnconfirmed,

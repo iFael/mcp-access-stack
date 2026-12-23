@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { test } from "@jest/globals";
 import * as c from '../src/browser-only-launch-contract.js';
 const old='11111111-1111-4111-8111-111111111111', next='22222222-2222-4222-8222-222222222222', d='d'.repeat(64), h='a'.repeat(64), t='b'.repeat(64), p='c'.repeat(64);
 const binding={slotId:'auxiliary',slotRevision:1,ownerUserId:'usr_'+old,registrationId:'brg_'+old,runtimeId:'rt_'+old,keyFingerprint:d,mcpClientId:'mcp-'+old,profileId:'x',sourceCommit:'a'.repeat(40),archiveSha256:d,launcherSha256:h,unitSha256:t,browserProfile:'personal-public-https-v1'};
