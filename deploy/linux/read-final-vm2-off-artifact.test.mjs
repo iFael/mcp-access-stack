@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { matchFinalVm2Artifact, readFinalVm2OffMemberNames } from "./read-final-vm2-off-artifact.mjs";
+import { matchFinalVm2Artifact, readFinalVm2OffMemberNames, readFinalVm2OffArtifact } from "./read-final-vm2-off-artifact.mjs";
 const sha="a".repeat(40), zip="b".repeat(64);
 const intent={sourceCommit:sha,runId:"123",artifactId:"456"};
 const wf={id:789,path:".github/workflows/vm2-browser-only-off.yml",state:"active"};
@@ -28,4 +28,11 @@ test("reads the official signed VM2 archive member names without accepting alias
    officialZipListing+"\n",
  ]) assert.throws(()=>readFinalVm2OffMemberNames(source,bad),/VM2_FINAL_SIGNED_WITNESS_REFUSED/);
  assert.throws(()=>readFinalVm2OffMemberNames("a".repeat(40),officialZipListing),/VM2_FINAL_SIGNED_WITNESS_REFUSED/);
+});
+
+test("final artifact refusal diagnostics are opt-in fixed phase labels",async()=>{
+ const options={token:"synthetic-token-never-printed",trustedRoot:"/never-read-secret-path",trustedRootSha256:"a".repeat(64),ghSha256:"invalid"};
+ await assert.rejects(readFinalVm2OffArtifact({...intent,runId:"invalid"},options),{message:"VM2_FINAL_SIGNED_WITNESS_REFUSED"});
+ await assert.rejects(readFinalVm2OffArtifact({...intent,runId:"invalid"},{...options,includeRefusalPhase:true}),{message:"VM2_FINAL_SIGNED_WITNESS_REFUSED_INPUT"});
+ await assert.rejects(readFinalVm2OffArtifact(intent,{...options,includeRefusalPhase:true}),{message:"VM2_FINAL_SIGNED_WITNESS_REFUSED_GH_PIN"});
 });

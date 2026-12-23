@@ -458,7 +458,10 @@ function readProtectedRecoveryPlan(env,phase){
   return envelope;
 }
 async function recoveryPlacementMetadata(env,phase){
+  let refusal="INPUT";
+  try{
   if(env.EDGE_VM2_ROLLOUT_LANE!=="recovery-placement"||env.EDGE_VM2_NATIVE_ROTATION==="true")deny();
+  refusal="PROTECTED_PLAN";
   const {plan,approval}=readProtectedRecoveryPlan(env,phase);
   const artifactSource=approval.artifact?.sourceCommit;
   if(!SHA.test(artifactSource??"")||artifactSource!==approval.binding?.sourceCommit||
@@ -466,32 +469,50 @@ async function recoveryPlacementMetadata(env,phase){
   let locator,verified,stageProof;
   if(phase==="stage"){
     if(!DIGEST.test(env.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256??"")||!DIGEST.test(env.MCP_VM2_PUBLISHER_GH_SHA256??""))deny();
+    refusal="OFFICIAL_LOCATOR";
     locator=await locateOfficialArtifact(env,{sourceCommit:artifactSource,activeDeploymentId:env.EXPECTED_ACTIVE_DEPLOYMENT_ID,
       activeVersionId:env.EXPECTED_ACTIVE_VERSION_ID});
     if(locator.runId!==approval.artifact.runId||locator.artifactId!==approval.artifact.artifactId)deny();
+    refusal="PRIOR_CI";
     await assertRecoveryArtifactCi(env,artifactSource);
+    refusal="FINAL_ARTIFACT";
     verified=await readFinalVm2OffArtifact(locator,{token:env.GH_TOKEN,trustedRoot:ROOT,
-      trustedRootSha256:env.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256,ghSha256:env.MCP_VM2_PUBLISHER_GH_SHA256});
+      trustedRootSha256:env.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256,ghSha256:env.MCP_VM2_PUBLISHER_GH_SHA256,includeRefusalPhase:true});
+    refusal="ARTIFACT_APPROVAL_MATCH";
     if(witnessCommitment(verified)!==witnessCommitment(approval.artifact))deny();
   }else if(phase==="activate"){
     locator={sourceCommit:artifactSource,runId:env.VM2_RECOVERY_ARTIFACT_RUN_ID,artifactId:env.VM2_RECOVERY_ARTIFACT_ID,
       activeDeploymentId:env.EXPECTED_ACTIVE_DEPLOYMENT_ID,activeVersionId:env.EXPECTED_ACTIVE_VERSION_ID};
     if(locator.runId!==approval.artifact.runId||locator.artifactId!==approval.artifact.artifactId)deny();
+    refusal="STAGE_PROOF";
     stageProof=await observeSuccessfulStage(env,{...locator,sourceCommit:env.GITHUB_SHA},true);
     // The exact successful protected stage independently verified this signed
     // artifact; the activation revalidates the same immutable receipt/policy.
     verified=approval.artifact;
   }else deny();
+  refusal="EDGE_DEPLOYMENT";
   const deploymentObservation=await observeRecoveryMetadataDeployment(env,locator,phase);
+  refusal="EDGE_RECEIPT";
   const witness=await readRecoveryMetadataReceipt(env,locator,phase,"placement",approval,{deploymentObservation,...(stageProof?{stageProof}:{})});
+  refusal="METADATA_COMPOSITION";
   const shared=await import("@vs-code-gpt/shared/browser-only-launch-contract");
   const composed=await composeRecoveryPlacementMetadata(plan,env,{shared,readAuthenticatedWitness:async()=>({...witness,signedArtifact:verified,approval})});
+  refusal="PLAN_RECHECK";
   if(JSON.stringify(readProtectedRecoveryPlan(env,phase))!==JSON.stringify({plan,approval}))deny();
   const witnessSha256=witnessCommitment({metadataCommitment:composed.metadataCommitment,placementWitnessSha256:composed.placementWitnessSha256,
     terminalSha256:composed.terminalSha256,approvedMigrationSha256:composed.approvedMigrationSha256,priorIntentSha256:witness.priorIntentSha256,consent:witness.consent,
     sourceCommit:env.GITHUB_SHA,artifactSourceCommit:locator.sourceCommit,runId:locator.runId,artifactId:locator.artifactId});
   if(phase==="activate"&&witnessSha256!==env.VM2_RECOVERY_WITNESS_SHA256)deny();
   return {secretValues:composed.secretValues,witnessSha256,artifact:verified};
+  }catch(error){
+    // Only local, fixed phase labels escape to the protected stage log.
+    // Never emit an exception body, child-process output, credential or URL.
+    if(phase==="stage"){
+      const match=refusal==="FINAL_ARTIFACT"&&/^VM2_FINAL_SIGNED_WITNESS_REFUSED_(INPUT|GH_PIN|TRUST_ROOT_PIN|UNZIP_PIN|SCRATCH|GH_VERSION|ARTIFACT_METADATA|ZIP_DOWNLOAD|ZIP_INTEGRITY|ZIP_WRITE|ZIP_MEMBERS|MANIFEST|BUNDLE|ATTESTATION_CLI|ATTESTATION_CERT|ARCHIVE|METADATA_RECHECK|PIN_RECHECK)$/u.exec(error?.message??"");
+      throw new Error("EDGE_CAS_STAGE_RECOVERY_"+refusal+(match?"_"+match[1]:""));
+    }
+    throw error;
+  }
 }
 export async function readStageRecoveryPlacementMetadata(env){return recoveryPlacementMetadata(env,"stage");}
 export async function assertActivationRecoveryPlacementMetadata(env){await recoveryPlacementMetadata(env,"activate");}

@@ -75,13 +75,18 @@ async function pinnedDigest(file, expected, maxBytes) {
 // independently protected provisioning, not from a build artifact or its manifest.
 // The only online authority is the workflow's ephemeral actions:read token.
 // No installation, service start, credential creation, grant publication or Edge write.
-export async function readFinalVm2OffArtifact(expected, { token, trustedRoot, trustedRootSha256, ghSha256, includeZipMetadata = false }) {
-  let scratch;
+export async function readFinalVm2OffArtifact(expected, { token, trustedRoot, trustedRootSha256, ghSha256, includeZipMetadata = false, includeRefusalPhase = false }) {
+  let scratch, phase = "INPUT";
   try {
     demand(sha(expected?.sourceCommit) && id(expected?.runId) && id(expected?.artifactId));
     demand(typeof token === "string" && token.length >= 20 && token.length <= 4096 && !/[\r\n\0]/u.test(token));
-    await Promise.all([pinnedDigest(gh, ghSha256, 128 * 1024 * 1024),
-      pinnedDigest(trustedRoot, trustedRootSha256, 4 * 1024 * 1024), rootPin("/usr/bin/unzip")]);
+    phase = "GH_PIN";
+    await pinnedDigest(gh, ghSha256, 128 * 1024 * 1024);
+    phase = "TRUST_ROOT_PIN";
+    await pinnedDigest(trustedRoot, trustedRootSha256, 4 * 1024 * 1024);
+    phase = "UNZIP_PIN";
+    await rootPin("/usr/bin/unzip");
+    phase = "SCRATCH";
     scratch = await mkdtemp("/tmp/mcp-vm2-final-witness-");
     const env = { PATH: "/usr/bin:/bin", LC_ALL: "C", HOME:scratch, GH_CONFIG_DIR:scratch,
       GH_PROMPT_DISABLED:"1", GH_NO_UPDATE_NOTIFIER:"1", GH_NO_EXTENSION_UPDATE_NOTIFIER:"1" };
@@ -96,20 +101,28 @@ export async function readFinalVm2OffArtifact(expected, { token, trustedRoot, tr
         api("repos/"+repo+"/actions/artifacts/"+expected.artifactId)]);
       return matchFinalVm2Artifact(expected,JSON.parse(w),JSON.parse(r),JSON.parse(a));
     };
+    phase = "GH_VERSION";
     demand(ghVersionSupportsVm2Verification((await run(gh,["--version"],opts)).stdout));
+    phase = "ARTIFACT_METADATA";
     const first = await metadata();
+    phase = "ZIP_DOWNLOAD";
     const zip = await api("repos/"+repo+"/actions/artifacts/"+expected.artifactId+"/zip",first.zipBytes+1);
+    phase = "ZIP_INTEGRITY";
     demand(zip.length===first.zipBytes && hash(zip)===first.zipSha256);
+    phase = "ZIP_WRITE";
     const zipFile=join(scratch,"package.zip");
     await writeFile(zipFile,zip,{flag:"wx",mode:0o400});
+    phase = "ZIP_MEMBERS";
     const listed=(await run("/usr/bin/unzip",["-Z","-1",zipFile],{...opts,maxBuffer:4096})).stdout;
     const {manifestName,bundleName,archiveName}=readFinalVm2OffMemberNames(expected.sourceCommit,listed);
     // Extract only exact fixed filenames via stdout, never honor ZIP paths, permissions,
     // executable or symlink metadata. Limit output at the child boundary.
     const member = async (name,maxBuffer)=>(await run("/usr/bin/unzip",["-p",zipFile,name],
       {...opts,encoding:"buffer",maxBuffer})).stdout;
+    phase = "MANIFEST";
     const manifestBytes=await member(manifestName,4096);
     const manifest=assertVm2OffManifest(manifestBytes,expected.sourceCommit);
+    phase = "BUNDLE";
     const bundleBytes=await member(bundleName,256*1024);
     demand(bundleBytes.length>0 && bundleBytes.length<=256*1024);
     const manifestPath=join(scratch,manifestName);
@@ -117,19 +130,24 @@ export async function readFinalVm2OffArtifact(expected, { token, trustedRoot, tr
     await writeFile(manifestPath,manifestBytes,{flag:"wx",mode:0o400});
     await writeFile(bundlePath,bundleBytes,{flag:"wx",mode:0o400});
     const policy={repositoryId:repoId,sourceCommit:expected.sourceCommit};
+    phase = "ATTESTATION_CLI";
     const attest=await run(gh,githubAttestationArgs(manifestPath,bundlePath,trustedRoot,expected.sourceCommit),opts);
+    phase = "ATTESTATION_CERT";
     const manifestSha256=hash(manifestBytes);
     demand(matchesVm2OffCertificate(JSON.parse(attest.stdout),policy,manifestSha256));
+    phase = "ARCHIVE";
     const archive=await member(archiveName,manifest.archiveLength+1);
     demand(archive.length===manifest.archiveLength && hash(archive)===manifest.archiveSha256);
     // Verify protected pins and authenticated immutable metadata again after reading bytes.
+    phase = "METADATA_RECHECK";
     const again=await metadata();
     demand(first.zipBytes===again.zipBytes && first.zipSha256===again.zipSha256);
+    phase = "PIN_RECHECK";
     await Promise.all([pinnedDigest(gh,ghSha256,128*1024*1024),pinnedDigest(trustedRoot,trustedRootSha256,4*1024*1024)]);
     const approvedArtifact=Object.freeze({repositoryId:repoId,sourceCommit:expected.sourceCommit,archiveLength:manifest.archiveLength,
       archiveSha256:manifest.archiveSha256,manifestSha256,bundleSha256:hash(bundleBytes),
       runId:expected.runId,runAttempt:1,artifactId:expected.artifactId});
     return includeZipMetadata ? Object.freeze({approvedArtifact,zipLength:first.zipBytes,zipSha256:first.zipSha256}) : approvedArtifact;
-  } catch { throw new Error("VM2_FINAL_SIGNED_WITNESS_REFUSED"); }
+  } catch { throw new Error("VM2_FINAL_SIGNED_WITNESS_REFUSED"+(includeRefusalPhase===true?"_"+phase:"")); }
   finally { if(scratch) await rm(scratch,{recursive:true,force:true}); }
 }
