@@ -136,12 +136,15 @@ function readProtectedWorkflowClaims(x:unknown,request:NativeRotationReceiptRequ
 export function readNativeRotationOidcClaims(x:unknown,request:NativeRotationReceiptRequest,audience:string,p:OidcPolicy,now=Date.now()):NativeRotationOidcAuthorization|null {
   return readProtectedWorkflowClaims(x,request,audience,p,AUDIENCE,now);
 }
+export async function fetchNativeRotationJwks(url:string,init:RequestInit,fetchImpl:typeof fetch=fetch):Promise<Response>{
+  if(url!==JWKS_URL)throw new Error("VM2 rotation OIDC JWKS refused");
+  const response=await fetchImpl(url,{...init,redirect:"manual"});
+  if(response.status!==200||response.redirected)throw new Error("VM2 rotation OIDC JWKS refused");
+  return response;
+}
 const jwks=createRemoteJWKSet(new URL(JWKS_URL),{
   timeoutDuration:5000,cooldownDuration:30_000,cacheMaxAge:60_000,
-  [customFetch]:(url,init)=>{
-    if(url!==JWKS_URL) throw new Error("VM2 rotation OIDC JWKS refused");
-    return fetch(url,{...init,redirect:"error"});
-  }
+  [customFetch]:(url,init)=>fetchNativeRotationJwks(url,init)
 });
 export function isNativeVm2RotationReceiptRequest(r:NativeRotationRequestReader):boolean {
   return new URL(r.url).pathname===VM2_NATIVE_ROTATION_RECEIPT_PATH;
@@ -324,31 +327,32 @@ const RECOVERY_METADATA_AUDIENCE="mcp-vm2-native-recovery-metadata:v1:";
 type RecoveryApproval=Readonly<{version:1;kind:"approved-recovery-placement";operationId:string;intentSha256:string;hostQuiescentSha256:string;
   terminalSha256:string;binding:Vm2LaunchBootBinding;issuerSpkiSha256:string;artifact:NativeApprovedArtifact;approvedMigrationSha256:string}>;
 export type NativeRecoveryMetadataRequest=Readonly<{receipt:NativeRotationReceiptRequest;kind:"terminal"|"placement";
-  approval:RecoveryApproval|null;catalogContractRevision:string}>;
+  approval:RecoveryApproval|null;catalogContractRevision:string;artifactSourceCommit:string}>;
 export type NativeRecoveryMetadataAuthorization=Readonly<{request:NativeRecoveryMetadataRequest;authorization:NativeRotationOidcAuthorization}>;
 function recoveryMetadataPolicy(env:NativeRotationReceiptEnv):OidcPolicy|null{
   // Observe-only mode has no placement approval and cannot reserve or sign recovery.
   return env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"&&env.MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY===undefined?policy(env):null;
 }
 export function readNativeRecoveryMetadataRequest(x:unknown):NativeRecoveryMetadataRequest|null{
-  if(!exact(x,["receipt","kind","approval","catalogContractRevision"])||!matches(x.catalogContractRevision,HEX64))return null;
+  if(!exact(x,["receipt","kind","approval","catalogContractRevision","artifactSourceCommit"])||!matches(x.catalogContractRevision,HEX64)||
+    !matches(x.artifactSourceCommit,SHA))return null;
   const receipt=readNativeRotationReceiptRequest(x.receipt);
   if(!receipt)return null;
-  if(x.kind==="terminal"&&x.approval===null&&receipt.phase==="stage")
-    return Object.freeze({receipt,kind:"terminal",approval:null,catalogContractRevision:x.catalogContractRevision});
+  if(x.kind==="terminal"&&x.approval===null&&receipt.phase==="stage"&&x.artifactSourceCommit===receipt.sourceCommit)
+    return Object.freeze({receipt,kind:"terminal",approval:null,catalogContractRevision:x.catalogContractRevision,artifactSourceCommit:x.artifactSourceCommit});
   if(x.kind!=="placement"||!exact(x.approval,["version","kind","operationId","intentSha256","hostQuiescentSha256","terminalSha256",
     "binding","issuerSpkiSha256","artifact","approvedMigrationSha256"]))return null;
   const a=x.approval,binding=readVm2LaunchBootBinding(a.binding),artifact=binding&&readNativeApprovedArtifact(a.artifact,binding.sourceCommit,binding.archiveSha256);
   if(a.version!==1||a.kind!=="approved-recovery-placement"||!matches(a.operationId,OPERATION)||!matches(a.intentSha256,HEX64)||
     !matches(a.hostQuiescentSha256,HEX64)||!matches(a.terminalSha256,HEX64)||!matches(a.issuerSpkiSha256,HEX64)||
-    !matches(a.approvedMigrationSha256,HEX64)||!binding||!artifact||binding.sourceCommit!==receipt.sourceCommit||
+    !matches(a.approvedMigrationSha256,HEX64)||!binding||!artifact||binding.sourceCommit!==x.artifactSourceCommit||
     artifact.runId!==receipt.runId||artifact.artifactId!==receipt.artifactId)return null;
   const approval:RecoveryApproval=Object.freeze({version:1,kind:"approved-recovery-placement",operationId:a.operationId,intentSha256:a.intentSha256,
     hostQuiescentSha256:a.hostQuiescentSha256,terminalSha256:a.terminalSha256,binding,issuerSpkiSha256:a.issuerSpkiSha256,
     artifact:Object.freeze({repositoryId:artifact.repositoryId,sourceCommit:artifact.sourceCommit,archiveLength:artifact.archiveLength,archiveSha256:artifact.archiveSha256,
       manifestSha256:artifact.manifestSha256,bundleSha256:artifact.bundleSha256,runId:artifact.runId,runAttempt:artifact.runAttempt,artifactId:artifact.artifactId}),
     approvedMigrationSha256:a.approvedMigrationSha256});
-  return Object.freeze({receipt,kind:"placement",approval,catalogContractRevision:x.catalogContractRevision});
+  return Object.freeze({receipt,kind:"placement",approval,catalogContractRevision:x.catalogContractRevision,artifactSourceCommit:x.artifactSourceCommit});
 }
 export async function nativeRecoveryMetadataAudience(q:NativeRecoveryMetadataRequest):Promise<string>{
   const h=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(q)));

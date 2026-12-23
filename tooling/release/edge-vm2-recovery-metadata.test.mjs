@@ -20,14 +20,14 @@ async function fixture(){
  const approval={version:1,kind:"approved-recovery-placement",operationId:u,intentSha256:priorIntentSha256,hostQuiescentSha256:terminal.hostQuiescentSha256,
    terminalSha256,binding:targetBinding,issuerSpkiSha256:issuer,artifact,approvedMigrationSha256:h("8")};
  const r={version:1,kind:"recovery-placement-install-record",approval,candidateKey:"test-candidate",grantSha256:h("9"),claimSha256:h("a"),settledSha256:h("b"),installedRecordSha256:h("c"),observedAtMs:now-1000};
- const p={version:1,operationId:id(21),activeDeploymentId:id(22),activeVersionId:id(23),expectedMainSha:targetBinding.sourceCommit,catalogContractRevision:h("d"),terminalSha256,
+ const p={version:1,operationId:id(21),activeDeploymentId:id(22),activeVersionId:id(23),expectedMainSha:"f".repeat(40),catalogContractRevision:h("d"),terminalSha256,
    approvedMigrationSha256:approval.approvedMigrationSha256,issuerSpkiSha256:issuer,targetBinding};
  const consent={version:1,state:"approved",operationId:id(24),revision:1,decidedAtMs:notBeforeMs,observedAtMs:notBeforeMs,
    facts:{ownerUserId:binding.ownerUserId,registrationId:binding.registrationId,runtimeId:binding.runtimeId,slotRevision:binding.slotRevision,keyFingerprint:binding.keyFingerprint,
    enrollmentOperationId:id(25),credentialVersion:"synthetic",clientId:binding.mcpClientId,redirectUri:"https://example.com/cb",profileId:binding.profileId,scope:binding.browserProfile,policyRevision:5}};
  const old={version:2,scope:binding.browserProfile,revision:5,clientId:binding.mcpClientId,redirectUri:consent.facts.redirectUri,profileId:binding.profileId,
    sourceCommit:binding.sourceCommit,archiveSha256:binding.archiveSha256,catalogContractRevision:p.catalogContractRevision};
- const env={[NATIVE]:JSON.stringify(old),[BOOT]:JSON.stringify(boot),MCP_VM2_LAUNCH_SIGNER_TOKEN:"not-used",MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT:"historic"};
+ const env={GITHUB_SHA:p.expectedMainSha,[NATIVE]:JSON.stringify(old),[BOOT]:JSON.stringify(boot),MCP_VM2_LAUNCH_SIGNER_TOKEN:"not-used",MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT:"historic"};
  const w={activeDeploymentId:p.activeDeploymentId,activeVersionId:p.activeVersionId,catalogContractRevision:p.catalogContractRevision,priorIntent:prior,priorIntentSha256,
    terminal,consent,signedArtifact:artifact,approval,placementWitness:{version:1,kind:"recovery-placement-off",operationId:u,intentSha256:priorIntentSha256,
      hostQuiescentSha256:terminal.hostQuiescentSha256,terminalSha256,binding:targetBinding,issuerSpkiSha256:issuer,artifactAttestationSha256:artifact.bundleSha256,
@@ -47,7 +47,7 @@ test("reject absent or changed authenticated witness, changed launcher/identity 
  const x=await fixture();
  await assert.rejects(composeRecoveryPlacementMetadata(x.p,x.env,{shared}),/UNVERIFIED/);
  for(const mutate of [
-   y=>y.w.activeVersionId=id(99), y=>y.w.terminal.connectionGeneration=2,
+   y=>y.env.GITHUB_SHA="1".repeat(40),y=>y.w.activeVersionId=id(99), y=>y.w.terminal.connectionGeneration=2,
    y=>y.w.placementWitness.artifactAttestationSha256=h("f"),y=>y.w.approval.hostQuiescentSha256=h("f"),
    y=>y.w.placementWitness.approvedMigrationSha256=h("0"),y=>{y.p.targetBinding={...y.p.targetBinding,launcherSha256:h("f")};},
    y=>{y.p.targetBinding={...y.p.targetBinding,profileId:"other"};},y=>y.w.consent.state="revoked",
