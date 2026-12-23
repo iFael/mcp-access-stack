@@ -46,7 +46,18 @@ export function recoveryBindingDelta(before,after,mode,comparePreserve,automatio
     const a=map(before),b=map(after),sa=recoveryState(a),sb=recoveryState(b);
     if(!["observe","placement","terminal"].includes(mode)||typeof comparePreserve!=="function"||sa==="invalid"||sb==="invalid")return "unverified";
     delete a[REC];delete a[PLACEMENT];delete b[REC];delete b[PLACEMENT];
-    if(comparePreserve(a,b,"preserve",false,automation)!=="unchanged")return "different";
+    if(comparePreserve(a,b,"preserve",false,automation)!=="unchanged"){
+      // First protected recovery observation may also bootstrap the existing six
+      // automation bindings. The preserve comparator authenticates the exact
+      // absent source, exact configured target, and every remaining descriptor.
+      // Never repair a partial/mismatched policy or add it during later lanes.
+      if(mode!=="observe"||sa!=="dark"||sb!=="observe"||automation===null||
+        comparePreserve(a,a,"preserve",false,null)!=="unchanged"||
+        comparePreserve(b,b,"preserve",false,automation)!=="unchanged")return "different";
+      const withoutAutomation={...b};
+      for(const name of Object.keys(automation))delete withoutAutomation[name];
+      if(comparePreserve(a,withoutAutomation,"preserve",false,null)!=="unchanged")return "different";
+    }
     if(sa===sb&&(mode==="observe"&&["dark","observe"].includes(sa)||mode==="terminal"&&sa==="observe"||
       mode==="placement"&&["observe","placement"].includes(sa)))return "unchanged";
     return (mode==="observe"&&sa==="dark"&&sb==="observe"||mode==="placement"&&sa==="observe"&&sb==="placement")?"added":"different";
@@ -55,6 +66,8 @@ export function recoveryBindingDelta(before,after,mode,comparePreserve,automatio
 export function recoverySourceBindingState(value,mode,comparePreserve,automation=null){
   try{
     const a=map(value),state=recoveryState(a);
+    if(mode==="observe"&&state==="dark"&&automation!==null&&
+      comparePreserve(a,a,"preserve",false,null)==="unchanged")return "ready";
     return ((mode==="observe"&&state==="dark"||["placement","terminal"].includes(mode)&&state==="observe")&&
       recoveryBindingDelta(a,a,mode,comparePreserve,automation)==="unchanged")?"ready":"unverified";
   }catch{return "unverified";}

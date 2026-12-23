@@ -193,7 +193,22 @@ async function activeSnapshot(input) {
       (comparison.plannedRequestSignalOptIn?.activePrevious !== true ||
        comparison.plannedRequestSignalOptIn?.activeTarget !== false ||
        comparison.runtimeMetadataParity !== "matching")) deny("ACTIVE_RUNTIME_UNVERIFIED");
+  if(input.vm2Lane==="recovery-observe"){
+    if(!["absent","configured"].includes(comparison.vm2RecoveryAutomationBaseline))deny("VM2_BASELINE_UNVERIFIED");
+    return {...baseline,recoveryAutomationBaseline:comparison.vm2RecoveryAutomationBaseline};
+  }
   return baseline;
+}
+// Select the expected active publisher vars, never the target vars, from the
+// exact prior immutable version whose automation state was verified above.
+export function stagePublisherConfig(config,input,baseline,sourcePath=path.join(ROOT,WRANGLER_CONFIG)){
+  if(input.vm2Lane==="recovery-observe"){
+    if(!["absent","configured"].includes(baseline?.recoveryAutomationBaseline)||input.vm2Automation==null)deny("VM2_BASELINE_UNVERIFIED");
+    return guardedVm2LaunchConfig(config,sourcePath,"preserve",false,
+      baseline.recoveryAutomationBaseline==="absent"?null:input.vm2Automation);
+  }
+  return input.vm2Lane==="preserve"||isRecoveryLane(input.vm2Lane)
+    ?guardedVm2LaunchConfig(config,sourcePath,isRecoveryLane(input.vm2Lane)?"recovery-terminal":input.vm2Lane,false,input.vm2Automation):config;
 }
 // Stable, response-body-free diagnoses for a read-only Cloudflare lookup.
 export function classifyVersionLookupStatus(status) {
@@ -312,9 +327,7 @@ async function main() {
   const tag = operationTag(operationId);
   if (mode === "before") {
     const first = await activeSnapshot(input);
-    const publisherConfig = input.vm2Lane === "preserve"||isRecoveryLane(input.vm2Lane)
-      ? guardedVm2LaunchConfig(config, path.join(ROOT, WRANGLER_CONFIG),
-        isRecoveryLane(input.vm2Lane)?input.vm2Lane==="recovery-observe"?"preserve":"recovery-terminal":input.vm2Lane,false,input.vm2Automation) : config;
+    const publisherConfig = stagePublisherConfig(config,input,first);
     const report = await inspectPublisherReadOnly({
       accountId: input.accountId, token: input.token,
       deploymentId: input.expectedDeployment, versionId: input.expectedVersion,

@@ -302,6 +302,14 @@ function verifyPrimaryVersionUrlsOff(payload) {
   }
 }
 
+// Only a fully verified dark source is classified. Partial/mismatched automation is never repairable.
+export function recoveryObserveAutomationBaseline(bindings,automation){
+  if(automation===null||observeVm2LaunchSourceBindings(bindings,"recovery-observe",false,automation)!=="ready")return "unverified";
+  if(observeVm2LaunchSourceBindings(bindings,"preserve",false,null)==="ready")return "absent";
+  if(observeVm2LaunchSourceBindings(bindings,"preserve",false,automation)==="ready")return "configured";
+  return "unverified";
+}
+
 export async function compareWorkerVersions(input, fetchImpl = fetch) {
   const read = scriptReader(input, fetchImpl);
   const referenceVersionId = requireString(
@@ -351,6 +359,8 @@ export async function compareWorkerVersions(input, fetchImpl = fetch) {
     ...(input.vm2Lane === undefined ? {} : {
       vm2BindingDelta: observeVm2LaunchBindingDelta(active.bindings, reference.bindings, input.vm2Lane, input.vm2Rotation === true,input.vm2Automation??null),
       vm2SourceBindings: observeVm2LaunchSourceBindings(active.bindings, input.vm2Lane, input.vm2Rotation === true,input.vm2Automation??null),
+      ...(input.vm2Lane !== "recovery-observe" ? {} : { vm2RecoveryAutomationBaseline:
+        recoveryObserveAutomationBaseline(active.bindings,input.vm2Automation??null) }),
     }),
     referenceBindingInspection: reference.bindingInspection,
     secretValueParity: "unverified",

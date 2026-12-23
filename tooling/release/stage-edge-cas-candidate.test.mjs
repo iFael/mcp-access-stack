@@ -10,7 +10,7 @@ import YAML from "yaml";
 import {
   verifyLocalCandidate, requirePublisherPrerequisites, verifyNoTrafficChange, parseInput,
   writeStageSecretFile, verifyVersionSecretBinding,
-  resolvePins, classifyVersionLookupStatus, immutableVersion,
+  resolvePins, classifyVersionLookupStatus, immutableVersion, stagePublisherConfig,
 } from "./stage-edge-cas-candidate.mjs";
 
 test("classifies Cloudflare immutable-version lookup failures without exposing response bodies", () => {
@@ -829,4 +829,59 @@ test("recovery observation is read-only metadata, placement adds exact approval 
    const file=await writeStageSecretFile("",dir,{lane:"recovery-placement",env:{},readRecoveryMetadata:async()=>({secretValues:values})});
    assert.deepEqual(JSON.parse(await readFile(file,"utf8")),values);
  }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+import {recoveryObserveAutomationBaseline} from "./compare-cloudflare-worker-versions.mjs";
+test("initial recovery observation bootstraps exactly all six absent automation bindings",()=>{
+ const env={EDGE_VM2_ROLLOUT_LANE:"recovery-observe",MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED:"true",
+   MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT:"repo:iFael@185357494/mcp-access-stack@1379020190:environment:public-release",
+   MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID:"EN_fixture",MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS:"123"};
+ const auto=readVm2AutomationBindings(env),names=Object.keys(auto);
+ const base={name:"mcp-access-stack",main:"src/index.ts",workers_dev:true,vars:{base:"yes"},secrets:{required:["MCP_CONTRACT_PREPARE_TOKEN"]}};
+ const bindings=cfg=>{const b=Object.fromEntries(cfg.secrets.required.map(n=>[n,{type:"secret_text"}]));
+   for(const [n,text] of Object.entries(cfg.vars))b[n]={type:"plain_text",text};
+   b.MCP_VM2_LAUNCH_SIGNER={type:"service",service:"mcp-vm2-launch-signer"};b.MCP_SESSION={type:"durable_object_namespace",class_name:"McpSession",namespace_id:"a".repeat(32)};return b;};
+ const old=bindings(guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","preserve",false,null));
+ const obs=bindings(guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","recovery-observe",false,auto));
+ const place=bindings(guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","recovery-placement",false,auto));
+ const flag="MCP_VM2_NATIVE_RECOVERY_ENABLED";
+ const configured=bindings(guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","preserve",false,auto));
+ assert.equal(recoveryObserveAutomationBaseline(old,auto),"absent");
+ assert.equal(recoveryObserveAutomationBaseline(configured,auto),"configured");
+ assert.equal(recoveryObserveAutomationBaseline(obs,auto),"unverified");
+ assert.equal(recoveryObserveAutomationBaseline(old,null),"unverified");
+ const input={vm2Lane:"recovery-observe",vm2Automation:auto};
+ assert.deepEqual(stagePublisherConfig(base,input,{recoveryAutomationBaseline:"absent"},"/tmp/wrangler.jsonc"),guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","preserve",false,null));
+ assert.deepEqual(stagePublisherConfig(base,input,{recoveryAutomationBaseline:"configured"},"/tmp/wrangler.jsonc"),guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","preserve",false,auto));
+ assert.throws(()=>stagePublisherConfig(base,input,{},"/tmp/wrangler.jsonc"),/VM2_BASELINE_UNVERIFIED/);
+ assert.equal(names.length,6);
+ assert.equal(observeVm2LaunchSourceBindings(old,"recovery-observe",false,auto),"ready");
+ assert.equal(observeVm2LaunchBindingDelta(old,obs,"recovery-observe",false,auto),"added");
+ assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-terminal",false,auto),"ready");
+ assert.equal(observeVm2LaunchBindingDelta(obs,place,"recovery-placement",false,auto),"added");
+ assert.equal(observeVm2LaunchSourceBindings(old,"recovery-observe",false,null),"unverified");
+ assert.equal(observeVm2LaunchSourceBindings(old,"recovery-terminal",false,auto),"unverified");
+ assert.equal(observeVm2LaunchSourceBindings(old,"recovery-placement",false,auto),"unverified");
+ assert.notEqual(observeVm2LaunchBindingDelta(old,place,"recovery-observe",false,auto),"added");
+ assert.notEqual(observeVm2LaunchBindingDelta(old,place,"recovery-placement",false,auto),"added");
+ const allPresent=Object.fromEntries(names.map(n=>[n,obs[n]]));
+ for(const n of names){
+   const partial={...old,[n]:obs[n]};
+   const wrong={...old,...allPresent,[n]:{type:"plain_text",text:"wrong"}};
+   assert.equal(recoveryObserveAutomationBaseline(partial,auto),"unverified");
+   assert.equal(recoveryObserveAutomationBaseline(wrong,auto),"unverified");
+   assert.notEqual(observeVm2LaunchSourceBindings(partial,"recovery-observe",false,auto),"ready");
+   assert.notEqual(observeVm2LaunchSourceBindings(wrong,"recovery-observe",false,auto),"ready");
+   assert.notEqual(observeVm2LaunchBindingDelta(partial,obs,"recovery-observe",false,auto),"added");
+   assert.notEqual(observeVm2LaunchBindingDelta(wrong,obs,"recovery-observe",false,auto),"added");
+   const missing={...obs};delete missing[n];
+   assert.notEqual(observeVm2LaunchBindingDelta(old,missing,"recovery-observe",false,auto),"added");
+   assert.notEqual(observeVm2LaunchBindingDelta(old,{...obs,[n]:{type:"plain_text",text:"wrong"}},"recovery-observe",false,auto),"added");
+ }
+ const missingFlag={...obs};delete missingFlag[flag];
+ for(const bad of [missingFlag,{...obs,[flag]:{type:"plain_text",text:"false"}},{...obs,extra:{type:"secret_text"}},
+   {...obs,MCP_SESSION:{...obs.MCP_SESSION,namespace_id:"b".repeat(32)}},{...obs,MCP_VM2_LAUNCH_SIGNER:{type:"service",service:"wrong"}}])
+   assert.notEqual(observeVm2LaunchBindingDelta(old,bad,"recovery-observe",false,auto),"added");
+ assert.notEqual(observeVm2LaunchBindingDelta(old,obs,"preserve",false,auto),"unchanged");
+ assert.notEqual(observeVm2LaunchBindingDelta(old,obs,"recovery-observe",true,auto),"added");
 });
