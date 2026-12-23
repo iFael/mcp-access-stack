@@ -39,7 +39,8 @@ export function vm2PrivateReply(value: unknown = null, status = 404): Response {
 export function makeVm2LaunchRequest(
   url: typeof signerUrl | typeof authorityUrl, token: string, body: Vm2LaunchSignRequest, signal: AbortSignal,
 ): Request {
-  return new Request(url, {method: "POST", redirect: "error", signal, headers: {
+  // Refuse all non-200 replies in the caller without following redirects, including on older Workers.
+  return new Request(url, {method: "POST", redirect: "manual", signal, headers: {
     "content-type": "application/json", authorization: "Bearer " + token,
   }, body: JSON.stringify(body)});
 }

@@ -5,6 +5,7 @@ import {
   launchVm2AndOpenOnce, matchesVm2HostOff, signVm2LaunchThroughBinding, type Vm2LaunchOrchestration,
 } from "../src/control-plane/browser-only-launch-orchestration.js";
 import { vm2LaunchDiagnostic, type Vm2LaunchDiagnosticStage } from "../src/control-plane/vm2-launch-diagnostics.js";
+import { authorityUrl, makeVm2LaunchRequest, signerUrl } from "../src/control-plane/vm2-launch-authority-protocol.js";
 
 const intent = (): Vm2LaunchIntent => {
   const now = Date.now();
@@ -114,4 +115,27 @@ test("VM2 native first-boot diagnostics never expose payloads or affect a signer
   } finally {
     spy.mockRestore();
   }
+});
+
+test("VM2 initial launch uses manual redirects on both private hops and refuses a redirected signer response", async () => {
+  const prepared = { kind: "reserved" as const, intent: intent(), intentSha256: "b".repeat(64) };
+  const signal = new AbortController().signal;
+  const token = "x".repeat(43);
+  const requests: Array<{url: string; redirect: RequestRedirect | undefined}> = [];
+  const result = await signVm2LaunchThroughBinding({
+    async fetch(url, init) {
+      requests.push({url, redirect: init.redirect});
+      return new Response(JSON.stringify({signature: "c".repeat(128)}), {
+        status: 307, headers: {location: "https://vm2-launch-signing.internal/never-follow"},
+      });
+    },
+  }, token, prepared, signal);
+  assert.equal(result, null);
+  assert.deepEqual(requests, [{url: signerUrl, redirect: "manual"}]);
+
+  const authorityRequest = makeVm2LaunchRequest(authorityUrl, token,
+    {intent: prepared.intent, intentSha256: prepared.intentSha256}, signal);
+  assert.equal(authorityRequest.url, authorityUrl);
+  assert.equal(authorityRequest.method, "POST");
+  assert.equal(authorityRequest.redirect, "manual");
 });
