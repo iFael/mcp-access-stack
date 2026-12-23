@@ -45,7 +45,7 @@ export function readVm2AutomationBindings(env,lane=vm2RolloutLane(env),rotation=
     if(present||rotation)deny("AUTOMATION_POLICY_INVALID");
     return null;
   }
-  if(enabled!=="true"||(lane!=="launch"&&!rotation))deny("AUTOMATION_POLICY_INVALID");
+  if(enabled!=="true"||(lane!=="launch"&&lane!=="preserve"&&!rotation))deny("AUTOMATION_POLICY_INVALID");
   const v=Object.fromEntries([...AUTO_FLAGS.map(k=>[k,"true"]),...AUTO_PINS.map(k=>[k,env[k]])]);
   if(!validAutomation(v))deny("AUTOMATION_POLICY_INVALID");
   return Object.freeze(v);
@@ -67,7 +67,7 @@ const deny = code => { throw new Error("EDGE_VM2_LAUNCH_" + code); };
 export function vm2RolloutLane(env = process.env) {
   const lane = env[VM2_ROLLOUT_LANE];
   if (lane === undefined || lane === "" || lane === "none") return "none";
-  if (lane === "native" || lane === "launch") return lane;
+  if (lane === "native" || lane === "launch" || lane === "preserve") return lane;
   deny("LANE_INVALID");
 }
 export function vm2NativeRotation(env = process.env) {
@@ -76,24 +76,24 @@ export function vm2NativeRotation(env = process.env) {
   if (value === "true" && vm2RolloutLane(env) === "native") return true;
   deny("ROTATION_LANE_INVALID");
 }
-const laneSecrets = (lane, rotation) => rotation ? [...NATIVE_SECRETS, ...VM2_LAUNCH_STAGE_SECRETS] :
+const laneSecrets = (lane, rotation) => rotation || lane === "preserve" ? [...NATIVE_SECRETS, ...VM2_LAUNCH_STAGE_SECRETS] :
   lane === "native" ? NATIVE_SECRETS : VM2_LAUNCH_STAGE_SECRETS;
-const laneFlags = (lane, rotation) => rotation ? [...NATIVE_FLAGS, ENABLE_NAME] :
+const laneFlags = (lane, rotation) => rotation || lane === "preserve" ? [...NATIVE_FLAGS, ENABLE_NAME] :
   lane === "native" ? NATIVE_FLAGS : [ENABLE_NAME];
 
 export function guardedVm2LaunchConfig(config, sourcePath, lane, rotation = false, automation = null) {
-  if (rotation && lane !== "native" || !["native", "launch"].includes(lane) || !record(config) ||
+  if (rotation && lane !== "native" || !["native", "launch", "preserve"].includes(lane) || !record(config) ||
       !path.isAbsolute(sourcePath) || config.main !== "src/index.ts" ||
       config.services !== undefined || config.env !== undefined || config.alias !== undefined ||
       config.route !== undefined || config.routes !== undefined ||
       !record(config.vars) || JSON.stringify(config.secrets?.required) !== '["MCP_CONTRACT_PREPARE_TOKEN"]' ||
       [...ADDITIONS, ...NATIVE,...AUTO_NAMES].some(name => Object.hasOwn(config.vars, name)) ||
-      automation!==null&&(!validAutomation(automation)||(lane!=="launch"&&!rotation))) deny("BASE_CONFIG_DRIFT");
+      automation!==null&&(!validAutomation(automation)||(lane!=="launch"&&lane!=="preserve"&&!rotation))) deny("BASE_CONFIG_DRIFT");
   const { $schema: _ignoredSchema, ...base } = config;
   return { ...base,
     vars: { ...config.vars, ...Object.fromEntries(laneFlags(lane, rotation).map(name => [name, "true"])), ...(automation??{}) },
     secrets: { ...config.secrets, required: [...config.secrets.required, ...laneSecrets(lane, rotation)] },
-    ...(lane === "launch" || rotation ? { services: [{ binding: SIGNER_NAME, service: SIGNER_SERVICE }] } : {}) };
+    ...(lane === "launch" || lane === "preserve" || rotation ? { services: [{ binding: SIGNER_NAME, service: SIGNER_SERVICE }] } : {}) };
 }
 
 function canonicalJson(raw, limit) {
@@ -413,14 +413,22 @@ function prerequisites(bindings, lane) { return lane === "native" ? !hasAnyLaunc
  * never expose provider binding contents. Existing metadata (including A) is
  * normalized only for map/array descriptors and otherwise exact to compare. */
 export function observeVm2LaunchBindingDelta(activeValue, targetValue, lane, rotation = false, automation = null) {
-  if (rotation && lane !== "native" || !["native", "launch"].includes(lane)) return "unverified";
+  if (rotation && lane !== "native" || !["native", "launch", "preserve"].includes(lane)) return "unverified";
   const active = byName(activeValue), target = byName(targetValue);
-  if (!active || !target || automation!==null&&(!validAutomation(automation)||(lane!=="launch"&&!rotation))) return "unverified";
-  if (rotation) {
-    // Rotation is allowed only with both lanes already complete; every
+  if (!active || !target || automation!==null&&(!validAutomation(automation)||(lane!=="launch"&&lane!=="preserve"&&!rotation))) return "unverified";
+  if (rotation || lane === "preserve") {
+    // Rotation/preservation is allowed only with both lanes already complete; every
     // descriptor (including non-VM2 bindings) must be unchanged. This is
     // metadata only: verified OIDC receipt and exact atomic upload prove the
     // authorized inputs, never provider metadata alone.
+    if (lane === "preserve" && [active, target].some(bindings => {
+      const namespace = bindings.get("MCP_SESSION");
+      return !same(bindings.get("MCP_CONTRACT_PREPARE_TOKEN"), { type: "secret_text" }) ||
+        namespace?.type !== "durable_object_namespace" || namespace.class_name !== "McpSession" ||
+        typeof namespace.namespace_id !== "string" ||
+        !/^(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/u.test(namespace.namespace_id) ||
+        (namespace.script_name !== undefined && namespace.script_name !== "mcp-access-stack");
+    })) return "unverified";
     if (!nativePrerequisites(active) || !complete(active) ||
         !nativePrerequisites(target) || !complete(target) ||
         !automationComplete(active,automation) || !automationComplete(target,automation) ||
@@ -443,9 +451,9 @@ export function observeVm2LaunchBindingDelta(activeValue, targetValue, lane, rot
   return absent ? "added" : "unchanged";
 }
 export function observeVm2LaunchSourceBindings(activeValue, lane, rotation = false, automation = null) {
-  if (rotation && lane !== "native" || !["native", "launch"].includes(lane)) return "unverified";
+  if (rotation && lane !== "native" || !["native", "launch", "preserve"].includes(lane)) return "unverified";
   const active = byName(activeValue);
-  if (rotation) return observeVm2LaunchBindingDelta(activeValue, activeValue, lane, true,automation) === "unchanged" ? "ready" : "unverified";
+  if (rotation || lane === "preserve") return observeVm2LaunchBindingDelta(activeValue, activeValue, lane, rotation,automation) === "unchanged" ? "ready" : "unverified";
   const names = lane === "native" ? NATIVE : ADDITIONS;
   return active && prerequisites(active, lane) && automationComplete(active,null) &&
     (automation===null||lane==="launch"&&validAutomation(automation)) && ![...names].some(name => active.has(name)) ? "ready" : "unverified";

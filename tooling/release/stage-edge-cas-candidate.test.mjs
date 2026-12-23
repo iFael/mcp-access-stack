@@ -314,7 +314,7 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
     "expected_contract_revision"]) {
     assert.equal(yaml.on.workflow_dispatch.inputs[name].required, false, name);
   }
-  assert.deepEqual(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch"]);
+  assert.deepEqual(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch", "preserve"]);
   assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
   assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.required, false);
   const acquisitionInput=yaml.on.workflow_dispatch.inputs.vm2_acquire_only;
@@ -365,7 +365,14 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
     assert.equal(step.env.EDGE_CAS_STAGE_OPERATION_ID, "${{ inputs.operation_id }}");
   }
   assert.match(steps[upload].run, /--secrets-file ["']?\$RUNNER_TEMP\/edge-cas-candidate-secrets\.json/u);
-  assert.match(steps[upload].run, /stage-edge-cas-candidate\.mjs secret-file/u);
+  assert.match(steps[upload].run, /if \[\[ "\$EDGE_VM2_ROLLOUT_LANE" != preserve \]\]; then\n\s+trap .*?\n\s+#.*?\n\s+node tooling\/release\/stage-edge-cas-candidate\.mjs secret-file\n\s+secret_args=\(--secrets-file .*?\)\n[ \t]*fi/u);
+  assert.ok(steps[upload].run.includes('"${secret_args[@]}"'));
+  assert.match(guard.run,/preserve\)\n\s+\[\[ "\$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ \$uuid && "\$EXPECTED_ACTIVE_VERSION_ID" =~ \$uuid \]\]\n\s+\[\[ "\$EXPECTED_CONTRACT_REVISION" =~ \^\[a-f0-9\]\{64\}\$ \]\]/u);
+  for (const [name, expression] of Object.entries(steps[upload].env)) {
+    if (/^MCP_(?:CONTRACT_PREPARE_TOKEN|BROWSER_ONLY_|VM2_(?:HOST_LAUNCH_POLICY|LAUNCH_))/.test(name)) {
+      assert.doesNotMatch(expression, /'preserve'/u);
+    }
+  }
   assert.match(steps[upload].run, /trap .*rm -f.*edge-cas-candidate-secrets\.json/u);
   assert.equal(steps[upload].env.MCP_CONTRACT_PREPARE_TOKEN, "${{ (inputs.vm2_rollout_lane == '' || inputs.vm2_rollout_lane == 'none') && secrets.MCP_CONTRACT_PREPARE_TOKEN || '' }}");
   assert.ok(steps.every((step, index) =>
@@ -746,4 +753,42 @@ test("one-time protected launch adds exact automation policy; rotation only pres
   const wrong={...next,MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS:{type:"plain_text",text:"999"}};
   assert.notEqual(observeVm2LaunchBindingDelta(prior,wrong,"launch",false,policy),"added");
   assert.notEqual(observeVm2LaunchBindingDelta(next,wrong,"native",true,policy),"unchanged");
+});
+
+test("preserve keeps full deployed binding set and can never write a secret file", async () => {
+  const cfg = guardedVm2LaunchConfig({main:"src/index.ts", vars:{base:"yes"},
+    secrets:{required:["MCP_CONTRACT_PREPARE_TOKEN"]}}, "/tmp/wrangler.jsonc", "preserve");
+  assert.equal(cfg.secrets.required.length, 11);
+  assert.equal(cfg.services[0].service, "mcp-vm2-launch-signer");
+  const b = Object.fromEntries(cfg.secrets.required.map(name => [name,{type:"secret_text"}]));
+  for (const [name,text] of Object.entries(cfg.vars)) b[name] = {type:"plain_text",text};
+  b.MCP_VM2_LAUNCH_SIGNER = {type:"service",service:"mcp-vm2-launch-signer"};
+  b.MCP_SESSION = {type:"durable_object_namespace",class_name:"McpSession",namespace_id:"a".repeat(32)};
+  assert.equal(observeVm2LaunchSourceBindings(b,"preserve"),"ready");
+  assert.equal(observeVm2LaunchBindingDelta(b,b,"preserve"),"unchanged");
+  const missing = {...b};
+  delete missing.MCP_VM2_HOST_LAUNCH_POLICY;
+  assert.notEqual(observeVm2LaunchSourceBindings(missing,"preserve"),"ready");
+  for (const bad of [
+    missing,
+    {...b,MCP_SESSION:{...b.MCP_SESSION,namespace_id:"b".repeat(32)}},
+    {...b,MCP_SESSION:{type:"durable_object_namespace",class_name:"McpSession"}},
+    {...b,MCP_VM2_LAUNCH_SIGNER:{type:"service",service:"wrong"}},
+    {...b,extra:{type:"secret_text"}},
+    {...b,base:{type:"plain_text",text:"changed"}},
+  ]) assert.notEqual(observeVm2LaunchBindingDelta(b,bad,"preserve"),"unchanged");
+  const noNamespace = {...b}; delete noNamespace.MCP_SESSION;
+  const noContract = {...b}; delete noContract.MCP_CONTRACT_PREPARE_TOKEN;
+  for (const unproved of [noNamespace,noContract]) {
+    assert.notEqual(observeVm2LaunchSourceBindings(unproved,"preserve"),"ready");
+    assert.notEqual(observeVm2LaunchBindingDelta(unproved,unproved,"preserve"),"unchanged");
+  }
+  assert.throws(() => vm2NativeRotation({EDGE_VM2_ROLLOUT_LANE:"preserve",EDGE_VM2_NATIVE_ROTATION:"true"}));
+  const dir = await mkdtemp(path.join(tmpdir(),"edge-preserve-"));
+  try {
+    await assert.rejects(writeStageSecretFile("x".repeat(64),dir,{lane:"preserve",env:{}}),/EDGE_CAS_STAGE_SECRET_INVALID/u);
+    await assert.rejects(stat(path.join(dir,"edge-cas-candidate-secrets.json")),{code:"ENOENT"});
+  } finally {
+    await rm(dir,{recursive:true,force:true});
+  }
 });

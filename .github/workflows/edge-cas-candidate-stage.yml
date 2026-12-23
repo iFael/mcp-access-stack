@@ -25,7 +25,7 @@ on:
         default: ""
         type: string
       vm2_rollout_lane:
-        description: "Owner-approved one-time VM2 metadata only; none is the standard/dark rollout"
+        description: "Owner-approved VM2 metadata or code-only preservation; none is standard/dark rollout"
         required: false
         default: none
         type: choice
@@ -33,6 +33,7 @@ on:
           - none
           - native
           - launch
+          - preserve
       vm2_native_rotation:
         description: Atomic rotation of existing V2 native + launch policy after authenticated OFF/owner witness
         required: false
@@ -89,6 +90,10 @@ jobs:
           case "$EDGE_VM2_ROLLOUT_LANE" in
             none|"") ;;
             native|launch) [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid && "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]] ;;
+            preserve)
+              [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid && "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]]
+              [[ "$EXPECTED_CONTRACT_REVISION" =~ ^[a-f0-9]{64}$ ]]
+              ;;
             *) exit 1 ;;
           esac
           [[ "$EDGE_VM2_NATIVE_ROTATION" == false || ( "$EDGE_VM2_NATIVE_ROTATION" == true && "$EDGE_VM2_ROLLOUT_LANE" == native ) ]]
@@ -117,10 +122,10 @@ jobs:
       EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
       EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
       EDGE_VM2_ACQUIRE_ONLY: ${{ inputs.vm2_acquire_only }}
-      MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
-      MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
-      MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
-      MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS || '' }}
+      MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
+      MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
+      MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS || '' }}
     permissions:
       contents: read
       actions: read
@@ -187,7 +192,7 @@ jobs:
           node --input-type=module -e 'import {verifyVm2AutomationJob} from "./tooling/release/vm2-native-rotation-witness.mjs"; await verifyVm2AutomationJob(process.env,"stage")'
           node tooling/release/stage-edge-cas-candidate.mjs preflight
           config="services/mcp-edge-gateway/wrangler.jsonc"
-          if [[ "$EDGE_VM2_ROLLOUT_LANE" == "native" || "$EDGE_VM2_ROLLOUT_LANE" == "launch" ]]; then
+          if [[ "$EDGE_VM2_ROLLOUT_LANE" == native || "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve ]]; then
             config="services/mcp-edge-gateway/edge-vm2-launch-guarded.json"
           fi
           npx wrangler deploy --cwd . --config "$config" --dry-run \
@@ -284,20 +289,24 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          trap 'rm -f "$RUNNER_TEMP/edge-cas-candidate-secrets.json"' EXIT
-          # The secret exists only in this protected step, not in checkout or artifacts.
-          node tooling/release/stage-edge-cas-candidate.mjs secret-file
+          secret_args=()
+          if [[ "$EDGE_VM2_ROLLOUT_LANE" != preserve ]]; then
+            trap 'rm -f "$RUNNER_TEMP/edge-cas-candidate-secrets.json"' EXIT
+            # The secret exists only in this protected step, not in checkout or artifacts.
+            node tooling/release/stage-edge-cas-candidate.mjs secret-file
+            secret_args=(--secrets-file "$RUNNER_TEMP/edge-cas-candidate-secrets.json")
+          fi
           unset MCP_CONTRACT_PREPARE_TOKEN MCP_BROWSER_ONLY_AUX_SLOT MCP_BROWSER_ONLY_PROTECTED_INGRESS \
             MCP_BROWSER_ONLY_INITIAL_ENROLLMENT_EXPIRES_AT MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY \
             MCP_BROWSER_ONLY_WATCH_PROFILE_ID MCP_BROWSER_ONLY_ENROLLMENT_PUBLIC_SPKI MCP_VM2_HOST_LAUNCH_POLICY \
             MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256 MCP_VM2_LAUNCH_SIGNER_TOKEN MCP_VM2_LAUNCH_AUTHORITY_TOKEN GH_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
           config="services/mcp-edge-gateway/wrangler.jsonc"
-          if [[ "$EDGE_VM2_ROLLOUT_LANE" == "native" || "$EDGE_VM2_ROLLOUT_LANE" == "launch" ]]; then
+          if [[ "$EDGE_VM2_ROLLOUT_LANE" == native || "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve ]]; then
             config="services/mcp-edge-gateway/edge-vm2-launch-guarded.json"
           fi
           if ! npx wrangler versions upload --strict --keep-vars \
             --tag "mcp-edge-stage-$EDGE_CAS_STAGE_OPERATION_ID" \
-            --secrets-file "$RUNNER_TEMP/edge-cas-candidate-secrets.json" \
+            "${secret_args[@]}" \
             --config "$config" \
             > "$RUNNER_TEMP/edge-cas-candidate-upload.log" 2>&1; then
             node tooling/release/stage-edge-cas-candidate.mjs diagnose || true

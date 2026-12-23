@@ -1,3 +1,4 @@
+import { vm2LaunchDiagnostic, type Vm2LaunchDiagnosticStage } from "./vm2-launch-diagnostics.js";
 import { readVm2LaunchBootAuthority, type Vm2LaunchBootAuthority, type Vm2LaunchBootIntent } from
   "@vs-code-gpt/shared/browser-only-launch-contract";
 import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
@@ -215,20 +216,36 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
               return { facts, proof, selector, recordOff: cursor.state.phase === "peer-ready" };
             });
             let prior = await readInitial();
-            if (!prior || !ownsAttempt(a)) return { kind: "denied" };
+            if (!prior || !ownsAttempt(a)) {
+              vm2LaunchDiagnostic("boot-owner-or-proof-denied");
+              return { kind: "denied" };
+            }
             if (Date.now() < prior.proof.challengeExpiresAtMs) {
               if (prior.proof.challengeExpiresAtMs >= prior.facts.expiresAtMs ||
-                  !await cooldown(prior.proof.challengeExpiresAtMs, signal)) return { kind: "denied" };
+                  !await cooldown(prior.proof.challengeExpiresAtMs, signal)) {
+                if (prior.selector === null) vm2LaunchDiagnostic("boot-cooldown-denied");
+                return { kind: "denied" };
+              }
               const reread = await readInitial();
               if (!reread || !same(prior.proof, reread.proof) || !same(prior.selector, reread.selector) ||
                   !same(prior.facts.boot, reread.facts.boot)) return { kind: "denied" };
               prior = reread;
             }
             const snapshot = prior;
+            const trace = (stage: Vm2LaunchDiagnosticStage) => {
+              if (snapshot.selector === null) vm2LaunchDiagnostic(stage);
+            };
             const off = await relay.inspectOff(snapshot.selector, signal, 2);
             const offCurrent = () => matchesVm2HostOff(snapshot.facts.boot.binding,
               snapshot.facts.boot.policyRevision, snapshot.selector, off);
-            if (!ownsAttempt(a) || !offCurrent()) return { kind: "denied" };
+            if (!ownsAttempt(a)) {
+              trace("boot-post-off-authority-ended");
+              return { kind: "denied" };
+            }
+            if (!offCurrent()) {
+              trace("boot-host-proof-mismatch");
+              return { kind: "denied" };
+            }
             const verifyPrevious = async (tx: Pick<AccountStorage, "get">) => {
               const policy = policyNow();
               const proof = policy && await readBrowserOnlyLaunchProofCursor(tx, policy);
@@ -255,7 +272,10 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
                 return { kind: "denied" };
             }
             const now = Date.now(), deadline = Math.min(snapshot.facts.expiresAtMs, now + 60_000);
-            if (!ownsAttempt(a) || now >= deadline) return { kind: "denied" };
+            if (!ownsAttempt(a) || now >= deadline) {
+              trace("boot-reservation-window-ended");
+              return { kind: "denied" };
+            }
             const intent: Vm2LaunchBootIntent = {
               version: 2, operationId: a.id, kind: snapshot.proof.connectionGeneration === 0 ? "start" : "relaunch",
               policyRevision: snapshot.facts.boot.policyRevision, binding: snapshot.facts.boot.binding,
@@ -273,7 +293,10 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
           dispatchOnce: async (prepared, bounded) => {
             const signature = await signVm2LaunchThroughBinding(env.MCP_VM2_LAUNCH_SIGNER,
               env.MCP_VM2_LAUNCH_SIGNER_TOKEN, prepared, bounded);
-            if (!signature || !ownsAttempt(a, bounded) || a.submitted) return null;
+            if (!signature || !ownsAttempt(a, bounded) || a.submitted) {
+              if (prepared.intent.kind === "start") vm2LaunchDiagnostic("boot-submit-denied");
+              return null;
+            }
             a.submitted = true;
             return relay.submitLaunch({ intent: prepared.intent, signature }, bounded);
           },

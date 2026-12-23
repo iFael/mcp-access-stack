@@ -1,3 +1,4 @@
+import { vm2LaunchDiagnostic, type Vm2LaunchDiagnosticStage } from "./vm2-launch-diagnostics.js";
 import type { Vm2AnyLaunchIntent, Vm2LaunchBinding, Vm2LaunchBootBinding, Vm2LaunchIntent } from
   "../../../../packages/mcp-core/src/browser-only-launch-contract.js";
 
@@ -99,8 +100,16 @@ export async function signVm2LaunchThroughBinding(binding: {
   fetch(input: string, init: RequestInit): Promise<Response>;
 } | undefined,
   token: string | undefined, prepared: Vm2ReservedLaunch<Vm2AnyLaunchIntent>, signal: AbortSignal): Promise<string | null> {
+  const trace = (stage: Vm2LaunchDiagnosticStage) => {
+    if (prepared.intent.version === 2 && prepared.intent.kind === "start") vm2LaunchDiagnostic(stage);
+  };
+  trace("sign-attempt");
   if (!binding || typeof token !== "string" || token.length < 43 || token.length > 128 ||
-      !/^[A-Za-z0-9_-]+$/u.test(token) || signal.aborted) return null;
+      !/^[A-Za-z0-9_-]+$/u.test(token) || signal.aborted) {
+    trace(signal.aborted ? "sign-aborted" : "sign-config-denied");
+    return null;
+  }
+  let reading = false;
   try {
     const result = await binding.fetch("https://vm2-launch-signing.internal/v1/sign", {
       method: "POST", redirect: "error", signal,
@@ -108,28 +117,41 @@ export async function signVm2LaunchThroughBinding(binding: {
       body: JSON.stringify({ intent: prepared.intent, intentSha256: prepared.intentSha256 }),
     });
     if (result.status !== 200 || !result.body || signal.aborted) {
+      trace(signal.aborted ? "sign-aborted" : result.status !== 200 ? "sign-http-rejected" : "sign-response-rejected");
       await result.body?.cancel().catch(() => undefined);
       return null;
     }
+    reading = true;
     const reader = result.body.getReader(), bytes = new Uint8Array(512);
     let n = 0;
     try {
       for (;;) {
         const x = await reader.read();
         if (x.done) break;
-        if (x.value.byteLength > bytes.length - n || signal.aborted) return null;
+        if (x.value.byteLength > bytes.length - n || signal.aborted) {
+          trace(signal.aborted ? "sign-aborted" : "sign-response-rejected");
+          return null;
+        }
         bytes.set(x.value, n);
         n += x.value.byteLength;
       }
       const payload: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, n)));
       if (signal.aborted || !payload || typeof payload !== "object" || Array.isArray(payload) ||
-          Object.keys(payload).length !== 1 || !Object.hasOwn(payload, "signature")) return null;
+          Object.keys(payload).length !== 1 || !Object.hasOwn(payload, "signature")) {
+        trace(signal.aborted ? "sign-aborted" : "sign-response-rejected");
+        return null;
+      }
       const { signature } = payload as { signature?: unknown };
-      return typeof signature === "string" && signature.length === 128 && /^[a-f0-9]{128}$/u.test(signature)
+      const accepted = typeof signature === "string" && signature.length === 128 && /^[a-f0-9]{128}$/u.test(signature)
         ? signature : null;
+      trace(accepted ? "sign-accepted" : "sign-response-rejected");
+      return accepted;
     } finally {
       bytes.fill(0);
       await reader.cancel().catch(() => undefined);
     }
-  } catch { return null; }
+  } catch {
+    trace(signal.aborted ? "sign-aborted" : reading ? "sign-response-rejected" : "sign-transport-exception");
+    return null;
+  }
 }

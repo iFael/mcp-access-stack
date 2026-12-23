@@ -269,6 +269,7 @@ async function main() {
   const vm2 = input.vm2Lane !== "none";
   const addition = vm2 ? undefined : CATALOG.plannedPlainVarAddition;
   if (mode === "secret-file") {
+    if (input.vm2Lane === "preserve") deny("PRESERVE_SECRET_FILE_FORBIDDEN");
     let verified;
     await writeStageSecretFile(process.env.MCP_CONTRACT_PREPARE_TOKEN, input.temp, { lane: input.vm2Lane,
       rotation: input.vm2Rotation, readRotationWitness: async locator => {
@@ -297,10 +298,12 @@ async function main() {
   const tag = operationTag(operationId);
   if (mode === "before") {
     const first = await activeSnapshot(input);
+    const publisherConfig = input.vm2Lane === "preserve"
+      ? guardedVm2LaunchConfig(config, path.join(ROOT, WRANGLER_CONFIG), input.vm2Lane, false, input.vm2Automation) : config;
     const report = await inspectPublisherReadOnly({
       accountId: input.accountId, token: input.token,
       deploymentId: input.expectedDeployment, versionId: input.expectedVersion,
-      vars: config.vars, requiredSecrets: config.secrets.required,
+      vars: publisherConfig.vars, requiredSecrets: publisherConfig.secrets.required,
       ...(addition === undefined ? {} : { plannedPlainVarAddition: addition.name }),
     });
     // Only sanitized verification states; never print bindings or credentials.
@@ -341,8 +344,9 @@ async function main() {
     const comparison = await compareWorkerVersions({ accountId: input.accountId, token: input.token,
       referenceVersionId: uploaded, vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation,vm2Automation:input.vm2Automation });
     verifyNoTrafficChange(baseline, { deploymentId: comparison.activeDeploymentId, activeVersionId: comparison.activeVersionId });
-    if (comparison.vm2BindingDelta !== (input.vm2Rotation ? "unchanged" : "added") || comparison.runtimeMetadataParity !== "matching" ||
-        (input.vm2Rotation ? typeof comparison.scriptEtagEqual !== "boolean" ||
+    if (comparison.vm2BindingDelta !== (input.vm2Rotation || input.vm2Lane === "preserve" ? "unchanged" : "added") || comparison.runtimeMetadataParity !== "matching" ||
+        (input.vm2Lane === "preserve" ? comparison.scriptEtagEqual !== false || comparison.status !== "different_script" :
+          input.vm2Rotation ? typeof comparison.scriptEtagEqual !== "boolean" ||
           comparison.status !== (comparison.scriptEtagEqual ? "matching_script" : "different_script") :
           comparison.scriptEtagEqual !== true || comparison.status !== "matching_script"))
       deny("VM2_ADDITIVE_CONFIG_UNVERIFIED");

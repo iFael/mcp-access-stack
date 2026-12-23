@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import type { Vm2LaunchBinding, Vm2LaunchIntent } from "@vs-code-gpt/shared/browser-only-launch-contract";
+import type { Vm2LaunchBinding, Vm2LaunchBootBinding, Vm2LaunchIntent } from "@vs-code-gpt/shared/browser-only-launch-contract";
 import {
   launchVm2AndOpenOnce, matchesVm2HostOff, signVm2LaunchThroughBinding, type Vm2LaunchOrchestration,
 } from "../src/control-plane/browser-only-launch-orchestration.js";
+import { vm2LaunchDiagnostic, type Vm2LaunchDiagnosticStage } from "../src/control-plane/vm2-launch-diagnostics.js";
 
 const intent = (): Vm2LaunchIntent => {
   const now = Date.now();
@@ -79,5 +80,37 @@ test("VM2 no-submit proof can restore durable OFF; a failed CAS keeps reconcilia
     }), null);
     assert.deepEqual(events, ["reserved", "signature-unavailable", "prove-never-submitted",
       ...(proved ? [] : ["unconfirmed"])]);
+  }
+});
+
+test("VM2 native first-boot diagnostics never expose payloads or affect a signer refusal", async () => {
+  const spy = jest.spyOn(console, "info").mockImplementation(() => {});
+  const deployed = { kind: "reserved" as const, intent: { ...intent(), version: 2 as const,
+    binding: {} as Vm2LaunchBootBinding }, intentSha256: "b".repeat(64) };
+  const token = "S".repeat(43);
+  const signal = new AbortController().signal;
+  const marker = (value: string) => ["VM2_NATIVE_LAUNCH_DIAGNOSTIC " + value];
+  try {
+    assert.equal(await signVm2LaunchThroughBinding(undefined, token, deployed, signal), null);
+    assert.equal(await signVm2LaunchThroughBinding({ fetch: async () =>
+      new Response("must-not-appear:" + token, { status: 404 }) }, token, deployed, signal), null);
+    assert.equal(await signVm2LaunchThroughBinding({ fetch: async () =>
+      Response.json({ signature: "c".repeat(128), credential: token }) }, token, deployed, signal), null);
+    assert.equal(await signVm2LaunchThroughBinding({ fetch: async () =>
+      { throw new Error("must-not-appear:" + token); } }, token, deployed, signal), null);
+    assert.equal(await signVm2LaunchThroughBinding({ fetch: async () =>
+      Response.json({ signature: "d".repeat(128) }) }, token, deployed, signal), "d".repeat(128));
+    vm2LaunchDiagnostic(token as Vm2LaunchDiagnosticStage);
+    assert.deepEqual(spy.mock.calls, [
+      marker("sign-attempt"), marker("sign-config-denied"),
+      marker("sign-attempt"), marker("sign-http-rejected"),
+      marker("sign-attempt"), marker("sign-response-rejected"),
+      marker("sign-attempt"), marker("sign-transport-exception"),
+      marker("sign-attempt"), marker("sign-accepted"),
+    ]);
+    spy.mockImplementation(() => { throw new Error("logging unavailable"); });
+    assert.equal(await signVm2LaunchThroughBinding(undefined, token, deployed, signal), null);
+  } finally {
+    spy.mockRestore();
   }
 });

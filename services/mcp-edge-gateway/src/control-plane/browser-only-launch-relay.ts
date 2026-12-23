@@ -1,3 +1,4 @@
+import { vm2LaunchDiagnostic, type Vm2LaunchDiagnosticStage } from "./vm2-launch-diagnostics.js";
 import { readVm2LaunchBinding, readVm2LaunchBootBinding, readVm2AnyLaunchIntent, readVm2LaunchReceipt, vm2LaunchIntentSha256,
   isVm2LaunchDigest, isVm2LaunchOperationId, type Vm2AnyLaunchIntent, type Vm2LaunchBinding, type Vm2LaunchBootBinding,
   readVm2OffInstallIntent, vm2OffInstallIntentSha256, readVm2OffPrepareIntent, vm2OffPrepareIntentSha256, type Vm2OffPrepareIntent,
@@ -311,11 +312,15 @@ export class BrowserOnlyLaunchRelay {
     if (prior && (!shape(prior, ["operationId", "intentSha256", "connectionGeneration"]) ||
         !isVm2LaunchOperationId(prior.operationId) || !isVm2LaunchDigest(prior.intentSha256) ||
         !positiveInt(prior.connectionGeneration))) return null;
+    const diagnose = expectedVersion === 2 && prior === null;
     const finished = await this.roundTrip({ kind: "observe-off", payload: { status: prior ?? {
       operationId: null, intentSha256: null, connectionGeneration: 0,
-    } } }, Date.now() + OBSERVE_MS, signal);
+    } } }, Date.now() + OBSERVE_MS, signal, diagnose);
     const off = finished ? readOff(finished.result, prior, finished.job) : null;
-    return off && (off.kind === "slot-off" || off.version === expectedVersion) ? off : null;
+    const accepted = off && (off.kind === "slot-off" || off.version === expectedVersion) ? off : null;
+    if (diagnose) vm2LaunchDiagnostic(!finished ? "off-transport-missing" :
+      accepted ? "off-receipt-accepted" : "off-receipt-rejected");
+    return accepted;
   }
 
   /** Transport only. The caller must tie the witness to independent official artifact/policy pins in one transaction. */
@@ -446,8 +451,12 @@ export class BrowserOnlyLaunchRelay {
   }
 
   private async finish(requestId: string, result: unknown, signal: AbortSignal): Promise<Response> {
+    let diagnose = false;
     const accepted = await this.storage.transaction(async (txn) => {
       const current = await txn.get<Row>(RECORD);
+      diagnose = current?.job.requestId === requestId && current.job.kind === "observe-off" &&
+        current.job.payload.status.connectionGeneration === 0 && typeof result === "object" && result !== null &&
+        "version" in result && result.version === 2;
       if (!current || current.state !== "claimed" || current.job.requestId !== requestId ||
           Date.now() >= current.job.expiresAtMs || signal.aborted) return false;
       const work = current.job;
@@ -490,14 +499,19 @@ export class BrowserOnlyLaunchRelay {
       await txn.put(RECORD, { job: work, state: "done", result } satisfies Row);
       return true;
     });
+    if (diagnose) vm2LaunchDiagnostic(accepted ? "off-finish-accepted" : "off-finish-rejected");
     return accepted ? empty() : hidden();
   }
 
-  private async roundTrip(work: Work, expiresAtMs: number, signal: AbortSignal): Promise<{
+  private async roundTrip(work: Work, expiresAtMs: number, signal: AbortSignal, diagnose = false): Promise<{
     job: Job; result: unknown;
   } | null> {
+    const trace = (stage: Vm2LaunchDiagnosticStage) => { if (diagnose) vm2LaunchDiagnostic(stage); };
     const now = Date.now();
-    if (!configured(this.env) || signal.aborted || now >= expiresAtMs || this.#acquisition.outstanding()) return null;
+    if (!configured(this.env) || signal.aborted || now >= expiresAtMs || this.#acquisition.outstanding()) {
+      trace("off-enqueue-denied");
+      return null;
+    }
     const job: Job = { ...work, version: 1, requestId: crypto.randomUUID(), issuedAtMs: now, expiresAtMs };
     const inserted = await this.storage.transaction(async (txn) => {
       const prev = await txn.get<Row>(RECORD);
@@ -511,8 +525,14 @@ export class BrowserOnlyLaunchRelay {
       if(signal.aborted||Date.now()>=expiresAtMs||this.#acquisition.outstanding())return false;
       await txn.put(RECORD, { job, state: "queued" } satisfies Row);
       return true;
+    }).catch(error => {
+      trace("off-enqueue-exception");
+      throw error;
     });
-    if (!inserted) return null;
+    if (!inserted) {
+      trace("off-enqueue-denied");
+      return null;
+    }
     try {
       while (!signal.aborted && Date.now() < expiresAtMs) {
         const current = await this.storage.get<Row>(RECORD);
@@ -528,7 +548,11 @@ export class BrowserOnlyLaunchRelay {
         if (current.state === "cancelled") return null;
         await delay(signal);
       }
-    } catch {/* Settle without ever retransmitting or allowing a new effect here. */}
+      trace(signal.aborted ? "off-await-aborted" : Date.now() >= expiresAtMs ? "off-await-timeout" : "off-await-ended");
+    } catch {
+      // Settle without ever retransmitting or allowing a new effect here.
+      trace("off-transport-exception");
+    }
     let safelyUnclaimed = false;
     try {
       safelyUnclaimed = await this.storage.transaction(async (txn) => {

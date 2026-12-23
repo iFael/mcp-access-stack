@@ -1,3 +1,4 @@
+import { vm2LaunchDiagnostic, type Vm2LaunchDiagnosticStage } from "./vm2-launch-diagnostics.js";
 import {
   isVm2LaunchDigest, isVm2LaunchOperationId, readVm2LaunchAuthority, readVm2LaunchBootAuthority,
   readVm2AnyLaunchIntent, readVm2LaunchReceipt, vm2LaunchIntentSha256, type Vm2AnyLaunchIntent,
@@ -187,16 +188,29 @@ export function reserveVm2NativeLaunch(storage: Vm2LaunchStorage, rawIntent: unk
 
 async function reserveLaunch<V extends Dialect>(storage: Vm2LaunchStorage, rawIntent: unknown, version: V,
   ports: ReservePorts<IntentFor<V>>): Promise<Vm2LaunchReserveResult<IntentFor<V>>> {
-  let attempted = false;
+  let attempted = false, diagnose = false;
+  let denial: Vm2LaunchDiagnosticStage | undefined;
+  const trace = (stage: Vm2LaunchDiagnosticStage) => { if (diagnose) vm2LaunchDiagnostic(stage); };
   try {
     const intent = forDialect(readVm2AnyLaunchIntent(rawIntent), version);
+    diagnose = intent?.version === 2 && intent.kind === "start";
     const now = ports.now ?? Date.now;
-    if (!intent || !within(now(), intent.issuedAtMs, intent.expiresAtMs)) return denied();
+    if (!intent || !within(now(), intent.issuedAtMs, intent.expiresAtMs)) {
+      if (!intent && version === 2) vm2LaunchDiagnostic("reserve-intent-denied");
+      else trace("reserve-intent-denied");
+      return denied();
+    }
     const intentSha256 = await vm2LaunchIntentSha256(intent);
-    if (!intentSha256) return denied();
+    if (!intentSha256) {
+      trace("reserve-digest-denied");
+      return denied();
+    }
     const cursor: Cursor = { version: 1, operationId: intent.operationId, intentSha256 };
     const committed = await storage.transaction(async tx => {
-      if (await tx.get<unknown>(keyFor(intent.operationId)) !== undefined) return null;
+      if (await tx.get<unknown>(keyFor(intent.operationId)) !== undefined) {
+        denial = "reserve-cas-denied";
+        return null;
+      }
       const previous = await tx.get<unknown>(CURRENT);
       let priorPeer: PriorPeer | null = null, priorCursor: Cursor | null = null;
       if (previous === undefined) {
@@ -208,13 +222,22 @@ async function reserveLaunch<V extends Dialect>(storage: Vm2LaunchStorage, rawIn
             prior.off.connectionGeneration !== intent.priorGeneration ||
             prior.off.challengeExpiresAtMs !== intent.priorChallengeExpiresAtMs ||
             intent.issuedAtMs < prior.off.observedAtMs || now() < intent.priorChallengeExpiresAtMs ||
-            !await sameOrOfficiallyReplaced(tx, prior, intent, ports.verifyReleasePlacement)) return null;
+            !await sameOrOfficiallyReplaced(tx, prior, intent, ports.verifyReleasePlacement)) {
+          denial = "reserve-cas-denied";
+          return null;
+        }
         priorPeer = { attemptId: prior.off.attemptId, browserEpoch: prior.off.browserEpoch };
       }
-      if (await ports.verifyPriorOff(tx, intent) !== true) return null;
+      if (await ports.verifyPriorOff(tx, intent) !== true) {
+        denial = "reserve-prior-off-denied";
+        return null;
+      }
       const authority = readAuthorityFor(intent.version, await ports.readAuthority(tx, intent));
       const reservedAtMs = now();
-      if (!canAdmit(authority, intent, reservedAtMs)) return null;
+      if (!canAdmit(authority, intent, reservedAtMs)) {
+        denial = "reserve-owner-authority-denied";
+        return null;
+      }
       attempted = true;
       const row: Row = { version: 1, intent, intentSha256, reservedAtMs, priorPeer, priorCursor,
         host: null, peer: null, off: null, unconfirmed: false, cancelled: false };
@@ -224,10 +247,20 @@ async function reserveLaunch<V extends Dialect>(storage: Vm2LaunchStorage, rawIn
       if (!within(last, reservedAtMs, intent.expiresAtMs)) throw Error("VM2 launch reservation window ended");
       return last;
     });
-    if (committed === null) return denied();
-    if (!within(now(), committed, intent.expiresAtMs)) return unresolved();
+    if (committed === null) {
+      if (denial) trace(denial);
+      return denied();
+    }
+    if (!within(now(), committed, intent.expiresAtMs)) {
+      trace("reserve-commit-window-ended");
+      return unresolved();
+    }
+    trace("reserve-accepted");
     return { kind: "reserved", intent, intentSha256 };
-  } catch { return attempted ? unresolved() : denied(); }
+  } catch {
+    trace(attempted ? "reserve-write-exception" : "reserve-prewrite-exception");
+    return attempted ? unresolved() : denied();
+  }
 }
 
 export function recordVm2LaunchReceipt(storage: Vm2LaunchStorage, rawReceipt: unknown, ports: ReceiptPorts):
