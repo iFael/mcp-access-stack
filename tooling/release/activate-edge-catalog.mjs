@@ -111,8 +111,8 @@ export function parseInput(env, mode) {
   };
 }
 export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
-  const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch";
-  const bindingParity = vm2 ? p?.vm2BindingDelta === (phase === "before" && !input.vm2Rotation ? "added" : "unchanged") :
+  const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch" || input.vm2Lane === "preserve";
+  const bindingParity = vm2 ? p?.vm2BindingDelta === (phase === "before" && !input.vm2Rotation && input.vm2Lane !== "preserve" ? "added" : "unchanged") :
     catalog.plannedPlainVarAddition === undefined
     ? ["matching", "unverified"].includes(p?.bindingMetadataParity)
     : p?.plannedPlainVarAddition === (phase === "before" ? "added" : "unchanged");
@@ -137,7 +137,9 @@ export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
       p.referenceBindingInspection?.type !== "secret_text" ||
       !runtimeMatches ||
       !bindingParity ||
-      (input.vm2Rotation && phase === "before" ?
+      (input.vm2Lane === "preserve" && phase === "before" ?
+        p.scriptEtagEqual !== false || p.status !== "different_script" :
+        input.vm2Rotation && phase === "before" ?
         typeof p.scriptEtagEqual !== "boolean" ||
           p.status !== (p.scriptEtagEqual ? "matching_script" : "different_script") :
         p.status !== (!vm2 && phase === "before" ? "different_script" : "matching_script") ||
@@ -222,7 +224,7 @@ const sleepDefault = ms => new Promise(resolve => setTimeout(resolve, ms));
  * preparation failed: the pinned deployment then runs a script identical to the staged one. */
 export async function preflight(input, {compare = compareWorkerVersions, fetchImpl = fetch, codeOnly = false} = {}) {
   const first = await provenance(input, compare);
-  const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch";
+  const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch" || input.vm2Lane === "preserve";
   // Metadata-only VM2 transitions intentionally retain the same deployed JS.
   // "matching_script" alone can never mean the requested metadata is live.
   if (first?.status === "matching_script" && (!vm2 || first.activeVersionId === input.targetVersion)) {
@@ -352,7 +354,7 @@ const BUILD_MISMATCH_ATTEMPTS = 20;
 const BUILD_MISMATCH_DELAY_MS = 30000;
 
 export async function prepareOnce(input, {compare = compareWorkerVersions, fetchImpl = fetch, sleep = sleepDefault, codeOnly = false} = {}) {
-  const metadataOnly = input.vm2Lane === "native" || input.vm2Lane === "launch";
+  const metadataOnly = input.vm2Lane === "native" || input.vm2Lane === "launch" || input.vm2Lane === "preserve";
   if (!UUID.test(input.newDeployment ?? "") ||
       !metadataOnly && (typeof input.prepareToken !== "string" || input.prepareToken.length < 43 ||
       input.prepareToken === input.token)) deny("PREPARE_INPUT_INVALID");
