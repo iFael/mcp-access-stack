@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { jest } from "@jest/globals";
 import type { Vm2LaunchBinding, Vm2LaunchBootBinding, Vm2LaunchIntent } from "@vs-code-gpt/shared/browser-only-launch-contract";
 import {
   launchVm2AndOpenOnce, matchesVm2HostOff, signVm2LaunchThroughBinding, type Vm2LaunchOrchestration,
@@ -101,7 +102,7 @@ test("VM2 native first-boot diagnostics never expose payloads or affect a signer
     assert.equal(await signVm2LaunchThroughBinding({ fetch: async () =>
       Response.json({ signature: "d".repeat(128) }) }, token, deployed, signal), "d".repeat(128));
     vm2LaunchDiagnostic(token as Vm2LaunchDiagnosticStage);
-    assert.deepEqual(spy.mock.calls, [
+    assert.deepEqual(Array.from(spy.mock.calls, call => Array.from(call)), [
       marker("sign-attempt"), marker("sign-config-denied"),
       marker("sign-attempt"), marker("sign-http-rejected"),
       marker("sign-attempt"), marker("sign-response-rejected"),
