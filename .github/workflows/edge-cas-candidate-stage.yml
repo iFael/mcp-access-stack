@@ -195,6 +195,7 @@ jobs:
           set -euo pipefail
           node --input-type=module -e 'import {verifyVm2AutomationJob} from "./tooling/release/vm2-native-rotation-witness.mjs"; await verifyVm2AutomationJob(process.env,"stage")'
           node tooling/release/stage-edge-cas-candidate.mjs preflight
+          if [[ "$EDGE_VM2_ROLLOUT_LANE" == recovery-preserve ]]; then exit 0; fi
           config="services/mcp-edge-gateway/wrangler.jsonc"
           if [[ "$EDGE_VM2_ROLLOUT_LANE" == native || "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve || "$EDGE_VM2_ROLLOUT_LANE" == recovery-observe || "$EDGE_VM2_ROLLOUT_LANE" == recovery-preserve || "$EDGE_VM2_ROLLOUT_LANE" == recovery-terminal || "$EDGE_VM2_ROLLOUT_LANE" == recovery-placement ]]; then
             config="services/mcp-edge-gateway/edge-vm2-launch-guarded.json"
@@ -214,6 +215,14 @@ jobs:
         run: |
           set -euo pipefail
           node tooling/release/stage-edge-cas-candidate.mjs before
+
+      - name: Dry-run the exact recovery preservation configuration
+        if: ${{ inputs.vm2_rollout_lane == 'recovery-preserve' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx wrangler deploy --cwd . --config services/mcp-edge-gateway/edge-vm2-launch-guarded.json --dry-run \
+            --outdir services/mcp-edge-gateway/.wrangler/dry-run
 
       - name: Prepare pinned public trust anchor for final VM2 artifact verification
         if: ${{ inputs.vm2_native_rotation || inputs.vm2_rollout_lane == 'recovery-placement' }}
@@ -327,6 +336,9 @@ jobs:
           config="services/mcp-edge-gateway/wrangler.jsonc"
           if [[ "$EDGE_VM2_ROLLOUT_LANE" == native || "$EDGE_VM2_ROLLOUT_LANE" == launch || "$EDGE_VM2_ROLLOUT_LANE" == preserve || "$EDGE_VM2_ROLLOUT_LANE" == recovery-observe || "$EDGE_VM2_ROLLOUT_LANE" == recovery-preserve || "$EDGE_VM2_ROLLOUT_LANE" == recovery-terminal || "$EDGE_VM2_ROLLOUT_LANE" == recovery-placement ]]; then
             config="services/mcp-edge-gateway/edge-vm2-launch-guarded.json"
+          fi
+          if [[ "$EDGE_VM2_ROLLOUT_LANE" == recovery-preserve ]]; then
+            node tooling/release/stage-edge-cas-candidate.mjs preserve-upload-check
           fi
           if ! npx wrangler versions upload --strict --keep-vars \
             --tag "mcp-edge-stage-$EDGE_CAS_STAGE_OPERATION_ID" \

@@ -76,7 +76,16 @@ test("observe-only and placement metadata deltas add exact bindings and preserve
    assert.notEqual(recoveryBindingDelta(obs,bad,"preserve",comparePreserve),"unchanged");
  }
  assert.notEqual(recoverySourceBindingState(before,"preserve",comparePreserve),"ready");
- assert.notEqual(recoverySourceBindingState(pl,"preserve",comparePreserve),"ready");
+ assert.equal(recoverySourceBindingState(pl,"preserve",comparePreserve),"ready");
+ assert.equal(recoveryBindingDelta(pl,pl,"preserve",comparePreserve),"unchanged");
+ for(const lane of ["observe","terminal","placement"]){
+   assert.notEqual(recoverySourceBindingState(pl,lane,comparePreserve),"ready");
+ }
+ for(const bad of [obs,{...pl,[PLACEMENT]:{type:"plain_text",text:"unexpected"}},
+   {...pl,[PLACEMENT]:{type:"secret_text",text:"unexpected"}},
+   {...pl,MCP_SESSION:{type:"durable_object_namespace",namespace_id:"changed"}}]){
+   assert.notEqual(recoveryBindingDelta(pl,bad,"preserve",comparePreserve),"unchanged");
+ }
 });
 
 test("recovery activation reproduces the exact stage commitment with a fresh read of the immutable witness",async()=>{

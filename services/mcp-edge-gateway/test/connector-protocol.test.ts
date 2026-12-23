@@ -31,6 +31,72 @@ describe("connector protocol", () => {
   });
 });
 
+it("reports the exact owner OAuth gate on the offline VM2 path without starting from status", async () => {
+  const { McpSession } = await import("../src/mcp-session.js");
+  const { BrowserOnlyConnectorLane } = await import("../src/control-plane/browser-only-connector.js");
+  const { EdgeOwnerOAuth } = await import("../src/control-plane/owner-oauth.js");
+  const runtimeId = boundAuxiliary.runtimeId, userId = boundAuxiliary.ownerId;
+  const principal = { ownerScope: "owner", userId, subject: "user:" + userId, scopes: ["mcp:tools"] } as const;
+  const storage = {
+    get: jest.fn(async () => undefined), put: jest.fn(), delete: jest.fn(),
+    transaction: async <T>(work: (tx: unknown) => Promise<T>): Promise<T> => work(storage),
+  };
+  const ctx = { storage, getWebSockets: () => [],
+    blockConcurrencyWhile: jest.fn((callback: () => Promise<void>) => callback()) };
+  const env = { MCP_PUBLIC_BASE_URL: "https://edge.example/", MCP_EDGE_ENABLED: "true",
+    MCP_BROWSER_ONLY_AUX_SLOT: JSON.stringify({version:1,revision:1,ownerUserId:userId,
+      registrationId:boundAuxiliary.registrationId,runtimeId}) };
+  const start = jest.fn(async () => false);
+  const oauth = Object.create(EdgeOwnerOAuth.prototype) as InstanceType<typeof EdgeOwnerOAuth>;
+  const proof = jest.fn<typeof oauth.authenticatePinnedBrowserOnlyClient>().mockResolvedValue(null);
+  oauth.authenticatePinnedBrowserOnlyClient = proof;
+  const expected = {ownerUserId:userId,clientId:"fixture-client",redirectUri:"https://example.com/oauth/callback",
+    credentialVersion:"fixture-version",notBeforeMs:Date.now()-120000};
+  const lane = new BrowserOnlyConnectorLane(storage as never, env, {
+    readProof: () => null, openPair: () => { throw Error("unexpected socket"); },
+    nativeProvider: {catalogContractRevision:()=>null,acknowledgePeer:async()=>"denied",renew:async()=>false,
+      readLaunchAuthority:async()=>null,confirmLaunchReservation:async()=>false,authenticate:async()=>false,
+      canStart:async(_id,_actor,verify)=>!!await verify(storage as never,expected),start},
+  });
+  const session = new McpSession(ctx as never, env as never, lane) as unknown as {
+    getControlRuntime(): { oauth: typeof oauth };
+    tryRelayBrowserTool(request: Request,body: unknown,actor: typeof principal,
+      invocation: {id:number;name:string;arguments:Record<string,unknown>}):Promise<Response>;
+  };
+  await ctx.blockConcurrencyWhile.mock.results[0]?.value;
+  jest.spyOn(session,"getControlRuntime").mockReturnValue({oauth});
+  const request = new Request("https://edge.example/mcp",{method:"POST"});
+  const invoke = async(name:string,args:Record<string,unknown>) => {
+    const params={name,arguments:{runtimeId,...args}};
+    const response=await session.tryRelayBrowserTool(request,{jsonrpc:"2.0",id:1,method:"tools/call",params},principal,{id:1,...params});
+    return JSON.stringify(await response.json());
+  };
+  const noProof = await invoke("browser_status",{});
+  expect(noProof).toContain("did not satisfy the pinned owner OAuth proof");
+  expect(noProof).toContain("No browser operation was dispatched");
+  expect(proof).toHaveBeenCalledWith(request,storage,expected,false);
+  expect(start).not.toHaveBeenCalled();
+  expect(storage.put).not.toHaveBeenCalled();
+  expect(await invoke("browser_open",{url:"https://example.org/"})).toContain("did not satisfy the pinned owner OAuth proof");
+  expect(start).not.toHaveBeenCalled();
+
+  proof.mockImplementation(async(_request,_tx,_expected,capture)=>{
+    const expiresAtMs=Date.now()+20000;
+    return {ownerUserId:userId,subject:principal.subject,clientId:expected.clientId,expiresAtMs,
+      ...(capture?{nativeMemberSession:{ownerUserId:userId,clientId:expected.clientId,expiresAtMs,current:async()=>true}}:{})};
+  });
+  expect(await invoke("browser_open",{url:"https://example.org/"})).toContain("less than 60 seconds remaining");
+  expect(start).not.toHaveBeenCalled();
+  proof.mockResolvedValue({ownerUserId:userId,subject:principal.subject,clientId:expected.clientId,expiresAtMs:Date.now()+120000});
+  expect(await invoke("browser_status",{})).toContain("OAuth proof matched");
+  expect(start).not.toHaveBeenCalled();
+  const expiresAtMs=Date.now()+120000;
+  proof.mockResolvedValue({ownerUserId:userId,subject:principal.subject,clientId:expected.clientId,expiresAtMs,
+    nativeMemberSession:{ownerUserId:userId,clientId:expected.clientId,expiresAtMs,current:async()=>true}});
+  expect(await invoke("browser_open",{url:"https://example.org/"})).toContain("RUNTIME_UNAVAILABLE");
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
 const fixtureConnectorToken = "in-memory-primary-connector-fixture";
 const endpoint = "https://edge.example/connector?protocol=3";
 const boundAuxiliary = {

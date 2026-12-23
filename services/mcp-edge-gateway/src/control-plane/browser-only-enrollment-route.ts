@@ -162,12 +162,21 @@ export class BrowserOnlyEnrollmentRoute {
           }
           return empty(404);
         }
+        const recovery = session && policy.nativeProvider ? await this.recovery?.describe(request) : null;
+        const recoveryControl = recovery ? "<p>Cliente MCP esperado: <code>" + textValue(recovery.clientId) + "</code>.</p>" +
+          (recovery.status === "approved-unreserved"
+            ? "<p>Recuperação autorizada e sem reserva no momento da consulta. Válida até <code>" +
+              new Date(recovery.expiresAtMs).toISOString() + "</code>.</p>"
+            : recovery.status === "expired-unreserved"
+              ? "<p>A autorização expirou sem reserva.</p>" +
+                form("begin_recovery", "", "Conferir nova autorização de recuperação")
+              : form("begin_recovery", "", "Conferir recuperação da primeira conexão VM2")) : "";
         return session ? page("<p>Autorize o destino auxiliar antes de vincular a chave pública.</p>" +
           (slotApprovalEnabled && isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ? form("begin_slot", "", "Conferir destino") : "") +
           (isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ? form("begin_pin", '<label>Impressão digital local (SHA-256) <input name="fingerprint" maxlength="64" required></label>',
             "Conferir chave da VM2") : "") + (policy.nativeProvider ?
               (isCurrentBrowserOnlyInitialEnrollmentPolicy(policy) ? form("begin_native","","Conferir autorização do navegador") : "") +
-              (this.recovery && await this.recovery.available(request) ? form("begin_recovery","","Conferir recuperação da primeira conexão VM2") : "") +
+              recoveryControl +
               form("begin_native_revoke","","Revogar autorização do navegador") : "") + (route.siteCeiling ?
               form("begin_sites", "", "Conferir autorização de sites") +
               form("begin_sites_revoke", "", "Revogar autorização de sites") : "")) : page(form("login", password, "Entrar"));
@@ -209,6 +218,7 @@ export class BrowserOnlyEnrollmentRoute {
         const shown = await this.recovery.begin(request);
         if (!shown) return empty(404);
         return page("<p>A primeira conexão da VM2 falhou antes de estabelecer uma sessão. A autorização original expirou e continua encerrada.</p>" +
+          (shown.renewal ? "<p>A autorização de recuperação anterior expirou sem reserva. Confirme uma nova decisão para o mesmo destino.</p>" : "") +
           "<p>Autorizar <strong>uma única nova tentativa</strong>, válida por até 10 minutos, para a mesma conta, dispositivo e perfil, " +
           "com a versão verificada abaixo. Não renova a autorização anterior e não concede acesso ao PC, terminal ou arquivos.</p>" +
           "<p>Cliente: <code>" + textValue(shown.facts.binding.mcpClientId) + "</code>; perfil: <code>" +

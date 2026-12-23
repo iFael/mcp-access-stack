@@ -37,6 +37,7 @@ export type FirstAdmissionRecoveryGrant=Readonly<{
   state:"approved"|"reserved"|"consumed";reservedOperationId:string|null;reservedIntentSha256:string|null;reservedExpiresAtMs:number|null;
 }>;
 const key=(f:FirstAdmissionRecoveryFacts)=>"account:vm2-first-admission-recovery-grant:v1:"+f.registrationId+":"+f.oldOperationId;
+const expiredKey=(row:FirstAdmissionRecoveryGrant)=>key(row.facts)+":expired:"+row.grantId;
 const DRAFT="account:vm2-first-admission-recovery-draft:v1:auxiliary";
 type Draft=Readonly<{operationId:string;issuedAtMs:number;expiresAtMs:number;confirmationDigest:string}>;
 
@@ -122,7 +123,7 @@ export class BrowserOnlyFirstAdmissionRecoveryConsent{
     private readonly policy:()=>BrowserOnlyInitialEnrollmentPolicy|null,
     private readonly readContext:ReadFirstAdmissionRecoveryContext,
     private readonly runMutation:<T>(work:()=>Promise<T>)=>Promise<T>){}
-  private async load(tx:AdminStorage,request:Request){
+  private async readCurrent(tx:AdminStorage,request:Request){
     const p=this.policy();
     if(!p?.nativeProvider||request.signal.aborted)return null;
     const actor=await this.owner.readBrowserOnlyConnectionOwner(tx,request,p.slot);
@@ -130,15 +131,44 @@ export class BrowserOnlyFirstAdmissionRecoveryConsent{
     const pending=await readPendingBrowserOnlyEnrollment(await tx.get(pendingBrowserOnlyEnrollmentKey(p.slot.registrationId)),p.slot);
     const context=pending&&await this.readContext(tx,p);
     const facts=pending&&context&&await firstAdmissionRecoveryFacts(tx,p,pending,context);
-    if(!facts||actor.userId!==facts.ownerUserId||actor.credentialVersion!==facts.credentialVersion||
-      Date.now()>=actor.expiresAt||await tx.get(key(facts))!==undefined)return null;
-    return {p,actor,facts};
+    if(!facts||actor.userId!==facts.ownerUserId||actor.credentialVersion!==facts.credentialVersion)return null;
+    const raw=await tx.get(key(facts));
+    const grant=raw===undefined?null:readRow(raw,facts);
+    if((raw!==undefined&&!grant)||Date.now()>=actor.expiresAt||request.signal.aborted||
+      !p.nativeProvider.stillConfigured()||!p.deploymentIngress?.stillConfigured())return null;
+    return {p,actor,facts,grant};
   }
+
+  private async load(tx:AdminStorage,request:Request){
+    const current=await this.readCurrent(tx,request);
+    if(!current)return null;
+    const {grant}=current;
+    // An unwitnessed, reserved or consumed row is not evidence of a safely
+    // unused grant. Only the original verified failed context can renew one.
+    if(grant&&(grant.state!=="approved"||grant.observedAtMs===null||Date.now()<grant.expiresAtMs))return null;
+    return current;
+  }
+
   private hash(state:NonNullable<Awaited<ReturnType<BrowserOnlyFirstAdmissionRecoveryConsent["load"]>>>,draft:Omit<Draft,"confirmationDigest">){
-    return digest(["mcp-vm2-first-admission-recovery-consent/v1",state.facts,state.actor,draft.operationId,draft.issuedAtMs,draft.expiresAtMs]);
+    return digest(["mcp-vm2-first-admission-recovery-consent/v2",state.facts,state.actor,state.grant,
+      draft.operationId,draft.issuedAtMs,draft.expiresAtMs]);
   }
-  async available(request:Request):Promise<boolean>{
-    try{const transact=dashboardTransaction(this.storage);return !!transact&&!!await transact(tx=>this.load(tx,request));}catch{return false;}
+
+  async describe(request:Request){
+    try{
+      const transact=dashboardTransaction(this.storage);
+      if(!transact)return null;
+      return await transact(async tx=>{
+        const current=await this.readCurrent(tx,request);
+        if(!current)return null;
+        const {grant,facts}=current,now=Date.now();
+        const clientId=facts.binding.mcpClientId;
+        if(!grant)return {status:"not-requested",clientId} as const;
+        if(grant.state!=="approved"||grant.observedAtMs===null||grant.observedAtMs>now)return null;
+        const status=now<grant.expiresAtMs?"approved-unreserved":"expired-unreserved";
+        return {status,clientId,expiresAtMs:grant.expiresAtMs} as const;
+      });
+    }catch{return null;}
   }
   async begin(request:Request){
     const transact=dashboardTransaction(this.storage);if(!transact)return null;
@@ -148,7 +178,7 @@ export class BrowserOnlyFirstAdmissionRecoveryConsent{
       const confirmationDigest=await this.hash(state,draft);
       if(request.signal.aborted||Date.now()>=draft.expiresAtMs)return null;
       await tx.put(DRAFT,{...draft,confirmationDigest} satisfies Draft);
-      return {...draft,confirmationDigest,facts:state.facts};
+      return {...draft,confirmationDigest,facts:state.facts,renewal:state.grant!==null};
     });
   }
   async confirm(request:Request,id:string,supplied:string|null,password:string|null):Promise<"recorded"|"denied"|"unconfirmed">{
@@ -175,7 +205,13 @@ export class BrowserOnlyFirstAdmissionRecoveryConsent{
           !after.state.p.deploymentIngress?.stillConfigured())return null;
         const row:FirstAdmissionRecoveryGrant={version:1,kind:"first-admission-recovery",grantId:id,facts:c.state.facts,
           issuedAtMs:now,expiresAtMs:now+GRANT_WINDOW,observedAtMs:null,state:"approved",reservedOperationId:null,reservedIntentSha256:null,reservedExpiresAtMs:null};
-        attempted=true;await tx.put(key(row.facts),row);await tx.delete(DRAFT);
+        const expired=after.state.grant;
+        if(expired&&(expired.grantId===id||await tx.get(expiredKey(expired))!==undefined))return null;
+        attempted=true;
+        // Preserve the original unused decision in the same transaction as
+        // the new, separately observed owner approval.
+        if(expired)await tx.put(expiredKey(expired),expired);
+        await tx.put(key(row.facts),row);await tx.delete(DRAFT);
         if(Date.now()>=c.draft.expiresAtMs||request.signal.aborted)throw new Error("vm2_recovery_consent_expired");
         return {row,draft:c.draft};
       }));
