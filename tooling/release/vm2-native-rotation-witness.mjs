@@ -92,22 +92,47 @@ async function boundedJson(response, max) {
   } finally { await reader.cancel().catch(() => undefined); }
 }
 
-async function getIdentityToken(env, audience, fetchImpl) {
-  if (!tokenOk(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) || typeof env.ACTIONS_ID_TOKEN_REQUEST_URL !== "string") deny();
-  const url = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL);
-  // Official Actions runner token endpoint, never accept arbitrary host or redirect.
-  if (url.protocol !== "https:" || url.hostname !== "pipelines.actions.githubusercontent.com" ||
-      url.port || url.username || url.password || url.hash || url.searchParams.has("audience")) deny();
-  url.searchParams.set("audience", audience);
-  const reply = await boundedJson(await fetchImpl(url, {
-    method:"GET", headers:{ Authorization:"Bearer "+env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, Accept:"application/json" },
-    redirect:"error", signal:AbortSignal.timeout(15_000),
-  }), 32_768);
-  if (!tokenOk(reply?.value)) deny();
+class OidcRequestDenied extends Error {
+  constructor(reason) { super("EDGE_VM2_ROTATION_WITNESS_UNVERIFIED: OIDC_"+reason); }
+}
+const denyOidc = reason => { throw new OidcRequestDenied(reason); };
+/** GitHub's runner supplies GenerateIdTokenUrl; its documented hosted-runner
+ * OIDC service domain is *.actions.githubusercontent.com. Permit precisely one
+ * DNS label there (including regional pipelines endpoints), never a broader
+ * githubusercontent.com suffix, nested host, userinfo, explicit port or redirect.
+ * Keep the provider's dynamic endpoint path/query; the runner, not dispatch
+ * input, chooses them. The verified audience is supplied exactly once here.
+ * https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+ * https://docs.github.com/en/actions/reference/security/oidc */
+export function identityTokenRequestUrl(raw,audience) {
+  if(typeof raw!=="string"||raw.length===0||raw.length>8192||/[\u0000-\u0020\u007f\\#]/u.test(raw))denyOidc("URL_FORMAT");
+  const authority=/^https:\/\/([A-Za-z0-9.-]+)(?=\/|\?|$)/u.exec(raw);
+  if(!authority)denyOidc("URL_AUTHORITY");
+  let url;
+  try{url=new URL(raw);}catch{denyOidc("URL_FORMAT");}
+  if(url.protocol!=="https:"||url.port||url.username||url.password||url.hash||
+      url.hostname!==authority[1].toLowerCase()||
+      !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.actions\.githubusercontent\.com$/u.test(url.hostname))denyOidc("URL_HOST");
+  if(typeof audience!=="string"||audience.length===0||audience.length>256||/[\u0000-\u0020\u007f]/u.test(audience)||
+      [...url.searchParams.keys()].some(name=>name.toLowerCase()==="audience"))denyOidc("URL_AUDIENCE");
+  url.searchParams.set("audience",audience);
+  return url;
+}
+async function getIdentityToken(env,audience,fetchImpl) {
+  if(!tokenOk(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN))denyOidc("REQUEST_TOKEN_UNAVAILABLE");
+  const url=identityTokenRequestUrl(env.ACTIONS_ID_TOKEN_REQUEST_URL,audience);
+  let reply;
+  try{
+    reply=await boundedJson(await fetchImpl(url,{
+      method:"GET",headers:{Authorization:"Bearer "+env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,Accept:"application/json"},
+      redirect:"error",signal:AbortSignal.timeout(15_000),
+    }),32_768);
+  }catch{denyOidc("REQUEST_FAILED");}
+  if(!tokenOk(reply?.value))denyOidc("RESPONSE_INVALID");
   return reply.value;
 }
 
-export async function verifyVm2AutomationJob(env,phase) {
+export async function verifyVm2AutomationJob(env,phase,{fetchImpl=fetch}={}) {
   const policy=readVm2AutomationBindings(env);
   if(!policy)return true;
   const workflow=phase==="stage"?"edge-cas-candidate-stage.yml":phase==="activate"?"edge-catalog-activate.yml":null;
@@ -118,20 +143,23 @@ export async function verifyVm2AutomationJob(env,phase) {
   const audience="mcp-vm2-native-automation-bootstrap:v1:"+jsonHash({phase,runId:env.GITHUB_RUN_ID,sourceCommit:env.GITHUB_SHA,policySha256:vm2AutomationCommitment(policy)});
   // Received directly over authenticated TLS from fixed Actions token endpoint,
   // never from the caller, environment variable, artifact or stage log.
-  const token=await getIdentityToken(env,audience,fetch);
+  const token=await getIdentityToken(env,audience,fetchImpl);
   const parts=token.split(".");
-  if(parts.length!==3||!parts.every(x=>/^[A-Za-z0-9_-]+$/u.test(x)))deny();
-  let c; try{c=JSON.parse(Buffer.from(parts[1],"base64url").toString("utf8"));}catch{deny();}
-  if(c.iss!=="https://token.actions.githubusercontent.com"||c.aud!==audience||
-      c.sub!==policy.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT||
-      c.repository!=="iFael/mcp-access-stack"||c.repository_id!=="1379020190"||c.repository_owner_id!=="185357494"||
-      c.environment!=="public-release"||c.environment_node_id!==policy.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID||
-      !policy.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS.split(",").includes(c.actor_id)||
-      c.workflow_ref!==ref||c.workflow_sha!==env.GITHUB_SHA||c.sha!==env.GITHUB_SHA||
+  if(parts.length!==3||!parts.every(x=>/^[A-Za-z0-9_-]+$/u.test(x)))denyOidc("JWT_SHAPE");
+  let c; try{c=JSON.parse(Buffer.from(parts[1],"base64url").toString("utf8"));}catch{denyOidc("JWT_SHAPE");}
+  if(!c||typeof c!=="object"||Array.isArray(c))denyOidc("JWT_SHAPE");
+  if(c.iss!=="https://token.actions.githubusercontent.com"||c.aud!==audience)denyOidc("JWT_ISSUER_OR_AUDIENCE");
+  if(c.sub!==policy.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT)denyOidc("JWT_SUBJECT");
+  if(c.repository!=="iFael/mcp-access-stack"||c.repository_id!=="1379020190"||c.repository_owner_id!=="185357494")denyOidc("JWT_REPOSITORY");
+  if(c.environment!=="public-release"||c.environment_node_id!==policy.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID)denyOidc("JWT_ENVIRONMENT");
+  if(!policy.MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS.split(",").includes(c.actor_id))denyOidc("JWT_ACTOR");
+  if(c.workflow_ref!==ref||c.workflow_sha!==env.GITHUB_SHA||c.sha!==env.GITHUB_SHA||
       c.ref!=="refs/heads/main"||c.ref_type!=="branch"||(c.ref_protected!=="true"&&c.ref_protected!==true)||
       c.event_name!=="workflow_dispatch"||c.run_id!==env.GITHUB_RUN_ID||c.run_attempt!=="1"||
-      c.runner_environment!=="github-hosted"||(c.job_workflow_ref!==undefined&&c.job_workflow_ref!==ref)||(c.job_workflow_sha!==undefined&&c.job_workflow_sha!==env.GITHUB_SHA)||!Number.isSafeInteger(c.iat)||!Number.isSafeInteger(c.nbf)||!Number.isSafeInteger(c.exp)||
-      c.iat*1000>Date.now()||c.nbf*1000>Date.now()||Date.now()-c.iat*1000>60000||c.exp*1000<=Date.now()||c.exp<=c.iat||c.exp<=c.nbf)deny();
+      (c.job_workflow_ref!==undefined&&c.job_workflow_ref!==ref)||(c.job_workflow_sha!==undefined&&c.job_workflow_sha!==env.GITHUB_SHA))denyOidc("JWT_CONTEXT");
+  if(c.runner_environment!=="github-hosted")denyOidc("JWT_RUNNER");
+  if(!Number.isSafeInteger(c.iat)||!Number.isSafeInteger(c.nbf)||!Number.isSafeInteger(c.exp)||
+      c.iat*1000>Date.now()||c.nbf*1000>Date.now()||Date.now()-c.iat*1000>60000||c.exp*1000<=Date.now()||c.exp<=c.iat||c.exp<=c.nbf)denyOidc("JWT_TIME");
   return true;
 }
 export async function readRotationReceipt(env, locator, phase, {fetchImpl = fetch, nonce, evidence} = {}) {
@@ -150,7 +178,7 @@ export async function readRotationReceipt(env, locator, phase, {fetchImpl = fetc
         response.witness.activeDeploymentId !== locator.activeDeploymentId ||
         response.witness.activeVersionId !== locator.activeVersionId) deny();
     return response.witness;
-  } catch { deny(); }
+  } catch(error) { if(error instanceof OidcRequestDenied)throw error; deny(); }
 }
 
 
@@ -317,7 +345,7 @@ export async function acquireStageNativeArtifact(env) {
       method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json",Accept:"application/json"},
       body:JSON.stringify({request,downloadUrl}),redirect:"error",cache:"no-store",signal:AbortSignal.timeout(45000)}),32768);
     return readArtifactAcquisitionReceipt(reply, locator, verified.approvedArtifact, catalogContractRevision);
-  }catch{deny();}
+  }catch(error){if(error instanceof OidcRequestDenied)throw error;deny();}
 }
 
 export async function readStageNativeRotationWitness(env, locator) {

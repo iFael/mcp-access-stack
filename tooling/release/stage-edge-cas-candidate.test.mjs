@@ -662,7 +662,7 @@ test("rotation reads both protected policies together from independently verifie
 });
 
 import { guardedVm2LaunchConfig, observeVm2LaunchBindingDelta, observeVm2LaunchSourceBindings, vm2NativeRotation } from "./edge-vm2-launch-rollout.mjs";
-import { rotationReceiptRequest, readRotationReceipt, witnessCommitment } from "./vm2-native-rotation-witness.mjs";
+import { rotationReceiptRequest, readRotationReceipt, witnessCommitment, identityTokenRequestUrl, verifyVm2AutomationJob } from "./vm2-native-rotation-witness.mjs";
 
 test("rotation is an explicit native-only mode with both complete binding sets and no metadata drift", () => {
   assert.equal(vm2NativeRotation({EDGE_VM2_ROLLOUT_LANE:"native",EDGE_VM2_NATIVE_ROTATION:"true"}),true);
@@ -884,4 +884,69 @@ test("initial recovery observation bootstraps exactly all six absent automation 
    assert.notEqual(observeVm2LaunchBindingDelta(old,bad,"recovery-observe",false,auto),"added");
  assert.notEqual(observeVm2LaunchBindingDelta(old,obs,"preserve",false,auto),"unchanged");
  assert.notEqual(observeVm2LaunchBindingDelta(old,obs,"recovery-observe",true,auto),"added");
+});
+
+test("runner OIDC endpoint accepts official regional HTTPS and rejects ambiguous or external URLs without disclosure",()=>{
+ const origin="https://pipelinesghubeus23.actions.githubusercontent.com";
+ const path="/opaque/00000000-0000-0000-0000-000000000000/_apis/distributedtask/hubs/Actions/plans/opaque/jobs/opaque/idtoken";
+ const audience="mcp-vm2-native-automation-bootstrap:v1:"+"a".repeat(64);
+ const regional=identityTokenRequestUrl(origin+path+"?api-version=2.0",audience);
+ assert.equal(regional.origin,origin);assert.equal(regional.pathname,path);
+ assert.equal(regional.searchParams.get("api-version"),"2.0");
+ assert.deepEqual(regional.searchParams.getAll("audience"),[audience]);
+ assert.equal(identityTokenRequestUrl("https://pipelines.actions.githubusercontent.com/request",audience).hostname,"pipelines.actions.githubusercontent.com");
+ for(const bad of [
+   "https://example.invalid/request", "https://actions.githubusercontent.com/request",
+   "https://pipelines.actions.githubusercontent.com.evil.invalid/request",
+   "https://pipelines.actions.githubusercontents.com/request", "https://x.pipelines.actions.githubusercontent.com/request",
+   "https://pipelines.githubusercontent.com/request", "https://pipelines.actions.githubusercontent.com./request",
+   "https://pipelines.actions.githubusercontent.com:443/request", "https://pipelines.actions.githubusercontent.com:8443/request",
+   "https://fake@pipelines.actions.githubusercontent.com/request", "https://pipelines.actions.githubusercontent.com@evil.invalid/request",
+   "http://pipelines.actions.githubusercontent.com/request", "https://pipelines.actions.githubusercontent.com/request#",
+   "https://pipelines.actions.githubusercontent.com/request?audience=existing",
+   "https://pipelines.actions.githubusercontent.com/request?%61udience=existing",
+   "https://pipelines.actions.githubusercontent.com/request?Audience=existing",
+   "https://pipelines.actions.githubusercontent.com/request?audience=one&audience=two",
+   "https://pipelines.actions.githubusercontent.com\\\\evil.invalid/request","https://%70ipelines.actions.githubusercontent.com/request",
+   "https://pipelines.actions.githubusercontent.com/request\n"," https://pipelines.actions.githubusercontent.com/request",
+   "not-a-url"
+ ]){
+   assert.throws(()=>identityTokenRequestUrl(bad,audience),err=>/^EDGE_VM2_ROTATION_WITNESS_UNVERIFIED: OIDC_URL_[A-Z]+$/u.test(err.message)&&!err.message.includes(bad));
+ }
+ assert.throws(()=>identityTokenRequestUrl(origin+path,"bad audience"),/OIDC_URL_AUDIENCE/u);
+});
+
+test("protected automation OIDC fetch keeps exact claims, no redirect, and sanitized failure categories",async()=>{
+ const source="a".repeat(40),ref="iFael/mcp-access-stack/.github/workflows/edge-cas-candidate-stage.yml@refs/heads/main";
+ const subject="repo:iFael@185357494/mcp-access-stack@1379020190:environment:public-release",envNode="EN_fixture";
+ const env={EDGE_VM2_ROLLOUT_LANE:"recovery-observe",MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED:"true",
+   MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT:subject,MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID:envNode,MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS:"185357494",
+   GITHUB_SHA:source,GITHUB_RUN_ID:"12345",GITHUB_REPOSITORY:"iFael/mcp-access-stack",GITHUB_REF:"refs/heads/main",GITHUB_REF_PROTECTED:"true",
+   GITHUB_RUN_ATTEMPT:"1",GITHUB_EVENT_NAME:"workflow_dispatch",GITHUB_WORKFLOW_REF:ref,GITHUB_WORKFLOW_SHA:source,GITHUB_REPOSITORY_ID:"1379020190",
+   ACTIONS_ID_TOKEN_REQUEST_URL:"https://pipelinesghubeus23.actions.githubusercontent.com/opaque/_apis/distributedtask/hubs/Actions/plans/p/jobs/j/idtoken?api-version=2.0",
+   ACTIONS_ID_TOKEN_REQUEST_TOKEN:"synthetic-token-for-fake-fetch-only"};
+ let calls=0;
+ const fake=(mutate=()=>{})=>async(url,opts)=>{
+   calls++;assert.equal(url.hostname,"pipelinesghubeus23.actions.githubusercontent.com");
+   assert.equal(opts.redirect,"error");assert.equal(opts.method,"GET");assert.equal(url.searchParams.get("api-version"),"2.0");
+   assert.equal(opts.headers.Authorization,"Bearer "+env.ACTIONS_ID_TOKEN_REQUEST_TOKEN);
+   const audience=url.searchParams.get("audience");assert.match(audience,/^mcp-vm2-native-automation-bootstrap:v1:[a-f0-9]{64}$/u);
+   assert.deepEqual(url.searchParams.getAll("audience"),[audience]);
+   const now=Math.floor(Date.now()/1000),claims={iss:"https://token.actions.githubusercontent.com",aud:audience,sub:subject,
+     repository:env.GITHUB_REPOSITORY,repository_id:env.GITHUB_REPOSITORY_ID,repository_owner_id:"185357494",environment:"public-release",environment_node_id:envNode,actor_id:"185357494",
+     workflow_ref:ref,workflow_sha:source,sha:source,ref:env.GITHUB_REF,ref_type:"branch",ref_protected:true,event_name:env.GITHUB_EVENT_NAME,
+     run_id:env.GITHUB_RUN_ID,run_attempt:"1",runner_environment:"github-hosted",job_workflow_ref:ref,job_workflow_sha:source,iat:now,nbf:now-1,exp:now+60};
+   mutate(claims);return Response.json({value:"synthetic."+Buffer.from(JSON.stringify(claims)).toString("base64url")+".synthetic"});
+ };
+ assert.equal(await verifyVm2AutomationJob(env,"stage",{fetchImpl:fake()}),true);
+ for(const [mutate,reason] of [
+   [c=>{c.iss="wrong";},"JWT_ISSUER_OR_AUDIENCE"],[c=>{c.aud="wrong";},"JWT_ISSUER_OR_AUDIENCE"],[c=>{c.sub="wrong";},"JWT_SUBJECT"],
+   [c=>{c.repository_id="wrong";},"JWT_REPOSITORY"],[c=>{c.environment_node_id="wrong";},"JWT_ENVIRONMENT"],[c=>{c.actor_id="wrong";},"JWT_ACTOR"],
+   [c=>{c.workflow_sha="wrong";},"JWT_CONTEXT"],[c=>{c.run_attempt="2";},"JWT_CONTEXT"],[c=>{c.runner_environment="self-hosted";},"JWT_RUNNER"],
+   [c=>{c.exp=0;},"JWT_TIME"]
+ ]) await assert.rejects(verifyVm2AutomationJob(env,"stage",{fetchImpl:fake(mutate)}),err=>err.message==="EDGE_VM2_ROTATION_WITNESS_UNVERIFIED: OIDC_"+reason);
+ const previous=calls;
+ await assert.rejects(verifyVm2AutomationJob({...env,ACTIONS_ID_TOKEN_REQUEST_URL:"https://external.invalid/token"},"stage",{fetchImpl:fake()}),/OIDC_URL_HOST/u);
+ assert.equal(calls,previous);
+ await assert.rejects(verifyVm2AutomationJob(env,"stage",{fetchImpl:async()=>{throw Error("sensitive synthetic marker");}}),err=>err.message==="EDGE_VM2_ROTATION_WITNESS_UNVERIFIED: OIDC_REQUEST_FAILED");
 });
