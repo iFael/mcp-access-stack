@@ -250,8 +250,12 @@ async function observeSuccessfulStage(env, locator, recovery=false) {
 // authenticated GitHub read. Neither OIDC receipt nor unsigned App approval
 // substitutes for the final bundle check.
 async function officialArtifactLocator(env, locator) {
+  if(env.GITHUB_SHA!==locator.sourceCommit)deny();
+  return locateOfficialArtifact(env,locator);
+}
+async function locateOfficialArtifact(env, locator) {
   if (!SHA.test(locator.sourceCommit??"") || !tokenOk(env.GH_TOKEN) ||
-      env.GITHUB_SHA!==locator.sourceCommit || env.GITHUB_REPOSITORY!=="iFael/mcp-access-stack") deny();
+      env.GITHUB_REPOSITORY!=="iFael/mcp-access-stack") deny();
   const api="https://api.github.com/repos/iFael/mcp-access-stack/actions/";
   const auth={Authorization:"Bearer "+env.GH_TOKEN,Accept:"application/vnd.github+json","X-GitHub-Api-Version":"2026-03-10"};
   const get=async path=>boundedJson(await fetch(api+path,{headers:auth,redirect:"error",cache:"no-store",signal:AbortSignal.timeout(15000)}),524288);
@@ -393,9 +397,28 @@ async function observeRecoveryMetadataDeployment(env,locator,phase) {
   return {activeDeploymentId:proof.activeDeploymentId,activeVersionId:proof.activeVersionId,candidateVersionId:phase==="activate"?target:null,
     observedAtMs:Date.now(),apiEvidenceSha256:witnessCommitment(proof)};
 }
+export function recoveryMetadataRequest(env,locator,phase,kind,approval,evidence,nonce=randomUUID()){
+  if(!SHA.test(locator.sourceCommit??"")||kind==="terminal"&&(approval!==null||locator.sourceCommit!==env.GITHUB_SHA)||
+    kind==="placement"&&(!approval||approval.artifact?.sourceCommit!==locator.sourceCommit||approval.binding?.sourceCommit!==locator.sourceCommit||
+      approval.artifact?.runId!==locator.runId||approval.artifact?.artifactId!==locator.artifactId)||!["terminal","placement"].includes(kind))deny();
+  // OIDC binds the actual protected workflow SHA independently of the approved immutable OFF artifact.
+  const workflowLocator={...locator,sourceCommit:env.GITHUB_SHA};
+  const receipt=rotationReceiptRequest(phase==="activate"?{...env,VM2_ROTATION_WITNESS_SHA256:env.VM2_RECOVERY_WITNESS_SHA256}:env,workflowLocator,phase,nonce,evidence);
+  const request={receipt,kind,approval,catalogContractRevision:env.EXPECTED_CONTRACT_REVISION,artifactSourceCommit:locator.sourceCommit};
+  if(!DIGEST.test(request.catalogContractRevision??""))deny();
+  return request;
+}
+async function assertRecoveryArtifactCi(env,sourceCommit){
+  if(!SHA.test(sourceCommit??"")||!tokenOk(env.GH_TOKEN)||env.GITHUB_REPOSITORY!=="iFael/mcp-access-stack")deny();
+  const url="https://api.github.com/repos/iFael/mcp-access-stack/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&head_sha="+sourceCommit+"&per_page=100";
+  const ci=await boundedJson(await fetch(url,{headers:{Authorization:"Bearer "+env.GH_TOKEN,Accept:"application/vnd.github+json","X-GitHub-Api-Version":"2026-03-10"},
+    redirect:"error",cache:"no-store",signal:AbortSignal.timeout(15000)}),524288);
+  if(!Number.isSafeInteger(ci.total_count)||ci.total_count<1||ci.total_count!==ci.workflow_runs?.length||
+    !ci.workflow_runs.some(r=>r.head_sha===sourceCommit&&r.head_branch==="main"&&r.event==="push"&&r.status==="completed"&&r.conclusion==="success"&&
+      r.path===".github/workflows/ci.yml"&&r.run_attempt===1&&r.repository?.id===1379020190&&r.head_repository?.id===1379020190))deny();
+}
 async function readRecoveryMetadataReceipt(env,locator,phase,kind,approval,evidence){
-  const receipt=rotationReceiptRequest(phase==="activate"?{...env,VM2_ROTATION_WITNESS_SHA256:env.VM2_RECOVERY_WITNESS_SHA256}:env,locator,phase,randomUUID(),evidence);
-  const request={receipt,kind,approval,catalogContractRevision:env.EXPECTED_CONTRACT_REVISION};
+  const request=recoveryMetadataRequest(env,locator,phase,kind,approval,evidence);
   if(!DIGEST.test(request.catalogContractRevision??""))deny();
   const token=await getIdentityToken(env,RECOVERY_AUDIENCE+jsonHash(request),fetch);
   const response=await boundedJson(await fetch(RECOVERY_ROUTE,{method:"POST",headers:{Authorization:"Bearer "+token,
@@ -437,19 +460,24 @@ function readProtectedRecoveryPlan(env,phase){
 async function recoveryPlacementMetadata(env,phase){
   if(env.EDGE_VM2_ROLLOUT_LANE!=="recovery-placement"||env.EDGE_VM2_NATIVE_ROTATION==="true")deny();
   const {plan,approval}=readProtectedRecoveryPlan(env,phase);
+  const artifactSource=approval.artifact?.sourceCommit;
+  if(!SHA.test(artifactSource??"")||artifactSource!==approval.binding?.sourceCommit||
+    !ID.test(approval.artifact?.runId??"")||!ID.test(approval.artifact?.artifactId??""))deny();
   let locator,verified,stageProof;
   if(phase==="stage"){
     if(!DIGEST.test(env.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256??"")||!DIGEST.test(env.MCP_VM2_PUBLISHER_GH_SHA256??""))deny();
-    locator=await officialArtifactLocator(env,{sourceCommit:env.GITHUB_SHA,activeDeploymentId:env.EXPECTED_ACTIVE_DEPLOYMENT_ID,
+    locator=await locateOfficialArtifact(env,{sourceCommit:artifactSource,activeDeploymentId:env.EXPECTED_ACTIVE_DEPLOYMENT_ID,
       activeVersionId:env.EXPECTED_ACTIVE_VERSION_ID});
+    if(locator.runId!==approval.artifact.runId||locator.artifactId!==approval.artifact.artifactId)deny();
+    await assertRecoveryArtifactCi(env,artifactSource);
     verified=await readFinalVm2OffArtifact(locator,{token:env.GH_TOKEN,trustedRoot:ROOT,
       trustedRootSha256:env.MCP_VM2_PUBLISHER_TRUSTED_ROOT_SHA256,ghSha256:env.MCP_VM2_PUBLISHER_GH_SHA256});
     if(witnessCommitment(verified)!==witnessCommitment(approval.artifact))deny();
   }else if(phase==="activate"){
-    locator={sourceCommit:env.GITHUB_SHA,runId:env.VM2_RECOVERY_ARTIFACT_RUN_ID,artifactId:env.VM2_RECOVERY_ARTIFACT_ID,
+    locator={sourceCommit:artifactSource,runId:env.VM2_RECOVERY_ARTIFACT_RUN_ID,artifactId:env.VM2_RECOVERY_ARTIFACT_ID,
       activeDeploymentId:env.EXPECTED_ACTIVE_DEPLOYMENT_ID,activeVersionId:env.EXPECTED_ACTIVE_VERSION_ID};
     if(locator.runId!==approval.artifact.runId||locator.artifactId!==approval.artifact.artifactId)deny();
-    stageProof=await observeSuccessfulStage(env,locator,true);
+    stageProof=await observeSuccessfulStage(env,{...locator,sourceCommit:env.GITHUB_SHA},true);
     // The exact successful protected stage independently verified this signed
     // artifact; the activation revalidates the same immutable receipt/policy.
     verified=approval.artifact;
@@ -461,7 +489,7 @@ async function recoveryPlacementMetadata(env,phase){
   if(JSON.stringify(readProtectedRecoveryPlan(env,phase))!==JSON.stringify({plan,approval}))deny();
   const witnessSha256=witnessCommitment({metadataCommitment:composed.metadataCommitment,placementWitnessSha256:composed.placementWitnessSha256,
     terminalSha256:composed.terminalSha256,approvedMigrationSha256:composed.approvedMigrationSha256,priorIntentSha256:witness.priorIntentSha256,consent:witness.consent,
-    sourceCommit:locator.sourceCommit,runId:locator.runId,artifactId:locator.artifactId});
+    sourceCommit:env.GITHUB_SHA,artifactSourceCommit:locator.sourceCommit,runId:locator.runId,artifactId:locator.artifactId});
   if(phase==="activate"&&witnessSha256!==env.VM2_RECOVERY_WITNESS_SHA256)deny();
   return {secretValues:composed.secretValues,witnessSha256,artifact:verified};
 }

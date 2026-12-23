@@ -39,7 +39,7 @@ test("acquisition-only request commits exact independently verified final artifa
 
 test("recovery metadata OIDC is separate, exact and cannot be mistaken for normal rotation",async()=>{
  const {readNativeRecoveryMetadataRequest,nativeRecoveryMetadataAudience,readNativeRecoveryMetadataOidcClaims}=await import("../src/control-plane/native-browser-rotation-receipt.js");
- const terminal=readNativeRecoveryMetadataRequest({receipt:req,kind:"terminal",approval:null,catalogContractRevision:"9".repeat(64)});
+ const terminal=readNativeRecoveryMetadataRequest({receipt:req,kind:"terminal",approval:null,catalogContractRevision:"9".repeat(64),artifactSourceCommit:sourceCommit});
  expect(terminal).not.toBeNull();const audience=await nativeRecoveryMetadataAudience(terminal!);
  expect(audience).toMatch(/^mcp-vm2-native-recovery-metadata:v1:[a-f0-9]{64}$/u);
  expect(readNativeRotationReceiptRequest(terminal)).toBeNull();
@@ -53,10 +53,30 @@ test("recovery metadata OIDC is separate, exact and cannot be mistaken for norma
    terminalSha256:"7".repeat(64),binding,issuerSpkiSha256:"8".repeat(64),artifact:{repositoryId:"1379020190",sourceCommit,archiveLength:100,
      archiveSha256:binding.archiveSha256,manifestSha256:"a".repeat(64),bundleSha256:"b".repeat(64),runId:req.runId,runAttempt:1,artifactId:req.artifactId},
    approvedMigrationSha256:"c".repeat(64)};
- const q={receipt:req,kind:"placement",approval,catalogContractRevision:"9".repeat(64)};
+ const priorArtifactSource="d".repeat(40);
+ const oldApproval={...approval,binding:{...binding,sourceCommit:priorArtifactSource},artifact:{...approval.artifact,sourceCommit:priorArtifactSource}};
+ const q={receipt:req,kind:"placement",approval:oldApproval,catalogContractRevision:"9".repeat(64),artifactSourceCommit:priorArtifactSource};
  const parsed=readNativeRecoveryMetadataRequest(q);expect(parsed).not.toBeNull();
  expect(await nativeRecoveryMetadataAudience(parsed!)).not.toBe(audience);
- expect(readNativeRecoveryMetadataRequest({...q,approval:{...approval,artifact:{...approval.artifact,artifactId:"999"}}})).toBeNull();
- expect(readNativeRecoveryMetadataRequest({...q,approval:{...approval,binding:{...binding,sourceCommit:"d".repeat(40)}}})).toBeNull();
+ expect(JSON.stringify(parsed)).toBe(JSON.stringify(q));
+ expect(readNativeRecoveryMetadataOidcClaims({...claims,aud:await nativeRecoveryMetadataAudience(parsed!)},parsed!,await nativeRecoveryMetadataAudience(parsed!),policy,now)).not.toBeNull();
+ expect(readNativeRecoveryMetadataOidcClaims({...claims,sha:priorArtifactSource,workflow_sha:priorArtifactSource,aud:await nativeRecoveryMetadataAudience(parsed!)},parsed!,await nativeRecoveryMetadataAudience(parsed!),policy,now)).toBeNull();
+ expect(readNativeRecoveryMetadataRequest({...q,artifactSourceCommit:sourceCommit})).toBeNull();
+ expect(readNativeRecoveryMetadataRequest({...terminal,artifactSourceCommit:priorArtifactSource})).toBeNull();
+ expect(readNativeRecoveryMetadataRequest({...q,approval:{...oldApproval,artifact:{...oldApproval.artifact,artifactId:"999"}}})).toBeNull();
+ expect(readNativeRecoveryMetadataRequest({...q,approval:{...oldApproval,binding:{...oldApproval.binding,sourceCommit:"e".repeat(40)}}})).toBeNull();
  expect(readNativeRecoveryMetadataRequest({...q,extra:"anything"})).toBeNull();
+});
+
+test("GitHub JWKS uses fixed URL, never follows redirects, and rejects non-200",async()=>{
+ const {fetchNativeRotationJwks}=await import("../src/control-plane/native-browser-rotation-receipt.js");
+ const url="https://token.actions.githubusercontent.com/.well-known/jwks";
+ let called=0;
+ const good:typeof fetch=async(input,init)=>{called++;expect(input).toBe(url);expect(init?.redirect).toBe("manual");return new Response("{}",{status:200});};
+ expect((await fetchNativeRotationJwks(url,{redirect:"error"},good)).status).toBe(200);
+ await expect(fetchNativeRotationJwks(url+"/wrong",{},good)).rejects.toThrow("refused");
+ expect(called).toBe(1);
+ for(const status of [301,302,307,308,404])await expect(fetchNativeRotationJwks(url,{},async()=>new Response(null,{status}))).rejects.toThrow("refused");
+ const redirected=new Response("{}");Object.defineProperty(redirected,"redirected",{value:true});
+ await expect(fetchNativeRotationJwks(url,{},async()=>redirected)).rejects.toThrow("refused");
 });

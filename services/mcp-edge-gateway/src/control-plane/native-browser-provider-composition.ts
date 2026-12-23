@@ -567,7 +567,7 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
       if(q.kind==="placement"&&(!a||a.operationId!==t.operationId||a.intentSha256!==t.intentSha256||
         a.hostQuiescentSha256!==t.hostQuiescentSha256||a.terminalSha256!==await vm2FailedBeforePeerTerminalSha256(t)||
         !same(stable(boot.binding),stable(a.binding))||a.binding.sourceCommit===boot.binding.sourceCommit||
-        a.binding.archiveSha256===boot.binding.archiveSha256||a.binding.sourceCommit!==r.sourceCommit))return null;
+        a.binding.archiveSha256===boot.binding.archiveSha256||a.binding.sourceCommit!==q.artifactSourceCommit))return null;
       return {activeDeploymentId:r.activeDeploymentId,activeVersionId:r.activeVersionId,catalogContractRevision:q.catalogContractRevision,
         priorIntent:old.intent,priorIntentSha256:old.intentSha256,terminal:t,consent};
     }
