@@ -111,8 +111,10 @@ export async function signVm2LaunchThroughBinding(binding: {
   }
   let reading = false;
   try {
+    // Older Workers reject redirect:"error" before dispatch. Never follow a redirect;
+    // the strict 200-only check below refuses the response on this fixed binding.
     const result = await binding.fetch("https://vm2-launch-signing.internal/v1/sign", {
-      method: "POST", redirect: "error", signal,
+      method: "POST", redirect: "manual", signal,
       headers: { "content-type": "application/json", authorization: "Bearer " + token },
       body: JSON.stringify({ intent: prepared.intent, intentSha256: prepared.intentSha256 }),
     });
