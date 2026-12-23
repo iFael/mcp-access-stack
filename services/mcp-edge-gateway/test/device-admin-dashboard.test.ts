@@ -1236,6 +1236,7 @@ describe("dedicated VM2 connection route, independent of the admin panel", () =>
         return { ...result, credentialVersion: await f.auth.viewerCredentialVersion() };
       },
       credentialVersion: () => f.auth.viewerCredentialVersion(),
+      runBrowserOnlyAuthorityMutation: work => work(),
     }, () => readBrowserOnlyEnrollmentRoutePolicy(env));
     const post = (body: Record<string, string>, cookie?: string) => route.handle(new Request(connection, {
       method: "POST",
@@ -1333,6 +1334,68 @@ describe("dedicated VM2 connection route, independent of the admin panel", () =>
     await t.f.auth.rotateOwnerPassword(replacementPassword);
     const currentCookie = await t.signIn(replacementPassword);
     expect((await t.get(enrolled.headers.get("location")!, currentCookie)).status).toBe(404);
+  });
+  it("reads only the current owner's exact observed native approval without performing another decision", async () => {
+    const t = await setup();
+    const { ownerUserId, registrationId, runtimeId, revision: slotRevision } = t.f.setting;
+    const redirectUri = "https://chatgpt.com/connector/oauth/synthetic-native-consent";
+    const registration = await t.f.auth.handle(new Request(ownerOrigin + "/register", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [redirectUri] }),
+    }));
+    expect(registration?.status).toBe(201);
+    const { client_id: clientId } = await registration!.json() as { client_id: string };
+    const native = { version: 2, scope: "personal-public-https-v1", revision: 3, clientId, redirectUri,
+      profileId: "native-fixture", sourceCommit: "a".repeat(40), archiveSha256: "b".repeat(64),
+      catalogContractRevision: "c".repeat(64) };
+    const ingress = { version: 1, enabled: true, slotId: "auxiliary", purpose: "browser-only",
+      ownerUserId, registrationId, runtimeId, slotRevision, audience: ownerOrigin + "/connector",
+      enrollmentOperationId: crypto.randomUUID(), keyVersion: 1, keyFingerprint: t.e.candidate.keyFingerprint,
+      ingressSha256: "d".repeat(64), expiresAt: t.e.expiresAt };
+    Object.assign(t.env, { MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY: JSON.stringify(native),
+      MCP_BROWSER_ONLY_PROTECTED_INGRESS: JSON.stringify(ingress) });
+    const cookie = await t.signIn();
+    const pin = await t.readConfirmation(await t.post({ action: "begin_pin", fingerprint: ingress.keyFingerprint }, cookie));
+    expect((await t.post({ action: "confirm_pin", ...pin, owner_password: ownerPassword }, cookie)).status).toBe(303);
+    const shown = await t.readConfirmation(await t.post({ action: "begin_native" }, cookie));
+    const location = (operationId: string) => connection + "?action=native&operation_id=" + operationId;
+    expect((await t.get(location(shown.operation_id), cookie)).status).toBe(404);
+
+    const approved = await t.post({ action: "confirm_native", ...shown, owner_password: ownerPassword }, cookie);
+    expect(approved.status).toBe(303);
+    expect(approved.headers.get("location")).toBe("/setup/vm2?action=native&operation_id=" + shown.operation_id);
+    const key = "account:browser-only-native-consent:v1:auxiliary";
+    const row = await t.f.storage.get<{ observedAtMs: number }>(key);
+    expect(row?.observedAtMs).toEqual(expect.any(Number));
+    const stored = structuredClone(t.f.storage.values);
+    const receipt = await t.get(location(shown.operation_id), cookie);
+    expect(receipt.status).toBe(200);
+    expect(receipt.headers.get("cache-control")).toBe("no-store");
+    const body = await receipt.text();
+    expect(body).toContain("Nenhum navegador foi ativado");
+    expect(body).toContain("observedAtMs: <code>" + row!.observedAtMs + "</code>");
+    for (const privateValue of [cookie, ownerPassword, ownerUserId, registrationId, runtimeId, ingress.ingressSha256]) {
+      expect(body).not.toContain(privateValue);
+    }
+    expect((await t.get(location(shown.operation_id))).status).toBe(404);
+    expect((await t.get(location(shown.operation_id), t.f.cookie)).status).toBe(404);
+    expect((await t.get(location(crypto.randomUUID()), cookie)).status).toBe(404);
+    expect(t.f.storage.values).toEqual(stored);
+
+    Object.assign(t.env, { MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY: JSON.stringify({ ...native, revision: native.revision + 1 }) });
+    expect((await t.get(location(shown.operation_id), cookie)).status).toBe(404);
+    Object.assign(t.env, { MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY: JSON.stringify(native),
+      MCP_BROWSER_ONLY_PROTECTED_INGRESS: JSON.stringify({ ...ingress, keyFingerprint: "8".repeat(64) }) });
+    expect((await t.get(location(shown.operation_id), cookie)).status).toBe(404);
+    Object.assign(t.env, { MCP_BROWSER_ONLY_PROTECTED_INGRESS: JSON.stringify(ingress) });
+    await t.f.storage.put(key, { ...row, observedAtMs: null });
+    expect((await t.get(location(shown.operation_id), cookie)).status).toBe(404);
+    await t.f.storage.put(key, row);
+    const revoked = await t.readConfirmation(await t.post({ action: "begin_native_revoke" }, cookie));
+    const revocation = await t.post({ action: "confirm_native_revoke", ...revoked, owner_password: ownerPassword }, cookie);
+    expect(revocation.status).toBe(200);
+    expect(await revocation.text()).not.toContain("observedAtMs");
+    expect((await t.get(location(shown.operation_id), cookie)).status).toBe(404);
+    expect((await t.get(location(revoked.operation_id), cookie)).status).toBe(404);
   });
   it("uses the protected ingress enrollment and requires an independent sites decision without starting a connector", async () => {
     const t = await setup();

@@ -65,7 +65,7 @@ function redirect(location: string, cookie?: string): Response {
   return new Response(null, { status: 303, headers: values });
 }
 
-function reconciliation(action: "slot" | "pin" | "sites", operationId: string): Response {
+function reconciliation(action: "slot" | "pin" | "sites" | "native", operationId: string): Response {
   return redirect(BROWSER_ONLY_ENROLLMENT_PATH + "?" + new URLSearchParams({ action, operation_id: operationId }));
 }
 
@@ -132,6 +132,18 @@ export class BrowserOnlyEnrollmentRoute {
               : status === "unconfirmed" ? page("<p>A decisão ainda não foi confirmada. Não reenvie a confirmação.</p>", 503)
               : empty(404);
           }
+          if (action === "native" && operationId && policy.nativeProvider) {
+            const keyFingerprint = await publicFingerprint(publicSpki);
+            if (!keyFingerprint) return empty(404);
+            const observedAtMs = await this.native.readObservedApproval(request, operationId, keyFingerprint);
+            if (observedAtMs === null) return empty(404);
+            const current = this.readPolicy();
+            if (!current?.policy.nativeProvider || !publicSpki.every((byte, i) => current.publicSpki[i] === byte)) {
+              return empty(404);
+            }
+            return page("<p>Decisão registrada. Nenhum navegador foi ativado por esta autorização.</p>" +
+              "<p>observedAtMs: <code>" + observedAtMs + "</code></p>" + refresh);
+          }
           if (action === "pin") {
             const keyFingerprint = await publicFingerprint(publicSpki);
             if (!keyFingerprint) return empty(404);
@@ -196,8 +208,9 @@ export class BrowserOnlyEnrollmentRoute {
       if (action === "confirm_native" || action === "confirm_native_revoke") {
         if (!policy.nativeProvider || !hasFormFields(fields,["action","operation_id","confirmation_digest","owner_password"])||!operationId) return empty(400);
         const state=await this.native.confirm(request,action==="confirm_native"?"approve":"revoke",operationId,confirmationDigest,passwordInput);
-        return state==="recorded"?page("<p>Decisão registrada. Nenhum navegador foi ativado.</p>"+refresh):
-          state==="unconfirmed"?page("<p>Decisão ainda não confirmada. Não reenvie.</p>",503):empty(403);
+        if (state === "recorded") return action === "confirm_native" ? reconciliation("native", operationId)
+          : page("<p>Decisão registrada. Nenhum navegador foi ativado.</p>" + refresh);
+        return state==="unconfirmed"?page("<p>Decisão ainda não confirmada. Não reenvie.</p>",503):empty(403);
       }
       if (action === "begin_sites" || action === "begin_sites_revoke") {
         if (!route.siteCeiling) return empty(404);

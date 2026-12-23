@@ -2,7 +2,7 @@ import { verifyPinnedOwnerPassword } from "@mcp-access-stack/mcp-owner-auth";
 import { pendingBrowserOnlyEnrollmentKey } from "./account-store.js";
 import { dashboardTransaction,reserveBrowserOnlyPasswordAttempt,type AdminStorage,type DeviceAdminDashboard } from "./device-admin-dashboard.js";
 import { readPendingBrowserOnlyEnrollment } from "./browser-only-pending-enrollment.js";
-import { nativeProviderConsentFacts,readNativeConsentRow,NATIVE_BROWSER_PROVIDER_CONSENT_KEY,type NativeBrowserProviderConsent } from "./native-browser-provider-authority.js";
+import { nativeProviderConsentFacts,readCurrentNativeBrowserProviderConsent,readNativeConsentRow,NATIVE_BROWSER_PROVIDER_CONSENT_KEY,type NativeBrowserProviderConsent } from "./native-browser-provider-authority.js";
 import { isCurrentBrowserOnlyInitialEnrollmentPolicy,type BrowserOnlyInitialEnrollmentPolicy } from "./runtime.js";
 
 const DRAFT="account:browser-only-native-consent-draft:v1:auxiliary",WINDOW=120_000;
@@ -52,6 +52,29 @@ export class BrowserOnlyNativeProviderConsent{
       await tx.put(DRAFT,{...draft,confirmationDigest} satisfies Draft);
       return {...draft,confirmationDigest,facts:state.facts};
     });
+  }
+  /** This is an observation of the already approved row, never a second approval. */
+  async readObservedApproval(request: Request, operationId: string, keyFingerprint: string): Promise<number | null> {
+    if (request.method !== "GET" || request.signal.aborted || !UUID.test(operationId) || !DIGEST.test(keyFingerprint)) return null;
+    const transact = dashboardTransaction(this.storage);
+    if (!transact) return null;
+    try {
+      return await transact(async tx => {
+        const policy = this.getPolicy();
+        if (!policy?.nativeProvider || !policy.deploymentIngress) return null;
+        const actor = await this.owner.readBrowserOnlyConnectionOwner(tx, request, policy.slot);
+        if (!actor) return null;
+        const pending = await readPendingBrowserOnlyEnrollment(
+          await tx.get(pendingBrowserOnlyEnrollmentKey(policy.slot.registrationId)), policy.slot);
+        if (!pending || pending.pin.keyFingerprint !== keyFingerprint) return null;
+        const consent = await readCurrentNativeBrowserProviderConsent(tx, policy, pending);
+        if (!consent || consent.operationId !== operationId || consent.facts.ownerUserId !== actor.userId ||
+            consent.facts.credentialVersion !== actor.credentialVersion || Date.now() >= actor.expiresAt ||
+            request.signal.aborted || !policy.nativeProvider.stillConfigured() ||
+            !policy.deploymentIngress.stillConfigured()) return null;
+        return consent.observedAtMs;
+      });
+    } catch { return null; }
   }
   async confirm(request:Request,action:Action,id:string,supplied:string|null,password:string|null):Promise<"recorded"|"denied"|"unconfirmed">{
     if(!UUID.test(id)||!supplied||!DIGEST.test(supplied)||!password||password.length>2048)return "denied";
