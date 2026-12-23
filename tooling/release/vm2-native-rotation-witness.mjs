@@ -1,7 +1,7 @@
 import {readVm2AutomationBindings,vm2AutomationCommitment} from "./edge-vm2-launch-rollout.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { compareWorkerVersions } from "./compare-cloudflare-worker-versions.mjs";
@@ -59,7 +59,7 @@ export function rotationReceiptRequest(env, locator, phase, nonce = randomUUID()
   }
   const observation = evidence?.deploymentObservation;
   const now = Date.now();
-  const recent = timestamp => Number.isSafeInteger(timestamp) && timestamp > 0 && timestamp <= now && now - timestamp <= 60000;
+  const recent = timestamp => Number.isSafeInteger(timestamp) && timestamp > 0 && timestamp <= now && now - timestamp < 60000;
   if (!exact(observation,["activeDeploymentId","activeVersionId","candidateVersionId","observedAtMs","apiEvidenceSha256"]) ||
       observation.activeDeploymentId !== locator.activeDeploymentId || observation.activeVersionId !== locator.activeVersionId ||
       observation.candidateVersionId !== (activate ? request.candidateVersionId : null) ||
@@ -206,24 +206,61 @@ async function observeDeployment(env, locator, phase) {
     apiEvidenceSha256:witnessCommitment(proof)};
 }
 
-async function observeSuccessfulStage(env, locator, recovery=false, reviewed=false) {
+async function readReviewedStageJob(archive,exec){
+  // Parse only the pinned member, without extracting archive paths.
+  // GitHub CLI cannot attach step names to this aggregate job log.
+  const scratch=await mkdtemp("/tmp/mcp-vm2-reviewed-stage-");
+  try{
+    const zip=scratch+"/logs.zip";
+    await writeFile(zip,archive,{mode:0o600,flag:"wx"});
+    const {stdout:job}=await exec("/usr/bin/unzip",["-p",zip,"0_stage.txt"],{
+      env:{PATH:"/usr/bin:/bin",LC_ALL:"C"},encoding:"buffer",timeout:3000,maxBuffer:87978,
+    });
+    if(job.length!==87978||
+      createHash("sha256").update(job).digest("hex")!=="a1caa72dd22d50cd9af95278f93ce1f0aee6b10c46b3e939ed0a1b9c4f56f568") deny();
+    return job.toString("utf8");
+  }finally{
+    await rm(scratch,{recursive:true,force:true});
+  }
+}
+
+export async function observeSuccessfulStage(env, locator, recovery=false, reviewed=false, exec=run) {
   const stageRunId=env.EDGE_CATALOG_STAGE_RUN_ID, stageOperationId=env.EDGE_CATALOG_STAGE_OPERATION_ID;
   const candidate=env.STAGED_VERSION_ID, witnessSha256=recovery?env.VM2_RECOVERY_WITNESS_SHA256:env.VM2_ROTATION_WITNESS_SHA256;
   if (!ID.test(stageRunId??"") || !UUID.test(stageOperationId??"") || !UUID.test(candidate??"") ||
       !DIGEST.test(witnessSha256??"") || !tokenOk(env.GH_TOKEN)) deny();
   // Same ephemeral job actions:read credential; bounded child, never shell.
   const options={env:{PATH:"/usr/bin:/bin",LC_ALL:"C",GH_TOKEN:env.GH_TOKEN,GH_PROMPT_DISABLED:"1",
-    GH_NO_UPDATE_NOTIFIER:"1",HOME:env.RUNNER_TEMP,GH_CONFIG_DIR:env.RUNNER_TEMP},timeout:20000,maxBuffer:8*1024*1024};
-  const [metadata,log]=await Promise.all([
-    run("/usr/bin/gh",["api","--hostname","github.com","repos/iFael/mcp-access-stack/actions/runs/"+stageRunId],options),
-    run("/usr/bin/gh",["run","view",stageRunId,"--repo","iFael/mcp-access-stack","--log"],options),
-  ]);
-  const job=JSON.parse(metadata.stdout);
-  if (String(job.id)!==stageRunId || !Number.isSafeInteger(job.workflow_id) || job.workflow_id<1 || (reviewed && job.workflow_id!==reviewedStageWorkflowId) || job.head_sha!==locator.sourceCommit || job.head_branch!=="main" ||
-      job.event!=="workflow_dispatch" || job.status!=="completed" || job.conclusion!=="success" || job.run_attempt!==1 ||
-      job.path!==".github/workflows/edge-cas-candidate-stage.yml" || job.display_title!=="mcp-edge-stage-"+stageOperationId ||
-      String(job.repository?.id)!=="1379020190" || String(job.head_repository?.id)!=="1379020190") deny();
-  const verifiedLines=readVm2StageReceiptLines(log.stdout,{locator,stageOperationId,candidate,witnessSha256,recovery});
+    GH_NO_UPDATE_NOTIFIER:"1",HOME:env.RUNNER_TEMP,GH_CONFIG_DIR:env.RUNNER_TEMP},timeout:20000,maxBuffer:8*1024*1024,
+    ...(reviewed?{signal:AbortSignal.timeout(20000)}:{})};
+  if(reviewed&&(!recovery||stageRunId!=="51385270870")) deny();
+  const endpoint="repos/iFael/mcp-access-stack/actions/runs/"+stageRunId;
+  const api=(path,requestOptions=options)=>exec("/usr/bin/gh",["api","--hostname","github.com",path],requestOptions);
+  const readRun=async()=>{
+    const {stdout}=await api(endpoint);
+    const job=JSON.parse(stdout);
+    if (String(job.id)!==stageRunId || !Number.isSafeInteger(job.workflow_id) || job.workflow_id<1 ||
+        (reviewed && job.workflow_id!==reviewedStageWorkflowId) || job.head_sha!==locator.sourceCommit || job.head_branch!=="main" ||
+        job.event!=="workflow_dispatch" || job.status!=="completed" || job.conclusion!=="success" || job.run_attempt!==1 ||
+        job.path!==".github/workflows/edge-cas-candidate-stage.yml" || job.display_title!=="mcp-edge-stage-"+stageOperationId ||
+        String(job.repository?.id)!=="1379020190" || String(job.head_repository?.id)!=="1379020190") deny();
+    return job;
+  };
+  let job,log;
+  if(reviewed){
+    // The preflight uses the run archive. With no attempt suffix, confirm
+    // attempt 1 both before and after retrieval, then verify the pinned bytes.
+    job=await readRun();
+    const {stdout:archive}=await api(endpoint+"/logs",{...options,encoding:"buffer",maxBuffer:512*1024});
+    await readRun();
+    log=await readReviewedStageJob(archive,exec);
+  }else{
+    [job,log]=await Promise.all([readRun(),
+      exec("/usr/bin/gh",["run","view",stageRunId,"--repo","iFael/mcp-access-stack","--log"],options).then(result=>result.stdout),
+    ]);
+  }
+  const verifiedLines=readVm2StageReceiptLines(log,{locator,stageRunId,stageOperationId,candidate,witnessSha256,recovery},
+    {reviewedJobLog:reviewed});
   const actual={id:job.id,workflow_id:job.workflow_id,path:job.path,head_sha:job.head_sha,head_branch:job.head_branch,
     event:job.event,status:job.status,conclusion:job.conclusion,run_attempt:job.run_attempt,display_title:job.display_title,
     repository_id:job.repository.id,head_repository_id:job.head_repository.id,receiptLines:verifiedLines};
@@ -402,18 +439,20 @@ async function assertRecoveryArtifactCi(env,sourceCommit){
     !ci.workflow_runs.some(r=>r.head_sha===sourceCommit&&r.head_branch==="main"&&r.event==="push"&&r.status==="completed"&&r.conclusion==="success"&&
       r.path===".github/workflows/ci.yml"&&r.run_attempt===1&&r.repository?.id===1379020190&&r.head_repository?.id===1379020190))deny();
 }
-async function readRecoveryMetadataReceipt(env,locator,phase,kind,approval,evidence){
-  const request=recoveryMetadataRequest(env,locator,phase,kind,approval,evidence);
-  if(!DIGEST.test(request.catalogContractRevision??""))deny();
-  const token=await getIdentityToken(env,RECOVERY_AUDIENCE+jsonHash(request),fetch);
-  const response=await boundedJson(await fetch(RECOVERY_ROUTE,{method:"POST",headers:{Authorization:"Bearer "+token,
-    "Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify(request),redirect:"error",cache:"no-store",signal:AbortSignal.timeout(30000)}),16384);
+export function verifyRecoveryMetadataReply(response,request){
   const w=response?.witness;
   if(!exact(response,["version","request","witness"])||response.version!==1||JSON.stringify(response.request)!==JSON.stringify(request)||
     !exact(w,["activeDeploymentId","activeVersionId","catalogContractRevision","priorIntent","priorIntentSha256","terminal","consent","placementWitness"])||
-    w.activeDeploymentId!==locator.activeDeploymentId||w.activeVersionId!==locator.activeVersionId||w.catalogContractRevision!==request.catalogContractRevision||
-    (kind==="terminal"?w.placementWitness!==null:!w.placementWitness))deny();
+    w.activeDeploymentId!==request.receipt.activeDeploymentId||w.activeVersionId!==request.receipt.activeVersionId||
+    w.catalogContractRevision!==request.catalogContractRevision||(request.kind==="terminal"?w.placementWitness!==null:!w.placementWitness))deny();
   return w;
+}
+async function readRecoveryMetadataReceipt(env,locator,phase,kind,approval,evidence){
+  const request=recoveryMetadataRequest(env,locator,phase,kind,approval,evidence);
+  const token=await getIdentityToken(env,RECOVERY_AUDIENCE+jsonHash(request),fetch);
+  const response=await boundedJson(await fetch(RECOVERY_ROUTE,{method:"POST",headers:{Authorization:"Bearer "+token,
+    "Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify(request),redirect:"error",cache:"no-store",signal:AbortSignal.timeout(30000)}),16384);
+  return verifyRecoveryMetadataReply(response,request);
 }
 /** Explicit read-only stage invocation, never runs the version upload. Output
  * only the exact terminal commitment tuple; no identity/consent/token values. */

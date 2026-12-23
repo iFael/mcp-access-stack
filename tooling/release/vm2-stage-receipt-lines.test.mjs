@@ -39,3 +39,22 @@ test("rejects missing source/input, duplicate, wrong step/job, malformed prefix,
   lines.slice(1).join("\n"),
  ])assert.throws(()=>readVm2StageReceiptLines(bad,input),/EDGE_VM2_ROTATION_WITNESS_UNVERIFIED/);
 });
+
+test("reviewed historical stage accepts the exact official aggregate job receipts only", () => {
+ // These are the sanitized marker rows from the actual 0_stage.txt entry of run 51385270870.
+ const timestamps=["16:45:10.5435574","16:46:02.6025296","16:46:12.2924813","16:46:29.8173489","16:46:29.8179115"];
+ const rows=lines.map((line,i)=>"2026-12-23T"+timestamps[i]+"Z "+line.split("Z ")[1]);
+ const aggregate=rows.join("\n")+"\n";
+ const reviewed={...input,stageRunId:"51385270870",locator:{...input.locator,sourceCommit:"f70276023081a64cb43b8b7e1f8ac6d4dfaef4e5"}};
+ const cliLog=rows.map(row=>"stage\tUNKNOWN STEP\t"+row).join("\n");
+ assert.throws(()=>readVm2StageReceiptLines(cliLog,input),/EDGE_VM2_ROTATION_WITNESS_UNVERIFIED/);
+ assert.deepEqual(readVm2StageReceiptLines(aggregate,reviewed,{reviewedJobLog:true}),exactPayloadOrder);
+ for (const bad of [
+  aggregate.replace(timestamps[0],"16:45:10.5435575"),aggregate+rows[0]+"\n",
+  aggregate.replace("source=input","source=cloudflare"),rows.slice(1).join("\n"),cliLog,
+ ]) assert.throws(()=>readVm2StageReceiptLines(bad,reviewed,{reviewedJobLog:true}),/EDGE_VM2_ROTATION_WITNESS_UNVERIFIED/);
+ for (const bad of [
+  {...reviewed,recovery:false},{...reviewed,stageRunId:"51385270871"},
+  {...reviewed,locator:{...reviewed.locator,sourceCommit:"0".repeat(40)}},
+ ]) assert.throws(()=>readVm2StageReceiptLines(aggregate,bad,{reviewedJobLog:true}),/EDGE_VM2_ROTATION_WITNESS_UNVERIFIED/);
+});

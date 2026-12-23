@@ -120,9 +120,11 @@ jobs:
             --jq '[.head_sha,.head_branch,.event,.status,.conclusion,.run_attempt,.path,.head_repository.full_name,.display_title] | @tsv')"
           IFS=$'\t' read -r stage_sha stage_branch stage_event stage_status stage_conclusion stage_attempt stage_path stage_repo stage_title <<< "$stage"
           # Exact prior stage is the sole opt-in exception; publish independently checks its immutable lineage.
-          reviewed_operation="e221fc25-2142-4b4a-bb44-a818471ea1b5"
+          reviewed_operation="7ffad7f1-89f2-4604-99da-b99d35cd64f3"
+          [[ "$OPERATION_ID" != "e221fc25-2142-4b4a-bb44-a818471ea1b5" ]]
           if [[ "$EDGE_VM2_REVIEWED_STAGE_CONTINUATION" == true ]]; then
             [[ "$OPERATION_ID" == "$reviewed_operation" && "$EDGE_VM2_ROLLOUT_LANE" == recovery-placement && "$EDGE_VM2_NATIVE_ROTATION" == false ]]
+            [[ "$GITHUB_REF_PROTECTED" == true ]]
             [[ "$STAGE_RUN_ID" == 51385270870 && "$stage_sha" == f70276023081a64cb43b8b7e1f8ac6d4dfaef4e5 ]] || { echo "::error::EDGE_CATALOG_REVIEWED_CONTINUATION_STAGE"; exit 1; }
           else
             [[ "$EDGE_VM2_REVIEWED_STAGE_CONTINUATION" == false && "$OPERATION_ID" != "$reviewed_operation" ]]
@@ -231,7 +233,7 @@ jobs:
         with:
           ref: ${{ inputs.expected_main_sha }}
           persist-credentials: false
-          fetch-depth: ${{ inputs.vm2_reviewed_stage_continuation && 3 || 1 }}
+          fetch-depth: ${{ inputs.vm2_reviewed_stage_continuation && 4 || 1 }}
       - name: Set up Node.js 26
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
