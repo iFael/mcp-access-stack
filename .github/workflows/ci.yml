@@ -461,7 +461,7 @@ jobs:
           python3 -I -B -m unittest discover -s deploy/linux/vm2-off-approval -p 'test_vm2_off_approval.py'
           python3 -I -B deploy/linux/browser-only-vm2-off-install.test.py
           python3 -I -B deploy/linux/mcp-vm2-browser-only-launcher.test.py
-          python3 -I -B deploy/linux/mcp-vm2-launch-broker.test.py -k kernel_witness
+          python3 -I -B deploy/linux/mcp-vm2-launch-broker.test.py -k kernel_witness -k broker_off_probe_sandbox
           python3 -I -B deploy/linux/mcp-vm2-snap-runtime-supervisor.test.py
 
       - name: Require the composed Linux B Worker IPC case

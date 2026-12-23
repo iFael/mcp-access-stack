@@ -31,6 +31,35 @@ def genesis():
 
 
 class HostBroker(unittest.TestCase):
+    def test_broker_off_probe_sandbox_retains_only_existing_setuid_ambient(self):
+        unit = _path.with_name("mcp-vm2-launch-broker@.service.in").read_text(encoding="ascii")
+        service = unit.partition("[Service]")[2]
+        pairs = [line.split("=", 1) for line in service.splitlines() if line and not line.startswith("#")]
+        props = dict(pairs)
+        self.assertEqual(len(props), len(pairs))
+        self.assertEqual(props, {
+            "Type": "oneshot",
+            "User": "root",
+            "Group": "root",
+            "ExecStart": "/usr/bin/python3 -I -B /opt/mcp-vm2-browser-only/bootstrap/mcp-vm2-launch-broker.py",
+            "StandardInput": "socket",
+            "StandardOutput": "null",
+            "StandardError": "null",
+            "WorkingDirectory": "/",
+            "UMask": "0077",
+            "TimeoutStartSec": "40s",
+            "NoNewPrivileges": "yes",
+            "CapabilityBoundingSet": "CAP_SETUID CAP_SETGID",
+            "AmbientCapabilities": "CAP_SETUID",
+            "RestrictAddressFamilies": "AF_UNIX",
+            "ProtectSystem": "strict",
+            "ReadWritePaths": "/var/lib/mcp-vm2-launch-broker",
+            "ProtectControlGroups": "yes",
+            "ProtectKernelTunables": "yes",
+            "ProtectKernelModules": "yes",
+            "PrivateTmp": "yes",
+        })
+
     def test_kernel_witness_requires_exact_dedicated_chain_and_drop(self):
         cgroup = "user.slice/user-993.slice"
         def match(left, right):

@@ -15,6 +15,7 @@ UMask=0077
 TimeoutStartSec=40s
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+AmbientCapabilities=CAP_SETUID
 RestrictAddressFamilies=AF_UNIX
 ProtectSystem=strict
 ReadWritePaths=/var/lib/mcp-vm2-launch-broker

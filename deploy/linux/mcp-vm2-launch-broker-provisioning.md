@@ -42,6 +42,14 @@ One protected host administrator operation (not a new per-launch approval) must:
   exact expected previous generation; Edge separately proves actual ticket
   expiry and enrollment freshness.
 
+On systemd v255, this sandbox explicitly keeps only the existing
+`CAP_SETUID` ambient so the broker can lower its fixed read-only OFF probe to
+the dedicated browser UID/GID. Keep `NoNewPrivileges=yes`, the existing
+`CAP_SETUID CAP_SETGID` bounding set, and all remaining sandbox controls.
+The probe switches to the exact non-root identity and must not retain
+effective, permitted or ambient capabilities across execution. Verify this
+once at protected bootstrap provisioning; never run the OFF probe as root.
+
 Policy writers must acquire the same exclusive operation lock and rewrite the
 sealed policy atomically. Disable it to deny future starts; in-flight work may
 already be dispatched. Also revoke the independent issuer/Edge policy and wait
