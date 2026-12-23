@@ -275,6 +275,15 @@ async function readAcquisitionCatalog(env, artifact) {
   return metadata.contractRevision;
 }
 
+export function readArtifactAcquisitionReceipt(reply, locator, approvedArtifact, catalogContractRevision) {
+  if (!exact(reply,["version","status","operationId","planSha256","artifact","catalogContractRevision","candidate"]) ||
+      !DIGEST.test(catalogContractRevision??"") || reply.catalogContractRevision!==catalogContractRevision ||
+      reply.version!==1 || reply.status!=="candidate-verified-off" || !UUID.test(reply.operationId??"") ||
+      !DIGEST.test(reply.planSha256??"") || witnessCommitment(reply.artifact)!==witnessCommitment(approvedArtifact) ||
+      reply.candidate!=="candidate-"+locator.sourceCommit+"-"+approvedArtifact.archiveSha256.slice(0,16)) deny();
+  return {operationId:reply.operationId,planSha256:reply.planSha256};
+}
+
 export async function acquireStageNativeArtifact(env) {
   try {
     if (env.EDGE_VM2_ACQUIRE_ONLY!=="true" || env.EDGE_VM2_NATIVE_ROTATION!=="true" ||
@@ -306,11 +315,7 @@ export async function acquireStageNativeArtifact(env) {
     const reply=await boundedJson(await fetch(ORIGIN+"/internal/vm2-native/v1/acquire-artifact",{
       method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json",Accept:"application/json"},
       body:JSON.stringify({request,downloadUrl}),redirect:"error",cache:"no-store",signal:AbortSignal.timeout(45000)}),32768);
-    if (!exact(reply,["version","status","operationId","planSha256","artifact","candidate"]) ||
-      reply.version!==1 || reply.status!=="candidate-verified-off" || !UUID.test(reply.operationId??"") ||
-      !DIGEST.test(reply.planSha256??"") || witnessCommitment(reply.artifact)!==witnessCommitment(verified.approvedArtifact) ||
-      reply.candidate!=="candidate-"+locator.sourceCommit+"-"+verified.approvedArtifact.archiveSha256.slice(0,16)) deny();
-    return {operationId:reply.operationId,planSha256:reply.planSha256};
+    return readArtifactAcquisitionReceipt(reply, locator, verified.approvedArtifact, catalogContractRevision);
   }catch{deny();}
 }
 

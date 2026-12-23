@@ -22,6 +22,7 @@ test("classifies Cloudflare immutable-version lookup failures without exposing r
   assert.equal(classifyVersionLookupStatus(503), "VERSION_LOOKUP_UNAVAILABLE");
 });
 import { CATALOG } from "./activate-edge-catalog.mjs";
+import { readArtifactAcquisitionReceipt } from "./vm2-native-rotation-witness.mjs";
 
 const deployment = "10535ed8-c51b-418e-a387-3cf9ba8fde82";
 const version = "7b536d5f-8afb-4da0-927e-44cf6e23b6d6";
@@ -31,6 +32,24 @@ const nonTargetRevision = CATALOG.previousRevision !== revision
 const base = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const config = JSON.parse(await readFile(path.join(base, "services/mcp-edge-gateway/wrangler.jsonc"), "utf8"));
 const manifest = await readFile(path.join(base, "services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts"), "utf8");
+
+
+test("accepts the exact VM2 acquisition receipt only for the generated catalog revision", () => {
+  const locator = {sourceCommit:"a".repeat(40)};
+  const artifact = {repositoryId:"1379020190",sourceCommit:locator.sourceCommit,archiveLength:123456,
+    archiveSha256:"b".repeat(64),manifestSha256:"c".repeat(64),bundleSha256:"d".repeat(64),
+    runId:"12345",runAttempt:1,artifactId:"67890"};
+  // The protected Edge acquisition route returns this exact root/relay shape.
+  const reply = {version:1,status:"candidate-verified-off",
+    operationId:"11111111-2222-4333-8444-555555555557",planSha256:"e".repeat(64),artifact,
+    catalogContractRevision:revision,candidate:"candidate-"+locator.sourceCommit+"-"+artifact.archiveSha256.slice(0,16)};
+  const read = value => readArtifactAcquisitionReceipt(value,locator,artifact,revision);
+  assert.deepEqual(read(reply),{operationId:reply.operationId,planSha256:reply.planSha256});
+  const {catalogContractRevision: _required, ...missing} = reply;
+  for (const value of [missing, {...reply,catalogContractRevision:nonTargetRevision}, {...reply,extra:true}]) {
+    assert.throws(() => read(value), /EDGE_VM2_ROTATION_WITNESS_UNVERIFIED/u);
+  }
+});
 
 
 test("post-upload GET retries only bounded transient responses, with no second upload", async () => {
