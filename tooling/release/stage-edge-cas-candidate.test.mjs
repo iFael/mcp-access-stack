@@ -315,7 +315,7 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
     "expected_contract_revision"]) {
     assert.equal(yaml.on.workflow_dispatch.inputs[name].required, false, name);
   }
-  assert.deepEqual(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch", "preserve","recovery-observe","recovery-terminal","recovery-placement"]);
+  assert.deepEqual(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch", "preserve","recovery-observe","recovery-preserve","recovery-terminal","recovery-placement"]);
   assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
   assert.equal(yaml.on.workflow_dispatch.inputs.vm2_rollout_lane.required, false);
   const acquisitionInput=yaml.on.workflow_dispatch.inputs.vm2_acquire_only;
@@ -370,9 +370,9 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
     assert.equal(step.env.EDGE_CAS_STAGE_OPERATION_ID, "${{ inputs.operation_id }}");
   }
   assert.match(steps[upload].run, /--secrets-file ["']?\$RUNNER_TEMP\/edge-cas-candidate-secrets\.json/u);
-  assert.match(steps[upload].run, /if \[\[ "\$EDGE_VM2_ROLLOUT_LANE" != preserve && "\$EDGE_VM2_ROLLOUT_LANE" != recovery-observe \]\]; then\n\s+trap .*?\n\s+#.*?\n\s+node tooling\/release\/stage-edge-cas-candidate\.mjs secret-file\n\s+secret_args=\(--secrets-file .*?\)\n[ \t]*fi/u);
+  assert.match(steps[upload].run, /if \[\[ "\$EDGE_VM2_ROLLOUT_LANE" != preserve && "\$EDGE_VM2_ROLLOUT_LANE" != recovery-observe && "\$EDGE_VM2_ROLLOUT_LANE" != recovery-preserve \]\]; then\n\s+trap .*?\n\s+#.*?\n\s+node tooling\/release\/stage-edge-cas-candidate\.mjs secret-file\n\s+secret_args=\(--secrets-file .*?\)\n[ \t]*fi/u);
   assert.ok(steps[upload].run.includes('"${secret_args[@]}"'));
-  assert.match(guard.run,/preserve\|recovery-observe\|recovery-terminal\|recovery-placement\)\n\s+\[\[ "\$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ \$uuid && "\$EXPECTED_ACTIVE_VERSION_ID" =~ \$uuid \]\]\n\s+\[\[ "\$EXPECTED_CONTRACT_REVISION" =~ \^\[a-f0-9\]\{64\}\$ \]\]/u);
+  assert.match(guard.run,/preserve\|recovery-observe\|recovery-preserve\|recovery-terminal\|recovery-placement\)\n\s+\[\[ "\$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ \$uuid && "\$EXPECTED_ACTIVE_VERSION_ID" =~ \$uuid \]\]\n\s+\[\[ "\$EXPECTED_CONTRACT_REVISION" =~ \^\[a-f0-9\]\{64\}\$ \]\]/u);
   for (const [name, expression] of Object.entries(steps[upload].env)) {
     if (/^MCP_(?:CONTRACT_PREPARE_TOKEN|BROWSER_ONLY_|VM2_(?:HOST_LAUNCH_POLICY|LAUNCH_))/.test(name)) {
       assert.doesNotMatch(expression, /'preserve'/u);
@@ -815,6 +815,18 @@ test("recovery observation is read-only metadata, placement adds exact approval 
  assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-observe",false,auto),"unverified");
  assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-placement",false,auto),"ready");
  assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-terminal",false,auto),"ready");
+ const recoveryPreserve={vm2Lane:"recovery-preserve",vm2Automation:auto};
+ const preserved=guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","recovery-preserve",false,auto);
+ assert.deepEqual(bindings(preserved),obs);
+ assert.deepEqual(stagePublisherConfig(base,recoveryPreserve,{},"/tmp/wrangler.jsonc"),preserved);
+ assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-preserve",false,auto),"ready");
+ assert.equal(observeVm2LaunchBindingDelta(obs,obs,"recovery-preserve",false,auto),"unchanged");
+ assert.notEqual(observeVm2LaunchSourceBindings(dark,"recovery-preserve",false,auto),"ready");
+ assert.notEqual(observeVm2LaunchSourceBindings(place,"recovery-preserve",false,auto),"ready");
+ assert.notEqual(observeVm2LaunchBindingDelta(obs,place,"recovery-preserve",false,auto),"unchanged");
+ assert.notEqual(observeVm2LaunchBindingDelta(obs,dark,"recovery-preserve",false,auto),"unchanged");
+ assert.notEqual(observeVm2LaunchBindingDelta(obs,{...obs,unrelated:{type:"plain_text",text:"changed"}},"recovery-preserve",false,auto),"unchanged");
+ assert.notEqual(observeVm2LaunchBindingDelta(obs,obs,"preserve",false,auto),"unchanged");
  assert.equal(observeVm2LaunchBindingDelta(dark,obs,"recovery-observe",false,auto),"added");
  assert.equal(observeVm2LaunchBindingDelta(obs,place,"recovery-placement",false,auto),"added");
  assert.equal(observeVm2LaunchBindingDelta(place,place,"recovery-placement",false,auto),"unchanged");
@@ -823,6 +835,7 @@ test("recovery observation is read-only metadata, placement adds exact approval 
  const dir=await mkdtemp(path.join(tmpdir(),"edge-recovery-"));
  try{
    await assert.rejects(writeStageSecretFile("",dir,{lane:"recovery-observe",env:{}}),/EDGE_CAS_STAGE_SECRET_INVALID/u);
+   await assert.rejects(writeStageSecretFile("",dir,{lane:"recovery-preserve",env:{}}),/EDGE_CAS_STAGE_SECRET_INVALID/u);
    await assert.rejects(writeStageSecretFile("",dir,{lane:"recovery-placement",env:{}}),/RECOVERY_WITNESS_UNVERIFIED/u);
    await assert.rejects(writeStageSecretFile("",dir,{lane:"recovery-placement",env:{},readRecoveryMetadata:async()=>({secretValues:{x:"bad"}})}),/RECOVERY_WITNESS_UNVERIFIED/u);
    const values={MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:"typed native",MCP_VM2_HOST_LAUNCH_POLICY:"typed boot",MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY:"typed approval"};

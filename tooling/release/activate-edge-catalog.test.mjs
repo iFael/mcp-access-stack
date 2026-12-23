@@ -416,7 +416,7 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
     "expected_main_sha","stage_run_id","expected_active_deployment_id",
     "expected_active_version_id","vm2_rollout_lane", "vm2_native_rotation", "operation_id",
   ]);
-  assert.deepEqual(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch", "preserve","recovery-observe","recovery-placement"]);
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch", "preserve","recovery-observe","recovery-preserve","recovery-placement"]);
   assert.equal(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");
   assert.equal(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.required, false);
   assert.equal(workflow.concurrency.group,"public-release-edge");
@@ -442,7 +442,7 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
   assert.equal(steps[deploy].env.MCP_CONTRACT_PREPARE_TOKEN,undefined);
   assert.equal(steps[deploy].env.EDGE_CATALOG_STAGE_OPERATION_ID,"${{ needs.preflight.outputs.stage_operation_id }}");
   assert.match(source,/EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=/u);
-  assert.match(source,/native\|launch\|preserve\|recovery-observe\|recovery-placement\)\n\s+\[\[ "\$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ \$uuid && "\$EXPECTED_ACTIVE_VERSION_ID" =~ \$uuid \]\]/u);
+  assert.match(source,/native\|launch\|preserve\|recovery-observe\|recovery-preserve\|recovery-placement\)\n\s+\[\[ "\$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ \$uuid && "\$EXPECTED_ACTIVE_VERSION_ID" =~ \$uuid \]\]/u);
   assert.match(source,/EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane=\$EDGE_VM2_ROLLOUT_LANE\$suffix version_id=\$version_id/u);
   assert.doesNotMatch(source,/secrets\.CLOUDFLARE_API_TOKEN\b/u);
   for(const step of [steps[pre],steps[deploy],steps[prep]]) assert.equal(step.env.CLOUDFLARE_API_TOKEN,"${{ secrets.CLOUDFLARE_EDGE_SCOPED_DEPLOY_TOKEN }}");
@@ -563,7 +563,8 @@ test("native rotation requires current authenticated witness before any deployme
 });
 
 test("preserve admits only changed code and unchanged VM2 metadata under same contract", () => {
-  const p = {...input,vm2Lane:"preserve",vm2Rotation:false};
+  for(const lane of ["preserve","recovery-preserve"]){
+  const p = {...input,vm2Lane:lane,vm2Rotation:false};
   const same = phase => ({...provenance(phase),vm2BindingDelta:"unchanged",runtimeMetadataParity:"matching",
     ...(CATALOG.plannedRequestSignalOptIn ? {plannedRequestSignalOptIn:{
       activePrevious:false,activeTarget:true,referenceTarget:true}} : {})});
@@ -573,6 +574,7 @@ test("preserve admits only changed code and unchanged VM2 metadata under same co
     {vm2BindingDelta:"added"},{vm2BindingDelta:"different"},{runtimeMetadataParity:"unverified"},
     {scriptEtagEqual:true,status:"matching_script"},
   ]) assert.throws(() => verifyProvenance({...same("before"),...bad},p,"before"));
+  }
 });
 
 test("recovery placement must revalidate exact protected witness before one metadata deployment",async()=>{

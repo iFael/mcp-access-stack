@@ -28,7 +28,7 @@ const ADDITIONS = new Set([ENABLE_NAME, SIGNER_NAME, ...VM2_LAUNCH_STAGE_SECRETS
 const AUTO_FLAGS=["MCP_VM2_NATIVE_ROTATION_RECEIPT_ENABLED","MCP_VM2_NATIVE_ARTIFACT_ACQUIRE_ENABLED","MCP_VM2_OFF_INSTALL_AUTOMATION_ENABLED"];
 const AUTO_PINS=["MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT","MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID","MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS"];
 const AUTO_NAMES=[...AUTO_FLAGS,...AUTO_PINS];
-export const isRecoveryLane=lane=>["recovery-observe","recovery-terminal","recovery-placement"].includes(lane);
+export const isRecoveryLane=lane=>["recovery-observe","recovery-terminal","recovery-placement","recovery-preserve"].includes(lane);
 const SUBJECTS=["repo:iFael@185357494/mcp-access-stack@1379020190:environment:public-release",
   "repo:iFael/mcp-access-stack:environment:public-release"];
 function validAutomation(v) {
@@ -429,6 +429,7 @@ export function observeVm2LaunchBindingDelta(activeValue, targetValue, lane, rot
     // metadata only: verified OIDC receipt and exact atomic upload prove the
     // authorized inputs, never provider metadata alone.
     if (lane === "preserve" && [active, target].some(bindings => {
+      if(bindings.has("MCP_VM2_NATIVE_RECOVERY_ENABLED")||bindings.has("MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY"))return true;
       const namespace = bindings.get("MCP_SESSION");
       return !same(bindings.get("MCP_CONTRACT_PREPARE_TOKEN"), { type: "secret_text" }) ||
         namespace?.type !== "durable_object_namespace" || namespace.class_name !== "McpSession" ||

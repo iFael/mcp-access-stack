@@ -113,7 +113,7 @@ export function parseInput(env, mode) {
 }
 export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
   const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch" || input.vm2Lane === "preserve" || isRecoveryLane(input.vm2Lane);
-  const bindingParity = vm2 ? p?.vm2BindingDelta === (phase === "before" && !input.vm2Rotation && input.vm2Lane !== "preserve" ? "added" : "unchanged") :
+  const bindingParity = vm2 ? p?.vm2BindingDelta === (phase === "before" && !input.vm2Rotation && !["preserve","recovery-preserve"].includes(input.vm2Lane) ? "added" : "unchanged") :
     catalog.plannedPlainVarAddition === undefined
     ? ["matching", "unverified"].includes(p?.bindingMetadataParity)
     : p?.plannedPlainVarAddition === (phase === "before" ? "added" : "unchanged");
@@ -138,7 +138,7 @@ export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
       p.referenceBindingInspection?.type !== "secret_text" ||
       !runtimeMatches ||
       !bindingParity ||
-      (input.vm2Lane === "preserve" && phase === "before" ?
+      (["preserve","recovery-preserve"].includes(input.vm2Lane) && phase === "before" ?
         p.scriptEtagEqual !== false || p.status !== "different_script" :
         input.vm2Rotation && phase === "before" ?
         typeof p.scriptEtagEqual !== "boolean" ||
