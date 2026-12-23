@@ -22,7 +22,8 @@ test("classifies Cloudflare immutable-version lookup failures without exposing r
   assert.equal(classifyVersionLookupStatus(429), "VERSION_LOOKUP_RATE_LIMITED");
   assert.equal(classifyVersionLookupStatus(503), "VERSION_LOOKUP_UNAVAILABLE");
 });
-import { CATALOG } from "./activate-edge-catalog.mjs";
+import { CATALOG, deployOnce, prepareOnce } from "./activate-edge-catalog.mjs";
+import { compareWorkerVersions } from "./compare-cloudflare-worker-versions.mjs";
 import { readArtifactAcquisitionReceipt } from "./vm2-native-rotation-witness.mjs";
 
 const deployment = "10535ed8-c51b-418e-a387-3cf9ba8fde82";
@@ -336,12 +337,17 @@ test("workflow stages ONE immutable version, no deploy, no secrets values, no DO
   const build = steps.findIndex(s => s.name === "Build Edge package dependencies");
   const check = steps.findIndex(s => s.name === "Validate exact CAS candidate source without network");
   const pre = steps.findIndex(s => s.name === "GET-only Cloudflare CAS and secret prerequisites before upload");
+  const preserveDryRun = steps.findIndex(s => s.name === "Dry-run the exact recovery preservation configuration");
   const upload = steps.findIndex(s => s.id === "upload");
   const verify = steps.findIndex(s => s.id === "verify");
   const pins = steps.findIndex(s => s.id === "pins");
   const terminal=steps.findIndex(s=>s.name==="Read exact recovery terminal without Edge write or launch");
   const acquire=steps.findIndex(s=>s.name==="Acquire official signed artifact without Edge write or installation");
   assert.ok(build >= 0 && build < pins && pins < check && check < pre && pre < acquire && acquire < upload && upload < verify);
+  assert.ok(pre < preserveDryRun && preserveDryRun < upload);
+  assert.equal(steps[preserveDryRun].if, "${{ inputs.vm2_rollout_lane == 'recovery-preserve' }}");
+  assert.match(steps[preserveDryRun].run, /--config services\/mcp-edge-gateway\/edge-vm2-launch-guarded\.json --dry-run/u);
+  assert.match(steps[upload].run, /== recovery-preserve \]\]; then\s+node tooling\/release\/stage-edge-cas-candidate\.mjs preserve-upload-check\s+fi\s+if ! npx wrangler versions upload/u);
   assert.ok(terminal>acquire&&terminal<upload);
   assert.equal(steps[terminal].if,"${{ inputs.vm2_rollout_lane == 'recovery-terminal' }}");
   assert.doesNotMatch(steps[terminal].run,/wrangler|secret-file|--install|systemctl|sudo/u);
@@ -816,14 +822,21 @@ test("recovery observation is read-only metadata, placement adds exact approval 
  assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-placement",false,auto),"ready");
  assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-terminal",false,auto),"ready");
  const recoveryPreserve={vm2Lane:"recovery-preserve",vm2Automation:auto};
- const preserved=guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","recovery-preserve",false,auto);
+ const preserved=guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","recovery-preserve",false,auto,"observe");
  assert.deepEqual(bindings(preserved),obs);
- assert.deepEqual(stagePublisherConfig(base,recoveryPreserve,{},"/tmp/wrangler.jsonc"),preserved);
+ assert.deepEqual(stagePublisherConfig(base,recoveryPreserve,{recoveryPreserveState:"observe"},"/tmp/wrangler.jsonc"),preserved);
  assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-preserve",false,auto),"ready");
  assert.equal(observeVm2LaunchBindingDelta(obs,obs,"recovery-preserve",false,auto),"unchanged");
  assert.notEqual(observeVm2LaunchSourceBindings(dark,"recovery-preserve",false,auto),"ready");
- assert.notEqual(observeVm2LaunchSourceBindings(place,"recovery-preserve",false,auto),"ready");
+ assert.equal(observeVm2LaunchSourceBindings(place,"recovery-preserve",false,auto),"ready");
+ const placementConfig=stagePublisherConfig(base,recoveryPreserve,{recoveryPreserveState:"placement"},"/tmp/wrangler.jsonc");
+ assert.deepEqual(bindings(placementConfig),place);
+ assert.throws(()=>stagePublisherConfig(base,recoveryPreserve,{},"/tmp/wrangler.jsonc"),/VM2_BASELINE_UNVERIFIED/u);
+ assert.equal(observeVm2LaunchBindingDelta(place,place,"recovery-preserve",false,auto),"unchanged");
+ assert.throws(()=>verifyNoTrafficChange({deploymentId:deployment,activeVersionId:version,recoveryPreserveState:"placement"},
+   {deploymentId:deployment,activeVersionId:version,recoveryPreserveState:"observe"}),/VM2_BASELINE_UNVERIFIED/u);
  assert.notEqual(observeVm2LaunchBindingDelta(obs,place,"recovery-preserve",false,auto),"unchanged");
+ assert.notEqual(observeVm2LaunchBindingDelta(place,obs,"recovery-preserve",false,auto),"unchanged");
  assert.notEqual(observeVm2LaunchBindingDelta(obs,dark,"recovery-preserve",false,auto),"unchanged");
  assert.notEqual(observeVm2LaunchBindingDelta(obs,{...obs,unrelated:{type:"plain_text",text:"changed"}},"recovery-preserve",false,auto),"unchanged");
  assert.notEqual(observeVm2LaunchBindingDelta(obs,obs,"preserve",false,auto),"unchanged");
@@ -842,6 +855,84 @@ test("recovery observation is read-only metadata, placement adds exact approval 
    const file=await writeStageSecretFile("",dir,{lane:"recovery-placement",env:{},readRecoveryMetadata:async()=>({secretValues:values})});
    assert.deepEqual(JSON.parse(await readFile(file,"utf8")),values);
  }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+test("placement code-only promotion inherits the exact predecessor and reconciles a lost reply once",async()=>{
+  const env={EDGE_VM2_ROLLOUT_LANE:"recovery-preserve",MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED:"true",
+    MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT:"repo:iFael@185357494/mcp-access-stack@1379020190:environment:public-release",
+    MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID:"EN_fixture",MCP_VM2_NATIVE_ROTATION_OIDC_ACTOR_IDS:"123"};
+  const automation=readVm2AutomationBindings(env);
+  const input={accountId:"c".repeat(32),token:"synthetic-token-only",deployment,activeVersion:version,
+    targetVersion:"9a4d7ba4-7cdf-42b8-aab6-ab700ea855f8",stageOperationId:"11111111-2222-4333-8444-555555555557",
+    operationId:"11111111-2222-4333-8444-555555555558",stageRunId:"12345",runId:"12346",
+    vm2Lane:"recovery-preserve",vm2Automation:automation};
+  const cfg=stagePublisherConfig(config,input,{recoveryPreserveState:"placement"});
+  const bindings={...Object.fromEntries(cfg.secrets.required.map(name=>[name,{type:"secret_text"}])),
+    ...Object.fromEntries(Object.entries(cfg.vars).map(([name,text])=>[name,{type:"plain_text",text}])),
+    MCP_VM2_LAUNCH_SIGNER:{type:"service",service:"mcp-vm2-launch-signer"},
+    MCP_SESSION:{type:"durable_object_namespace",class_name:"McpSession",namespace_id:"a".repeat(32)}};
+  const newDeployment="11111111-2222-4333-8444-555555555559";
+  let activeVersion=version,activeDeployment=deployment,targetBindings=bindings,posts=0;
+  const json=result=>Response.json({success:true,result});
+  const fetchImpl=async(address,request)=>{
+    const url=new URL(address);
+    if(request.method==="POST"){
+      posts++;
+      assert.ok(url.pathname.endsWith("/deployments"));
+      assert.deepEqual(JSON.parse(request.body).versions,[{percentage:100,version_id:input.targetVersion}]);
+      activeVersion=input.targetVersion;
+      activeDeployment=newDeployment;
+      throw Error("response lost after applying deployment");
+    }
+    assert.equal(request.method,"GET");
+    if(url.pathname.endsWith("/health"))return Response.json({service:"mcp-edge-gateway",status:"ok",
+      controlPlaneReady:true,executionPlaneReady:true,connectorReady:true,contractCompatible:true,
+      activeContractRevision:revision,expectedContractRevision:revision,runtime:{catalogContractRevision:revision,toolCount:CATALOG.targetToolCount}});
+    if(url.pathname.endsWith("/subdomain"))return json({enabled:true,previews_enabled:false});
+    if(url.pathname.endsWith("/deployments"))return json({deployments:[{id:activeDeployment,source:"wrangler",
+      created_on:"2026-12-23T22:00:00Z",versions:[{version_id:activeVersion,percentage:100}]}]});
+    const id=url.pathname.split("/").at(-1);
+    assert.ok([version,input.targetVersion].includes(id));
+    return json({id,metadata:{source:"wrangler",created_on:"2026-12-23T22:00:00Z"},resources:{
+      bindings:id===version?bindings:targetBindings,script:{etag:(id===version?"a":"b").repeat(32)},
+      script_runtime:{compatibility_date:cfg.compatibility_date,compatibility_flags:cfg.compatibility_flags??[]}}});
+  };
+  const tag=operationTag(input.stageOperationId);
+  let versions=[{id:input.targetVersion,number:12,annotations:{"workers/tag":tag}},{id:version,number:11}];
+  const readStageInventory=options=>verifyOperationVersions({...options,readPage:async url=>({success:true,
+    result:new URL(url).searchParams.get("page")==="1"?versions:[]})});
+  const compare=options=>compareWorkerVersions(options,fetchImpl);
+  const options={compare,fetchImpl,codeOnly:true,readStageInventory,sleep:async()=>{}};
+  const {MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY: placement,...withoutPlacement}=bindings;
+  targetBindings=withoutPlacement;
+  await assert.rejects(deployOnce(input,options),/EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/u);
+  targetBindings={...bindings,MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY:{...placement,type:"plain_text",text:"fixture"}};
+  await assert.rejects(deployOnce(input,options),/EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/u);
+  targetBindings=bindings;
+  versions=[{...versions[0],number:13},versions[1]];
+  await assert.rejects(deployOnce(input,options),/EDGE_CATALOG_STAGE_INVENTORY_UNVERIFIED/u);
+  assert.equal(posts,0);
+  versions=[{...versions[0],number:12},versions[1]];
+  assert.equal(await deployOnce(input,options),newDeployment);
+  assert.equal(await prepareOnce({...input,newDeployment},options),true);
+  assert.equal(posts,1);
+  await assert.rejects(deployOnce(input,options),/EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/u);
+  assert.equal(posts,1);
+
+  // Simulate the protected operator restoring the exact immutable predecessor.
+  // Its next deployment ID changes, but its binding and runtime parity survive.
+  activeVersion=version;
+  activeDeployment="11111111-2222-4333-8444-555555555560";
+  const restored=await compare({...input,referenceVersionId:input.targetVersion});
+  assert.equal(restored.activeVersionId,version);
+  assert.equal(restored.activeDeploymentId,activeDeployment);
+  assert.equal(restored.vm2RecoveryPreserveState,"placement");
+  assert.equal(restored.vm2BindingDelta,"unchanged");
+  assert.equal(restored.runtimeMetadataParity,"matching");
+  await assert.rejects(deployOnce(input,options),/EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/u);
+  await assert.rejects(readStageInventory({accountId:input.accountId,operationId:input.operationId,
+    requiredActiveVersionId:version,verifyInheritance:true}),/SECRET_INHERITANCE_PREDECESSOR_UNVERIFIED/u);
+  assert.equal(posts,1);
 });
 
 import {recoveryObserveAutomationBaseline} from "./compare-cloudflare-worker-versions.mjs";

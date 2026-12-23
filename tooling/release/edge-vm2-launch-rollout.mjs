@@ -83,10 +83,12 @@ const laneSecrets = (lane, rotation) => rotation || lane === "preserve" ? [...NA
 const laneFlags = (lane, rotation) => rotation || lane === "preserve" ? [...NATIVE_FLAGS, ENABLE_NAME] :
   lane === "native" ? NATIVE_FLAGS : [ENABLE_NAME];
 
-export function guardedVm2LaunchConfig(config, sourcePath, lane, rotation = false, automation = null) {
+export function guardedVm2LaunchConfig(config, sourcePath, lane, rotation = false, automation = null, recoveryPreserveState) {
   if(isRecoveryLane(lane)){
     if(rotation||!validAutomation(automation))deny("RECOVERY_LANE_INVALID");
-    return recoveryGuardedConfig(guardedVm2LaunchConfig(config,sourcePath,"preserve",false,automation),lane==="recovery-placement"?"placement":"observe");
+    // Preservation takes its shape from the authenticated active version.
+    const mode=lane==="recovery-preserve"?recoveryPreserveState:lane==="recovery-placement"?"placement":"observe";
+    return recoveryGuardedConfig(guardedVm2LaunchConfig(config,sourcePath,"preserve",false,automation),mode);
   }
   if (rotation && lane !== "native" || !["native", "launch", "preserve"].includes(lane) || !record(config) ||
       !path.isAbsolute(sourcePath) || config.main !== "src/index.ts" ||

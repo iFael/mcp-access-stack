@@ -1,6 +1,7 @@
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 import { observeVm2LaunchBindingDelta, observeVm2LaunchSourceBindings } from "./edge-vm2-launch-rollout.mjs";
+import { recoveryPreserveBindingState } from "./edge-vm2-recovery-metadata.mjs";
 
 const API = "https://api.cloudflare.com/client/v4/accounts/";
 const SCRIPT = "mcp-access-stack";
@@ -361,6 +362,7 @@ export async function compareWorkerVersions(input, fetchImpl = fetch) {
       vm2SourceBindings: observeVm2LaunchSourceBindings(active.bindings, input.vm2Lane, input.vm2Rotation === true,input.vm2Automation??null),
       ...(input.vm2Lane !== "recovery-observe" ? {} : { vm2RecoveryAutomationBaseline:
         recoveryObserveAutomationBaseline(active.bindings,input.vm2Automation??null) }),
+      ...(input.vm2Lane !== "recovery-preserve" ? {} : { vm2RecoveryPreserveState: recoveryPreserveBindingState(active.bindings) }),
     }),
     referenceBindingInspection: reference.bindingInspection,
     secretValueParity: "unverified",

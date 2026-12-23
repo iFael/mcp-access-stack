@@ -34,30 +34,35 @@ jest.unstable_mockModule("../src/control-plane/native-browser-provider-authority
 }));
 const recovery=await import("../src/control-plane/browser-only-first-admission-recovery-consent.js");
 
+function fixture(){
+  now=Date.now();allowBudget=true;passwordChecks=0;
+  const state={configured:true,actorValid:true,contextReady:true,actorExpiresAt:now+100000};
+  const expired=new Date(now-10000).toISOString();
+  const policy={slot:{registrationId:binding.registrationId},expiresAt:expired,nativeProvider:{
+    sourceCommit:binding.sourceCommit,archiveSha256:binding.archiveSha256,catalogContractRevision:h("9"),stillConfigured:()=>state.configured},
+    deploymentIngress:{ingressSha256:h("8"),stillConfigured:()=>state.configured}} as unknown as BrowserOnlyInitialEnrollmentPolicy;
+  const pending={operationId:oldId,grant:{expiresAt:expired},commitObservation:{credentialVersion:"v1"}} as unknown as PendingBrowserOnlyEnrollment;
+  const context:import("../src/control-plane/browser-only-first-admission-recovery-consent.js").FirstAdmissionRecoveryContext={
+    terminal:{version:1,kind:"failed-before-peer",operationId:oldId,intentSha256:h("e"),connectionGeneration:1,
+      hostQuiescentSha256:h("f"),proofCursorSha256:h("1"),observedAtMs:now-1000},
+    binding,issuerSpkiSha256:h("2"),placementSha256:h("3")};
+  const rows=new Map<string,unknown>([["pending",pending]]);
+  const storage:AccountStorage={async get<T>(key:string){return rows.get(key) as T|undefined;},
+    async put<T>(key:string,row:T){rows.set(key,structuredClone(row));},async delete(key:string){return rows.delete(key);}};
+  const owner={readBrowserOnlyConnectionOwner:async()=>state.actorValid?{
+    userId:binding.ownerUserId,credentialVersion:"v1",expiresAt:state.actorExpiresAt,sessionStorageKey:"owner-session"}:null} as unknown as DeviceAdminDashboard;
+  const controller=new recovery.BrowserOnlyFirstAdmissionRecoveryConsent(storage,owner,()=>policy,async()=>state.contextReady?context:null,work=>work());
+  const request=new Request("https://example.test/setup/vm2",{method:"POST"});
+  const read=()=>recovery.readFirstAdmissionRecoveryGrant(storage,policy,pending,context);
+  const reserve=(op:string,deadline=now+10000)=>recovery.reserveFirstAdmissionRecoveryGrant(storage,policy,pending,context,op,h("5"),deadline);
+  return {state,expired,policy,pending,context,rows,storage,controller,request,read,reserve};
+}
+
 describe("first-admission recovery owner grant",()=>{
   it("requires real owner confirmation, pins exact corrected placement and consumes only one bounded successor",async()=>{
-    now=Date.now();allowBudget=true;passwordChecks=0;
-    let configured=true,actorValid=true;
-    const expired=new Date(now-10000).toISOString();
-    const policy={slot:{registrationId:binding.registrationId},expiresAt:expired,nativeProvider:{
-      sourceCommit:binding.sourceCommit,archiveSha256:binding.archiveSha256,catalogContractRevision:h("9"),stillConfigured:()=>configured},
-      deploymentIngress:{ingressSha256:h("8"),stillConfigured:()=>configured}} as unknown as BrowserOnlyInitialEnrollmentPolicy;
-    const pending={operationId:oldId,grant:{expiresAt:expired},commitObservation:{credentialVersion:"v1"}} as unknown as PendingBrowserOnlyEnrollment;
-    const context:import("../src/control-plane/browser-only-first-admission-recovery-consent.js").FirstAdmissionRecoveryContext={
-      terminal:{version:1,kind:"failed-before-peer",operationId:oldId,intentSha256:h("e"),connectionGeneration:1,
-        hostQuiescentSha256:h("f"),proofCursorSha256:h("1"),observedAtMs:now-1000},
-      binding,issuerSpkiSha256:h("2"),placementSha256:h("3")};
-    const rows=new Map<string,unknown>([["pending",pending]]);
-    const storage:AccountStorage={async get<T>(key:string){return rows.get(key) as T|undefined;},
-      async put<T>(key:string,row:T){rows.set(key,structuredClone(row));},async delete(key:string){return rows.delete(key);}};
-    const owner={readBrowserOnlyConnectionOwner:async()=>actorValid?{
-      userId:binding.ownerUserId,credentialVersion:"v1",expiresAt:now+100000,sessionStorageKey:"owner-session"}:null} as unknown as DeviceAdminDashboard;
-    const controller=new recovery.BrowserOnlyFirstAdmissionRecoveryConsent(storage,owner,()=>policy,async()=>context,work=>work());
-    const request=new Request("https://example.test/setup/vm2",{method:"POST"});
-    const read=()=>recovery.readFirstAdmissionRecoveryGrant(storage,policy,pending,context);
-    const reserve=(op:string,deadline=now+10000)=>recovery.reserveFirstAdmissionRecoveryGrant(storage,policy,pending,context,op,h("5"),deadline);
+    const {state,expired,policy,pending,context,rows,storage,controller,request,read,reserve}=fixture();
     expect(await read()).toBeNull();expect(await reserve(nextId)).toBe(false);
-    actorValid=false;expect(await controller.begin(request)).toBeNull();actorValid=true;
+    state.actorValid=false;expect(await controller.begin(request)).toBeNull();state.actorValid=true;
     const draft=await controller.begin(request);expect(draft).not.toBeNull();if(!draft)throw new Error("missing draft");
     expect(await read()).toBeNull();
     allowBudget=false;
@@ -74,7 +79,7 @@ describe("first-admission recovery owner grant",()=>{
     expect(await recovery.readFirstAdmissionRecoveryGrant(storage,policy,pending,{...context,placementSha256:h("4")})).toBeNull();
     expect(await recovery.readFirstAdmissionRecoveryGrant(storage,policy,pending,{...context,issuerSpkiSha256:h("4")})).toBeNull();
     expect(await reserve(oldId)).toBe(false);expect(await reserve(nextId,grant.expiresAtMs+1)).toBe(false);
-    configured=false;expect(await reserve(nextId)).toBe(false);configured=true;
+    state.configured=false;expect(await reserve(nextId)).toBe(false);state.configured=true;
     rows.set("admitted",{});expect(await reserve(nextId)).toBe(false);rows.delete("admitted");
     expect(await reserve(nextId)).toBe(true);expect(await reserve(other)).toBe(false);
     expect(await recovery.readReservedFirstAdmissionRecoveryGrant(storage,policy,pending,context,other,h("5"))).toBeNull();
@@ -93,6 +98,78 @@ describe("first-admission recovery owner grant",()=>{
     expect(await recovery.consumeFirstAdmissionRecoveryGrant(storage,policy,pending,context,nextId,h("5"))).toBe(true);
     expect(await read()).toBeNull();expect(await reserve(other)).toBe(false);expect(await controller.begin(request)).toBeNull();
     expect(rows.get("pending")).toEqual(pending);
+  });
+
+  it("reports only owner-bound readbacks and preserves the old grant on an explicit unused-expiry renewal",async()=>{
+    const {state,rows,controller,request,read,reserve}=fixture();
+    expect(await controller.describe(request)).toEqual({status:"not-requested",clientId:binding.mcpClientId});
+    const initial=await controller.begin(request);
+    if(!initial)throw new Error("missing original decision");
+    expect(initial.renewal).toBe(false);
+    expect(await controller.confirm(request,initial.operationId,initial.confirmationDigest,"owner-test-only")).toBe("recorded");
+    const grant=await read();
+    if(!grant)throw new Error("missing original grant");
+    const snapshot=structuredClone([...rows]);
+    expect(await controller.describe(request)).toEqual({status:"approved-unreserved",clientId:binding.mcpClientId,expiresAtMs:grant.expiresAtMs});
+    state.actorValid=false;
+    expect(await controller.describe(request)).toBeNull();
+    state.actorValid=true;
+    expect([...rows]).toEqual(snapshot);
+
+    const clock=jest.spyOn(Date,"now").mockReturnValue(grant.expiresAtMs);
+    state.actorExpiresAt=grant.expiresAtMs+100000;
+    try{
+      expect(await read()).toBeNull();
+      expect(await reserve(nextId,grant.expiresAtMs+10000)).toBe(false);
+      expect(await controller.describe(request)).toEqual({status:"expired-unreserved",clientId:binding.mcpClientId,expiresAtMs:grant.expiresAtMs});
+      const activeKey=[...rows.keys()].find(key=>key.includes("first-admission-recovery-grant"));
+      if(!activeKey)throw new Error("missing active grant row");
+      const oldDecision=await controller.begin(request), renewal=await controller.begin(request);
+      if(!oldDecision||!renewal)throw new Error("missing renewal decision");
+      expect(renewal.renewal).toBe(true);
+      expect(await controller.confirm(request,oldDecision.operationId,oldDecision.confirmationDigest,"owner-test-only")).toBe("denied");
+      expect(await controller.confirm(request,renewal.operationId,renewal.confirmationDigest,"wrong")).toBe("denied");
+      expect(rows.get(activeKey)).toEqual(grant);
+      expect(await controller.confirm(request,renewal.operationId,renewal.confirmationDigest,"owner-test-only")).toBe("recorded");
+      expect(rows.get(activeKey+":expired:"+grant.grantId)).toEqual(grant);
+      expect(await read()).toMatchObject({grantId:renewal.operationId,facts:grant.facts,state:"approved",
+        issuedAtMs:grant.expiresAtMs,observedAtMs:grant.expiresAtMs});
+      expect(await controller.confirm(request,renewal.operationId,renewal.confirmationDigest,"owner-test-only")).toBe("denied");
+      expect(await reserve(nextId,grant.expiresAtMs+10000)).toBe(true);
+      expect(await reserve(other,grant.expiresAtMs+10000)).toBe(false);
+    }finally{clock.mockRestore();}
+  });
+
+  it("fails closed on an expired reservation, a consumed or unwitnessed grant, and changed readback or draft pins",async()=>{
+    const {state,rows,controller,request,read}=fixture();
+    const initial=await controller.begin(request);
+    if(!initial)throw new Error("missing initial decision");
+    expect(await controller.confirm(request,initial.operationId,initial.confirmationDigest,"owner-test-only")).toBe("recorded");
+    const grant=await read(), activeKey=[...rows.keys()].find(key=>key.includes("first-admission-recovery-grant"));
+    if(!grant||!activeKey)throw new Error("missing original grant row");
+    const clock=jest.spyOn(Date,"now").mockReturnValue(grant.expiresAtMs);
+    state.actorExpiresAt=grant.expiresAtMs+100000;
+    try{
+      const reserved={...grant,state:"reserved",reservedOperationId:nextId,reservedIntentSha256:h("5"),reservedExpiresAtMs:grant.expiresAtMs-1};
+      for(const prior of [reserved,{...reserved,state:"consumed"},{...grant,observedAtMs:null},
+        {...grant,reservedOperationId:nextId},{...grant,facts:{...grant.facts,placementSha256:h("6")}}]){
+        rows.set(activeKey,prior);
+        expect(await controller.describe(request)).toBeNull();
+        expect(await controller.begin(request)).toBeNull();
+      }
+      rows.set(activeKey,grant);
+      const renewal=await controller.begin(request);
+      if(!renewal)throw new Error("missing renewal decision");
+      state.contextReady=false;
+      expect(await controller.describe(request)).toBeNull();
+      expect(await controller.confirm(request,renewal.operationId,renewal.confirmationDigest,"owner-test-only")).toBe("denied");
+      state.contextReady=true;
+      const replaced={...grant,grantId:other};
+      rows.set(activeKey,replaced);
+      expect(await controller.confirm(request,renewal.operationId,renewal.confirmationDigest,"owner-test-only")).toBe("denied");
+      expect(rows.get(activeKey)).toEqual(replaced);
+      expect(rows.has(activeKey+":expired:"+grant.grantId)).toBe(false);
+    }finally{clock.mockRestore();}
   });
 });
 

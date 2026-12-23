@@ -123,6 +123,7 @@ export function verifyVersionSecretBinding(payload) {
 export function verifyNoTrafficChange(before, after) {
   if (before?.deploymentId !== after?.deploymentId ||
       before?.activeVersionId !== after?.activeVersionId) deny("ACTIVE_CAS_CHANGED");
+  if (before?.recoveryPreserveState !== after?.recoveryPreserveState) deny("VM2_BASELINE_UNVERIFIED");
   return true;
 }
 /** The Cloudflare CAS pins and contract revision for this run. Explicit pins
@@ -152,7 +153,7 @@ export async function resolvePins(env, { read = readActiveDeployment, catalog = 
 }
 
 export function parseInput(mode, env) {
-  if (!["preflight", "before", "after", "diagnose", "secret-file"].includes(mode)) deny("MODE_INVALID");
+  if (!["preflight", "before", "preserve-upload-check", "after", "diagnose", "secret-file"].includes(mode)) deny("MODE_INVALID");
   if (!HEX32.test(env.CLOUDFLARE_ACCOUNT_ID ?? "") ||
       !UUID.test(env.EXPECTED_ACTIVE_DEPLOYMENT_ID ?? "") ||
       !UUID.test(env.EXPECTED_ACTIVE_VERSION_ID ?? "") ||
@@ -197,11 +198,20 @@ async function activeSnapshot(input) {
     if(!["absent","configured"].includes(comparison.vm2RecoveryAutomationBaseline))deny("VM2_BASELINE_UNVERIFIED");
     return {...baseline,recoveryAutomationBaseline:comparison.vm2RecoveryAutomationBaseline};
   }
+  if(input.vm2Lane==="recovery-preserve"){
+    const recoveryPreserveState=comparison.vm2RecoveryPreserveState;
+    if(!["observe","placement"].includes(recoveryPreserveState))deny("VM2_BASELINE_UNVERIFIED");
+    return {...baseline,recoveryPreserveState};
+  }
   return baseline;
 }
 // Select the expected active publisher vars, never the target vars, from the
 // exact prior immutable version whose automation state was verified above.
 export function stagePublisherConfig(config,input,baseline,sourcePath=path.join(ROOT,WRANGLER_CONFIG)){
+  if(input.vm2Lane==="recovery-preserve"){
+    if(!["observe","placement"].includes(baseline?.recoveryPreserveState))deny("VM2_BASELINE_UNVERIFIED");
+    return guardedVm2LaunchConfig(config,sourcePath,input.vm2Lane,false,input.vm2Automation,baseline.recoveryPreserveState);
+  }
   if(input.vm2Lane==="recovery-observe"){
     if(!["absent","configured"].includes(baseline?.recoveryAutomationBaseline)||input.vm2Automation==null)deny("VM2_BASELINE_UNVERIFIED");
     return guardedVm2LaunchConfig(config,sourcePath,"preserve",false,
@@ -314,12 +324,11 @@ async function main() {
     console.log("EDGE_CAS_STAGE_PROTECTED_SECRET_FILE_READY");
     return;
   }
+  const configPath=path.join(path.dirname(path.join(ROOT,WRANGLER_CONFIG)),VM2_LAUNCH_STAGE_CONFIG);
   if (mode === "preflight") {
-    if (vm2) {
-      const file = path.join(path.dirname(path.join(ROOT, WRANGLER_CONFIG)), VM2_LAUNCH_STAGE_CONFIG);
-      await writeFile(file, JSON.stringify(guardedVm2LaunchConfig(config, path.join(ROOT, WRANGLER_CONFIG), input.vm2Lane, input.vm2Rotation,input.vm2Automation)),
-        { flag: "wx", mode: 0o600 });
-    }
+    if (vm2 && input.vm2Lane!=="recovery-preserve") await writeFile(configPath,
+      JSON.stringify(guardedVm2LaunchConfig(config,path.join(ROOT,WRANGLER_CONFIG),input.vm2Lane,input.vm2Rotation,input.vm2Automation)),
+      { flag:"wx",mode:0o600 });
     console.log("EDGE_CAS_STAGE_LOCAL_CONTRACT_VERIFIED");
     return;
   }
@@ -349,6 +358,9 @@ async function main() {
       requiredActiveVersionId: input.expectedVersion, ...(vm2 ? { verifyInheritance: true } : {}) });
     const second = await activeSnapshot(input);
     verifyNoTrafficChange(first, second);
+    if(input.vm2Lane==="recovery-preserve"){
+      await writeFile(configPath,JSON.stringify(publisherConfig),{flag:"wx",mode:0o600});
+    }
     await writeFile(path.join(input.temp, BASELINE), JSON.stringify({
       ...first, revision: input.expectedRevision, operationId, vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation,
       vm2AutomationSha256:vm2AutomationCommitment(input.vm2Automation),
@@ -362,6 +374,15 @@ async function main() {
       baseline.activeVersionId !== input.expectedVersion || baseline.vm2Lane !== input.vm2Lane ||
       baseline.vm2Rotation !== input.vm2Rotation ||
       baseline.vm2AutomationSha256!==vm2AutomationCommitment(input.vm2Automation)) deny("BASELINE_MISMATCH");
+  if(mode==="preserve-upload-check"){
+    if(input.vm2Lane!=="recovery-preserve")deny("MODE_INVALID");
+    const expectedConfig=stagePublisherConfig(config,input,baseline);
+    if(await readFile(configPath,"utf8")!==JSON.stringify(expectedConfig))deny("CONFIG_DRIFT");
+    await readCloudflareOperationVersions({accountId:input.accountId,token:input.token,operationId,
+      requiredActiveVersionId:input.expectedVersion,verifyInheritance:true});
+    verifyNoTrafficChange(baseline,await activeSnapshot(input));
+    return;
+  }
   const uploadLog = await readFile(path.join(input.temp, LOG), "utf8");
   const uploaded = readUploadedVersionId(uploadLog, input.expectedVersion);
   // An immutable version ID is not a secret; keep it in sanitized CI output so
@@ -371,7 +392,8 @@ async function main() {
   if (vm2) {
     const comparison = await compareWorkerVersions({ accountId: input.accountId, token: input.token,
       referenceVersionId: uploaded, vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation,vm2Automation:input.vm2Automation });
-    verifyNoTrafficChange(baseline, { deploymentId: comparison.activeDeploymentId, activeVersionId: comparison.activeVersionId });
+    verifyNoTrafficChange(baseline, { deploymentId: comparison.activeDeploymentId, activeVersionId: comparison.activeVersionId,
+      recoveryPreserveState:comparison.vm2RecoveryPreserveState });
     if (comparison.vm2BindingDelta !== (input.vm2Rotation || ["preserve","recovery-preserve"].includes(input.vm2Lane) ? "unchanged" : "added") || comparison.runtimeMetadataParity !== "matching" ||
         (["preserve","recovery-preserve"].includes(input.vm2Lane) ? comparison.scriptEtagEqual !== false || comparison.status !== "different_script" :
           input.vm2Rotation ? typeof comparison.scriptEtagEqual !== "boolean" ||
@@ -398,6 +420,7 @@ async function main() {
     requiredActiveVersionId: input.expectedVersion, ...(vm2 ? { verifyInheritance: true } : {}),
   });
   verifyNoTrafficChange(baseline, await activeSnapshot(input));
+  if(input.vm2Lane==="recovery-preserve")console.log("EDGE_CAS_STAGE_VM2_RECOVERY_PRESERVED state="+baseline.recoveryPreserveState);
   console.log("EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=" + tag + " version_id=" + uploaded);
   if (!process.env.GITHUB_OUTPUT) deny("OUTPUT_UNAVAILABLE");
   await appendFile(process.env.GITHUB_OUTPUT, "version_id=" + uploaded + "\n", "utf8");

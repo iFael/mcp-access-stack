@@ -41,6 +41,12 @@ function recoveryState(a){
   if(!same(a[REC],{type:"plain_text",text:"true"}))return "invalid";
   return !Object.hasOwn(a,PLACEMENT)?"observe":same(a[PLACEMENT],{type:"secret_text"})?"placement":"invalid";
 }
+export function recoveryPreserveBindingState(value){
+  try{
+    const state=recoveryState(map(value));
+    return state==="observe"||state==="placement"?state:"unverified";
+  }catch{return "unverified";}
+}
 export function recoveryBindingDelta(before,after,mode,comparePreserve,automation=null){
   try{
     const a=map(before),b=map(after),sa=recoveryState(a),sb=recoveryState(b);
@@ -58,7 +64,8 @@ export function recoveryBindingDelta(before,after,mode,comparePreserve,automatio
       for(const name of Object.keys(automation))delete withoutAutomation[name];
       if(comparePreserve(a,withoutAutomation,"preserve",false,null)!=="unchanged")return "different";
     }
-    if(sa===sb&&(mode==="observe"&&["dark","observe"].includes(sa)||["terminal","preserve"].includes(mode)&&sa==="observe"||
+    if(sa===sb&&(mode==="observe"&&["dark","observe"].includes(sa)||mode==="terminal"&&sa==="observe"||
+      mode==="preserve"&&["observe","placement"].includes(sa)||
       mode==="placement"&&["observe","placement"].includes(sa)))return "unchanged";
     return (mode==="observe"&&sa==="dark"&&sb==="observe"||mode==="placement"&&sa==="observe"&&sb==="placement")?"added":"different";
   }catch{return "unverified";}
@@ -68,7 +75,8 @@ export function recoverySourceBindingState(value,mode,comparePreserve,automation
     const a=map(value),state=recoveryState(a);
     if(mode==="observe"&&state==="dark"&&automation!==null&&
       comparePreserve(a,a,"preserve",false,null)==="unchanged")return "ready";
-    return ((mode==="observe"&&state==="dark"||["placement","terminal","preserve"].includes(mode)&&state==="observe")&&
+    return ((mode==="observe"&&state==="dark"||["placement","terminal"].includes(mode)&&state==="observe"||
+      mode==="preserve"&&["observe","placement"].includes(state))&&
       recoveryBindingDelta(a,a,mode,comparePreserve,automation)==="unchanged")?"ready":"unverified";
   }catch{return "unverified";}
 }

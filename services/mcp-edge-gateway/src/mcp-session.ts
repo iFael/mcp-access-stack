@@ -2954,17 +2954,23 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     const nativeOAuth = lane ? this.getControlRuntime().oauth : undefined;
     const explicitMemberOrigin = (invocation.name === "browser_open" || invocation.name === "browser_navigate")
       ? nativeMemberRequestedOrigin(invocation.arguments.url) : null;
+    const canStartNative = auxiliarySlot !== null && explicitAuxiliary && invocation.name === "browser_open" && !tabId &&
+      !affinityRuntime && !affinityDeviceIds.size && typeof invocation.arguments.url === "string" &&
+      prepareNativeBrowserProviderRequest(body, auxiliarySlot.runtimeId, defaultTaskId) !== null;
     let nativeMemberActor: NativeMemberActor | undefined;
+    const oauthCheck: { state: "unchecked" | "unverified" | "expiring" | "verified" } = { state: "unchecked" };
     const verifyNativeClient = nativeOAuth instanceof EdgeOwnerOAuth && lane
       ? (async (tx, expected) => {
           const proof = await nativeOAuth.authenticatePinnedBrowserOnlyClient(request, tx, expected, !!(explicitMemberOrigin || auxiliaryRef));
           nativeMemberActor = proof?.nativeMemberSession;
+          oauthCheck.state = !proof || proof.subject !== principal.subject || proof.ownerUserId !== principal.userId
+            ? "unverified" : proof.expiresAtMs - Date.now() < 60_000 ? "expiring" : "verified";
+          // Match the existing member lifetime check before a cold open
+          // can reserve a grant. The post-admission check still applies.
+          if (canStartNative && explicitMemberOrigin && (oauthCheck.state !== "verified" || !nativeMemberActor)) return null;
           return proof;
         }) satisfies Parameters<typeof lane.authorizeNativeBrowserProvider>[4]
       : null;
-    const canStartNative = auxiliarySlot !== null && explicitAuxiliary && invocation.name === "browser_open" && !tabId &&
-      !affinityRuntime && !affinityDeviceIds.size && typeof invocation.arguments.url === "string" &&
-      prepareNativeBrowserProviderRequest(body, auxiliarySlot.runtimeId, defaultTaskId) !== null;
     const auxiliary = wantsAuxiliary && principal.ownerScope === "owner" && auxiliarySlot.ownerUserId === principal.userId &&
       lane && verifyNativeClient
       ? await lane.describeNativeBrowserProvider(auxiliarySlot.runtimeId, canStartNative, principal, verifyNativeClient)
@@ -2974,7 +2980,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (wantsAuxiliary && !auxiliary) {
       return mcpToolError(body, "RUNTIME_UNAVAILABLE", "The authorized cloud browser provider is unavailable. No operation was dispatched.");
     }
-    const remoteRuntimeId = await this.getOrCreatePrimaryRuntimeId();
+    const remoteRuntimeId = explicitAuxiliary && invocation.name === "browser_status"
+      ? await this.ctx.storage.get<string>(PRIMARY_RUNTIME_ID_STORAGE_KEY) ?? ""
+      : await this.getOrCreatePrimaryRuntimeId();
     const route = selectBrowserExecutionRoute({
       ...(requestedDeviceId === undefined ? {} : { requestedDeviceId }),
       ...(requestedRuntimeId === undefined ? {} : { requestedRuntimeId }),
@@ -2993,6 +3001,21 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       ...(auxiliary === null ? {} : { auxiliary }),
     });
     if (route.kind === "error") {
+      if (route.code === "AGENT_UNAVAILABLE" && explicitAuxiliary && auxiliary && !auxiliary.online && lane && verifyNativeClient &&
+          (invocation.name === "browser_status" || invocation.name === "browser_open")) {
+        if (invocation.name === "browser_status") {
+          // Read the OAuth evidence after routing has refused this status
+          // request. The returned routing facts cannot dispatch anything.
+          await lane.describeNativeBrowserProvider(auxiliary.runtimeId, true, principal, verifyNativeClient);
+        }
+        const detail = invocation.name === "browser_open" && !canStartNative
+          ? "The request is not an unbound public HTTPS open for this runtime."
+          : oauthCheck.state === "unverified" ? "The current MCP session did not satisfy the pinned owner OAuth proof."
+          : oauthCheck.state === "expiring" ? "The pinned owner OAuth session has less than 60 seconds remaining."
+          : oauthCheck.state === "verified" ? "The pinned owner OAuth proof matched. Other launch conditions were not confirmed."
+          : "A launch prerequisite prevented verification of the pinned owner OAuth client.";
+        return mcpToolError(body, route.code, route.message + " " + detail + " No browser operation was dispatched.");
+      }
       return mcpToolError(body, route.code, route.message);
     }
     if (route.kind === "auxiliary") {
