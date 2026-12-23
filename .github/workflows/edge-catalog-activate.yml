@@ -41,6 +41,11 @@ on:
         required: false
         default: false
         type: boolean
+      vm2_reviewed_stage_continuation:
+        description: Explicit one-shot continuation of the reviewed VM2 recovery-placement candidate only
+        required: false
+        default: false
+        type: boolean
       operation_id:
         description: Stable UUID identifying the one-shot Edge catalog operation
         required: true
@@ -62,6 +67,7 @@ jobs:
     outputs:
       staged_version_id: ${{ steps.stage.outputs.version_id }}
       stage_operation_id: ${{ steps.stage.outputs.operation_id }}
+      stage_source_sha: ${{ steps.stage.outputs.stage_source_sha }}
       active_deployment_id: ${{ steps.stage.outputs.active_deployment_id }}
       active_version_id: ${{ steps.stage.outputs.active_version_id }}
       rotation_artifact_run_id: ${{ steps.stage.outputs.rotation_artifact_run_id }}
@@ -84,6 +90,7 @@ jobs:
           OPERATION_ID: ${{ inputs.operation_id }}
           EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
           EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
+          EDGE_VM2_REVIEWED_STAGE_CONTINUATION: ${{ inputs.vm2_reviewed_stage_continuation }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "iFael/mcp-access-stack" ]]
@@ -112,8 +119,15 @@ jobs:
           stage="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGE_RUN_ID" \
             --jq '[.head_sha,.head_branch,.event,.status,.conclusion,.run_attempt,.path,.head_repository.full_name,.display_title] | @tsv')"
           IFS=$'\t' read -r stage_sha stage_branch stage_event stage_status stage_conclusion stage_attempt stage_path stage_repo stage_title <<< "$stage"
-          # The staged Worker must be built from the exact main being activated.
-          [[ "$stage_sha" == "$EXPECTED_MAIN_SHA" ]]
+          # Exact prior stage is the sole opt-in exception; publish independently checks its immutable lineage.
+          reviewed_operation="e221fc25-2142-4b4a-bb44-a818471ea1b5"
+          if [[ "$EDGE_VM2_REVIEWED_STAGE_CONTINUATION" == true ]]; then
+            [[ "$OPERATION_ID" == "$reviewed_operation" && "$EDGE_VM2_ROLLOUT_LANE" == recovery-placement && "$EDGE_VM2_NATIVE_ROTATION" == false ]]
+            [[ "$STAGE_RUN_ID" == 51385270870 && "$stage_sha" == f70276023081a64cb43b8b7e1f8ac6d4dfaef4e5 ]] || { echo "::error::EDGE_CATALOG_REVIEWED_CONTINUATION_STAGE"; exit 1; }
+          else
+            [[ "$EDGE_VM2_REVIEWED_STAGE_CONTINUATION" == false && "$OPERATION_ID" != "$reviewed_operation" ]]
+            [[ "$stage_sha" == "$EXPECTED_MAIN_SHA" ]]
+          fi
           [[ "$stage_branch" == "main" && "$stage_event" == "workflow_dispatch" ]]
           [[ "$stage_status" == "completed" && "$stage_conclusion" == "success" && "$stage_attempt" == "1" ]]
           [[ "$stage_path" == ".github/workflows/edge-cas-candidate-stage.yml" ]]
@@ -186,6 +200,7 @@ jobs:
           {
             echo "version_id=$version_id"
             echo "operation_id=$stage_operation_id"
+            echo "stage_source_sha=$stage_sha"
             echo "active_deployment_id=$EXPECTED_ACTIVE_DEPLOYMENT_ID"
             echo "active_version_id=$EXPECTED_ACTIVE_VERSION_ID"
           } >> "$GITHUB_OUTPUT"
@@ -199,6 +214,8 @@ jobs:
     env:
       EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
       EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
+      EDGE_VM2_REVIEWED_STAGE_CONTINUATION: ${{ inputs.vm2_reviewed_stage_continuation }}
+      EDGE_CATALOG_STAGE_SOURCE_SHA: ${{ needs.preflight.outputs.stage_source_sha }}
       MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-preserve' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
       MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-preserve' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
       MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-preserve' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
@@ -214,6 +231,7 @@ jobs:
         with:
           ref: ${{ inputs.expected_main_sha }}
           persist-credentials: false
+          fetch-depth: ${{ inputs.vm2_reviewed_stage_continuation && 3 || 1 }}
       - name: Set up Node.js 26
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
@@ -233,6 +251,10 @@ jobs:
             --limit 100 --json databaseId,displayTitle \
             --jq '[.[] | select(.displayTitle == ("mcp-edge-catalog-" + env.OPERATION_ID))] | length')"
           [[ "$same" == "1" ]]
+          if [[ "$EDGE_VM2_REVIEWED_STAGE_CONTINUATION" == true ]]; then
+            EDGE_CATALOG_OPERATION_ID="$OPERATION_ID" node --input-type=module -e 'import {assertReviewedStageContinuationLineage} from "./tooling/release/vm2-reviewed-stage-continuation.mjs"; try { await assertReviewedStageContinuationLineage(process.env); } catch (e) { const phase=/^EDGE_CATALOG_REVIEWED_CONTINUATION_(TUPLE|LINEAGE|GITHUB)$/u.test(e?.message??"")?e.message:"EDGE_CATALOG_REVIEWED_CONTINUATION_INVALID"; console.error(phase); process.exitCode=1; }'
+            echo "EDGE_CATALOG_REVIEWED_CONTINUATION_LINEAGE_VERIFIED"
+          fi
       - name: Install pinned dependencies and verify catalog release regression suite
         shell: bash
         run: |

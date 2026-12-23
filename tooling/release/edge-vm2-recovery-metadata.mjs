@@ -91,11 +91,11 @@ function exactPlan(p){
  * root-owned immutable placement witness (broker independently rechecks actual OFF/current/mask,
  * installer grant and settled record) and current owner consent. Return no credential values.
  * No file-based or generic JSON witness reader is supplied. */
-export async function composeRecoveryPlacementMetadata(p,protectedEnv,{readAuthenticatedWitness,shared,clock=Date.now}={}){
+export async function composeRecoveryPlacementMetadata(p,protectedEnv,{readAuthenticatedWitness,shared,clock=Date.now,planSourceCommit=protectedEnv.GITHUB_SHA}={}){
   exactPlan(p);need(typeof readAuthenticatedWitness==="function"&&shared&&typeof shared.readVm2NativeLaunchIntent==="function");
   const oldRaw=protectedEnv[NATIVE],bootRaw=protectedEnv[BOOT],old=canonical(oldRaw,2048),boot=shared.readVm2LaunchBootAuthority(canonical(bootRaw,2048));
   const target=shared.readVm2LaunchBootBinding(p.targetBinding);
-  need(boot&&target&&same(target,p.targetBinding)&&p.expectedMainSha===protectedEnv.GITHUB_SHA&&
+  need(boot&&target&&same(target,p.targetBinding)&&p.expectedMainSha===planSourceCommit&&
     exact(old,["version","scope","revision","clientId","redirectUri","profileId","sourceCommit","archiveSha256","catalogContractRevision",
       ...(Object.hasOwn(old,"approvedArtifact")?["approvedArtifact","installGrantSha256"]:[])])&&old.version===2&&old.scope==="personal-public-https-v1"&&
     old.revision===boot.policyRevision&&old.clientId===boot.binding.mcpClientId&&old.profileId===boot.binding.profileId&&old.sourceCommit===boot.binding.sourceCommit&&
