@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import * as shared from "../../packages/mcp-core/src/browser-only-launch-contract.ts";
+import {assertActivationRecoveryPlacementMetadata,recoveryPlacementWitnessCommitment} from "./vm2-native-rotation-witness.mjs";
 import {composeRecoveryPlacementMetadata,exactRecoveryBindingDelta,recoveryGuardedConfig,recoveryBindingDelta,recoverySourceBindingState} from "./edge-vm2-recovery-metadata.mjs";
 const u="12345678-1234-4321-9234-123456789012",id=n=>"12345678-1234-4321-9234-1234567890"+String(n).padStart(2,"0");
 const h=c=>c.repeat(64),issuer="03d80030c70857d1bf8645448ebbe316e066010982b2ab1f2aa23555bc129e28";
@@ -76,4 +77,28 @@ test("observe-only and placement metadata deltas add exact bindings and preserve
  }
  assert.notEqual(recoverySourceBindingState(before,"preserve",comparePreserve),"ready");
  assert.notEqual(recoverySourceBindingState(pl,"preserve",comparePreserve),"ready");
+});
+
+test("recovery activation reproduces the exact stage commitment with a fresh read of the immutable witness",async()=>{
+ const x=await fixture(),locator=x.w.approval.artifact;
+ const stage=await composeRecoveryPlacementMetadata(x.p,x.env,x.opts);
+ const sameWitness=structuredClone(x.w);
+ const activation=await composeRecoveryPlacementMetadata(x.p,x.env,{shared,clock:()=>x.now+70000,readAuthenticatedWitness:async()=>sameWitness});
+ assert.deepEqual(activation,stage);
+ const commitment=recoveryPlacementWitnessCommitment(stage,x.w,x.env.GITHUB_SHA,locator);
+ assert.equal(recoveryPlacementWitnessCommitment(activation,sameWitness,x.env.GITHUB_SHA,locator),commitment);
+ // The actual immutable host receipt (not an outer observation time) is committed.
+ sameWitness.placementWitness.observedAtMs++;
+ const changed=await composeRecoveryPlacementMetadata(x.p,x.env,{shared,clock:()=>x.now+70000,readAuthenticatedWitness:async()=>sameWitness});
+ assert.notEqual(recoveryPlacementWitnessCommitment(changed,sameWitness,x.env.GITHUB_SHA,locator),commitment);
+ assert.notEqual(recoveryPlacementWitnessCommitment(stage,x.w,"a".repeat(40),locator),commitment);
+});
+test("activation diagnostics publish only the fixed phase, never invalid plan contents",async()=>{
+ const seen=[],previous=console.error;
+ console.error=(...args)=>seen.push(args);
+ try{
+  await assert.rejects(assertActivationRecoveryPlacementMetadata({EDGE_VM2_ROLLOUT_LANE:"recovery-placement",
+    MCP_VM2_RECOVERY_METADATA_PLAN:"synthetic-secret-invalid-json"}));
+  assert.deepEqual(seen,[["EDGE_CATALOG_VM2_RECOVERY_FAILED phase=PROTECTED_PLAN"]]);
+ }finally{console.error=previous;}
 });

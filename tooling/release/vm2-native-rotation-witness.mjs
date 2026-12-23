@@ -8,6 +8,7 @@ import { compareWorkerVersions } from "./compare-cloudflare-worker-versions.mjs"
 const run = promisify(execFile);
 import { readFinalVm2OffArtifact } from "../../deploy/linux/read-final-vm2-off-artifact.mjs";
 import {composeRecoveryPlacementMetadata} from "./edge-vm2-recovery-metadata.mjs";
+import { readVm2StageReceiptLines } from "./vm2-stage-receipt-lines.mjs";
 
 const ORIGIN = "https://mcp-access-stack.rafaeldamasio77.workers.dev";
 const ROUTE = ORIGIN + "/internal/vm2-native/v1/rotation-receipt";
@@ -221,24 +222,7 @@ async function observeSuccessfulStage(env, locator, recovery=false) {
       job.event!=="workflow_dispatch" || job.status!=="completed" || job.conclusion!=="success" || job.run_attempt!==1 ||
       job.path!==".github/workflows/edge-cas-candidate-stage.yml" || job.display_title!=="mcp-edge-stage-"+stageOperationId ||
       String(job.repository?.id)!=="1379020190" || String(job.head_repository?.id)!=="1379020190") deny();
-  const receiptLines = [
-    (recovery?"EDGE_CAS_STAGE_VM2_RECOVERY_WITNESS_VERIFIED":"EDGE_CAS_STAGE_VM2_ROTATION_WITNESS_VERIFIED")+" operation_id="+stageOperationId+" signer_run_id="+locator.runId+
-      " signed_artifact_id="+locator.artifactId+" witness_sha256="+witnessSha256,
-    "EDGE_CAS_STAGE_VM2_BINDINGS_VERIFIED lane="+(recovery?"recovery-placement":"native rotation=true")+" version_id="+candidate,
-    "EDGE_CAS_STAGE_UPLOADED_NO_TRAFFIC version_id="+candidate,
-    "EDGE_CAS_STAGE_OPERATION_TAG_VERIFIED tag=mcp-edge-stage-"+stageOperationId+" version_id="+candidate,
-    "EDGE_CAS_STAGE_PINNED_ACTIVE deployment_id="+locator.activeDeploymentId+" version_id="+locator.activeVersionId,
-  ];
-  // GitHub's timestamp prefix is not authority; match complete unique receipt
-  // text, rejecting extra or conflicting receipts with the same marker.
-  const lines=log.stdout.split(/\r?\n/u);
-  const verifiedLines=[];
-  for(const receipt of receiptLines) {
-    const marker=receipt.split(" ")[0]+" ";
-    const observed=lines.flatMap(line=>{const i=line.indexOf(marker);return i===-1?[]:[line.slice(i).trimEnd()];});
-    if(observed.length!==1 || observed[0]!==receipt) deny();
-    verifiedLines.push(observed[0]);
-  }
+  const verifiedLines=readVm2StageReceiptLines(log.stdout,{locator,stageOperationId,candidate,witnessSha256,recovery});
   const actual={id:job.id,workflow_id:job.workflow_id,path:job.path,head_sha:job.head_sha,head_branch:job.head_branch,
     event:job.event,status:job.status,conclusion:job.conclusion,run_attempt:job.run_attempt,display_title:job.display_title,
     repository_id:job.repository.id,head_repository_id:job.head_repository.id,receiptLines:verifiedLines};
@@ -457,6 +441,11 @@ function readProtectedRecoveryPlan(env,phase){
     p.approvedMigrationSha256!==a.approvedMigrationSha256||p.issuerSpkiSha256!==a.issuerSpkiSha256||JSON.stringify(p.targetBinding)!==JSON.stringify(a.binding))deny();
   return envelope;
 }
+export function recoveryPlacementWitnessCommitment(composed,witness,sourceCommit,locator){
+  return witnessCommitment({metadataCommitment:composed.metadataCommitment,placementWitnessSha256:composed.placementWitnessSha256,
+    terminalSha256:composed.terminalSha256,approvedMigrationSha256:composed.approvedMigrationSha256,priorIntentSha256:witness.priorIntentSha256,consent:witness.consent,
+    sourceCommit,artifactSourceCommit:locator.sourceCommit,runId:locator.runId,artifactId:locator.artifactId});
+}
 async function recoveryPlacementMetadata(env,phase){
   let refusal="INPUT";
   try{
@@ -484,14 +473,19 @@ async function recoveryPlacementMetadata(env,phase){
     locator={sourceCommit:artifactSource,runId:env.VM2_RECOVERY_ARTIFACT_RUN_ID,artifactId:env.VM2_RECOVERY_ARTIFACT_ID,
       activeDeploymentId:env.EXPECTED_ACTIVE_DEPLOYMENT_ID,activeVersionId:env.EXPECTED_ACTIVE_VERSION_ID};
     if(locator.runId!==approval.artifact.runId||locator.artifactId!==approval.artifact.artifactId)deny();
-    refusal="STAGE_PROOF";
-    stageProof=await observeSuccessfulStage(env,{...locator,sourceCommit:env.GITHUB_SHA},true);
     // The exact successful protected stage independently verified this signed
     // artifact; the activation revalidates the same immutable receipt/policy.
     verified=approval.artifact;
   }else deny();
   refusal="EDGE_DEPLOYMENT";
   const deploymentObservation=await observeRecoveryMetadataDeployment(env,locator,phase);
+  if(phase==="activate"){
+    // The Cloudflare comparison makes several sequential bounded GETs.
+    // Read the short-lived GitHub stage proof afterwards, immediately before
+    // requesting the receipt, without extending either freshness bound.
+    refusal="STAGE_PROOF";
+    stageProof=await observeSuccessfulStage(env,{...locator,sourceCommit:env.GITHUB_SHA},true);
+  }
   refusal="EDGE_RECEIPT";
   const witness=await readRecoveryMetadataReceipt(env,locator,phase,"placement",approval,{deploymentObservation,...(stageProof?{stageProof}:{})});
   refusal="METADATA_COMPOSITION";
@@ -499,9 +493,8 @@ async function recoveryPlacementMetadata(env,phase){
   const composed=await composeRecoveryPlacementMetadata(plan,env,{shared,readAuthenticatedWitness:async()=>({...witness,signedArtifact:verified,approval})});
   refusal="PLAN_RECHECK";
   if(JSON.stringify(readProtectedRecoveryPlan(env,phase))!==JSON.stringify({plan,approval}))deny();
-  const witnessSha256=witnessCommitment({metadataCommitment:composed.metadataCommitment,placementWitnessSha256:composed.placementWitnessSha256,
-    terminalSha256:composed.terminalSha256,approvedMigrationSha256:composed.approvedMigrationSha256,priorIntentSha256:witness.priorIntentSha256,consent:witness.consent,
-    sourceCommit:env.GITHUB_SHA,artifactSourceCommit:locator.sourceCommit,runId:locator.runId,artifactId:locator.artifactId});
+  const witnessSha256=recoveryPlacementWitnessCommitment(composed,witness,env.GITHUB_SHA,locator);
+  refusal="WITNESS_MISMATCH";
   if(phase==="activate"&&witnessSha256!==env.VM2_RECOVERY_WITNESS_SHA256)deny();
   return {secretValues:composed.secretValues,witnessSha256,artifact:verified};
   }catch(error){
@@ -510,6 +503,11 @@ async function recoveryPlacementMetadata(env,phase){
     if(phase==="stage"){
       const match=refusal==="FINAL_ARTIFACT"&&/^VM2_FINAL_SIGNED_WITNESS_REFUSED_(INPUT|GH_PIN|TRUST_ROOT_PIN|UNZIP_PIN|SCRATCH|GH_VERSION|ARTIFACT_METADATA|ZIP_DOWNLOAD|ZIP_INTEGRITY|ZIP_WRITE|ZIP_MEMBERS|MANIFEST|BUNDLE|ATTESTATION_CLI|ATTESTATION_CERT|ARCHIVE|METADATA_RECHECK|PIN_RECHECK)$/u.exec(error?.message??"");
       throw new Error("EDGE_CAS_STAGE_RECOVERY_"+refusal+(match?"_"+match[1]:""));
+    }
+    if(phase==="activate"){
+      // The outer deployment guard intentionally catches all witness failures.
+      // Publish only our fixed phase, not error.message/stack or response data.
+      console.error("EDGE_CATALOG_VM2_RECOVERY_FAILED phase="+refusal);
     }
     throw error;
   }

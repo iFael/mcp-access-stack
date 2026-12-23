@@ -4,6 +4,9 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
+// Keep VM2 receipt and composition regressions in the existing protected suite.
+import "./vm2-stage-receipt-lines.test.mjs";
+import "./edge-vm2-recovery-metadata.test.mjs";
 import {
   CATALOG, loadCatalogRollout, requireExactSource, parseInput, verifyProvenance, verifyHealth, verifyCodeOnlyHealth,
   verifyDeploymentReceipt, verifyPrepareReceipt, preflight, deployOnce as deployWithInventory, prepareOnce,
