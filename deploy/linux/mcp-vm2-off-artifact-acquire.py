@@ -95,7 +95,7 @@ def pull_zip(raw,path,expected_size,expected_sha,deadline,now):
 def extract_verified_members(zip_path,stage,artifact):
     source=artifact["sourceCommit"]
     manifest="mcp-vm2-browser-only-off.manifest.json"
-    bundle=manifest+".bundle.json"
+    bundle="mcp-vm2-browser-only-off.manifest.bundle.json"
     archive="mcp-vm2-browser-only-off-"+source+".tar.gz"
     expected={manifest:(4096,artifact["manifestSha256"],None),bundle:(256*1024,artifact["bundleSha256"],None),
               archive:(MAX_ARCHIVE,artifact["archiveSha256"],artifact["archiveLength"])}

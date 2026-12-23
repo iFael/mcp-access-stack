@@ -39,6 +39,20 @@ export function matchFinalVm2Artifact(expected, workflow, metadata, artifact) {
   return { zipSha256: artifact.digest.slice(7), zipBytes: artifact.size_in_bytes };
 }
 
+/** Exact names emitted by vm2-browser-only-off.yml. The manifest's
+ * ".json" suffix is not part of the detached bundle's name. */
+export function readFinalVm2OffMemberNames(sourceCommit, listing) {
+  demand(sha(sourceCommit) && typeof listing === "string" && listing.length <= 4096 && listing.endsWith("\n"));
+  const names = {
+    manifestName: "mcp-vm2-browser-only-off.manifest.json",
+    bundleName: "mcp-vm2-browser-only-off.manifest.bundle.json",
+    archiveName: "mcp-vm2-browser-only-off-" + sourceCommit + ".tar.gz",
+  };
+  const listed = listing.slice(0, -1).split("\n").sort();
+  demand(JSON.stringify(listed) === JSON.stringify(Object.values(names).sort()));
+  return Object.freeze(names);
+}
+
 async function rootPin(file) {
   demand(typeof file === "string" && isAbsolute(file));
   for (let p = file;; p = dirname(p)) {
@@ -88,12 +102,8 @@ export async function readFinalVm2OffArtifact(expected, { token, trustedRoot, tr
     demand(zip.length===first.zipBytes && hash(zip)===first.zipSha256);
     const zipFile=join(scratch,"package.zip");
     await writeFile(zipFile,zip,{flag:"wx",mode:0o400});
-    const manifestName="mcp-vm2-browser-only-off.manifest.json";
-    const bundleName=manifestName+".bundle.json";
-    const archiveName="mcp-vm2-browser-only-off-"+expected.sourceCommit+".tar.gz";
-    const files=[manifestName,bundleName,archiveName].sort();
     const listed=(await run("/usr/bin/unzip",["-Z","-1",zipFile],{...opts,maxBuffer:4096})).stdout;
-    demand(JSON.stringify(listed.trimEnd().split("\n").sort())===JSON.stringify(files));
+    const {manifestName,bundleName,archiveName}=readFinalVm2OffMemberNames(expected.sourceCommit,listed);
     // Extract only exact fixed filenames via stdout, never honor ZIP paths, permissions,
     // executable or symlink metadata. Limit output at the child boundary.
     const member = async (name,maxBuffer)=>(await run("/usr/bin/unzip",["-p",zipFile,name],
