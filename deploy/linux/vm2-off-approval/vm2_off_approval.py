@@ -246,14 +246,116 @@ def deliveries(net):
     return out
 
 
-def git_blob(net, path, sha, pin):
-    file = net.repo(f"/contents/{path}?ref={sha}")
-    require(file["type"] == "file" and file["encoding"] == "base64" and file["sha"] == pin,
-            "workflow_pin")
+def verified_git_blob(file, pin):
+    require(type(pin) is str and HEX40.fullmatch(pin) and file["encoding"] == "base64"
+            and file["sha"] == pin, "workflow_pin")
     raw = base64.b64decode("".join(file["content"].split()), validate=True)
     require(len(raw) == file["size"] and 0 < len(raw) <= 262_144, "workflow_blob_size")
     identity = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
     require(identity == pin, "workflow_blob_bytes")
+    return raw
+
+
+def git_blob(net, path, sha, pin):
+    file = net.repo(f"/contents/{path}?ref={sha}")
+    require(file["type"] == "file", "workflow_pin")
+    return verified_git_blob(file, pin)
+
+
+# A strict byte insertion, not a YAML rewrite or trust in current main's CI.
+# The separately root-pinned baseline remains immutable; only additional
+# literal broker tests in the existing Linux authority validation step qualify.
+CI_STEP = b"      - name: Exercise the compiled Linux Gateway and Worker entrypoints\n"
+CI_NEXT_STEP = b"      - name: Require the composed Linux B Worker IPC case\n"
+CI_LAUNCHER_TEST = b"          python3 -I -B deploy/linux/mcp-vm2-browser-only-launcher.test.py\n"
+CI_SUPERVISOR_TEST = b"          python3 -I -B deploy/linux/mcp-vm2-snap-runtime-supervisor.test.py\n"
+CI_ADDITIVE_TEST = re.compile(
+    rb"          python3 -I -B deploy/linux/mcp-vm2-launch-broker[.]test[.]py"
+    rb"(?: -k [A-Za-z_][A-Za-z0-9_]{0,63}){1,4}\n"
+)
+
+
+def compatible_ci_additions(baseline, current):
+    if baseline == current:
+        return True
+    if not all(baseline.count(marker) == 1 for marker in
+               (CI_STEP, CI_NEXT_STEP, CI_LAUNCHER_TEST, CI_SUPERVISOR_TEST)):
+        return False
+    begin = baseline.index(CI_STEP)
+    end = baseline.index(CI_NEXT_STEP)
+    launcher = baseline.index(CI_LAUNCHER_TEST) + len(CI_LAUNCHER_TEST)
+    slot = baseline.index(CI_SUPERVISOR_TEST)
+    if not begin < launcher <= slot < end:
+        return False
+    # An explicitly re-pinned baseline may already contain broker tests.
+    # Accept only the known literal grammar in that exact insertion slot.
+    existing = baseline[launcher:slot].splitlines(keepends=True)
+    if (len(existing) > 8 or len(set(existing)) != len(existing)
+            or not all(CI_ADDITIVE_TEST.fullmatch(line) for line in existing)):
+        return False
+    prefix, suffix = baseline[:slot], baseline[slot:]
+    if (len(current) <= len(baseline)
+            or not current.startswith(prefix) or not current.endswith(suffix)):
+        return False
+    added = current[slot:len(current) - len(suffix)].splitlines(keepends=True)
+    return (0 < len(added) <= 8 - len(existing)
+            and len(set(existing + added)) == len(existing + added)
+            and all(CI_ADDITIVE_TEST.fullmatch(line) for line in added))
+
+
+def effective_ci_blob(net, sha, baseline_pin, baseline_raw=None):
+    file = net.repo(f"/contents/{CI_PATH}?ref={sha}")
+    require(file["type"] == "file", "workflow_pin")
+    current = verified_git_blob(file, file["sha"])
+    if file["sha"] == baseline_pin:
+        require(baseline_raw is None or current == baseline_raw, "ci_anchor_bytes")
+    else:
+        if baseline_raw is None:
+            baseline_raw = verified_git_blob(net.repo(f"/git/blobs/{baseline_pin}"), baseline_pin)
+        require(compatible_ci_additions(baseline_raw, current), "workflow_pin")
+    return {"ci_blob": file["sha"], "ci_bytes_sha": digest(current)}
+
+
+def read_ci_ratchet(record):
+    if "ci_compat" not in record:
+        return None  # legacy records never advance the independent CI floor
+    c = record["ci_compat"]
+    require(type(c) is dict and set(c) == {"floor", "prior", "current", "sha256"}
+            and all(type(c[k]) is str and HEX40.fullmatch(c[k]) for k in ("floor", "prior", "current"))
+            and type(c["sha256"]) is str and re.fullmatch(r"[a-f0-9]{64}", c["sha256"])
+            and c["prior"] != c["current"]
+            and type(record["sha"]) is str and HEX40.fullmatch(record["sha"])
+            and record["comment"].startswith(
+                MARKER + f':run-{record["run"]}:attempt-1:sha-{record["sha"]}:env-{ENV}:rule-'),
+            "journal_ci_ratchet")
+    return c
+
+
+def confirmed_ci_anchor(net, records, floor):
+    # Existing private, locked journal is the sole durable ratchet authority.
+    # A staged dispatch or an unapproved tombstone never advances the anchor.
+    links = {}
+    for r in records:
+        c = read_ci_ratchet(r)
+        if c is None or c["floor"] != floor or r["state"] != "confirmed":
+            continue
+        require(c["prior"] not in links, "journal_ci_ratchet_fork")
+        links[c["prior"]] = (r, c)
+    require(len(links) <= 8, "journal_ci_ratchet_limit")
+    if not links:
+        return floor, None
+    raw = verified_git_blob(net.repo(f"/git/blobs/{floor}"), floor)
+    current = floor
+    while current in links:
+        r, c = links.pop(current)
+        file = net.repo(f'/contents/{CI_PATH}?ref={r["sha"]}')
+        require(file["type"] == "file", "journal_ci_ratchet_source")
+        candidate = verified_git_blob(file, c["current"])
+        require(digest(candidate) == c["sha256"]
+                and compatible_ci_additions(raw, candidate), "journal_ci_ratchet_bytes")
+        current, raw = c["current"], candidate
+    require(not links, "journal_ci_ratchet_disconnected")
+    return current, raw
 
 
 def environment(net, token, rule):
@@ -298,14 +400,15 @@ def has_receipt(rows, comment):
             and r["user"]["login"] == BOT_LOGIN)
 
 
-def snapshot(net, t, p, d):
+def snapshot(net, t, p, d, ci_anchor=None):
     sha, run, deployment = d["sha"], d["run"], d["deployment"]
     now = utcnow()
     require(0 <= (now - iso(d["delivered_at"])).total_seconds() <= FRESH_SECONDS, "delivery_expired")
     b = net.repo("/branches/main")
     require(b["protected"] is True and b["commit"]["sha"] == sha, "main_branch")
     git_blob(net, WORKFLOW, sha, p["workflow_blob"])
-    git_blob(net, CI_PATH, sha, p["ci_blob"])
+    anchor, anchor_raw = ci_anchor if ci_anchor is not None else (p["ci_blob"], None)
+    ci_identity = effective_ci_blob(net, sha, anchor, anchor_raw)
     environment(net, t, p["rule_id"])
     workflow = net.repo("/actions/workflows/vm2-browser-only-off.yml", t)
     require(workflow["state"] == "active" and workflow["path"] == WORKFLOW and numbered(workflow["id"]),
@@ -358,7 +461,7 @@ def snapshot(net, t, p, d):
             and ar["expired"] is False and (iso(ar["expires_at"]) - utcnow()).total_seconds() > 180
             and numbered(ar["size_in_bytes"]) and ar["size_in_bytes"] <= MAX_ARTIFACT
             and re.fullmatch(r"sha256:[a-f0-9]{64}", ar["digest"]), "artifact_contract")
-    return {"ci": ci["id"], "ci_attempt": ci["run_attempt"], "artifact": ar["id"],
+    return {**ci_identity, "ci": ci["id"], "ci_attempt": ci["run_attempt"], "artifact": ar["id"],
             "zip_sha": ar["digest"][7:], "zip_bytes": ar["size_in_bytes"],
             "expires": ar["expires_at"], "job": jobs[DISPATCH_JOB]["id"]}
 
@@ -407,6 +510,7 @@ class Journal:
                 and numbered(r["deployment"]) and r["attempt"] == 1
                 and self.key(r) == name and r["comment"].startswith(MARKER + f':run-{r["run"]}:attempt-1:'),
                 "journal_identity")
+        read_ci_ratchet(r)
         return r
 
     @staticmethod
@@ -513,6 +617,7 @@ def process(net, j, policy, current_policy):
     if outstanding:
         read = net.mint(READ)
         reconcile(net, read, j, outstanding[0])
+        records = j.records()
     webhook_contract(net)
     seen = {j.key(r): r for r in records}
     fresh = []
@@ -535,18 +640,22 @@ def process(net, j, policy, current_policy):
         return {"status": "idle", "reconciled": bool(outstanding)}
     d = fresh[0]
     read = read or net.mint(READ)
-    s = snapshot(net, read, policy, d)
+    ci_anchor = confirmed_ci_anchor(net, records, policy["ci_blob"])
+    s = snapshot(net, read, policy, d, ci_anchor)
     m = unsigned_bytes(net.artifact(s["artifact"], read), d["sha"], s)
-    require(snapshot(net, read, policy, d) == s and current_policy() == policy,
+    require(snapshot(net, read, policy, d, ci_anchor) == s and current_policy() == policy,
             "pre_callback_state_drift")
     comm = receipt(d, {**s, **m}, policy["rule_id"])
     require(len(comm) <= 1024 and comm.isascii(), "receipt_size")
     write = net.mint(WRITE)
     require(current_policy() == policy, "policy_changed")
     rec = {**d, "state": "dispatching", "comment": comm}
+    if s["ci_blob"] != ci_anchor[0]:
+        rec["ci_compat"] = {"floor": policy["ci_blob"], "prior": ci_anchor[0],
+                            "current": s["ci_blob"], "sha256": s["ci_bytes_sha"]}
     j.write(rec)
     try:
-        require(current_policy() == policy and snapshot(net, read, policy, d) == s
+        require(current_policy() == policy and snapshot(net, read, policy, d, ci_anchor) == s
                 and current_policy() == policy, "dispatch_state_drift_no_callback")
     except Exception:
         # This scope does not contain the POST. Keep an explicit tombstone and
