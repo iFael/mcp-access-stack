@@ -47,10 +47,13 @@ export function createOracleReleaseGitHubReadPort(
       if(!SHA.test(sha))throw new Error("ORACLE_RELEASE_MAIN_SHA_UNVERIFIED");
       return sha;
     },
-    async readCanonicalMainCi(commitSha:string){
+    async readCanonicalMainCi(commitSha:string, signal?:AbortSignal){
       if(commitSha.length!==40 || !SHA.test(commitSha) || !host.releaseReadCanonicalMainCi)
         throw new Error("ORACLE_RELEASE_CANONICAL_CI_UNAVAILABLE");
-      return host.releaseReadCanonicalMainCi(repo,commitSha,context);
+      signal?.throwIfAborted();
+      const value = await host.releaseReadCanonicalMainCi(repo, commitSha, signal ? { ...context, signal } : context);
+      signal?.throwIfAborted();
+      return value;
     },
     async readCommitChecks(commitSha:string){
       if(!SHA.test(commitSha))throw new Error("ORACLE_RELEASE_CHECKS_SHA_INVALID");

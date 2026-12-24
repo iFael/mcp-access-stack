@@ -9,7 +9,7 @@ const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]
 export interface OracleSourceProviderPort {
   readMainHead():Promise<string>;
   readCommitChecks(commitSha:string):Promise<unknown>;
-  readCanonicalMainCi?(commitSha:string):Promise<unknown>;
+  readCanonicalMainCi?(commitSha:string, signal:AbortSignal):Promise<unknown>;
 }
 export interface OracleSourceProviderOptions {
   readonly url:URL;
@@ -60,6 +60,31 @@ export class OracleSourceProviderConnector {
       try{await this.wait(delay,signal);}catch{break;}
     }
   }
+  /** Bound the whole provider turn (including authentication and body reads)
+   * below the Oracle HTTP deadline. Disconnects also cancel the active work. */
+  private async canonicalCi(commitSha: string, lifetime: AbortSignal): Promise<unknown> {
+    const read = this.options.port.readCanonicalMainCi?.bind(this.options.port);
+    if (!read) throw new Error("ORACLE_SOURCE_CANONICAL_CI_UNAVAILABLE");
+    const budgetMs = 10_000;
+    const started = performance.now();
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(budgetMs)]);
+    signal.throwIfAborted();
+    const stopped = Promise.withResolvers<never>();
+    const abort = () => stopped.reject(new Error("ORACLE_SOURCE_READ_CANCELLED"));
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      const pending = Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        return read(commitSha, signal);
+      });
+      const value = await Promise.race([stopped.promise, pending]);
+      signal.throwIfAborted();
+      if (performance.now() - started >= budgetMs) throw new Error("ORACLE_SOURCE_READ_EXPIRED");
+      return value;
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  }
   private connect(signal:AbortSignal):Promise<boolean>{
     const socket=this.factory(this.options.url,{
       origin:ORACLE_SOURCE_ORIGIN,
@@ -70,9 +95,11 @@ export class OracleSourceProviderConnector {
     return new Promise(resolve=>{
       let opened=false,settled=false;
       const inFlight=new Set<string>();
+      const lifetime = new AbortController();
       const settle=()=>{
         if(settled)return;
         settled=true;signal.removeEventListener("abort",abort);
+        lifetime.abort();
         socket.off("open",onOpen);socket.off("close",onClose);
         socket.off("error",onError);socket.off("message",onMessage);
         socket.on("error",()=>undefined);
@@ -111,8 +138,7 @@ export class OracleSourceProviderConnector {
         const action=Promise.resolve().then(()=>{
           if(command.method==="read_main_head")return this.options.port.readMainHead();
           if(command.method==="read_canonical_main_ci"){
-            if(!this.options.port.readCanonicalMainCi)throw new Error("ORACLE_SOURCE_CANONICAL_CI_UNAVAILABLE");
-            return this.options.port.readCanonicalMainCi(command.arguments.commitSha);
+            return this.canonicalCi(command.arguments.commitSha, lifetime.signal);
           }
           return this.options.port.readCommitChecks(command.arguments.commitSha);
         });

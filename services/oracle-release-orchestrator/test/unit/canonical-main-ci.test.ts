@@ -47,12 +47,15 @@ it("uses fixed existing GETs and exhaustive inventory; rejects forks, homonyms, 
       drift:()=>{afterInventory=[raw(501,1),{...raw(502,2),run_attempt:2}];}};
   };
   assert.deepEqual(await make().run(),{...valid,inventoryCount:2});
-  for(const mutate of [ (f:ReturnType<typeof make>)=>f.setTotal(100),f=>f.setTotal(3),f=>f.setMain("b".repeat(40)),
+  const mutations: Array<(fixture: ReturnType<typeof make>) => void> = [
+    f=>f.setTotal(100),f=>f.setTotal(3),f=>f.setMain("b".repeat(40)),
     f=>f.changeInventory({head_repository:{...rr,id:77}}),f=>f.changeInventory({path:"fake/ci.yml"}),
     f=>f.changeInventory({status:"in_progress", conclusion:null}),f=>f.changeInventory({conclusion:"failure"}),
     f=>f.changeInventory({event:"pull_request"}),f=>f.changeInventory({workflow_id:123}),f=>f.changeInventory({id:501}),
     f=>f.changeInventory({run_number:1}),f=>f.changeDetail({run_attempt:2}),f=>f.changeDetail({head_repository:{...rr,id:88}}),
-    f=>f.changeWorkflow({state:"disabled_manually"}),f=>f.drift()]){
+    f=>f.changeWorkflow({state:"disabled_manually"}),f=>f.drift(),
+  ];
+  for (const mutate of mutations) {
     const f=make();mutate(f);await assert.rejects(f.run());
   }
 });
@@ -147,4 +150,63 @@ it("uses one private identity per canonical inventory and refuses fallback, redi
   await assert.rejects(read());
   assert.equal(resolutions, 4);
   assert.equal(requests, 18);
+});
+
+it("bounds one provider read across lookup and response, releases its slot and drops late replies", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { OracleSourceProviderConnector } = await import("../../../mcp-gateway/src/edge/oracle-source-provider.js");
+  const { createOracleReleaseGitHubReadPort } = await import("../../../workspace-agent/src/release/oracle-github-read-port.js");
+  const socket = Object.assign(new EventEmitter(), {
+    readyState: 1, terminate() {}, close() { this.readyState = 3; },
+    send(frame: string) { replies.push(JSON.parse(frame) as { outcome: string }); },
+  });
+  const replies: { outcome: string }[] = [];
+  const controller = new AbortController();
+  const deadlines: AbortController[] = [];
+  const signals: (AbortSignal | undefined)[] = [];
+  const delayed = Promise.withResolvers<typeof valid>();
+  const host = createOracleReleaseGitHubReadPort({
+    releaseReadGitHubMainHead: async () => sha,
+    githubGetCommitChecks: async () => { throw new Error("not expected"); },
+    releaseReadCanonicalMainCi: async (_input, _sha, context) => {
+      signals.push(context?.signal);
+      return (signals.length === 2 ? valid : await delayed.promise) as never;
+    },
+  }, {workspaceId:"mcp-access-stack",owner:"iFael",repository:"mcp-access-stack",ownerScope:"trusted:fixture"});
+  const provider = new OracleSourceProviderConnector({
+    url: new URL("wss://fixture.workers.dev/_internal/oracle-source-provider"),
+    token: "synthetic-only".repeat(3), port: host,
+  }, { socketFactory: () => socket as never });
+  const task = provider.run(controller.signal);
+  const timeout = AbortSignal.timeout;
+  const emit = () => socket.emit("message", Buffer.from(JSON.stringify({
+    version: 1, type: "request", method: "read_canonical_main_ci", arguments: { commitSha: sha },
+    requestId: "11111111-2222-4333-8444-555555555555",
+  })), false);
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    AbortSignal.timeout = (ms: number) => {
+      assert.equal(ms, 10_000);
+      const timer = new AbortController();
+      deadlines.push(timer);
+      return timer.signal;
+    };
+    emit(); await flush();
+    assert.equal(signals[0]?.aborted, false);
+    deadlines[0]!.abort(); await flush();
+    assert.equal(signals[0]?.aborted, true);
+    assert.deepEqual(replies.map(x => x.outcome), ["error"]);
+    emit(); await flush();
+    assert.deepEqual(replies.map(x => x.outcome), ["error", "success"]);
+    emit(); await flush();
+    controller.abort(); await task;
+    assert.equal(signals[2]?.aborted, true);
+    delayed.resolve(valid); await flush();
+    assert.equal(replies.length, 2);
+  } finally {
+    AbortSignal.timeout = timeout;
+    delayed.resolve(valid);
+    controller.abort();
+    await task;
+  }
 });
