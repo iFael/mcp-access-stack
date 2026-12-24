@@ -90,10 +90,16 @@ function Wait-Candidate([string]$Base,[string]$Active,[string]$Candidate,[string
   } while ([DateTimeOffset]::UtcNow -lt $deadline)
   throw "Candidate health gate failed. Last observation: $last"
 }
+function Confirm-ContractReceipt([string]$Url,[string]$Token,[string]$Body,[string]$Expected) {
+  $query=$Body | ConvertFrom-Json
+  $query | Add-Member -NotePropertyName reconcile -NotePropertyValue $true
+  $reply=Invoke-RestMethod -Uri $Url -Method Post -Headers @{Authorization="Bearer $Token"} -ContentType 'application/json' -Body ($query|ConvertTo-Json -Compress) -TimeoutSec 5 -ErrorAction Stop
+  if ($reply.operationId -cne $query.operationId -or $reply.status -cne $Expected) { throw 'Cutover receipt mismatch.' }
+}
 function Promote-Contract([string]$Base,[string]$TokenFile,[string]$Active,[string]$Candidate,[int]$Timeout=30) {
   $token=(Get-Content -LiteralPath $TokenFile -Raw).Trim()
   if ([string]::IsNullOrWhiteSpace($token)) { throw 'Contract promotion token is empty.' }
-  $body=@{expectedActiveContractRevision=$Active;expectedCandidateContractRevision=$Candidate}|ConvertTo-Json -Compress
+  $body=@{operationId=$requestId;expectedActiveContractRevision=$Active;expectedCandidateContractRevision=$Candidate}|ConvertTo-Json -Compress
   $url=$Base.TrimEnd('/')+'/_internal/contract-rollout/promote'
   $requestError=$null
   try { Invoke-RestMethod -Uri $url -Method Post -Headers @{Authorization="Bearer $token"} -ContentType 'application/json' -Body $body -TimeoutSec 5 -ErrorAction Stop | Out-Null } catch { $requestError=$_.Exception.Message }
@@ -103,7 +109,9 @@ function Promote-Contract([string]$Base,[string]$TokenFile,[string]$Active,[stri
       $h=Health $Base
       $a=[string](Optional $h 'activeContractRevision')
       $c=[string](Optional $h 'candidateContractRevision')
-      if ($a -eq $Candidate -and [string]::IsNullOrWhiteSpace($c)) { return [pscustomobject]@{status=if($null-eq$requestError){'promoted'}else{'reconciled'};activeContractRevision=$a;requestError=$requestError} }
+      if ($a -eq $Candidate -and [string]::IsNullOrWhiteSpace($c)) {
+        if ($null -ne $requestError) { Confirm-ContractReceipt $url $token $body 'already-promoted' }
+        return [pscustomobject]@{status=if($null-eq$requestError){'promoted'}else{'reconciled'};activeContractRevision=$a;requestError=$requestError} }
     } catch {}
     Start-Sleep -Milliseconds 500
   } while ([DateTimeOffset]::UtcNow -lt $deadline)
@@ -112,17 +120,30 @@ function Promote-Contract([string]$Base,[string]$TokenFile,[string]$Active,[stri
 function Rollback-Contract([string]$Base,[string]$TokenFile,[string]$Active,[string]$Previous,[int]$Timeout=45) {
   $token=(Get-Content -LiteralPath $TokenFile -Raw).Trim()
   if ([string]::IsNullOrWhiteSpace($token)) { throw 'Contract rollback token is empty.' }
-  $body=@{expectedActiveContractRevision=$Active;expectedPreviousContractRevision=$Previous}|ConvertTo-Json -Compress
+  $body=@{operationId=$requestId;expectedActiveContractRevision=$Active;expectedPreviousContractRevision=$Previous}|ConvertTo-Json -Compress
   $url=$Base.TrimEnd('/')+'/_internal/contract-rollout/rollback'
   $deadline=[DateTimeOffset]::UtcNow.AddSeconds($Timeout)
   $last='rollback not attempted'
+  $submit=$true
+  $requestError=$null
   do {
-    $requestError=$null
-    try { Invoke-RestMethod -Uri $url -Method Post -Headers @{Authorization="Bearer $token"} -ContentType 'application/json' -Body $body -TimeoutSec 5 -ErrorAction Stop | Out-Null } catch { $requestError=$_.Exception.Message }
+    if ($submit) {
+      $submit=$false
+      $requestError=$null
+      try { Invoke-RestMethod -Uri $url -Method Post -Headers @{Authorization="Bearer $token"} -ContentType 'application/json' -Body $body -TimeoutSec 5 -ErrorAction Stop | Out-Null }
+      catch {
+        $requestError=$_.Exception.Message
+        # Only a definitive pre-write readiness refusal permits another submit.
+        try { $submit=([int]$_.Exception.Response.StatusCode -eq 409 -and ($_.ErrorDetails.Message|ConvertFrom-Json).error -ceq 'previous_not_ready') } catch { $submit=$false }
+      }
+    }
     try {
       $h=Health $Base
       $a=[string](Optional $h 'activeContractRevision')
-      if ($a -eq $Previous) { return [pscustomobject]@{status=if($null-eq$requestError){'rolled-back'}else{'reconciled'};activeContractRevision=$a;requestError=$requestError} }
+      $c=[string](Optional $h 'candidateContractRevision')
+      if ($a -eq $Previous -and $c -eq $Active) {
+        if ($null -ne $requestError) { Confirm-ContractReceipt $url $token $body 'already-rolled-back' }
+        return [pscustomobject]@{status=if($null-eq$requestError){'rolled-back'}else{'reconciled'};activeContractRevision=$a;requestError=$requestError} }
       $last="requestError=$requestError active=$a"
     } catch { $last="requestError=$requestError healthError=$($_.Exception.Message)" }
     Start-Sleep -Milliseconds 500
