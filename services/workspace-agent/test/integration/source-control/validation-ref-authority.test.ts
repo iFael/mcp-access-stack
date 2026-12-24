@@ -2,9 +2,9 @@ import { FileMutationReceiptStore } from "../../../src/source-control/file-mutat
 import { afterEach, it, jest } from "@jest/globals";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createValidationRefAuthority } from "../../../src/source-control/validation-ref-authority.js";
+import { createValidationRefAuthority, openBranchApprovalStore } from "../../../src/source-control/validation-ref-authority.js";
 import type { OracleApprovalFileIO } from "@vs-code-gpt/shared";
 import { LocalAgent } from "../../../src/local-agent.js";
 import { createFixture, makeWorkspacePolicy, writePolicy, type Fixture } from "../../support/helpers.js";
@@ -353,4 +353,38 @@ oracleIt("denies enrollment revocation during preflight and after consumption", 
   s.state.enrolled = false;
   assert.equal(await grant.stillApproved(), false);
   await assert.rejects(s.authority().readback(input.operationId, context, input));
+});
+
+oracleIt("shares one pre-existing database without consuming a different purpose or resetting history", async () => {
+  const s = await setup();
+  const root = fixture!.basePath;
+  const dir = join(root, "validation-ref");
+  const dbPath = join(dir, "approvals.sqlite");
+  await mkdir(dir, { mode: 0o700 });
+  await assert.rejects(openBranchApprovalStore(root, "commit"));
+  await assert.rejects(lstat(dbPath), {code:"ENOENT"});
+  s.db.close();
+  await rename(join(root, "synthetic.db"), dbPath);
+  const validation = await openBranchApprovalStore(root, "validation");
+  databases.push(validation.database);
+  // Missing commit table is not an invitation to initialize one.
+  await assert.rejects(openBranchApprovalStore(root, "commit"));
+  validation.database.exec("CREATE TABLE commit_branch_approvals(operation_id TEXT PRIMARY KEY," +
+    " binding_sha256 TEXT NOT NULL, state TEXT NOT NULL, commit_sha TEXT) STRICT");
+  validation.database.prepare("INSERT INTO commit_branch_approvals VALUES(?,?,'approved',NULL)")
+    .run(input.operationId, "d".repeat(64));
+  const commit = await openBranchApprovalStore(root, "commit");
+  databases.push(commit.database);
+  assert.equal(commit.database.location(), validation.database.location());
+  assert.equal((await s.claim(validation.database)).mode, "create");
+  assert.equal(commit.database.prepare("SELECT state FROM commit_branch_approvals").get()?.state, "approved");
+  commit.assertDurable();
+  commit.database.close();
+  const reopened = await openBranchApprovalStore(root, "commit");
+  databases.push(reopened.database);
+  assert.equal((await s.claim(reopened.database)).mode, "readback");
+  assert.equal(reopened.database.prepare("SELECT state FROM commit_branch_approvals").get()?.state, "approved");
+  await mkdir(join(root, "commit-branch"), { mode: 0o700 });
+  assert.throws(reopened.assertDurable);
+  await assert.rejects(openBranchApprovalStore(root, "commit"));
 });

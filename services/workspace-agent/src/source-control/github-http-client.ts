@@ -7,9 +7,9 @@ import {
   validVm2WorkflowRollout,
   type OperationContext,
 } from "@vs-code-gpt/shared";
-import type { GitHubCredential, GitHubCredentialProvider } from "./github-credential-provider.js";
+import { recoveryPurpose, type bindScopedInstallation, type GitHubCredential, type GitHubCredentialProvider } from "./github-credential-provider.js";
 
-import { commitRepo, commitRepoId, gitId, requireCommit, type CommitPlan, type TreeChange } from "./commit-branch-plan.js";
+import { commitPurpose, commitRepo, commitRepoId, gitId, object, requireCommit, type CommitPlan, type TreeChange } from "./commit-branch-plan.js";
 
 const GITHUB_API_BASE_URL = "https://api.github.com";
 const GITHUB_ACCEPT = "application/vnd.github+json";
@@ -989,7 +989,8 @@ export interface ValidationInstallation {
   // The issuer must return the metadata and credential from ONE existing issuance.
   // No scope inference from HTTP success, repository metadata or client input.
   getCredential(context: OperationContext): Promise<GitHubCredential & {
-    issuance: { repositoryId: number; expiresAt: number; permissions: { contents: string; workflows: string } };
+    issuance: { purpose?: string; repositoryId: number; expiresAt: number;
+      permissions: { contents: string; workflows: string; actions?: string } };
   }>;
 }
 
@@ -998,7 +999,8 @@ export async function pinValidationInstallation(provider: ValidationInstallation
   const { source, token, issuance } = await provider.getCredential(context);
   const snapshot = Object.freeze({ source, token, issuance: Object.freeze({
     repositoryId: issuance.repositoryId, expiresAt: issuance.expiresAt,
-    permissions: Object.freeze({ contents: issuance.permissions.contents, workflows: issuance.permissions.workflows }),
+    ...(issuance.purpose === undefined ? {} : { purpose: issuance.purpose }),
+    permissions: Object.freeze({ ...issuance.permissions }),
   }) });
   return Object.freeze({ getCredential: async () => snapshot });
 }
@@ -1015,7 +1017,7 @@ export async function validationBranchRequests(
     throw new Error("INSTALLATION_REQUIRED");
   }
   const proof = credential.issuance;
-  if (proof?.repositoryId !== repositoryId || proof.permissions?.contents !== "write" ||
+  if (proof?.purpose !== undefined || proof?.repositoryId !== repositoryId || proof.permissions?.contents !== "write" ||
       proof.permissions.workflows !== "write" || !Number.isSafeInteger(proof.expiresAt)) {
     throw new Error("INSTALLATION_WRITE_PROOF_REQUIRED");
   }
@@ -1043,21 +1045,74 @@ export async function validationBranchRequests(
   };
 }
 
+export function verifyInstallationRepository(response: unknown, repositoryId: number) {
+  const scope = object(response);
+  requireCommit(scope.total_count === 1 && Array.isArray(scope.repositories) && scope.repositories.length === 1);
+  const repo = object(scope.repositories[0]);
+  requireCommit(repo.id === repositoryId && repo.full_name === commitRepo && repo.default_branch === "main" &&
+    repo.fork === false && repo.archived === false && repo.disabled === false, "COMMIT_REPOSITORY_MISMATCH");
+}
+
+// Host-only evidence. The same protected issuance is checked before each GET
+// and once more before returning. No grant, token or writable client escapes.
+export async function observeRecoveryPreserveAccess(
+  binding: Awaited<ReturnType<typeof bindScopedInstallation>>, expectedMainSha: string,
+  context: OperationContext, transport: typeof fetch = fetch,
+) {
+  try {
+    const limit = Math.min(Date.now() + 30_000,
+      context.deadline ? Date.parse(context.deadline.deadlineAt) : Infinity);
+    requireCommit(gitId.test(expectedMainSha) && binding.repositoryId === commitRepoId &&
+      context.ownerScope === "user:" + binding.ownerId && limit > Date.now());
+    const timeout = AbortSignal.timeout(Math.max(0, limit - Date.now()));
+    const signal = context.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
+    const active = { ...context, signal };
+    const selected = await binding.installation.getCredential(active);
+    const { purpose, permissions, expiresAt, repositoryId } = selected.issuance;
+    requireCommit(purpose === recoveryPurpose && repositoryId === commitRepoId &&
+      selected.source === "github-app-installation" && permissions.actions === "write" &&
+      permissions.contents === "read" && permissions.workflows === "none");
+    const end = Math.min(expiresAt, limit);
+    const pinned = { async getCredential() {
+      const now = await binding.installation.getCredential(active);
+      requireCommit(now.source === selected.source && now.token === selected.token &&
+        JSON.stringify(now.issuance) === JSON.stringify(selected.issuance) && !signal.aborted && Date.now() < end);
+      return selected;
+    } };
+    const read = (path: string) => performGitHubRequest<unknown>(pinned, transport,
+      { method:"GET", path, mutation:false, expectedStatus:200, validationBranch:true }, active);
+    verifyInstallationRepository(await read("/installation/repositories?per_page=2"), repositoryId);
+    const root = "/repos/" + commitRepo;
+    for (const workflow of ["edge-cas-candidate-stage.yml", "edge-catalog-activate.yml"]) {
+      const record = object(await read(root + "/actions/workflows/" + workflow));
+      requireCommit(record.path === ".github/workflows/" + workflow && record.state === "active");
+    }
+    const ref = object(await read(root + "/git/ref/heads/main"));
+    const target = object(ref.object);
+    requireCommit(ref.ref === "refs/heads/main" && target.type === "commit" && target.sha === expectedMainSha);
+    await pinned.getCredential();
+    return { purpose, source:selected.source, repository:commitRepo, permissions, expiresAt } as const;
+  } catch {
+    throw new AppError("CAPABILITY_UNSUPPORTED", "Protected recovery workflow access unverified.");
+  }
+}
+
 // Fixed Git Data adapter. No generic path, raw ref operation or credential
 // selector is exposed to the tool. The owner host supplies a single issuance.
 export async function commitBranchRequests(provider: ValidationInstallation, repositoryId: number,
   transport: typeof fetch, plan: CommitPlan, context: OperationContext,
   grant: { expiresAtMs: number; beforeWrite(expectedSha: string | null): Promise<void> }) {
   const { branch, baseSha, treeSha, workflows } = plan;
-  requireCommit(/^(?:fix|feat|docs|chore|refactor|test|validation)\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u.test(branch) &&
+  requireCommit(/^(?:fix|feat|docs|chore|refactor|test)\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u.test(branch) &&
     gitId.test(baseSha) && gitId.test(treeSha) && repositoryId === commitRepoId &&
     workflows === plan.files.some(file => file.path.toLowerCase().startsWith(".github/workflows/")));
   const pinned = await pinValidationInstallation(provider, context);
   const credential = await pinned.getCredential(context);
   const proof = credential.issuance;
   requireCommit(credential.source === "github-app-installation" && credential.token?.trim() &&
-    proof.repositoryId === repositoryId && proof.permissions.contents === "write" &&
-    (!workflows || proof.permissions.workflows === "write") && Number.isSafeInteger(proof.expiresAt),
+    proof.purpose === commitPurpose && proof.repositoryId === repositoryId &&
+    proof.permissions.contents === "write" && proof.permissions.actions === "none" &&
+    proof.permissions.workflows === (workflows ? "write" : "none") && Number.isSafeInteger(proof.expiresAt),
     "INSTALLATION_WRITE_PROOF_REQUIRED");
   const root = "/repos/" + commitRepo;
   const call = (request: FixedRequest) => {
@@ -1076,6 +1131,7 @@ export async function commitBranchRequests(provider: ValidationInstallation, rep
     // Recheck the existing issuance without selecting a new identity mid-operation.
     const now = await provider.getCredential(context);
     requireCommit(now.source === credential.source && now.token === credential.token &&
+      now.issuance.purpose === proof.purpose && now.issuance.permissions.actions === proof.permissions.actions &&
       now.issuance.repositoryId === proof.repositoryId && now.issuance.expiresAt === proof.expiresAt &&
       now.issuance.permissions.contents === proof.permissions.contents &&
       now.issuance.permissions.workflows === proof.permissions.workflows, "COMMIT_IDENTITY_CHANGED");

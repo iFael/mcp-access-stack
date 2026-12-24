@@ -276,7 +276,7 @@ const commitObjectId = z.string().regex(/^(?!0{40}$)[a-f0-9]{40}$/u);
 export const commitBranchInputSchema = z.object({
   operationId: z.uuid(),
   workspaceId: z.literal("mcp-access-stack"),
-  branch: z.string().max(100).regex(/^(?:fix|feat|docs|chore|refactor|test|validation)\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u)
+  branch: z.string().max(100).regex(/^(?:fix|feat|docs|chore|refactor|test)\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u)
     .refine(name => !/(?:^|[-/])(?:19|20)\d{2}(?:-?\d{2}){2}(?=$|-)/u.test(name)),
   baseSha: commitObjectId,
   treeSha: commitObjectId,

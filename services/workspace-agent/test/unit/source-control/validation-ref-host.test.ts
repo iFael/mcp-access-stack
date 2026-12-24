@@ -31,9 +31,10 @@ it("reads an existing installation record for the exact enrollment", async () =>
 
 for (const mismatch of [
   { repositoryId: 41 }, { installationId: 24 }, { appId: 17 }, { enrollmentId: "wrong" },
-  { purpose: "release" }, { enrollmentRevision: id }, { expiresAt: 1 }, { contents: "read" }, { token: "gho_synthetic_not_a_real_token" },
+  { purpose: "release" }, { purpose: "create-only-commit-branch" }, { purpose: "recovery-preserve" },
+  { actions: "write" }, { permissions: { actions:"write" } }, { enrollmentRevision: id }, { expiresAt: 1 }, { contents: "read" }, { token: "gho_synthetic_not_a_real_token" },
 ]) {
-  it("rejects an issuance mismatch on " + Object.keys(mismatch)[0], async () => {
+  it("rejects an issuance mismatch on " + Object.keys(mismatch)[0] + (mismatch.purpose ?? ""), async () => {
     const source = validationInstallation(async () => ({ ...entry(), ...mismatch }), id, 42, 25, 16, revision);
     await assert.rejects(source.getCredential({}), { code: "CAPABILITY_UNSUPPORTED" });
   });

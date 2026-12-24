@@ -159,7 +159,7 @@ describe("source-control contracts", () => {
     expect(core.commitBranchInputSchema.parse(input)).toEqual(input);
     expect(core.sourceControlOperationNameSchema.safeParse("github_create_commit_branch").success).toBe(false);
     for (const change of [{ ownerScope: "owner" }, { repositoryId: 1 }, { approved: true }, { force: false },
-        { branch: "main" }, { baseSha: "0".repeat(40) }, { files: Array(33).fill(input.files[0]) },
+        { branch: "main" }, { branch: "validation/example" }, { baseSha: "0".repeat(40) }, { files: Array(33).fill(input.files[0]) },
         { files: [{ ...input.files[0], mode: "120000" }] }]) {
       expect(core.commitBranchInputSchema.safeParse({ ...input, ...change }).success).toBe(false);
     }

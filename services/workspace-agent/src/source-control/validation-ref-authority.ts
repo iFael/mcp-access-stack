@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createOracleProtectedApprovalReader, type OracleApprovalFileIO, type OperationContext } from "@vs-code-gpt/shared";
 
 const purpose = "create-only-validation-ref";
@@ -16,7 +18,7 @@ interface Host<T> {
   readonly authenticatedOwnerId: string;
   readonly repositoryId: number;
   readonly installation: T;
-  // Dedicated protected host database, already provisioned by the independent
+  // Protected host database, already provisioned by the independent
   // issuer. No CREATE/INSERT fallback if the database or admission is lost.
   readonly database: DatabaseSync;
   readonly assertEnrollmentCurrent?: () => Promise<void>;
@@ -26,8 +28,7 @@ function requireApproval(ok: unknown): asserts ok {
   if (!ok) throw Error("VALIDATION_REF_APPROVAL_DENIED");
 }
 
-function databaseIdentity(db: DatabaseSync) {
-  const path = db.location();
+function fileIdentity(path: string | null) {
   requireApproval(path && realpathSync(path) === path);
   const stat = lstatSync(path, { bigint: true });
   requireApproval(stat.isFile() && stat.nlink === 1n && (stat.mode & 0o077n) === 0n &&
@@ -35,10 +36,59 @@ function databaseIdentity(db: DatabaseSync) {
   return [stat.dev, stat.ino].join(":");
 }
 
+function databaseIdentity(db: DatabaseSync) {
+  return fileIdentity(db.location());
+}
+
 function durable(db: DatabaseSync, identity: string) {
   requireApproval(databaseIdentity(db) === identity && db.isTransaction === false &&
     Number(db.prepare("PRAGMA synchronous").get()?.synchronous) >= 2 &&
     ["delete", "truncate", "persist", "wal"].includes(String(db.prepare("PRAGMA journal_mode").get()?.journal_mode)));
+}
+
+// One pre-provisioned file. Each purpose owns a distinct decision format and
+// conditional UPDATE. Never create a file, migrate an old slot or guess its state.
+export async function openBranchApprovalStore(root: string, kind: "validation" | "commit") {
+  const dir = join(root, "validation-ref");
+  const path = join(dir, "approvals.sqlite");
+  const uid = BigInt(process.geteuid!());
+  const directory = () => {
+    if (kind === "commit") {
+      // An old independent database needs an explicit reconciliation first.
+      requireApproval(!lstatSync(join(root, "commit-branch"), { throwIfNoEntry: false }));
+    }
+    const stat = lstatSync(dir, { bigint: true });
+    requireApproval(realpathSync(dir) === dir && stat.isDirectory() &&
+      stat.uid === uid && !(stat.mode & 0o077n));
+    return [stat.dev, stat.ino].join(":");
+  };
+  const dirId = directory();
+  const identity = fileIdentity(path);
+  requireApproval(lstatSync(path, { bigint: true }).uid === uid);
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(pathToFileURL(path).href + "?mode=rw");
+  try {
+    const assertDurable = () => {
+      requireApproval(db.location() === path && directory() === dirId &&
+        lstatSync(path, { bigint: true }).uid === uid);
+      durable(db, identity);
+    };
+    assertDurable();
+    function schema(pragma: string, fields: string[]) {
+      const columns = db.prepare(pragma).all();
+      const key = columns.filter(column => Number(column.pk) > 0);
+      requireApproval(key.length === 1 && key[0]?.name === "operation_id" &&
+        fields.every(name => columns.some(column => column.name === name)));
+    }
+    schema("PRAGMA main.table_info(validation_ref_approvals)", ["binding", "state"]);
+    if (kind === "commit") {
+      schema("PRAGMA main.table_info(commit_branch_approvals)", ["binding_sha256", "state", "commit_sha"]);
+    }
+    return { database: db, assertDurable };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 // The only writer of approval files and new admission rows is outside this
