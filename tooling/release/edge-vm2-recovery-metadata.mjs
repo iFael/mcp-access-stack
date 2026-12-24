@@ -100,24 +100,55 @@ function exactPlan(p){
    commit(p.expectedMainSha)&&dig(p.catalogContractRevision)&&dig(p.terminalSha256)&&dig(p.approvedMigrationSha256)&&p.issuerSpkiSha256===ISSUER&&record(p.targetBinding));
  return p;
 }
+// The protected OIDC placement reader proves these are the active policies:
+// it binds the failed v3 intent to the active boot policy and checks the
+// active placement artifact against the native policy before returning consent.
+function authenticatedSuccessorBaseline(w,shared){
+  const prior=shared.readVm2NativeLaunchIntent(w?.priorIntent),consent=w?.consent;
+  const redirectUri=consent?.facts?.redirectUri;
+  need(prior?.version===3&&positive(consent?.observedAtMs)&&typeof redirectUri==="string"&&URL.canParse(redirectUri));
+  const redirect=new URL(redirectUri);
+  // Match the pinned callback shape already enforced by the active consent reader.
+  need(redirectUri.length<=512&&redirect.href===redirectUri&&redirect.origin==="https://chatgpt.com"&&
+    !redirect.username&&!redirect.password&&!redirect.search&&!redirect.hash&&/^\/connector\/oauth\/[A-Za-z0-9._~-]+$/u.test(redirect.pathname));
+  const binding=prior.binding;
+  const boot=shared.readVm2LaunchBootAuthority({version:2,enabled:true,policyRevision:prior.policyRevision,
+    binding,notBeforeMs:consent.observedAtMs});
+  need(boot);
+  const native={version:2,scope:binding.browserProfile,revision:prior.policyRevision,clientId:binding.mcpClientId,
+    redirectUri:consent.facts.redirectUri,profileId:binding.profileId,sourceCommit:binding.sourceCommit,
+    archiveSha256:binding.archiveSha256,catalogContractRevision:w.catalogContractRevision};
+  return Object.freeze({[NATIVE]:JSON.stringify(native),[BOOT]:JSON.stringify(boot)});
+}
+
 /** Authenticated witness must independently verify the deployed Edge CAS, exact
  * signed predecessor/terminal, signed official GitHub artifact attestation,
  * root-owned immutable placement witness (broker independently rechecks actual OFF/current/mask,
  * installer grant and settled record) and current owner consent. Return no credential values.
  * No file-based or generic JSON witness reader is supplied. */
-export async function composeRecoveryPlacementMetadata(p,protectedEnv,{readAuthenticatedWitness,shared,clock=Date.now,planSourceCommit=protectedEnv.GITHUB_SHA}={}){
-  exactPlan(p);need(typeof readAuthenticatedWitness==="function"&&shared&&typeof shared.readVm2NativeLaunchIntent==="function");
-  const oldRaw=protectedEnv[NATIVE],bootRaw=protectedEnv[BOOT],old=canonical(oldRaw,2048),boot=shared.readVm2LaunchBootAuthority(canonical(bootRaw,2048));
+export async function composeRecoveryPlacementMetadata(p,protectedEnv,{
+  readAuthenticatedWitness,shared,clock=Date.now,planSourceCommit=protectedEnv.GITHUB_SHA,sourceRecoveryState="observe",
+}={}){
+  exactPlan(p);need(typeof readAuthenticatedWitness==="function"&&shared&&typeof shared.readVm2NativeLaunchIntent==="function"&&
+    ["observe","placement"].includes(sourceRecoveryState));
   const target=shared.readVm2LaunchBootBinding(p.targetBinding);
-  need(boot&&target&&same(target,p.targetBinding)&&p.expectedMainSha===planSourceCommit&&
+  need(target&&same(target,p.targetBinding)&&p.expectedMainSha===planSourceCommit);
+  const request=Object.freeze({activeDeploymentId:p.activeDeploymentId,activeVersionId:p.activeVersionId,
+    expectedMainSha:p.expectedMainSha,catalogContractRevision:p.catalogContractRevision,terminalSha256:p.terminalSha256,
+    approvedMigrationSha256:p.approvedMigrationSha256,issuerSpkiSha256:p.issuerSpkiSha256,targetBinding:target});
+  // On a placement successor the previous workflow changed the Worker values,
+  // not their GitHub mirrors. Use the current OIDC proof, never those stale copies.
+  const successor=sourceRecoveryState==="placement";
+  const authenticated=successor?await readAuthenticatedWitness(request):null;
+  const baseline=successor?authenticatedSuccessorBaseline(authenticated,shared):protectedEnv;
+  const oldRaw=baseline[NATIVE],bootRaw=baseline[BOOT],old=canonical(oldRaw,2048),boot=shared.readVm2LaunchBootAuthority(canonical(bootRaw,2048));
+  need(boot&&
     exact(old,["version","scope","revision","clientId","redirectUri","profileId","sourceCommit","archiveSha256","catalogContractRevision",
       ...(Object.hasOwn(old,"approvedArtifact")?["approvedArtifact","installGrantSha256"]:[])])&&old.version===2&&old.scope==="personal-public-https-v1"&&
     old.revision===boot.policyRevision&&old.clientId===boot.binding.mcpClientId&&old.profileId===boot.binding.profileId&&old.sourceCommit===boot.binding.sourceCommit&&
     old.archiveSha256===boot.binding.archiveSha256&&old.catalogContractRevision===p.catalogContractRevision&&same(stableBinding(boot.binding),stableBinding(target))&&
     old.sourceCommit!==target.sourceCommit&&old.archiveSha256!==target.archiveSha256&&clock()>=boot.notBeforeMs);
-  const w=await readAuthenticatedWitness(Object.freeze({activeDeploymentId:p.activeDeploymentId,activeVersionId:p.activeVersionId,
-    expectedMainSha:p.expectedMainSha,catalogContractRevision:p.catalogContractRevision,terminalSha256:p.terminalSha256,
-    approvedMigrationSha256:p.approvedMigrationSha256,issuerSpkiSha256:p.issuerSpkiSha256,targetBinding:target}));
+  const w=successor?authenticated:await readAuthenticatedWitness(request);
   need(exact(w,["activeDeploymentId","activeVersionId","catalogContractRevision","priorIntent","priorIntentSha256","terminal","consent","signedArtifact","approval","placementWitness"])&&
     w.activeDeploymentId===p.activeDeploymentId&&w.activeVersionId===p.activeVersionId&&w.catalogContractRevision===p.catalogContractRevision);
   const prior=shared.readVm2NativeLaunchIntent(w.priorIntent),terminal=shared.readVm2FailedBeforePeerTerminal(w.terminal);
@@ -142,7 +173,7 @@ export async function composeRecoveryPlacementMetadata(p,protectedEnv,{readAuthe
     f.ownerUserId===b.ownerUserId&&f.registrationId===b.registrationId&&f.runtimeId===b.runtimeId&&f.slotRevision===b.slotRevision&&f.keyFingerprint===b.keyFingerprint&&
     f.clientId===b.mcpClientId&&f.redirectUri===old.redirectUri&&f.profileId===b.profileId&&f.scope===b.browserProfile&&f.policyRevision===boot.policyRevision&&
     id(f.enrollmentOperationId)&&typeof f.credentialVersion==="string"&&f.credentialVersion.length>0&&
-    protectedEnv[NATIVE]===oldRaw&&protectedEnv[BOOT]===bootRaw);
+    baseline[NATIVE]===oldRaw&&baseline[BOOT]===bootRaw);
   // Return exactly two existing typed policy replacements and one new policy;
   // unrelated native ingress, credential, channel, contract secret and expiry are inherited.
   const {approvedArtifact:_historicalArtifact,installGrantSha256:_historicalGrant,...oldCore}=old;

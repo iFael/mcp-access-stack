@@ -416,8 +416,10 @@ async function observeRecoveryMetadataDeployment(env,locator,phase) {
     proof.referenceVersionId!==target||proof.referenceVersionSource!=="wrangler"||proof.runtimeMetadataParity!=="matching"||proof.vm2SourceBindings!=="ready"||
     proof.vm2BindingDelta!==(phase==="activate"?expectedVm2BindingDelta(lane,false,proof.vm2RecoveryPreserveState):"unchanged")||proof.referenceBindingInspection?.namePresence!=="present"||
     proof.referenceBindingInspection?.type!=="secret_text"||proof.scriptEtagEqual!==true||proof.status!=="matching_script")deny();
-  return {activeDeploymentId:proof.activeDeploymentId,activeVersionId:proof.activeVersionId,candidateVersionId:phase==="activate"?target:null,
-    observedAtMs:Date.now(),apiEvidenceSha256:witnessCommitment(proof)};
+  const sourceRecoveryState=proof.vm2RecoveryPreserveState;
+  if(!["observe","placement"].includes(sourceRecoveryState))deny();
+  return {sourceRecoveryState,observation:{activeDeploymentId:proof.activeDeploymentId,activeVersionId:proof.activeVersionId,
+    candidateVersionId:phase==="activate"?target:null,observedAtMs:Date.now(),apiEvidenceSha256:witnessCommitment(proof)}};
 }
 export function recoveryMetadataRequest(env,locator,phase,kind,approval,evidence,nonce=randomUUID()){
   if(!SHA.test(locator.sourceCommit??"")||kind==="terminal"&&(approval!==null||locator.sourceCommit!==env.GITHUB_SHA)||
@@ -460,7 +462,7 @@ export async function readRecoveryTerminalOnce(env){
   if(env.EDGE_VM2_ROLLOUT_LANE!=="recovery-terminal"||env.EDGE_VM2_NATIVE_ROTATION==="true")deny();
   const locator=await officialArtifactLocator(env,{sourceCommit:env.GITHUB_SHA,activeDeploymentId:env.EXPECTED_ACTIVE_DEPLOYMENT_ID,
     activeVersionId:env.EXPECTED_ACTIVE_VERSION_ID});
-  const deploymentObservation=await observeRecoveryMetadataDeployment(env,locator,"stage");
+  const {observation:deploymentObservation}=await observeRecoveryMetadataDeployment(env,locator,"stage");
   const w=await readRecoveryMetadataReceipt(env,locator,"stage","terminal",null,{deploymentObservation});
   const shared=await import("@vs-code-gpt/shared/browser-only-launch-contract");
   const t=shared.readVm2FailedBeforePeerTerminal(w.terminal),prior=shared.readVm2NativeLaunchIntent(w.priorIntent);
@@ -521,7 +523,7 @@ async function recoveryPlacementMetadata(env,phase){
     verified=approval.artifact;
   }else deny();
   refusal="EDGE_DEPLOYMENT";
-  const deploymentObservation=await observeRecoveryMetadataDeployment(env,locator,phase);
+  const {sourceRecoveryState,observation:deploymentObservation}=await observeRecoveryMetadataDeployment(env,locator,phase);
   if(phase==="activate"){
     // The Cloudflare comparison makes several sequential bounded GETs.
     // Read the short-lived GitHub stage proof afterwards, immediately before
@@ -533,7 +535,7 @@ async function recoveryPlacementMetadata(env,phase){
   const witness=await readRecoveryMetadataReceipt(env,locator,phase,"placement",approval,{deploymentObservation,...(stageProof?{stageProof}:{})});
   refusal="METADATA_COMPOSITION";
   const shared=await import("@vs-code-gpt/shared/browser-only-launch-contract");
-  const composed=await composeRecoveryPlacementMetadata(plan,env,{shared,planSourceCommit:stageSource,
+  const composed=await composeRecoveryPlacementMetadata(plan,env,{shared,planSourceCommit:stageSource,sourceRecoveryState,
     readAuthenticatedWitness:async()=>({...witness,signedArtifact:verified,approval})});
   refusal="PLAN_RECHECK";
   if(JSON.stringify(readProtectedRecoveryPlan(env,phase,stageSource))!==JSON.stringify({plan,approval}))deny();
