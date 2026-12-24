@@ -1840,7 +1840,8 @@ describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
 });
 
 describe("native VM2 durable owner enrollment",()=>{
-  it.each(["failed-before-peer", "ready-before-host-receipt", "canceled-during-binding"] as const)("settles recovery after upgrade: %s",async outcome=>{
+  it.each(["failed-before-peer", "scope-before-disconnect", "ready-before-host-receipt",
+    "no-matching-upgrade", "canceled-during-binding"] as const)("settles recovery after upgrade: %s",async outcome=>{
     jest.useFakeTimers({now:observedAt});
     try {
       const f=await authenticatedRequestFixture();
@@ -1963,7 +1964,18 @@ describe("native VM2 durable owner enrollment",()=>{
         serializeAttachment(value:unknown){ attachment=value; },deserializeAttachment(){ return attachment; },
       });
       const upgradeResponse=new Response(null,{status:204}); // Node lacks the Workers 101 WebSocket response constructor.
-      const lane=new BrowserOnlyConnectorLane(f.storage,env,{nativeProvider:port,readProof:()=>null,readPolicy:()=>policy,
+      const progress:string[]=[];
+      const lane=new BrowserOnlyConnectorLane(f.storage,env,{nativeProvider:{...port,observePeer(observed,stage){
+        progress.push(stage);
+        if(stage==="peer-socket-accepted"){
+          const stale={...observed,binding:{...observed.binding,connectionGeneration:1}};
+          port.observePeer?.(stale,stage);
+        }
+        port.observePeer?.(observed,stage);
+        // A different observation cannot advance the accepted socket.
+        port.observePeer?.({...observed},"peer-lease-confirmed");
+        if(stage==="peer-lease-sent")throw Error("diagnostic sink unavailable");
+      }},readProof:()=>null,readPolicy:()=>policy,
         openPair:()=>({socket,response:upgradeResponse})});
       const submit=jest.spyOn(relay,"submitLaunch").mockImplementation(async ({intent})=>{
         const snapshot=await f.storage.transaction(async tx=>{
@@ -1979,6 +1991,8 @@ describe("native VM2 durable owner enrollment",()=>{
         const next=await issueBrowserOnlyChallengeFromRequest(f.storage,policy,await f.proofFor(),composition.canIssueNative);
         expect(next).toMatchObject({kind:"issued",challenge:{connectionGeneration:2}});
         if(next.kind!=="issued")throw Error("missing recovery challenge");
+        composition.peerTrace?.issued({...next.challenge,connectionGeneration:1,attemptId:"0".repeat(40)});
+        composition.peerTrace?.issued(next.challenge);
         const {attemptId,browserEpoch,connectionGeneration,slotRevision}=next.challenge;
         const upgrade=new AbortController();
         const request=new Request(pending.binding.audience+"?protocol=3",{signal:upgrade.signal,headers:{upgrade:"websocket",
@@ -1992,14 +2006,21 @@ describe("native VM2 durable owner enrollment",()=>{
         expect(await authorizeBrowserOnlyWire(worker?.gate,request,url,env,"worker","attach")).not.toBeNull();
         const messages:string[]=[];
         let wall=0;
-        const trace=outcome==="canceled-during-binding"?createBrowserOnlyAttachDiagnostic("durable-object",request.signal,()=>wall,
-          message=>messages.push(message)):undefined;
-        expect(await authorizeBrowserOnlyWire(durable?.gate,request,url,env,"durable-object","attach",()=>trace?.mark("credential"))).not.toBeNull();
+        const trace=createBrowserOnlyAttachDiagnostic("durable-object",request.signal,()=>wall,message=>messages.push(message));
+        composition.peerTrace?.attaching(attemptId,trace.progress);
+        expect(await authorizeBrowserOnlyWire(durable?.gate,request,url,env,"durable-object","attach",()=>{
+          trace.mark("credential");
+          composition.peerTrace?.attaching(outcome==="no-matching-upgrade"?"0".repeat(40):attemptId,trace.progress);
+        })).not.toBeNull();
         const accepted=jest.fn();
         const receipt={version:1 as const,kind:"host-claimed" as const,operationId:intent.operationId,
           intentSha256:snapshot.reservation.intentSha256,observedAtMs:Date.now()};
-        if(trace){
-          trace.mark("gate");
+        trace.mark("gate");
+        if(outcome==="no-matching-upgrade"){
+          trace.finish();
+          return receipt;
+        }
+        if(outcome==="canceled-during-binding"){
           f.storage.onStagedPut((key,row)=>{
             if(key===f.hostKey&&(row as {state?:string}).state==="bound-inactive"){
               wall=5000;
@@ -2017,13 +2038,16 @@ describe("native VM2 durable owner enrollment",()=>{
           ]);
           return receipt;
         }
-        expect(await lane.accept(request,accepted,wire.possession)).toBe(upgradeResponse);
+        expect(await lane.accept(request,accepted,wire.possession,trace)).toBe(upgradeResponse);
+        trace.finish();
         expect(accepted).toHaveBeenCalledTimes(1);
         expect(lane.ownsSocket(socket)).toBe(true);
-        if(outcome==="ready-before-host-receipt"){
+        if(outcome==="ready-before-host-receipt" || outcome==="scope-before-disconnect"){
           await lane.receiveBrowserOnlyMessage(socket,JSON.stringify({type:"scope-ready",browserExecutor:"personal-v1",
             ownerUserId:binding.ownerUserId,registrationId:binding.registrationId,runtimeId:binding.runtimeId,
             attemptId,browserEpoch,connectionGeneration,slotRevision,catalogContractRevision:nativePolicy.catalogContractRevision}));
+        }
+        if(outcome==="ready-before-host-receipt"){
           await lane.receiveBrowserOnlyMessage(socket,JSON.stringify({type:"native-provider-lease-request",
             requestId:crypto.randomUUID(),attemptId,browserEpoch,connectionGeneration,leaseRevision:1}));
           expect(writeFrame).not.toHaveBeenCalled();
@@ -2073,6 +2097,8 @@ describe("native VM2 durable owner enrollment",()=>{
         const target=await lane.authorizeNativeBrowserProvider(binding.runtimeId,true,new AbortController().signal,principal,verify,report);
         expect(target?.socket).toBe(socket);
         expect(writeFrame).toHaveBeenCalledTimes(1);
+        expect(progress).toEqual(["peer-socket-accepted","peer-scope-received","peer-scope-admitted",
+          "peer-lease-sent","peer-lease-confirmed"]);
         expect(await f.storage.get(grantKey)).toMatchObject({state:"consumed",grantId:grant.grantId});
         expect(signerFetch).toHaveBeenCalledTimes(1);
         expect(submit).toHaveBeenCalledTimes(1);
@@ -2080,7 +2106,10 @@ describe("native VM2 durable owner enrollment",()=>{
         return;
       }
       expect(await start()).toBe(false);
-      expect(stages.at(-1)).toBe("peer");
+      expect(stages.at(-1)).toBe(outcome==="canceled-during-binding" ? "peer-do-reservation" :
+        outcome==="no-matching-upgrade" ? "peer-challenge-issued" :
+        outcome==="scope-before-disconnect" ? "peer-scope-received" : "peer-socket-accepted");
+      expect(stages).not.toContain("peer-lease-confirmed");
       expect(signerFetch).toHaveBeenCalledTimes(1);
       expect(submit).toHaveBeenCalledTimes(1);
       expect(await f.storage.get(grantKey)).toMatchObject({state:"reserved",grantId:grant.grantId});

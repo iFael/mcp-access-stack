@@ -298,6 +298,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   #browserOnlyDesktopViewer: BrowserOnlyReadOnlyViewer | undefined;
   readonly #browserOnlyWireGate: BrowserOnlyProtectedWireGate | undefined;
   readonly #canIssueNativeBrowserChallenge: (() => boolean) | undefined;
+  readonly #nativePeerTrace: ReturnType<typeof createNativeBrowserProviderComposition>["peerTrace"] | undefined;
   private readonly requestEntries = new WeakMap<Request, number>();
   private readonly recordLatency = createBrowserLatencyRecorder(e => console.log(JSON.stringify(e)), "relay");
   private readonly pending = new Map<string, PendingRelay>();
@@ -350,6 +351,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     this.#readReservedNativeOffPrepare = native?.readReservedOffPrepare;
     this.#wakeVerifiedNativeMaintenance = native?.wakeVerifiedNativeMaintenance;
     this.#canIssueNativeBrowserChallenge = native?.canIssueNative;
+    this.#nativePeerTrace = native?.peerTrace;
     const provider = nativeBrowserProvider ?? native?.port;
     const selectedLane = browserOnlyLane ?? (gate === undefined ? undefined :
       new BrowserOnlyConnectorLane(this.ctx.storage, edgeEnv, {
@@ -1090,7 +1092,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         const trace=this.edgeEnv.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"?
           createBrowserOnlyAttachDiagnostic("durable-object",request.signal):undefined;
         try {
-          if(!await authorizeBrowserOnlyWire(this.#browserOnlyWireGate,request,url,this.edgeEnv,"durable-object","attach",()=>trace?.mark("credential")))
+          if(!await authorizeBrowserOnlyWire(this.#browserOnlyWireGate,request,url,this.edgeEnv,"durable-object","attach",()=>{
+            trace?.mark("credential");
+            if (trace) this.#nativePeerTrace?.attaching(intent.possession.attemptId, trace.progress);
+          }))
             return browserOnlyConnectorUnavailable();
           trace?.mark("gate");
           return await lane.accept(request,(socket,tags)=>this.ctx.acceptWebSocket(socket,tags),intent.possession,trace);
@@ -1105,7 +1110,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       const result = await issueBrowserOnlyChallengeFromRequest(this.ctx.storage, policy, proof,
         () => !!this.#browserOnlyLane && !this.#browserOnlyLane.hasLiveNativeBrowserProvider() &&
           this.#canIssueNativeBrowserChallenge?.() === true);
-      if (result.kind === "issued") return jsonResponse(result);
+      if (result.kind === "issued") {
+        this.#nativePeerTrace?.issued(result.challenge);
+        return jsonResponse(result);
+      }
       return result.kind === "unconfirmed"
         ? jsonResponse({ error: "connector_unavailable" }, 503) : browserOnlyConnectorUnavailable();
     }
