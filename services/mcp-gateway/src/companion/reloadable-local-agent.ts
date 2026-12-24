@@ -100,6 +100,8 @@ export class ReloadableLocalAgent {
         agent.releaseReadGitHubMainHead(input,context)),
       githubGetCommitChecks:(input,context)=>checked(agent=>
         agent.githubGetCommitChecks(input,context)),
+      releaseReadCanonicalMainCi:(input,sha,context)=>checked(agent=>
+        agent.releaseReadCanonicalMainCi(input,sha,context)),
     },config);
   }
 

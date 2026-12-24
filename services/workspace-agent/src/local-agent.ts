@@ -1938,6 +1938,26 @@ export class LocalAgent {
     );
   }
 
+  /** Internal fixed CI proof; identical ACL/identity/audit as existing GitHub reads. */
+  async releaseReadCanonicalMainCi(input:GitHubGetRepositoryInput,commitSha:string,context:OperationContext={}) {
+    return this.runSourceControlValidatedAudited("releaseReadCanonicalMainCi",githubGetRepositoryInputSchema,
+      input,context,async(workspace,parsed,activeContext,metadata)=>{
+        const repository=parsed.owner+"/"+parsed.repository;
+        metadata.sourceControlCapability="github.repository.read";
+        metadata.targetResource="github:"+repository+":workflow/ci.yml";
+        metadata.expectedSha=commitSha;
+        await this.assertGitHubRepositoryCapability(workspace,"github.repository.read",repository,
+          parsed.root??".",false,activeContext.signal);
+        const client = await this.getGitHubWorkflowApiClient();
+        if (!client.readCanonicalMainCi) {
+          throw new AppError("CAPABILITY_UNSUPPORTED", "Canonical CI observation unavailable.");
+        }
+        const result = await client.readCanonicalMainCi(parsed.owner, parsed.repository, commitSha, activeContext);
+        metadata.resultSha=result.headSha;
+        return result;
+      });
+  }
+
   /** Internal Oracle release tag verifier. GitHub lightweight refs alone
    * qualify; annotated tags and any unexpected commit are refused. Reuses the
    * existing source-control policy, authenticated client and audit trail. */
