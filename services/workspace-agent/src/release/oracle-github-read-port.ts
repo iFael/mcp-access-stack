@@ -2,7 +2,7 @@ import type {GitHubGetRepositoryInput, GitHubGetCommitChecksInput,
   GitHubCommitChecksResult,OperationContext} from "@vs-code-gpt/shared";
 import type {LocalAgent} from "../local-agent.js";
 
-type ReadHost=Pick<LocalAgent,"releaseReadGitHubMainHead"|"githubGetCommitChecks">;
+type ReadHost=Pick<LocalAgent,"releaseReadGitHubMainHead"|"githubGetCommitChecks"> & Partial<Pick<LocalAgent,"releaseReadCanonicalMainCi">>;
 export interface OracleReleaseGitHubReadConfig {
   readonly workspaceId:"mcp-access-stack";
   readonly owner:string;
@@ -46,6 +46,11 @@ export function createOracleReleaseGitHubReadPort(
       const sha=await host.releaseReadGitHubMainHead(repo,context);
       if(!SHA.test(sha))throw new Error("ORACLE_RELEASE_MAIN_SHA_UNVERIFIED");
       return sha;
+    },
+    async readCanonicalMainCi(commitSha:string){
+      if(commitSha.length!==40 || !SHA.test(commitSha) || !host.releaseReadCanonicalMainCi)
+        throw new Error("ORACLE_RELEASE_CANONICAL_CI_UNAVAILABLE");
+      return host.releaseReadCanonicalMainCi(repo,commitSha,context);
     },
     async readCommitChecks(commitSha:string){
       if(!SHA.test(commitSha))throw new Error("ORACLE_RELEASE_CHECKS_SHA_INVALID");

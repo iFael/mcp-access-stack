@@ -9,6 +9,7 @@ const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]
 export interface OracleSourceProviderPort {
   readMainHead():Promise<string>;
   readCommitChecks(commitSha:string):Promise<unknown>;
+  readCanonicalMainCi?(commitSha:string):Promise<unknown>;
 }
 export interface OracleSourceProviderOptions {
   readonly url:URL;
@@ -30,7 +31,7 @@ export function validateOracleSourceProviderOptions(options:OracleSourceProvider
     throw new Error("ORACLE_SOURCE_PROVIDER_CONFIG_INVALID");
   }
 }
-/** Outbound, bearer-isolated MCP V3 provider. Only two fixed GitHub reads
+/** Outbound, bearer-isolated MCP V3 provider. Only fixed GitHub reads
  * are accepted and each re-enters LocalAgent's authorization/audit pathway.
  * This socket never accepts a shell name, repository name, owner scope or
  * credential sent by Oracle. */
@@ -107,9 +108,14 @@ export class OracleSourceProviderConnector {
         }catch{socket.close(1008,"invalid request");return;}
         const id=(value as {requestId:string}).requestId;
         inFlight.add(id);
-        const action=Promise.resolve().then(()=>command.method==="read_main_head"
-          ? this.options.port.readMainHead()
-          : this.options.port.readCommitChecks(command.arguments.commitSha));
+        const action=Promise.resolve().then(()=>{
+          if(command.method==="read_main_head")return this.options.port.readMainHead();
+          if(command.method==="read_canonical_main_ci"){
+            if(!this.options.port.readCanonicalMainCi)throw new Error("ORACLE_SOURCE_CANONICAL_CI_UNAVAILABLE");
+            return this.options.port.readCanonicalMainCi(command.arguments.commitSha);
+          }
+          return this.options.port.readCommitChecks(command.arguments.commitSha);
+        });
         void action.then(result=>{
           const validated=parseOracleSourceResult(command.method,result);
           send({version:1,type:"response",requestId:id,outcome:"success",result:validated});

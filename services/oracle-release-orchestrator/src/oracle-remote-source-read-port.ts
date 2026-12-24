@@ -1,7 +1,7 @@
 import {
   ORACLE_SOURCE_DISPATCH_PATH,ORACLE_SOURCE_MAX_RESULT_BYTES,
   parseOracleSourceResult,signOracleSourceRequest,
-  type OracleSourceReadChecks,type OracleSourceReadCommand,
+  type OracleSourceReadChecks,type OracleSourceReadCommand,type OracleCanonicalMainCiProof,
 } from "@mcp-access-stack/update-control-contract";
 import type {ReleaseSourceControlReadPort} from "./release-source-control-read-capabilities.js";
 
@@ -67,6 +67,13 @@ export class OracleRemoteSourceReadPort implements ReleaseSourceControlReadPort 
   async readMainHead():Promise<string>{
     const value=await this.read({method:"read_main_head",arguments:{}});
     return parseOracleSourceResult("read_main_head",value) as string;
+  }
+  async readCanonicalMainCi(commitSha:string):Promise<OracleCanonicalMainCiProof>{
+    if(commitSha.length!==40 || !SHA.test(commitSha))throw new Error("ORACLE_SOURCE_SHA_INVALID");
+    const value=await this.read({method:"read_canonical_main_ci",arguments:{commitSha}});
+    const parsed=parseOracleSourceResult("read_canonical_main_ci",value) as OracleCanonicalMainCiProof;
+    if(parsed.headSha!==commitSha)throw new Error("ORACLE_SOURCE_SHA_MISMATCH");
+    return parsed;
   }
   async readCommitChecks(commitSha:string):Promise<OracleSourceReadChecks>{
     if(!SHA.test(commitSha))throw new Error("ORACLE_SOURCE_SHA_INVALID");

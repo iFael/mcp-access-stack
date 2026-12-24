@@ -1,4 +1,4 @@
-/** Oracle -> authenticated MCP V3 agent: two fixed GitHub reads only.
+/** Oracle -> authenticated MCP V3 agent: fixed GitHub reads only.
  * Distinct from GET-only Update Center and mutating release-control WSS. */
 export const ORACLE_SOURCE_CONNECT_PATH="/_internal/oracle-source-provider";
 export const ORACLE_SOURCE_RPC_PATH="/_internal/oracle-source-rpc";
@@ -13,7 +13,16 @@ const DIGEST=/^[0-9a-f]{64}$/u;
 
 export type OracleSourceReadCommand =
   | {readonly method:"read_main_head";readonly arguments:Record<string,never>}
-  | {readonly method:"read_commit_checks";readonly arguments:{readonly commitSha:string}};
+  | {readonly method:"read_commit_checks"|"read_canonical_main_ci";readonly arguments:{readonly commitSha:string}};
+
+/** Exact scoped proof from the authorized native provider, not check names. */
+export interface OracleCanonicalMainCiProof {
+  readonly repositoryId:1379020190;readonly headRepositoryId:1379020190;
+  readonly workflowId:number;readonly workflowPath:".github/workflows/ci.yml";
+  readonly runId:number;readonly runNumber:number;readonly runAttempt:number;
+  readonly headSha:string;readonly mainHead:string;readonly headBranch:"main";readonly event:"push";
+  readonly status:"completed";readonly conclusion:"success";readonly inventoryCount:number;
+}
 
 export interface OracleSourceReadChecks {
   readonly commitSha:string;
@@ -40,14 +49,26 @@ export function parseOracleSourceCommand(value:unknown):OracleSourceReadCommand{
   if(value.method==="read_main_head" && keys(value.arguments,[])){
     return {method:"read_main_head",arguments:{}};
   }
-  if(value.method==="read_commit_checks" && keys(value.arguments,["commitSha"]) &&
-    typeof value.arguments.commitSha==="string" && SHA.test(value.arguments.commitSha)){
-    return {method:"read_commit_checks",arguments:{commitSha:value.arguments.commitSha}};
+  if((value.method==="read_commit_checks" || value.method==="read_canonical_main_ci") &&
+    keys(value.arguments,["commitSha"]) && typeof value.arguments.commitSha==="string" &&
+    SHA.test(value.arguments.commitSha) && (value.method!=="read_canonical_main_ci" || value.arguments.commitSha.length===40)){
+    return {method:value.method,arguments:{commitSha:value.arguments.commitSha}};
   }
   throw new Error("ORACLE_SOURCE_COMMAND_INVALID");
 }
 export function parseOracleSourceResult(method:OracleSourceReadCommand["method"],value:unknown):
-  string|OracleSourceReadChecks{
+  string|OracleSourceReadChecks|OracleCanonicalMainCiProof{
+  if(method==="read_canonical_main_ci"){
+    if(!record(value) || !keys(value,["repositoryId","headRepositoryId","workflowId","workflowPath",
+      "runId","runNumber","runAttempt","headSha","mainHead","headBranch","event","status","conclusion","inventoryCount"]) ||
+      value.repositoryId!==1379020190 || value.headRepositoryId!==1379020190 ||
+      value.workflowPath!==".github/workflows/ci.yml" || value.headBranch!=="main" || value.event!=="push" ||
+      value.status!=="completed" || value.conclusion!=="success" || typeof value.headSha!=="string" ||
+      value.headSha.length!==40 || !SHA.test(value.headSha) || value.mainHead!==value.headSha ||
+      !["workflowId","runId","runNumber","runAttempt","inventoryCount"].every(k=>Number.isSafeInteger(value[k]) && (value[k] as number)>0) ||
+      (value.inventoryCount as number)>=100)throw new Error("ORACLE_SOURCE_CANONICAL_CI_INVALID");
+    return value as unknown as OracleCanonicalMainCiProof;
+  }
   if(method==="read_main_head"){
     if(typeof value!=="string" || !SHA.test(value))throw new Error("ORACLE_SOURCE_RESULT_INVALID");
     return value;

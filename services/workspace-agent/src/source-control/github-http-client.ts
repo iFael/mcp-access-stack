@@ -1,3 +1,4 @@
+import { inspectCanonicalMainCi } from "../release/github-canonical-main-ci.js";
 import {
   abortSignalError,
   AppError,
@@ -175,6 +176,8 @@ export interface GitHubRefRecord {
 /** Workflow dispatch uses the existing authenticated GitHub client without
  * changing the established repository/PR adapter interface. */
 export interface GitHubWorkflowApiClient {
+  readCanonicalMainCi?(owner: string, repository: string, commitSha: string,
+    context?: OperationContext): ReturnType<typeof inspectCanonicalMainCi>;
   getMainRef(owner: string, repository: string, context?: OperationContext): Promise<GitHubRefRecord>;
   getTagRef?(owner: string, repository: string, tag: string, context?: OperationContext): Promise<GitHubRefRecord>;
   getWorkflowRuns(owner: string, repository: string, workflow: string,
@@ -303,6 +306,29 @@ export class GitHubHttpClient implements GitHubApiClient {
   constructor(options: GitHubHttpClientOptions) {
     this.#credentialProvider = options.credentialProvider;
     this.#fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  /** One authorized identity per bounded inventory. Never share a resolution
+   * across calls or return a credential-bearing handle to the caller. */
+  readCanonicalMainCi(owner: string, repository: string, commitSha: string,
+    context?: OperationContext): ReturnType<typeof inspectCanonicalMainCi> {
+    let identity: Promise<GitHubCredential> | undefined;
+    const client = new GitHubHttpClient({
+      credentialProvider: {
+        getCredential: () => identity ??= this.#credentialProvider.getCredential(context).then(({ source, token }) => {
+          if ((source !== "gh-cli-user" && source !== "git-credential-user") || !token?.trim()) {
+            throw new AppError("AUTHENTICATION_FAILED", "Canonical CI reader identity unavailable.");
+          }
+          return Object.freeze({ source, token });
+        }),
+      },
+      fetchImpl: (url, init) => this.#fetchImpl(url, { ...init, redirect: "error", cache: "no-store" }),
+    });
+    return inspectCanonicalMainCi({
+      getMainRef: client.getMainRef.bind(client),
+      getRepository: client.getRepository.bind(client),
+      readRepositoryResource: client.readRepositoryResource.bind(client),
+    }, owner, repository, commitSha, context);
   }
 
   // Host-only, opt-in read handle. Construction performs no I/O. Each read
