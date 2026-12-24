@@ -6,8 +6,10 @@ export type BrowserOnlyAttachDiagnostic = Readonly<{
   finish(): void;
 }>;
 
-/** Only a protected upgrade can produce one slow/canceled trace. Values are
- * fixed stages and capped 250 ms buckets, with no request or error data. */
+const SLOW_UPGRADE_MS = 1_000;
+
+/** A verified upgrade can publish one pending sample and one outcome. The
+ * pending sample does not require the forwarded request to settle or abort. */
 export function createBrowserOnlyAttachDiagnostic(
   surface: "worker" | "durable-object", signal: AbortSignal,
   now = () => performance.now(), emit = (message: string) => console.info(message),
@@ -15,25 +17,37 @@ export function createBrowserOnlyAttachDiagnostic(
   const start = now();
   const stages = new Map<AttachPhase, number>();
   let finished = false;
+  let pendingTimer: ReturnType<typeof setTimeout> | undefined;
   const elapsed = () => Math.max(0, now() - start);
   const bucket = (ms: number) => Math.min(40, Math.floor(ms / 250));
+  const publish = (kind: "pending" | "outcome", total: number) => {
+    const timing = { elapsed250ms: bucket(total), stages250ms: Object.fromEntries(stages) };
+    try {
+      emit(kind === "pending"
+        ? "VM2_ATTACH_PENDING " + JSON.stringify({ surface, ...timing })
+        : "VM2_ATTACH_DIAGNOSTIC " + JSON.stringify({ surface, canceled: signal.aborted, ...timing }));
+    } catch { /* Observability does not own the upgrade. */ }
+  };
   const finish = () => {
     if (finished) return;
     finished = true;
+    clearTimeout(pendingTimer);
     signal.removeEventListener("abort", finish);
     if (!stages.has("credential")) return;
     const total = elapsed();
-    if (!signal.aborted && total < 1000) return;
-    try {
-      emit("VM2_ATTACH_DIAGNOSTIC " + JSON.stringify({ surface, canceled: signal.aborted,
-        elapsed250ms: bucket(total), stages250ms: Object.fromEntries(stages) }));
-    } catch { /* Observability does not own the upgrade. */ }
+    if (signal.aborted || total >= SLOW_UPGRADE_MS) publish("outcome", total);
   };
   signal.addEventListener("abort", finish, { once: true });
   return {
     finish,
     mark(phase) {
-      if (!finished && !signal.aborted && !stages.has(phase)) stages.set(phase, bucket(elapsed()));
+      if (finished || signal.aborted || stages.has(phase)) return;
+      stages.set(phase, bucket(elapsed()));
+      if (phase === "credential") {
+        pendingTimer = setTimeout(() => {
+          if (!finished && !signal.aborted) publish("pending", elapsed());
+        }, Math.max(0, SLOW_UPGRADE_MS - elapsed()));
+      }
     },
   };
 }

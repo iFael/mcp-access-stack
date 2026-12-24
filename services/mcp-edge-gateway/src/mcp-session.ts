@@ -30,7 +30,7 @@ import {
   type CompanionWorkspace,
   type ConnectorRuntimeIdentity,
 } from "@mcp-access-stack/edge-protocol";
-import { prepareNativeBrowserProviderRequest, runNativeBrowserProvider, type NativeOpenReport,
+import { encodeNativeBrowserRelayEnvelope, prepareNativeBrowserProviderRequest, runNativeBrowserProvider, type NativeOpenReport,
   type NativeOpenReservation, type NativeOpenStage } from "./control-plane/browser-native-provider.js";
 import { createNativeBrowserProviderComposition } from "./control-plane/native-browser-provider-composition.js";
 import { isNativeVm2RotationReceiptRequest, serveNativeVm2RotationReceipt,
@@ -5045,9 +5045,6 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       }
     }
     const rootId = latencyId(request.headers.get(BROWSER_LATENCY_ID_HEADER)) ?? requestId;
-    const measured = this.recordLatency({ requestId: rootId, relayRequestId: requestId }, browserLatencyOperation(body));
-    const dispatchedAt = performance.now();
-    const routingMs = this.requestEntries.has(request) ? Math.max(0, dispatchedAt - this.requestEntries.get(request)!) : undefined;
     const envelope: EdgeHttpRequestMessage | CompanionHttpRequestMessage = {
       type: "http-request",
       protocolVersion,
@@ -5060,6 +5057,13 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       body,
       principal,
     };
+    const nativeWire = nativeBrowserProvider ? encodeNativeBrowserRelayEnvelope(envelope) : undefined;
+    if (nativeWire === null) {
+      return mcpToolError(parsedBody, "INVALID_ARGUMENT", "The cloud browser request exceeds the current transport message size.");
+    }
+    const measured = this.recordLatency({ requestId: rootId, relayRequestId: requestId }, browserLatencyOperation(body));
+    const dispatchedAt = performance.now();
+    const routingMs = this.requestEntries.has(request) ? Math.max(0, dispatchedAt - this.requestEntries.get(request)!) : undefined;
 
     let responseBytes: number | undefined;
     return new Promise<Response>((settle) => {
@@ -5106,7 +5110,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       try {
         if (nativeBrowserProvider && (request.signal.aborted ||
             !this.#browserOnlyLane?.isNativeBrowserProviderSocket(connector))) throw new Error("Native browser closed");
-        connector.send(JSON.stringify(envelope));
+        connector.send(nativeWire ?? JSON.stringify(envelope));
       } catch {
         clearTimeout(timeout);
         releaseAbort();
