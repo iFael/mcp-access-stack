@@ -1,4 +1,4 @@
-name: Update Control admin bootstrap
+name: Update Control - Admin Bootstrap
 
 on:
   workflow_dispatch:

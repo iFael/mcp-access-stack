@@ -1,4 +1,4 @@
-name: Update Control OAuth controlled reprovision
+name: Update Control - OAuth Reprovision
 
 on:
   workflow_dispatch:

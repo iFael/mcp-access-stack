@@ -1,4 +1,4 @@
-name: Recover Edge catalog candidate preparation (no deployment)
+name: Edge - Candidate Preparation Recovery (No Deployment)
 
 run-name: mcp-edge-catalog-recovery-${{ inputs.operation_id }}
 

@@ -51,15 +51,22 @@ export function classifyChangedPaths(changedPaths) {
 }
 
 export function resolveChangedPaths(baseSha, headSha, cwd = process.cwd()) {
-  if (!baseSha || !headSha) {
-    throw new Error("Both base and head SHA are required.");
+  if (![baseSha, headSha].every((value) => typeof value === "string" && /^[0-9a-f]{40}$/u.test(value))) {
+    throw new Error("Both base and head must be full lowercase commit SHAs.");
   }
   const stdout = execFileSync(
     "git",
-    ["diff", "--name-only", "--diff-filter=ACMR", `${baseSha}...${headSha}`],
-    { cwd, encoding: "utf8", windowsHide: true },
+    ["diff", "--no-renames", "--name-only", "-z", `${baseSha}...${headSha}`, "--"],
+    { cwd, windowsHide: true },
   );
-  return stdout.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean);
+  const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(stdout);
+  if (decoded === "") return [];
+  if (!decoded.endsWith("\0")) throw new Error("Malformed NUL-delimited Git paths.");
+  const paths = decoded.slice(0, -1).split("\0");
+  if (paths.some((path) => !path || path.includes("\\") || /[\u0001-\u001f\u007f]/u.test(path) || path !== path.trim())) {
+    throw new Error("Ambiguous Git path; use broad coverage.");
+  }
+  return paths;
 }
 
 export function writeGithubOutputs(result, outputPath = process.env.GITHUB_OUTPUT) {

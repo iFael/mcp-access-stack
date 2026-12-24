@@ -1,4 +1,4 @@
-name: Oracle Linux-only source distribution
+name: Oracle - Linux Source Distribution
 
 run-name: ${{ inputs.operation_id != '' && format('oracle-linux {0} @ {1} [{2}]', inputs.tag, inputs.expected_sha, inputs.operation_id) || format('oracle-linux {0} @ {1}', inputs.tag, inputs.expected_sha) }}
 

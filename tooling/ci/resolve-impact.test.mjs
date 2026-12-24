@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { classifyChangedPaths } from "./resolve-impact.mjs";
+import { mkdtempSync, mkdirSync, writeFileSync, renameSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { classifyChangedPaths, resolveChangedPaths } from "./resolve-impact.mjs";
 
 function pick(result) {
   return {
@@ -196,3 +199,61 @@ test("Edge Gateway-only changes stay on the edge-specific lane", () => {
   assert.equal(edge.workspaceAgent, false);
   assert.equal(edge.browserWorker, false);
 });
+
+function withGitFixture(action) {
+  const cwd = mkdtempSync(join(tmpdir(), "mcp-impact-"));
+  try {
+    const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
+    git("init", "-q");
+    git("config", "user.name", "MCP Test");
+    git("config", "user.email", "mcp-test@example.invalid");
+    git("config", "core.autocrlf", "false");
+    mkdirSync(join(cwd, "packages", "mcp-core"), { recursive: true });
+    mkdirSync(join(cwd, "docs"));
+    writeFileSync(join(cwd, "packages", "mcp-core", "contract.ts"), "export const contract = 1;\n");
+    writeFileSync(join(cwd, "package-lock.json"), "{}\n");
+    git("add", ".");
+    git("commit", "-qm", "base");
+    const base = git("rev-parse", "HEAD");
+    action({ cwd, git, base });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+test("deletions remain in the impact set", () => withGitFixture(({cwd, git, base}) => {
+  rmSync(join(cwd, "packages", "mcp-core", "contract.ts"));
+  writeFileSync(join(cwd, "docs", "note.md"), "note");
+  git("add", "-A"); git("commit", "-qm", "delete and docs");
+  const paths = resolveChangedPaths(base, git("rev-parse", "HEAD"), cwd);
+  assert.ok(paths.includes("packages/mcp-core/contract.ts"));
+  assert.equal(classifyChangedPaths(paths).shared, true);
+}));
+test("cross-surface renames include both old and new paths", () => withGitFixture(({cwd, git, base}) => {
+  renameSync(join(cwd, "packages", "mcp-core", "contract.ts"), join(cwd, "docs", "contract.md"));
+  git("add", "-A"); git("commit", "-qm", "rename");
+  const paths = resolveChangedPaths(base, git("rev-parse", "HEAD"), cwd);
+  assert.deepEqual(new Set(paths), new Set(["packages/mcp-core/contract.ts", "docs/contract.md"]));
+  assert.equal(classifyChangedPaths(paths).shared, true);
+}));
+test("deleted root lock file broadens coverage", () => withGitFixture(({cwd, git, base}) => {
+  rmSync(join(cwd, "package-lock.json"));
+  git("add", "-A"); git("commit", "-qm", "delete lock");
+  assert.equal(classifyChangedPaths(resolveChangedPaths(base, git("rev-parse", "HEAD"), cwd)).rootBroad, true);
+}));
+test("resolves NUL-delimited ordinary space and Unicode names literally", () => withGitFixture(({cwd, git, base}) => {
+  writeFileSync(join(cwd, "docs", "caf\u00e9 note.md"), "note");
+  git("add", "-A"); git("commit", "-qm", "unicode path");
+  assert.deepEqual(resolveChangedPaths(base, git("rev-parse", "HEAD"), cwd), ["docs/caf\u00e9 note.md"]);
+}));
+test("malformed ref cannot reach Git", () => {
+  for (const ref of ["HEAD", "--output=/tmp/unwanted", "a".repeat(39), "a".repeat(41)]) {
+    assert.throws(() => resolveChangedPaths(ref, "b".repeat(40)), /full lowercase commit SHAs/u);
+  }
+});
+test("ambiguous name fails closed to broad coverage", { skip: process.platform === "win32" }, () => withGitFixture(({cwd, git, base}) => {
+  writeFileSync(join(cwd, "docs", "ambiguous\npath.md"), "note");
+  git("add", "-A"); git("commit", "-qm", "ambiguous path");
+  const result = JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL("./resolve-impact.mjs", import.meta.url)), "--base", base, "--head", git("rev-parse", "HEAD")], {cwd, encoding:"utf8"}));
+  assert.equal(result.resolverFailed, true);
+  assert.equal(result.rootBroad, true);
+}));

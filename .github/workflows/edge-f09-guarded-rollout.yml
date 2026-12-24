@@ -1,4 +1,4 @@
-name: Guarded f09 Edge contract migration
+name: Edge - Legacy f09 Contract Migration (Guarded)
 
 # Stable run identity lets the existing MCP source-control receipts reconcile a 204 dispatch.
 run-name: mcp-release-${{ inputs.operation_id }}

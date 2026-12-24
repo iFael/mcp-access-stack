@@ -1,4 +1,4 @@
-name: Cloudflare Worker version provenance
+name: Cloudflare - Version Provenance (Read-Only)
 
 on:
   workflow_dispatch:

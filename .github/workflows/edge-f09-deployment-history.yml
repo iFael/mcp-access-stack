@@ -1,4 +1,4 @@
-name: Read-only f09 Cloudflare deployment history
+name: Edge - Legacy f09 Deployment History (Read-Only)
 
 on:
   workflow_dispatch:

@@ -1,4 +1,4 @@
-name: Stage current Edge CAS candidate (no traffic)
+name: Edge - Candidate Stage (No Traffic)
 
 run-name: mcp-edge-stage-${{ inputs.operation_id }}
 

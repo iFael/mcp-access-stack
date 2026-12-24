@@ -1,4 +1,4 @@
-name: Release tag bootstrap
+name: Release - Tag Bootstrap
 
 run-name: ${{ inputs.operation_id != '' && format('mcp-release-{0}', inputs.operation_id) || inputs.tag }}
 

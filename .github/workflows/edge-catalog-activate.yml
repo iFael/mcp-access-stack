@@ -1,4 +1,4 @@
-name: Guarded Edge catalog-only publication
+name: Edge - Catalog and Code Activation (Guarded)
 
 run-name: mcp-edge-catalog-${{ inputs.operation_id }}
 
