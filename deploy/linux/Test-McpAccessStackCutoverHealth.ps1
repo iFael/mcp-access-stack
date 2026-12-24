@@ -5,7 +5,7 @@ $tokens=$null
 $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Invoke-McpAccessStackCutoverBroker.ps1'),[ref]$tokens,[ref]$errors)
 if ($errors.Count -ne 0) { throw 'Broker parse failed.' }
-foreach ($name in @('Optional','Wait-Candidate','Wait-Selected')) {
+foreach ($name in @('Optional','Wait-Candidate','Wait-Selected','Confirm-ContractReceipt','Promote-Contract','Rollback-Contract')) {
   $fn=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
   . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -45,4 +45,53 @@ try {
   $null=Wait-Candidate 'https://fixture.invalid' 'old' 'new' 'old-instance' 0 -ConnectorProcess $script:process
   throw 'A mismatched candidate catalog was accepted.'
 } catch { if ($_.Exception.Message -notmatch 'Candidate health gate failed') { throw } }
+# Parse the two shipped clients, using only in-memory stubs for transport and health.
+$windowsAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../windows/Invoke-McpAccessStackCutoverBroker.ps1'),[ref]$tokens,[ref]$errors)
+if ($errors.Count -ne 0) { throw 'Windows broker parse failed.' }
+foreach ($name in @('Confirm-McpEdgeContractReceipt','Complete-McpEdgeContractPromotion','Complete-McpEdgeContractRollback')) {
+  $fn=$windowsAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
+  . ([scriptblock]::Create($fn.Extent.Text))
+}
+$requestId='99999999-9999-4999-8999-999999999999'
+$requestGuid=[guid]$requestId
+function Get-Content([string]$LiteralPath,[switch]$Raw) { return 'fixture' }
+function Get-McpEdgeHealthSnapshot($EdgeBaseUrl) { return Health $EdgeBaseUrl }
+function Get-McpOptionalPropertyValue($InputObject,$Name) { return Optional $InputObject $Name }
+function Invoke-RestMethod($Uri,$Method,$Headers,$ContentType,$Body,$TimeoutSec,$ErrorAction) {
+  $payload=$Body | ConvertFrom-Json
+  if ($payload.operationId -cne $requestId) { throw 'Unexpected operation.' }
+  if ($null -eq $payload.PSObject.Properties['reconcile']) {
+    $script:submits++
+    throw 'Reply lost after commit.'
+  }
+  if ($payload.reconcile -ne $true) { throw 'Expected a read-only receipt query.' }
+  $script:queries++
+  $responseId=if($script:wrongId){'different'}else{$requestId}
+  $status=if($Uri.EndsWith('/promote')){'already-promoted'}else{'already-rolled-back'}
+  return [pscustomobject]@{operationId=$responseId;status=$status}
+}
+foreach ($client in @('Linux','Windows')) {
+  foreach ($phase in @('selected','candidate')) {
+    $script:mode=$phase
+    $script:submits=0
+    $script:queries=0
+    $script:wrongId=$false
+    $promoting=$script:mode -eq 'selected'
+    $action=if ($client -eq 'Linux') {
+      if ($promoting) {'Promote-Contract'} else {'Rollback-Contract'}
+    } else {
+      if ($promoting) {'Complete-McpEdgeContractPromotion'} else {'Complete-McpEdgeContractRollback'}
+    }
+    $from=if ($promoting) {'old'} else {'new'}
+    $to=if ($promoting) {'new'} else {'old'}
+    $reconciled = & $action 'https://fixture.invalid' 'fixture' $from $to 5
+    if ($reconciled.status -ne 'reconciled' -or $script:submits -ne 1 -or $script:queries -ne 1) { throw "Ambiguous $action repeated or unconfirmed." }
+  }
+}
+$script:mode='selected'
+$script:wrongId=$true
+try {
+  $null=Promote-Contract 'https://fixture.invalid' 'fixture' 'old' 'new' 0
+  throw 'A different receipt was accepted.'
+} catch { if ($_.Exception.Message -notmatch 'Contract promotion did not reconcile') { throw } }
 Write-Output 'MCP V3 cutover health gate contracts passed.'

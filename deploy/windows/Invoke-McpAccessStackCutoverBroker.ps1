@@ -246,6 +246,16 @@ function Wait-McpEdgeCandidateHealth {
     throw "Edge candidate health gate failed after $TimeoutSeconds seconds. Last observation: $lastDiagnostic"
 }
 
+function Confirm-McpEdgeContractReceipt([string]$Url, [string]$Token, [string]$Body, [string]$Expected) {
+    $query = $Body | ConvertFrom-Json
+    $query | Add-Member -NotePropertyName reconcile -NotePropertyValue $true
+    $reply = Invoke-RestMethod -Uri $Url -Method Post -Headers @{ Authorization = "Bearer $Token" } `
+        -ContentType 'application/json' -Body ($query | ConvertTo-Json -Compress) -TimeoutSec 5 -ErrorAction Stop
+    if ($reply.operationId -cne $query.operationId -or $reply.status -cne $Expected) {
+        throw 'Cutover receipt mismatch.'
+    }
+}
+
 function Complete-McpEdgeContractPromotion {
     param(
         [Parameter(Mandatory = $true)][string]$EdgeBaseUrl,
@@ -263,6 +273,7 @@ function Complete-McpEdgeContractPromotion {
     $payload = [ordered]@{
         expectedActiveContractRevision = $ExpectedActiveContractRevision
         expectedCandidateContractRevision = $ExpectedCandidateContractRevision
+        operationId = $requestGuid.ToString('D')
     } | ConvertTo-Json -Compress
     $requestError = $null
     try {
@@ -288,6 +299,9 @@ function Complete-McpEdgeContractPromotion {
             $candidateContractRevision = [string](Get-McpOptionalPropertyValue -InputObject $health -Name 'candidateContractRevision')
             if ($activeContractRevision -eq $ExpectedCandidateContractRevision -and
                 [string]::IsNullOrWhiteSpace($candidateContractRevision)) {
+                if ($null -ne $requestError) {
+                    Confirm-McpEdgeContractReceipt $promotionUrl $connectorToken $payload 'already-promoted'
+                }
                 return [pscustomobject]@{
                     status = if ($null -eq $requestError) { 'promoted' } else { 'reconciled' }
                     activeContractRevision = $activeContractRevision
@@ -322,23 +336,28 @@ function Complete-McpEdgeContractRollback {
     $payload = [ordered]@{
         expectedActiveContractRevision = $ExpectedActiveContractRevision
         expectedPreviousContractRevision = $ExpectedPreviousContractRevision
+        operationId = $requestGuid.ToString('D')
     } | ConvertTo-Json -Compress
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds($TimeoutSeconds)
     $lastDiagnostic = 'rollback not attempted'
+    $submit = $true
+    $requestError = $null
     do {
-        $requestError = $null
-        try {
-            $null = Invoke-RestMethod `
-                -Uri $rollbackUrl `
-                -Method Post `
-                -Headers @{ Authorization = "Bearer $connectorToken" } `
-                -ContentType 'application/json' `
-                -Body $payload `
-                -TimeoutSec 5 `
-                -ErrorAction Stop
-        }
-        catch {
-            $requestError = $_.Exception.Message
+        if ($submit) {
+            $submit = $false
+            $requestError = $null
+            try {
+                $null = Invoke-RestMethod -Uri $rollbackUrl -Method Post -Headers @{ Authorization = "Bearer $connectorToken" } `
+                    -ContentType 'application/json' -Body $payload -TimeoutSec 5 -ErrorAction Stop
+            }
+            catch {
+                $requestError = $_.Exception.Message
+                try {
+                    $submit = [int]$_.Exception.Response.StatusCode -eq 409 -and
+                        ($_.ErrorDetails.Message | ConvertFrom-Json).error -ceq 'previous_not_ready'
+                }
+                catch { $submit = $false }
+            }
         }
 
         try {
@@ -347,6 +366,9 @@ function Complete-McpEdgeContractRollback {
             $candidateContractRevision = [string](Get-McpOptionalPropertyValue -InputObject $health -Name 'candidateContractRevision')
             if ($activeContractRevision -eq $ExpectedPreviousContractRevision -and
                 $candidateContractRevision -eq $ExpectedActiveContractRevision) {
+                if ($null -ne $requestError) {
+                    Confirm-McpEdgeContractReceipt $rollbackUrl $connectorToken $payload 'already-rolled-back'
+                }
                 return [pscustomobject]@{
                     status = if ($null -eq $requestError) { 'rolled-back' } else { 'reconciled' }
                     activeContractRevision = $activeContractRevision

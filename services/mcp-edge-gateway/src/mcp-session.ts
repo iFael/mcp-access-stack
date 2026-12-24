@@ -314,6 +314,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   private activeMcpCatalog: EdgeMcpCatalog | null = null;
   private controlRuntime: EdgeControlPlaneRuntime | undefined;
   private primaryWorkspaceIds: Set<string> | null = null;
+  private contractReadbackRequired = false;
+  private contractReadback: Promise<void> | undefined;
 
   constructor(
     ctx: DurableObjectState, private readonly edgeEnv: EdgeGatewayEnv,
@@ -432,8 +434,18 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     candidateContractRevision?: string;
     candidateConnectorReady: boolean;
     candidateRuntime?: ConnectorRuntimeIdentity;
-    runtimeTelemetry: EdgeRuntimeTelemetryV1;
+    runtimeTelemetry?: EdgeRuntimeTelemetryV1;
   }> {
+    if (this.contractReadbackRequired) {
+      await this.recoverContractReadback();
+      if (this.contractReadbackRequired) {
+        return {
+          controlPlaneReady: false, executionPlaneReady: false, connectorReady: false,
+          contractCompatible: false, candidateConnectorReady: false,
+          activeContractRevision: this.contractRolloutState.activeContractRevision,
+        };
+      }
+    }
     const executionConnector = this.getPreferredExecutionReadyConnector();
     const candidateConnector = this.contractRolloutState.candidateContractRevision === undefined
       ? null
@@ -526,6 +538,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   async bootstrapContractRollout(input: unknown): Promise<string> {
+    if (this.contractReadbackRequired) {
+      return JSON.stringify({ status: 503, body: { error: "contract_rollout_state_unavailable" } });
+    }
     // Fresh installation only. The caller must explicitly CAS against absence;
     // an absent rollout key on an otherwise populated DO is NOT a fresh install.
     if (!isRecord(input) || Object.keys(input).sort().join(",") !==
@@ -588,6 +603,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   async prepareContractRollout(input: unknown): Promise<string> {
+    if (this.contractReadbackRequired) {
+      return JSON.stringify({ status: 503, body: { error: "contract_rollout_state_unavailable" } });
+    }
     if (!isRecord(input) || Object.keys(input).sort().join(",") !==
         "expectedActiveContractRevision,expectedCandidateContractRevision" ||
         !isMcpContractRevision(input.expectedActiveContractRevision) ||
@@ -659,6 +677,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
 
 
   async replaceContractCandidate(input: unknown): Promise<string> {
+    if (this.contractReadbackRequired) {
+      return JSON.stringify({ status: 503, body: { error: "contract_rollout_state_unavailable" } });
+    }
     if (!isRecord(input) || Object.keys(input).sort().join(",") !==
         "expectedActiveContractRevision,expectedCandidateContractRevision,expectedPreviousCandidateContractRevision,operationId" ||
         typeof input.operationId !== "string" ||
@@ -753,28 +774,44 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   async promoteContractRollout(input: unknown): Promise<string> {
-    if (!isRecord(input) || Object.keys(input).sort().join(",") !==
+    if (!isRecord(input) || Object.keys(input).filter(key => key !== "operationId" && key !== "reconcile").sort().join(",") !==
         "expectedActiveContractRevision,expectedCandidateContractRevision" ||
         !isMcpContractRevision(input.expectedActiveContractRevision) ||
         !isMcpContractRevision(input.expectedCandidateContractRevision)) {
       return JSON.stringify({ status: 400, body: { error: "invalid_contract_promotion" } });
     }
-    return this.switchActiveContract("promote", input.expectedActiveContractRevision, input.expectedCandidateContractRevision);
+    return this.switchActiveContract("promote", input.expectedActiveContractRevision, input.expectedCandidateContractRevision, input.operationId, input.reconcile);
   }
 
   async rollbackContractRollout(input: unknown): Promise<string> {
-    if (!isRecord(input) || Object.keys(input).sort().join(",") !==
+    if (!isRecord(input) || Object.keys(input).filter(key => key !== "operationId" && key !== "reconcile").sort().join(",") !==
         "expectedActiveContractRevision,expectedPreviousContractRevision" ||
         !isMcpContractRevision(input.expectedActiveContractRevision) ||
         !isMcpContractRevision(input.expectedPreviousContractRevision)) {
       return JSON.stringify({ status: 400, body: { error: "invalid_contract_rollback" } });
     }
-    return this.switchActiveContract("rollback", input.expectedActiveContractRevision, input.expectedPreviousContractRevision);
+    return this.switchActiveContract("rollback", input.expectedActiveContractRevision, input.expectedPreviousContractRevision, input.operationId, input.reconcile);
   }
 
-  private async switchActiveContract(direction: "promote" | "rollback", from: string, to: string): Promise<string> {
+  // Both broker calls carry the same existing cutover request ID. A legacy
+  // broker can complete one cycle per revision pair, never start it again.
+  private async switchActiveContract(direction: "promote" | "rollback", from: string, to: string,
+    operationId: unknown, reconcile: unknown): Promise<string> {
+    const isId = (id: unknown): id is string => typeof id === "string" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(id);
+    if (operationId !== undefined && !isId(operationId)) {
+      return JSON.stringify({ status: 400, body: { error: "invalid_cutover_id" } });
+    }
+    if (reconcile !== undefined && (reconcile !== true || operationId === undefined)) {
+      return JSON.stringify({ status: 400, body: { error: "invalid_cutover_reconciliation" } });
+    }
     const promote = direction === "promote";
+    const pair = promote ? from + ":" + to : to + ":" + from;
+    const cycleKey = "edge:mcp-contract-cutover:v1:pair:" + pair;
+    const requestKey = (id: string) => "edge:mcp-contract-cutover:v1:request:" + id;
+    const receiptKey = operationId && requestKey(operationId);
     const unavailable = { status: 503, body: { error: "contract_rollout_state_unavailable" } } as const;
+    if (this.contractReadbackRequired) return JSON.stringify(unavailable);
     // A hibernated session's cached view cannot authorize replacement of a
     // newer candidate. Read the state and the snapshots in the same transaction.
     const outcome = await this.ctx.storage.transaction(async (txn) => {
@@ -802,6 +839,34 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       } as const);
       if (!result.ok) return conflict(result.code);
       const replay = "alreadyPromoted" in result ? result.alreadyPromoted : result.alreadyRolledBack;
+      // Bind the broker's UUID exactly once, in the same Durable Object
+      // transaction as the rollout. A rollback recreates the same pair of
+      // hashes, so the most recent cycle must also match before any replay.
+      if (reconcile && !replay) return conflict("cutover_not_confirmed");
+      const cycle = await txn.get<Record<string, unknown>>(cycleKey);
+      if (cycle !== undefined) {
+        if (!isRecord(cycle) || cycle.version !== 1 || typeof cycle.at !== "string" ||
+            (cycle.phase !== "promoted" && cycle.phase !== "rolled-back")) {
+          return conflict("cutover_state_changed");
+        }
+        if (cycle.operationId !== null && (!isId(cycle.operationId) ||
+            await txn.get(requestKey(cycle.operationId)) !== pair)) {
+          return conflict("cutover_operation_conflict");
+        }
+      }
+      if (promote && !replay) {
+        if ((receiptKey && await txn.get(receiptKey) !== undefined) ||
+            (cycle !== undefined && (!receiptKey || cycle.phase !== "rolled-back"))) {
+          return conflict("cutover_operation_conflict");
+        }
+      } else {
+        if (!cycle || cycle.operationId !== (operationId ?? null)) return conflict("cutover_operation_conflict");
+        const rolledBack = !promote && replay;
+        if (cycle.phase !== (rolledBack ? "rolled-back" : "promoted") ||
+            cycle.at !== (rolledBack ? stored.preparedAt : stored.promotedAt)) {
+          return conflict("cutover_state_changed");
+        }
+      }
       const catalog = await readMcpCatalogSnapshot(txn, to);
       if (!catalog) {
         return { status: 503, body: {
@@ -822,49 +887,71 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
             current.connectionGeneration !== runtime.connectionGeneration) {
           return conflict(promote ? "candidate_not_ready" : "previous_not_ready");
         }
-        await txn.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, result.state);
+        await txn.put({
+          [MCP_CONTRACT_ROLLOUT_STORAGE_KEY]: result.state,
+          [cycleKey]: { version: 1, operationId: operationId ?? null,
+            phase: promote ? "promoted" : "rolled-back", at: now },
+          ...(promote && receiptKey ? { [receiptKey]: pair } : {}),
+        });
       }
       return { status: 200, state: result.state, catalog, replay } as const;
-    }).catch(async () => {
-      // The write may have committed. Recover routing by reading, never by
-      // resubmitting the transition. If storage is unavailable, fail closed.
-      const persisted = await this.ctx.storage.transaction(async (txn) => {
-        const state = await txn.get<unknown>(MCP_CONTRACT_ROLLOUT_STORAGE_KEY);
-        if (!isMcpContractRolloutState(state)) return null;
-        const catalog = await readMcpCatalogSnapshot(txn, state.activeContractRevision);
-        return catalog ? { status: 200, state, catalog, replay: true, uncertain: true } as const : null;
-      }).catch(() => null);
-      return persisted ?? unavailable;
-    });
-    if (outcome.status !== 200) {
-      if (outcome.status === 503 && outcome.body.error === unavailable.body.error) {
-        this.hasPersistedContractRolloutState = false;
-        this.activeMcpCatalog = null;
-        this.controlRuntime = undefined;
-        this.workspaceMemoryReads.invalidateAll();
-      }
-      return JSON.stringify(outcome);
+    }).catch(() => null);
+    if (!outcome || outcome === unavailable) {
+      // A lost reply does not prove a failed write. Stop routing, recover
+      // from the persisted state, and never resubmit the transition here.
+      this.contractReadbackRequired = true;
+      this.hasPersistedContractRolloutState = false;
+      this.activeMcpCatalog = null;
+      this.invalidateContractCaches();
+      if (!outcome) await this.recoverContractReadback();
+      return JSON.stringify(unavailable);
     }
+    if (outcome.status !== 200) return JSON.stringify(outcome);
     const { state, catalog, replay } = outcome;
-    const refresh = !replay || this.contractRolloutState.activeContractRevision !== state.activeContractRevision ||
+    const changed = !replay || this.contractRolloutState.activeContractRevision !== state.activeContractRevision ||
       this.activeMcpCatalog === null;
     this.contractRolloutState = state;
     this.hasPersistedContractRolloutState = true;
-    if (refresh) {
+    if (changed) {
       this.activeMcpCatalog = catalog;
-      this.controlRuntime = undefined;
-      this.workspaceMemoryReads.invalidateAll();
+      this.invalidateContractCaches();
     }
     this.refreshOpenConnectorContractCompatibility();
-    if ("uncertain" in outcome) return JSON.stringify(unavailable);
     return JSON.stringify({
       status: 200,
       body: {
         status: promote ? (replay ? "already-promoted" : "promoted") : (replay ? "already-rolled-back" : "rolled-back"),
+        ...(operationId ? { operationId } : {}),
         activeContractRevision: state.activeContractRevision,
         ...(promote ? {} : { candidateContractRevision: state.candidateContractRevision }),
       },
     });
+  }
+
+  private invalidateContractCaches(): void {
+    this.controlRuntime = undefined;
+    this.primaryWorkspaceIds = null;
+    this.workspaceMemoryReads.invalidateAll();
+  }
+
+  private async recoverContractReadback(): Promise<void> {
+    if (!this.contractReadbackRequired) return;
+    this.contractReadback ??= this.ctx.storage.transaction(async (txn) => {
+      const state = await txn.get<unknown>(MCP_CONTRACT_ROLLOUT_STORAGE_KEY);
+      if (!isMcpContractRolloutState(state)) return null;
+      const catalog = await readMcpCatalogSnapshot(txn, state.activeContractRevision);
+      return catalog ? { state, catalog } : null;
+    }).then((snapshot) => {
+      if (!snapshot) return;
+      this.contractRolloutState = snapshot.state;
+      this.activeMcpCatalog = snapshot.catalog;
+      this.invalidateContractCaches();
+      this.refreshOpenConnectorContractCompatibility();
+      this.hasPersistedContractRolloutState = true;
+      this.contractReadbackRequired = false;
+    }).catch(() => { /* Remain fenced until a later health read succeeds. */ })
+      .finally(() => { this.contractReadback = undefined; });
+    await this.contractReadback;
   }
 
   async migrateSingleUserIdentity(input: unknown): Promise<string> {
@@ -1971,7 +2058,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
   }
   private getControlRuntime(): EdgeControlPlaneRuntime {
-    if (!this.hasPersistedContractRolloutState) {
+    if (this.contractReadbackRequired || !this.hasPersistedContractRolloutState) {
       throw new EdgeControlPlaneConfigurationError("Persisted contract rollout state is unavailable.");
     }
     if (!this.activeMcpCatalog) {
@@ -2579,6 +2666,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
 
   private receiptReadPorts(request: Request, principal: AuthenticatedEdgePrincipal,
     input: { repositoryId: string; operationId: string; inventoryRevision: string }) {
+    const catalog = this.activeMcpCatalog;
+    const valid = () => !this.contractReadbackRequired && catalog === this.activeMcpCatalog;
     return {
       signal: request.signal,
       readInventory: async (userId: string, repositoryId: string) => {
@@ -2587,7 +2676,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       },
       selectRoute: async (userId: string, item: StoredMaterialization) => {
         const primaryIds = await this.ensurePrimaryWorkspaceIds(request, principal);
-        if (!primaryIds) return null;
+        if (!primaryIds || !valid()) return null;
         const selected = selectWorkspaceRuntime(this.getCompanionRouteCandidates(userId), item.workspaceId, primaryIds);
         if (item.deviceId) {
           if (selected.kind !== "companion" || selected.candidate.deviceId !== item.deviceId) return null;
@@ -2604,8 +2693,11 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         return { target: socket, hostId: item.runtimeId, platform: item.platform, generation: attachment.connectionGeneration };
       },
       relay: (socket: WebSocket, scopedPrincipal: AuthenticatedEdgePrincipal, body: string) => {
+        if (!valid()) return Promise.resolve(new Response(null, { status: 503 }));
         const companion = this.readCompanionAttachment(socket);
-        if (!companion && !this.readConnectorAttachment(socket)) return Promise.resolve(new Response(null, { status: 503 }));
+        if (!companion && (!this.readConnectorAttachment(socket) || socket !== this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION))) {
+          return Promise.resolve(new Response(null, { status: 503 }));
+        }
         return this.relayAuthenticatedRequestTo(request, body, scopedPrincipal, socket,
           companion ? COMPANION_PROTOCOL_VERSION : EDGE_PROTOCOL_VERSION);
       },
@@ -4547,6 +4639,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     principal: AuthenticatedEdgePrincipal,
     unavailableResponse?: () => Response,
   ): Promise<Response> {
+    if (this.contractReadbackRequired) return new Response(null, { status: 503 });
+    const catalog = this.activeMcpCatalog;
     const primaryConnector = this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
     let primaryWorkspaces: WorkspaceListEntry[] = [];
     if (primaryConnector) {
@@ -4559,6 +4653,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         unavailableResponse,
       );
       const parsed = await readWorkspaceListResponse(primaryResponse.clone());
+      if (catalog !== this.activeMcpCatalog || this.contractReadbackRequired ||
+          this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION) !== primaryConnector) {
+        return new Response(null, { status: 503 });
+      }
       if (parsed === null) return primaryResponse;
       primaryWorkspaces = parsed;
     }
@@ -4625,7 +4723,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     request: Request,
     principal: AuthenticatedEdgePrincipal,
   ): Promise<Set<string> | null> {
+    if (this.contractReadbackRequired) return null;
     if (this.primaryWorkspaceIds) return this.primaryWorkspaceIds;
+    const catalog = this.activeMcpCatalog;
     const connector = this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
     if (!connector) {
       this.primaryWorkspaceIds = new Set<string>();
@@ -4645,7 +4745,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       EDGE_PROTOCOL_VERSION,
     );
     const workspaces = await readWorkspaceListResponse(response);
-    if (workspaces === null) return null;
+    if (workspaces === null || this.contractReadbackRequired || catalog !== this.activeMcpCatalog ||
+        this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION) !== connector) return null;
     this.primaryWorkspaceIds = new Set(workspaces.map((workspace) => workspace.id));
     return this.primaryWorkspaceIds;
   }
@@ -5133,6 +5234,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     closingCandidate?: { webSocket: WebSocket; attachment: ConnectorAttachment },
     requiredContractRevision?: string,
   ): WebSocket | null {
+    if (requireCompatible && this.contractReadbackRequired) return null;
     let selected: WebSocket | null = null;
     let selectedAttachment: ConnectorAttachment | null = null;
 
