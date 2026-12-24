@@ -54,12 +54,14 @@ foreach ($name in @('Confirm-McpEdgeContractReceipt','Complete-McpEdgeContractPr
 }
 $requestId='99999999-9999-4999-8999-999999999999'
 $requestGuid=[guid]$requestId
+$epoch='77777777-7777-4777-8777-777777777777'
 function Get-Content([string]$LiteralPath,[switch]$Raw) { return 'fixture' }
 function Get-McpEdgeHealthSnapshot($EdgeBaseUrl) { return Health $EdgeBaseUrl }
 function Get-McpOptionalPropertyValue($InputObject,$Name) { return Optional $InputObject $Name }
 function Invoke-RestMethod($Uri,$Method,$Headers,$ContentType,$Body,$TimeoutSec,$ErrorAction) {
   $payload=$Body | ConvertFrom-Json
   if ($payload.operationId -cne $requestId) { throw 'Unexpected operation.' }
+  if ($Uri.EndsWith('/promote') -and $payload.expectedCandidateEpoch -cne $epoch) { throw 'Unexpected candidate epoch.' }
   if ($null -eq $payload.PSObject.Properties['reconcile']) {
     $script:submits++
     throw 'Reply lost after commit.'
@@ -84,14 +86,44 @@ foreach ($client in @('Linux','Windows')) {
     }
     $from=if ($promoting) {'old'} else {'new'}
     $to=if ($promoting) {'new'} else {'old'}
-    $reconciled = & $action 'https://fixture.invalid' 'fixture' $from $to 5
+    $parameters = @{}
+    if ($promoting) { $parameters.ExpectedCandidateEpoch=$epoch }
+    $reconciled = & $action 'https://fixture.invalid' 'fixture' $from $to 5 @parameters
     if ($reconciled.status -ne 'reconciled' -or $script:submits -ne 1 -or $script:queries -ne 1) { throw "Ambiguous $action repeated or unconfirmed." }
   }
 }
 $script:mode='selected'
 $script:wrongId=$true
 try {
-  $null=Promote-Contract 'https://fixture.invalid' 'fixture' 'old' 'new' 0
+  $null=Promote-Contract 'https://fixture.invalid' 'fixture' 'old' 'new' 0 -ExpectedCandidateEpoch $epoch
   throw 'A different receipt was accepted.'
 } catch { if ($_.Exception.Message -notmatch 'Contract promotion did not reconcile') { throw } }
+# Execute only the promotion decision and its recovery guard, never the service code.
+$promotionGate=$ast.Find({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and
+  $node.Clauses[0].Item1.Extent.Text -eq '$promotionRequired' -and $node.Extent.Text.Contains('$promotion=Promote-Contract')},$true)
+$recoveryGate=$ast.Find({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and
+  $node.Clauses[0].Item1.Extent.Text -eq '$contractPromotionAttempted'},$true)
+if (!$promotionGate -or !$recoveryGate) { throw 'Missing promotion recovery guards.' }
+function Promote-Contract { throw 'Lost acknowledgement and inconclusive health.' }
+function Start-Connector { return 'fixture' }
+function Rollback-Contract { $script:rollbacks++; throw 'Rollback status unknown.' }
+$promotionRequired=$true
+$contractPromotionAttempted=$false
+$edgeBaseUrl='https://fixture.invalid'
+$connectorTokenFile='fixture'
+$activeRevision='old'
+$candidateRevision='new'
+$candidateEpoch=$epoch
+$previousReleaseRoot=$runRoot=$PSScriptRoot
+$retainHandover=$retainRollback=$false
+$script:rollbacks=0
+$rollback=$null
+$recoveryErrors=[Collections.Generic.List[string]]::new()
+try {
+  . ([scriptblock]::Create($promotionGate.Extent.Text))
+} catch {
+  if ($_.Exception.Message -ne 'Lost acknowledgement and inconclusive health.') { throw }
+  . ([scriptblock]::Create($recoveryGate.Extent.Text))
+}
+if ($script:rollbacks -ne 1 -or !$retainHandover -or !$retainRollback) { throw 'Unconfirmed cutover discarded a connector.' }
 Write-Output 'MCP V3 cutover health gate contracts passed.'

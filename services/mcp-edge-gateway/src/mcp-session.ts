@@ -432,6 +432,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     contractCompatible: boolean;
     activeContractRevision: string;
     candidateContractRevision?: string;
+    candidateEpoch?: string;
     candidateConnectorReady: boolean;
     candidateRuntime?: ConnectorRuntimeIdentity;
     runtimeTelemetry?: EdgeRuntimeTelemetryV1;
@@ -471,7 +472,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     }
     const runtimeTelemetry = await this.connectorTelemetry.read();
     const selectedRuntime = attachment?.runtime;
+    const epoch = await this.candidateEpoch();
     return {
+      ...(epoch === undefined ? {} : { candidateEpoch: epoch }),
       controlPlaneReady,
       executionPlaneReady: controlPlaneReady && executionConnector !== null,
       connectorReady,
@@ -640,6 +643,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       }
       if (!prepared.alreadyPrepared) {
         await txn.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, prepared.state);
+        await txn.put(this.cutoverPairKey(expectedActive, expectedCandidate), {
+          version: 1, operationId: null, phase: "prepared", at: prepared.state.preparedAt, epoch: crypto.randomUUID(),
+        });
       }
       return {
         status: 200,
@@ -736,6 +742,9 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           await persistMcpCatalogSnapshot(txn, EDGE_BUILD_MCP_CATALOG);
         }
         await txn.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, replaced.state);
+        await txn.put(this.cutoverPairKey(expectedActive, nextCandidate), {
+          version: 1, operationId: null, phase: "prepared", at: replaced.state.preparedAt, epoch: crypto.randomUUID(),
+        });
         await txn.put(receiptKey, {
           version: 1, operationId,
           expectedActiveContractRevision: expectedActive,
@@ -774,13 +783,14 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   async promoteContractRollout(input: unknown): Promise<string> {
-    if (!isRecord(input) || Object.keys(input).filter(key => key !== "operationId" && key !== "reconcile").sort().join(",") !==
+    if (!isRecord(input) || Object.keys(input).filter(key => key !== "operationId" && key !== "reconcile" && key !== "expectedCandidateEpoch").sort().join(",") !==
         "expectedActiveContractRevision,expectedCandidateContractRevision" ||
         !isMcpContractRevision(input.expectedActiveContractRevision) ||
         !isMcpContractRevision(input.expectedCandidateContractRevision)) {
       return JSON.stringify({ status: 400, body: { error: "invalid_contract_promotion" } });
     }
-    return this.switchActiveContract("promote", input.expectedActiveContractRevision, input.expectedCandidateContractRevision, input.operationId, input.reconcile);
+    return this.switchActiveContract("promote", input.expectedActiveContractRevision, input.expectedCandidateContractRevision,
+      input.operationId, input.reconcile, input.expectedCandidateEpoch);
   }
 
   async rollbackContractRollout(input: unknown): Promise<string> {
@@ -793,10 +803,27 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     return this.switchActiveContract("rollback", input.expectedActiveContractRevision, input.expectedPreviousContractRevision, input.operationId, input.reconcile);
   }
 
-  // Both broker calls carry the same existing cutover request ID. A legacy
-  // broker can complete one cycle per revision pair, never start it again.
+  private cutoverPairKey(active: string, candidate: string): string {
+    return "edge:mcp-contract-cutover:v1:pair:" + active + ":" + candidate;
+  }
+
+  // The epoch is a public, opaque CAS value. It is independent of the private
+  // operation ID, does not grant access, and changes on every new preparation.
+  private async candidateEpoch(): Promise<string | undefined> {
+    const state = this.contractRolloutState;
+    if (state.candidateContractRevision === undefined) return undefined;
+    const key = this.cutoverPairKey(state.activeContractRevision, state.candidateContractRevision);
+    const cycle = await this.ctx.storage.get<Record<string, unknown>>(key);
+    return cycle?.version === 1 && cycle.at === state.preparedAt &&
+      (cycle.phase === "prepared" || cycle.phase === "rolled-back") &&
+      typeof cycle.epoch === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(cycle.epoch)
+      ? cycle.epoch : undefined;
+  }
+
+  // Only a candidate staged before this protocol can lack an epoch.
+  // A legacy broker may finish that cycle, never start it again.
   private async switchActiveContract(direction: "promote" | "rollback", from: string, to: string,
-    operationId: unknown, reconcile: unknown): Promise<string> {
+    operationId: unknown, reconcile: unknown, epoch?: unknown): Promise<string> {
     const isId = (id: unknown): id is string => typeof id === "string" &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(id);
     if (operationId !== undefined && !isId(operationId)) {
@@ -805,9 +832,12 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (reconcile !== undefined && (reconcile !== true || operationId === undefined)) {
       return JSON.stringify({ status: 400, body: { error: "invalid_cutover_reconciliation" } });
     }
+    if (epoch !== undefined && (operationId === undefined || !isId(epoch))) {
+      return JSON.stringify({ status: 400, body: { error: "invalid_candidate_epoch" } });
+    }
     const promote = direction === "promote";
     const pair = promote ? from + ":" + to : to + ":" + from;
-    const cycleKey = "edge:mcp-contract-cutover:v1:pair:" + pair;
+    const cycleKey = this.cutoverPairKey(promote ? from : to, promote ? to : from);
     const requestKey = (id: string) => "edge:mcp-contract-cutover:v1:request:" + id;
     const receiptKey = operationId && requestKey(operationId);
     const unavailable = { status: 503, body: { error: "contract_rollout_state_unavailable" } } as const;
@@ -846,7 +876,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       const cycle = await txn.get<Record<string, unknown>>(cycleKey);
       if (cycle !== undefined) {
         if (!isRecord(cycle) || cycle.version !== 1 || typeof cycle.at !== "string" ||
-            (cycle.phase !== "promoted" && cycle.phase !== "rolled-back")) {
+            (cycle.phase !== "promoted" && cycle.phase !== "rolled-back" && cycle.phase !== "prepared") ||
+            (cycle.epoch !== undefined && !isId(cycle.epoch))) {
           return conflict("cutover_state_changed");
         }
         if (cycle.operationId !== null && (!isId(cycle.operationId) ||
@@ -854,9 +885,14 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           return conflict("cutover_operation_conflict");
         }
       }
+      if (promote && epoch !== cycle?.epoch) return conflict("candidate_epoch_mismatch");
       if (promote && !replay) {
-        if ((receiptKey && await txn.get(receiptKey) !== undefined) ||
-            (cycle !== undefined && (!receiptKey || cycle.phase !== "rolled-back"))) {
+        // A request delayed before its first write has no receipt to check.
+        // Bind it to this offer even if a rollback recreated the same pair.
+        if (cycle && (!isId(epoch) || cycle.at !== stored.preparedAt || cycle.phase === "promoted")) {
+          return conflict("candidate_epoch_mismatch");
+        }
+        if (receiptKey && await txn.get(receiptKey) !== undefined) {
           return conflict("cutover_operation_conflict");
         }
       } else {
@@ -890,7 +926,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         await txn.put({
           [MCP_CONTRACT_ROLLOUT_STORAGE_KEY]: result.state,
           [cycleKey]: { version: 1, operationId: operationId ?? null,
-            phase: promote ? "promoted" : "rolled-back", at: now },
+            phase: promote ? "promoted" : "rolled-back", at: now,
+            ...(promote ? (epoch ? { epoch } : {}) : { epoch: crypto.randomUUID() }) },
           ...(promote && receiptKey ? { [receiptKey]: pair } : {}),
         });
       }

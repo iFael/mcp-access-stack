@@ -1535,13 +1535,15 @@ describe("McpSession contract cutover and rollback", () => {
   const old = "1".repeat(64);
   const other = "2".repeat(64);
 
-  async function fixture() {
+  async function fixture(legacy = true) {
     const { EXPECTED_MCP_CONTRACT_REVISION: next, MCP_CONTRACT_ROLLOUT_STORAGE_KEY: key } =
       await import("../src/contract-compatibility.js");
     const { persistMcpCatalogSnapshot } = await import("../src/control-plane/active-catalog.js");
     const { EDGE_PROTOCOL_VERSION } = await import("../src/protocol.js");
     const storage = new MemoryStorage();
-    storage.set(key, { version: 1, activeContractRevision: old });
+    storage.set(key, { version: 1, activeContractRevision: old, ...(legacy ? {
+      candidateContractRevision: next, preparedAt: "2026-10-10T11:59:00.000Z",
+    } : {}) });
     await persistMcpCatalogSnapshot(storage, {
       serverIdentity: { name: "previous", version: "1" },
       catalogMetadata: { contractRevision: old, toolCount: 1 },
@@ -1572,15 +1574,18 @@ describe("McpSession contract cutover and rollback", () => {
       getExecutionReadyConnector(protocol: number): unknown;
     }).getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
     const input = { expectedActiveContractRevision: old, expectedCandidateContractRevision: next };
-    const promote = async (operationId?: string) =>
-      JSON.parse(await session.promoteContractRollout(operationId ? { ...input, operationId } : input));
+    const promote = async (operationId?: string, expectedCandidateEpoch: string | undefined = epoch) =>
+      JSON.parse(await session.promoteContractRollout(operationId ? { ...input, operationId, expectedCandidateEpoch } : input));
     const rollback = async (operationId?: string) => JSON.parse(await session.rollbackContractRollout({
       ...(operationId ? { operationId } : {}),
       expectedActiveContractRevision: next, expectedPreviousContractRevision: old,
     }));
     expect(JSON.parse(await session.prepareContractRollout(input)).status).toBe(200);
+    const { createEdgeHealthStatus } = await import("../src/health.js");
+    const publicHealth = () => session.getStatus().then(status => createEdgeHealthStatus(true, status).body);
+    const epoch = (await publicHealth()).candidateEpoch;
     storage.writes.length = 0;
-    return { session, storage, key, next, promote, rollback, execution, previous, candidate, sockets, connector };
+    return { session, storage, key, next, promote, rollback, execution, previous, candidate, sockets, connector, epoch, publicHealth };
   }
 
   it("routes only to the active revision across preparation, cutover, rollback and exact replays", async () => {
@@ -1645,9 +1650,10 @@ describe("McpSession contract cutover and rollback", () => {
   });
 
   it("reconciles a lost acknowledgement from durable state without writing twice", async () => {
-    const f = await fixture();
+    const f = await fixture(false);
     const id = "55555555-5555-4555-8555-555555555555";
-    const input = { operationId: id, expectedActiveContractRevision: old, expectedCandidateContractRevision: f.next };
+    const input = { operationId: id, expectedCandidateEpoch: f.epoch,
+      expectedActiveContractRevision: old, expectedCandidateContractRevision: f.next };
     const read = async () => JSON.parse(await f.session.promoteContractRollout({ ...input, reconcile: true }));
     expect((await read()).status).toBe(409);
     expect(f.storage.writes).toEqual([]);
@@ -1697,8 +1703,8 @@ describe("McpSession contract cutover and rollback", () => {
   });
 
   it("fences late requests after rollback and another promotion of the same pair", async () => {
-    const f = await fixture();
-    const first = "11111111-1111-4111-8111-111111111111";
+    const f = await fixture(false);
+    const first = "15151515-1515-4515-8515-151515151515";
     const second = "22222222-2222-4222-8222-222222222222";
     expect((await f.promote("invalid")).status).toBe(400);
     expect((await f.promote(first)).body.status).toBe("promoted");
@@ -1712,18 +1718,46 @@ describe("McpSession contract cutover and rollback", () => {
     expect((await f.rollback(first)).body.status).toBe("already-rolled-back");
     expect(f.storage.writes).toEqual([]);
     expect(await f.storage.list()).toEqual(previous);
-    expect((await f.promote(second)).body.status).toBe("promoted");
+    // This second request was issued before the first commit but has never
+    // reached storage. The pair now matches again, the preparation does not.
+    expect((await f.promote(second)).status).toBe(409);
+    expect(f.storage.writes).toEqual([]);
+    const health = await f.publicHealth();
+    const newEpoch = health.candidateEpoch;
+    expect(JSON.stringify(health).includes(first)).toBe(false);
+    expect(typeof newEpoch).toBe("string");
+    expect(newEpoch === f.epoch).toBe(false);
+    const third = "88888888-8888-4888-8888-888888888888";
+    expect((await f.promote(third, newEpoch)).body.status).toBe("promoted");
     f.storage.writes.length = 0;
     expect((await f.rollback(first)).status).toBe(409);
     expect((await f.promote(first)).status).toBe(409);
-    expect((await f.promote(second)).body.status).toBe("already-promoted");
+    expect((await f.promote(third, newEpoch)).body.status).toBe("already-promoted");
     expect(f.execution()).toBe(f.candidate);
     expect(f.storage.writes).toEqual([]);
-    expect((await f.rollback(second)).body.status).toBe("rolled-back");
+    expect((await f.rollback(third)).body.status).toBe("rolled-back");
+  });
+
+  it("fails closed before a new promotion without an exact epoch and on rollback of an unreceipted cutover", async () => {
+    const f = await fixture(false);
+    expect(typeof f.epoch).toBe("string");
+    expect((await f.promote()).status).toBe(409);
+    expect((await f.promote("77777777-7777-4777-8777-777777777777", other)).status).toBe(400);
+    expect((await f.promote("77777777-7777-4777-8777-777777777777", "88888888-8888-4888-8888-888888888888")).status).toBe(409);
+    const pending = await f.storage.list();
+    expect(JSON.parse(await f.session.prepareContractRollout({
+      expectedActiveContractRevision: old, expectedCandidateContractRevision: f.next,
+    })).status).toBe(200);
+    expect(await f.storage.list()).toEqual(pending);
+    expect(f.storage.writes).toEqual([]);
+    const prior = await fixture();
+    prior.storage.set(prior.key, { version: 1, activeContractRevision: f.next, previousContractRevision: old });
+    expect((await prior.rollback()).status).toBe(409);
+    expect(prior.storage.writes).toEqual([]);
   });
 
   it("refuses a missing request receipt and never falls back to a two-hash rollback", async () => {
-    const f = await fixture();
+    const f = await fixture(false);
     const id = "44444444-4444-4444-8444-444444444444";
     expect((await f.promote(id)).status).toBe(200);
     await f.storage.delete("edge:mcp-contract-cutover:v1:request:" + id);
