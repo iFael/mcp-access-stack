@@ -262,7 +262,8 @@ function Complete-McpEdgeContractPromotion {
         [Parameter(Mandatory = $true)][string]$ConnectorTokenFile,
         [Parameter(Mandatory = $true)][string]$ExpectedActiveContractRevision,
         [Parameter(Mandatory = $true)][string]$ExpectedCandidateContractRevision,
-        [ValidateRange(5, 120)][int]$TimeoutSeconds = 30
+        [ValidateRange(5, 120)][int]$TimeoutSeconds = 30,
+        [string]$ExpectedCandidateEpoch = ''
     )
 
     $connectorToken = (Get-Content -LiteralPath $ConnectorTokenFile -Raw).Trim()
@@ -274,7 +275,9 @@ function Complete-McpEdgeContractPromotion {
         expectedActiveContractRevision = $ExpectedActiveContractRevision
         expectedCandidateContractRevision = $ExpectedCandidateContractRevision
         operationId = $requestGuid.ToString('D')
-    } | ConvertTo-Json -Compress
+    }
+    if ($ExpectedCandidateEpoch) { $payload.expectedCandidateEpoch = $ExpectedCandidateEpoch }
+    $payload = $payload | ConvertTo-Json -Compress
     $requestError = $null
     try {
         $null = Invoke-RestMethod `
@@ -562,6 +565,7 @@ try {
     $previousConnectorInstanceId = [string](Get-McpOptionalPropertyValue -InputObject $previousRuntime -Name 'connectorInstanceId')
     $preparedActiveContractRevision = [string](Get-McpOptionalPropertyValue -InputObject $previousHealth -Name 'activeContractRevision')
     $preparedCandidateContractRevision = [string](Get-McpOptionalPropertyValue -InputObject $previousHealth -Name 'candidateContractRevision')
+    $preparedEpoch = [string](Get-McpOptionalPropertyValue -InputObject $previousHealth -Name 'candidateEpoch')
 }
 catch {
     $previousConnectorInstanceId = $null
@@ -660,7 +664,8 @@ try {
                 -EdgeBaseUrl ([string]$edge.edgeBaseUrl) `
                 -ConnectorTokenFile ([string]$edge.connectorTokenFile) `
                 -ExpectedActiveContractRevision $preparedActiveContractRevision `
-                -ExpectedCandidateContractRevision $preparedCandidateContractRevision
+                -ExpectedCandidateContractRevision $preparedCandidateContractRevision `
+                -ExpectedCandidateEpoch $preparedEpoch
             $contractPromotionCommitted = $true
 
             $promotedHandoverHealth = Wait-McpEdgeCutoverHealth `

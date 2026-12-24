@@ -9,6 +9,7 @@ export interface EdgeSessionHealth {
   contractCompatible: boolean;
   activeContractRevision?: string;
   candidateContractRevision?: string;
+  candidateEpoch?: string;
   candidateConnectorReady?: boolean;
   candidateRuntime?: ConnectorRuntimeIdentity;
   runtimeTelemetry?: EdgeRuntimeTelemetryV1;
@@ -53,6 +54,7 @@ export function createEdgeHealthStatus(
     expectedContractRevision: string;
     activeContractRevision: string;
     candidateContractRevision?: string;
+    candidateEpoch?: string;
     candidateConnectorReady?: boolean;
     candidateRuntime?: PublicEdgeCandidateRuntimeHealth;
     runtime?: PublicEdgeRuntimeHealth;
@@ -76,6 +78,7 @@ export function createEdgeHealthStatus(
         ? {}
         : {
             candidateContractRevision: session.candidateContractRevision,
+            ...(session.candidateEpoch === undefined ? {} : { candidateEpoch: session.candidateEpoch }),
             candidateConnectorReady: session.candidateConnectorReady === true,
             ...(session.candidateRuntime === undefined
               ? {}

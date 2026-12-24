@@ -96,10 +96,12 @@ function Confirm-ContractReceipt([string]$Url,[string]$Token,[string]$Body,[stri
   $reply=Invoke-RestMethod -Uri $Url -Method Post -Headers @{Authorization="Bearer $Token"} -ContentType 'application/json' -Body ($query|ConvertTo-Json -Compress) -TimeoutSec 5 -ErrorAction Stop
   if ($reply.operationId -cne $query.operationId -or $reply.status -cne $Expected) { throw 'Cutover receipt mismatch.' }
 }
-function Promote-Contract([string]$Base,[string]$TokenFile,[string]$Active,[string]$Candidate,[int]$Timeout=30) {
+function Promote-Contract([string]$Base,[string]$TokenFile,[string]$Active,[string]$Candidate,[int]$Timeout=30,[string]$ExpectedCandidateEpoch='') {
   $token=(Get-Content -LiteralPath $TokenFile -Raw).Trim()
   if ([string]::IsNullOrWhiteSpace($token)) { throw 'Contract promotion token is empty.' }
-  $body=@{operationId=$requestId;expectedActiveContractRevision=$Active;expectedCandidateContractRevision=$Candidate}|ConvertTo-Json -Compress
+  $payload=@{operationId=$requestId;expectedActiveContractRevision=$Active;expectedCandidateContractRevision=$Candidate}
+  if ($ExpectedCandidateEpoch) { $payload.expectedCandidateEpoch=$ExpectedCandidateEpoch }
+  $body=$payload|ConvertTo-Json -Compress
   $url=$Base.TrimEnd('/')+'/_internal/contract-rollout/promote'
   $requestError=$null
   try { Invoke-RestMethod -Uri $url -Method Post -Headers @{Authorization="Bearer $token"} -ContentType 'application/json' -Body $body -TimeoutSec 5 -ErrorAction Stop | Out-Null } catch { $requestError=$_.Exception.Message }
@@ -254,7 +256,7 @@ $rollback=$null
 $retainHandover=$false
 $retainRollback=$false
 $localCommitted=$false
-$contractPromoted=$false
+$contractPromotionAttempted=$false
 $promotionRequired=$false
 $activeRevision=$null
 $candidateRevision=$null
@@ -271,6 +273,7 @@ try {
   $previousId=[string](Optional (Optional $before 'runtime') 'connectorInstanceId')
   $activeRevision=[string](Optional $before 'activeContractRevision')
   $candidateRevision=[string](Optional $before 'candidateContractRevision')
+  $candidateEpoch=[string](Optional $before 'candidateEpoch')
   if ([string]::IsNullOrWhiteSpace($previousId)-or[string]::IsNullOrWhiteSpace($activeRevision)) { throw 'Current Edge health is missing active identity.' }
   $promotionRequired=-not[string]::IsNullOrWhiteSpace($candidateRevision)
 
@@ -288,8 +291,9 @@ try {
 
   if ($promotionRequired) {
     $failureStage='contract-promotion';$failureCode='CONTRACT_PROMOTION_FAILED'
-    $promotion=Promote-Contract $edgeBaseUrl $connectorTokenFile $activeRevision $candidateRevision
-    $contractPromoted=$true
+    # A lost acknowledgement may leave only the handover serving the new revision.
+    $contractPromotionAttempted=$true
+    $promotion=Promote-Contract $edgeBaseUrl $connectorTokenFile $activeRevision $candidateRevision -ExpectedCandidateEpoch $candidateEpoch
     $promoted=Wait-Selected $edgeBaseUrl $candidateRevision @($previousId)
     if ([string]$promoted.connectorInstanceId -ne $handoverId) { throw 'Contract promotion did not select handover connector.' }
   }
@@ -410,7 +414,7 @@ catch {
     } catch { $recoveryErrors.Add("local rollback: $($_.Exception.Message)") }
   }
 
-  if ($contractPromoted) {
+  if ($contractPromotionAttempted) {
     try {
       $rollback=Start-Connector $previousReleaseRoot (Join-Path $runRoot 'rollback-runtime') (Join-Path $runRoot 'rollback')
       $rb=Rollback-Contract $edgeBaseUrl $connectorTokenFile $candidateRevision $activeRevision 45
@@ -420,6 +424,7 @@ catch {
     } catch {
       $contractRollbackStatus='failed'
       $retainHandover=$true
+      if ($null -ne $rollback) { $retainRollback=$true }
       $recoveryErrors.Add("contract rollback: $($_.Exception.Message)")
     }
   }
@@ -454,15 +459,15 @@ catch {
   if ($recoveryErrors.Count-gt0) { $message+='. Recovery errors: '+($recoveryErrors-join'; ') }
   $recoveryVerified=$false
   if ($requestBound -and $recoveryErrors.Count -eq 0 -and -not$retainHandover -and -not$retainRollback -and
-      ($failureStage -ne 'contract-promotion' -or $contractPromoted) -and
-      (-not$contractPromoted -or $contractRollbackStatus -in @('rolled-back','reconciled'))) {
+      ($failureStage -ne 'contract-promotion' -or $contractPromotionAttempted) -and
+      (-not$contractPromotionAttempted -or $contractRollbackStatus -in @('rolled-back','reconciled'))) {
     try {
       $observedStateSha=(Get-FileHash -LiteralPath $statePath -Algorithm SHA256).Hash.ToLowerInvariant()
       $observedCurrent=(& /usr/bin/readlink -f -- (Join-Path $installationRoot 'current'))
       $recoveryVerified=$LASTEXITCODE -eq 0 -and $observedStateSha -ceq $requestStateSha -and $observedCurrent -ceq $previousReleaseRoot
     } catch { $recoveryVerified=$false }
   }
-  $result=[ordered]@{schemaVersion=1;requestId=$requestId;releaseId=$releaseId;status='failed';recoveryVerified=[bool]$recoveryVerified;startedAt=$startedAt;completedAt=[DateTimeOffset]::UtcNow.ToString('O');failureStage=$failureStage;failureCode=$failureCode;rollback=[ordered]@{attempted=[bool]$localCommitted;restoredReleaseId=if($localCommitted){$previousReleaseId}else{$null}};contractRollback=[ordered]@{attempted=[bool]$contractPromoted;status=$contractRollbackStatus;handoverRetained=[bool]$retainHandover;rollbackConnectorRetained=[bool]$retainRollback};error=$message}
+  $result=[ordered]@{schemaVersion=1;requestId=$requestId;releaseId=$releaseId;status='failed';recoveryVerified=[bool]$recoveryVerified;startedAt=$startedAt;completedAt=[DateTimeOffset]::UtcNow.ToString('O');failureStage=$failureStage;failureCode=$failureCode;rollback=[ordered]@{attempted=[bool]$localCommitted;restoredReleaseId=if($localCommitted){$previousReleaseId}else{$null}};contractRollback=[ordered]@{attempted=[bool]$contractPromotionAttempted;status=$contractRollbackStatus;handoverRetained=[bool]$retainHandover;rollbackConnectorRetained=[bool]$retainRollback};error=$message}
   Write-JsonAtomic $ResultPath $result
   [Console]::Error.WriteLine($message)
   exit 1
