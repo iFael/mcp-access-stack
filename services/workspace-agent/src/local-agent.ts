@@ -150,6 +150,7 @@ import {
   githubClosePullRequestInputSchema,
   githubClosePullRequestResultSchema,
   githubCreateRepositoryInputSchema,
+  commitBranchInputSchema, commitBranchResultSchema, type CommitBranchInput,
   validationBranchInputSchema, validationBranchResultSchema, type ValidationBranchInput,
   githubCreateRepositoryResultSchema,
   githubCommitChecksResultSchema,
@@ -309,6 +310,10 @@ import { GitHubActionsArtifactIngestor } from "./source-control/github-actions-a
 import { GitRepositoryService } from "./source-control/git-repository-service.js";
 
 import { pinValidationInstallation } from "./source-control/github-http-client.js";
+import { PathSecurity } from "./path-security.js";
+import { commitRepo } from "./source-control/commit-branch-plan.js";
+import type { CommitBranchHost } from "./source-control/commit-branch-authority.js";
+import { createCommitBranch } from "./source-control/github-commit-branch.js";
 import { previewValidationRef, createGitHubValidationBranchClient, type ValidationBranchAuthority } from "./source-control/github-validation-branch.js";
 
 interface AuditMetadata {
@@ -344,6 +349,7 @@ export interface LocalAgentOptions {
   gitOriginResolver?: GitOriginResolver;
   githubExecutor?: GitHubExecutor;
   /** Host-only enrollment. No ambient CLI credentials or default authority. */
+  commitBranch?: CommitBranchHost;
   validationBranch?: { ownerScope: string; authority: ValidationBranchAuthority; transport?: typeof fetch };
   /** Test seam for http_get; production uses the public-only HTTPS fetcher. */
   httpGetter?: (input: HttpGetInput, context: OperationContext) => Promise<HttpGetResult>;
@@ -381,6 +387,7 @@ export class LocalAgent {
   private readonly mcpUpdates: LocalAgentOptions["mcpUpdates"];
   private readonly injectedGitRepositoryExecutor: GitRepositoryExecutor | undefined;
   private readonly injectedGitOriginResolver: GitOriginResolver | undefined;
+  private readonly commitBranch: LocalAgentOptions["commitBranch"];
   private readonly validationBranch: LocalAgentOptions["validationBranch"];
   private readonly injectedGitHubExecutor: GitHubExecutor | undefined;
   private readonly httpGetter: (input: HttpGetInput, context: OperationContext) => Promise<HttpGetResult>;
@@ -405,6 +412,7 @@ export class LocalAgent {
     this.injectedGitRepositoryExecutor = options.gitRepositoryExecutor;
     this.injectedGitOriginResolver = options.gitOriginResolver;
     this.injectedGitHubExecutor = options.githubExecutor;
+    this.commitBranch = options.commitBranch;
     this.validationBranch = options.validationBranch;
     this.httpGetter = options.httpGetter ?? ((input, context) => httpGet(input, context));
     this.injectedWorkflowClient = options.workflowClient;
@@ -2251,6 +2259,47 @@ export class LocalAgent {
         return githubPullRequestResultSchema.parse(
           await (await this.getGitHubExecutor()).getPullRequest(parsed, activeContext),
         );
+      },
+    );
+  }
+
+  /** Remote Git Data only. Workspace policy remains authoritative without a Git checkout. */
+  async githubCreateCommitBranch(input: CommitBranchInput, context: OperationContext = {}) {
+    return this.runSourceControlValidatedAudited(
+      "githubCreateCommitBranch", commitBranchInputSchema, input, { ...context },
+      async (workspace, parsed, active, metadata) => {
+        const host = this.commitBranch;
+        if (!host || !workspace.enabled || workspace.id !== parsed.workspaceId ||
+            workspace.workspaceKind !== "repository" || active.ownerScope !== "user:" + host.ownerId) {
+          throw new AppError("CAPABILITY_UNSUPPORTED", "Commit branch host unavailable.");
+        }
+        for (const capability of ["github.repository.read", "git.branch.write", "git.commit.write", "git.remote.push"] as const) {
+          assertSourceControlCapability({ policy: workspace, capability, mutation: true,
+            repository: commitRepo, canonicalRepository: commitRepo });
+        }
+        assertTypedGitBranchMutationAllowed({ operation: "git_push_branch", branch: parsed.branch,
+          protectedBranches: workspace.sourceControl?.protectedBranches });
+        const paths = new PathSecurity(workspace);
+        let bytes = 0;
+        for (const file of parsed.files) {
+          const size = Buffer.byteLength(file.content);
+          bytes += size;
+          if (paths.authorizeWriteLogical(file.path) !== file.path || size > workspace.limits.maxFileBytes ||
+              bytes > workspace.limits.maxDiffBytes) throw new AppError("LIMIT_EXCEEDED", "Commit branch file refused.");
+        }
+        metadata.sourceControlCapability = "git.remote.push";
+        metadata.targetResource = "github:" + commitRepo + ":refs/heads/" + parsed.branch;
+        metadata.expectedSha = parsed.baseSha;
+        metadata.query = "github_create_commit_branch:" + parsed.operationId;
+        const result = commitBranchResultSchema.parse(
+          await createCommitBranch(host, this.typedConfirmationRegistry, parsed, active));
+        if (result.status === "confirmation_required") metadata.idempotencyOutcome = "confirmation_required";
+        else {
+          if (result.status === "created") metadata.idempotencyOutcome = "executed";
+          if (result.status === "observed" && parsed.reconcile) metadata.idempotencyOutcome = "completed_replay";
+          if (result.commitSha) metadata.resultSha = result.commitSha;
+        }
+        return result;
       },
     );
   }

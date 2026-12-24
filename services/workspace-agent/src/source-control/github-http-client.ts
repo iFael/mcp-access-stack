@@ -8,6 +8,8 @@ import {
 } from "@vs-code-gpt/shared";
 import type { GitHubCredential, GitHubCredentialProvider } from "./github-credential-provider.js";
 
+import { commitRepo, commitRepoId, gitId, requireCommit, type CommitPlan, type TreeChange } from "./commit-branch-plan.js";
+
 const GITHUB_API_BASE_URL = "https://api.github.com";
 const GITHUB_ACCEPT = "application/vnd.github+json";
 const GITHUB_API_VERSION = "2022-11-28";
@@ -1012,6 +1014,74 @@ export async function validationBranchRequests(
     main: () => read(root + "ref/heads/main"),
     create: () => call({ method: "POST", path: root + "refs", mutation: true,
       expectedStatus: 201, body: { ref: "refs/heads/" + branch, sha: commitSha } }),
+  };
+}
+
+// Fixed Git Data adapter. No generic path, raw ref operation or credential
+// selector is exposed to the tool. The owner host supplies a single issuance.
+export async function commitBranchRequests(provider: ValidationInstallation, repositoryId: number,
+  transport: typeof fetch, plan: CommitPlan, context: OperationContext,
+  grant: { expiresAtMs: number; beforeWrite(expectedSha: string | null): Promise<void> }) {
+  const { branch, baseSha, treeSha, workflows } = plan;
+  requireCommit(/^(?:fix|feat|docs|chore|refactor|test|validation)\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u.test(branch) &&
+    gitId.test(baseSha) && gitId.test(treeSha) && repositoryId === commitRepoId &&
+    workflows === plan.files.some(file => file.path.toLowerCase().startsWith(".github/workflows/")));
+  const pinned = await pinValidationInstallation(provider, context);
+  const credential = await pinned.getCredential(context);
+  const proof = credential.issuance;
+  requireCommit(credential.source === "github-app-installation" && credential.token?.trim() &&
+    proof.repositoryId === repositoryId && proof.permissions.contents === "write" &&
+    (!workflows || proof.permissions.workflows === "write") && Number.isSafeInteger(proof.expiresAt),
+    "INSTALLATION_WRITE_PROOF_REQUIRED");
+  const root = "/repos/" + commitRepo;
+  const call = (request: FixedRequest) => {
+    const deadline = request.mutation ? Math.min(proof.expiresAt, grant.expiresAtMs) : proof.expiresAt;
+    const remaining = Math.min(deadline, context.deadline ? Date.parse(context.deadline.deadlineAt) : Infinity) - Date.now();
+    requireCommit(remaining > 0 && !context.signal?.aborted, "INSTALLATION_EXPIRED");
+    const timeout = AbortSignal.timeout(Math.min(remaining, 10_000));
+    const signal = context.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
+    return performGitHubRequest<unknown>(pinned, transport, { ...request, validationBranch: true }, { signal });
+  };
+  function get(path: string, optional = false) {
+    return call({ method: "GET", path, mutation: false, expectedStatus: 200,
+      ...(optional ? { notFoundAsUndefined: true } : {}) });
+  }
+  async function post(resource: "trees" | "commits" | "refs", body: object, bound: string | null = null) {
+    // Recheck the existing issuance without selecting a new identity mid-operation.
+    const now = await provider.getCredential(context);
+    requireCommit(now.source === credential.source && now.token === credential.token &&
+      now.issuance.repositoryId === proof.repositoryId && now.issuance.expiresAt === proof.expiresAt &&
+      now.issuance.permissions.contents === proof.permissions.contents &&
+      now.issuance.permissions.workflows === proof.permissions.workflows, "COMMIT_IDENTITY_CHANGED");
+    await grant.beforeWrite(bound);
+    return call({ method: "POST", path: root + "/git/" + resource, body, mutation: true, expectedStatus: 201 });
+  }
+  return {
+    scope: () => get("/installation/repositories?per_page=2"),
+    lookup: () => get(root + "/git/ref/heads/" + branch, true),
+    main: () => get(root + "/git/ref/heads/main"),
+    rules: () => get(root + "/rules/branches/" + encodeURIComponent(branch) + "?per_page=100"),
+    // Read query only. Active rulesets alone cannot exclude wildcard classic protections.
+    classic: () => call({ method: "POST", path: "/graphql", mutation: false, expectedStatus: 200,
+      body: { query: 'query { repository(owner:"iFael", name:"mcp-access-stack") { databaseId nameWithOwner ' +
+        'branchProtectionRules(first:100) { totalCount nodes { pattern } pageInfo { hasNextPage } } } }' } }),
+    commit(sha: string) {
+      requireCommit(gitId.test(sha));
+      return get(root + "/git/commits/" + sha);
+    },
+    tree(sha: string) {
+      requireCommit(gitId.test(sha));
+      return get(root + "/git/trees/" + sha + "?recursive=1");
+    },
+    createTree(base: string, changes: TreeChange[]) {
+      requireCommit(gitId.test(base));
+      return post("trees", { base_tree: base, tree: changes });
+    },
+    createCommit: () => post("commits", { message: branch, tree: treeSha, parents: [baseSha] }),
+    createRef(sha: string) {
+      requireCommit(gitId.test(sha) && sha !== baseSha);
+      return post("refs", { ref: "refs/heads/" + branch, sha }, sha);
+    },
   };
 }
 

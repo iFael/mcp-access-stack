@@ -19,7 +19,7 @@ import { loadGatewayConfig } from "./config.js";
 import { ScopedBrowserWorkerPool } from "./browser/scoped-browser-worker-pool.js";
 import { LocalRepositoryManager, parseGitHubAccountOwners, withGlobalGitHubRepositoryCreatePolicy } from "./companion/local-repository-manager.js";
 import { ReloadableLocalAgent } from "./companion/reloadable-local-agent.js";
-import { loadValidationRefHost } from "@vs-code-gpt/local-agent";
+import { loadCommitBranchHost, loadValidationRefHost } from "@vs-code-gpt/local-agent";
 import {createLocalAgentMcpUpdatePort, loadOracleControlBindingFromEnvironment, McpUpdateRunner, ReadyReviewPolicyGrant, WorktreePolicyGrant, DependencyInstallPolicyGrant, type LocalAgent} from "@vs-code-gpt/local-agent";
 import { EdgeConnector, type RuntimeProgressUpdate } from "./edge/connector.js";
 import { WakeOutbox } from "./edge/wake-outbox.js";
@@ -75,6 +75,7 @@ async function main(): Promise<void> {
   let effectivePolicy = basePolicy;
   const githubAccountOwners = parseGitHubAccountOwners(process.env.MCP_V3_GITHUB_ACCOUNT_OWNERS);
   const oracleControl = await loadOracleControlBindingFromEnvironment(process.env);
+  const commitBranch = await loadCommitBranchHost(process.env, runtime.installationRoot);
   const validationBranch = await loadValidationRefHost(process.env, runtime.installationRoot);
   // What ends here and the agent may be waiting for reaches the user's companions through the Edge.
   const wakeOutbox = new WakeOutbox(path.join(runtime.runtimeRoot, "wake-outbox"), writeLog);
@@ -100,6 +101,7 @@ async function main(): Promise<void> {
     ...(mcpUpdates ? { mcpUpdates } : {}),
     mutationReceiptStateRoot: runtime.installationRoot,
     ...(oracleControl ? { oracleControl } : {}),
+    ...(commitBranch ? { commitBranch } : {}),
     ...(validationBranch ? { validationBranch } : {}),
     onBackgroundTaskFinished: (event) => sendWakeEvent({ kind: "task", taskId: event.taskId,
       workspaceId: event.workspaceId, state: event.state, ...(event.exitCode === undefined ? {} : { exitCode: event.exitCode }) }),
@@ -190,6 +192,7 @@ async function main(): Promise<void> {
   });
   const catalogMetadata = getMcpServerCatalogMetadata(identityServer);
   const gateway = createGatewayApplication(gatewayConfig, {
+    commitBranchPort: reloadable.commitBranchPort(),
     validationRefPort: reloadable.validationRefPort(),
     credentialQualificationRelay: credentialQualificationRelay(),
     workspaceExecutor,

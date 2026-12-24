@@ -22,7 +22,7 @@ import type { CredentialHandoff, LocalAgent } from "@vs-code-gpt/local-agent";
 import { credentialHandoffHandler, requireCredentialInputPrincipal } from "./http/credential-handoff.js";
 import { CREDENTIAL_SERVICE_MAX_WIRE } from "@mcp-access-stack/edge-protocol";
 import { COMPANION_RECEIPT_ORIGIN_SCOPE, COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL } from "@mcp-access-stack/edge-protocol/receipt-origin";
-import { INTERNAL_VALIDATION_REF_TOOL, VALIDATION_REF_SCOPE, RECEIPT_FENCE_PROBE_SCOPE, INTERNAL_RECEIPT_FENCE_PROBE_TOOL, RECEIPT_SNAPSHOT_PAGE_SCOPE, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL } from "@mcp-access-stack/edge-protocol/receipt-fence";
+import { INTERNAL_COMMIT_BRANCH_TOOL, COMMIT_BRANCH_SCOPE, INTERNAL_VALIDATION_REF_TOOL, VALIDATION_REF_SCOPE, RECEIPT_FENCE_PROBE_SCOPE, INTERNAL_RECEIPT_FENCE_PROBE_TOOL, RECEIPT_SNAPSHOT_PAGE_SCOPE, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL } from "@mcp-access-stack/edge-protocol/receipt-fence";
 import type { CentralMemoryStore } from "./memory/central-memory.js";
 import { BrowserWorkerClient } from "./browser/client.js";
 import { createLogger } from "./logger.js";
@@ -72,6 +72,7 @@ export interface GatewayApplicationDependencies {
   browserViewerControl?: (input: BrowserViewerControlInput, context: { ownerScope: string }) => Promise<void>;
   workspaceExecutor?: WorkspaceExecutor;
   sourceControlExecutor?: SourceControlExecutor;
+  commitBranchPort?: LocalAgent["githubCreateCommitBranch"] | undefined;
   validationRefPort?: LocalAgent["githubCreateValidationBranch"] | undefined;
   repositoryExecutor?: RepositoryExecutor;
   companionRepositoryBinder?: CompanionRepositoryBinder;
@@ -245,6 +246,18 @@ export function createGatewayApplication(
 
   app.post(config.mcpPath, async (request: AuthenticatedRequest, response, next) => {
     const authenticatedUserId = request.auth?.extra?.userId;
+    const commitScope = request.auth?.scopes.includes(COMMIT_BRANCH_SCOPE) === true;
+    const commitCall = request.body?.method === "tools/call" &&
+      request.body?.params?.name === INTERNAL_COMMIT_BRANCH_TOOL;
+    const commitPort = dependencies.commitBranchPort;
+    const trustedCommit = commitScope && commitCall && commitPort !== undefined &&
+      typeof authenticatedUserId === "string" && request.auth?.token === "edge-trusted" &&
+      request.auth.extra?.ownerScope === "owner" && request.auth.scopes.length === 1 &&
+      request.auth.extra.subject === "commit-branch:" + authenticatedUserId;
+    if ((commitScope || commitCall) && !trustedCommit) {
+      response.status(403).json({ error: "commit_branch_scope_forbidden" });
+      return;
+    }
     const validationScope = request.auth?.scopes.includes(VALIDATION_REF_SCOPE) === true;
     const validationCall = request.body?.method === "tools/call" &&
       request.body?.params?.name === INTERNAL_VALIDATION_REF_TOOL;
@@ -369,6 +382,7 @@ export function createGatewayApplication(
     const server = createMcpServer({
       workspaceExecutor,
       sourceControlExecutor,
+      ...(trustedCommit ? { commitBranchPort: commitPort } : {}),
       ...(trustedValidation ? { validationRefPort: validationPort } : {}),
       ...(dependencies.memoryStore === undefined ? {} : { memoryStore:dependencies.memoryStore }),
       ...(typeof authenticatedUserId === "string" ? { memoryUserId:authenticatedUserId } : {}),
