@@ -142,6 +142,97 @@ if command -v pwsh >/dev/null 2>&1; then
   pwsh -NoLogo -NoProfile -NonInteractive -File "$root/deploy/linux/Test-McpAccessStackCutoverHealth.ps1"
 fi
 
+# Exercise the lifetime selected by the real starter on an ephemeral hosted
+# runner only. No release, credential, network, persistent service or VM.
+if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == Linux ]]; then
+  (
+    set -euo pipefail
+    [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]
+    uid="$(id -u)"
+    [[ "$uid" != 0 && -f /sys/fs/cgroup/cgroup.controllers ]]
+    export XDG_RUNTIME_DIR="/run/user/$uid"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+    manager="user@$uid.service"
+    probe="mcp-test-cutover-$(cat /proc/sys/kernel/random/uuid)"
+    started=0
+    owned=()
+    cleanup_cutover_probe() {
+      for u in "${owned[@]}"; do systemctl --user stop "$u" 2>/dev/null || true; done
+      if (( started )); then sudo -n /usr/bin/systemctl stop "$manager"; fi
+    }
+    trap cleanup_cutover_probe EXIT
+    if ! systemctl is-active --quiet "$manager"; then
+      # Same disposable current-UID manager as the canonical Linux scope test.
+      sudo -n /usr/bin/systemctl start "$manager"
+      started=1
+    fi
+    for _ in {1..50}; do [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break; sleep 0.1; done
+    test -S "$XDG_RUNTIME_DIR/bus"
+    systemctl --user start dbus.socket dbus.service
+    systemctl --user show --property=Version --value
+    starter="$root/deploy/linux/Start-McpAccessStackCutover.sh"
+    grep -Fq -- '--property=ExitType=cgroup' "$starter"
+    grep -Fq -- '--property=RuntimeMaxSec=600' "$starter"
+    mkdir -p "$tmp/hold/deploy/linux"
+    printf '%s\n' 'exec /usr/bin/sleep 45' > "$tmp/hold/deploy/linux/Start-McpEdgeConnector.sh"
+    cat > "$tmp/hold/probe.ps1" <<'PS'
+param($Source,$Mode)
+$ErrorActionPreference='Stop'
+$tokens=$errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile($Source,[ref]$tokens,[ref]$errors)
+if ($errors.Count -ne 0) { throw 'Broker parse failed.' }
+foreach ($name in @('Start-Connector','Stop-Connector')) {
+  $fn=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
+  . ([scriptblock]::Create($fn.Extent.Text))
+}
+$installationRoot=$projectRoot=$PSScriptRoot
+$edgeBaseUrl=$allowedOrigins='https://fixture.invalid'
+$connectorTokenFile=$policyPath='unused'
+$maxConcurrentRequests=1
+$children=foreach ($role in @('handover','rollback')) {
+  Start-Connector $PSScriptRoot "$PSScriptRoot/$role" "$PSScriptRoot/$Mode-$role"
+}
+if ($children.Count -ne 2 -or $children[0].HasExited -or $children[1].HasExited) { throw 'Probe startup failed.' }
+[IO.File]::WriteAllLines("$PSScriptRoot/$Mode.pids",[string[]]$children.Id)
+if ($Mode -eq 'retain') { exit 1 }
+foreach ($child in $children) { Stop-Connector $child }
+if (!$children[0].HasExited -or !$children[1].HasExited) { throw 'Probe cleanup failed.' }
+[IO.File]::WriteAllText("$PSScriptRoot/clean.ok",'ok')
+PS
+    for mode in retain clean; do
+      name="$probe-$mode.service"
+      systemd-run --user --quiet --collect --unit "$name" --property=Type=exec \
+        --property=ExitType=cgroup --property=RuntimeMaxSec=30 \
+        flock --close --timeout 3 "$tmp/hold/lock" "$(command -v pwsh)" -NoProfile -NonInteractive -File \
+          "$tmp/hold/probe.ps1" "$root/deploy/linux/Invoke-McpAccessStackCutoverBroker.ps1" "$mode"
+      owned+=("$name")
+      for _ in {1..120}; do
+        if [[ -s "$tmp/hold/$mode.pids" ]] && [[ "$(systemctl --user show "$name" -p MainPID --value 2>/dev/null || true)" == 0 ]]; then break; fi
+        sleep 0.1
+      done
+      mapfile -t children < "$tmp/hold/$mode.pids"
+      [[ ${#children[@]} == 2 ]]
+      if [[ "$mode" == retain ]]; then
+        [[ "$(systemctl --user show "$name" -p MainPID --value)" == 0 ]]
+        [[ "$(systemctl --user show "$name" -p ExecMainStatus --value)" == 1 ]]
+        for pid in "${children[@]}"; do
+          [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+          grep -Fq "/$name" "/proc/$pid/cgroup"
+        done
+        systemctl --user stop "$name"
+      else
+        test -s "$tmp/hold/clean.ok"
+      fi
+      for pid in "${children[@]}"; do
+        for _ in {1..20}; do [[ ! -e "/proc/$pid" ]] && break; sleep 0.1; done
+        [[ ! -e "/proc/$pid" ]]
+      done
+      owned=()
+      printf 'CUTOVER_LIFETIME_%s_PASS children=2 residue=0\n' "$mode"
+    done
+  )
+fi
+
 node --test "$root/deploy/linux/archive-release-candidate.test.mjs" "$root/deploy/common/prune-mcp-v3-local.test.mjs"
 
 printf 'LINUX_EDGE_CONNECTOR_RUNTIME_TEST=PASS\n'

@@ -78,6 +78,11 @@ for command in jq sha256sum readlink systemd-run pwsh; do
   command -v "$command" >/dev/null 2>&1 || fail "Required command is unavailable: $command"
 done
 
+[[ -f /sys/fs/cgroup/cgroup.controllers ]] || fail 'Cutover requires unified cgroups.'
+manager_version="$(systemctl --user show --property=Version --value)"
+[[ "$manager_version" =~ ^([0-9]+) ]] && (( BASH_REMATCH[1] >= 250 )) ||
+  fail 'Cutover requires a user manager supporting ExitType=cgroup.'
+
 installation_root="$(readlink -f -- "$installation_root")"
 project_root="$(readlink -f -- "$project_root")"
 edge_runtime_root="$(readlink -f -- "$edge_runtime_root")"
@@ -160,6 +165,7 @@ jq -n \
   }' > "$request_path"
 chmod 600 "$request_path"
 
+# Retained children share this one bounded unit, even if the broker exits first.
 unit_suffix="${request_id//-/}"
 transient_unit="mcp-access-stack-cutover-$unit_suffix"
 systemd-run --user \
@@ -167,6 +173,7 @@ systemd-run --user \
   --collect \
   --unit "$transient_unit" \
   --property=Type=exec \
+  --property=ExitType=cgroup \
   --property=RuntimeMaxSec=600 \
   flock --close --timeout 30 "$lifecycle_lock" pwsh -NoLogo -NoProfile -NonInteractive -File "$broker" -RequestPath "$request_path" -ResultPath "$result_path"
 

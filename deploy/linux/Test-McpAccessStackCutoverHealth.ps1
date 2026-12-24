@@ -126,4 +126,22 @@ try {
   . ([scriptblock]::Create($recoveryGate.Extent.Text))
 }
 if ($script:rollbacks -ne 1 -or !$retainHandover -or !$retainRollback) { throw 'Unconfirmed cutover discarded a connector.' }
+# Rechecking the persistent service cannot clear an unresolved rollback hold.
+$persistentGate=$ast.Find({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and
+  $node.Clauses[0].Item1.Extent.Text -eq '$localCommitted' -and $node.Extent.Text.Contains('Restart-PersistentService')},$true)
+if (!$persistentGate) { throw 'Missing recovery after local commit.' }
+function Restart-PersistentService { $script:restartChecks++ }
+function Stop-Connector { $script:stops++ }
+function Wait-Selected { $script:healthChecks++ }
+$localCommitted=$persistentServiceWasActive=$true
+$edgeTaskName=$previousId=$handoverId=$handover='fixture'
+$rollbackId=$null
+$script:stops=$script:restartChecks=$script:healthChecks=0
+. ([scriptblock]::Create($persistentGate.Extent.Text))
+if ($script:stops -ne 0 -or $script:restartChecks -ne 1 -or $script:healthChecks -ne 1 -or !$rollback -or !$handover) {
+  throw 'Persistent recovery discarded a retained connector.'
+}
+$retainRollback=$retainHandover=$false
+. ([scriptblock]::Create($persistentGate.Extent.Text))
+if ($script:stops -ne 2 -or $null -ne $rollback -or $null -ne $handover) { throw 'Confirmed recovery did not clean up both connectors.' }
 Write-Output 'MCP V3 cutover health gate contracts passed.'

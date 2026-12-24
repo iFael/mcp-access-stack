@@ -4,6 +4,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+$brokerClock=[Diagnostics.Stopwatch]::StartNew()
 
 function Optional($o,[string]$n) {
   if ($null -eq $o) { return $null }
@@ -436,7 +437,7 @@ catch {
         $excluded=@($previousId,$handoverId)
         if (-not[string]::IsNullOrWhiteSpace($rollbackId)) { $excluded+=$rollbackId }
         $null=Wait-Selected $edgeBaseUrl $activeRevision $excluded 45
-        if ($null-ne$rollback) { Stop-Connector $rollback;$rollback=$null }
+        if (-not$retainRollback -and $null-ne$rollback) { Stop-Connector $rollback;$rollback=$null }
         if (-not$retainHandover) { Stop-Connector $handover;$handover=$null }
       } else {
         Stop-PersistentService $edgeTaskName
@@ -455,6 +456,17 @@ catch {
   if (-not$retainHandover) { Stop-Connector $handover }
   if (-not$retainRollback) { Stop-Connector $rollback }
 
+  # Record observed liveness at the receipt boundary. A retention request
+  # does not imply that either transient process is still running.
+  if ($retainHandover -and ($null -eq $handover -or $handover.HasExited)) {
+    $retainHandover=$false
+    $recoveryErrors.Add('Handover exited before retention.')
+  }
+  if ($retainRollback -and ($null -eq $rollback -or $rollback.HasExited)) {
+    $retainRollback=$false
+    $recoveryErrors.Add('Rollback connector exited before retention.')
+  }
+
   $message=$failure.Exception.Message
   if ($recoveryErrors.Count-gt0) { $message+='. Recovery errors: '+($recoveryErrors-join'; ') }
   $recoveryVerified=$false
@@ -470,5 +482,14 @@ catch {
   $result=[ordered]@{schemaVersion=1;requestId=$requestId;releaseId=$releaseId;status='failed';recoveryVerified=[bool]$recoveryVerified;startedAt=$startedAt;completedAt=[DateTimeOffset]::UtcNow.ToString('O');failureStage=$failureStage;failureCode=$failureCode;rollback=[ordered]@{attempted=[bool]$localCommitted;restoredReleaseId=if($localCommitted){$previousReleaseId}else{$null}};contractRollback=[ordered]@{attempted=[bool]$contractPromotionAttempted;status=$contractRollbackStatus;handoverRetained=[bool]$retainHandover;rollbackConnectorRetained=[bool]$retainRollback};error=$message}
   Write-JsonAtomic $ResultPath $result
   [Console]::Error.WriteLine($message)
+  # Keep the existing lifecycle flock and log pipes while recovery is unresolved.
+  # The original unit's 600-second limit remains the outer bound, including
+  # time spent before this script started. No additional service is created.
+  foreach ($child in @($handover,$rollback)) {
+    if (($retainHandover -and $child -eq $handover) -or ($retainRollback -and $child -eq $rollback)) {
+      $remaining=[int][Math]::Max(0L,600000L-$brokerClock.ElapsedMilliseconds)
+      if ($remaining -gt 0) { $null=$child.WaitForExit($remaining) }
+    }
+  }
   exit 1
 }
