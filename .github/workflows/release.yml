@@ -75,7 +75,7 @@ jobs:
     environment: public-release
     steps:
       - name: Validate pinned typed release after protected environment approval
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.operation_id != '' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.release_mode == 'build_publish' || inputs.operation_id != '') }}
         shell: bash
         env:
           OPERATION_ID: ${{ inputs.operation_id }}
@@ -91,8 +91,10 @@ jobs:
           [[ "$GITHUB_REF" == "refs/heads/main" ]]
           [[ "$GITHUB_SHA" == "$EXPECTED_MAIN_SHA" ]]
           [[ "$GITHUB_RUN_ATTEMPT" == "1" ]]
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.type + ":" + .object.sha')" == "commit:$EXPECTED_MAIN_SHA" ]]
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          [[ "$main_sha" == "$EXPECTED_MAIN_SHA" ]]
+          tag_object="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.type + ":" + .object.sha')"
+          [[ "$tag_object" == "commit:$EXPECTED_MAIN_SHA" ]]
       - name: Require Cloudflare deployment token only for Edge release
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.release_mode != 'build_publish' }}
         shell: bash
@@ -101,7 +103,8 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$CLOUDFLARE_API_TOKEN"
-      - name: Require release secrets before publishing anything
+      - name: Require legacy Edge credentials only for Edge release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.release_mode != 'build_publish' }}
         shell: bash
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
@@ -138,6 +141,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           TAG_INPUT: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          RELEASE_MODE: ${{ inputs.release_mode }}
+          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
@@ -148,7 +153,11 @@ jobs:
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]
           version="${tag#v}"
           commit="$(git rev-parse HEAD)"
-          test "$(git rev-parse "$tag^{commit}")" = "$commit"
+          tag_commit="$(git rev-parse "$tag^{commit}")"
+          test "$tag_commit" = "$commit"
+          if [[ "$EVENT_NAME" == workflow_dispatch && "$RELEASE_MODE" == build_publish ]]; then
+            [[ "$commit" == "$EXPECTED_MAIN_SHA" && "$GITHUB_SHA" == "$EXPECTED_MAIN_SHA" ]]
+          fi
           edge_base_url="$(sed -nE 's/.*"MCP_PUBLIC_BASE_URL"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' services/mcp-edge-gateway/wrangler.jsonc | head -n 1)"
           [[ "$edge_base_url" =~ ^https://[^/?#]+/$ ]]
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -757,6 +766,21 @@ jobs:
           subject-checksums: ${{ runner.temp }}/mcp-release-provenance.sha256
           create-storage-record: false
 
+      - name: Recheck typed release tag before publication
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_mode == 'build_publish' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          SOURCE_COMMIT: ${{ needs.metadata.outputs.commit }}
+          RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_MAIN_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_RUN_ATTEMPT" == "1" ]]
+          [[ "$GITHUB_SHA" == "$EXPECTED_MAIN_SHA" && "$SOURCE_COMMIT" == "$EXPECTED_MAIN_SHA" ]]
+          tag_object="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.type + ":" + .object.sha')"
+          [[ "$tag_object" == "commit:$EXPECTED_MAIN_SHA" ]]
       - name: Publish immutable GitHub Release
         shell: bash
         env:
