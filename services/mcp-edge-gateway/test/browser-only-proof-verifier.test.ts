@@ -1813,6 +1813,171 @@ describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
 });
 
 describe("native VM2 durable owner enrollment",()=>{
+  it("reserves the real first-admission recovery grant through the provider before one relay dispatch",async()=>{
+    jest.useFakeTimers({now:observedAt});
+    try {
+      const f=await authenticatedRequestFixture();
+      const {readBrowserOnlyNativeEnrollmentPolicy}=await import("../src/control-plane/runtime.js");
+      const {nativeProviderConsentFacts,NATIVE_BROWSER_PROVIDER_CONSENT_KEY}=await import("../src/control-plane/native-browser-provider-authority.js");
+      const {readVm2FailedProofCursor}=await import("../src/control-plane/browser-only-pending-enrollment.js");
+      const {createNativeBrowserProviderComposition}=await import("../src/control-plane/native-browser-provider-composition.js");
+      const {BrowserOnlyConnectorLane}=await import("../src/control-plane/browser-only-connector.js");
+      const {BrowserOnlyLaunchRelay}=await import("../src/control-plane/browser-only-launch-relay.js");
+      const {reserveVm2NativeLaunch,recordVm2NativeLaunchReceipt,readVm2FailedLaunchSnapshot,
+        reconcileVm2FailedBeforePeer,recordVm2RecoveryPlacement,readCurrentVm2RecoveryReservation}=await import("../src/control-plane/browser-only-launch-intent.js");
+      const {readVm2LaunchBootBinding,vm2FailedBeforePeerTerminalSha256}=await import("@vs-code-gpt/shared/browser-only-launch-contract");
+      const {readVm2RecoveryPlacementApproval,readVerifiedRecoveryPlacementContext,matchesVm2RecoveryPlacementWitness}=await import("../src/control-plane/native-recovery-placement.js");
+      const {firstAdmissionRecoveryFacts,readReservedFirstAdmissionRecoveryGrant}=await import("../src/control-plane/browser-only-first-admission-recovery-consent.js");
+      const {recoverySignerUrl}=await import("../src/control-plane/vm2-launch-authority-protocol.js");
+      const pending=await f.storage.get<PendingBrowserOnlyEnrollment>(pendingBrowserOnlyEnrollmentKey(f.initial.registrationId));
+      if(!pending)throw Error("missing fixture enrollment");
+      const clientId="mcp-10000000-2000-4000-8000-100000000008",redirectUri="https://chatgpt.com/connector/oauth/native-fixture";
+      await f.storage.put("owner:client:"+clientId,{client_id:clientId,redirect_uris:[redirectUri],token_endpoint_auth_method:"none",grant_types:["authorization_code"]});
+      const nativePolicy={version:2,scope:"personal-public-https-v1",revision:1,clientId,redirectUri,profileId:"native-profile",
+        sourceCommit:"a".repeat(40),archiveSha256:"b".repeat(64),catalogContractRevision:"c".repeat(64)};
+      const binding=readVm2LaunchBootBinding({slotId:"auxiliary",slotRevision:pending.binding.slotRevision,
+        ownerUserId:pending.binding.ownerUserId,registrationId:pending.binding.registrationId,runtimeId:pending.binding.runtimeId,
+        keyFingerprint:pending.pin.keyFingerprint,mcpClientId:clientId,profileId:nativePolicy.profileId,sourceCommit:nativePolicy.sourceCommit,
+        archiveSha256:nativePolicy.archiveSha256,launcherSha256:"d".repeat(64),unitSha256:"e".repeat(64),browserProfile:nativePolicy.scope});
+      if(!binding)throw Error("invalid fixture boot binding");
+      const boot={version:2 as const,enabled:true as const,policyRevision:1,binding,notBeforeMs:observedAt};
+      const signerFetch=jest.fn(async (url:string,_init:RequestInit)=>{
+        expect(url).toBe(recoverySignerUrl);
+        return Response.json({signature:"a".repeat(128)});
+      });
+      const env={...f.config,MCP_EDGE_ENABLED:"true",MCP_VM2_NATIVE_RECOVERY_ENABLED:"true",MCP_VM2_LAUNCH_RELAY_ENABLED:"true",
+        MCP_VM2_LAUNCH_SIGNER_TOKEN:"A".repeat(43),MCP_VM2_LAUNCH_SIGNER:{fetch:signerFetch},
+        MCP_VM2_HOST_LAUNCH_POLICY:JSON.stringify(boot),MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:JSON.stringify(nativePolicy),
+        MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY:"",
+        MCP_BROWSER_ONLY_PROTECTED_INGRESS:JSON.stringify({...pending.binding,version:1,enabled:true,
+          enrollmentOperationId:pending.operationId,keyVersion:1,keyFingerprint:pending.pin.keyFingerprint,
+          ingressSha256:"f".repeat(64),expiresAt:pending.grant.expiresAt})};
+      const initialPolicy=readBrowserOnlyNativeEnrollmentPolicy(env);
+      if(!initialPolicy)throw Error("missing fixture policy");
+      const consent=await nativeProviderConsentFacts(f.storage,initialPolicy,pending);
+      if(!consent)throw Error("missing fixture consent");
+      await f.storage.put(NATIVE_BROWSER_PROVIDER_CONSENT_KEY,{version:1,state:"approved",operationId:crypto.randomUUID(),
+        revision:1,facts:consent,decidedAtMs:observedAt,observedAtMs:observedAt});
+      await f.storage.delete(f.challengeKey);
+      const issued=await issueBrowserOnlyChallengeFromRequest(f.storage,initialPolicy,await f.proofFor(),()=>true);
+      expect(issued).toMatchObject({kind:"issued",challenge:{connectionGeneration:1}});
+      if(issued.kind!=="issued")throw Error("missing fixture proof cursor");
+      const old={version:2 as const,operationId:crypto.randomUUID(),kind:"start" as const,policyRevision:1,binding,
+        priorGeneration:0,priorChallengeExpiresAtMs:0,issuedAtMs:observedAt,expiresAtMs:observedAt+30_000};
+      const genesisPorts={readAuthority:async()=>boot,verifyPriorOff:async()=>true,verifyReceipt:async()=>true};
+      const genesis=await reserveVm2NativeLaunch(f.storage,old,genesisPorts);
+      if(genesis.kind!=="reserved")throw Error("missing fixture genesis");
+      expect((await recordVm2NativeLaunchReceipt(f.storage,{version:1,kind:"host-claimed",operationId:old.operationId,
+        intentSha256:genesis.intentSha256,observedAtMs:Date.now()},genesisPorts)).kind).toBe("recorded");
+      jest.setSystemTime(Math.max(Date.parse(pending.grant.expiresAt),issued.challenge.expiresAtMs,old.expiresAtMs)+1_000);
+      const failed=await readVm2FailedLaunchSnapshot(f.storage);
+      const proof=await readVm2FailedProofCursor(f.storage,initialPolicy,1);
+      if(!failed||!proof)throw Error("missing historical failure or proof cursor");
+      const relay=new BrowserOnlyLaunchRelay(f.storage as never,env);
+      const composition=createNativeBrowserProviderComposition(f.storage,env,relay,()=>nativePolicy.catalogContractRevision,()=>true);
+      const {port}=composition;
+      const principal={ownerScope:"owner" as const,userId:binding.ownerUserId,subject:"user:"+binding.ownerUserId,scopes:["workspaces:read"]};
+      let revokeAtReservation=false,revoked=false;
+      const verify=async (_tx:unknown,expected:{ownerUserId:string;clientId:string})=>{
+        expect(expected).toMatchObject({ownerUserId:principal.userId,clientId});
+        return revoked?null:{ownerUserId:principal.userId,clientId,subject:principal.subject,expiresAtMs:Date.now()+120_000};
+      };
+      const stages:string[]=[];
+      const report=(stage:string,reservation?:string)=>{
+        stages.push(stage);
+        if(revokeAtReservation&&stage==="reservation-storage"&&reservation==="indeterminate")revoked=true;
+      };
+      // Absence of the first terminal still permits its protected observation.
+      expect(failed.terminal).toBeUndefined();
+      expect(await port.canStart(binding.runtimeId,principal,verify,report)).toBe(true);
+      const failure={version:1,kind:"host-failed-quiescent",operationId:old.operationId,intentSha256:genesis.intentSha256,
+        policyRevision:1,binding,connectionGeneration:1,intentExpiresAtMs:old.expiresAtMs,observedAtMs:Date.now(),
+        reason:"startup-exit-before-peer"};
+      const terminal=await reconcileVm2FailedBeforePeer(f.storage,failed,failure,{verifyQuiescent:async()=>proof.sha256});
+      if(!terminal)throw Error("missing fixture terminal");
+      const artifact={repositoryId:"1379020190",sourceCommit:binding.sourceCommit,archiveLength:512,archiveSha256:binding.archiveSha256,
+        manifestSha256:"1".repeat(64),bundleSha256:"2".repeat(64),runId:"1",runAttempt:1,artifactId:"2"};
+      const approval=readVm2RecoveryPlacementApproval({version:1,kind:"approved-recovery-placement",operationId:terminal.operationId,
+        intentSha256:terminal.intentSha256,hostQuiescentSha256:terminal.hostQuiescentSha256,
+        terminalSha256:await vm2FailedBeforePeerTerminalSha256(terminal),binding,issuerSpkiSha256:"3".repeat(64),
+        artifact,approvedMigrationSha256:"4".repeat(64)});
+      if(!approval)throw Error("invalid fixture placement");
+      env.MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY=JSON.stringify(approval);
+      const policy=readBrowserOnlyNativeEnrollmentPolicy(env);
+      if(!policy)throw Error("missing placed policy");
+      expect(await recordVm2RecoveryPlacement(f.storage,{version:1,kind:"recovery-placement-off",operationId:approval.operationId,
+        intentSha256:approval.intentSha256,hostQuiescentSha256:approval.hostQuiescentSha256,terminalSha256:approval.terminalSha256,
+        binding,issuerSpkiSha256:approval.issuerSpkiSha256,artifactAttestationSha256:artifact.bundleSha256,
+        approvedMigrationSha256:approval.approvedMigrationSha256,observedAtMs:Date.now()},
+      async(_tx,witness)=>matchesVm2RecoveryPlacementWitness(witness,approval))).toBe(true);
+      const context=await readVerifiedRecoveryPlacementContext(f.storage,policy,terminal,binding);
+      const grantFacts=context&&await firstAdmissionRecoveryFacts(f.storage,policy,pending,context);
+      if(!context||!grantFacts)throw Error("missing recovery grant facts");
+      const grantKey="account:vm2-first-admission-recovery-grant:v1:"+binding.registrationId+":"+old.operationId;
+      const grant={version:1,kind:"first-admission-recovery",grantId:crypto.randomUUID(),facts:grantFacts,
+        issuedAtMs:Date.now(),observedAtMs:Date.now(),expiresAtMs:Date.now()+120_000,state:"approved",
+        reservedOperationId:null,reservedIntentSha256:null,reservedExpiresAtMs:null};
+      const submit=jest.spyOn(relay,"submitLaunch").mockImplementation(async ({intent})=>{
+        const snapshot=await f.storage.transaction(async tx=>{
+          const reservation=await readCurrentVm2RecoveryReservation(tx);
+          if(!reservation)return null;
+          const currentGrant=await readReservedFirstAdmissionRecoveryGrant(tx,policy,pending,context,intent.operationId,reservation.intentSha256);
+          return {reservation,currentGrant};
+        });
+        expect(snapshot?.reservation.intent.priorGeneration).toBe(1);
+        expect(snapshot?.currentGrant?.reservedOperationId).toBe(intent.operationId);
+        expect(snapshot?.reservation.phase).toBe("reserved");
+        return null; // The request remains unconfirmed. Never replay dispatch.
+      });
+      expect(await port.canStart(binding.runtimeId,principal,verify,report)).toBe(false);
+      expect(stages.at(-1)).toBe("recovery-grant");
+      await f.storage.put(grantKey,{...grant,facts:{...grantFacts,placementSha256:"0".repeat(64)}});
+      expect(await port.canStart(binding.runtimeId,principal,verify,report)).toBe(false);
+      const start=()=>port.start(crypto.randomUUID(),binding.runtimeId,new AbortController().signal,principal,verify,
+        async()=>false,async()=>{},report);
+      expect(await start()).toBe(false);
+      expect(signerFetch).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+      await f.storage.put(grantKey,grant);
+      expect(await port.canStart(binding.runtimeId,principal,verify,report)).toBe(true);
+      revokeAtReservation=true;
+      expect(await start()).toBe(false);
+      expect(stages.at(-1)).toBe("oauth");
+      expect(await f.storage.get(grantKey)).toEqual(grant);
+      expect(submit).not.toHaveBeenCalled();
+      revokeAtReservation=false;
+      revoked=false;
+
+      const lane=new BrowserOnlyConnectorLane(f.storage,env,{nativeProvider:port,readProof:()=>null,
+        openPair:()=>{throw Error("unexpected fixture socket");}});
+      expect(await lane.describeNativeBrowserProvider(binding.runtimeId,true,principal,verify,report)).toMatchObject({canStart:true});
+      const originalTransaction=f.storage.transaction.bind(f.storage);
+      let releaseObservation!:()=>void;
+      const pauseObservation=new Promise<void>(resolve=>{releaseObservation=resolve;});
+      const transaction=jest.spyOn(f.storage,"transaction").mockImplementationOnce(async work=>{
+        await pauseObservation;
+        return originalTransaction(work);
+      });
+      const observation=composition.wakeFailedRecoveryObservation();
+      try{
+        expect(await lane.authorizeNativeBrowserProvider(binding.runtimeId,true,new AbortController().signal,principal,verify,report)).toBeNull();
+        expect(stages.at(-1)).toBe("recovery-observation-active");
+        expect(submit).not.toHaveBeenCalled();
+      }finally{
+        releaseObservation();
+        await observation;
+        transaction.mockRestore();
+      }
+      expect(await start()).toBe(false);
+      expect(stages.at(-1)).toBe("relay");
+      expect(signerFetch).toHaveBeenCalledTimes(1);
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(await f.storage.get(grantKey)).toMatchObject({state:"reserved",grantId:grant.grantId});
+      expect(await start()).toBe(false);
+      expect(submit).toHaveBeenCalledTimes(1);
+    } finally { jest.useRealTimers(); }
+  });
+
   it("requires observed consent and exact independent boot witness, then reissues only fresh proof after E",async()=>{
     jest.useFakeTimers({now:observedAt});
     try{

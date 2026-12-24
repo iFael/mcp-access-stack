@@ -9,6 +9,7 @@ import {
   type Vm2HostFailedQuiescent, type Vm2FailedBeforePeerTerminal, type Vm2NativeLaunchIntent,
 } from "@vs-code-gpt/shared/browser-only-launch-contract";
 import type { AccountStorage } from "./account-store.js";
+import type { NativeOpenReport, NativeOpenStage } from "./browser-native-provider.js";
 
 // This module has no dispatch, signing, provisioning or routing authority.
 const CURRENT = "browser-only:launch:v1:auxiliary";
@@ -586,31 +587,42 @@ export async function reconcileVm2FailedBeforePeer(storage:Vm2LaunchStorage, exp
   }catch{return null;}
 }
 export type Vm2RecoveryReservePorts=Clock & {
-  readAuthority:ReadAuthority<Vm2RecoveryLaunchIntent>;
+  readAuthority(tx:Vm2LaunchTransaction,intent:Vm2RecoveryLaunchIntent,report?:NativeOpenReport):Promise<unknown>;
   verifyAndReserveGrant(tx:Vm2LaunchTransaction,intent:Vm2RecoveryLaunchIntent,terminal:Vm2FailedBeforePeerTerminal):Promise<boolean>;
+  report?: NativeOpenReport;
 };
 /** Recovery grant reservation and launch reservation commit atomically. A failed
  * or uncertain dispatch never restores the terminal's spent generation. */
 export async function reserveVm2RecoveryLaunch(storage:Vm2LaunchStorage,raw:unknown,ports:Vm2RecoveryReservePorts):
   Promise<Vm2LaunchReserveResult<Vm2RecoveryLaunchIntent>> {
   let attempted=false;
+  let stage: NativeOpenStage = "reservation-intent";
   try{
     const intent=readVm2RecoveryLaunchIntent(raw),now=ports.now??Date.now;
-    if(!intent||!within(now(),intent.issuedAtMs,intent.expiresAtMs))return denied();
+    if(!intent){ports.report?.(stage,"not-reserved");return denied();}
+    if(!within(now(),intent.issuedAtMs,intent.expiresAtMs)){
+      ports.report?.("launch-deadline","not-reserved");return denied();
+    }
     const digest=await vm2RecoveryLaunchIntentSha256(intent);
-    if(!digest)return denied();
+    if(!digest){ports.report?.(stage,"not-reserved");return denied();}
+    ports.report?.("reservation-storage","indeterminate");
     const result=await storage.transaction(async tx=>{
+      stage="reservation-predecessor";
       if(await tx.get(keyFor(intent.operationId))!==undefined)return false;
       const p=await readVm2FailedLaunchSnapshot(tx,now()),t=p?.terminal;
       if(!p||!t||intent.priorGeneration!==t.connectionGeneration||intent.predecessor.operationId!==t.operationId||
           intent.predecessor.intentSha256!==t.intentSha256||intent.predecessor.hostQuiescentSha256!==t.hostQuiescentSha256||
           intent.predecessor.terminalSha256!==await vm2FailedBeforePeerTerminalSha256(t)||intent.issuedAtMs<t.observedAtMs)
         return false;
-      const authority=readVm2LaunchBootAuthority(await ports.readAuthority(tx,intent));
+      stage="reservation-authority";
+      const authority=readVm2LaunchBootAuthority(await ports.readAuthority(tx,intent,next=>{stage=next;}));
       const reservedAtMs=now();
+      if(!within(reservedAtMs,intent.issuedAtMs,intent.expiresAtMs))stage="launch-deadline";
       if(!canAdmit(authority,intent,reservedAtMs))return false;
+      stage="reservation-proof";
       attempted=true;
       if(!await ports.verifyAndReserveGrant(tx,intent,t))throw Error("recovery grant not reserved");
+      stage="reservation-storage";
       const cursor:Cursor={version:1,operationId:intent.operationId,intentSha256:digest};
       const priorCursor:Cursor={version:1,operationId:t.operationId,intentSha256:t.intentSha256};
       const row:Row={version:1,intent,intentSha256:digest,reservedAtMs,priorCursor,priorPeer:null,
@@ -619,8 +631,17 @@ export async function reserveVm2RecoveryLaunch(storage:Vm2LaunchStorage,raw:unkn
       if(!within(now(),reservedAtMs,intent.expiresAtMs))throw Error("recovery reservation expired");
       return true;
     });
-    return !result?denied():within(now(),intent.issuedAtMs,intent.expiresAtMs)?{kind:"reserved",intent,intentSha256:digest}:unresolved();
-  }catch{return attempted?unresolved():denied();}
+    if(!result){
+      ports.report?.(stage,attempted?"indeterminate":"not-reserved");
+      return denied();
+    }
+    const live=within(now(),intent.issuedAtMs,intent.expiresAtMs);
+    ports.report?.("launch-deadline","reserved");
+    return live?{kind:"reserved",intent,intentSha256:digest}:unresolved();
+  }catch{
+    ports.report?.(stage,attempted?"indeterminate":"not-reserved");
+    return attempted?unresolved():denied();
+  }
 }
 export function recordVm2RecoveryLaunchReceipt(storage:Vm2LaunchStorage,raw:unknown,ports:ReceiptPorts<Vm2RecoveryLaunchIntent>){
   return recordReceipt(storage,raw,3,ports);

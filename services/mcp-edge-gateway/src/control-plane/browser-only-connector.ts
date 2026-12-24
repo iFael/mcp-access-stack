@@ -19,6 +19,7 @@ import {
 } from "../../../../packages/mcp-core/src/browser-only-lifecycle-close.js";
 import { browserOnlyConnectorUnavailable, classifyConnectorIngress, jsonResponse } from "../protocol.js";
 import type { AccountStorage } from "./account-store.js";
+import type { NativeOpenReport } from "./browser-native-provider.js";
 import type { NativeMemberPeer } from "./native-browser-member-authority.js";
 import { isBrowserOnlyPhaseWireMessage, type BrowserOnlyPhaseObservation } from
   "../../../../packages/mcp-core/src/browser-only-phase-ipc.js";
@@ -99,11 +100,12 @@ export type BrowserOnlyNativeProviderPort = Readonly<{
     intentSha256: string): Promise<boolean>;
   authenticate(tx: AccountStorage, observed: TimelyBrowserOnlyBinding,
     principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof): Promise<boolean>;
-  canStart(runtimeId: string, principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof): Promise<boolean>;
+  canStart(runtimeId: string, principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof,
+    report?: NativeOpenReport): Promise<boolean>;
   start(operationId: string, runtimeId: string, signal: AbortSignal, principal: AuthenticatedEdgePrincipal,
     verify: BrowserOnlyPinnedClientProof,
     waitForLeasedPeer: (intent: Vm2NativeLaunchIntent, bounded: AbortSignal) => Promise<boolean>,
-    resumeAdmission: () => Promise<void>): Promise<boolean>;
+    resumeAdmission: () => Promise<void>, report?: NativeOpenReport): Promise<boolean>;
 }>;
 
 type BrowserOnlyNativeProviderScope = {
@@ -463,7 +465,7 @@ export class BrowserOnlyConnectorLane {
 
   /** Pure routing facts do not admit an RPC on the socket. */
   async describeNativeBrowserProvider(runtimeId: string, allowCold: boolean,
-    principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof) {
+    principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof, report?: NativeOpenReport) {
     const port = this.transport.nativeProvider;
     if (!port || principal.ownerScope !== "owner" || !principal.userId) return null;
     const scope = this.#nativeProviderScope;
@@ -473,23 +475,39 @@ export class BrowserOnlyConnectorLane {
         scope.catalogContractRevision === port.catalogContractRevision() && this.#nativeBrowserProviderLive(scope)) {
       return { runtimeId, browserEpoch: b.browserEpoch, online: true, canStart: false } as const;
     }
+    if (allowCold && this.#lease) report?.("quiescence");
     return { runtimeId, online: false, canStart: allowCold && !this.#lease &&
-      await port.canStart(runtimeId, principal, verify) } as const;
+      await port.canStart(runtimeId, principal, verify, report) } as const;
   }
 
   /** Capability granted only to the exact previously admitted B peer and
    * current owner. Native requests never use the configured-site opener. */
   async authorizeNativeBrowserProvider(runtimeId: string, start: boolean, signal: AbortSignal,
-    principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof):
+    principal: AuthenticatedEdgePrincipal, verify: BrowserOnlyPinnedClientProof, report?: NativeOpenReport):
     Promise<BrowserOnlyNativeProviderTarget | null> {
     const port = this.transport.nativeProvider;
-    if (!port || signal.aborted || principal.ownerScope !== "owner" || !principal.userId) return null;
+    if (!port || signal.aborted || principal.ownerScope !== "owner" || !principal.userId) {
+      report?.("provider-check");
+      return null;
+    }
     try {
-      if (start && (this.#lease || !await port.canStart(runtimeId, principal, verify) ||
-          signal.aborted || this.#lease ||
-          !await port.start(crypto.randomUUID(), runtimeId, signal, principal, verify,
-            (intent, bounded) => this.#waitForNativeLaunchLease(intent, bounded),
-            () => this.#resumeNativeAdmission()))) return null;
+      if (start) {
+        report?.("provider-check");
+        if (this.#lease) {
+          report?.("quiescence");
+          return null;
+        }
+        if (!await port.canStart(runtimeId, principal, verify, report)) return null;
+        if (signal.aborted || this.#lease) {
+          report?.(signal.aborted ? "launch-deadline" : "quiescence");
+          return null;
+        }
+        report?.("launch-start", "indeterminate");
+        if (!await port.start(crypto.randomUUID(), runtimeId, signal, principal, verify,
+          (intent, bounded) => this.#waitForNativeLaunchLease(intent, bounded),
+          () => this.#resumeNativeAdmission(), report)) return null;
+      }
+      report?.("peer-authority");
       const scope = this.#nativeProviderScope;
       if (!scope) return null;
       const { lease } = scope;

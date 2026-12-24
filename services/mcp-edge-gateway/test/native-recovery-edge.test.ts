@@ -62,11 +62,29 @@ test("reserve exact failed predecessor + one-use grant, establish real generatio
  f.at(502);const i:Vm2RecoveryLaunchIntent={version:3,operationId:id(6),kind:"recovery-relaunch",policyRevision:1,binding,
  priorGeneration:1,predecessor:{kind:"failed-before-peer",operationId:term.operationId,intentSha256:term.intentSha256,
  hostQuiescentSha256:term.hostQuiescentSha256,terminalSha256},issuedAtMs:f.now(),expiresAtMs:f.start+1000};
- const p={...f.ports,verifyAndReserveGrant:async()=>true};
- assert.notEqual((await reserveVm2RecoveryLaunch(f.db,{...i,priorGeneration:2},p)).kind,"reserved");
- assert.notEqual((await reserveVm2RecoveryLaunch(f.db,i,{...p,verifyAndReserveGrant:async()=>false})).kind,"reserved");
+ const reports:string[][]=[];
+ const p={...f.ports,verifyAndReserveGrant:async()=>true,report:(stage:string,certainty?:string)=>reports.push([stage,certainty??""])};
+ assert.equal((await reserveVm2RecoveryLaunch(f.db,{...i,priorGeneration:2},p)).kind,"denied");
+ assert.deepEqual(reports.at(-1),["reservation-predecessor","not-reserved"]);
+ assert.equal((await reserveVm2RecoveryLaunch(f.db,i,{...p,readAuthority:async()=>null})).kind,"denied");
+ assert.deepEqual(reports.at(-1),["reservation-authority","not-reserved"]);
+ assert.equal((await reserveVm2RecoveryLaunch(f.db,i,{...p,readAuthority:async(_tx,_intent,report)=>{
+   report?.("recovery-placement");return null;
+ }})).kind,"denied");
+ assert.deepEqual(reports.at(-1),["recovery-placement","not-reserved"]);
+ assert.equal((await reserveVm2RecoveryLaunch(f.db,i,{...p,verifyAndReserveGrant:async()=>false})).kind,"unconfirmed");
+ assert.deepEqual(reports.at(-1),["reservation-proof","indeterminate"]);
+ assert.equal((await reserveVm2RecoveryLaunch(f.db,i,{...p,now:()=>i.expiresAtMs})).kind,"denied");
+ assert.deepEqual(reports.at(-1),["launch-deadline","not-reserved"]);
+ let expiredInAuthority=false;
+ assert.equal((await reserveVm2RecoveryLaunch(f.db,i,{...p,
+   now:()=>expiredInAuthority?i.expiresAtMs:f.now(),
+   readAuthority:async()=>{expiredInAuthority=true;return f.ports.readAuthority();},
+ })).kind,"denied");
+ assert.deepEqual(reports.at(-1),["launch-deadline","not-reserved"]);
  assert.equal((await reserveVm2NativeLaunch(f.db,{...f.old,operationId:id(6),issuedAtMs:f.now(),expiresAtMs:i.expiresAtMs},f.ports)).kind,"denied");
  const r=await reserveVm2RecoveryLaunch(f.db,i,p);assert.equal(r.kind,"reserved");if(r.kind!=="reserved")throw Error();
+ assert.deepEqual(reports.at(-1),["launch-deadline","reserved"]);
  assert.equal((await f.db.transaction(tx=>readCurrentVm2RecoveryReservation(tx)))?.intent.priorGeneration,1);
  assert.equal((await reserveVm2RecoveryLaunch(f.db,i,p)).kind,"denied");
  assert.equal((await recordVm2RecoveryLaunchReceipt(f.db,{version:1,kind:"host-claimed",operationId:i.operationId,intentSha256:r.intentSha256,
@@ -81,6 +99,32 @@ test("reserve exact failed predecessor + one-use grant, establish real generatio
   attemptId:peer.attemptId,browserEpoch:peer.browserEpoch,connectionGeneration:2,observedAtMs:f.now(),challengeExpiresAtMs:peer.leaseExpiresAtMs},f.ports)).kind,"recorded");
  assert.equal((await reserveVm2NativeLaunch(f.db,{...f.old,kind:"relaunch",operationId:id(9),priorGeneration:2,
   priorChallengeExpiresAtMs:peer.leaseExpiresAtMs,issuedAtMs:f.now(),expiresAtMs:f.start+1200},f.ports)).kind,"reserved");
+});
+
+test("lost recovery commit acknowledgement is reported as indeterminate even when the reservation exists",async()=>{
+ const f=fixture(),{snap,witness}=await f.failure();
+ const terminal=await reconcileVm2FailedBeforePeer(f.db,snap,witness,{now:f.now,verifyQuiescent:async()=>digest});
+ assert.ok(terminal);
+ const terminalSha256=await vm2FailedBeforePeerTerminalSha256(terminal);
+ assert.ok(terminalSha256);
+ f.at(502);
+ const intent:Vm2RecoveryLaunchIntent={version:3,operationId:id(6),kind:"recovery-relaunch",policyRevision:1,binding,
+   priorGeneration:1,predecessor:{kind:"failed-before-peer",operationId:terminal.operationId,intentSha256:terminal.intentSha256,
+   hostQuiescentSha256:terminal.hostQuiescentSha256,terminalSha256},issuedAtMs:f.now(),expiresAtMs:f.start+1000};
+ const lostResult:Vm2LaunchStorage={async transaction(work){
+   await f.db.transaction(work);
+   throw Error("fixture lost commit acknowledgement");
+ }};
+ const reports:string[][]=[];
+ let wrote=0;
+ const result=await reserveVm2RecoveryLaunch(lostResult,intent,{...f.ports,
+   report:(stage,certainty)=>reports.push([stage,certainty??""]),
+   verifyAndReserveGrant:async tx=>{await tx.put("fixture-grant","reserved");wrote++;return true;}});
+ assert.equal(result.kind,"unconfirmed");
+ assert.deepEqual(reports.at(-1),["reservation-storage","indeterminate"]);
+ assert.equal((await f.db.transaction(tx=>readCurrentVm2RecoveryReservation(tx)))?.phase,"reserved");
+ assert.equal(await f.db.transaction(tx=>tx.get("fixture-grant")),"reserved");
+ assert.equal(wrote,1);
 });
 test("placement needs matching current typed approval and authenticated host evidence; never bare digest",async()=>{
  const f=fixture(),{snap,witness}=await f.failure(),term=await reconcileVm2FailedBeforePeer(f.db,snap,witness,{now:f.now,verifyQuiescent:async()=>digest});

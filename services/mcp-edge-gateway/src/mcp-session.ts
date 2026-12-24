@@ -30,7 +30,8 @@ import {
   type CompanionWorkspace,
   type ConnectorRuntimeIdentity,
 } from "@mcp-access-stack/edge-protocol";
-import { prepareNativeBrowserProviderRequest, runNativeBrowserProvider } from "./control-plane/browser-native-provider.js";
+import { prepareNativeBrowserProviderRequest, runNativeBrowserProvider, type NativeOpenReport,
+  type NativeOpenReservation, type NativeOpenStage } from "./control-plane/browser-native-provider.js";
 import { createNativeBrowserProviderComposition } from "./control-plane/native-browser-provider-composition.js";
 import { isNativeVm2RotationReceiptRequest, serveNativeVm2RotationReceipt,
   isNativeArtifactAcquireRequest, serveNativeArtifactAcquire,isNativeRecoveryMetadataReceiptRequest,serveNativeRecoveryMetadataReceipt } from "./control-plane/native-browser-rotation-receipt.js";
@@ -2950,6 +2951,17 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       : null;
     const wantsAuxiliary = auxiliarySlot !== null &&
       (explicitAuxiliary || affinityRuntime?.runtimeId === auxiliarySlot.runtimeId);
+    const diagnostic: { stage: NativeOpenStage; reservation: NativeOpenReservation } =
+      { stage: "route", reservation: "not-reserved" };
+    const report: NativeOpenReport | undefined = explicitAuxiliary && invocation.name === "browser_open" &&
+        principal.ownerScope === "owner" && auxiliarySlot?.ownerUserId === principal.userId
+      ? (stage, reservation) => {
+          diagnostic.stage = stage;
+          if (reservation !== undefined) diagnostic.reservation = reservation;
+        }
+      : undefined;
+    const diagnosticText = () => report === undefined ? "" :
+      " VM2 stage=" + diagnostic.stage + ", request-reservation=" + diagnostic.reservation + ".";
     const lane = wantsAuxiliary ? this.#browserOnlyLane : undefined;
     const nativeOAuth = lane ? this.getControlRuntime().oauth : undefined;
     const explicitMemberOrigin = (invocation.name === "browser_open" || invocation.name === "browser_navigate")
@@ -2967,18 +2979,22 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
             ? "unverified" : proof.expiresAtMs - Date.now() < 60_000 ? "expiring" : "verified";
           // Match the existing member lifetime check before a cold open
           // can reserve a grant. The post-admission check still applies.
-          if (canStartNative && explicitMemberOrigin && (oauthCheck.state !== "verified" || !nativeMemberActor)) return null;
+          if (canStartNative && explicitMemberOrigin && (oauthCheck.state !== "verified" || !nativeMemberActor)) {
+            report?.(oauthCheck.state === "expiring" ? "oauth-expiring" :
+              oauthCheck.state !== "verified" ? "oauth" : "membership");
+            return null;
+          }
           return proof;
         }) satisfies Parameters<typeof lane.authorizeNativeBrowserProvider>[4]
       : null;
     const auxiliary = wantsAuxiliary && principal.ownerScope === "owner" && auxiliarySlot.ownerUserId === principal.userId &&
       lane && verifyNativeClient
-      ? await lane.describeNativeBrowserProvider(auxiliarySlot.runtimeId, canStartNative, principal, verifyNativeClient)
+      ? await lane.describeNativeBrowserProvider(auxiliarySlot.runtimeId, canStartNative, principal, verifyNativeClient, report)
       : null;
     // An exact target is never handed to the primary/Companion if the native
     // policy or provider is absent or an old reference cannot be proved.
     if (wantsAuxiliary && !auxiliary) {
-      return mcpToolError(body, "RUNTIME_UNAVAILABLE", "The authorized cloud browser provider is unavailable. No operation was dispatched.");
+      return mcpToolError(body, "RUNTIME_UNAVAILABLE", "The authorized cloud browser provider is unavailable. No operation was dispatched." + diagnosticText());
     }
     const remoteRuntimeId = explicitAuxiliary && invocation.name === "browser_status"
       ? await this.ctx.storage.get<string>(PRIMARY_RUNTIME_ID_STORAGE_KEY) ?? ""
@@ -3014,30 +3030,36 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
           : oauthCheck.state === "expiring" ? "The pinned owner OAuth session has less than 60 seconds remaining."
           : oauthCheck.state === "verified" ? "The pinned owner OAuth proof matched. Other launch conditions were not confirmed."
           : "A launch prerequisite prevented verification of the pinned owner OAuth client.";
-        return mcpToolError(body, route.code, route.message + " " + detail + " No browser operation was dispatched.");
+        if (invocation.name === "browser_open" && !canStartNative) report?.("request");
+        return mcpToolError(body, route.code, route.message + " " + detail + " No browser operation was dispatched." + diagnosticText());
       }
-      return mcpToolError(body, route.code, route.message);
+      return mcpToolError(body, route.code, route.message + diagnosticText());
     }
     if (route.kind === "auxiliary") {
       const denied = () => mcpToolError(body, "RUNTIME_UNAVAILABLE",
-        "The authorized cloud browser provider is unavailable. Do not retry an unconfirmed action.");
+        "The authorized cloud browser provider is unavailable. Do not retry an unconfirmed action." + diagnosticText());
       const providerBody = auxiliaryRef && isRecord(body) && isRecord(body.params)
         ? { ...body, params: { ...body.params, arguments: { ...invocation.arguments, tabId: auxiliaryRef.nativeTabId } } }
         : body;
+      report?.("request");
       if (!auxiliary || !lane || !verifyNativeClient ||
           prepareNativeBrowserProviderRequest(providerBody, auxiliary.runtimeId, defaultTaskId) === null ||
           (tabId !== undefined && !auxiliaryRef) ||
           ((invocation.name === "browser_open" || invocation.name === "browser_finish_task") && !taskId) ||
           (invocation.name === "browser_finish_task" && !affinityRuntime)) return denied();
+      const requestedSession = request.headers.get("mcp-session-id");
+      if (requestedSession !== null && !/^[\x21-\x7e]{1,256}$/u.test(requestedSession)) {
+        report?.("session-id");
+        return denied();
+      }
+      report?.("provider-check");
       const target = await lane.authorizeNativeBrowserProvider(auxiliary.runtimeId, route.state === "start",
-        request.signal, principal, verifyNativeClient);
+        request.signal, principal, verifyNativeClient, report);
       if (!target || request.signal.aborted) return denied();
       // A selector and frame arrival are not authority. Admission uses the
       // current authenticated native owner request and its actual tab effect.
       const conversation = await personalBrowserSessionTaskId(request, body, principal.userId, target.runtimeId);
       const memberSession = conversation ?? taskId;
-      const requestedSession = request.headers.get("mcp-session-id");
-      if (requestedSession !== null && !/^[\x21-\x7e]{1,256}$/u.test(requestedSession)) return denied();
       const matchedSession = (auxiliaryRef || invocation.name === "browser_finish_task" || invocation.name === "browser_tabs")
         ? await this.ctx.storage.transaction(tx => this.#nativeBrowserMembers.readBoundNativeSession(tx,target.socket,principal.userId,{
             ...(auxiliaryRef ? {alias:auxiliaryRef.alias} : {}), ...(taskId ? {taskId} : {}),
@@ -3052,11 +3074,15 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         ? { expected: { taskId, origin: explicitMemberOrigin, ...(auxiliaryRef ? {nativeTabId: auxiliaryRef.nativeTabId} : {}) },
             complete: (member,viewer) => { observedMember = member; observedViewer = viewer; } } : undefined;
       if (explicitMemberOrigin && (!nativeCapture || !nativeMemberActor ||
-          nativeMemberActor.expiresAtMs - Date.now() < 60_000)) return denied();
+          nativeMemberActor.expiresAtMs - Date.now() < 60_000)) {
+        report?.(nativeMemberActor && nativeMemberActor.expiresAtMs - Date.now() < 60_000 ? "oauth-expiring" : "membership");
+        return denied();
+      }
       if (auxiliaryRef && memberSession && nativeMemberActor && invocation.name !== "browser_close_tab") {
         await this.#nativeBrowserMembers.refreshActor(target.socket, principal.userId, auxiliaryRef.alias,
           memberSession, nativeMemberActor, request.signal);
       }
+      report?.("browser-result");
       const response = await runNativeBrowserProvider({
         body: providerBody, target, runtimeId: auxiliary.runtimeId,
         ...(affinityRuntime ? { browserEpoch: affinityRuntime.browserEpoch } : {}),
