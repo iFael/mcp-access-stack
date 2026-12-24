@@ -6,7 +6,7 @@ import { readBrowserOnlyInitialEnrollmentPolicy, AUXILIARY_SLOT_AUTHORITY_KEY } 
 import {
   browserOnlyAuthenticatedProofChallengeKey, browserOnlyChallengeRequestLedgerKey, browserOnlyInitialProofChallengeKey,
   planBrowserOnlyInitialProofChallenge, readCurrentBrowserOnlyInitialProofContext,
-  type BrowserOnlyInitialProofChallenge, type PendingBrowserOnlyEnrollment,
+  type BrowserOnlyChallengeRequestLedger, type BrowserOnlyInitialProofChallenge, type PendingBrowserOnlyEnrollment,
 } from "../src/control-plane/browser-only-pending-enrollment.js";
 import { issueBrowserOnlyChallengeFromRequest } from "../src/control-plane/browser-only-challenge-request.js";
 import { BROWSER_ONLY_SITE_AUTHORITY_KEY } from "../src/control-plane/browser-only-connector.js";
@@ -1117,6 +1117,33 @@ async function authenticatedRequestFixture() {
 }
 
 describe("authenticated browser challenge issue / reconnect with in-process transport", () => {
+  it.each([
+    ["reserved-unattached", "pending-proof"],
+    ["bound-inactive", "reserved-unattached"],
+  ] as const)("rolls back the active proof write if the upgrade is canceled during %s", async (interrupted, durable) => {
+    jest.useFakeTimers({ now: observedAt });
+    try {
+      const issuer = await authenticatedRequestFixture();
+      const f = await auxiliaryLaneFixture(issuer);
+      jest.setSystemTime(issuer.initial.expiresAtMs);
+      const next = await issuer.issue(await issuer.proofFor());
+      if (next.kind !== "issued") throw Error("missing fixture challenge");
+      const controller = new AbortController();
+      const request = new Request(issuer.initial.audience + "?protocol=3", {
+        signal: controller.signal,
+        headers: { upgrade: "websocket", "x-mcp-connector-role": "browser-only" },
+      });
+      issuer.storage.onStagedPut((key, row) => {
+        if (key === issuer.hostKey && (row as { state?: string }).state === interrupted) controller.abort();
+      });
+      const proof = await issuer.possession(next.challenge);
+      await f.lane.accept(request, f.ctx.acceptWebSocket, { attemptId: next.challenge.attemptId, proof });
+      expect(request.signal.aborted).toBe(true);
+      expect(f.ctx.acceptWebSocket).not.toHaveBeenCalled();
+      expect(await issuer.storage.get(issuer.hostKey)).toMatchObject({ state: durable });
+    } finally { jest.useRealTimers(); }
+  });
+
   it("mounts the default Worker and DO only for a current deployed ingress and its observed enrollment", async () => {
     jest.useFakeTimers({ now: observedAt });
     try {
@@ -1813,7 +1840,7 @@ describe("v2 browser-only proof with real JOSE, no admission or lease", () => {
 });
 
 describe("native VM2 durable owner enrollment",()=>{
-  it("reserves the real first-admission recovery grant through the provider before one relay dispatch",async()=>{
+  it.each(["failed-before-peer", "ready-before-host-receipt"] as const)("settles recovery after upgrade: %s",async outcome=>{
     jest.useFakeTimers({now:observedAt});
     try {
       const f=await authenticatedRequestFixture();
@@ -1822,7 +1849,8 @@ describe("native VM2 durable owner enrollment",()=>{
       const {readVm2FailedProofCursor}=await import("../src/control-plane/browser-only-pending-enrollment.js");
       const {createNativeBrowserProviderComposition}=await import("../src/control-plane/native-browser-provider-composition.js");
       const {BrowserOnlyConnectorLane}=await import("../src/control-plane/browser-only-connector.js");
-      const {BrowserOnlyLaunchRelay}=await import("../src/control-plane/browser-only-launch-relay.js");
+      const {authorizeBrowserOnlyWire,classifyBrowserOnlyWire,createDeploymentBrowserOnlyIngress}=await import("../src/control-plane/browser-only-wire.js");
+      const {BROWSER_ONLY_LAUNCH_RELAY_PATH,BrowserOnlyLaunchRelay}=await import("../src/control-plane/browser-only-launch-relay.js");
       const {reserveVm2NativeLaunch,recordVm2NativeLaunchReceipt,readVm2FailedLaunchSnapshot,
         reconcileVm2FailedBeforePeer,recordVm2RecoveryPlacement,readCurrentVm2RecoveryReservation}=await import("../src/control-plane/browser-only-launch-intent.js");
       const {readVm2LaunchBootBinding,vm2FailedBeforePeerTerminalSha256}=await import("@vs-code-gpt/shared/browser-only-launch-contract");
@@ -1845,13 +1873,18 @@ describe("native VM2 durable owner enrollment",()=>{
         expect(url).toBe(recoverySignerUrl);
         return Response.json({signature:"a".repeat(128)});
       });
+      const ingressToken="A".repeat(43);
+      const ingressSha256=Buffer.from(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(ingressToken))).toString("hex");
+      const relayToken="1".repeat(64);
+      const relaySha256=Buffer.from(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(relayToken))).toString("hex");
       const env={...f.config,MCP_EDGE_ENABLED:"true",MCP_VM2_NATIVE_RECOVERY_ENABLED:"true",MCP_VM2_LAUNCH_RELAY_ENABLED:"true",
+        MCP_VM2_LAUNCH_RELAY_TOKEN_SHA256:relaySha256,
         MCP_VM2_LAUNCH_SIGNER_TOKEN:"A".repeat(43),MCP_VM2_LAUNCH_SIGNER:{fetch:signerFetch},
         MCP_VM2_HOST_LAUNCH_POLICY:JSON.stringify(boot),MCP_BROWSER_ONLY_SITE_APPROVAL_POLICY:JSON.stringify(nativePolicy),
         MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY:"",
         MCP_BROWSER_ONLY_PROTECTED_INGRESS:JSON.stringify({...pending.binding,version:1,enabled:true,
           enrollmentOperationId:pending.operationId,keyVersion:1,keyFingerprint:pending.pin.keyFingerprint,
-          ingressSha256:"f".repeat(64),expiresAt:pending.grant.expiresAt})};
+          ingressSha256,expiresAt:pending.grant.expiresAt})};
       const initialPolicy=readBrowserOnlyNativeEnrollmentPolicy(env);
       if(!initialPolicy)throw Error("missing fixture policy");
       const consent=await nativeProviderConsentFacts(f.storage,initialPolicy,pending);
@@ -1917,6 +1950,19 @@ describe("native VM2 durable owner enrollment",()=>{
       const grant={version:1,kind:"first-admission-recovery",grantId:crypto.randomUUID(),facts:grantFacts,
         issuedAtMs:Date.now(),observedAtMs:Date.now(),expiresAtMs:Date.now()+120_000,state:"approved",
         reservedOperationId:null,reservedIntentSha256:null,reservedExpiresAtMs:null};
+      let attachment:unknown=null;
+      const writeFrame=jest.fn((message:string)=>{
+        const frame=JSON.parse(message);
+        const {requestId,attemptId,browserEpoch,connectionGeneration,leaseRevision}=frame;
+        if(frame.type==="native-provider-lease")void Promise.resolve().then(()=>lane.receiveBrowserOnlyMessage(socket,
+          JSON.stringify({type:"native-provider-lease-confirmed",requestId,attemptId,browserEpoch,connectionGeneration,leaseRevision})));
+      });
+      const socket=Object.assign({readyState:1,send:writeFrame,close:jest.fn()} as unknown as WebSocket,{
+        serializeAttachment(value:unknown){ attachment=value; },deserializeAttachment(){ return attachment; },
+      });
+      const upgradeResponse=new Response(null,{status:204}); // Node lacks the Workers 101 WebSocket response constructor.
+      const lane=new BrowserOnlyConnectorLane(f.storage,env,{nativeProvider:port,readProof:()=>null,readPolicy:()=>policy,
+        openPair:()=>({socket,response:upgradeResponse})});
       const submit=jest.spyOn(relay,"submitLaunch").mockImplementation(async ({intent})=>{
         const snapshot=await f.storage.transaction(async tx=>{
           const reservation=await readCurrentVm2RecoveryReservation(tx);
@@ -1927,7 +1973,37 @@ describe("native VM2 durable owner enrollment",()=>{
         expect(snapshot?.reservation.intent.priorGeneration).toBe(1);
         expect(snapshot?.currentGrant?.reservedOperationId).toBe(intent.operationId);
         expect(snapshot?.reservation.phase).toBe("reserved");
-        return null; // The request remains unconfirmed. Never replay dispatch.
+        if(!snapshot)throw Error("missing fixture recovery reservation");
+        const next=await issueBrowserOnlyChallengeFromRequest(f.storage,policy,await f.proofFor(),composition.canIssueNative);
+        expect(next).toMatchObject({kind:"issued",challenge:{connectionGeneration:2}});
+        if(next.kind!=="issued")throw Error("missing recovery challenge");
+        const {attemptId,browserEpoch,connectionGeneration,slotRevision}=next.challenge;
+        const request=new Request(pending.binding.audience+"?protocol=3",{headers:{upgrade:"websocket",
+          "x-mcp-connector-role":"browser-only","x-mcp-browser-only-ingress":ingressToken,
+          "x-mcp-browser-only-attempt":attemptId,"x-mcp-browser-only-proof":await f.possession(next.challenge)}});
+        const url=new URL(request.url);
+        const wire=classifyBrowserOnlyWire(request,url);
+        if(wire.kind!=="attach")throw Error("missing recovery upgrade");
+        const worker=createDeploymentBrowserOnlyIngress(env,{stage:"worker"});
+        const durable=createDeploymentBrowserOnlyIngress(env,{stage:"durable-object",storage:f.storage});
+        expect(await authorizeBrowserOnlyWire(worker?.gate,request,url,env,"worker","attach")).not.toBeNull();
+        expect(await authorizeBrowserOnlyWire(durable?.gate,request,url,env,"durable-object","attach")).not.toBeNull();
+        const accepted=jest.fn();
+        expect(await lane.accept(request,accepted,wire.possession)).toBe(upgradeResponse);
+        expect(accepted).toHaveBeenCalledTimes(1);
+        expect(lane.ownsSocket(socket)).toBe(true);
+        if(outcome==="ready-before-host-receipt"){
+          await lane.receiveBrowserOnlyMessage(socket,JSON.stringify({type:"scope-ready",browserExecutor:"personal-v1",
+            ownerUserId:binding.ownerUserId,registrationId:binding.registrationId,runtimeId:binding.runtimeId,
+            attemptId,browserEpoch,connectionGeneration,slotRevision,catalogContractRevision:nativePolicy.catalogContractRevision}));
+          await lane.receiveBrowserOnlyMessage(socket,JSON.stringify({type:"native-provider-lease-request",
+            requestId:crypto.randomUUID(),attemptId,browserEpoch,connectionGeneration,leaseRevision:1}));
+          expect(writeFrame).not.toHaveBeenCalled();
+        }else{
+          expect(lane.forget(socket)).toBe(true);
+        }
+        return {version:1,kind:"host-claimed",operationId:intent.operationId,
+          intentSha256:snapshot.reservation.intentSha256,observedAtMs:Date.now()};
       });
       expect(await port.canStart(binding.runtimeId,principal,verify,report)).toBe(false);
       expect(stages.at(-1)).toBe("recovery-grant");
@@ -1948,8 +2024,6 @@ describe("native VM2 durable owner enrollment",()=>{
       revokeAtReservation=false;
       revoked=false;
 
-      const lane=new BrowserOnlyConnectorLane(f.storage,env,{nativeProvider:port,readProof:()=>null,
-        openPair:()=>{throw Error("unexpected fixture socket");}});
       expect(await lane.describeNativeBrowserProvider(binding.runtimeId,true,principal,verify,report)).toMatchObject({canStart:true});
       const originalTransaction=f.storage.transaction.bind(f.storage);
       let releaseObservation!:()=>void;
@@ -1968,12 +2042,73 @@ describe("native VM2 durable owner enrollment",()=>{
         await observation;
         transaction.mockRestore();
       }
+      if(outcome==="ready-before-host-receipt"){
+        const target=await lane.authorizeNativeBrowserProvider(binding.runtimeId,true,new AbortController().signal,principal,verify,report);
+        expect(target?.socket).toBe(socket);
+        expect(writeFrame).toHaveBeenCalledTimes(1);
+        expect(await f.storage.get(grantKey)).toMatchObject({state:"consumed",grantId:grant.grantId});
+        expect(signerFetch).toHaveBeenCalledTimes(1);
+        expect(submit).toHaveBeenCalledTimes(1);
+        expect(lane.forget(socket)).toBe(true);
+        return;
+      }
       expect(await start()).toBe(false);
-      expect(stages.at(-1)).toBe("relay");
+      expect(stages.at(-1)).toBe("peer");
       expect(signerFetch).toHaveBeenCalledTimes(1);
       expect(submit).toHaveBeenCalledTimes(1);
       expect(await f.storage.get(grantKey)).toMatchObject({state:"reserved",grantId:grant.grantId});
       expect(await start()).toBe(false);
+      expect(submit).toHaveBeenCalledTimes(1);
+
+      const reservedGrant=await f.storage.get<{reservedExpiresAtMs:number}>(grantKey);
+      if(!reservedGrant?.reservedExpiresAtMs)throw Error("missing fixture recovery deadline");
+      jest.setSystemTime(reservedGrant.reservedExpiresAtMs+1_000);
+      const failedRecovery=await readVm2FailedLaunchSnapshot(f.storage);
+      if(!failedRecovery)throw Error("missing fixture failed recovery");
+      const ledger=await f.storage.get<BrowserOnlyChallengeRequestLedger>(f.ledgerKey);
+      if(!ledger)throw Error("missing fixture request ledger");
+      expect(ledger.uses.some(use=>use.expiresAtMs>Date.parse(pending.grant.expiresAt))).toBe(true);
+      await f.storage.put(f.ledgerKey,{...ledger,uses:ledger.uses.map(use=>({...use,expiresAtMs:reservedGrant.reservedExpiresAtMs+1}))});
+      expect(await readVm2FailedProofCursor(f.storage,policy,2)).toBeNull();
+      await f.storage.put(f.ledgerKey,ledger);
+      await f.storage.put(grantKey,{...reservedGrant,reservedExpiresAtMs:reservedGrant.reservedExpiresAtMs+1});
+      expect(await readVm2FailedProofCursor(f.storage,policy,2)).toBeNull();
+      await f.storage.put(grantKey,reservedGrant);
+      const recoveredProof=await readVm2FailedProofCursor(f.storage,policy,2);
+      expect(recoveredProof?.cursor.connectionGeneration).toBe(2);
+      if(!recoveredProof)throw Error("missing validated recovery cursor");
+      const hostFailure={
+        ...failure,operationId:failedRecovery.intent.operationId,intentSha256:failedRecovery.intentSha256,
+        connectionGeneration:2,intentExpiresAtMs:failedRecovery.intent.expiresAtMs,observedAtMs:Date.now(),
+      };
+      jest.setSystemTime(Date.now()+35_000);
+      const queued=Promise.withResolvers<void>();
+      f.storage.onStagedPut((_key,row)=>{
+        if((row as {job?:{kind?:string};state?:string})?.job?.kind==="observe-failed-quiescent" &&
+           (row as {state?:string}).state==="queued")queued.resolve();
+      });
+      const relayRequest=(body:unknown)=>new Request(new URL(BROWSER_ONLY_LAUNCH_RELAY_PATH,env.MCP_PUBLIC_BASE_URL),{
+        method:"POST",headers:{authorization:"Bearer "+relayToken,"content-type":"application/json"},body:JSON.stringify(body),
+      });
+      const wake=composition.wakeFailedRecoveryObservation();
+      await queued.promise;
+      const poll=await relay.fetch(relayRequest({version:1,kind:"poll"}));
+      expect(poll.status).toBe(200);
+      const job=await poll.json() as {requestId:string};
+      expect(job).toMatchObject({kind:"observe-failed-quiescent",payload:{failedQuiescent:{
+        intentSha256:failedRecovery.intentSha256,connectionGeneration:2,
+      }}});
+      const finish=(receipt:typeof hostFailure)=>relay.fetch(relayRequest({version:1,kind:"finish",requestId:job.requestId,
+        result:{version:1,kind:"host-failed-quiescent-readback",observedAtMs:Date.now(),receipt},
+      }));
+      expect((await finish({...hostFailure,connectionGeneration:1})).status).toBe(404);
+      expect((await finish(hostFailure)).status).toBe(204);
+      await jest.advanceTimersByTimeAsync(250);
+      await wake;
+      expect((await readVm2FailedLaunchSnapshot(f.storage))?.terminal).toMatchObject({
+        kind:"failed-before-peer",connectionGeneration:2,proofCursorSha256:recoveredProof.sha256,
+      });
+      expect(await f.storage.get(grantKey)).toMatchObject({state:"reserved",grantId:grant.grantId});
       expect(submit).toHaveBeenCalledTimes(1);
     } finally { jest.useRealTimers(); }
   });
