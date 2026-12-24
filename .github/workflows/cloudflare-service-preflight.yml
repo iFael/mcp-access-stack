@@ -1,4 +1,4 @@
-name: Cloudflare Worker service preflight evidence (GET only)
+name: Cloudflare - Service Preflight (Read-Only)
 
 on:
   workflow_dispatch:

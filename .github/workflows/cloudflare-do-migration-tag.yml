@@ -1,4 +1,4 @@
-name: Cloudflare Worker DO migration tag evidence (GET only)
+name: Cloudflare - DO Migration Evidence (Read-Only)
 
 on:
   workflow_dispatch:

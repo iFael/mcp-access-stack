@@ -1,4 +1,4 @@
-name: Edge break-glass provisioning
+name: Edge - Emergency Access Provisioning
 
 on:
   workflow_dispatch:

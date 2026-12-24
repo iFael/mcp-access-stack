@@ -1,4 +1,4 @@
-name: Update Control deploy
+name: Update Control - Deployment
 
 on:
   pull_request:

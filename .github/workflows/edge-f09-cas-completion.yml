@@ -1,4 +1,4 @@
-name: Complete f09 contract CAS after verified deployment
+name: Edge - Legacy f09 Contract CAS Completion
 
 on:
   workflow_dispatch:

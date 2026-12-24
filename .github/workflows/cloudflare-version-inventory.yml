@@ -1,4 +1,4 @@
-name: Cloudflare Worker versions inventory (GET only)
+name: Cloudflare - Version Inventory (Read-Only)
 run-name: ${{ format('mcp-cloudflare-inventory-{0}', inputs.operation_id) }}
 
 on:

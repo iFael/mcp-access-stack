@@ -1,4 +1,4 @@
-name: Guarded beta.84 bridge activation or rollback
+name: Edge - Legacy beta.84 Bridge Activation or Rollback
 
 on:
   workflow_dispatch:

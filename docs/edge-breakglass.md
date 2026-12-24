@@ -1,6 +1,6 @@
 # Edge break-glass workflow
 
-Use **Edge break-glass provisioning** from Actions on `main` only. Enter the exact current audited `main` SHA; do not rerun a failed or uncertain attempt. GitHub access and the existing `public-release` environment still apply. The confirmation phrases acknowledge side effects; they are not credentials nor independent approval.
+Use **Edge - Emergency Access Provisioning** from Actions on `main` only. Enter the exact current audited `main` SHA; do not rerun a failed or uncertain attempt. GitHub access and the existing `public-release` environment still apply. The confirmation phrases acknowledge side effects; they are not credentials nor independent approval.
 
 | Mode | Confirmation | Effect |
 | --- | --- | --- |

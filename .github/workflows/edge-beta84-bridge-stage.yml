@@ -1,4 +1,4 @@
-name: Stage beta.84 inspection bridge (no traffic)
+name: Edge - Legacy beta.84 Bridge Stage (No Traffic)
 
 on:
   workflow_dispatch:

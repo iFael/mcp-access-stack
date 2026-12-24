@@ -1,4 +1,4 @@
-name: Cloudflare publisher policy audit (GET only)
+name: Cloudflare - Publisher Policy Audit (Read-Only)
 
 on:
   workflow_dispatch:
