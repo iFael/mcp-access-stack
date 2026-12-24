@@ -1953,6 +1953,7 @@ export class LocalAgent {
           throw new AppError("CAPABILITY_UNSUPPORTED", "Canonical CI observation unavailable.");
         }
         const result = await client.readCanonicalMainCi(parsed.owner, parsed.repository, commitSha, activeContext);
+        activeContext.signal?.throwIfAborted();
         metadata.resultSha=result.headSha;
         return result;
       });
