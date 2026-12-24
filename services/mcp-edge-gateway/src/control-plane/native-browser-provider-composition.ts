@@ -4,7 +4,7 @@ import { readVm2LaunchBootAuthority, readVm2RecoveryLaunchIntent, type Vm2Launch
 import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
 import type { AccountStorage } from "./account-store.js";
 import type { BrowserOnlyNativeProviderPort } from "./browser-only-connector.js";
-import { nativeRecoveryOpenBlocker, type NativeOpenReport } from "./browser-native-provider.js";
+import { nativeRecoveryOpenBlocker, type NativeOpenReport, type NativePeerStage } from "./browser-native-provider.js";
 import { BrowserOnlyLaunchRelay, type LaunchRelayReleaseQuery } from "./browser-only-launch-relay.js";
 import { createNativeOffInstallController, type NativeOffInstallApprovedSource } from "./native-off-install-controller.js";
 import { signVm2OffInstallThroughBinding, signVm2OffAcquireThroughBinding,
@@ -23,7 +23,8 @@ import {
 } from "./browser-only-launch-intent.js";
 import { launchVm2AndOpenOnce, matchesVm2HostOff, sameVm2LaunchBinding, signVm2LaunchThroughBinding,
   type Vm2LaunchOffSelector } from "./browser-only-launch-orchestration.js";
-import { readCurrentObservedBrowserOnlyEnrollment, readBrowserOnlyLaunchProofCursor,readHistoricalVm2RecoveryEnrollment,readVm2FailedProofCursor } from
+import type { BrowserOnlyAttachDiagnostic } from "./browser-only-attach-diagnostic.js";
+import { type BrowserOnlyInitialProofChallenge, readCurrentObservedBrowserOnlyEnrollment, readBrowserOnlyLaunchProofCursor,readHistoricalVm2RecoveryEnrollment,readVm2FailedProofCursor } from
   "./browser-only-pending-enrollment.js";
 import { readVerifiedRecoveryPlacementContext,verifiedRecoveryPlacementApproval,matchesVm2RecoveryPlacementWitness,verifyFailedRecoveryPlacementLineage } from "./native-recovery-placement.js";
 import { readFirstAdmissionRecoveryGrant,reserveFirstAdmissionRecoveryGrant,readReservedFirstAdmissionRecoveryGrant,firstAdmissionRecoveryGrantSha256 } from "./browser-only-first-admission-recovery-consent.js";
@@ -57,6 +58,12 @@ type Attempt = {
   checkOff?: (tx: Pick<AccountStorage, "get">) => Promise<boolean>;
   submitted: boolean;
   hostClaimed: boolean;
+  trace?: {
+    attemptId?: string;
+    progress?: BrowserOnlyAttachDiagnostic["progress"];
+    observed?: TimelyBrowserOnlyBinding;
+    stage?: NativePeerStage;
+  };
 };
 
 function same(a: unknown, b: unknown): boolean { return JSON.stringify(a) === JSON.stringify(b); }
@@ -190,8 +197,40 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
       activeCatalogRevision() === revision;
   };
 
+  // The POST is authenticated by the issuer and the GET by the ingress
+  // gate. Correlate only inside the exact, submitted owner recovery.
+  const peerTrace = {
+    issued(challenge: BrowserOnlyInitialProofChallenge) {
+      const a = active, intent = a?.intent, trace = a?.trace;
+      if (!a || !trace || trace.attemptId || !a.submitted || intent?.version !== 3 || a.signal.aborted) return;
+      const pin = intent.binding;
+      if (challenge.runtimeId === pin.runtimeId && challenge.ownerUserId === pin.ownerUserId &&
+          challenge.registrationId === pin.registrationId && challenge.slotRevision === pin.slotRevision &&
+          challenge.keyFingerprint === pin.keyFingerprint && challenge.connectionGeneration === intent.priorGeneration + 1 &&
+          challenge.issuedAtMs >= intent.issuedAtMs && challenge.issuedAtMs < intent.expiresAtMs)
+        trace.attemptId = challenge.attemptId;
+    },
+    attaching(attemptId: string, progress: BrowserOnlyAttachDiagnostic["progress"]) {
+      const trace = active?.trace;
+      if (trace && trace.attemptId === attemptId && !trace.progress && progress.last === "credential")
+        trace.progress = progress;
+    },
+  };
+
   const port: BrowserOnlyNativeProviderPort = {
     catalogContractRevision: activeCatalogRevision,
+    // Local to this recovery call. A socket accepted by the DO does not prove
+    // that the host received the upgrade or published its native scope.
+    observePeer(observed, stage) {
+      const a = active, intent = a?.intent, trace = a?.trace;
+      if (!a || !trace || intent?.version !== 3 || !a.submitted || !ownsAttempt(a)) return;
+      if (stage === "peer-socket-accepted") {
+        const b = observed.binding;
+        if (trace.observed || trace.attemptId !== b.attemptId || b.connectionGeneration !== intent.priorGeneration + 1) return;
+        trace.observed = observed;
+      }
+      if (trace.observed === observed) trace.stage = stage;
+    },
     renew,
     readLaunchAuthority,
     async authenticate(tx, observed, principal, verify) {
@@ -245,6 +284,8 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
         "not-reserved");
       if (active || recoveryObservation || rotation || offInstall.isActive() || acquire.isActive() || signal.aborted) return false;
       const a: Attempt = { id: operationId, runtimeId, signal, principal, verify, submitted: false, hostClaimed: false };
+      if (report && principal.ownerScope === "owner") a.trace = {};
+      let waitingForPeer = false;
       active = a;
       const verifyReleasePlacement: VerifyNativeLaunchReleasePlacement = async (tx, prior, next) => {
         if (!ownsAttempt(a) || !same(a.intent, next)) return false;
@@ -449,6 +490,7 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
             return ownsAttempt(a, bounded);
           },
           waitForPeer: async (prepared, bounded) => {
+            waitingForPeer = true;
             report?.("peer");
             return await waitForLeasedPeer(prepared.intent, bounded) ? true : null;
           },
@@ -460,6 +502,11 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
             prepared.intentSha256, async (_tx, intent) => active === a && !a.submitted && same(intent, a.intent), verifyReleasePlacement),
           markUnconfirmed: prepared => markVm2LaunchUnconfirmed(storage, prepared.intent.operationId, prepared.intentSha256),
         });
+        if (result !== true && waitingForPeer && a.trace?.attemptId) {
+          // A completed check is a milestone, never proof that it succeeded.
+          const last = a.trace.progress?.last;
+          report?.(a.trace.stage ?? (last ? `peer-do-${last}` : "peer-challenge-issued"));
+        }
         return result === true;
       } finally {
         if (active === a) active = undefined;
@@ -683,7 +730,7 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
     }catch{return null;}
     finally{clearTimeout(timer);signal.removeEventListener("abort",abort);bounded.abort();if(rotation===auth)rotation=undefined;}
   }
-  return { port, readRecoveryMetadataOnce, readRecoveryContext, wakeFailedRecoveryObservation, readRecoverySignerPlacement, readRotationOnce, authorizeReleaseObservation, wakeVerifiedNativeMaintenance,readSignerRotation,
+  return { port, peerTrace, readRecoveryMetadataOnce, readRecoveryContext, wakeFailedRecoveryObservation, readRecoverySignerPlacement, readRotationOnce, authorizeReleaseObservation, wakeVerifiedNativeMaintenance,readSignerRotation,
     authorizeOffInstallRelay: offInstall.authorizeRelay, readReservedOffInstall: offInstall.readReserved,
     readReservedOffPrepare: offInstall.readReservedOffPrepare,
     authorizeAcquireRelay: acquire.authorizeRelay, readReservedOffAcquire: acquire.readReserved,

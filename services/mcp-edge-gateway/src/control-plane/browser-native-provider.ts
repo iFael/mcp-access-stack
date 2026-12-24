@@ -1,4 +1,5 @@
 import { isNativeBrowserProviderToolCall } from "@mcp-access-stack/edge-protocol/browser-provider-tools";
+import type { BrowserOnlyAttachDiagnostic } from "./browser-only-attach-diagnostic.js";
 
 // The signed VM2 transport keeps its 4 KiB receiver limit after handoff.
 const MAX_NATIVE_RELAY_BYTES = 4_096;
@@ -9,7 +10,11 @@ export function encodeNativeBrowserRelayEnvelope(envelope: object): string | nul
   return wireEncoder.encode(wire).byteLength <= MAX_NATIVE_RELAY_BYTES ? wire : null;
 }
 
-export type NativeOpenStage = "route" | "request" | "session-id" | "oauth" | "oauth-expiring" | "membership" |
+export type NativePeerStage = "peer-socket-accepted" | "peer-scope-received" | "peer-scope-admitted" |
+  "peer-lease-sent" | "peer-lease-confirmed";
+type AttachPhase = NonNullable<BrowserOnlyAttachDiagnostic["progress"]["last"]>;
+export type NativeOpenStage = NativePeerStage | "peer-challenge-issued" | `peer-do-${AttachPhase}` |
+  "route" | "request" | "session-id" | "oauth" | "oauth-expiring" | "membership" |
   "provider-check" | "provider-busy" | "recovery-observation-active" | "provider-storage" | "boot-policy" |
   "quiescence" | "enrollment" | "consent" |
   "launch-deadline" | "launch-start" | "recovery-terminal" | "recovery-placement" | "recovery-grant" |

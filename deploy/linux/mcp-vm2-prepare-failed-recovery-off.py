@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Root-admin-only OFF preparation for an authenticated generation-2 failure.
+"""Root-admin-only OFF preparation for authenticated generation-2 or generation-3 failures.
 
 The administrative approval is a fixed, independently provisioned root file.
 There is no socket, signer scope, elevation, installation or launch entry point.
@@ -36,7 +36,7 @@ ACQUISITION = STATE / "off-acquisition-operations"
 MAINTENANCE = ACQUISITION / "maintenance.active.json"
 ROOT_INSTALL_ACTIVE = STATE / "off-install-operations/active.json"
 REPO_ID = "1379020190"
-GENERATION = 2
+REVIEWED_GENERATIONS = (2, 3)
 FRESHNESS_MS = 299_000
 MAX_WINDOW_MS = 600_000
 HEX = re.compile(r"[a-f0-9]{64}")
@@ -145,23 +145,33 @@ def validate_request(b, scope, request_raw, state, policy, now):
     approved = b.placement_approval(a)
     require(a == approved and b.exact(plan, b.RECOVERY_PLAN_KEYS)
             and type(plan["version"]) is int and plan["version"] == 1 and plan["kind"] == "vm2-owner-recovery-placement"
-            and type(plan["oldGeneration"]) is int and plan["oldGeneration"] == GENERATION
+            and type(plan["oldGeneration"]) is int and plan["oldGeneration"] in REVIEWED_GENERATIONS
             and b.exact(projection, PROJECTION_KEYS) and type(projection["connectionGeneration"]) is int
-            and projection["connectionGeneration"] == GENERATION and b.exact(edge, EDGE_PLAN_KEYS)
+            and projection["connectionGeneration"] == plan["oldGeneration"] and b.exact(edge, EDGE_PLAN_KEYS)
             and type(edge["version"]) is int and edge["version"] == 1, "RECOVERY_SCHEMA_OR_GENERATION")
     require(b.validate_state(state) == state and state["phase"] == "failed-before-peer" and state["activeOperationId"] is None
-            and state["generation"] == GENERATION and b.exact(policy, b.PIN)
+            and state["generation"] == plan["oldGeneration"] and b.exact(policy, b.PIN)
             and type(policy["schemaVersion"]) is int and policy["schemaVersion"] == 2
             and policy["enabled"] is True and policy["machineId"] == plan["machineId"], "FAILED_PREDECESSOR_REQUIRED")
     target = approved["binding"]
     _, row, failed = b.recovered_prior(approved, {**policy, "binding": target}, state)
     old = failed["binding"]
-    previous = next(r for r in state["history"].values() if r["generation"] == 1)
-    previous_placement = previous.get("recoveryPlacement")
-    require(previous["slotOff"] is None and "failedQuiescent" in previous and previous_placement is not None
-            and previous_placement["approval"]["binding"] == old == policy["binding"]
-            and previous_placement["witness"]["observedAtMs"] <= row["hostClaimed"]["observedAtMs"]
-            and "recoveryPlacement" not in row, "INCIDENT_LINEAGE")
+    # validate_state proves a unique row for every generation. For this
+    # incident each preceding failure must have been placed before the next
+    # claim, with the exact same binding as the next authenticated failure.
+    require(old == policy["binding"] and "recoveryPlacement" not in row, "INCIDENT_LINEAGE")
+    history = sorted(state["history"].values(), key=lambda entry: entry["generation"])
+    for previous, successor in zip(history, history[1:]):
+        placed = previous.get("recoveryPlacement")
+        require(previous["slotOff"] is None and "failedQuiescent" in previous and placed is not None
+                and "failedQuiescent" in successor
+                and placed["approval"]["binding"] == successor["failedQuiescent"]["binding"]
+                and placed["approval"]["issuerSpkiSha256"] == policy["issuerSpkiSha256"]
+                and placed["witness"]["observedAtMs"] <= successor["hostClaimed"]["observedAtMs"],
+                "INCIDENT_LINEAGE")
+    # submit() forbids issuing a relaunch before the preceding placement.
+    require(history[-2]["recoveryPlacement"]["witness"]["observedAtMs"] <= state["lastIssuedAtMs"]
+            <= row["hostClaimed"]["observedAtMs"], "INCIDENT_LINEAGE")
     artifact = approved["artifact"]
     require(target == {**old, "sourceCommit": artifact["sourceCommit"], "archiveSha256": artifact["archiveSha256"]}
             and target["sourceCommit"] != old["sourceCommit"] and target["archiveSha256"] != old["archiveSha256"]
@@ -173,6 +183,7 @@ def validate_request(b, scope, request_raw, state, policy, now):
             and all(b.match(v, b.UUID) for v in (projection["stageOperationId"], edge["operationId"],
                                                  projection["activeDeploymentId"], projection["activeVersionId"]))
             and len({scope["operationId"], plan["operationId"], projection["stageOperationId"], edge["operationId"]}) == 4
+            and all(op not in state["history"] for op in (scope["operationId"], projection["stageOperationId"], edge["operationId"]))
             and b.hexstr(projection["sourceCommit"], 40) and projection["sourceCommit"] == edge["expectedMainSha"]
             and b.match(projection["catalogContractRevision"], HEX), "WORKFLOW_BINDING")
     expected_edge = {"version": 1, "operationId": edge["operationId"], "activeDeploymentId": projection["activeDeploymentId"],

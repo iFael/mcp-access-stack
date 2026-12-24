@@ -19,7 +19,7 @@ import {
 } from "../../../../packages/mcp-core/src/browser-only-lifecycle-close.js";
 import { browserOnlyConnectorUnavailable, classifyConnectorIngress, jsonResponse } from "../protocol.js";
 import type { AccountStorage } from "./account-store.js";
-import type { NativeOpenReport } from "./browser-native-provider.js";
+import type { NativeOpenReport, NativePeerStage } from "./browser-native-provider.js";
 import type { NativeMemberPeer } from "./native-browser-member-authority.js";
 import { isBrowserOnlyPhaseWireMessage, type BrowserOnlyPhaseObservation } from
   "../../../../packages/mcp-core/src/browser-only-phase-ipc.js";
@@ -89,6 +89,7 @@ type BrowserOnlyLaunchRequest = Readonly<{
  * verifies the same OAuth client in the enclosing slot transaction. */
 export type BrowserOnlyNativeProviderPort = Readonly<{
   catalogContractRevision(): string | null;
+  observePeer?(observed: TimelyBrowserOnlyBinding, stage: NativePeerStage): void;
   // Initial admission may complete under a live, exact boot reservation.
   // No public RPC arguments are provided to the enrollment authority.
   acknowledgePeer(tx: AccountStorage, observed: TimelyBrowserOnlyBinding):
@@ -452,6 +453,7 @@ export class BrowserOnlyConnectorLane {
             this.#lease = { observed, socket };
             accepted = response;
             trace?.mark("socket");
+            this.#observeNativePeer(this.#lease, "peer-socket-accepted");
           } catch {
             // No lease or fallback if attachment/acceptance is uncertain.
             if (socket) this.#close(socket);
@@ -617,9 +619,15 @@ export class BrowserOnlyConnectorLane {
       port.catalogContractRevision() === catalogContractRevision ? outcome.value : "denied";
   }
 
+  #observeNativePeer(lease: BrowserOnlyLease, stage: NativePeerStage): void {
+    try { this.transport.nativeProvider?.observePeer?.(lease.observed, stage); }
+    catch { /* Diagnostics cannot interrupt or grant admission. */ }
+  }
+
   #admitNativeScope(lease: BrowserOnlyLease, catalogContractRevision: string): void {
     this.#nativeProviderScope = { lease, catalogContractRevision, revision: 0,
       issuedAtMs: 0, expiresAtMs: lease.observed.binding.reservedUntilMs };
+    this.#observeNativePeer(lease, "peer-scope-admitted");
   }
 
   /** Called after the genuine host-claimed transaction, not by an RPC or
@@ -686,6 +694,7 @@ export class BrowserOnlyConnectorLane {
       try {
         socket.send(JSON.stringify({ type: "native-provider-lease", requestId, attemptId: b.attemptId,
           browserEpoch: b.browserEpoch, connectionGeneration: b.connectionGeneration, leaseRevision, issuedAtMs, expiresAtMs }));
+        if (leaseRevision === 1) this.#observeNativePeer(lease, "peer-lease-sent");
       } catch { this.#retire(lease); }
     });
   }
@@ -717,6 +726,7 @@ export class BrowserOnlyConnectorLane {
           if (this.#nativeProviderScope === scope && Date.now() >= scope.expiresAtMs) this.#retire(lease);
         });
       }, Math.max(0, pending.expiresAtMs - Date.now()));
+      if (pending.revision === 1) this.#observeNativePeer(lease, "peer-lease-confirmed");
       this.#nativeLaunchWake?.();
     });
   }
@@ -2184,6 +2194,7 @@ export class BrowserOnlyConnectorLane {
               envelope.slotRevision !== b.slotRevision) return;
           await this.#run(async () => {
             if (this.#nativeAdmission || this.#nativeProviderScope) return;
+            if (this.#lease === lease) this.#observeNativePeer(lease, "peer-scope-received");
             const disposition = await this.#nativeAdmissionDisposition(lease, revision);
             if (disposition === "ready") {
               this.#admitNativeScope(lease, revision);

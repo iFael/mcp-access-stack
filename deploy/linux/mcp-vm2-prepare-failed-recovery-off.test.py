@@ -70,7 +70,99 @@ def packaged(scope,body):
     return raw
 
 
+THIRD="00000000-0000-4000-8000-000000000008"
+NEXT_PREPARE="00000000-0000-4000-8000-000000000009"
+T3=T+6000
+
+
+def third_inputs():
+    """Synthetic history. Exercise the broker transitions without touching a host."""
+    scope,body,state,policy,_=inputs()
+    placement=body["approval"]
+    old=placement["binding"]
+    policy={**policy,"binding":old}
+    b.recovery_placement(placement,policy,state,b.validate_state,lambda:None,
+                         lambda q:q==placement,lambda:T+1000)
+    prior={"kind":"failed-before-peer",**{k:placement[k] for k in p.TUPLE_KEYS}}
+    intent=dict(zip(b.RECOVERY_INTENT,(3,THIRD,"recovery-relaunch",policy["policyRevision"],old,2,prior,T+2000,T+4000)))
+    wire=b.intent_bytes(intent)
+    digest=b.sha(wire)
+    b.submit(intent,wire,policy,state,b.validate_state,lambda:None,lambda:None,lambda:T+2500,
+             verify_recovery=lambda i,q:i==intent and q==placement)
+    failed=b.failed_quiescent({"intent":intent,"intentSha256":digest,"connectionGeneration":3},
+                              policy,state,b.validate_state,lambda:None,lambda:T+5000)
+    target={**old,"sourceCommit":"8"*40,"archiveSha256":"1"*64}
+    artifact={**placement["artifact"],"sourceCommit":target["sourceCommit"],"archiveSha256":target["archiveSha256"],
+              "manifestSha256":"0"*64,"bundleSha256":"b"*64,"runId":"987","artifactId":"654"}
+    identity={"operationId":THIRD,"intentSha256":digest,"hostQuiescentSha256":b.failed_host_sha(failed),"terminalSha256":"2"*64}
+    plan={**body["plan"],**identity,"oldGeneration":3,"oldCurrent":f"releases/release-{old['sourceCommit']}-{old['archiveSha256']}",
+          "binding":target,"artifact":artifact,"validFromMs":T3,"validUntilMs":T3+600000}
+    migration=b.sha(b.RECOVERY_MIGRATION_DOMAIN+b.compact(plan))
+    approval={**placement,**identity,"binding":target,"artifact":artifact,"approvedMigrationSha256":migration}
+    terminal={**body["terminalProjection"],**identity,"connectionGeneration":3,"verifiedAtMs":T3-500,"runId":"912",
+              "stageOperationId":"00000000-0000-4000-8000-000000000010"}
+    edge={**body["protectedPlan"],"terminalSha256":identity["terminalSha256"],"targetBinding":target,
+          "operationId":"00000000-0000-4000-8000-000000000011","approvedMigrationSha256":migration}
+    body={**body,"operationId":NEXT_PREPARE,"plan":plan,"approval":approval,"terminalProjection":terminal,"protectedPlan":edge}
+    scope={**scope,"operationId":NEXT_PREPARE,"approvedAtMs":T3+50,
+           "protectedPlanSha256":p.sha(b.compact({"plan":edge,"approval":approval}))}
+    return scope,body,state,policy
+
+
 class PrepareRecovery(unittest.TestCase):
+    def test_third_failure_requires_exact_contiguous_placement_history(self):
+        scope,body,state,policy=third_inputs()
+        before=copy.deepcopy(state)
+        plan,approval,old,deadline,generation=p.validate_request(b,scope,packaged(scope,body),state,policy,T3+100)
+        self.assertEqual((plan,approval,old,generation),(body["plan"],body["approval"],policy["binding"],3))
+        self.assertEqual(deadline,T3-500+p.FRESHNESS_MS)
+        self.assertEqual(state,before)
+
+    def test_third_failure_denies_bad_links_even_with_individually_valid_rows(self):
+        for operation,successor in ((fixture.OP,FAILED),(FAILED,THIRD)):
+            for case in ("time","binding","issuer","off"):
+                with self.subTest(previous=operation,case=case):
+                    scope,body,state,policy=third_inputs()
+                    row=state["history"][operation]
+                    placement=row["recoveryPlacement"]
+                    a=placement["approval"]
+                    at=placement["witness"]["observedAtMs"]
+                    if case=="time":
+                        at=state["history"][successor]["hostClaimed"]["observedAtMs"]+1
+                    if case=="binding":
+                        a["binding"]={**a["binding"],"archiveSha256":"7"*64}
+                        a["artifact"]={**a["artifact"],"archiveSha256":"7"*64}
+                    if case=="issuer":
+                        a["issuerSpkiSha256"]="8"*64
+                    placement["witness"]=b.placement_witness(a,at)
+                    if case=="off":
+                        del row["recoveryPlacement"],row["failedQuiescent"]
+                        row["slotOff"]=b.receipt("slot-off",operation,row["intentSha256"],at,row["generation"])
+                    b.validate_state(state)
+                    with self.assertRaisesRegex(p.Refused,"INCIDENT_LINEAGE"):
+                        p.validate_request(b,scope,packaged(scope,body),state,policy,T3+100)
+
+    def test_third_failure_denies_replay_stale_or_unreviewed_generation(self):
+        for case,reason in (("replay","WORKFLOW_BINDING"),("stale","APPROVAL_OR_TERMINAL_EXPIRED"),
+                            ("drift","RECOVERY_SCHEMA_OR_GENERATION"),("future","RECOVERY_SCHEMA_OR_GENERATION"),
+                            ("active","INCIDENT_LINEAGE"),("early_issue","INCIDENT_LINEAGE"),
+                            ("late_issue","INCIDENT_LINEAGE")):
+            with self.subTest(case=case):
+                scope,body,state,policy=third_inputs()
+                now=T3+100
+                if case=="replay":scope["operationId"]=body["operationId"]=FAILED
+                if case=="stale":now=body["terminalProjection"]["verifiedAtMs"]+p.FRESHNESS_MS
+                if case=="drift":body["terminalProjection"]["connectionGeneration"]=2
+                if case=="future":body["plan"]["oldGeneration"]=body["terminalProjection"]["connectionGeneration"]=4
+                if case=="early_issue":state["lastIssuedAtMs"]=T+999
+                if case=="late_issue":state["lastIssuedAtMs"]=T+2501
+                if case=="active":
+                    a=body["approval"]
+                    b.recovery_placement(a,{**policy,"binding":a["binding"]},state,b.validate_state,lambda:None,
+                                         lambda q:q==a,lambda:T3+75)
+                with self.assertRaisesRegex(p.Refused,reason):
+                    p.validate_request(b,scope,packaged(scope,body),state,policy,now)
+
     def test_exact_gen2_plan_preserves_history(self):
         scope,body,state,policy,_=inputs()
         before=copy.deepcopy(state)
@@ -185,21 +277,33 @@ class PrepareRecovery(unittest.TestCase):
                         self.assertEqual(calls[1],["/mock/systemctl","--system","reset-failed","--","test.service"])
 
     def test_effects_order_failed_verification_and_no_replay_after_partial_effect(self):
-        for scenario in ("success","invalid_signature","post_repin_failure","stale_pin"):
-            with self.subTest(scenario=scenario):
+        for generation,scenario in ((2,"success"),(2,"invalid_signature"),(2,"post_repin_failure"),
+                                    (2,"stale_pin"),(3,"success"),(3,"post_repin_failure")):
+            with self.subTest(generation=generation,scenario=scenario):
                 scope,body,state,policy,runtime=inputs()
+                now=T+1000
+                if generation==3:
+                    scope,body,state,policy=third_inputs()
+                    now=T3+1000
+                op,failed=scope["operationId"],body["plan"]["operationId"]
                 request=packaged(scope,body)
+                plan,_,old,deadline,actual_generation=p.validate_request(b,scope,request,state,policy,now)
+                self.assertEqual(actual_generation,generation)
                 scope_raw=b.compact(scope)+b"\n"
-                plan=body["plan"];old=policy["binding"];a=plan["artifact"]
+                a=plan["artifact"]
                 files={p.STATE/"slot.json":b.compact(state)+b"\n",p.LAUNCH_POLICY:b.compact(policy)+b"\n",
                        p.INSTALL_POLICY:b'{"enabled":false}\n',p.VERIFIER_POLICY:b.compact({"repositoryId":p.REPO_ID,"sourceCommit":old["sourceCommit"]})+b"\n"}
                 snap={"slotSha256":files[p.STATE/"slot.json"],"launchPolicySha256":files[p.LAUNCH_POLICY],
                       "installPolicySha256":files[p.INSTALL_POLICY],"verifierPolicySha256":files[p.VERIFIER_POLICY],
                       "unitSha256":b"pinned original unit","maintenanceSha256":None}
+                if generation==3:
+                    prior={"version":1,"operationId":PREPARE,"planSha256":"9"*64,
+                           "sourceCommit":old["sourceCommit"],"archiveSha256":old["archiveSha256"]}
+                    files[p.MAINTENANCE]=snap["maintenanceSha256"]=b.compact(prior)+b"\n"
                 trail=[]
                 modes={}
                 key="b"*64;candidate="candidate-"+a["sourceCommit"]+"-"+a["archiveSha256"][:16]
-                context=(snap,policy,plan,old,a,T+299_000,2,runtime,key,candidate)
+                context=(snap,policy,plan,old,a,deadline,generation,runtime,key,candidate)
                 mock=SimpleNamespace(read=lambda path,*_:files[path],validate_host=Mock(),systemd_failed_before_peer=Mock(),
                                      prove_masked_off_preinstall=Mock(),compact=b.compact,json=b.json,parse=b.parse,
                                      RECOVERY_MIGRATION_DOMAIN=b.RECOVERY_MIGRATION_DOMAIN)
@@ -226,19 +330,23 @@ class PrepareRecovery(unittest.TestCase):
                       patch.object(p,"durable_new",side_effect=write),patch.object(p,"durable_replace",side_effect=replace),
                       patch.object(p,"mask_failed_unit",side_effect=lambda *_:trail.append("unit-mask"))):
                     if scenario=="success":
-                        self.assertEqual(p.prepare(mock,scope,scope_raw,request,lambda:T+1000),
-                                         {"status":"recovery-pending-prepared-off","connectionGeneration":2})
-                        positions=[trail.index(name) for name in ("sig-before",FAILED+".off-prepare.started.json","maintenance.active.json",
+                        self.assertEqual(p.prepare(mock,scope,scope_raw,request,lambda:now),
+                                         {"status":"recovery-pending-prepared-off","connectionGeneration":generation})
+                        positions=[trail.index(name) for name in ("sig-before",failed+".off-prepare.started.json","maintenance.active.json",
                                        "launch-broker-policy.v1.json","unit-mask","policy.v1.json",
-                                       "sig-after",p.PENDING.name,PREPARE+".off-prepare.result.json")]
+                                       "sig-after",p.PENDING.name,op+".off-prepare.result.json")]
                         self.assertEqual(positions,sorted(positions))
+                        receipt=b.parse(files[p.AUDIT/(op+".off-prepare.result.json")])
+                        self.assertEqual((receipt["failedOperationId"],receipt["connectionGeneration"]),(failed,generation))
+                        if generation==3:
+                            self.assertEqual(files[p.AUDIT/(op+".maintenance.before")],snap["maintenanceSha256"])
                         pending=b.parse(files[p.PENDING])
                         self.assertEqual(set(pending),set(b.TRANSITION_GRANT))
                         self.assertLessEqual(pending["expiresAt"]*1000,plan["validUntilMs"])
                         self.assertEqual(pending["expectedCurrent"],plan["oldCurrent"])
                         self.assertFalse(b.parse(files[p.LAUNCH_POLICY])["enabled"])
-                        self.assertEqual(modes[p.ACQUISITION/(PREPARE+".result.json")],0o600)
-                        self.assertEqual(modes[p.ACQUISITION/(PREPARE+".maintenance.json")],0o600)
+                        self.assertEqual(modes[p.ACQUISITION/(op+".result.json")],0o600)
+                        self.assertEqual(modes[p.ACQUISITION/(op+".maintenance.json")],0o600)
                         self.assertEqual(modes[p.PENDING],0o400)
                         marker=b.parse(files[p.MAINTENANCE])
                         with patch.object(b,"read",side_effect=lambda path,*_:files[path]):
@@ -248,16 +356,16 @@ class PrepareRecovery(unittest.TestCase):
                     else:
                         reason="PREPARATION_CAS_CHANGED" if scenario=="stale_pin" else "SIGNED_ARTIFACT_VERIFICATION"
                         with self.assertRaisesRegex(p.Refused,reason):
-                            p.prepare(mock,scope,scope_raw,request,lambda:T+1000)
+                            p.prepare(mock,scope,scope_raw,request,lambda:now)
                         self.assertNotIn(p.PENDING,files)
-                        self.assertNotIn(p.ACQUISITION/(PREPARE+".result.json"),files)
+                        self.assertNotIn(p.ACQUISITION/(op+".result.json"),files)
                         if scenario in ("invalid_signature","stale_pin"):
                             self.assertEqual(trail,["sig-before"])
                     self.assertEqual(files[p.STATE/"slot.json"],snap["slotSha256"])
                     if scenario in ("success","post_repin_failure"):
-                        next_scope={**scope,"operationId":"00000000-0000-4000-8000-000000000009"}
+                        next_scope={**scope,"operationId":"00000000-0000-4000-8000-000000000012"}
                         with self.assertRaisesRegex(p.Refused,"RECOVERY_PREPARE_RECONCILIATION_REQUIRED"):
-                            p.prepare(mock,next_scope,scope_raw,request,lambda:T+1000)
+                            p.prepare(mock,next_scope,scope_raw,request,lambda:now)
 
 
 if __name__=="__main__":unittest.main(verbosity=2)
