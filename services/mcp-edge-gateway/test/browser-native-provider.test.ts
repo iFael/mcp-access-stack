@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@jest/globals";
 import { isNativeBrowserProviderToolCall } from "@mcp-access-stack/edge-protocol/browser-provider-tools";
-import { prepareNativeBrowserProviderRequest, runNativeBrowserProvider } from "../src/control-plane/browser-native-provider.js";
+import { encodeNativeBrowserRelayEnvelope, prepareNativeBrowserProviderRequest, runNativeBrowserProvider } from "../src/control-plane/browser-native-provider.js";
 
 const runtimeId = "rt_4b46ac28-5b15-4c70-9093-982ef52520fe";
 const browserEpoch = "ec1bbb21-481a-4dbd-a8b2-feb96694b626";
@@ -8,6 +8,27 @@ const rpc = (name: string, args: Record<string, unknown> = {}) =>
   ({ jsonrpc: "2.0", id: 42, method: "tools/call", params: { name, arguments: args } });
 
 describe("native Browser provider relay", () => {
+  it("keeps oversized serialized requests off the native WebSocket", () => {
+    const envelope = {
+      type: "http-request",
+      protocolVersion: 3,
+      requestId: "984ad58a-92c7-48c8-8ab0-02ca29c64562",
+      method: "POST",
+      path: "/mcp",
+      headers: { "mcp-session-id": "existing-native-session" },
+      body: "",
+      principal: { ownerScope: "owner", userId: "fixture-owner", subject: "fixture-owner", scopes: ["workspaces:read"] },
+    };
+    const bytes = (entry: typeof envelope) => new TextEncoder().encode(JSON.stringify(entry)).byteLength;
+    const body = "a".repeat(4096 - bytes(envelope) - 2);
+    const atLimit = { ...envelope, body: body + "é" };
+    const aboveLimit = { ...atLimit, body: body + "éa" };
+    expect(bytes(atLimit)).toBe(4096);
+    expect(bytes(aboveLimit)).toBe(4097);
+    expect(encodeNativeBrowserRelayEnvelope(atLimit)).toBe(JSON.stringify(atLimit));
+    expect(encodeNativeBrowserRelayEnvelope(aboveLimit)).toBeNull();
+  });
+
   it("forwards the existing normalized call once and correlates the same target both times", async () => {
     let checks = 0;
     let sends = 0;

@@ -1,5 +1,14 @@
 import { isNativeBrowserProviderToolCall } from "@mcp-access-stack/edge-protocol/browser-provider-tools";
 
+// The signed VM2 transport keeps its 4 KiB receiver limit after handoff.
+const MAX_NATIVE_RELAY_BYTES = 4_096;
+const wireEncoder = new TextEncoder();
+
+export function encodeNativeBrowserRelayEnvelope(envelope: object): string | null {
+  const wire = JSON.stringify(envelope);
+  return wireEncoder.encode(wire).byteLength <= MAX_NATIVE_RELAY_BYTES ? wire : null;
+}
+
 export type NativeOpenStage = "route" | "request" | "session-id" | "oauth" | "oauth-expiring" | "membership" |
   "provider-check" | "provider-busy" | "recovery-observation-active" | "provider-storage" | "boot-policy" |
   "quiescence" | "enrollment" | "consent" |
