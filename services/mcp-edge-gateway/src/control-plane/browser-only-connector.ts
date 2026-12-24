@@ -32,6 +32,7 @@ import type { BrowserOnlyViewerSelection } from "./browser-only-viewer-consent.j
 import { createBrowserOnlyViewerWireResponse } from "./browser-only-viewer-wire-response.js";
 import { BROWSER_ONLY_VIEWER_WIRE_MAX_MS } from "./browser-only-viewer-wire-protocol.js";
 import type { BrowserOnlyWirePossession } from "./browser-only-wire.js";
+import type { BrowserOnlyAttachDiagnostic } from "./browser-only-attach-diagnostic.js";
 import { selectRegisteredBrowserOnlyRuntime } from "./browser-only-route-policy.js";
 import { parseBrowserOnlyTabsReply, unavailableBrowserOnlyTabs, type BrowserOnlyTabsResult } from "./browser-only-tabs.js";
 import {
@@ -408,6 +409,7 @@ export class BrowserOnlyConnectorLane {
 
   async accept(
     request: Request, acceptSocket: (socket: WebSocket, tags: string[]) => void, wireProof?: BrowserOnlyWirePossession,
+    trace?:BrowserOnlyAttachDiagnostic,
   ): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname !== "/connector" || classifyConnectorIngress(request, url) !== "browser-only") {
@@ -424,6 +426,7 @@ export class BrowserOnlyConnectorLane {
       let acceptanceAttempted = false;
       const binding = await verifyAndBindBrowserOnlyInitialProof(this.storage, policy, presentation.attemptId, presentation.proof,
         observed => this.#run(async () => {
+          trace?.mark("lane");
           const incumbent = this.#lease;
           if (incumbent) {
             if (incumbent.socket.readyState === 1 && await this.#current(incumbent.observed) &&
@@ -448,11 +451,12 @@ export class BrowserOnlyConnectorLane {
             acceptSocket(socket, [BROWSER_ONLY_CONNECTOR_TAG]);
             this.#lease = { observed, socket };
             accepted = response;
+            trace?.mark("socket");
           } catch {
             // No lease or fallback if attachment/acceptance is uncertain.
             if (socket) this.#close(socket);
           }
-        }), wireProof !== undefined, request.signal);
+        }), wireProof !== undefined, request.signal,trace);
       if (accepted) return accepted;
       // On the wire an uncertain committed proof or attempted acceptance is
       // not a definitive denial. Never disclose the attempt or proof.

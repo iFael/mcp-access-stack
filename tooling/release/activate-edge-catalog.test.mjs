@@ -588,12 +588,16 @@ test("recovery placement must revalidate exact protected witness before one meta
  const before={...provenance(),status:"matching_script",scriptEtagEqual:true,vm2BindingDelta:"added",runtimeMetadataParity:"matching",
    ...(CATALOG.plannedRequestSignalOptIn?{plannedRequestSignalOptIn:{activePrevious:false,activeTarget:true,referenceTarget:true}}:{})};
  assert.equal(verifyProvenance(before,recovering,"before"),true);
+ const replacing={...before,vm2BindingDelta:"unchanged",vm2RecoveryPreserveState:"placement"};
+ assert.equal(verifyProvenance(replacing,recovering,"before"),true);
+ assert.throws(()=>verifyProvenance({...replacing,vm2RecoveryPreserveState:"observe"},recovering,"before"),/EDGE_CATALOG_DEPLOYMENT_CAS_MISMATCH/u);
  const readStageInventory=async()=>({count:1,versionId:TARGET});
  const codeHealth={...health("deployed"),activeContractRevision:CATALOG.targetRevision,expectedContractRevision:CATALOG.targetRevision,
    runtime:{catalogContractRevision:CATALOG.targetRevision,toolCount:CATALOG.targetToolCount}};
- for(const verifyRotation of [undefined,async()=>{throw Error("changed terminal/placement");}]){
+ for(const [source,verifyRotation] of [[before,undefined],[before,async()=>{throw Error("changed terminal/placement");}],
+   [replacing,undefined],[replacing,async()=>{throw Error("changed terminal/placement");}]]){
    let posts=0;
-   await assert.rejects(deployOnce(recovering,{compare:async()=>before,codeOnly:true,verifyRotation,readStageInventory,
+   await assert.rejects(deployOnce(recovering,{compare:async()=>source,codeOnly:true,verifyRotation,readStageInventory,
      fetchImpl:async(_url,request)=>{if(request.method==="POST")posts++;return response(codeHealth);}
    }),/EDGE_CATALOG_VM2_ROTATION_WITNESS_UNVERIFIED/u);
    assert.equal(posts,0);

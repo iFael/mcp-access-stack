@@ -78,8 +78,13 @@ test("observe-only and placement metadata deltas add exact bindings and preserve
  assert.notEqual(recoverySourceBindingState(before,"preserve",comparePreserve),"ready");
  assert.equal(recoverySourceBindingState(pl,"preserve",comparePreserve),"ready");
  assert.equal(recoveryBindingDelta(pl,pl,"preserve",comparePreserve),"unchanged");
- for(const lane of ["observe","terminal","placement"]){
-   assert.notEqual(recoverySourceBindingState(pl,lane,comparePreserve),"ready");
+ assert.notEqual(recoverySourceBindingState(pl,"observe",comparePreserve),"ready");
+ for(const lane of ["terminal","placement"]){
+   assert.equal(recoverySourceBindingState(pl,lane,comparePreserve),"ready");
+   assert.equal(recoveryBindingDelta(pl,pl,lane,comparePreserve),"unchanged");
+   assert.equal(recoveryBindingDelta(pl,obs,lane,comparePreserve),"different");
+   const malformed={...pl,[PLACEMENT]:{type:"plain_text",text:"unexpected"}};
+   assert.equal(recoverySourceBindingState(malformed,lane,comparePreserve),"unverified");
  }
  for(const bad of [obs,{...pl,[PLACEMENT]:{type:"plain_text",text:"unexpected"}},
    {...pl,[PLACEMENT]:{type:"secret_text",text:"unexpected"}},

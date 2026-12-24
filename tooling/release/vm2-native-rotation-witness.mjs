@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { compareWorkerVersions } from "./compare-cloudflare-worker-versions.mjs";
 const run = promisify(execFile);
 import { readFinalVm2OffArtifact } from "../../deploy/linux/read-final-vm2-off-artifact.mjs";
-import {composeRecoveryPlacementMetadata} from "./edge-vm2-recovery-metadata.mjs";
+import {composeRecoveryPlacementMetadata,expectedVm2BindingDelta} from "./edge-vm2-recovery-metadata.mjs";
 import { readVm2StageReceiptLines } from "./vm2-stage-receipt-lines.mjs";
 import {assertReviewedOriginalPlan,recoveryPlacementStageSource,reviewedStageWorkflowId} from "./vm2-reviewed-stage-continuation.mjs";
 
@@ -414,7 +414,7 @@ async function observeRecoveryMetadataDeployment(env,locator,phase) {
     referenceVersionId:target,vm2Lane:lane,vm2Rotation:false,vm2Automation:readVm2AutomationBindings(env)});
   if(proof?.worker!=="mcp-access-stack"||proof.activeDeploymentId!==locator.activeDeploymentId||proof.activeVersionId!==locator.activeVersionId||
     proof.referenceVersionId!==target||proof.referenceVersionSource!=="wrangler"||proof.runtimeMetadataParity!=="matching"||proof.vm2SourceBindings!=="ready"||
-    proof.vm2BindingDelta!==(phase==="activate"?"added":"unchanged")||proof.referenceBindingInspection?.namePresence!=="present"||
+    proof.vm2BindingDelta!==(phase==="activate"?expectedVm2BindingDelta(lane,false,proof.vm2RecoveryPreserveState):"unchanged")||proof.referenceBindingInspection?.namePresence!=="present"||
     proof.referenceBindingInspection?.type!=="secret_text"||proof.scriptEtagEqual!==true||proof.status!=="matching_script")deny();
   return {activeDeploymentId:proof.activeDeploymentId,activeVersionId:proof.activeVersionId,candidateVersionId:phase==="activate"?target:null,
     observedAtMs:Date.now(),apiEvidenceSha256:witnessCommitment(proof)};

@@ -4,7 +4,8 @@ import { firstAdmissionRecoveryGrantSha256,type FirstAdmissionRecoveryGrant } fr
 import { readCurrentNativeBrowserProviderConsent } from "./native-browser-provider-authority.js";
 import type { PendingBrowserOnlyEnrollment } from "./browser-only-pending-enrollment.js";
 import { readNativeApprovedArtifact,type NativeApprovedArtifact,type BrowserOnlyInitialEnrollmentPolicy } from "./runtime.js";
-import { readVm2RecoveryPlacementContext, readVm2RecoveryPlacementRecord,type Vm2LaunchReadTransaction,type Vm2RecoveryPlacement } from "./browser-only-launch-intent.js";
+import { readRecoveryHistoricalProofCeiling,readVm2RecoveryPlacementContext,
+ type Vm2FailedLaunchSnapshot,type Vm2LaunchReadTransaction,type Vm2RecoveryPlacement } from "./browser-only-launch-intent.js";
 const same=(a:unknown,b:unknown)=>JSON.stringify(a)===JSON.stringify(b);
 function exact(raw:unknown,keys:readonly string[]):raw is Record<string,unknown>{
   return !!raw&&typeof raw==="object"&&!Array.isArray(raw)&&Object.keys(raw).length===keys.length&&keys.every(k=>Object.hasOwn(raw,k));
@@ -59,8 +60,7 @@ export function matchesVm2RecoveryPlacementWitness(raw:unknown,a:Vm2RecoveryPlac
 export async function readVerifiedRecoveryPlacementContext(tx:Vm2LaunchReadTransaction,policy:BrowserOnlyInitialEnrollmentPolicy,
   t:Vm2FailedBeforePeerTerminal,b:Vm2LaunchBootBinding){
  const approval=await verifiedRecoveryPlacementApproval(policy.recoveryPlacementApproval,policy,t,b);
- const witness=approval&&await readVm2RecoveryPlacementRecord(tx,t,b);
- return approval&&matchesVm2RecoveryPlacementWitness(witness,approval)?readVm2RecoveryPlacementContext(tx,t,b):null;
+ return approval?readVm2RecoveryPlacementContext(tx,t,b,witness=>matchesVm2RecoveryPlacementWitness(witness,approval)):null;
 }
 
 /** Decode only historical proof validity. The expired/consumed reservation is
@@ -86,4 +86,16 @@ export async function historicalRecoveryProofCeiling(tx:Vm2LaunchReadTransaction
     f.placementSha256!==p.placementSha256||f.ingressSha256!==policy.deploymentIngress?.ingressSha256)return null;
   return i.expiresAtMs;
  }catch{return null;}
+}
+
+/** A publisher may observe a failed recovery while its predecessor placement
+ * is still active. Prove that exact placement and spent grant from the journal. */
+export async function verifyFailedRecoveryPlacementLineage(tx:Vm2LaunchReadTransaction,policy:BrowserOnlyInitialEnrollmentPolicy,
+  enrollment:PendingBrowserOnlyEnrollment,failed:Vm2FailedLaunchSnapshot,terminal:Vm2FailedBeforePeerTerminal):Promise<boolean>{
+  if(failed.intent.version!==3)return false;
+  const generation=terminal.connectionGeneration;
+  const history=await readRecoveryHistoricalProofCeiling(tx,generation,generation,Date.now());
+  return !!history&&history.intentSha256===failed.intentSha256&&same(history.intent,failed.intent)&&
+    !!await readVerifiedRecoveryPlacementContext(tx,policy,history.terminal,failed.intent.binding)&&
+    await historicalRecoveryProofCeiling(tx,policy,enrollment,history)===failed.intent.expiresAtMs;
 }

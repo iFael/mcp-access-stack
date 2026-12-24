@@ -13,6 +13,7 @@ import { guardedVm2LaunchConfig, readVm2LaunchStageSecrets, readVm2NativeStageSe
   readVm2NativeRotationStageSecrets, vm2NativeRotation, vm2RolloutLane,isRecoveryLane, VM2_LAUNCH_STAGE_CONFIG } from "./edge-vm2-launch-rollout.mjs";
 import { operationTag, readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
 import { readStageNativeRotationWitness,readStageRecoveryPlacementMetadata,witnessCommitment } from "./vm2-native-rotation-witness.mjs";
+import { expectedVm2BindingDelta } from "./edge-vm2-recovery-metadata.mjs";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const HEX32 = /^[a-f0-9]{32}$/u;
@@ -198,7 +199,7 @@ async function activeSnapshot(input) {
     if(!["absent","configured"].includes(comparison.vm2RecoveryAutomationBaseline))deny("VM2_BASELINE_UNVERIFIED");
     return {...baseline,recoveryAutomationBaseline:comparison.vm2RecoveryAutomationBaseline};
   }
-  if(input.vm2Lane==="recovery-preserve"){
+  if(["recovery-preserve","recovery-placement","recovery-terminal"].includes(input.vm2Lane)){
     const recoveryPreserveState=comparison.vm2RecoveryPreserveState;
     if(!["observe","placement"].includes(recoveryPreserveState))deny("VM2_BASELINE_UNVERIFIED");
     return {...baseline,recoveryPreserveState};
@@ -394,7 +395,7 @@ async function main() {
       referenceVersionId: uploaded, vm2Lane: input.vm2Lane, vm2Rotation: input.vm2Rotation,vm2Automation:input.vm2Automation });
     verifyNoTrafficChange(baseline, { deploymentId: comparison.activeDeploymentId, activeVersionId: comparison.activeVersionId,
       recoveryPreserveState:comparison.vm2RecoveryPreserveState });
-    if (comparison.vm2BindingDelta !== (input.vm2Rotation || ["preserve","recovery-preserve"].includes(input.vm2Lane) ? "unchanged" : "added") || comparison.runtimeMetadataParity !== "matching" ||
+    if (comparison.vm2BindingDelta !== expectedVm2BindingDelta(input.vm2Lane,input.vm2Rotation,comparison.vm2RecoveryPreserveState) || comparison.runtimeMetadataParity !== "matching" ||
         (["preserve","recovery-preserve"].includes(input.vm2Lane) ? comparison.scriptEtagEqual !== false || comparison.status !== "different_script" :
           input.vm2Rotation ? typeof comparison.scriptEtagEqual !== "boolean" ||
           comparison.status !== (comparison.scriptEtagEqual ? "matching_script" : "different_script") :

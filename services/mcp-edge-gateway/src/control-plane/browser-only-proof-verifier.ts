@@ -10,6 +10,7 @@ import {
   type BrowserOnlyInitialProofReservation, type PendingBrowserOnlyEnrollment,
 } from "./browser-only-pending-enrollment.js";
 import type { BrowserOnlyInitialEnrollmentPolicy } from "./runtime.js";
+import type { BrowserOnlyAttachDiagnostic } from "./browser-only-attach-diagnostic.js";
 
 const algorithm = "Ed25519";
 const proofType = "mcp-browser-only-proof+jwt";
@@ -203,13 +204,14 @@ type InitialProofResult = Readonly<
  * signer, fallback or browser effect is produced here. */
 export async function verifyAndConsumeBrowserOnlyInitialProof(
   storage: InitialProofStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown, proof: unknown,
-  requireAuthenticatedHost = false, signal?: AbortSignal,
+  requireAuthenticatedHost = false, signal?: AbortSignal, trace?: BrowserOnlyAttachDiagnostic,
 ): Promise<InitialProofResult> {
   if (signal?.aborted || !isBrowserOnlyInitialProofAttemptId(attemptId) || typeof proof !== "string" ||
       !proof.length || proof.length > maximumProofLength || typeof storage?.transaction !== "function") return { kind: "denied" };
   let attempted = false;
   try {
     const expected = await storage.transaction(tx => readCurrentBrowserOnlyInitialProofContext(tx, policy, attemptId));
+    trace?.mark("proof-read");
     if (signal?.aborted || !expected || (requireAuthenticatedHost &&
         expected.challengeStorageKey !== browserOnlyAuthenticatedProofChallengeKey(expected.challenge.registrationId))) {
       return { kind: "denied" };
@@ -227,6 +229,7 @@ export async function verifyAndConsumeBrowserOnlyInitialProof(
       windowStartsAtMs: issuedAtMs, windowExpiresAtMs: expiresAtMs,
     }, () => { lastVerifierSampleMs = Date.now(); return lastVerifierSampleMs; },
     "mcp-browser-only-initial-proof-v2+jwt", { nonce, slotRevision });
+    trace?.mark("signature");
     if (signal?.aborted || !verified || !isEpochMs(lastVerifierSampleMs)) return { kind: "denied" };
 
     const decision = await storage.transaction(async tx => {
@@ -243,6 +246,7 @@ export async function verifyAndConsumeBrowserOnlyInitialProof(
       }
       return { afterWrite, reservation };
     });
+    trace?.mark("reservation");
     if (!decision) return { kind: "denied" };
     const acknowledgement = Date.now();
     if (signal?.aborted || !isEpochMs(acknowledgement) || acknowledgement < decision.afterWrite ||
@@ -273,9 +277,9 @@ export async function verifyAndBindBrowserOnlyInitialProof(
   storage: InitialProofStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown, proof: unknown,
   // Optional internal continuation of this invocation, never a readback or RPC.
   onBound?: (observation: TimelyBrowserOnlyBinding) => Promise<void>,
-  requireAuthenticatedHost = false, signal?: AbortSignal,
+  requireAuthenticatedHost = false, signal?: AbortSignal, trace?: BrowserOnlyAttachDiagnostic,
 ): Promise<InitialProofBindingResult> {
-  const reserved = await verifyAndConsumeBrowserOnlyInitialProof(storage, policy, attemptId, proof, requireAuthenticatedHost, signal);
+  const reserved = await verifyAndConsumeBrowserOnlyInitialProof(storage, policy, attemptId, proof, requireAuthenticatedHost, signal, trace);
   if (reserved.kind === "denied") return reserved;
   if (reserved.kind === "unconfirmed") return { ...reserved, phase: "reserve" };
   if (signal?.aborted) return { kind: "unconfirmed", attemptId: reserved.attemptId, phase: "reserve" };
@@ -310,6 +314,7 @@ export async function verifyAndBindBrowserOnlyInitialProof(
       }
       return { binding, afterWrite };
     });
+    trace?.mark("binding");
     if (signal?.aborted) return { kind: "unconfirmed", attemptId: reserved.attemptId, phase: "bind" };
     if (!decision) return { kind: "denied" };
     const acknowledgement = Date.now();

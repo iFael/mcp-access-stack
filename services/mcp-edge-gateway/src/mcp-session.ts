@@ -169,6 +169,7 @@ import {
   authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrowserOnlyIngress, readBrowserOnlyChallengeWireProof,
   type BrowserOnlyProtectedWireGate,
 } from "./control-plane/browser-only-wire.js";
+import { createBrowserOnlyAttachDiagnostic } from "./control-plane/browser-only-attach-diagnostic.js";
 
 const EDGE_CONNECTOR_RECONNECT_GRACE_MS = 3_000;
 const EDGE_CONNECTOR_RECONNECT_POLL_MS = 50;
@@ -1085,11 +1086,20 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         ? this.handleConnectorUpgrade(request) : browserOnlyConnectorUnavailable();
       const lane = this.#browserOnlyLane;
       if (!lane || (intent.kind !== "issue" && intent.kind !== "attach")) return browserOnlyConnectorUnavailable();
-      const policy = await authorizeBrowserOnlyWire(this.#browserOnlyWireGate, request, url, this.edgeEnv, "durable-object", intent.kind);
-      if (!policy) return browserOnlyConnectorUnavailable();
       if (intent.kind === "attach") {
-        return lane.accept(request, (socket, tags) => this.ctx.acceptWebSocket(socket, tags), intent.possession);
+        const trace=this.edgeEnv.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"?
+          createBrowserOnlyAttachDiagnostic("durable-object",request.signal):undefined;
+        try {
+          if(!await authorizeBrowserOnlyWire(this.#browserOnlyWireGate,request,url,this.edgeEnv,"durable-object","attach",()=>trace?.mark("credential")))
+            return browserOnlyConnectorUnavailable();
+          trace?.mark("gate");
+          return await lane.accept(request,(socket,tags)=>this.ctx.acceptWebSocket(socket,tags),intent.possession,trace);
+        } finally {
+          trace?.finish();
+        }
       }
+      const policy = await authorizeBrowserOnlyWire(this.#browserOnlyWireGate, request, url, this.edgeEnv, "durable-object", "issue");
+      if (!policy) return browserOnlyConnectorUnavailable();
       const proof = await readBrowserOnlyChallengeWireProof(request);
       if (proof === null || request.signal.aborted) return browserOnlyConnectorUnavailable();
       const result = await issueBrowserOnlyChallengeFromRequest(this.ctx.storage, policy, proof,

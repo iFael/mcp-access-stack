@@ -1,4 +1,5 @@
 import "./edge-vm2-recovery-metadata.test.mjs";
+import { expectedVm2BindingDelta } from "./edge-vm2-recovery-metadata.mjs";
 import assert from "node:assert/strict";
 import { readFile, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -821,6 +822,13 @@ test("recovery observation is read-only metadata, placement adds exact approval 
  assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-observe",false,auto),"unverified");
  assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-placement",false,auto),"ready");
  assert.equal(observeVm2LaunchSourceBindings(obs,"recovery-terminal",false,auto),"ready");
+ assert.equal(observeVm2LaunchSourceBindings(place,"recovery-terminal",false,auto),"ready");
+ assert.equal(observeVm2LaunchSourceBindings(place,"recovery-placement",false,auto),"ready");
+ assert.equal(observeVm2LaunchBindingDelta(place,place,"recovery-terminal",false,auto),"unchanged");
+ assert.equal(expectedVm2BindingDelta("recovery-placement",false,"placement"),"unchanged");
+ assert.equal(expectedVm2BindingDelta("recovery-placement",false,"observe"),"added");
+ assert.equal(observeVm2LaunchBindingDelta(place,obs,"recovery-placement",false,auto),"different");
+ assert.equal(observeVm2LaunchBindingDelta(place,{...place,unrelated:{type:"plain_text",text:"changed"}},"recovery-placement",false,auto),"different");
  const recoveryPreserve={vm2Lane:"recovery-preserve",vm2Automation:auto};
  const preserved=guardedVm2LaunchConfig(base,"/tmp/wrangler.jsonc","recovery-preserve",false,auto,"observe");
  assert.deepEqual(bindings(preserved),obs);

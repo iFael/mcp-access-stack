@@ -17,6 +17,7 @@ import {
 
 import { authorizeBrowserOnlyWire, classifyBrowserOnlyWire, createDeploymentBrowserOnlyIngress,
   type BrowserOnlyProtectedWireGate } from "./control-plane/browser-only-wire.js";
+import { createBrowserOnlyAttachDiagnostic } from "./control-plane/browser-only-attach-diagnostic.js";
 
 import { authorizeBrowserOnlyLaunchRelay, isBrowserOnlyLaunchRelayRequest } from "./control-plane/browser-only-launch-relay.js";
 import { authorizeNativeVm2RotationReceipt, isNativeVm2RotationReceiptRequest,
@@ -141,11 +142,20 @@ async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOn
       if (intent.kind !== "unmarked") {
         // A marked request never goes through legacy bearer verification.
         const gate = browserOnlyGate ?? createDeploymentBrowserOnlyIngress(env, { stage: "worker" })?.gate;
-        if ((intent.kind !== "issue" && intent.kind !== "attach") ||
-            !await authorizeBrowserOnlyWire(gate, request, url, env, "worker", intent.kind)) {
-          return browserOnlyConnectorUnavailable();
+        if (intent.kind !== "issue" && intent.kind !== "attach") return browserOnlyConnectorUnavailable();
+        const trace=env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"&&intent.kind==="attach"?
+          createBrowserOnlyAttachDiagnostic("worker",request.signal):undefined;
+        try {
+          const policy=await authorizeBrowserOnlyWire(gate,request,url,env,"worker",intent.kind,()=>trace?.mark("credential"));
+          if(!policy)return browserOnlyConnectorUnavailable();
+          if(!trace)return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
+          trace.mark("forward");
+          const response=await env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
+          if(response.status===101)trace.mark("socket");
+          return response;
+        } finally {
+          trace?.finish();
         }
-        return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
       }
       if (classifyConnectorIngress(request, url) !== "legacy-primary") return browserOnlyConnectorUnavailable();
       const admission = await decideConnectorAdmission({

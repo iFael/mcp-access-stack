@@ -330,8 +330,8 @@ export type NativeRecoveryMetadataRequest=Readonly<{receipt:NativeRotationReceip
   approval:RecoveryApproval|null;catalogContractRevision:string;artifactSourceCommit:string}>;
 export type NativeRecoveryMetadataAuthorization=Readonly<{request:NativeRecoveryMetadataRequest;authorization:NativeRotationOidcAuthorization}>;
 function recoveryMetadataPolicy(env:NativeRotationReceiptEnv):OidcPolicy|null{
-  // Observe-only mode has no placement approval and cannot reserve or sign recovery.
-  return env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"&&env.MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY===undefined?policy(env):null;
+  // The durable-object reader independently checks active placement lineage.
+  return env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"?policy(env):null;
 }
 export function readNativeRecoveryMetadataRequest(x:unknown):NativeRecoveryMetadataRequest|null{
   if(!exact(x,["receipt","kind","approval","catalogContractRevision","artifactSourceCommit"])||!matches(x.catalogContractRevision,HEX64)||
@@ -397,6 +397,7 @@ async function recoveryMetadataBody(r:NativeRotationRequestReader):Promise<Nativ
 }
 export async function authorizeNativeRecoveryMetadataReceipt(r:NativeRotationRequestReader,env:NativeRotationReceiptEnv):Promise<NativeRecoveryMetadataAuthorization|null>{
   const p=recoveryMetadataPolicy(env);if(!p||!recoveryMetadataRoute(r,env))return null;
+  const placement=env.MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY;
   const token=r.headers.get("authorization")?.match(/^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/)?.[1];
   if(!token||token.length>16384)return null;
   try{
@@ -406,17 +407,20 @@ export async function authorizeNativeRecoveryMetadataReceipt(r:NativeRotationReq
       algorithms:["RS256"],requiredClaims:["iss","aud","sub","iat","nbf","exp","jti"],maxTokenAge:60});
     const authorization=readNativeRecoveryMetadataOidcClaims(payload,request,audience,p),current=recoveryMetadataPolicy(env);
     if(protectedHeader.alg!=="RS256"||!matches(protectedHeader.kid,/^[A-Za-z0-9_-]{1,128}$/)||
-      !authorization||!current||JSON.stringify(current)!==JSON.stringify(p)||!recoveryMetadataRoute(r,env))return null;
+      !authorization||!current||JSON.stringify(current)!==JSON.stringify(p)||
+      env.MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY!==placement||!recoveryMetadataRoute(r,env))return null;
     const admitted=Object.freeze({request,authorization});recoveryMetadataVerified.add(admitted);return admitted;
   }catch{return null;}
 }
 export async function serveNativeRecoveryMetadataReceipt(r:NativeRotationRequestReader,env:NativeRotationReceiptEnv,
   readOnce:(a:NativeRecoveryMetadataAuthorization,signal:AbortSignal)=>Promise<unknown>):Promise<Response>{
+  const placement=env.MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY;
   const initial=recoveryMetadataPolicy(env),a=await authorizeNativeRecoveryMetadataReceipt(r,env);
   if(!initial||!a)return hidden();
   try{
     const witness=await readOnce(a,r.signal);
     if(r.signal.aborted||Date.now()>=a.authorization.expiresAtMs||JSON.stringify(recoveryMetadataPolicy(env))!==JSON.stringify(initial)||
+      env.MCP_VM2_NATIVE_RECOVERY_PLACEMENT_POLICY!==placement||
       !exact(witness,["activeDeploymentId","activeVersionId","catalogContractRevision","priorIntent","priorIntentSha256","terminal","consent","placementWitness"])||
       witness.activeDeploymentId!==a.request.receipt.activeDeploymentId||witness.activeVersionId!==a.request.receipt.activeVersionId||
       witness.catalogContractRevision!==a.request.catalogContractRevision||
