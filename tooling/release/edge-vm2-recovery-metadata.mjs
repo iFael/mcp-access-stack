@@ -64,7 +64,7 @@ export function recoveryBindingDelta(before,after,mode,comparePreserve,automatio
       for(const name of Object.keys(automation))delete withoutAutomation[name];
       if(comparePreserve(a,withoutAutomation,"preserve",false,null)!=="unchanged")return "different";
     }
-    if(sa===sb&&(mode==="observe"&&["dark","observe"].includes(sa)||mode==="terminal"&&sa==="observe"||
+    if(sa===sb&&(mode==="observe"&&["dark","observe"].includes(sa)||mode==="terminal"&&["observe","placement"].includes(sa)||
       mode==="preserve"&&["observe","placement"].includes(sa)||
       mode==="placement"&&["observe","placement"].includes(sa)))return "unchanged";
     return (mode==="observe"&&sa==="dark"&&sb==="observe"||mode==="placement"&&sa==="observe"&&sb==="placement")?"added":"different";
@@ -75,10 +75,16 @@ export function recoverySourceBindingState(value,mode,comparePreserve,automation
     const a=map(value),state=recoveryState(a);
     if(mode==="observe"&&state==="dark"&&automation!==null&&
       comparePreserve(a,a,"preserve",false,null)==="unchanged")return "ready";
-    return ((mode==="observe"&&state==="dark"||["placement","terminal"].includes(mode)&&state==="observe"||
+    return ((mode==="observe"&&state==="dark"||["placement","terminal"].includes(mode)&&["observe","placement"].includes(state)||
       mode==="preserve"&&["observe","placement"].includes(state))&&
       recoveryBindingDelta(a,a,mode,comparePreserve,automation)==="unchanged")?"ready":"unverified";
   }catch{return "unverified";}
+}
+/** Placement replacing placement has identical provider descriptors. The
+ * protected artifact, plan, OIDC receipt and host witness verify its values. */
+export function expectedVm2BindingDelta(lane,rotation,recoverySourceState){
+  return rotation||["preserve","recovery-preserve"].includes(lane)||
+    lane==="recovery-placement"&&recoverySourceState==="placement"?"unchanged":"added";
 }
 export function exactRecoveryBindingDelta(before,after,mode,comparePreserve,automation=null){
   return recoveryBindingDelta(before,after,mode,comparePreserve,automation)==="added";

@@ -362,7 +362,9 @@ export async function compareWorkerVersions(input, fetchImpl = fetch) {
       vm2SourceBindings: observeVm2LaunchSourceBindings(active.bindings, input.vm2Lane, input.vm2Rotation === true,input.vm2Automation??null),
       ...(input.vm2Lane !== "recovery-observe" ? {} : { vm2RecoveryAutomationBaseline:
         recoveryObserveAutomationBaseline(active.bindings,input.vm2Automation??null) }),
-      ...(input.vm2Lane !== "recovery-preserve" ? {} : { vm2RecoveryPreserveState: recoveryPreserveBindingState(active.bindings) }),
+      ...(!["recovery-preserve","recovery-placement","recovery-terminal"].includes(input.vm2Lane) ? {} : {
+        vm2RecoveryPreserveState: recoveryPreserveBindingState(active.bindings),
+      }),
     }),
     referenceBindingInspection: reference.bindingInspection,
     secretValueParity: "unverified",

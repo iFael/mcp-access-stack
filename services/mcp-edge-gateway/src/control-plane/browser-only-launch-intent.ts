@@ -708,9 +708,10 @@ export async function readVm2RecoveryPlacementRecord(tx:Vm2LaunchReadTransaction
   const p=readRecoveryPlacement(await tx.get(recoveryPlacementKey(terminal.operationId)));
   return p&&await placementMatches(p,terminal,binding)?p:null;
 }
-export async function readVm2RecoveryPlacementContext(tx:Vm2LaunchReadTransaction,terminal:Vm2FailedBeforePeerTerminal,binding:Vm2LaunchBootBinding){
+export async function readVm2RecoveryPlacementContext(tx:Vm2LaunchReadTransaction,terminal:Vm2FailedBeforePeerTerminal,binding:Vm2LaunchBootBinding,
+  matchesApproval?:(placement:Vm2RecoveryPlacement)=>boolean){
   const p=await readVm2RecoveryPlacementRecord(tx,terminal,binding);
-  if(!p)return null;
+  if(!p||matchesApproval&&!matchesApproval(p))return null;
   const placementSha256=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(
     "mcp-vm2-recovery-placement-off/v1\n"+JSON.stringify(p)))),v=>v.toString(16).padStart(2,"0")).join("");
   return {terminal,binding,issuerSpkiSha256:p.issuerSpkiSha256,placementSha256};

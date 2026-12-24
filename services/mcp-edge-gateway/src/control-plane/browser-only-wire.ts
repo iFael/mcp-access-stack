@@ -55,6 +55,7 @@ export function classifyBrowserOnlyWire(request: Request, url: URL): BrowserOnly
  * it. The production composition requires a protected deployment binding. */
 export type BrowserOnlyProtectedWireGate = (
   request: Request, stage: "worker" | "durable-object", mode: BrowserOnlyWireMode,
+  onVerifiedIngress?:()=>void,
 ) => boolean | Promise<boolean>;
 
 /** Constructed only with an explicitly supplied digest of the canonical token
@@ -125,13 +126,14 @@ export function createDeploymentBrowserOnlyIngress(env: DeploymentWireEnv, endpo
   }
   const checkIngress = createBrowserOnlyIngressGate(digest);
   const readPolicy = () => env.MCP_EDGE_ENABLED === "true" && currentWirePolicy(policy) ? policy : null;
-  const gate: BrowserOnlyProtectedWireGate = async (request, stage, mode) => {
+  const gate: BrowserOnlyProtectedWireGate = async (request, stage, mode, onVerifiedIngress) => {
     if (endpoint.stage !== stage || !readPolicy() || request.signal.aborted) return false;
     try {
       const token = request.headers.get(ingressHeader);
       if (token === null || token === env.MCP_CONNECTOR_TOKEN || token === env.MCP_OWNER_TOKEN ||
           token === env.MCP_CONTRACT_PREPARE_TOKEN || !await checkIngress(request, stage, mode) ||
           !readPolicy() || request.signal.aborted) return false;
+      onVerifiedIngress?.();
       if (endpoint.stage === "durable-object") {
         const storage = endpoint.storage;
         const observed = await storage.transaction(async tx => {
@@ -157,11 +159,12 @@ export async function authorizeBrowserOnlyWire(
   gate: BrowserOnlyProtectedWireGate | undefined,
   request: Request, url: URL, env: EdgeControlPlaneEnv & { MCP_EDGE_ENABLED?: string },
   stage: "worker" | "durable-object", mode: BrowserOnlyWireMode,
+  onVerifiedIngress?:()=>void,
 ): Promise<BrowserOnlyInitialEnrollmentPolicy | null> {
   if (!gate || env.MCP_EDGE_ENABLED !== "true" || request.signal.aborted) return null;
   try {
     const policy = readWirePolicy(env);
-    if (!policy || policy.slot.origin !== url.origin || !await gate(request, stage, mode) || request.signal.aborted) return null;
+    if (!policy || policy.slot.origin !== url.origin || !await gate(request, stage, mode, onVerifiedIngress) || request.signal.aborted) return null;
     const current = readWirePolicy(env);
     return current && currentWirePolicy(policy) && sameNativeConfig(policy,current) &&
         current.deploymentIngress?.enrollmentOperationId === policy.deploymentIngress?.enrollmentOperationId &&

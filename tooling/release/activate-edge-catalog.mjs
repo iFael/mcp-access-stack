@@ -6,6 +6,7 @@ import { compareWorkerVersions, validRequestSignalRollout } from "./compare-clou
 import { readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
 import { vm2NativeRotation, vm2RolloutLane,isRecoveryLane } from "./edge-vm2-launch-rollout.mjs";
 import { assertActivationNativeRotationWitness,assertActivationRecoveryPlacementMetadata } from "./vm2-native-rotation-witness.mjs";
+import { expectedVm2BindingDelta } from "./edge-vm2-recovery-metadata.mjs";
 
 const REVISION = /^[a-f0-9]{64}$/u;
 const TOOL = /^[a-z][a-z0-9_]{0,63}$/u;
@@ -113,7 +114,8 @@ export function parseInput(env, mode) {
 }
 export function verifyProvenance(p, input, phase, receipt, catalog = CATALOG) {
   const vm2 = input.vm2Lane === "native" || input.vm2Lane === "launch" || input.vm2Lane === "preserve" || isRecoveryLane(input.vm2Lane);
-  const bindingParity = vm2 ? p?.vm2BindingDelta === (phase === "before" && !input.vm2Rotation && !["preserve","recovery-preserve"].includes(input.vm2Lane) ? "added" : "unchanged") :
+  const bindingParity = vm2 ? p?.vm2BindingDelta === (phase === "before" ?
+    expectedVm2BindingDelta(input.vm2Lane,input.vm2Rotation,p?.vm2RecoveryPreserveState) : "unchanged") :
     catalog.plannedPlainVarAddition === undefined
     ? ["matching", "unverified"].includes(p?.bindingMetadataParity)
     : p?.plannedPlainVarAddition === (phase === "before" ? "added" : "unchanged");
