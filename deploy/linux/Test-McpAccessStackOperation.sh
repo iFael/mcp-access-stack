@@ -90,3 +90,6 @@ expected="--installation-root $install --expected-release-id 1.0.0-b --project-r
 grep -Fxq -- "$expected" "$tmp/starter-1.0.0-b.args"
 
 printf 'Invoke-McpAccessStackOperation checks passed\n'
+
+printf 'VM2 failed-recovery OFF preparation tests\n'
+python3 -I -B "$root/deploy/linux/mcp-vm2-prepare-failed-recovery-off.test.py"
