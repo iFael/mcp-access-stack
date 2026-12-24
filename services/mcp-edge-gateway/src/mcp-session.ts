@@ -753,139 +753,118 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   async promoteContractRollout(input: unknown): Promise<string> {
-    const result = await this.promoteContractRolloutResult(input);
-    return JSON.stringify(result);
-  }
-
-  private async promoteContractRolloutResult(input: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
     if (!isRecord(input) || Object.keys(input).sort().join(",") !==
         "expectedActiveContractRevision,expectedCandidateContractRevision" ||
         !isMcpContractRevision(input.expectedActiveContractRevision) ||
         !isMcpContractRevision(input.expectedCandidateContractRevision)) {
-      return { status: 400, body: { error: "invalid_contract_promotion" } };
+      return JSON.stringify({ status: 400, body: { error: "invalid_contract_promotion" } });
     }
-
-    const candidateConnector = this.getReadyConnectorForContractRevision(
-      input.expectedCandidateContractRevision,
-    );
-    const candidateReadyRevision = candidateConnector
-      ? this.readConnectorAttachment(candidateConnector)?.runtime?.catalogContractRevision
-      : undefined;
-    const promotion = promoteMcpContractRolloutState(
-      this.contractRolloutState,
-      input.expectedActiveContractRevision,
-      input.expectedCandidateContractRevision,
-      candidateReadyRevision,
-      new Date().toISOString(),
-    );
-    if (!promotion.ok) {
-      return {
-        status: 409,
-        body: {
-          error: promotion.code,
-          expectedContractRevision: EXPECTED_MCP_CONTRACT_REVISION,
-          activeContractRevision: this.contractRolloutState.activeContractRevision,
-          ...(this.contractRolloutState.candidateContractRevision === undefined
-            ? {}
-            : { candidateContractRevision: this.contractRolloutState.candidateContractRevision }),
-        },
-      };
-    }
-
-    if (!promotion.alreadyPromoted) {
-      const promotedCatalog = await readMcpCatalogSnapshot(
-        this.ctx.storage,
-        promotion.state.activeContractRevision,
-      );
-      if (!promotedCatalog) {
-        return {
-          status: 503,
-          body: { error: "promoted_catalog_snapshot_unavailable" },
-        };
-      }
-      await this.ctx.storage.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, promotion.state);
-      this.contractRolloutState = promotion.state;
-      this.activeMcpCatalog = promotedCatalog;
-      this.controlRuntime = undefined;
-      this.workspaceMemoryReads.invalidateAll();
-    }
-    this.refreshOpenConnectorContractCompatibility();
-    return {
-      status: 200,
-      body: {
-        status: promotion.alreadyPromoted ? "already-promoted" : "promoted",
-        activeContractRevision: this.contractRolloutState.activeContractRevision,
-      },
-    };
+    return this.switchActiveContract("promote", input.expectedActiveContractRevision, input.expectedCandidateContractRevision);
   }
 
   async rollbackContractRollout(input: unknown): Promise<string> {
-    const result = await this.rollbackContractRolloutResult(input);
-    return JSON.stringify(result);
-  }
-
-  private async rollbackContractRolloutResult(input: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
     if (!isRecord(input) || Object.keys(input).sort().join(",") !==
         "expectedActiveContractRevision,expectedPreviousContractRevision" ||
         !isMcpContractRevision(input.expectedActiveContractRevision) ||
         !isMcpContractRevision(input.expectedPreviousContractRevision)) {
-      return { status: 400, body: { error: "invalid_contract_rollback" } };
+      return JSON.stringify({ status: 400, body: { error: "invalid_contract_rollback" } });
     }
+    return this.switchActiveContract("rollback", input.expectedActiveContractRevision, input.expectedPreviousContractRevision);
+  }
 
-    const previousConnector = this.getReadyConnectorForContractRevision(
-      input.expectedPreviousContractRevision,
-    );
-    const previousReadyRevision = previousConnector
-      ? this.readConnectorAttachment(previousConnector)?.runtime?.catalogContractRevision
-      : undefined;
-    const rollback = rollbackMcpContractRolloutState(
-      this.contractRolloutState,
-      input.expectedActiveContractRevision,
-      input.expectedPreviousContractRevision,
-      previousReadyRevision,
-      new Date().toISOString(),
-    );
-    if (!rollback.ok) {
-      return {
+  private async switchActiveContract(direction: "promote" | "rollback", from: string, to: string): Promise<string> {
+    const promote = direction === "promote";
+    const unavailable = { status: 503, body: { error: "contract_rollout_state_unavailable" } } as const;
+    // A hibernated session's cached view cannot authorize replacement of a
+    // newer candidate. Read the state and the snapshots in the same transaction.
+    const outcome = await this.ctx.storage.transaction(async (txn) => {
+      const stored = await txn.get<unknown>(MCP_CONTRACT_ROLLOUT_STORAGE_KEY);
+      if (!isMcpContractRolloutState(stored)) {
+        return unavailable;
+      }
+      const connector = this.getReadyConnectorForContractRevision(to);
+      const runtime = connector ? this.readConnectorAttachment(connector)?.runtime : undefined;
+      const ready = runtime?.catalogContractRevision;
+      const now = new Date().toISOString();
+      const result = promote
+        ? promoteMcpContractRolloutState(stored, from, to, ready, now)
+        : rollbackMcpContractRolloutState(stored, from, to, ready, now);
+      const conflict = (error: string) => ({
         status: 409,
         body: {
-          error: rollback.code,
-          activeContractRevision: this.contractRolloutState.activeContractRevision,
-          ...(this.contractRolloutState.previousContractRevision === undefined
-            ? {}
-            : { previousContractRevision: this.contractRolloutState.previousContractRevision }),
+          error,
+          activeContractRevision: stored.activeContractRevision,
+          ...(promote ? {
+            expectedContractRevision: EXPECTED_MCP_CONTRACT_REVISION,
+            candidateContractRevision: stored.candidateContractRevision,
+          } : { previousContractRevision: stored.previousContractRevision }),
         },
-      };
-    }
-
-    if (!rollback.alreadyRolledBack) {
-      const restoredCatalog = await readMcpCatalogSnapshot(
-        this.ctx.storage,
-        rollback.state.activeContractRevision,
-      );
-      if (!restoredCatalog) {
-        return {
-          status: 503,
-          body: { error: "rollback_catalog_snapshot_unavailable" },
-        };
+      } as const);
+      if (!result.ok) return conflict(result.code);
+      const replay = "alreadyPromoted" in result ? result.alreadyPromoted : result.alreadyRolledBack;
+      const catalog = await readMcpCatalogSnapshot(txn, to);
+      if (!catalog) {
+        return { status: 503, body: {
+          error: promote ? "promoted_catalog_snapshot_unavailable" : "rollback_catalog_snapshot_unavailable",
+        } } as const;
       }
-      await this.ctx.storage.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, rollback.state);
-      this.contractRolloutState = rollback.state;
-      this.activeMcpCatalog = restoredCatalog;
+      if (!replay) {
+        // Keep the previous snapshot usable for an authenticated rollback.
+        if (promote && !await readMcpCatalogSnapshot(txn, from)) {
+          return { status: 503, body: { error: "active_catalog_unavailable" } } as const;
+        }
+        // Catalog I/O can outlive the selected connector. On transaction
+        // retries both the persisted CAS and connector selection run again.
+        const selected = this.getReadyConnectorForContractRevision(to);
+        const current = selected ? this.readConnectorAttachment(selected)?.runtime : undefined;
+        if (!runtime || !current || current.catalogContractRevision !== to ||
+            current.connectorInstanceId !== runtime.connectorInstanceId ||
+            current.connectionGeneration !== runtime.connectionGeneration) {
+          return conflict(promote ? "candidate_not_ready" : "previous_not_ready");
+        }
+        await txn.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, result.state);
+      }
+      return { status: 200, state: result.state, catalog, replay } as const;
+    }).catch(async () => {
+      // The write may have committed. Recover routing by reading, never by
+      // resubmitting the transition. If storage is unavailable, fail closed.
+      const persisted = await this.ctx.storage.transaction(async (txn) => {
+        const state = await txn.get<unknown>(MCP_CONTRACT_ROLLOUT_STORAGE_KEY);
+        if (!isMcpContractRolloutState(state)) return null;
+        const catalog = await readMcpCatalogSnapshot(txn, state.activeContractRevision);
+        return catalog ? { status: 200, state, catalog, replay: true, uncertain: true } as const : null;
+      }).catch(() => null);
+      return persisted ?? unavailable;
+    });
+    if (outcome.status !== 200) {
+      if (outcome.status === 503 && outcome.body.error === unavailable.body.error) {
+        this.hasPersistedContractRolloutState = false;
+        this.activeMcpCatalog = null;
+        this.controlRuntime = undefined;
+        this.workspaceMemoryReads.invalidateAll();
+      }
+      return JSON.stringify(outcome);
+    }
+    const { state, catalog, replay } = outcome;
+    const refresh = !replay || this.contractRolloutState.activeContractRevision !== state.activeContractRevision ||
+      this.activeMcpCatalog === null;
+    this.contractRolloutState = state;
+    this.hasPersistedContractRolloutState = true;
+    if (refresh) {
+      this.activeMcpCatalog = catalog;
       this.controlRuntime = undefined;
       this.workspaceMemoryReads.invalidateAll();
     }
     this.refreshOpenConnectorContractCompatibility();
-    return {
+    if ("uncertain" in outcome) return JSON.stringify(unavailable);
+    return JSON.stringify({
       status: 200,
       body: {
-        status: rollback.alreadyRolledBack ? "already-rolled-back" : "rolled-back",
-        activeContractRevision: this.contractRolloutState.activeContractRevision,
-        ...(this.contractRolloutState.candidateContractRevision === undefined
-          ? {}
-          : { candidateContractRevision: this.contractRolloutState.candidateContractRevision }),
+        status: promote ? (replay ? "already-promoted" : "promoted") : (replay ? "already-rolled-back" : "rolled-back"),
+        activeContractRevision: state.activeContractRevision,
+        ...(promote ? {} : { candidateContractRevision: state.candidateContractRevision }),
       },
-    };
+    });
   }
 
   async migrateSingleUserIdentity(input: unknown): Promise<string> {

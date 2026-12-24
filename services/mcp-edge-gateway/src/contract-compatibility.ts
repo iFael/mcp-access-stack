@@ -19,7 +19,7 @@ type PromotionResult =
 
 type RollbackResult =
   | { ok: true; state: McpContractRolloutStateV1; alreadyRolledBack: boolean }
-  | { ok: false; code: "build_contract_mismatch" | "active_contract_mismatch" | "previous_contract_mismatch" | "previous_not_ready" };
+  | { ok: false; code: "build_contract_mismatch" | "active_contract_mismatch" | "previous_contract_mismatch" | "candidate_contract_mismatch" | "previous_not_ready" };
 
 const CONTRACT_REVISION_PATTERN = /^[0-9a-f]{64}$/u;
 
@@ -180,6 +180,9 @@ export function promoteMcpContractRolloutState(
   }
   if (state.activeContractRevision === expectedCandidateContractRevision &&
       state.candidateContractRevision === undefined) {
+    if (state.previousContractRevision !== expectedActiveContractRevision) {
+      return { ok: false, code: "active_contract_mismatch" };
+    }
     return { ok: true, state, alreadyPromoted: true };
   }
   if (state.activeContractRevision !== expectedActiveContractRevision) {
@@ -222,6 +225,10 @@ export function rollbackMcpContractRolloutState(
   }
   if (state.previousContractRevision !== expectedPreviousContractRevision) {
     return { ok: false, code: "previous_contract_mismatch" };
+  }
+  // Never discard a different preparation that followed the promotion.
+  if (state.candidateContractRevision !== undefined) {
+    return { ok: false, code: "candidate_contract_mismatch" };
   }
   if (previousReadyRevision !== expectedPreviousContractRevision) {
     return { ok: false, code: "previous_not_ready" };
