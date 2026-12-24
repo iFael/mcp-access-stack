@@ -1531,6 +1531,152 @@ describe("McpSession explicit contract preparation persistence", () => {
   });
 });
 
+describe("McpSession contract cutover and rollback", () => {
+  const old = "1".repeat(64);
+  const other = "2".repeat(64);
+
+  async function fixture() {
+    const { EXPECTED_MCP_CONTRACT_REVISION: next, MCP_CONTRACT_ROLLOUT_STORAGE_KEY: key } =
+      await import("../src/contract-compatibility.js");
+    const { persistMcpCatalogSnapshot } = await import("../src/control-plane/active-catalog.js");
+    const { EDGE_PROTOCOL_VERSION } = await import("../src/protocol.js");
+    const storage = new MemoryStorage();
+    storage.set(key, { version: 1, activeContractRevision: old });
+    await persistMcpCatalogSnapshot(storage, {
+      serverIdentity: { name: "previous", version: "1" },
+      catalogMetadata: { contractRevision: old, toolCount: 1 },
+      manifest: [{ name: "previous_tool" }],
+    });
+    function connector(revision: string, generation: number) {
+      let attachment: unknown = {
+        role: "connector", ready: true, protocolVersion: EDGE_PROTOCOL_VERSION,
+        contractCompatible: revision === old,
+        runtime: {
+          version: 1, connectorInstanceId: "11111111-1111-4111-8111-111111111111",
+          connectionGeneration: generation, processStartedAt: "2026-10-10T12:00:00.000Z",
+          catalogContractRevision: revision, toolSetRevision: "c".repeat(64),
+          toolCount: 1, serverVersion: "1.1.0-test", nodePid: 123, hostPid: 456,
+        },
+      };
+      return {
+        readyState: WebSocket.OPEN as number,
+        deserializeAttachment: () => attachment,
+        serializeAttachment(value: unknown) { attachment = value; },
+      };
+    }
+    const previous = connector(old, 1);
+    const candidate = connector(next, 2);
+    const sockets = [previous, candidate];
+    const session = await createSession(storage, sockets);
+    const execution = () => (session as unknown as {
+      getExecutionReadyConnector(protocol: number): unknown;
+    }).getExecutionReadyConnector(EDGE_PROTOCOL_VERSION);
+    const input = { expectedActiveContractRevision: old, expectedCandidateContractRevision: next };
+    const promote = async () => JSON.parse(await session.promoteContractRollout(input));
+    const rollback = async () => JSON.parse(await session.rollbackContractRollout({
+      expectedActiveContractRevision: next, expectedPreviousContractRevision: old,
+    }));
+    expect(JSON.parse(await session.prepareContractRollout(input)).status).toBe(200);
+    storage.writes.length = 0;
+    return { session, storage, key, next, promote, rollback, execution, previous, candidate, sockets, connector };
+  }
+
+  it("routes only to the active revision across preparation, cutover, rollback and exact replays", async () => {
+    const f = await fixture();
+    expect(f.execution()).toBe(f.previous);
+    expect((await f.promote()).body.status).toBe("promoted");
+    expect(f.execution()).toBe(f.candidate);
+    expect((await f.promote()).body.status).toBe("already-promoted");
+    expect((await f.rollback()).body.status).toBe("rolled-back");
+    expect(f.execution()).toBe(f.previous);
+    expect((await f.rollback()).body.status).toBe("already-rolled-back");
+    expect(f.storage.writes).toEqual([f.key, f.key]);
+    expect(await f.storage.get(f.key)).toMatchObject({
+      activeContractRevision: old, candidateContractRevision: f.next,
+    });
+  });
+
+  it("never replaces a newer preparation or accepts a replay with a different predecessor", async () => {
+    const f = await fixture();
+    const state = { version: 1, activeContractRevision: old, candidateContractRevision: other };
+    f.storage.set(f.key, state);
+    expect((await f.promote()).body.error).toBe("candidate_contract_mismatch");
+    expect(await f.storage.get(f.key)).toEqual(state);
+    f.storage.set(f.key, { version: 1, activeContractRevision: f.next, previousContractRevision: other });
+    expect((await f.promote()).body.error).toBe("active_contract_mismatch");
+    expect((await f.rollback()).body.error).toBe("previous_contract_mismatch");
+    f.storage.set(f.key, { ...state, activeContractRevision: f.next, previousContractRevision: old });
+    expect((await f.rollback()).body.error).toBe("candidate_contract_mismatch");
+    await f.storage.delete(f.key);
+    expect((await f.promote()).status).toBe(503);
+    expect(f.storage.writes).toEqual([]);
+  });
+
+  it("requires both persisted snapshots before promotion, including the rollback target", async () => {
+    const f = await fixture();
+    await f.storage.delete(`edge:mcp-catalog:v1:${old}:chunk:0`);
+    expect((await f.promote()).body.error).toBe("active_catalog_unavailable");
+    await f.storage.delete(`edge:mcp-catalog:v1:${f.next}:header`);
+    expect((await f.promote()).body.error).toBe("promoted_catalog_snapshot_unavailable");
+    expect(f.storage.writes).toEqual([]);
+  });
+
+  it("rechecks the connector after catalog I/O in both directions", async () => {
+    const f = await fixture();
+    const read = f.storage.get.bind(f.storage);
+    let onRead = () => { f.candidate.readyState = WebSocket.CLOSED; };
+    f.storage.get = async <T>(key: string) => {
+      const value = await read<T>(key);
+      if (key.endsWith(":chunk:0")) onRead();
+      return value;
+    };
+    expect((await f.promote()).body.error).toBe("candidate_not_ready");
+    f.candidate.readyState = WebSocket.OPEN;
+    onRead = () => { f.sockets[1] = f.connector(f.next, 3); };
+    expect((await f.promote()).body.error).toBe("candidate_not_ready");
+    expect(f.storage.writes).toEqual([]);
+    onRead = () => {};
+    expect((await f.promote()).status).toBe(200);
+    onRead = () => { f.previous.readyState = WebSocket.CLOSED; };
+    expect((await f.rollback()).body.error).toBe("previous_not_ready");
+    expect(f.storage.writes).toEqual([f.key]);
+  });
+
+  it("reconciles a lost acknowledgement from durable state without writing twice", async () => {
+    const f = await fixture();
+    const write = f.storage.put.bind(f.storage);
+    f.storage.put = async (key, value) => {
+      await write(key, value);
+      throw new Error("reply lost");
+    };
+    expect((await f.promote()).status).toBe(503);
+    expect(f.execution()).toBe(f.candidate);
+    expect((await f.promote()).body.status).toBe("already-promoted");
+    expect(f.execution()).toBe(f.candidate);
+    expect(f.storage.writes).toEqual([f.key]);
+  });
+
+  it("fences the cached control plane if neither commit nor readback can be confirmed", async () => {
+    const f = await fixture();
+    f.storage.put = async () => {
+      f.storage.get = async () => { throw new Error("unavailable"); };
+      throw new Error("unknown");
+    };
+    expect((await f.promote()).status).toBe(503);
+    const control = f.session as unknown as { hasPersistedContractRolloutState: boolean; activeMcpCatalog: unknown };
+    expect(control.hasPersistedContractRolloutState).toBe(false);
+    expect(control.activeMcpCatalog).toBe(null);
+  });
+
+  it("does not swap cached routing or leak storage errors on failed commit", async () => {
+    const f = await fixture();
+    f.storage.put = async () => { throw new Error("private storage details"); };
+    expect(await f.promote()).toEqual({ status: 503, body: { error: "contract_rollout_state_unavailable" } });
+    expect(f.execution()).toBe(f.previous);
+    expect(f.storage.writes).toEqual([]);
+  });
+});
+
 describe("McpSession local workspace diagnostics", () => {
   it.each(["read_file", "run_command"])("reports that %s was not dispatched to an unavailable device", async (tool) => {
     const localWorkspaceId = "fixture-local-workspace";
