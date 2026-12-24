@@ -1,9 +1,10 @@
 import { vm2LaunchDiagnostic, type Vm2LaunchDiagnosticStage } from "./vm2-launch-diagnostics.js";
-import { readVm2LaunchBootAuthority, type Vm2LaunchBootAuthority, type Vm2LaunchBootIntent, type Vm2NativeLaunchIntent,vm2RecoveryLaunchIntentSha256,vm2FailedBeforePeerTerminalSha256 } from
+import { readVm2LaunchBootAuthority, readVm2RecoveryLaunchIntent, type Vm2LaunchBootAuthority, type Vm2LaunchBootIntent, type Vm2NativeLaunchIntent,vm2RecoveryLaunchIntentSha256,vm2FailedBeforePeerTerminalSha256 } from
   "@vs-code-gpt/shared/browser-only-launch-contract";
 import type { AuthenticatedEdgePrincipal } from "@mcp-access-stack/edge-protocol";
 import type { AccountStorage } from "./account-store.js";
 import type { BrowserOnlyNativeProviderPort } from "./browser-only-connector.js";
+import { nativeRecoveryOpenBlocker, type NativeOpenReport } from "./browser-native-provider.js";
 import { BrowserOnlyLaunchRelay, type LaunchRelayReleaseQuery } from "./browser-only-launch-relay.js";
 import { createNativeOffInstallController, type NativeOffInstallApprovedSource } from "./native-off-install-controller.js";
 import { signVm2OffInstallThroughBinding, signVm2OffAcquireThroughBinding,
@@ -119,8 +120,9 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
 
   const recoveryEnabled=()=>env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"&&quiescent();
   async function actorFacts(tx: Pick<AccountStorage, "get">, runtimeId: string, principal: AuthenticatedEdgePrincipal,
-    verify: Verify) {
+    verify: Verify, report?: NativeOpenReport) {
     const policy = policyNow(), boot = expectedBoot(), revision = activeCatalogRevision();
+    report?.("boot-policy");
     if (!policy?.nativeProvider || !boot || !revision || principal.ownerScope !== "owner" ||
         principal.userId !== policy.slot.ownerUserId || runtimeId !== policy.slot.runtimeId ||
         boot.binding.runtimeId !== runtimeId || Date.now() < boot.notBeforeMs) return null;
@@ -129,12 +131,18 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
     const current=reservedRecovery&&(reservedRecovery.phase==="reserved"||reservedRecovery.phase==="host-claimed")?reservedRecovery:null;
     const recovery=failed?.terminal??current?.terminal??null;
     const enrollment = await (failed||current?readHistoricalVm2RecoveryEnrollment(tx,policy):readCurrentObservedBrowserOnlyEnrollment(tx,policy));
-    if (!enrollment) return null;
+    if (!enrollment) {
+      report?.(env.MCP_VM2_NATIVE_RECOVERY_ENABLED==="true"&&!quiescent() ? "quiescence" : "enrollment");
+      return null;
+    }
+    report?.("consent");
     const consent = await readCurrentNativeBrowserProviderConsent(tx, policy, enrollment);
     if (!consent || consent.observedAtMs === null || consent.observedAtMs !== boot.notBeforeMs) return null;
+    report?.("oauth");
     const actor = await verify(tx, { ...consent.facts, notBeforeMs: consent.observedAtMs });
     if (!actor || actor.subject !== principal.subject || actor.ownerUserId !== principal.userId ||
         actor.clientId !== boot.binding.mcpClientId || Date.now() >= actor.expiresAtMs) return null;
+    report?.("boot-policy");
     const durable = await readNativeBrowserProviderAuthority(tx, policy, enrollment);
     const placement = durable ? null : await readNativeProviderReleasePlacement(tx, policy, enrollment);
     // An official observed OFF placement authorizes a replacement boot under
@@ -146,11 +154,15 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
     const grant=context&&await readFirstAdmissionRecoveryGrant(tx,policy,enrollment,context);
     const expiresAtMs = failed||current ? Math.min(actor.expiresAtMs,grant?.expiresAtMs??actor.expiresAtMs):
       durable || placement ? actor.expiresAtMs : Math.min(actor.expiresAtMs, Date.parse(policy.expiresAt));
-    if (!Number.isSafeInteger(expiresAtMs) || Date.now() >= expiresAtMs ||
-        !same(boot, expectedBoot()) || activeCatalogRevision() !== revision) return null;
+    if (!Number.isSafeInteger(expiresAtMs) || Date.now() >= expiresAtMs) {
+      report?.("launch-deadline");
+      return null;
+    }
+    if (!same(boot, expectedBoot()) || activeCatalogRevision() !== revision) return null;
     return { policy, boot, expiresAtMs, revision, placement,failed,current,context,grant,enrollment };
   }
-  const readLaunchAuthority: BrowserOnlyNativeProviderPort["readLaunchAuthority"] = async (tx, intent) => {
+  const readLaunchAuthority = async (tx: Pick<AccountStorage,"get">, intent: Vm2NativeLaunchIntent,
+    report?: NativeOpenReport) => {
     const a = active;
     if (!a || !ownsAttempt(a) || !same(a.intent, intent)) return null;
     const facts = await actorFacts(tx, a.runtimeId, a.principal, a.verify);
@@ -160,10 +172,13 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
       const policy=policyNow(),boot=expectedBoot();
       if(!policy||!boot||env.MCP_VM2_NATIVE_RECOVERY_ENABLED!=="true"||!ownsAttempt(a))return null;
       const e=await readHistoricalVm2RecoveryEnrollment(tx,policy);
-      const consent=e&&await readCurrentNativeBrowserProviderConsent(tx,policy,e);
-      const actor=consent?.observedAtMs&&await a.verify(tx,{...consent.facts,notBeforeMs:consent.observedAtMs});
-      return actor&&actor.subject===a.principal.subject&&actor.ownerUserId===a.principal.userId&&actor.clientId===intent.binding.mcpClientId&&
-        actor.expiresAtMs>=intent.expiresAtMs?readNativeLaunchAuthority(tx,policy,intent,boot,!a.intentSha256):null;
+      if(!e){report?.("enrollment");return null;}
+      const consent=await readCurrentNativeBrowserProviderConsent(tx,policy,e);
+      if(!consent?.observedAtMs){report?.("consent");return null;}
+      const actor=await a.verify(tx,{...consent.facts,notBeforeMs:consent.observedAtMs});
+      if(!actor||actor.subject!==a.principal.subject||actor.ownerUserId!==a.principal.userId||
+        actor.clientId!==intent.binding.mcpClientId||actor.expiresAtMs<intent.expiresAtMs){report?.("oauth");return null;}
+      return readNativeLaunchAuthority(tx,policy,intent,boot,!a.intentSha256,report);
     }
     return facts && intent.expiresAtMs <= facts.expiresAtMs && ownsAttempt(a)
       ? readNativeLaunchAuthority(tx, facts.policy, intent, facts.boot) : null;
@@ -181,10 +196,20 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
     async authenticate(tx, observed, principal, verify) {
       return await renew(tx, observed) && await actorFacts(tx, observed.binding.runtimeId, principal, verify) !== null;
     },
-    async canStart(runtimeId, principal, verify) {
-      if (active || recoveryObservation || rotation || offInstall.isActive() || acquire.isActive()) return false;
-      try { return await storage.transaction(tx => actorFacts(tx, runtimeId, principal, verify)) !== null; }
-      catch { return false; }
+    async canStart(runtimeId, principal, verify, report) {
+      if (active || recoveryObservation || rotation || offInstall.isActive() || acquire.isActive()) {
+        report?.(recoveryObservation ? "recovery-observation-active" : "provider-busy");
+        return false;
+      }
+      try {
+        const facts=await storage.transaction(tx => actorFacts(tx, runtimeId, principal, verify, report));
+        if (!facts) return false;
+        const blocker=nativeRecoveryOpenBlocker(facts);
+        if (!blocker) return true;
+        report?.(blocker);
+        return false;
+      }
+      catch { report?.("provider-storage"); return false; }
     },
     async confirmLaunchReservation(tx, intent, digest) {
       const a = active;
@@ -214,8 +239,10 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
         throw new Error("Native VM2 proof authority ended before admission");
       return "ready";
     },
-    async start(operationId, runtimeId, signal, principal, verify, waitForLeasedPeer, resumeAdmission) {
-      if (active || rotation || offInstall.isActive() || acquire.isActive() || signal.aborted) return false;
+    async start(operationId, runtimeId, signal, principal, verify, waitForLeasedPeer, resumeAdmission, report) {
+      report?.(signal.aborted ? "launch-deadline" : recoveryObservation ? "recovery-observation-active" : "provider-busy",
+        "not-reserved");
+      if (active || recoveryObservation || rotation || offInstall.isActive() || acquire.isActive() || signal.aborted) return false;
       const a: Attempt = { id: operationId, runtimeId, signal, principal, verify, submitted: false, hostClaimed: false };
       active = a;
       const verifyReleasePlacement: VerifyNativeLaunchReleasePlacement = async (tx, prior, next) => {
@@ -231,12 +258,16 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
       try {
         const result = await launchVm2AndOpenOnce<boolean, boolean, Vm2NativeLaunchIntent>(signal, {
           reserve: async () => {
-            const recoveryFacts=await storage.transaction(tx=>actorFacts(tx,runtimeId,principal,verify));
+            report?.("provider-storage");
+            const recoveryFacts=await storage.transaction(tx=>actorFacts(tx,runtimeId,principal,verify,report))
+              .catch(error=>{report?.("provider-storage");throw error;});
             const failed=recoveryFacts?.failed;
             if(recoveryFacts&&failed){
+              report?.("quiescence");
               if(!recoveryEnabled()||!ownsAttempt(a))return {kind:"denied"};
               let terminal=failed.terminal;
               if(!terminal){
+                report?.("recovery-terminal");
                 const w=await relay.inspectFailedQuiescent({intent:failed.intent,intentSha256:failed.intentSha256,
                   connectionGeneration:failed.intent.priorGeneration+1},signal);
                 terminal=w?await reconcileVm2FailedBeforePeer(storage,failed,w.receipt,{readbackObservedAtMs:w.readbackObservedAtMs,verifyQuiescent:async tx=>{
@@ -248,14 +279,27 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
                 // owner grant and official placement are required before reserve.
                 return {kind:"denied"};
               }
-              const fresh=await storage.transaction(tx=>actorFacts(tx,runtimeId,principal,verify));
-              if(!fresh?.grant||fresh.grant.state!=="approved"||!fresh.context||!same(fresh.failed?.terminal,terminal))return {kind:"denied"};
+              const fresh=await storage.transaction(tx=>actorFacts(tx,runtimeId,principal,verify,report))
+                .catch(error=>{report?.("provider-storage");throw error;});
+              if (!fresh) return {kind:"denied"};
+              report?.("recovery-terminal");
+              if (!same(fresh.failed?.terminal,terminal)) return {kind:"denied"};
+              const blocker=nativeRecoveryOpenBlocker(fresh);
+              if (blocker) {
+                report?.(blocker);
+                return {kind:"denied"};
+              }
+              report?.("reservation-intent");
               const terminalSha256=await vm2FailedBeforePeerTerminalSha256(terminal),now=Date.now();
               if(!terminalSha256)return {kind:"denied"};
-              const intent:Vm2NativeLaunchIntent={version:3,kind:"recovery-relaunch",operationId:a.id,policyRevision:fresh.boot.policyRevision,
+              if(now>=fresh.expiresAtMs){report?.("launch-deadline");return {kind:"denied"};}
+              // The authority compares the in-memory intent with the ledger's
+              // normalized value. Use the same field order and validation.
+              const intent=readVm2RecoveryLaunchIntent({version:3,kind:"recovery-relaunch",operationId:a.id,policyRevision:fresh.boot.policyRevision,
                 binding:fresh.boot.binding,priorGeneration:terminal.connectionGeneration,predecessor:{kind:"failed-before-peer",operationId:terminal.operationId,
                 intentSha256:terminal.intentSha256,hostQuiescentSha256:terminal.hostQuiescentSha256,terminalSha256},
-                issuedAtMs:now,expiresAtMs:Math.min(now+60_000,fresh.expiresAtMs)};
+                issuedAtMs:now,expiresAtMs:Math.min(now+60_000,fresh.expiresAtMs)});
+              if(!intent)return {kind:"denied"};
               a.intent=intent;
               a.checkOff=async tx=>{
                 const r=await readCurrentVm2RecoveryReservation(tx);
@@ -265,7 +309,8 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
                 const p=await readVm2FailedProofCursor(tx,fresh.policy,terminal.connectionGeneration);
                 return !!r&&r.intent.operationId===intent.operationId&&!!g&&recoveryEnabled()&&ownsAttempt(a)&&p?.sha256===terminal.proofCursorSha256;
               };
-              const reserved=await reserveVm2RecoveryLaunch(storage,intent,{readAuthority:readLaunchAuthority,
+              const reserved=await reserveVm2RecoveryLaunch(storage,intent,{
+                readAuthority:readLaunchAuthority,...(report?{report}:{}),
                 verifyAndReserveGrant:async (tx,proposed,t)=>{
                   const p=await readVm2FailedProofCursor(tx,fresh.policy,t.connectionGeneration);
                   const ctx=await readVerifiedRecoveryPlacementContext(tx,fresh.policy,t,proposed.binding);
@@ -277,8 +322,9 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
               return reserved;
             }
             const readInitial = () => storage.transaction(async tx => {
-              const facts = await actorFacts(tx, runtimeId, principal, verify);
+              const facts = await actorFacts(tx, runtimeId, principal, verify, report);
               if (!facts || !ownsAttempt(a)) return null;
+              report?.("enrollment");
               const proof = await readBrowserOnlyLaunchProofCursor(tx, facts.policy);
               const cursor = await readVm2LaunchSlotCursorInTransaction(tx);
               if (!proof) return null;
@@ -286,7 +332,10 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
                 return { facts, proof, selector: null as Vm2LaunchOffSelector, recordOff: false };
               }
               if (proof.connectionGeneration === 0 || cursor.kind !== "observed" ||
-                  !["peer-ready", "slot-off"].includes(cursor.state.phase)) return null;
+                  !["peer-ready", "slot-off"].includes(cursor.state.phase)) {
+                if (facts.current) report?.("provider-busy");
+                return null;
+              }
               const selector: Vm2LaunchOffSelector = { operationId: cursor.state.operationId,
                 intentSha256: cursor.state.intentSha256, connectionGeneration: proof.connectionGeneration };
               return { facts, proof, selector, recordOff: cursor.state.phase === "peer-ready" };
@@ -349,6 +398,7 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
             }
             const now = Date.now(), deadline = Math.min(snapshot.facts.expiresAtMs, now + 60_000);
             if (!ownsAttempt(a) || now >= deadline) {
+              report?.("launch-deadline");
               trace("boot-reservation-window-ended");
               return { kind: "denied" };
             }
@@ -360,13 +410,17 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
             };
             a.intent = intent;
             a.checkOff = verifyPrevious;
+            report?.("reservation-storage", "indeterminate");
             const reserved = await reserveVm2NativeLaunch(storage, intent, {
               readAuthority: readLaunchAuthority, verifyPriorOff: verifyPrevious, verifyReleasePlacement,
             });
+            report?.("reservation-storage", reserved.kind === "reserved" ? "reserved" :
+              reserved.kind === "unconfirmed" ? "indeterminate" : "not-reserved");
             if (reserved.kind === "reserved") a.intentSha256 = reserved.intentSha256;
             return reserved;
           },
           dispatchOnce: async (prepared, bounded) => {
+            report?.("signer");
             const signature = prepared.intent.version===3 ? await signVm2RecoveryLaunchThroughBinding(env.MCP_VM2_LAUNCH_SIGNER,
               env.MCP_VM2_LAUNCH_SIGNER_TOKEN,{intent:prepared.intent,intentSha256:prepared.intentSha256},bounded):
               await signVm2LaunchThroughBinding(env.MCP_VM2_LAUNCH_SIGNER,env.MCP_VM2_LAUNCH_SIGNER_TOKEN,
@@ -376,9 +430,11 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
               return null;
             }
             a.submitted = true;
+            report?.("relay");
             return relay.submitLaunch({ intent: prepared.intent, signature }, bounded);
           },
           recordHostClaim: async (prepared, raw, bounded) => {
+            report?.("host-receipt");
             if (!ownsAttempt(a, bounded) || a.hostClaimed) return false;
             const record=prepared.intent.version===3?recordVm2RecoveryLaunchReceipt:recordVm2NativeAnyLaunchReceipt;
             const result = await record(storage, raw, { readAuthority: readLaunchAuthority,
@@ -391,7 +447,10 @@ export function createNativeBrowserProviderComposition(storage: Storage, env: Co
             await resumeAdmission();
             return ownsAttempt(a, bounded);
           },
-          waitForPeer: async (prepared, bounded) => await waitForLeasedPeer(prepared.intent, bounded) ? true : null,
+          waitForPeer: async (prepared, bounded) => {
+            report?.("peer");
+            return await waitForLeasedPeer(prepared.intent, bounded) ? true : null;
+          },
           recordPeerReady: async (prepared, _peer, bounded) => ownsAttempt(a, bounded) &&
             await storage.transaction(tx => readVm2NativeAnyBootWitnessInTransaction(tx, prepared.intent.operationId,
               prepared.intentSha256)) !== null && ownsAttempt(a, bounded),

@@ -6,6 +6,7 @@ jest.unstable_mockModule("cloudflare:workers", () => ({
   DurableObject: class { constructor(protected readonly ctx: unknown) {} },
 }), { virtual: true });
 import { EDGE_PROTOCOL_VERSION, resolveConnectorProtocol } from "../src/protocol.js";
+import type { BrowserOnlyNativeProviderPort } from "../src/control-plane/browser-only-connector.js";
 
 describe("connector protocol", () => {
   it("requires the explicit current protocol version", () => {
@@ -46,7 +47,11 @@ it("reports the exact owner OAuth gate on the offline VM2 path without starting 
   const env = { MCP_PUBLIC_BASE_URL: "https://edge.example/", MCP_EDGE_ENABLED: "true",
     MCP_BROWSER_ONLY_AUX_SLOT: JSON.stringify({version:1,revision:1,ownerUserId:userId,
       registrationId:boundAuxiliary.registrationId,runtimeId}) };
-  const start = jest.fn(async () => false);
+  const start = jest.fn<BrowserOnlyNativeProviderPort["start"]>()
+    .mockImplementation(async (_id, _runtime, _signal, _actor, _verify, _wait, _resume, report) => {
+      report?.("reservation-authority", "not-reserved");
+      return false;
+    });
   const oauth = Object.create(EdgeOwnerOAuth.prototype) as InstanceType<typeof EdgeOwnerOAuth>;
   const proof = jest.fn<typeof oauth.authenticatePinnedBrowserOnlyClient>().mockResolvedValue(null);
   oauth.authenticatePinnedBrowserOnlyClient = proof;
@@ -66,9 +71,9 @@ it("reports the exact owner OAuth gate on the offline VM2 path without starting 
   await ctx.blockConcurrencyWhile.mock.results[0]?.value;
   jest.spyOn(session,"getControlRuntime").mockReturnValue({oauth});
   const request = new Request("https://edge.example/mcp",{method:"POST"});
-  const invoke = async(name:string,args:Record<string,unknown>) => {
+  const invoke = async(name:string,args:Record<string,unknown>, incoming=request) => {
     const params={name,arguments:{runtimeId,...args}};
-    const response=await session.tryRelayBrowserTool(request,{jsonrpc:"2.0",id:1,method:"tools/call",params},principal,{id:1,...params});
+    const response=await session.tryRelayBrowserTool(incoming,{jsonrpc:"2.0",id:1,method:"tools/call",params},principal,{id:1,...params});
     return JSON.stringify(await response.json());
   };
   const noProof = await invoke("browser_status",{});
@@ -93,8 +98,29 @@ it("reports the exact owner OAuth gate on the offline VM2 path without starting 
   const expiresAtMs=Date.now()+120000;
   proof.mockResolvedValue({ownerUserId:userId,subject:principal.subject,clientId:expected.clientId,expiresAtMs,
     nativeMemberSession:{ownerUserId:userId,clientId:expected.clientId,expiresAtMs,current:async()=>true}});
-  expect(await invoke("browser_open",{url:"https://example.org/"})).toContain("RUNTIME_UNAVAILABLE");
+  const input={url:"https://example.org/"};
+  const malformed=new Request(request,{headers:{"mcp-session-id":"private session fixture"}});
+  const refused=await invoke("browser_open",input,malformed);
+  expect(start).not.toHaveBeenCalled();
+  expect(refused).toContain("stage=session-id, request-reservation=not-reserved");
+  expect(refused).not.toContain("private session fixture");
+
+  const noReservation=await invoke("browser_open",input);
+  expect(noReservation).toContain("RUNTIME_UNAVAILABLE");
+  expect(noReservation).toContain("stage=reservation-authority, request-reservation=not-reserved");
+  expect(noReservation).not.toContain(expected.clientId);
   expect(start).toHaveBeenCalledTimes(1);
+  start.mockImplementationOnce(async (_id, _runtime, _signal, _actor, _verify, _wait, _resume, report) => {
+    report?.("reservation-storage", "indeterminate");
+    return false;
+  });
+  expect(await invoke("browser_open",input)).toContain("stage=reservation-storage, request-reservation=indeterminate");
+  start.mockImplementationOnce(async (_id, _runtime, _signal, _actor, _verify, _wait, _resume, report) => {
+    report?.("signer", "reserved");
+    return false;
+  });
+  expect(await invoke("browser_open",input)).toContain("stage=signer, request-reservation=reserved");
+  expect(start).toHaveBeenCalledTimes(3);
 });
 
 const fixtureConnectorToken = "in-memory-primary-connector-fixture";

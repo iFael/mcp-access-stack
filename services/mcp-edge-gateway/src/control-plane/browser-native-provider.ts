@@ -1,5 +1,26 @@
 import { isNativeBrowserProviderToolCall } from "@mcp-access-stack/edge-protocol/browser-provider-tools";
 
+export type NativeOpenStage = "route" | "request" | "session-id" | "oauth" | "oauth-expiring" | "membership" |
+  "provider-check" | "provider-busy" | "recovery-observation-active" | "provider-storage" | "boot-policy" |
+  "quiescence" | "enrollment" | "consent" |
+  "launch-deadline" | "launch-start" | "recovery-terminal" | "recovery-placement" | "recovery-grant" |
+  "reservation-intent" | "reservation-predecessor" | "reservation-authority" | "reservation-proof" |
+  "reservation-storage" | "signer" | "relay" | "host-receipt" | "peer" | "peer-authority" | "browser-result";
+export type NativeOpenReservation = "not-reserved" | "reserved" | "indeterminate";
+// A request-local observation, never an input to an authorization decision.
+export type NativeOpenReport = (stage: NativeOpenStage, reservation?: NativeOpenReservation) => void;
+
+export function nativeRecoveryOpenBlocker(facts: Readonly<{
+  failed: { terminal?: unknown } | null;
+  context: unknown;
+  grant: { state: string } | null;
+}>): "recovery-placement" | "recovery-grant" | null {
+  // Observing an as-yet unrecorded terminal is allowed without a recovery grant.
+  if (!facts.failed?.terminal) return null;
+  if (!facts.context) return "recovery-placement";
+  return facts.grant?.state === "approved" ? null : "recovery-grant";
+}
+
 export type NativeBrowserProviderTarget = Readonly<{
   runtimeId: string;
   browserEpoch: string;
