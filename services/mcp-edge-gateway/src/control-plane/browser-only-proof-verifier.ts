@@ -203,14 +203,14 @@ type InitialProofResult = Readonly<
  * signer, fallback or browser effect is produced here. */
 export async function verifyAndConsumeBrowserOnlyInitialProof(
   storage: InitialProofStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown, proof: unknown,
-  requireAuthenticatedHost = false,
+  requireAuthenticatedHost = false, signal?: AbortSignal,
 ): Promise<InitialProofResult> {
-  if (!isBrowserOnlyInitialProofAttemptId(attemptId) || typeof proof !== "string" ||
+  if (signal?.aborted || !isBrowserOnlyInitialProofAttemptId(attemptId) || typeof proof !== "string" ||
       !proof.length || proof.length > maximumProofLength || typeof storage?.transaction !== "function") return { kind: "denied" };
   let attempted = false;
   try {
     const expected = await storage.transaction(tx => readCurrentBrowserOnlyInitialProofContext(tx, policy, attemptId));
-    if (!expected || (requireAuthenticatedHost &&
+    if (signal?.aborted || !expected || (requireAuthenticatedHost &&
         expected.challengeStorageKey !== browserOnlyAuthenticatedProofChallengeKey(expected.challenge.registrationId))) {
       return { kind: "denied" };
     }
@@ -227,15 +227,16 @@ export async function verifyAndConsumeBrowserOnlyInitialProof(
       windowStartsAtMs: issuedAtMs, windowExpiresAtMs: expiresAtMs,
     }, () => { lastVerifierSampleMs = Date.now(); return lastVerifierSampleMs; },
     "mcp-browser-only-initial-proof-v2+jwt", { nonce, slotRevision });
-    if (!verified || !isEpochMs(lastVerifierSampleMs)) return { kind: "denied" };
+    if (signal?.aborted || !verified || !isEpochMs(lastVerifierSampleMs)) return { kind: "denied" };
 
     const decision = await storage.transaction(async tx => {
       const current = await readCurrentBrowserOnlyInitialProofContext(tx, policy, attemptId);
-      if (!current || !sameBrowserOnlyInitialProofContext(current, expected)) return null;
+      if (signal?.aborted || !current || !sameBrowserOnlyInitialProofContext(current, expected)) return null;
       const reservation = planBrowserOnlyUnattachedReservation(current, verified.validUntilMs, lastVerifierSampleMs, Date.now());
       if (!reservation) return null;
       attempted = true;
       await tx.put(current.challengeStorageKey, reservation);
+      signal?.throwIfAborted();
       const afterWrite = Date.now();
       if (!isEpochMs(afterWrite) || afterWrite < reservation.consumedAtMs || afterWrite >= reservation.reservedUntilMs) {
         throw new Error("Initial browser reservation expired before the transaction decision");
@@ -244,7 +245,7 @@ export async function verifyAndConsumeBrowserOnlyInitialProof(
     });
     if (!decision) return { kind: "denied" };
     const acknowledgement = Date.now();
-    if (!isEpochMs(acknowledgement) || acknowledgement < decision.afterWrite ||
+    if (signal?.aborted || !isEpochMs(acknowledgement) || acknowledgement < decision.afterWrite ||
         acknowledgement >= decision.reservation.reservedUntilMs) return { kind: "unconfirmed", attemptId };
     const witness = Object.freeze({ [browserOnlyReservationWitness]: true as const });
     observedReservations.set(witness, { storage, expected, reservation: decision.reservation, acknowledgement });
@@ -272,11 +273,12 @@ export async function verifyAndBindBrowserOnlyInitialProof(
   storage: InitialProofStorage, policy: BrowserOnlyInitialEnrollmentPolicy | null, attemptId: unknown, proof: unknown,
   // Optional internal continuation of this invocation, never a readback or RPC.
   onBound?: (observation: TimelyBrowserOnlyBinding) => Promise<void>,
-  requireAuthenticatedHost = false,
+  requireAuthenticatedHost = false, signal?: AbortSignal,
 ): Promise<InitialProofBindingResult> {
-  const reserved = await verifyAndConsumeBrowserOnlyInitialProof(storage, policy, attemptId, proof, requireAuthenticatedHost);
+  const reserved = await verifyAndConsumeBrowserOnlyInitialProof(storage, policy, attemptId, proof, requireAuthenticatedHost, signal);
   if (reserved.kind === "denied") return reserved;
   if (reserved.kind === "unconfirmed") return { ...reserved, phase: "reserve" };
+  if (signal?.aborted) return { kind: "unconfirmed", attemptId: reserved.attemptId, phase: "reserve" };
 
   // Take the witness in this invocation, synchronously before any additional I/O.
   const observed = takeObservedReservation(reserved.witness);
@@ -296,16 +298,19 @@ export async function verifyAndBindBrowserOnlyInitialProof(
         if (!ledger || !matchesBrowserOnlyChallengeRequestCursor(ledger, reservation)) return null;
       }
       const row = await tx.get<unknown>(rowKey);
+      if (signal?.aborted) return null;
       const binding = planBrowserOnlyInactiveBinding(row, reservation, takenAtMs, Date.now());
       if (!binding) return null;
       attempted = true;
       await tx.put(rowKey, binding);
+      signal?.throwIfAborted();
       const afterWrite = Date.now();
       if (!isEpochMs(afterWrite) || afterWrite < binding.boundAtMs || afterWrite >= binding.reservedUntilMs) {
         throw new Error("Initial browser binding expired before the transaction decision");
       }
       return { binding, afterWrite };
     });
+    if (signal?.aborted) return { kind: "unconfirmed", attemptId: reserved.attemptId, phase: "bind" };
     if (!decision) return { kind: "denied" };
     const acknowledgement = Date.now();
     if (!isEpochMs(acknowledgement) || acknowledgement < decision.afterWrite ||

@@ -192,7 +192,7 @@ export function isBrowserOnlyChallengeRequestId(id: unknown): id is string {
 }
 
 export function readBrowserOnlyChallengeRequestLedger(
-  value: unknown, enrollment: PendingBrowserOnlyEnrollment,
+  value: unknown, enrollment: PendingBrowserOnlyEnrollment, historicalCeiling?: number,
 ): BrowserOnlyChallengeRequestLedger | null {
   if (!exact(value, ["version", "slotRevision", "enrollmentOperationId", "currentGeneration", "currentAttemptId", "uses"]) ||
       value.version !== 2 || value.slotRevision !== enrollment.binding.slotRevision ||
@@ -200,9 +200,10 @@ export function readBrowserOnlyChallengeRequestLedger(
       !isBrowserOnlyInitialProofAttemptId(value.currentAttemptId) || !Array.isArray(value.uses) ||
       value.uses.length === 0 || value.uses.length > BROWSER_ONLY_CHALLENGE_REQUEST_MAX_LIVE_JTIS) return null;
   const known = new Set<string>();
+  const ceiling = historicalCeiling ?? capBrowserOnlyProofDeadline(enrollment, Number.MAX_SAFE_INTEGER);
   for (const use of value.uses) {
     if (!exact(use, ["requestId", "expiresAtMs"]) || !isBrowserOnlyChallengeRequestId(use.requestId) ||
-        !positiveInteger(use.expiresAtMs) || use.expiresAtMs > capBrowserOnlyProofDeadline(enrollment,use.expiresAtMs) ||
+        !positiveInteger(use.expiresAtMs) || use.expiresAtMs > ceiling ||
         known.has(use.requestId)) return null;
     known.add(use.requestId);
   }
@@ -477,11 +478,13 @@ export async function readVm2FailedProofCursor(storage:Pick<AccountStorage,"get"
     if(legacy!==undefined)return null;
     cursor={connectionGeneration:0,challengeExpiresAtMs:0,attemptId:null,browserEpoch:null};
   }else{
-    const ledger=readBrowserOnlyChallengeRequestLedger(l,e);
-    const generation=ledger?.currentGeneration;
+    // Use the untrusted generation only to locate its signed historical deadline.
+    // Both rows must then validate against that deadline and the exact cursor.
+    const generation=(l as Partial<BrowserOnlyChallengeRequestLedger>|null|undefined)?.currentGeneration;
     const history=positiveInteger(generation)&&generation<=spent?await readRecoveryHistoricalProofCeiling(storage,spent,generation,now):null;
     const historicalCeiling=history?await historicalRecoveryProofCeiling(storage,policy,e,history):null;
     if(history&&!historicalCeiling)return null;
+    const ledger=readBrowserOnlyChallengeRequestLedger(l,e,historicalCeiling??undefined);
     const proof=readBrowserOnlyInitialProofChallenge(h,e,historicalCeiling??undefined)??readBrowserOnlyTerminalAuthenticatedChallenge(h,e,historicalCeiling??undefined);
     if(!ledger||!proof||!matchesBrowserOnlyChallengeRequestCursor(ledger,proof)||now<proof.expiresAtMs||
       proof.connectionGeneration>spent)return null;

@@ -452,7 +452,7 @@ export class BrowserOnlyConnectorLane {
             // No lease or fallback if attachment/acceptance is uncertain.
             if (socket) this.#close(socket);
           }
-        }), wireProof !== undefined);
+        }), wireProof !== undefined, request.signal);
       if (accepted) return accepted;
       // On the wire an uncertain committed proof or attempted acceptance is
       // not a definitive denial. Never disclose the attempt or proof.
