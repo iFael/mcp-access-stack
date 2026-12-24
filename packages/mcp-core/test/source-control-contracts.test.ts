@@ -143,12 +143,26 @@ describe("source-control contracts", () => {
       "git_publish_tag",
       "github_create_repository",
       "github_create_validation_branch",
+      "github_create_commit_branch",
       "github_create_pull_request",
       "github_close_pull_request",
       "github_mark_pull_request_ready",
       "github_merge_pull_request",
       "github_issue_write",
     ]);
+  });
+
+  test("commit branch confirms only the manifest, never client-supplied authority", () => {
+    const input = { operationId: "eeeeeeee-aaaa-4aaa-8aaa-111111111111", workspaceId: "mcp-access-stack",
+      branch: "fix/example", baseSha: "a".repeat(40), treeSha: "b".repeat(40),
+      files: [{ path: "docs/test.md", before: null, content: "fixture", sha256: "d".repeat(64) }] };
+    expect(core.commitBranchInputSchema.parse(input)).toEqual(input);
+    expect(core.sourceControlOperationNameSchema.safeParse("github_create_commit_branch").success).toBe(false);
+    for (const change of [{ ownerScope: "owner" }, { repositoryId: 1 }, { approved: true }, { force: false },
+        { branch: "main" }, { baseSha: "0".repeat(40) }, { files: Array(33).fill(input.files[0]) },
+        { files: [{ ...input.files[0], mode: "120000" }] }]) {
+      expect(core.commitBranchInputSchema.safeParse({ ...input, ...change }).success).toBe(false);
+    }
   });
 
   test("validates ready-for-review CAS and typed results", () => {

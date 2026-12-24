@@ -1,9 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { COMPANION_INTERNAL_RECEIPT_ORIGIN_TOOL } from "@mcp-access-stack/edge-protocol/receipt-origin";
 import type { LocalAgent } from "@vs-code-gpt/local-agent";
-import { INTERNAL_VALIDATION_REF_TOOL, INTERNAL_RECEIPT_FENCE_PROBE_TOOL, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL } from "@mcp-access-stack/edge-protocol/receipt-fence";
+import { INTERNAL_COMMIT_BRANCH_TOOL, INTERNAL_VALIDATION_REF_TOOL, INTERNAL_RECEIPT_FENCE_PROBE_TOOL, INTERNAL_RECEIPT_SNAPSHOT_PAGE_TOOL } from "@mcp-access-stack/edge-protocol/receipt-fence";
 import {
   AppError,
+  commitBranchInputSchema, commitBranchResultSchema,
   validationBranchInputSchema, validationBranchResultSchema, withToolOperationContext,
   gitReceiptOriginProbeInputSchema,
   gitReceiptOriginProbeResultSchema,
@@ -52,6 +53,7 @@ export interface McpServerAuthOptions {
 export interface McpServerOptions {
   workspaceExecutor: WorkspaceExecutor;
   sourceControlExecutor: SourceControlExecutor;
+  commitBranchPort?: LocalAgent["githubCreateCommitBranch"] | undefined;
   validationRefPort?: LocalAgent["githubCreateValidationBranch"] | undefined;
   repositoryExecutor?: RepositoryExecutor | undefined;
   companionRepositoryBinder?: CompanionRepositoryBinder | undefined;
@@ -143,6 +145,35 @@ export function createMcpServer(options: McpServerOptions): McpServer {
       ? {}
       : { operationContextFactory: options.operationContextFactory }),
   });
+
+  const commitPort = options.commitBranchPort;
+  if (commitPort && options.authenticatedUserId && options.operationContextFactory) {
+    const expectedOwner = "user:" + options.authenticatedUserId;
+    server.registerTool(INTERNAL_COMMIT_BRANCH_TOOL, {
+      description: "Create one independently approved Git tree, commit and new branch without a checkout.",
+      inputSchema: commitBranchInputSchema,
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true, idempotentHint: true },
+    }, async (input, extra) => {
+      try {
+        const result = await withToolOperationContext(options.operationContextFactory, extra, 60_000, async context => {
+          if (context.ownerScope !== expectedOwner || context.signal?.aborted) throw Error("owner");
+          const request = commitBranchInputSchema.parse(input);
+          const reply = commitBranchResultSchema.parse(await commitPort(request, context));
+          const ref = "refs/heads/" + request.branch;
+          if (reply.status === "confirmation_required") {
+            if (request.reconcile || request.confirmationId ||
+                reply.targetResource !== "github:iFael/mcp-access-stack:" + ref) throw Error("target");
+          } else if (reply.operationId !== request.operationId || reply.ref !== ref || reply.treeSha !== request.treeSha ||
+              (reply.status === "created" && (!request.confirmationId || request.reconcile)) ||
+              (["created", "observed"].includes(reply.status) && !reply.commitSha)) throw Error("binding");
+          return reply;
+        });
+        return { content: [{ type: "text", text: result.status }], structuredContent: result };
+      } catch {
+        return { isError: true, content: [{ type: "text", text: "COMMIT_BRANCH_DENIED_OR_RECONCILE" }] };
+      }
+    });
+  }
 
   const validationPort = options.validationRefPort;
   if (validationPort && options.authenticatedUserId && options.operationContextFactory) {

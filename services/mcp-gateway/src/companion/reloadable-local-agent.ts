@@ -144,6 +144,17 @@ export class ReloadableLocalAgent {
     };
   }
 
+  commitBranchPort(): LocalAgent["githubCreateCommitBranch"] | undefined {
+    if (!this.options.commitBranch) return undefined;
+    return async (input, context = {}) => {
+      const epoch = this.validationEpoch.signal;
+      const signal = context.signal ? AbortSignal.any([epoch, context.signal]) : epoch;
+      const result = await this.localAgent().githubCreateCommitBranch(input, { ...context, signal });
+      if (signal.aborted) throw new AppError("SOURCE_CONTROL_RECONCILIATION_REQUIRED", "Commit branch policy changed.");
+      return result;
+    };
+  }
+
   /** The gateway supplies the authenticated owner. No fallback across reloads. */
   validationRefPort(): LocalAgent["githubCreateValidationBranch"] | undefined {
     if (!this.options.validationBranch) return undefined;

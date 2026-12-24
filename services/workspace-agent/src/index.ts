@@ -40,4 +40,5 @@ export {
   type CompanionUpdateStatus,
 } from "./mcp-update/companion-update-runner.js";
 
+export { loadCommitBranchHost } from "./source-control/commit-branch-host.js";
 export { loadValidationRefHost } from "./source-control/validation-ref-host.js";

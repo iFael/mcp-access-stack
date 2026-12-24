@@ -222,6 +222,7 @@ export const confirmableSourceControlOperationNameSchema = z.enum([
   "git_publish_tag",
   "github_create_repository",
   "github_create_validation_branch",
+  "github_create_commit_branch",
   "github_create_pull_request",
   "github_close_pull_request",
   "github_mark_pull_request_ready",
@@ -268,6 +269,39 @@ export const validationBranchResultSchema = z.union([
     commitSha: gitShaSchema,
   }).strict(),
 ]);
+
+// Internal owner channel. Repository, principal, credentials and commit metadata
+// are fixed by the host. New files use 100644 and updates retain their mode.
+const commitObjectId = z.string().regex(/^(?!0{40}$)[a-f0-9]{40}$/u);
+export const commitBranchInputSchema = z.object({
+  operationId: z.uuid(),
+  workspaceId: z.literal("mcp-access-stack"),
+  branch: z.string().max(100).regex(/^(?:fix|feat|docs|chore|refactor|test|validation)\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u)
+    .refine(name => !/(?:^|[-/])(?:19|20)\d{2}(?:-?\d{2}){2}(?=$|-)/u.test(name)),
+  baseSha: commitObjectId,
+  treeSha: commitObjectId,
+  files: z.array(z.object({
+    path: z.string().min(1).max(240),
+    before: commitObjectId.nullable(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+    content: z.string().max(256 * 1024),
+  }).strict()).min(1).max(32),
+  reconcile: z.literal(true).optional(),
+  confirmationId: confirmationIdSchema.optional(),
+}).strict();
+export type CommitBranchInput = z.infer<typeof commitBranchInputSchema>;
+
+export const commitBranchResultSchema = z.union([
+  sourceControlConfirmationRequiredSchema.extend({ operation: z.literal("github_create_commit_branch") }),
+  z.object({
+    operationId: z.uuid(),
+    ref: z.string().startsWith("refs/heads/"),
+    treeSha: commitObjectId,
+    commitSha: commitObjectId.nullable(),
+    status: z.enum(["created", "observed", "conflict", "unknown", "base_changed", "rejected"]),
+  }).strict(),
+]);
+export type CommitBranchResult = z.infer<typeof commitBranchResultSchema>;
 
 export const gitCreateBranchInputSchema = z
   .object({
