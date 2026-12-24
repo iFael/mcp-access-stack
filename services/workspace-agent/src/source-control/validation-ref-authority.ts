@@ -65,8 +65,10 @@ export async function openBranchApprovalStore(root: string, kind: "validation" |
   const dirId = directory();
   const identity = fileIdentity(path);
   requireApproval(lstatSync(path, { bigint: true }).uid === uid);
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(pathToFileURL(path).href + "?mode=rw");
+  // Resolve lazily on enrolled Linux hosts, through Node's built-in registry only.
+  const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite") | undefined;
+  requireApproval(sqlite);
+  const db = new sqlite.DatabaseSync(pathToFileURL(path).href + "?mode=rw");
   try {
     const assertDurable = () => {
       requireApproval(db.location() === path && directory() === dirId &&
