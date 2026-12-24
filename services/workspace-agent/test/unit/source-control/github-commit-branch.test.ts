@@ -6,6 +6,8 @@ import { createCommitBranch } from "../../../src/source-control/github-commit-br
 import { commitBranchEnrollment, loadCommitBranchHost } from "../../../src/source-control/commit-branch-host.js";
 import type { CommitBranchHost } from "../../../src/source-control/commit-branch-authority.js";
 import { commitPurpose, commitRepo, prepareCommitPlan, sha256, verifyCommitTree } from "../../../src/source-control/commit-branch-plan.js";
+import { bindScopedInstallation, recoveryPurpose } from "../../../src/source-control/github-credential-provider.js";
+import { observeRecoveryPreserveAccess } from "../../../src/source-control/github-http-client.js";
 
 const ownerId = "usr_11111111-1111-4111-8111-111111111111";
 const ownerScope = "user:" + ownerId;
@@ -58,8 +60,8 @@ function fixture(fault: Fault = "none", input: CommitBranchInput = standard) {
     async readApproval() { return approval; },
     installation: { async getCredential() {
       return { source: "github-app-installation", token: fault === "changed-issuance" && slot().state === "consumed" ? "changed" : "fixture-only",
-        issuance: { repositoryId: 1379020190, expiresAt: now + 60_000,
-          permissions: { contents: "write", workflows: fault === "workflow" ? "none" : "write" } } };
+        issuance: { purpose:commitPurpose, repositoryId: 1379020190, expiresAt: now + 60_000,
+          permissions: { contents: "write", actions: "none", workflows: fault === "workflow" ? "none" : "write" } } };
     } },
   };
   let target = fault === "existing" ? commitSha : "";
@@ -236,11 +238,11 @@ it("requires a separate, live and exactly scoped enrollment", async () => {
     "/unavailable"), undefined);
   const e = { enrollmentId, revision: enrollmentRevision, ownerId, repositoryId:1379020190, appId:12, installationId:13,
     workspaceId:input.workspaceId, purpose:commitPurpose, repository:commitRepo, state:"active", expiresAt:Date.now()+60_000 };
-  const issuance = { ...e, enrollmentRevision, contents:"write", workflows:"none", classicProtectionRead:true,
+  const issuance = { ...e, enrollmentRevision, repositoryIds:[e.repositoryId], permissions:{metadata:"read",contents:"write"}, classicProtectionRead:true,
     token: "ghs_" + "test".repeat(6) };
   const bind = (override: object) => commitBranchEnrollment(enrollmentId, async () => e, async () => ({ ...issuance, ...override }));
   for (const override of [{ ownerId:"other" }, { repositoryId:44 }, { appId:9 }, { installationId:1 },
-      { contents:"read" }, { classicProtectionRead:false }, { purpose:"create-only-validation-ref" }, { expiresAt:1 }]) {
+      { permissions: {metadata:"read", contents:"read"} }, { classicProtectionRead:false }, { purpose:"create-only-validation-ref" }, { expiresAt:1 }]) {
     const host = await bind(override);
     await assert.rejects(host.installation.getCredential({ ownerScope }));
   }
@@ -300,4 +302,112 @@ it("won't consume or write through an expired request even with a current owner 
     assert.equal(f.slot().state, "approved");
     assert.deepEqual(f.writes, []);
   } finally { f.db.close(); }
+});
+
+it("rejects dispatch grants and broad GitHub rights on the branch channel", async () => {
+  const {bind} = protectedFixture(commitPurpose);
+  for (const permissions of [
+    {metadata:"read", contents:"write", actions:"write"},
+    {metadata:"read", contents:"write", administration:"write"},
+    {metadata:"read", contents:"write", workflows:"read"},
+    {metadata:"read", contents:"read", actions:"write"},
+    {contents:"write"},
+  ]) {
+    const binding = await bind({permissions, classicProtectionRead:true});
+    await assert.rejects(binding.installation.getCredential({ownerScope}));
+  }
+  const f = fixture();
+  try {
+    Object.assign(f.approval, {purpose:recoveryPurpose});
+    await assert.rejects(f.run());
+    assert.equal(f.slot().state, "approved");
+    assert.equal(f.writes.length, 0);
+  } finally { f.db.close(); }
+});
+
+it("does not let a commit operation compete with validation-ref for the same branch", () => {
+  assert.throws(() => prepareCommitPlan({ ...input, branch: "validation/example" }));
+});
+
+it("rejects an unnecessarily privileged workflow token on a docs-only operation", async () => {
+  const f = fixture("none", { ...input, treeSha: "1e6b34a14ec7639a565b03c89edfdddb2d5a8673", files: input.files.slice(1) });
+  try {
+    await assert.rejects(f.run());
+    assert.equal(f.slot().state, "approved");
+    assert.equal(f.writes.length, 0);
+  } finally { f.db.close(); }
+});
+
+function protectedFixture(purpose: typeof recoveryPurpose | typeof commitPurpose = recoveryPurpose) {
+  const e = { enrollmentId, revision: enrollmentRevision, ownerId, repositoryId:1379020190, appId:12, installationId:13,
+    workspaceId:input.workspaceId, purpose, repository:commitRepo, state:"active", expiresAt:Date.now()+60_000 };
+  const issuance = { ...e, enrollmentRevision, repositoryIds:[e.repositoryId],
+    permissions: {metadata:"read", contents:"read", actions:"write"}, token:"ghs_" + "test".repeat(6) };
+  const bind = (overrides: object = {}) =>
+    bindScopedInstallation(purpose, enrollmentId, async () => e, async () => ({ ...issuance, ...overrides }));
+  return { e, issuance, bind };
+}
+
+it("observes recovery access with a single repo-scoped identity and GETs only", async () => {
+  const { bind, issuance } = protectedFixture();
+  const access = await bind();
+  const paths: string[] = [];
+  const transport: typeof fetch = async (url, init) => {
+    assert.equal(init?.method, "GET");
+    assert.equal(init?.redirect, "error");
+    assert.equal(init?.cache, "no-store");
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer " + issuance.token);
+    const path = String(url).slice("https://api.github.com".length);
+    paths.push(path);
+    if (path === "/installation/repositories?per_page=2") return Response.json({ total_count:1,
+      repositories:[{id:1379020190,full_name:commitRepo,default_branch:"main",fork:false,archived:false,disabled:false}] });
+    if (path.includes("/actions/workflows/")) return Response.json({
+      path:".github/workflows/" + path.split("/").at(-1), state:"active" });
+    return Response.json({ref:"refs/heads/main",object:{type:"commit",sha:baseSha}});
+  };
+  const result = await observeRecoveryPreserveAccess(access,baseSha,{ownerScope},transport);
+  assert.deepEqual(paths, ["/installation/repositories?per_page=2",
+    "/repos/" + commitRepo + "/actions/workflows/edge-cas-candidate-stage.yml",
+    "/repos/" + commitRepo + "/actions/workflows/edge-catalog-activate.yml",
+    "/repos/" + commitRepo + "/git/ref/heads/main"]);
+  assert.deepEqual(result, {purpose:recoveryPurpose, source:"github-app-installation", repository:commitRepo,
+    permissions:{actions:"write",contents:"read",workflows:"none"},expiresAt:issuance.expiresAt});
+  for (const fault of ["drift", "second-repo", "disabled", "403", "rotated", "cancelled"] as const) {
+    const control = new AbortController();
+    const original = issuance.token;
+    const fail: typeof fetch = async (url, init) => {
+      const response = await transport(url,init);
+      if (fault === "403") return new Response("do not echo", { status:403 });
+      if (fault === "second-repo") return Response.json({total_count:2,repositories:[]});
+      if (fault === "disabled" && String(url).includes("/actions/")) return Response.json({state:"disabled_manually"});
+      if (fault === "rotated") issuance.token = original + "x";
+      if (fault === "cancelled") control.abort();
+      return response;
+    };
+    await assert.rejects(observeRecoveryPreserveAccess(access, fault === "drift" ? commitSha : baseSha,
+      {ownerScope,signal:control.signal}, fail), {code:"CAPABILITY_UNSUPPORTED",
+        message:"Protected recovery workflow access unverified."});
+    issuance.token = original;
+  }
+});
+
+it("denies cross-purpose, incomplete and overbroad issuance before I/O", async () => {
+  const { bind, issuance, e } = protectedFixture();
+  let sent = 0;
+  const transport: typeof fetch = async () => { sent++; throw Error("unexpected I/O"); };
+  for (const mismatch of [{ purpose:commitPurpose }, { purpose:"create-only-validation-ref" },
+      { repositoryIds:[e.repositoryId,1] }, { repositoryIds:undefined }, { permissions:undefined },
+      { permissions:{...issuance.permissions,actions:"read"} }, { permissions:{...issuance.permissions,contents:"write"} },
+      { permissions:{...issuance.permissions,workflows:"write"} }, { permissions:{...issuance.permissions,administration:"read"} },
+      { ownerId:"wrong" }, { expiresAt:1 }, { enrollmentRevision:operationId }]) {
+    const bound = await bind(mismatch);
+    await assert.rejects(observeRecoveryPreserveAccess(bound,baseSha,{ownerScope},transport));
+  }
+  const branch = await protectedFixture(commitPurpose).bind({ permissions:{metadata:"read",contents:"write"},
+    classicProtectionRead:true });
+  await assert.rejects(observeRecoveryPreserveAccess(branch,baseSha,{ownerScope},transport));
+  await assert.rejects(observeRecoveryPreserveAccess(await bind(),baseSha,{ownerScope:"user:another"},transport));
+  e.state = "revoked";
+  await assert.rejects(bind());
+  assert.equal(sent,0);
 });

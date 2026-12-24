@@ -36,7 +36,7 @@ function portable(path: string) {
 export function prepareCommitPlan(input: CommitBranchInput) {
   const { branch, baseSha, treeSha, workspaceId, operationId } = input;
   requireCommit(workspaceId === commitWorkspace && gitId.test(baseSha) && gitId.test(treeSha) &&
-    branch.length <= 100 && /^(?:fix|feat|docs|chore|refactor|test|validation)\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u.test(branch) &&
+    branch.length <= 100 && /^(?:fix|feat|docs|chore|refactor|test)\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u.test(branch) &&
     !/(?:^|[-/])(?:19|20)\d{2}(?:-?\d{2}){2}(?=$|-)/u.test(branch) &&
     input.files.length >= 1 && input.files.length <= 32, "INVALID_COMMIT_REQUEST");
   const files = input.files.map(file => ({ ...file })).sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));

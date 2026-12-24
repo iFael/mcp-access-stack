@@ -2,7 +2,7 @@ import type { CommitBranchInput, CommitBranchResult, OperationContext, TypedConf
 import { authorizeCommitBranch, type CommitBranchHost } from "./commit-branch-authority.js";
 import { commitRepo, commitWorkspace, gitId, object, prepareCommitPlan, requireCommit, sha256, verifyCommitTree,
   type CommitPlan } from "./commit-branch-plan.js";
-import { commitBranchRequests, ValidationBranchRejection } from "./github-http-client.js";
+import { commitBranchRequests, ValidationBranchRejection, verifyInstallationRepository } from "./github-http-client.js";
 
 type Api = Awaited<ReturnType<typeof commitBranchRequests>>;
 type Status = Exclude<CommitBranchResult["status"], "confirmation_required">;
@@ -20,14 +20,6 @@ function checkCommit(value: unknown, plan: CommitPlan, expected?: string) {
     object(row.tree).sha === plan.treeSha && Array.isArray(row.parents) && row.parents.length === 1 &&
     object(row.parents[0]).sha === plan.baseSha, "BRANCH_COMMIT_MISMATCH");
   return row.sha;
-}
-
-async function verifyScope(api: Api, repositoryId: number) {
-  const scope = object(await api.scope());
-  requireCommit(scope.total_count === 1 && Array.isArray(scope.repositories) && scope.repositories.length === 1);
-  const repo = object(scope.repositories[0]);
-  requireCommit(repo.id === repositoryId && repo.full_name === commitRepo && repo.default_branch === "main" &&
-    repo.fork === false && repo.archived === false && repo.disabled === false, "COMMIT_REPOSITORY_MISMATCH");
 }
 
 async function writable(api: Api, repositoryId: number, plan: CommitPlan) {
@@ -61,7 +53,7 @@ export async function createCommitBranch(host: CommitBranchHost, confirmations: 
   const ref = "refs/heads/" + branch;
   const grant = await authorizeCommitBranch(host, plan, context);
   const api = await commitBranchRequests(host.installation, host.repositoryId, transport, plan, context, grant);
-  await verifyScope(api, host.repositoryId);
+  verifyInstallationRepository(await api.scope(), host.repositoryId);
 
   const result = (status: Status, commitSha: string | null): CommitBranchResult =>
     ({ operationId, ref, treeSha, status, commitSha });
@@ -109,7 +101,7 @@ export async function createCommitBranch(host: CommitBranchHost, confirmations: 
     checkCommit(await api.commit(sha), plan, sha);
     await grant.bind(sha);
     bound = true;
-    await verifyScope(api, host.repositoryId);
+    verifyInstallationRepository(await api.scope(), host.repositoryId);
     await writable(api, host.repositoryId, plan);
     // GitHub CAS protects absence, not the concurrent position of main.
     accepted = matchesRef(await api.createRef(sha), ref, sha);
