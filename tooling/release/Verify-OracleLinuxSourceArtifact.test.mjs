@@ -99,7 +99,7 @@ test("typed public release workflow pins main, lightweight tag and stable run UU
   assert.match(release,/git\/ref\/tags\/\$RELEASE_TAG/u);
   assert.match(release,/commit:\$EXPECTED_MAIN_SHA/u);
   assert.match(release,/GITHUB_RUN_ATTEMPT.*"1"/u);
-  assert.match(release,/github\.event_name == 'workflow_dispatch' && inputs\.operation_id != ''/u);
+  assert.match(release,/\[\[ "\$OPERATION_ID" =~ /u);
 });
 
 test("typed public signing phase is isolated from Edge mutation and legacy full release stays intact",()=>{
@@ -119,12 +119,12 @@ test("typed public signing phase is isolated from Edge mutation and legacy full 
   assert.match(publish,/needs\.edge\.result == 'skipped'/u);
 });
 
-test("only the Edge lane requires the Cloudflare deployment token, without changing other preflights", () => {
+test("only Edge releases require the Cloudflare deployment token and owner credentials", () => {
   const release = readFileSync(".github/workflows/release.yml", "utf8").replace(/\r\n/g, "\n");
   const signing = release.slice(release.indexOf("\n  signing-preflight:"), release.indexOf("\n  metadata:"));
   const edge = release.slice(release.indexOf("\n  edge:"), release.indexOf("\n  publish:"));
   const gatedStep = "\n      - name: Require Cloudflare deployment token only for Edge release\n";
-  const existingStep = "\n      - name: Require release secrets before publishing anything\n";
+  const existingStep = "\n      - name: Require legacy Edge credentials only for Edge release\n";
   const conditional = signing.slice(signing.indexOf(gatedStep), signing.indexOf(existingStep));
   const existing = signing.slice(signing.indexOf(existingStep));
   const edgeIf = edge.split("\n").find(line => line.startsWith("    if: "));
@@ -133,7 +133,8 @@ test("only the Edge lane requires the Cloudflare deployment token, without chang
   assert.ok(conditional.includes("\n          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}"));
   assert.ok(conditional.includes('test -n "$CLOUDFLARE_API_TOKEN"'));
   assert.equal((signing.match(/secrets\.CLOUDFLARE_API_TOKEN\b/gu) ?? []).length, 1);
-  assert.doesNotMatch(existing, /CLOUDFLARE_API_TOKEN|\n        if:/u);
+  assert.doesNotMatch(existing, /CLOUDFLARE_API_TOKEN/u);
+  assert.ok(existing.includes("\n    " + edgeIf + "\n"));
   assert.ok(existing.includes("\n          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}"));
   assert.ok(existing.includes("\n          MCP_OWNER_TOKEN: ${{ secrets.MCP_OWNER_TOKEN }}"));
   assert.ok(existing.includes('test -n "$CLOUDFLARE_ACCOUNT_ID"'));
@@ -154,4 +155,33 @@ test("reserved Oracle-only tags cannot invoke the existing public Edge release j
   assert.match(release, /metadata:\n\s+needs: signing-preflight/);
   assert.match(release, /edge:\n\s+needs:/);
   assert.match(release, /publish:\n\s+needs:/);
+});
+
+test("typed publication rechecks the pinned source and tag between attestation and publishing", () => {
+  const release = readFileSync(".github/workflows/release.yml", "utf8").replace(/\r\n/g, "\n");
+  const signing = release.slice(release.indexOf("\n  signing-preflight:"), release.indexOf("\n  metadata:"));
+  const metadata = release.slice(release.indexOf("\n  metadata:"), release.indexOf("\n  package:"));
+  const publish = release.slice(release.indexOf("\n  publish:"));
+  assert.ok(signing.includes("github.event_name == 'workflow_dispatch' && (inputs.release_mode == 'build_publish' || inputs.operation_id != '')"));
+  assert.ok(signing.includes('main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main"'));
+  assert.ok(signing.includes('[[ "$main_sha" == "$EXPECTED_MAIN_SHA" ]]'));
+  assert.ok(metadata.includes('tag_commit="$(git rev-parse "$tag^{commit}")"'));
+  assert.ok(metadata.includes('test "$tag_commit" = "$commit"'));
+  assert.ok(metadata.includes('[[ "$commit" == "$EXPECTED_MAIN_SHA" && "$GITHUB_SHA" == "$EXPECTED_MAIN_SHA" ]]'));
+
+  const hash = publish.indexOf("      - name: Hash the exact typed public release package set\n");
+  const attest = publish.indexOf("      - name: Attest exact typed public release packages\n");
+  const check = publish.indexOf("      - name: Recheck typed release tag before publication\n");
+  const create = publish.indexOf("      - name: Publish immutable GitHub Release\n");
+  assert.ok(hash >= 0 && hash < attest && attest < check && check < create);
+  const recheck = publish.slice(check, create);
+  assert.ok(recheck.includes("github.event_name == 'workflow_dispatch' && inputs.release_mode == 'build_publish'"));
+  assert.ok(recheck.includes('[[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_RUN_ATTEMPT" == "1" ]]'));
+  assert.ok(recheck.includes('[[ "$GITHUB_SHA" == "$EXPECTED_MAIN_SHA" && "$SOURCE_COMMIT" == "$EXPECTED_MAIN_SHA" ]]'));
+  for (const step of [signing, recheck]) {
+    assert.ok(step.includes("set -euo pipefail"));
+    assert.ok(step.includes('tag_object="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG"'));
+    assert.ok(step.includes('[[ "$tag_object" == "commit:$EXPECTED_MAIN_SHA" ]]'));
+    assert.doesNotMatch(step, /continue-on-error: true/u);
+  }
 });
