@@ -91,7 +91,7 @@ describe("Update Control operational workflows", () => {
     expect(definition.on.workflow_dispatch.inputs.operation).toMatchObject({
       default: "deploy",
       type: "choice",
-      options: ["deploy", "oracle-workflow-read-enrollment", "stage-code-only-once", "diagnose-versions"],
+      options: ["deploy", "oracle-workflow-read-enrollment", "stage-code-only-once", "qualify-module-assets"],
     });
     expect(deploy.if).toContain("inputs.operation == 'deploy'");
     expect(serialized).not.toMatch(/confirm_deploy|DEPLOY_UPDATE_CONTROL/u);
@@ -129,22 +129,29 @@ describe("Update Control operational workflows", () => {
     expect(stage.steps.at(-1).run).toBe("node tooling/update-control-code-only.mjs --bootstrap-stage");
   });
 
-  it("runs the GET diagnostic alone with the protected owner and no artifact or install step", () => {
+  it("pins the read-only release check to its unprivileged build and original owner", () => {
     const definition = workflow("../../../../.github/workflows/update-control-deploy.yml");
     const job = definition.jobs["diagnose-versions"];
     expect(job.environment.name).toBe("update-control-production");
     expect(job.permissions).toEqual({ contents: "read" });
-    for (const required of ["inputs.operation == 'diagnose-versions'", "github.ref_protected",
+    for (const required of ["inputs.operation == 'qualify-module-assets'", "github.ref_protected",
       "github.ref == 'refs/heads/main'", "github.run_attempt == 1", "inputs.expected_main_sha == github.sha",
       "github.actor == github.repository_owner", "github.triggering_actor == github.actor",
       "github.event.sender.id == github.event.repository.owner.id"]) expect(job.if).toContain(required);
-    expect(job.steps).toHaveLength(3);
+    expect(job.needs).toBe("bootstrap-build");
+    const build = definition.jobs["bootstrap-build"];
+    expect(build.if).toContain("inputs.operation == 'qualify-module-assets'");
+    expect(JSON.stringify(build)).toContain("--pack-release");
+    expect(definition.jobs["bootstrap-stage"].if).not.toContain("qualify-module-assets");
+    expect(job.steps).toHaveLength(4);
+    expect(job.steps[2].with["artifact-ids"]).toBe("${{ needs.bootstrap-build.outputs.artifact_id }}");
+    expect(job.steps[3].env.UC_ARCHIVE_DIGEST).toBe("${{ needs.bootstrap-build.outputs.artifact_digest }}");
     expect(job.steps[0].with["persist-credentials"]).toBe(false);
-    expect(job.steps[2].env.MCP_UPDATE_CONTROL_PUBLIC_URL).toBe("${{ vars.MCP_UPDATE_CONTROL_PUBLIC_URL }}");
-    expect(job.steps[2].run).toBe("node tooling/update-control-code-only.mjs --diagnose-versions");
-    expect(JSON.stringify(job.steps.slice(0, 2))).not.toContain("secrets.");
+    expect(job.steps[3].env.MCP_UPDATE_CONTROL_PUBLIC_URL).toBe("${{ vars.MCP_UPDATE_CONTROL_PUBLIC_URL }}");
+    expect(job.steps[3].run).toBe("node tooling/update-control-code-only.mjs --qualify-release");
+    expect(JSON.stringify(job.steps.slice(0, 3))).not.toContain("secrets.");
     expect(JSON.stringify(job).match(/secrets\.\w+/gu)).toEqual(["secrets.UPDATE_CONTROL_CF_API_TOKEN"]);
-    expect(JSON.stringify(job)).not.toMatch(/artifact|wrangler|npm ci|--bootstrap|--pack/u);
+    expect(JSON.stringify(job)).not.toMatch(/wrangler|npm ci|--bootstrap|--pack|--deploy/u);
   });
 
   it("enrolls workflow credentials separately without redeploying code or replacing source secrets", () => {

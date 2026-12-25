@@ -29,14 +29,14 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Select diagnose-versions for the full GET-only preflight. The default deploy publishes immediately.
+        description: Select qualify-module-assets for the read-only release check. The default deploy publishes immediately.
         type: choice
         default: deploy
         options:
           - deploy
           - oracle-workflow-read-enrollment
           - stage-code-only-once
-          - diagnose-versions
+          - qualify-module-assets
       expected_main_sha:
         description: Full main SHA required for enrollment, private stage and diagnosis
         type: string
@@ -235,8 +235,12 @@ jobs:
           printf '%s' "$UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY" | npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler secret put UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY --cwd ../.. --config services/update-control-worker/wrangler.jsonc
 
   bootstrap-build:
+    outputs:
+      artifact_id: ${{ steps.package.outputs.artifact-id }}
+      artifact_digest: ${{ steps.package.outputs.artifact-digest }}
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.operation == 'stage-code-only-once' &&
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.operation == 'stage-code-only-once' || inputs.operation == 'qualify-module-assets') &&
       github.repository == 'iFael/mcp-access-stack' && github.ref == 'refs/heads/main' &&
       github.ref_protected && github.run_attempt == 1 && github.actor == github.repository_owner &&
       github.triggering_actor == github.actor && github.event.sender.type == 'User' &&
@@ -268,8 +272,9 @@ jobs:
           worker_dir="$PWD/services/update-control-worker"
           node node_modules/wrangler/bin/wrangler.js deploy --dry-run \
             --config "$worker_dir/wrangler.jsonc" --outdir "$worker_dir/.wrangler/candidate-off"
-          node tooling/update-control-code-only.mjs --pack-bootstrap
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          node tooling/update-control-code-only.mjs ${{ inputs.operation == 'qualify-module-assets' && '--pack-release' || '--pack-bootstrap' }}
+      - id: package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: uc-bootstrap-${{ github.run_id }}
           path: ${{ runner.temp }}/uc-code-only
@@ -310,8 +315,10 @@ jobs:
         run: node tooling/update-control-code-only.mjs --bootstrap-stage
 
   diagnose-versions:
+    needs: bootstrap-build
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.operation == 'diagnose-versions' &&
+      github.event_name == 'workflow_dispatch' && inputs.operation == 'qualify-module-assets' &&
+      needs.bootstrap-build.outputs.artifact_id != '' && needs.bootstrap-build.outputs.artifact_digest != '' &&
       github.repository == 'iFael/mcp-access-stack' && github.ref == 'refs/heads/main' &&
       github.ref_protected && github.run_attempt == 1 && github.actor == github.repository_owner &&
       github.triggering_actor == github.actor && github.event.sender.type == 'User' &&
@@ -332,9 +339,16 @@ jobs:
         with:
           node-version: 26.10.0
           package-manager-cache: false
-      - name: Qualify the administrative Worker in two GET-only rounds
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          artifact-ids: ${{ needs.bootstrap-build.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/uc-code-only
+      - name: Qualify the package and legacy namespaces in two GET-only rounds
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           MCP_UPDATE_CONTROL_PUBLIC_URL: ${{ vars.MCP_UPDATE_CONTROL_PUBLIC_URL }}
           UPDATE_CONTROL_CF_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
-        run: node tooling/update-control-code-only.mjs --diagnose-versions
+          UC_ARCHIVE_ID: ${{ needs.bootstrap-build.outputs.artifact_id }}
+          UC_ARCHIVE_DIGEST: ${{ needs.bootstrap-build.outputs.artifact_digest }}
+        run: node tooling/update-control-code-only.mjs --qualify-release
