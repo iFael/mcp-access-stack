@@ -1,3 +1,4 @@
+import "./testing/edge-plan-worker-reservation.mjs";
 import {test} from "node:test";
 import {mkdtempSync,mkdirSync,rmSync} from "node:fs";
 import {join} from "node:path";
