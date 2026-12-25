@@ -282,8 +282,20 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(node --version)" = "v26.10.0"
           npm ci
-          npm run check:update-control
+          npm run build --workspace @mcp-access-stack/edge-protocol
+          npm run build --workspace @mcp-access-stack/mcp-owner-auth
+          npm run build --workspace @mcp-access-stack/update-control-contract
           npm run build --workspace @mcp-access-stack/oracle-release-orchestrator
+          worker_dir="$PWD/services/update-control-worker"
+          node node_modules/typescript/bin/tsc --noEmit -p "$worker_dir"
+          npm run build:ui --workspace @mcp-access-stack/update-control-worker
+          # Resolve the dry-run output from the checkout, independent of npm's workspace cwd.
+          bundle_dir="$worker_dir/.wrangler/dry-run"
+          node node_modules/wrangler/bin/wrangler.js deploy --dry-run \
+            --config "$worker_dir/wrangler.jsonc" --outdir "$bundle_dir" \
+            --var MCP_UPDATE_CONTROL_PUBLIC_URL:https://uc-test.workers.dev/
+          test -s "$bundle_dir/worker.js"
+          sha256sum "$bundle_dir/worker.js" "$worker_dir/.wrangler/ui-assets/assets/update-control.css"
           node --import tsx --test --test-reporter=spec --test-timeout=30000 tooling/update-control-edge-planning.test.mjs
 
   pr-validation:
