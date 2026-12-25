@@ -1,4 +1,9 @@
 import {test} from "node:test";
+import {mkdtempSync,mkdirSync,rmSync} from "node:fs";
+import {join} from "node:path";
+import {tmpdir} from "node:os";
+import {SqliteReleaseLedger} from "../services/oracle-release-orchestrator/dist/storage/sqlite-release-ledger.js";
+import {LEDGER_MIGRATIONS} from "../services/oracle-release-orchestrator/dist/storage/migrations.js";
 import assert from "node:assert/strict";
 import {DatabaseSync} from "node:sqlite";
 import {createHash,randomUUID} from "node:crypto";
@@ -333,4 +338,40 @@ test("planning rejects an alias of another Worker service or administrative cred
     } finally {a.env[field]=value}
   }
   assert.equal(a.frames.length,0);
+});
+
+test("standby preserves installed v5 while earlier healthy ledgers keep the normal migration path",()=>{
+  const root=mkdtempSync(join(tmpdir(),"uc-schema-off-"));
+  const releaseRoot=join(root,"release");
+  try {
+    mkdirSync(releaseRoot);
+    for(const version of [4,0,1,2,3,5,6]){
+      const databasePath=join(root,"v"+version+".sqlite");
+      const db=new DatabaseSync(databasePath);
+      try{
+        db.exec("CREATE TABLE IF NOT EXISTS schema_migrations (\n        version INTEGER PRIMARY KEY,\n        checksum TEXT NOT NULL,\n        applied_at TEXT NOT NULL\n      );");
+        for(const migration of LEDGER_MIGRATIONS.slice(0,version)){
+          db.exec(migration.sql);
+          db.prepare("INSERT INTO schema_migrations VALUES(?,?,?)").run(migration.version,
+            createHash("sha256").update(migration.sql).digest("hex"),new Date().toISOString());
+        }
+        if(version>=1)db.prepare("INSERT INTO workflow_blueprints VALUES (?,?,?,?,?)")
+          .run("preserved",1,"a".repeat(64),"{}",new Date().toISOString());
+      } finally { db.close() }
+      const options={databasePath,releaseRoot,preserveInstalledV5:true};
+      if(version!==5)assert.throws(()=>SqliteReleaseLedger.open({...options,existingSchema:5}),
+        error=>error.code==="LEDGER_SCHEMA_INVALID");
+      const ledger=SqliteReleaseLedger.open(options);
+      try {
+        assert.equal(ledger.isPinnedV5,version===5);
+        assert.equal(ledger.get("SELECT max(version) AS v FROM schema_migrations").v,version===5?5:6);
+        if(version>=1)assert.equal(ledger.get("SELECT count(*) AS n FROM workflow_blueprints").n,1);
+      } finally { ledger.close() }
+      if(version===5){
+        const broken=new DatabaseSync(databasePath);
+        try { broken.exec("DELETE FROM schema_migrations WHERE version=5") } finally { broken.close() }
+        assert.throws(()=>SqliteReleaseLedger.open(options),error=>error.code==="LEDGER_SCHEMA_INVALID");
+      }
+    }
+  } finally { rmSync(root,{recursive:true,force:true}) }
 });

@@ -50,15 +50,17 @@ export class SqliteReleaseLedger {
     const protect=options.preserveInstalledV5===true && existsSync(databasePath);
     const database = new DatabaseSync(databasePath);
     try {
-      // The installed service has no schema flag. Never silently upgrade a
-      // populated pre-v6 ledger, including in the unauthenticated standby path.
+      // The installed read service has no schema flag. Preserve its v5 ledger
+      // without changing the normal migration path for older, valid histories.
       let pinned=options.existingSchema===5;
       if(protect){
         const data=database.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
         if(data.length){
           if(!data.some(row=>row.name==="schema_migrations"))fail("LEDGER_SCHEMA_INVALID","Missing history.");
           const current=database.prepare("SELECT max(version) AS v FROM schema_migrations").get();
-          if(current?.v!==6)pinned=true;
+          if(current?.v===5)pinned=true;
+          if(current?.v!==5 && current?.v!==6 && data.some(row=>row.name==="mutation_receipt_sources"))
+            fail("LEDGER_SCHEMA_INVALID","Incomplete receipt migration history.");
           if(pinned && lstatSync(databasePath).nlink!==1)fail("LEDGER_SCHEMA_INVALID","Unsafe link.");
         }
       }
