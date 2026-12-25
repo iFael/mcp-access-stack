@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -564,6 +565,51 @@ class MaintenanceTest(unittest.TestCase):
                 maintenance.verified_snapshot(ledger, snapshot)
         finally:
             connection.close()
+
+
+
+class SubmitObservabilityTest(unittest.TestCase):
+    def test_emits_only_fixed_codes_and_preserves_broker_behavior(self):
+        request = {"action": "submit", "operationId": OP, "planSha256": PIN}
+        unit = "mcp-v3-oracle-runtime-maintenance@" + PIN + ".service"
+        private = "private synthetic error"
+        cases = [
+            ("approval mismatch", {**PLAN, "operationId": "other"}, "inactive", None,
+             ["PRECHECK_REJECTED"], "operation_conflict"),
+            ("existing job", PLAN, "running", None,
+             ["EXISTING_OPERATION_OBSERVED"], "running"),
+            ("accepted", PLAN, "inactive", None,
+             ["START_REQUESTED", "START_ACCEPTED"], "running"),
+            ("nonzero", PLAN, "inactive", subprocess.CalledProcessError(1, "systemctl", stderr=private),
+             ["START_REQUESTED", "START_EXIT_NONZERO"], None),
+            ("timeout", PLAN, "inactive", subprocess.TimeoutExpired("systemctl", 1, stderr=private),
+             ["START_REQUESTED", "START_TIMEOUT"], None),
+            ("unknown", PLAN, "inactive", OSError(private),
+             ["START_REQUESTED", "START_RESPONSE_UNKNOWN"], None),
+        ]
+        for name, plan, unit_state, error, codes, expected in cases:
+            with self.subTest(name=name), \
+                 patch.object(maintenance, "CONFIG") as config, \
+                 patch.object(maintenance, "trusted", return_value=SimpleNamespace(st_mode=0o644, st_size=len(RAW))), \
+                 patch.object(maintenance, "load_approval", return_value=plan), \
+                 patch.object(maintenance, "read_maintenance_receipt", return_value=None), \
+                 patch.object(maintenance, "maintenance_unit_state", return_value=(unit, unit_state)), \
+                 patch.object(maintenance, "unit_command", side_effect=error) as start, \
+                 patch("sys.stderr", new_callable=io.StringIO) as journal:
+                config.read_bytes.return_value = RAW
+                if error is not None:
+                    with self.assertRaises(type(error)):
+                        maintenance.broker_request(request)
+                else:
+                    self.assertEqual(maintenance.broker_request(request)["status"], expected)
+                if "START_REQUESTED" in codes:
+                    start.assert_called_once_with("--no-block", "--no-ask-password", "start", unit)
+                else:
+                    start.assert_not_called()
+                self.assertEqual([json.loads(line) for line in journal.getvalue().splitlines()], [
+                    {"event": "oracle_maintenance_submit", "operationId": OP, "planSha256": PIN, "code": code}
+                    for code in codes
+                ])
 
 
 if __name__ == "__main__":

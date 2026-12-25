@@ -465,7 +465,58 @@ def read_maintenance_receipt(operation_id):
     return record
 
 
+def emit_submit_event(request, code):
+    """Emit only validated correlation identifiers and a fixed code."""
+    op, digest = request.get("operationId"), request.get("planSha256")
+    if not matches(UUID, op) or not matches(DIGEST, digest):
+        return
+    event = {"event": "oracle_maintenance_submit", "operationId": op,
+             "planSha256": digest, "code": code}
+    try:
+        print(json.dumps(event, separators=(",", ":")), file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # Keep the existing wire result even if journald is unavailable.
+        pass
+
+
 def broker_request(request):
+    if request["action"] != "submit":
+        return maintenance_request(request)
+
+    start_attempted = False
+
+    def start(unit):
+        nonlocal start_attempted
+        emit_submit_event(request, "START_REQUESTED")
+        start_attempted = True
+        try:
+            unit_command("--no-block", "--no-ask-password", "start", unit)
+        except subprocess.TimeoutExpired:
+            emit_submit_event(request, "START_TIMEOUT")
+            raise
+        except subprocess.CalledProcessError:
+            emit_submit_event(request, "START_EXIT_NONZERO")
+            raise
+        except Exception:
+            emit_submit_event(request, "START_RESPONSE_UNKNOWN")
+            raise
+        emit_submit_event(request, "START_ACCEPTED")
+
+    try:
+        result = maintenance_request(request, start)
+    except Exception:
+        if not start_attempted:
+            emit_submit_event(request, "PRECHECK_ERROR")
+        raise
+    if not start_attempted:
+        code = ("PRECHECK_REJECTED" if "maintenance" not in result and
+                result["status"] in ("blocked", "operation_conflict", "enrollment_required")
+                else "EXISTING_OPERATION_OBSERVED")
+        emit_submit_event(request, code)
+    return result
+
+
+def maintenance_request(request, start=None):
     action = request["action"]
     operation_id = request["operationId"]
     expected = request.get("planSha256")
@@ -502,7 +553,7 @@ def broker_request(request):
     if action == "status":
         return {"status": "not_found"}
 
-    unit_command("--no-block", "--no-ask-password", "start", unit)
+    start(unit)
     return {"status": "running", "maintenance": {**details, "phase": "queued"}}
 
 

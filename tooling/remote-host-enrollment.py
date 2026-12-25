@@ -29,8 +29,10 @@ HOSTS = {
     "primary": ("mcp-access-stack", "ocid1.instance.oc1.sa-saopaulo-1.antxeljrlxbvmxicyznuewg2r7ians7gdgkt6z6tijvjhtmkqoxbb5c5wjja", "10.0.0.137"),
     "auxiliary": ("mcp-access-stack-free-2", "ocid1.instance.oc1.sa-saopaulo-1.antxeljrlxbvmxica7iotvhxgndlcnt3nvll6iszcnq4dokh7a4kchvtyc5a", "10.0.0.144"),
 }
+INSTALLER = "deploy/linux/Install-McpV3RemoteHostAdmin.sh"
+PREVIOUS_INSTALLER_PIN = "b952aff69144eddfe4db123b07071735da3d693f0a6d96996553243be0a0e1e3"
 PINS = {
-    "deploy/linux/Install-McpV3RemoteHostAdmin.sh": "b952aff69144eddfe4db123b07071735da3d693f0a6d96996553243be0a0e1e3",
+    INSTALLER: "bbfac67fda14d35065fae39afe8b05e3945a5a734eb6c54109b05900a3083b6b",
     "deploy/linux/mcp-v3-remote-host-admin.socket": "c537ee9f04842da4f8d9fbda4d49bc9c958416d53f7e47107eb7cab1ec4cafb3",
     "deploy/linux/mcp-v3-remote-host-admin@.service": "7f43c149fac703d4a09e2c309d25d238cf15c40818550e3cb0b16cb4b08c2723",
     "deploy/linux/mcp-v3-remote-host-admin-shell": "535e93bb4b1c00209f86967e5e1358cb62eed15a239ed9cdc4ec784f03d330b4",
@@ -54,7 +56,10 @@ RECONCILIATION_PHASES = ("inspect_receipt_reconciliation_approval", "issue_recei
 PENDING_READ_PHASE = "read_pending_receipt_reconciliation"
 MAINTENANCE_PHASES = ("inspect_runtime_maintenance_approval", "issue_runtime_maintenance_approval")
 MAINTENANCE_HELPER = Path("/usr/local/libexec/mcp-v3-oracle-runtime-maintenance.py")
-MAINTENANCE_HELPER_PIN = "cf4f4992391e16309386f0ff01047277b4febaef71bdfabb7737c17f7b1e60a2"
+MAINTENANCE_HELPER_PINS = (
+    "cf4f4992391e16309386f0ff01047277b4febaef71bdfabb7737c17f7b1e60a2",
+    "bfc00e47c3116dac1674a8b486dfd1ab47b5d6469a2ee8b769c24e93014197a6",
+)
 MAINTENANCE_CONFIG = CONFIG / "oracle-runtime-maintenance.json"
 MAINTENANCE_ARCHIVE = Path("/var/lib/mcp-v3-oracle-runtime-maintenance/enrollments")
 PENDING_REPORT_LIMIT = 65536
@@ -271,7 +276,13 @@ def publish(path, data, mode=0o600, gid=None):
 
 def stage(request):
     for name in PINS:
-        publish(ROOT / name, base64.b64decode(request["artifacts"][name], validate=True))
+        path = ROOT / name
+        if name == INSTALLER and (path.exists() or path.is_symlink()):
+            trusted_directory(path.parent)
+            previous = hashlib.sha256(trusted_bytes(path)).hexdigest() == PREVIOUS_INSTALLER_PIN
+            if previous and stat.S_IMODE(path.lstat().st_mode) == 0o600:
+                continue
+        publish(path, base64.b64decode(request["artifacts"][name], validate=True))
     if request["phase"] == "activate":
         target = request["target"]
         if target == "primary":
@@ -286,8 +297,10 @@ def stage(request):
                 raise ValueError("unexpected_swap_grant")
 
 def run_installer(phase):
-    path = ROOT / "deploy/linux/Install-McpV3RemoteHostAdmin.sh"
-    if hashlib.sha256(trusted_bytes(path)).hexdigest() != PINS["deploy/linux/Install-McpV3RemoteHostAdmin.sh"]:
+    path = ROOT / INSTALLER
+    trusted_directory(path.parent)
+    if (stat.S_IMODE(path.lstat().st_mode) != 0o600 or
+            hashlib.sha256(trusted_bytes(path)).hexdigest() not in (PINS[INSTALLER], PREVIOUS_INSTALLER_PIN)):
         raise ValueError("installer_mismatch")
     result = subprocess.run(["/bin/bash", str(path), phase], cwd="/", env=ENV,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -729,7 +742,7 @@ class Enrollment:
         try:
             trusted_directory(MAINTENANCE_HELPER.parent)
             helper_ready = (stat.S_IMODE(MAINTENANCE_HELPER.lstat().st_mode) == 0o755
-                            and hashlib.sha256(trusted_bytes(MAINTENANCE_HELPER)).hexdigest() == MAINTENANCE_HELPER_PIN)
+                            and hashlib.sha256(trusted_bytes(MAINTENANCE_HELPER)).hexdigest() in MAINTENANCE_HELPER_PINS)
         except (OSError, ValueError):
             helper_ready = False
         if not helper_ready:
