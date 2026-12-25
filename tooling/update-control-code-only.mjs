@@ -1,8 +1,8 @@
-// OFF contract for the administrative Worker only. No deployment CLI, credentials or network client.
+// Reusable OFF contract for the administrative Worker. The temporary bootstrap below is separate.
 // A trusted executor, not a workflow input, must exclude every writer for the entire
 // operation and reject a stale or already consumed intent at the point of mutation.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
@@ -203,7 +203,7 @@ function exactFiles(directory, names) {
   check(entries.every(e => names.includes(e.name) && e.isFile()), "BUNDLE_FILES");
 }
 
-// This is the only CLI operation. Run after the pinned Wrangler dry-run. No
+// Run after the pinned Wrangler dry-run. No
 // environment settings, CLI metadata, maps or deployment requests enter the zip.
 export function checkedBuild(sha) {
   check(matches(sha, /^[a-f0-9]{40}$/)
@@ -225,13 +225,249 @@ export function checkedBuild(sha) {
   return { sha, js, css };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const env = process.env;
-  check(process.argv.length === 3 && process.argv[2] === "--pack-off"
-    && env.GITHUB_EVENT_NAME === "push" && env.GITHUB_REF === "refs/heads/main"
-    && env.GITHUB_REPOSITORY === "iFael/mcp-access-stack" && env.GITHUB_REPOSITORY_ID === "1379020190"
-    && env.GITHUB_RUN_ATTEMPT === "1" && resolve(env.RUNNER_TEMP) === env.RUNNER_TEMP, "PACK_SCOPE");
-  const { sha, js, css } = checkedBuild(env.GITHUB_SHA);
+// A single, time-bounded bootstrap approved for an operator-coordinated window.
+// There is no provider-wide lock on PATCH latest. This path must never implement
+// withExclusivePublisher or be used as an exclusive executor by stageCodeOnly.
+const REPO = "iFael/mcp-access-stack";
+const WORKFLOW = "update-control-deploy.yml";
+const CHOICE = "stage-code-only-once";
+const APPROVAL = {
+  operationId: "38b6acd1-fde0-414b-8085-f99ae3d05e39",
+  accountHash: "6bb69bfda670fd355ba985319c6a6f9bd483691f0a274169939177921be2b0bd",
+  base: "66f27a00-", source: "8f47a8a57ac463e2f386c3c3f8b899b91f4ce5a2", sourceCi: 51797490392,
+  artifact: 17853064210,
+  archive: "c4b4c31886056c19732e1da3308d43dfde200d86cdd04ab184a963975e888771",
+  js: "7f30f7567d2989fca2f62861ced5356322f856890f9059239d64fea92ff4c90a",
+  css: "c5bad080ade1b8ed39eb07c169d77d98be47d5fe4696d93846ef0443ab644f2b",
+  start: Date.parse("2026-12-25T14:57:09Z"), end: Date.parse("2026-12-26T14:57:09Z"),
+};
+
+function operator(env, event) {
+  const owner = event.repository?.owner;
+  check(env.GITHUB_ACTIONS === "true" && env.GITHUB_EVENT_NAME === "workflow_dispatch"
+    && env.GITHUB_REF === "refs/heads/main" && env.GITHUB_REF_PROTECTED === "true"
+    && env.GITHUB_REPOSITORY === REPO && env.GITHUB_REPOSITORY_ID === "1379020190"
+    && event.repository?.full_name === REPO && event.repository.id === 1379020190
+    && owner?.type === "User" && owner.login === "iFael" && Number.isSafeInteger(owner.id) && owner.id > 0
+    && event.sender?.type === "User" && event.sender.login === owner.login && event.sender.id === owner.id
+    && env.GITHUB_ACTOR === owner.login && env.GITHUB_TRIGGERING_ACTOR === owner.login
+    && env.GITHUB_ACTOR_ID === String(owner.id) && env.GITHUB_REPOSITORY_OWNER_ID === String(owner.id)
+    && env.GITHUB_WORKFLOW_REF === REPO + "/.github/workflows/" + WORKFLOW + "@refs/heads/main"
+    && env.GITHUB_WORKFLOW_SHA === env.GITHUB_SHA && /^[a-f0-9]{40}$/.test(env.GITHUB_SHA)
+    && event.inputs?.operation === CHOICE && event.inputs.expected_main_sha === env.GITHUB_SHA
+    && env.GITHUB_RUN_ATTEMPT === "1" && /^[1-9][0-9]*$/.test(env.GITHUB_RUN_ID)
+    && Number.isSafeInteger(Number(env.GITHUB_RUN_ID)), "OPERATOR");
+}
+
+function checkReference(build, sha, reference) {
+  check(build.sha === sha && hash(build.js) === reference.js && hash(build.css) === reference.css,
+    "REFERENCE_BYTES");
+}
+
+async function responseBytes(response, code) {
+  check(response.ok && !response.redirected && response.body, code);
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of response.body) {
+    length += chunk.length;
+    check(length <= 16 * 1024 * 1024, "SIZE");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function guardedFetch(send, url, init, code) {
+  try {
+    const response = await send(url, { ...init, redirect: "error", signal: AbortSignal.timeout(15000) });
+    return await responseBytes(response, code);
+  } catch { throw new Denial("UC_CANDIDATE_" + code); }
+}
+
+// This repository is public. No additional Actions scope or GitHub token.
+// A missing page, inaccessible public metadata or a second dispatch must stop the run.
+async function publicRun(env, send, reference, now) {
+  const gh = async path => JSON.parse(await guardedFetch(send,
+    "https://api.github.com/repos/" + REPO + "/" + path, {}, "GITHUB_READ"));
+  const runs = async (file, filter) => {
+    const result = await gh("actions/workflows/" + file + "/runs?per_page=100&" + filter);
+    check(Array.isArray(result.workflow_runs) && result.total_count === result.workflow_runs.length,
+      "RUN_INVENTORY");
+    return result.workflow_runs;
+  };
+  const sha = env.GITHUB_SHA;
+  const [head, source, current, deploy, admin, oauth] = await Promise.all([
+    gh("branches/main"), gh("actions/runs/" + reference.sourceCi),
+    runs("ci.yml", "branch=main&event=push&head_sha=" + sha),
+    ...[WORKFLOW, "update-control-admin-bootstrap.yml", "update-control-oauth-reprovision.yml"]
+      .map(name => runs(name, "event=workflow_dispatch")),
+  ]);
+  check(head.name === "main" && head.protected === true && head.commit?.sha === sha, "HEAD");
+  check(source.id === reference.sourceCi && source.head_sha === reference.source
+    && source.head_branch === "main" && source.event === "push" && source.workflow_id === 363022257
+    && source.path === ".github/workflows/ci.yml" && source.head_repository?.id === 1379020190
+    && source.repository?.id === 1379020190 && source.run_attempt === 1 && source.status === "completed"
+    && source.conclusion === "success" && current.length === 1, "REFERENCE_CI");
+  const run = deploy.find(row => row.id === Number(env.GITHUB_RUN_ID));
+  const owner = actor => actor?.type === "User" && actor.login === "iFael"
+    && String(actor.id) === env.GITHUB_ACTOR_ID;
+  check(run && run.path === ".github/workflows/" + WORKFLOW && run.event === "workflow_dispatch"
+    && run.repository?.id === 1379020190 && run.head_repository?.id === 1379020190
+    && run.status === "in_progress" && run.run_attempt === 1 && run.head_branch === "main"
+    && run.head_sha === sha && owner(run.actor) && owner(run.triggering_actor), "RUN");
+  const start = Date.parse(run.created_at);
+  check(start >= reference.start && start <= now && now < reference.end && now - start < 30 * 60000,
+    "WINDOW");
+  check([...deploy, ...admin, ...oauth].every(row => row === run ||
+    (row.status === "completed" && Date.parse(row.updated_at) < reference.start)), "QUEUE");
+  return { ci: current[0], mainSha: sha, deadline: Math.min(reference.end, start + 30 * 60000) };
+}
+
+function cfClient(accountId, token, send) {
+  return async (path, code, request) => {
+    const headers = { authorization: "Bearer " + token };
+    const init = { headers };
+    if (request) {
+      headers["content-type"] = request.contentType;
+      init.method = request.method;
+      init.body = request.body;
+    }
+    const doc = JSON.parse(await guardedFetch(send, "https://api.cloudflare.com/client/v4/accounts/" +
+      accountId + "/workers/" + path, init, code));
+    check(doc.success === true && empty(doc.errors) && doc.result !== undefined, code);
+    return doc;
+  };
+}
+
+async function allVersions(cf, path) {
+  const versions = [];
+  let total;
+  for (let page = 1; page <= 100; page++) {
+    const { result, result_info: info } = await cf(path + "?page=" + page + "&per_page=100", "VERSIONS");
+    total ??= info?.total_count;
+    check(Array.isArray(result) && result.length && info?.page === page && info.count === result.length
+      && Number.isSafeInteger(total) && total > 0 && total === info.total_count
+      && versions.length + result.length <= total, "INCOMPLETE_INVENTORY");
+    versions.push(...result.map(({ id, number, annotations }) => ({ id, number, annotations })));
+    if (versions.length === total) return { total, versions };
+  }
+  throw new Denial("UC_CANDIDATE_INCOMPLETE_INVENTORY");
+}
+
+// Read the current deployment separately from the newest upload. Never follow a
+// URL from provider metadata with the Cloudflare credential.
+async function snapshot(cf, accountId, origin, send, reference, report, afterWrite) {
+  const script = "scripts/" + WORKER;
+  const [{ result: metadata }, { result: deployments }, { result: subdomain }, { result: routes }] =
+    await Promise.all([
+      cf("workers/" + WORKER, "WORKER"), cf(script + "/deployments", "DEPLOYMENTS"),
+      cf(script + "/subdomain", "SUBDOMAIN"), cf(script + "/routes?show_zonename=true", "ROUTES"),
+    ]);
+  const { updated_on, ...worker } = metadata;
+  const deployment = deployments.deployments?.[0];
+  const active = deployment?.versions?.[0];
+  check(worker.name === WORKER && matches(worker.id, ID) && worker.subdomain?.url === origin,
+    "WORKER_ID");
+  check(matches(deployment?.id, UUID) && deployment.strategy === "percentage"
+    && deployment.versions.length === 1 && active?.percentage === 100
+    && matches(active.version_id, UUID) && active.version_id.startsWith(reference.base), "BASE");
+  check(subdomain.enabled === true && subdomain.previews_enabled === false
+    && worker.subdomain.enabled === true && worker.subdomain.previews_enabled === false
+    && empty(worker.references?.domains) && empty(routes), "PUBLIC_ROUTE");
+  const path = "workers/" + worker.id + "/versions";
+  const inventory = await allVersions(cf, path);
+  const latest = inventory.versions.reduce((a,b) => a.number > b.number ? a : b);
+  check(matches(latest.id, UUID) && (afterWrite || latest.id === active.version_id), "LATEST");
+  check(inventory.versions.every(row => !Object.hasOwn(row.annotations ?? {}, "workers/alias")), "INVENTORY_ALIAS");
+  const { result: version } = await cf(path + "/" + latest.id + "?include=modules,sourcemaps", "VERSION");
+  check(version.id === latest.id && version.number === latest.number, "VERSION_ID");
+  const exportsMatch = Object.values(DURABLE).every(name => {
+    const entry = version.exports?.[name];
+    return entry?.type === "durable-object" && entry.storage === "sqlite"
+      && (!Object.hasOwn(entry, "state") || entry.state === "active");
+  }) && version.exports?.default?.type === "worker" &&
+    (version.migrations === undefined || (record(version.migrations) && !Object.keys(version.migrations).length));
+  const cssPath = "/assets/update-control.css";
+  const css = await guardedFetch(send, origin + cssPath, { headers: { "cache-control": "no-cache" } }, "CSS_GET");
+  // Never substitute a digest of the served CSS for a missing manifest.
+  const cssMatches = hash(css) === reference.css;
+  const manifestSha256 = version.assets?.asset_manifest_sha256;
+  const manifestAvailable = matches(manifestSha256, HASH);
+  if (!cssMatches || !manifestAvailable || !exportsMatch) {
+    report({ operationId: reference.operationId, status: "evidence_incomplete", afterWrite,
+      deploymentId: deployment.id, activeId: active.version_id, observedId: latest.id,
+      cssMatches, manifestAvailable, exportsMatch });
+  }
+  check(cssMatches, "ACTIVE_CSS");
+  check(manifestAvailable, "MANIFEST_UNAVAILABLE");
+  check(exportsMatch, "EXPORTS");
+  return { accountId, worker, updated_on, deployment, version, subdomain, routes, inventory,
+    environment: "production", asset: { versionId: active.version_id, path: cssPath, css, manifestSha256 } };
+}
+
+// The CLI supplies only the built-in pins, wall clock and native fetch.
+// Tests use this same sequence with an isolated HTTP model and synthetic data.
+export async function bootstrapOnce(env, event, build, report, { send, now, reference }) {
+  let attempted = false;
+  try {
+    operator(env, event);
+    checkReference(build, env.GITHUB_SHA, reference);
+    const account = env.CLOUDFLARE_ACCOUNT_ID;
+    const origin = env.MCP_UPDATE_CONTROL_PUBLIC_URL?.replace(/\/$/, "");
+    check(matches(account, ID) && hash(account) === reference.accountHash
+      && matches(origin, /^https:\/\/mcp-v3-update-control\.[a-z0-9-]+\.workers\.dev$/)
+      && matches(env.UPDATE_CONTROL_CF_API_TOKEN, /^\S+$/), "ENVIRONMENT");
+    const cf = cfClient(account, env.UPDATE_CONTROL_CF_API_TOKEN, send);
+    const read = (afterWrite = false) => snapshot(cf, account, origin, send, reference, report, afterWrite);
+    const gate = await publicRun(env, send, reference, now());
+    const state = await read();
+    const intent = { accountId: account, workerId: state.worker.id, deploymentId: state.deployment.id,
+      versionId: state.deployment.versions[0].version_id, operationId: reference.operationId,
+      sha: env.GITHUB_SHA, ciRunId: gate.ci.id, jsSha256: reference.js, cssSha256: reference.css,
+      manifestSha256: state.asset.manifestSha256 };
+    const request = prepare(intent, build);
+    const baseline = inspect(intent, { ...state, ...gate }, null);
+    const receipt = {
+      operationId: intent.operationId, runId: Number(env.GITHUB_RUN_ID), attempt: 1,
+      sha: intent.sha, ciRunId: intent.ciRunId, referenceSha: reference.source,
+      referenceCi: reference.sourceCi, referenceArtifact: reference.artifact, archiveSha256: reference.archive,
+      deploymentId: intent.deploymentId, rollbackVersionId: intent.versionId, jsSha256: reference.js,
+      cssSha256: reference.css, manifestSha256: intent.manifestSha256,
+    };
+    report({ ...receipt, status: "preflight" });
+
+    const current = await publicRun(env, send, reference, now());
+    const before = await read();
+    inspect(intent, { ...before, ...current }, null);
+    check(equal(state, before) && now() < current.deadline, "STALE");
+    report({ operationId: intent.operationId, status: "attempting_once" });
+    attempted = true;
+    let reply;
+    try {
+      reply = await cf("workers/" + intent.workerId + "/versions/latest", "PATCH", request);
+    } catch { /* Read back once even if the response was lost. Never repeat the PATCH. */ }
+    if (matches(reply?.result?.id, UUID)) {
+      report({ operationId: intent.operationId, status: "reply", candidateId: reply.result.id });
+    }
+    const after = await read(true);
+    const final = await publicRun(env, send, reference, now());
+    const result = inspect(intent, { ...after, ...final }, baseline);
+    check(reply?.result?.id === result.id && now() < final.deadline, "UNATTRIBUTED");
+    report({ ...receipt, status: "staged_no_traffic", candidateId: result.id,
+      activePercentage: 100, candidatePercentage: 0, previews: false });
+  } catch (error) {
+    if (attempted) throw new Denial("UC_CANDIDATE_RECONCILE_ORIGINAL_NO_RETRY");
+    if (error instanceof Denial && /^UC_CANDIDATE_[A-Z_]+$/.test(error.message)) throw error;
+    throw new Denial("UC_CANDIDATE_UNVERIFIED");
+  }
+}
+
+function writeBuild(env, bootstrap) {
+  check(env.GITHUB_REF === "refs/heads/main" && env.GITHUB_REPOSITORY === REPO
+    && env.GITHUB_REPOSITORY_ID === "1379020190" && env.GITHUB_RUN_ATTEMPT === "1"
+    && resolve(env.RUNNER_TEMP) === env.RUNNER_TEMP, "PACK_SCOPE");
+  const build = checkedBuild(env.GITHUB_SHA);
+  if (bootstrap) checkReference(build, env.GITHUB_SHA, APPROVAL);
+  const { sha, js, css } = build;
   const manifest = { sha, worker: WORKER, jsSha256: hash(js), cssSha256: hash(css), configSha256: CONFIG_SHA };
   const out = join(env.RUNNER_TEMP, "uc-code-only");
   mkdirSync(out);
@@ -241,4 +477,49 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     writeFileSync(join(out, name), data, { flag: "wx", mode: 0o600 });
   }
   console.log(JSON.stringify(manifest));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const env = process.env;
+  const mode = process.argv[2];
+  try {
+    check(process.argv.length === 3, "MODE");
+    if (mode === "--pack-off") {
+      check(env.GITHUB_EVENT_NAME === "push", "PACK_SCOPE");
+      writeBuild(env, false);
+    } else {
+      const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+      operator(env, event);
+      if (mode === "--pack-bootstrap") {
+        writeBuild(env, true);
+      } else {
+        check(mode === "--bootstrap-stage" && resolve(env.RUNNER_TEMP) === env.RUNNER_TEMP
+          && execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim() === env.GITHUB_SHA
+          && hash(readFileSync(ROOT + "wrangler.jsonc")) === CONFIG_SHA, "CHECKOUT");
+        const dir = join(env.RUNNER_TEMP, "uc-code-only");
+        check(equal(readdirSync(dir).sort(), ["assets", "build.json", "worker.js"]), "ARTIFACT");
+        exactFiles(join(dir, "assets"), ["update-control.css"]);
+        for (const file of ["worker.js", "build.json"]) {
+          const path = join(dir, file);
+          check(realpathSync(path) === path, "ARTIFACT");
+        }
+        check(equal(JSON.parse(readFileSync(join(dir, "build.json"), "utf8")), {
+          sha: env.GITHUB_SHA, worker: WORKER, jsSha256: APPROVAL.js, cssSha256: APPROVAL.css,
+          configSha256: CONFIG_SHA,
+        }), "MANIFEST");
+        const build = { sha: env.GITHUB_SHA, js: readFileSync(join(dir, "worker.js")),
+          css: readFileSync(join(dir, "assets/update-control.css")) };
+        const report = row => {
+          const line = JSON.stringify(row);
+          console.log(line);
+          appendFileSync(env.GITHUB_STEP_SUMMARY, "    " + line + "\n\n");
+        };
+        await bootstrapOnce(env, event, build, report, { send: fetch, now: Date.now, reference: APPROVAL });
+      }
+    }
+  } catch (error) {
+    console.error(error instanceof Denial && /^UC_CANDIDATE_[A-Z_]+$/.test(error.message)
+      ? error.message : "UC_CANDIDATE_UNVERIFIED");
+    process.exitCode = 1;
+  }
 }

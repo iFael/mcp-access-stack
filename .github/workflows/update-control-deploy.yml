@@ -29,14 +29,15 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Publish Update Control or enroll the Oracle workflow bridge credentials
+        description: Select the operation. Only stage-code-only-once leaves traffic unchanged without writing secrets.
         type: choice
         default: deploy
         options:
           - deploy
           - oracle-workflow-read-enrollment
+          - stage-code-only-once
       expected_main_sha:
-        description: Required full main commit SHA for workflow credential enrollment
+        description: Full main SHA required for enrollment and stage-code-only-once
         type: string
         required: false
 
@@ -94,6 +95,81 @@ jobs:
         env:
           UC_OFF_WORKER_SHA: ${{ github.event.pull_request.head.sha }}
         run: node --test tooling/update-control-code-only.test.mjs
+
+  bootstrap-build:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.operation == 'stage-code-only-once' &&
+      github.repository == 'iFael/mcp-access-stack' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && github.run_attempt == 1 && github.actor == github.repository_owner &&
+      github.triggering_actor == github.actor && github.event.sender.type == 'User' &&
+      github.event.sender.id == github.event.repository.owner.id &&
+      inputs.expected_main_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 26.10.0
+          package-manager-cache: false
+      - name: Reproduce the reviewed module and CSS without production access
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build --workspace @mcp-access-stack/edge-protocol
+          npm run build --workspace @mcp-access-stack/mcp-owner-auth
+          npm run build --workspace @mcp-access-stack/update-control-contract
+          npm run build:ui --workspace @mcp-access-stack/update-control-worker
+          worker_dir="$PWD/services/update-control-worker"
+          node node_modules/wrangler/bin/wrangler.js deploy --dry-run \
+            --config "$worker_dir/wrangler.jsonc" --outdir "$worker_dir/.wrangler/candidate-off"
+          node tooling/update-control-code-only.mjs --pack-bootstrap
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: uc-bootstrap-${{ github.run_id }}
+          path: ${{ runner.temp }}/uc-code-only
+          if-no-files-found: error
+          retention-days: 1
+
+  bootstrap-stage:
+    needs: bootstrap-build
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.operation == 'stage-code-only-once' &&
+      github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1 &&
+      github.actor == github.repository_owner && github.triggering_actor == github.actor &&
+      inputs.expected_main_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment:
+      name: update-control-production
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 26.10.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: uc-bootstrap-${{ github.run_id }}
+          path: ${{ runner.temp }}/uc-code-only
+      - name: Check the private version window, stage once and read back without activation
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          MCP_UPDATE_CONTROL_PUBLIC_URL: ${{ vars.MCP_UPDATE_CONTROL_PUBLIC_URL }}
+          UPDATE_CONTROL_CF_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
+        run: node tooling/update-control-code-only.mjs --bootstrap-stage
 
   deploy:
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation == 'deploy' }}
