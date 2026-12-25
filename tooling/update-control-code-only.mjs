@@ -209,7 +209,7 @@ export function checkedBuild(sha) {
   check(matches(sha, /^[a-f0-9]{40}$/)
     && execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim() === sha, "CHECKOUT");
   check(hash(readFileSync(ROOT + "wrangler.jsonc")) === CONFIG_SHA, "CONFIG");
-  const dry = ROOT + ".wrangler/dry-run/";
+  const dry = ROOT + ".wrangler/candidate-off/";
   const ui = ROOT + ".wrangler/ui-assets/";
   exactFiles(dry, ["README.md", "worker.js.map", "worker.js"]);
   check(equal(readdirSync(ui), ["assets"]), "ASSET_TREE");
