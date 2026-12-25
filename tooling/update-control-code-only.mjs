@@ -291,7 +291,7 @@ async function guardedFetch(send, url, init, code, observeETag) {
 
 // This repository is public. No additional Actions scope or GitHub token.
 // A missing page, inaccessible public metadata or a second dispatch must stop the run.
-async function publicRun(env, send, reference, now) {
+async function publicRun(env, send, reference, now, diagnosisId) {
   const gh = async path => JSON.parse(await guardedFetch(send,
     "https://api.github.com/repos/" + REPO + "/" + path, {}, "GITHUB_READ"));
   const runs = async (file, filter) => {
@@ -323,7 +323,21 @@ async function publicRun(env, send, reference, now) {
   const start = Date.parse(run.created_at);
   check(start >= reference.start && start <= now && now < reference.end && now - start < 30 * 60000,
     "WINDOW");
-  check([...deploy, ...admin, ...oauth].every(row => row === run ||
+  // The GET-only follow-up must name the original terminal observation. It
+  // never resets the queue cutoff or grants an exception to the stage.
+  let prior;
+  if (diagnosisId !== undefined) {
+    prior = deploy.find(row => row.id === diagnosisId);
+    check(prior && prior !== run && prior.head_sha !== sha && prior.status === "completed" && prior.conclusion === "failure"
+      && prior.run_attempt === 1 && prior.head_sha === reference.source && prior.head_branch === "main"
+      && prior.path === run.path && prior.workflow_id === 374299629 && prior.event === "workflow_dispatch"
+      && prior.repository?.id === 1379020190 && prior.head_repository?.id === 1379020190
+      && owner(prior.actor) && owner(prior.triggering_actor)
+      && Date.parse(prior.created_at) >= reference.start
+      && Date.parse(prior.created_at) <= Date.parse(prior.updated_at)
+      && Date.parse(prior.updated_at) < start, "PRIOR_DIAGNOSIS");
+  }
+  check([...deploy, ...admin, ...oauth].every(row => row === run || row === prior ||
     (row.status === "completed" && Date.parse(row.updated_at) < reference.start)), "QUEUE");
   return { ci: current[0], mainSha: sha, deadline: Math.min(reference.end, start + 30 * 60000) };
 }
@@ -477,15 +491,24 @@ export async function bootstrapOnce(env, event, build, report, { send, now, refe
 const DIAGNOSTIC = "diagnose-versions";
 const DIAGNOSTIC_WINDOW = {
   ...APPROVAL, start: Date.parse("2026-12-25T16:18:38Z"),
-  source: "ccb0030bf671e96b06dd3ddab5259b34d736bbfb", sourceCi: 51807613522,
+  source: "355ead81ba2b23e44ca28adf96bf415a05155287", sourceCi: 51815067006, diagnosisId: 51816599826,
 };
+
+function errorShape(doc) {
+  if (!Object.hasOwn(doc, "errors")) return "missing";
+  const errors = doc.errors;
+  if (errors === null) return "null";
+  if (Array.isArray(errors)) return errors.length ? "nonempty" : "empty";
+  if (record(errors)) return Object.keys(errors).length ? "object" : "empty_object";
+  return typeof errors;
+}
 
 export async function diagnoseVersions(env, event, report, { send, now, reference }) {
   operator(env, event, DIAGNOSTIC);
   const account = env.CLOUDFLARE_ACCOUNT_ID;
   check(matches(account, ID) && hash(account) === reference.accountHash
     && matches(env.UPDATE_CONTROL_CF_API_TOKEN, /^\S+$/), "ENVIRONMENT");
-  const gate = await publicRun(env, send, reference, now());
+  const gate = await publicRun(env, send, reference, now(), reference.diagnosisId);
   checkMainCi(gate.ci, env.GITHUB_SHA);
 
   async function read(path, page) {
@@ -520,9 +543,9 @@ export async function diagnoseVersions(env, event, report, { send, now, referenc
       check(record(doc), "READ");
       details.format = "object";
       details.success = doc.success === true;
-      details.errors = !Object.hasOwn(doc, "errors") ? "missing"
-        : !Array.isArray(doc.errors) ? "invalid" : doc.errors.length ? "nonempty" : "empty";
-      if (Array.isArray(doc.errors)) details.codes = doc.errors.slice(0, 5)
+      details.errors = errorShape(doc);
+      const errors = Array.isArray(doc.errors) ? doc.errors : record(doc.errors) ? [doc.errors] : [];
+      details.codes = errors.slice(0, 5)
         .map(e => e?.code).filter(n => Number.isSafeInteger(n) && n >= 0 && n <= 99999999);
       details.result = !Object.hasOwn(doc, "result") ? "missing" : Array.isArray(doc.result)
         ? "array" : record(doc.result) ? "object" : doc.result === null ? "null" : "other";

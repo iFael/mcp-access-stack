@@ -42,7 +42,7 @@ Verify the immediate successor, exact code, all settings and the unchanged deplo
 
 ### Read-only version inventory diagnosis
 
-The original private stage stopped before any version write. Do not retry it. For the separately approved read, use `diagnose-versions` on protected main with the full reviewed `expected_main_sha`. The default `deploy` publishes immediately. The diagnostic resolves the fixed administrative Worker and reads the original paginated endpoint by ID. It stops at the first failure or inventory completion. Output contains only bounded response metadata and numeric error codes. A successful read does not explain an earlier transient error or authorize a stage.
+The original private stage stopped before any version write. Do not retry it. For the separately approved read, use `diagnose-versions` on protected main with the full reviewed `expected_main_sha`. The default `deploy` publishes immediately. The diagnostic resolves the fixed administrative Worker and reads the original paginated endpoint by ID. It stops at the first failure or inventory completion. Output contains only bounded response metadata and numeric error codes. The follow-up requires the original failed diagnostic on its exact main SHA and a new authorized run. Never re-run the original. The `errors` label distinguishes a missing field, JSON null, empty or nonempty arrays and objects, and scalar types. No non-array form passes validation. An empty code list alone does not prove absence of an error. A successful read does not explain an earlier transient error or authorize a stage.
 
 ### One-time administrative bootstrap
 

@@ -449,6 +449,25 @@ test("diagnosis reads the exact ID page once and emits only structural data", as
   assert.doesNotMatch(JSON.stringify(f.records), /sensitive|workers.dev|synthetic-publisher|bindings/);
 });
 
+for (const [label, errors, codes] of [
+  ["missing", undefined, []], ["null", null, []], ["empty_object", {}, []],
+  ["object", { code: 1234, message: "sensitive" }, [1234]],
+  ["object", { code: "sensitive" }, []], ["string", "sensitive", []],
+  ["boolean", false, []], ["number", 0, []], ["nonempty", [{ code: 1234 }], [1234]],
+]) test("diagnosis distinguishes " + label + " without accepting an invalid envelope", async () => {
+  const f = diagnosticFixture(() => Response.json({
+    success: true, errors, result: Array(81).fill({ id: "sensitive" }),
+    result_info: { page: 1, count: 81, total_count: 81, per_page: 100 },
+  }));
+  await assert.rejects(f.diagnose(), /UC_CANDIDATE_DIAGNOSTIC_READ/);
+  assert.deepEqual(f.calls.map(([method]) => method), ["GET", "GET"]);
+  const row = f.records[1];
+  assert.equal(row.errors, label);
+  assert.deepEqual(row.codes, codes);
+  assert.equal(row.length, 81);
+  assert.doesNotMatch(JSON.stringify(f.records), /sensitive|message|synthetic-publisher/);
+});
+
 for (const [name, response, format, status] of [
   ["HTTP error", () => Response.json({ success: false, errors: [
     { code: 10000, message: "sensitive" }, { code: "sensitive" }] }, { status: 403 }), "object", 403],
@@ -484,4 +503,48 @@ for (const [name, change] of Object.entries({
   await assert.rejects(f.diagnose(), /UC_CANDIDATE_/);
   assert.deepEqual(f.calls, []);
   assert.deepEqual(f.records, []);
+});
+
+function followUpFixture() {
+  const f = diagnosticFixture(() => Response.json({ success: true, errors: [],
+    result: [{ id: uuid(1), number: 1 }], result_info: { page: 1, count: 1, total_count: 1 } }));
+  f.reference.diagnosisId = 18;
+  f.reference.start -= 1000;
+  f.prior = { ...structuredClone(f.run), id: 18, workflow_id: 374299629,
+    head_sha: f.reference.source, status: "completed", conclusion: "failure",
+    created_at: new Date(f.reference.start).toISOString(),
+    updated_at: new Date(f.reference.start + 500).toISOString() };
+  f.queue.push(f.prior);
+  return f;
+}
+
+test("GET follow-up requires the exact completed diagnostic", async () => {
+  const f = followUpFixture();
+  await f.diagnose();
+  assert.deepEqual(f.calls.map(([method]) => method), ["GET", "GET"]);
+});
+
+for (const [name, mutate] of Object.entries({
+  "missing prior": f => f.queue.pop(),
+  "changed SHA": f => f.prior.head_sha = f.run.head_sha,
+  "other actor": f => f.prior.triggering_actor.id++,
+  "other workflow": f => f.prior.workflow_id++,
+  "prior retry": f => f.prior.run_attempt++,
+  "other conclusion": f => f.prior.conclusion = "success",
+  "still pending": f => f.prior.status = "waiting",
+  "overlap": f => f.prior.updated_at = f.run.created_at,
+  "another dispatch": f => f.queue.push({ ...f.prior, id: 20 }),
+  "wrong time order": f => f.prior.created_at = f.run.created_at,
+})) test("no provider read on " + name, async () => {
+  const f = followUpFixture();
+  mutate(f);
+  await assert.rejects(f.diagnose(), /UC_CANDIDATE_(PRIOR_DIAGNOSIS|QUEUE)/);
+  assert.deepEqual(f.calls, []);
+});
+
+test("stage cannot inherit the GET-only queue exception", async () => {
+  const f = followUpFixture();
+  f.event.inputs.operation = "stage-code-only-once";
+  await assert.rejects(f.go(), /UC_CANDIDATE_QUEUE/);
+  assert.equal(f.writes.length, 0);
 });
