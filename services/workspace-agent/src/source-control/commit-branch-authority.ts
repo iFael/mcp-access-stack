@@ -82,8 +82,10 @@ export async function authorizeCommitBranch(host: CommitBranchHost, plan: Commit
       won = result.changes === 1;
       return won;
     },
-    async beforeWrite(expectedSha: string | null) {
+    async beforeWrite(expectedSha: string | null, checkIssuance: () => Promise<void>) {
       await guard();
+      await checkIssuance();
+      // No asynchronous read after the final durable checkpoint and deadline.
       const slot = state();
       requireCommit(won && slot.consumed && slot.commitSha === expectedSha, "COMMIT_ADMISSION_CHANGED");
       valid();

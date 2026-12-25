@@ -175,6 +175,64 @@ for (const [fault, expected, count] of [
   } finally { f.db.close(); }
 });
 
+for (const position of ["trees", "commits", "refs"] as const) {
+  it("refuses an issuance changed while checking approval for " + position, async () => {
+    const f = fixture();
+    try {
+      const confirmed = await f.confirm();
+      const count = ["trees", "commits", "refs"].indexOf(position);
+      const original = f.host.installation.getCredential.bind(f.host.installation);
+      let changed = false;
+      f.host.installation.getCredential = async context => {
+        const item = await original(context);
+        return changed ? { ...item, token: "replaced-fixture" } : item;
+      };
+      f.host.readApproval = async () => {
+        const slot = f.slot();
+        // At the refs boundary the commit must already be bound, not just written.
+        if (slot.state === "consumed" && f.writes.length === count &&
+            (position !== "refs" || slot.commit_sha === commitSha)) changed = true;
+        return f.approval;
+      };
+      const result = await f.run(confirmed);
+      assert.equal(changed, true);
+      assert.equal(result.status, "unknown");
+      assert.equal(f.slot().state, "consumed");
+      assert.equal(f.writes.length, count);
+      await f.run({ ...input, reconcile: true });
+      assert.equal(f.writes.length, count);
+    } finally { f.db.close(); }
+  });
+}
+
+it("refuses a durable admission changed during the final issuance check", async () => {
+  const f = fixture();
+  try {
+    const confirmed = await f.confirm();
+    const original = f.host.installation.getCredential.bind(f.host.installation);
+    let afterApproval = false;
+    f.host.readApproval = async () => {
+      afterApproval = f.slot().state === "consumed";
+      return f.approval;
+    };
+    f.host.installation.getCredential = async context => {
+      const item = await original(context);
+      if (afterApproval) {
+        afterApproval = false;
+        f.db.prepare("UPDATE commit_branch_approvals SET binding_sha256=? WHERE operation_id=?")
+          .run("0".repeat(64), operationId);
+      }
+      return item;
+    };
+    const result = await f.run(confirmed);
+    assert.equal(result.status, "unknown");
+    assert.equal(f.slot().binding_sha256, "0".repeat(64));
+    assert.equal(f.slot().state, "consumed");
+    await assert.rejects(f.run({ ...input, reconcile: true }));
+    assert.deepEqual(f.writes, []);
+  } finally { f.db.close(); }
+});
+
 it("two independent confirmations racing for one approved ID can create only once", async () => {
   const f = fixture();
   try {
