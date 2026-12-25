@@ -2,11 +2,12 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ReleaseOrchestrator } from "./engine/release-orchestrator.js";
+import { createOraclePlanningHost } from "./oracle-edge-planning.js";
 import { createOracleReleaseReadApi } from "./read-api.js";
 import { createOracleReadApiServer } from "./node-read-server.js";
 import { SqliteReleaseLedger } from "./storage/sqlite-release-ledger.js";
 import { createTrustedOracleReleaseHost, type TrustedOracleReleaseHostOptions } from "./release-trusted-host.js";
-import { OracleReleaseControlConnector,validateOracleControlSocketConfig, type OracleControlSocketConfig } from "./oracle-control-connector.js";
+import { OracleReleaseControlConnector,validateOracleControlSocketConfig,validateOracleControlUrl, type OracleControlSocketConfig } from "./oracle-control-connector.js";
 import {readCredentialFromEnvironment} from "./oracle-channel-connector.js";
 import { composeOracleHostReleaseCapabilities, type OracleHostReleaseBindings } from "./oracle-source-host-binding.js";
 import {bindOracleControlScope,createOracleHostApprovalGate,type OracleHostApprovalReader}
@@ -19,6 +20,15 @@ export interface OracleReadApiServiceConfig {
   readonly bearerToken: string;
   readonly host: string;
   readonly port: number;
+  readonly existingSchema?: 5;
+}
+
+interface PlanningProfile {
+  readonly directory:string;
+  readonly bindingId:string;
+  readonly url:URL;
+  readonly tokenFile:string|undefined;
+  readonly credentialDirectory:string|undefined;
 }
 
 export function startOracleReleaseReadApiService(
@@ -26,18 +36,56 @@ export function startOracleReleaseReadApiService(
   trustedExecution?: TrustedOracleReleaseHostOptions,
   controlTransport?: OracleControlSocketConfig,
   readControlApproval?: OracleHostApprovalReader,
-): { close(): Promise<void>; trustedControl: ReturnType<typeof createTrustedOracleReleaseHost> | null } {
+  planning?: PlanningProfile,
+): {
+  close():Promise<void>;
+  trustedControl:ReturnType<typeof createTrustedOracleReleaseHost>|null;
+} {
+  if (planning) {
+    if(config.existingSchema!==5)throw Error("EDGE_PLAN_REQUIRES_PINNED_LEDGER");
+    validateOracleControlUrl(planning.url);
+  }
+  if(config.existingSchema!==undefined && (trustedExecution||controlTransport||readControlApproval))
+    throw Error("V5_CONTROL_MUST_BE_OFF");
   if(controlTransport && typeof readControlApproval!=="function")
     throw new Error("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
   if(controlTransport && (!trustedExecution || !trustedExecution.capabilities.ready))
     throw new Error("ORACLE_CONTROL_REQUIRES_AUTHORIZED_CAPABILITIES");
   validateConfig(config);
+  let authority=planning ? createOraclePlanningHost({
+    directory:planning.directory,bindingId:planning.bindingId,issuer:"https://"+planning.url.hostname,
+  }) : undefined;
   mkdirSync(config.releaseRoot, { recursive: true });
   const ledger = SqliteReleaseLedger.open({
     databasePath: config.ledgerPath,
     releaseRoot: config.releaseRoot,
+    preserveInstalledV5:true,
+    ...(config.existingSchema===undefined?{}:{existingSchema:config.existingSchema}),
   });
-  const orchestrator = new ReleaseOrchestrator(ledger);
+  let orchestrator:ReleaseOrchestrator;
+  let planningTransport:OracleControlSocketConfig|undefined;
+  try {
+    if(ledger.isPinnedV5&&(trustedExecution||controlTransport||readControlApproval))
+      throw Error("V5_CONTROL_MUST_BE_OFF");
+    // Never infer ownership of a plan predating the authenticated subject binding.
+    if(authority && ledger.get(
+      "SELECT 1 FROM release_runs r LEFT JOIN run_events e ON e.run_id=r.run_id AND e.seq=1 "+
+      "WHERE r.blueprint_id='edge-code-only' "+
+      "AND CASE WHEN json_valid(e.payload_json) THEN "+
+      "coalesce(length(json_extract(e.payload_json,'$.subjectBinding')),0)<>64 OR "+
+      "coalesce(json_extract(e.payload_json,'$.approval.purpose'),'')<>'edge-plan' ELSE 1 END LIMIT 1"))
+      authority=undefined;
+    // A withdrawn enrollment may already have lost its transport credential.
+    // Standby must not depend on or open that credential.
+    if(planning && authority)planningTransport=readControlSocket({
+      UPDATE_CONTROL_ORACLE_CONTROL_TOKEN_FILE:planning.tokenFile,
+      CREDENTIALS_DIRECTORY:planning.credentialDirectory,
+    },planning.url.href,config.bearerToken);
+    orchestrator=new ReleaseOrchestrator(ledger,undefined,authority?.host);
+  } catch(error) {
+    ledger.close();
+    throw error;
+  }
   try {
     orchestrator.recoverInterruptedOperations("system:oracle-startup");
     // Share this EXACT Oracle ledger instance; do not instantiate a second writer.
@@ -48,7 +96,10 @@ export function startOracleReleaseReadApiService(
     // An opt-in outbound control connection stays inside this SAME ledger process.
     // No credential is read from the GET-only read API environment.
     const controlAbort=new AbortController();
-    const connection=controlTransport && trustedControl && readControlApproval
+    const planner=authority;
+    const connection=planningTransport && planner
+      ? new OracleReleaseControlConnector(planningTransport,{plan:command=>planner.handle(orchestrator,command)})
+      : controlTransport && trustedControl && readControlApproval
       ? new OracleReleaseControlConnector(controlTransport,
         bindOracleControlScope(trustedControl,readControlApproval)) : null;
     const handler = createOracleReleaseReadApi({
@@ -171,6 +222,10 @@ export function resolveOracleControlTransport(
   if(enabled!=="1" || !endpoint?.trim() || !tokenFile?.trim()) {
     throw new Error("ORACLE_CONTROL_CONFIG_INCOMPLETE");
   }
+  return readControlSocket(environment,endpoint,readBearer);
+}
+
+function readControlSocket(environment:NodeJS.ProcessEnv,endpoint:string,readBearer?:string):OracleControlSocketConfig {
   const token=readCredentialFromEnvironment(environment,
     "UPDATE_CONTROL_ORACLE_CONTROL_TOKEN_FILE");
   if(token===readBearer)throw new Error("ORACLE_CONTROL_MUST_NOT_REUSE_READ_CREDENTIAL");
@@ -222,13 +277,31 @@ function composeTrustedExecution(
 export function startFromEnvironment(
   environment: NodeJS.ProcessEnv = process.env,
   trustedHost?: TrustedOracleReleaseHostOptions | OracleHostControlEnrollment,
-): { close(): Promise<void> } {
+): ReturnType<typeof startOracleReleaseReadApiService> {
+  const schema=environment.ORCHESTRATOR_EXISTING_SCHEMA;
+  if(schema!==undefined && schema!=="5")throw Error("ORACLE_LEDGER_PROFILE_INVALID");
+  const flag=environment.UPDATE_CONTROL_ORACLE_PLAN_ENABLED;
+  const directory=environment.UPDATE_CONTROL_ORACLE_PLAN_DIRECTORY;
+  const bindingId=environment.UPDATE_CONTROL_ORACLE_PLAN_BINDING_ID;
+  const planning=flag==="1";
+  if(!planning && ((flag!==undefined && flag!=="0") || directory!==undefined || bindingId!==undefined))
+    throw Error("ORACLE_PLANNING_CONFIG_INVALID");
+  if(planning && (schema!=="5" || !directory || !bindingId || !environment.UPDATE_CONTROL_ORACLE_CONTROL_URL))
+    throw Error("EDGE_PLAN_REQUIRES_PINNED_LEDGER");
+  if(schema==="5" && (trustedHost || environment.UPDATE_CONTROL_ORACLE_CONTROL_ENABLED!==undefined))
+    throw Error("V5_CONTROL_MUST_BE_OFF");
   const ledgerPath = resolve(requireEnv("ORCHESTRATOR_LEDGER_PATH", environment));
   const releaseRoot = resolve(requireEnv("ORCHESTRATOR_RELEASE_ROOT", environment));
   const host = environment.ORCHESTRATOR_READ_API_HOST?.trim() || "127.0.0.1";
   const port = readPort(environment.ORCHESTRATOR_READ_API_PORT?.trim() || "9381");
   const bearerToken=resolveOrchestratorReadApiToken(environment);
-  const control=resolveOracleControlTransport(environment,bearerToken);
+  const profile=planning ? {
+    directory:directory!,bindingId:bindingId!,
+    url:new URL(environment.UPDATE_CONTROL_ORACLE_CONTROL_URL!),
+    tokenFile:environment.UPDATE_CONTROL_ORACLE_CONTROL_TOKEN_FILE,
+    credentialDirectory:environment.CREDENTIALS_DIRECTORY,
+  } : undefined;
+  const control=profile?undefined:resolveOracleControlTransport(environment,bearerToken);
   if (control && trustedHost && !("bindings" in trustedHost)) {
     throw new Error("ORACLE_CONTROL_HOST_APPROVAL_REQUIRED");
   }
@@ -245,7 +318,8 @@ export function startFromEnvironment(
     bearerToken,
     host,
     port,
-  },trustedExecution,control,enrollment?.readApproval);
+    ...(schema==="5"?{existingSchema:5 as const}:{}),
+  },trustedExecution,control,enrollment?.readApproval,profile);
 }
 
 async function main(): Promise<void> {

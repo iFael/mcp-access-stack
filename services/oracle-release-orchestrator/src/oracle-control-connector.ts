@@ -1,8 +1,8 @@
 import WebSocket, {type ClientOptions,type RawData} from "ws";
 import {
-  ORACLE_CONTROL_CONNECT_PATH, ORACLE_CONTROL_ORIGIN,
+  ORACLE_CONTROL_CONNECT_PATH, ORACLE_CONTROL_ORIGIN, EDGE_PLAN_ORIGIN,
   parseOracleControlCommand, parseOracleControlResponse,
-  type OracleControlResponse,
+  type OracleControlResponse, parseEdgePlanCommand, parseEdgePlanResult, type EdgePlanCommand, type EdgePlanResult,
 } from "@mcp-access-stack/update-control-contract";
 import type {TrustedReleaseAdvanceInput,TrustedReleasePrincipal} from "./release-trusted-host.js";
 
@@ -16,15 +16,24 @@ export interface OracleTrustedControl {
     run:{runId:string;lastSeq:number;status:string};stop:string;
   }>;
 }
+interface OraclePlanningControl {
+  readonly plan:(command:EdgePlanCommand)=>EdgePlanResult;
+  readonly advance?:never;
+}
 export interface OracleControlSocketDependencies {
   readonly socketFactory?: (url:URL,options:ClientOptions)=>WebSocket;
   readonly sleep?: (ms:number,signal:AbortSignal)=>Promise<void>;
 }
-export function validateOracleControlSocketConfig(config:OracleControlSocketConfig):void {
-  const url=config.url;
+export function validateOracleControlUrl(url:URL):void {
   if(url.protocol!=="wss:" || !url.hostname.toLowerCase().endsWith(".workers.dev") ||
     (url.port && url.port!=="443") || url.username || url.password || url.search || url.hash ||
-    url.pathname!==ORACLE_CONTROL_CONNECT_PATH || !/^[A-Za-z0-9_.-]{32,256}$/u.test(config.credential)) {
+    url.pathname!==ORACLE_CONTROL_CONNECT_PATH) {
+    throw new Error("ORACLE_CONTROL_CONNECTION_CONFIG_INVALID");
+  }
+}
+export function validateOracleControlSocketConfig(config:OracleControlSocketConfig):void {
+  validateOracleControlUrl(config.url);
+  if(!/^[A-Za-z0-9_.-]{32,256}$/u.test(config.credential)) {
     throw new Error("ORACLE_CONTROL_CONNECTION_CONFIG_INVALID");
   }
 }
@@ -33,13 +42,13 @@ export function validateOracleControlSocketConfig(config:OracleControlSocketConf
 export class OracleReleaseControlConnector {
   private readonly socketFactory:(url:URL,options:ClientOptions)=>WebSocket;
   private readonly sleep:(ms:number,signal:AbortSignal)=>Promise<void>;
-  private readonly inFlight=new Set<string>();
   constructor(
     private readonly config:OracleControlSocketConfig,
-    private readonly host:OracleTrustedControl,
+    private readonly host:OracleTrustedControl | OraclePlanningControl,
     dependencies:OracleControlSocketDependencies={},
   ){
     validateOracleControlSocketConfig(config);
+    if (("plan" in host)===("advance" in host)) throw Error("ORACLE_CONTROL_PROFILE_INVALID");
     this.socketFactory=dependencies.socketFactory??((url,options)=>new WebSocket(url,options));
     this.sleep=dependencies.sleep??((ms,signal)=>new Promise<void>((resolve,reject)=>{
       if(signal.aborted){reject(new Error("aborted"));return;}
@@ -58,9 +67,11 @@ export class OracleReleaseControlConnector {
     }
   }
   private connectOnce(signal:AbortSignal):Promise<boolean>{
+    const inFlight=new Set<string>();
     const socket=this.socketFactory(this.config.url,{
-      headers:{authorization:"Bearer "+this.config.credential},
-      origin:ORACLE_CONTROL_ORIGIN,handshakeTimeout:10_000,
+      headers:{authorization:"Bearer "+this.config.credential,
+        ...("plan" in this.host?{"x-oracle-control-profile":"edge-plan-v1"}:{})},
+      origin:"plan" in this.host?EDGE_PLAN_ORIGIN:ORACLE_CONTROL_ORIGIN,handshakeTimeout:10_000,
       maxPayload:4096,perMessageDeflate:false,rejectUnauthorized:true,followRedirects:false,
     });
     return new Promise(resolve=>{
@@ -75,7 +86,7 @@ export class OracleReleaseControlConnector {
           socket.on("error",()=>undefined);
           try{socket.terminate();}catch{/* already closed */}
         }
-        this.inFlight.clear();
+        inFlight.clear();
         resolve(opened);
       };
       const onOpen=()=>{opened=true;};
@@ -90,16 +101,28 @@ export class OracleReleaseControlConnector {
         try{value=JSON.parse(raw.toString("utf8")) as unknown;}catch{socket.close(1008,"invalid frame");return;}
         if(!isRecord(value) || value.type!=="request" || value.version!==1 ||
           typeof value.requestId!=="string" || !UUID.test(value.requestId) ||
-          this.inFlight.has(value.requestId) || this.inFlight.size>=8){
+          inFlight.has(value.requestId) || inFlight.size>=8){
           socket.close(1008,"invalid request");return;
         }
         const id=value.requestId;
         let command;
         try{
           const {version:_v,type:_t,requestId:_id,...body}=value;
+          if ("plan" in this.host) {
+            const plan=parseEdgePlanCommand(body,"https://"+this.config.url.hostname);
+            if (id===plan.principal.nonce)throw Error("ORACLE_PLAN_CORRELATION_INVALID");
+            try {
+              const result=parseEdgePlanResult(this.host.plan(plan),plan);
+              this.send(socket,{version:1,type:"response",requestId:id,outcome:"success",result});
+            } catch {
+              this.send(socket,{version:1,type:"response",requestId:id,outcome:"error",
+                errorCode:"UPDATE_ORCHESTRATOR_UNAVAILABLE"});
+            }
+            return;
+          }
           command=parseOracleControlCommand(body);
         }catch{socket.close(1008,"invalid command");return;}
-        this.inFlight.add(id);
+        inFlight.add(id);
         void this.host.advance({
           runId:command.arguments.runId,
           expectedSourceSha:command.arguments.expectedSourceSha,
@@ -115,7 +138,7 @@ export class OracleReleaseControlConnector {
         }).catch(()=>{
           this.send(socket,{version:1,type:"response",requestId:id,outcome:"error",
             errorCode:"UPDATE_ORCHESTRATOR_UNAVAILABLE"});
-        }).finally(()=>this.inFlight.delete(id));
+        }).finally(()=>inFlight.delete(id));
       };
       socket.on("open",onOpen);socket.on("close",onClose);
       socket.on("error",onError);socket.on("message",onMessage);

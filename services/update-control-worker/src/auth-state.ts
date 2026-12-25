@@ -1,3 +1,4 @@
+import { EDGE_PLAN_ADMIN_PATH } from "@mcp-access-stack/update-control-contract";
 import type { OwnerOAuthStorage } from "@mcp-access-stack/mcp-owner-auth";
 import { createUpdateControlApiHandler } from "./api.js";
 import { createUpdateControlMcpHandler } from "./mcp.js";
@@ -143,6 +144,7 @@ export interface UpdateControlEnvironment {
   readonly MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS?: string;
   readonly MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS?: string;
   readonly UPDATE_CONTROL_ORACLE_CHANNEL?: OracleChannelNamespace;
+  readonly UPDATE_CONTROL_ORACLE_PLAN_ENABLED?: string;
 }
 
 export interface UpdateControlDurableStorage extends OwnerOAuthStorage, UpdateControlIdentityStorage {
@@ -245,6 +247,9 @@ export class UpdateControlAuthController {
       if (url.pathname === "/admin") {
         if (request.method !== "GET") return jsonResponse({ error: "method_not_allowed" }, 405);
         return this.identityOAuth.renderAdmin(request);
+      }
+      if (url.pathname === EDGE_PLAN_ADMIN_PATH) {
+        return this.identityOAuth.handleEdgePlan(request);
       }
       if (url.pathname === "/admin/invites") {
         return this.identityOAuth.createInvite(request);
@@ -687,6 +692,8 @@ function createIdentityOAuth(
   );
   return new UpdateControlIdentityOAuth(storage, {
     publicBaseUrl,
+    ...(env.UPDATE_CONTROL_ORACLE_PLAN_ENABLED === "1" && env.UPDATE_CONTROL_ORACLE_CHANNEL
+      ? { planningChannel: env.UPDATE_CONTROL_ORACLE_CHANNEL } : {}),
     bootstrapAdminEmail: requireValue(
       env.UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL,
       "UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL",
