@@ -275,12 +275,13 @@ function checkReference(build, sha, reference) {
     "REFERENCE_BYTES");
 }
 
-async function responseBytes(response, code) {
-  check(response.ok && !response.redirected && response.body, code);
+async function responseBytes(response, code, observeBytes) {
+  check((response.ok || observeBytes) && !response.redirected && response.body, code);
   const chunks = [];
   let length = 0;
   for await (const chunk of response.body) {
     length += chunk.length;
+    observeBytes?.(length);
     check(length <= 16 * 1024 * 1024, "SIZE");
     chunks.push(chunk);
   }
@@ -297,45 +298,69 @@ async function guardedFetch(send, url, init, code, observeResponse) {
 
 // This repository is public. No additional Actions scope or GitHub token.
 // A missing page, inaccessible public metadata or a second dispatch must stop the run.
-async function publicRun(env, send, reference, now, diagnosisId) {
+async function publicRun(env, send, reference, now, observe) {
   const gh = async path => JSON.parse(await guardedFetch(send,
     "https://api.github.com/repos/" + REPO + "/" + path, {}, "GITHUB_READ"));
-  const runs = async (file, filter) => {
-    const result = await gh("actions/workflows/" + file + "/runs?per_page=100&" + filter);
-    check(Array.isArray(result.workflow_runs) && result.total_count === result.workflow_runs.length,
+  const sha = env.GITHUB_SHA;
+  const list = (file, filter) => "actions/workflows/" + file + "/runs?per_page=100&" + filter;
+  const queries = [
+    ["head", "branches/main"], ["source", "actions/runs/" + reference.sourceCi],
+    ["ci", list("ci.yml", "branch=main&event=push&head_sha=" + sha)],
+    ["deployQueue", list(WORKFLOW, "event=workflow_dispatch")],
+    ["adminQueue", list("update-control-admin-bootstrap.yml", "event=workflow_dispatch")],
+    ["oauthQueue", list("update-control-oauth-reprovision.yml", "event=workflow_dispatch")],
+  ];
+  const responses = [];
+  if (observe) {
+    for (const [key, path] of queries) responses.push(await observe.get(key, path));
+    check(responses.every(record), "GITHUB_READ");
+  } else {
+    responses.push(...await Promise.all(queries.map(([, path]) => gh(path))));
+  }
+  const [head, source, ...lists] = responses;
+  const [current, deploy, admin, oauth] = lists.map(result => {
+    check(Array.isArray(result.workflow_runs) && result.total_count === result.workflow_runs.length
+      && result.workflow_runs.every(record),
       "RUN_INVENTORY");
     return result.workflow_runs;
+  });
+  // Aggregate semantic failures for this observation only. No provider reads
+  // are allowed until every identity, CI, queue and time check passes.
+  const flags = {};
+  const verify = (ok, key) => {
+    if (!observe) check(ok, key);
+    flags[key] = flags[key] !== false && Boolean(ok);
   };
-  const sha = env.GITHUB_SHA;
-  const [head, source, current, deploy, admin, oauth] = await Promise.all([
-    gh("branches/main"), gh("actions/runs/" + reference.sourceCi),
-    runs("ci.yml", "branch=main&event=push&head_sha=" + sha),
-    ...[WORKFLOW, "update-control-admin-bootstrap.yml", "update-control-oauth-reprovision.yml"]
-      .map(name => runs(name, "event=workflow_dispatch")),
-  ]);
-  check(head.name === "main" && head.protected === true && head.commit?.sha === sha, "HEAD");
-  check(source.id === reference.sourceCi && source.head_sha === reference.source
+  verify(head.name === "main" && head.protected === true && head.commit?.sha === sha, "HEAD");
+  verify(source.id === reference.sourceCi && source.head_sha === reference.source
     && source.head_branch === "main" && source.event === "push" && source.workflow_id === 363022257
     && source.path === ".github/workflows/ci.yml" && source.head_repository?.id === 1379020190
     && source.repository?.id === 1379020190 && source.run_attempt === 1 && source.status === "completed"
-    && source.conclusion === "success" && current.length === 1, "REFERENCE_CI");
-  const run = deploy.find(row => row.id === Number(env.GITHUB_RUN_ID));
+    && source.conclusion === "success", "REFERENCE_CI");
+  verify(current.length === 1, "CI_COUNT");
+  if (observe) verify(verifies(() => {
+    checkMainCi(current[0], sha);
+    return Number.isSafeInteger(current[0].id) && current[0].id > 0;
+  }), "MAIN_CI");
+  const run = deploy.find(row => row.id === Number(env.GITHUB_RUN_ID)) ?? {};
   const owner = actor => actor?.type === "User" && actor.login === "iFael"
-    && String(actor.id) === env.GITHUB_ACTOR_ID;
-  check(run && run.path === ".github/workflows/" + WORKFLOW && run.event === "workflow_dispatch"
+    && Number.isSafeInteger(actor.id) && String(actor.id) === env.GITHUB_ACTOR_ID;
+  verify(run && run.path === ".github/workflows/" + WORKFLOW && run.event === "workflow_dispatch"
     && run.repository?.id === 1379020190 && run.head_repository?.id === 1379020190
     && run.status === "in_progress" && run.run_attempt === 1 && run.head_branch === "main"
     && run.head_sha === sha && owner(run.actor) && owner(run.triggering_actor), "RUN");
   const start = Date.parse(run.created_at);
-  check(start >= reference.start && start <= now && now < reference.end && now - start < 30 * 60000,
+  verify(start >= reference.start && start <= now && now < reference.end && now - start < 30 * 60000,
     "WINDOW");
   // Only the exact reconciled failures may precede this dispatch. A rerun,
   // missing evidence or any other dispatch since the cutoff closes the gate.
-  const history = diagnosisId === undefined ? reference.priorRuns ?? [] : [[diagnosisId, reference.source]];
+  const history = observe ? reference.diagnosticRuns : reference.priorRuns ?? [];
+  if (observe) verify(start >= reference.authorized && run.workflow_id === 374299629
+    && Array.isArray(history) && history.length === 4 && new Set(history.map(([id]) => id)).size === 4, "WINDOW");
   const reconciled = new Set();
   for (const [id, head] of history) {
     const prior = deploy.find(row => row.id === id);
-    check(prior && prior !== run && prior.head_sha !== sha && prior.status === "completed" && prior.conclusion === "failure"
+    verify(prior && prior !== run && prior.head_sha !== sha && prior.status === "completed" && prior.conclusion === "failure"
       && prior.run_attempt === 1 && prior.head_sha === head && prior.head_branch === "main"
       && prior.path === run.path && prior.workflow_id === 374299629 && prior.event === "workflow_dispatch"
       && prior.repository?.id === 1379020190 && prior.head_repository?.id === 1379020190
@@ -343,25 +368,40 @@ async function publicRun(env, send, reference, now, diagnosisId) {
       && Date.parse(prior.created_at) >= reference.start
       && Date.parse(prior.created_at) <= Date.parse(prior.updated_at)
       && Date.parse(prior.updated_at) < start, "PRIOR_RUN");
-    reconciled.add(prior);
+    if (prior) reconciled.add(prior);
   }
-  check([...deploy, ...admin, ...oauth].every(row => row === run || reconciled.has(row) ||
+  verify([...deploy, ...admin, ...oauth].every(row => row === run || reconciled.has(row) ||
     (row.status === "completed" && Date.parse(row.updated_at) < reference.start)), "QUEUE");
+  if (observe) {
+    observe.report(flags);
+    const failed = Object.keys(flags).find(key => !flags[key]);
+    check(!failed, failed);
+  }
   return { ci: current[0], mainSha: sha, deadline: Math.min(reference.end, start + 30 * 60000) };
 }
 
 // Only the modern GET list returned errors:null. Reject contradictory
 // envelopes, partial responses and metadata inconsistent with the request.
 function nullListPage(doc, page) {
-  const info = doc.result_info;
   return doc.errors === null
     && Object.keys(doc).every(key => ["success", "errors", "messages", "result", "result_info"].includes(key))
     && (doc.messages === undefined || doc.messages === null || empty(doc.messages))
-    && Array.isArray(doc.result) && info?.page === page && info.per_page === 100
+    && completePage(doc, page);
+}
+
+function completePage(doc, page) {
+  const info = doc.result_info;
+  return Array.isArray(doc.result) && info?.page === page && info.per_page === 100
     && Number.isSafeInteger(info.total_count) && info.total_count > 0
     && (info.total_pages === undefined || info.total_pages === Math.ceil(info.total_count / 100))
     && info.count === doc.result.length && info.count > 0
     && info.count === Math.min(100, info.total_count - (page - 1) * 100);
+}
+
+function acceptedResponse(doc, list, http) {
+  return record(doc) && doc.success === true && doc.result !== undefined
+    && (!list || http === 200)
+    && (empty(doc.errors) || (list && nullListPage(doc, Number(list[1]))));
 }
 
 function cfClient(accountId, token, send, report) {
@@ -388,9 +428,7 @@ function cfClient(accountId, token, send, report) {
     }
     const list = !request && code === "VERSIONS"
       && /^workers\/[a-f0-9]{32}\/versions\?page=([1-9]\d*)&per_page=100$/.exec(path);
-    const accepted = record(doc) && doc.success === true && doc.result !== undefined
-      && (!list || http === 200)
-      && (empty(doc.errors) || (list && nullListPage(doc, Number(list[1]))));
+    const accepted = acceptedResponse(doc, list, http);
     if (!accepted && !request) {
       report({ status: "read_denied", endpoint: code, http,
         errors: record(doc) ? errorShape(doc) : "invalid_envelope" });
@@ -415,8 +453,27 @@ async function allVersions(cf, path) {
   throw new Denial("UC_CANDIDATE_INCOMPLETE_INVENTORY");
 }
 
-// Read the current deployment separately from the newest upload. Never follow a
-// URL from provider metadata with the Cloudflare credential.
+// Preserve the stage gate exactly. The documented state is a separate observation.
+function stageExports(version) {
+  return Object.values(DURABLE).every(name => {
+    const entry = version.exports?.[name];
+    return entry?.type === "durable-object" && entry.storage === "sqlite"
+      && (!Object.hasOwn(entry, "state") || entry.state === "active");
+  }) && version.exports?.default?.type === "worker" &&
+    (version.migrations === undefined || (record(version.migrations) && !Object.keys(version.migrations).length));
+}
+
+function documentedExports(version) {
+  return Object.values(DURABLE).every(name => {
+    const entry = version.exports?.[name];
+    // The documented default for a live class is created. Transfers are not local.
+    return entry?.type === "durable-object" && entry.storage === "sqlite"
+      && (!Object.hasOwn(entry, "state") || entry.state === "created")
+      && !Object.hasOwn(entry, "transfer_from");
+  }) && version.exports?.default?.type === "worker" &&
+    (version.migrations === undefined || (record(version.migrations) && !Object.keys(version.migrations).length));
+}
+
 async function snapshot(cf, accountId, origin, send, reference, report, afterWrite) {
   const script = "scripts/" + WORKER;
   const [{ result: metadata }, { result: deployments }, { result: subdomain }, { result: routes }] =
@@ -447,12 +504,7 @@ async function snapshot(cf, accountId, origin, send, reference, report, afterWri
     report({ operationId: reference.operationId, status: "observed_after_attempt",
       activeId: active.version_id, deploymentId: deployment.id, observedId: latest.id, etagSha256 });
   }
-  const exportsMatch = Object.values(DURABLE).every(name => {
-    const entry = version.exports?.[name];
-    return entry?.type === "durable-object" && entry.storage === "sqlite"
-      && (!Object.hasOwn(entry, "state") || entry.state === "active");
-  }) && version.exports?.default?.type === "worker" &&
-    (version.migrations === undefined || (record(version.migrations) && !Object.keys(version.migrations).length));
+  const exportsMatch = stageExports(version);
   const cssPath = "/assets/update-control.css";
   const css = await guardedFetch(send, origin + cssPath, { headers: { "cache-control": "no-cache" } }, "CSS_GET");
   // Never substitute a digest of the served CSS for a missing manifest.
@@ -528,11 +580,11 @@ export async function bootstrapOnce(env, event, build, report, { send, now, refe
   }
 }
 
-// Independent GET-only observation of the failed inventory. No stage or retry.
+// A separate, single-use observation. The stage keeps its consumed history.
 const DIAGNOSTIC = "diagnose-versions";
 const DIAGNOSTIC_WINDOW = {
-  ...APPROVAL, start: Date.parse("2026-12-25T16:18:38Z"),
-  source: "355ead81ba2b23e44ca28adf96bf415a05155287", sourceCi: 51815067006, diagnosisId: 51816599826,
+  ...APPROVAL, operationId: "b9b3f282-78c7-4051-8da9-bedfe1a6246c", authorized: Date.parse("2026-12-25T17:48:18.174Z"),
+  diagnosticRuns: [...APPROVAL.priorRuns, [51822579672, "7d6527eea085b3a5be649037dbec5fbc07499ae9"]],
 };
 
 function errorShape(doc) {
@@ -544,72 +596,246 @@ function errorShape(doc) {
   return typeof errors;
 }
 
+// No provider URL, method, headers or arbitrary strings from a response are
+// forwarded. Only the fixed labels and bounded structural data below leave this job.
+function qualificationReader(env, send, now, report, context) {
+  const github = "https://api.github.com/repos/" + REPO + "/";
+  const cloudflare = "https://api.cloudflare.com/client/v4/accounts/" + env.CLOUDFLARE_ACCOUNT_ID + "/workers/";
+  return async (service, endpoint, path, page) => {
+    const start = now();
+    const row = { round: context.round, service, endpoint, page,
+      http: null, bytes: 0, format: "not_checked", codes: [], accepted: false };
+    if (context.stop || start >= context.deadline) {
+      context.stop = true;
+      report(row);
+      return;
+    }
+    const signal = AbortSignal.timeout(Math.min(15000, context.deadline - start));
+    const cf = service === "cloudflare";
+    const css = service === "asset";
+    const url = css ? context.origin + "/assets/update-control.css" : (cf ? cloudflare : github) + path;
+    const headers = cf ? { authorization: "Bearer " + env.UPDATE_CONTROL_CF_API_TOKEN }
+      : css ? { "cache-control": "no-cache" } : {};
+    try {
+      row.format = "transport";
+      const response = await send(url, { method: "GET", redirect: "error", signal, headers });
+      row.http = response.status;
+      const mime = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+      row.mime = ["application/json", "text/css", "text/html", "text/plain"].includes(mime) ? mime : "other";
+      const number = value => Number.isSafeInteger(value) && value >= 0 && value <= 9999999999;
+      for (const key of ["x-ratelimit-remaining", "x-ratelimit-reset", "retry-after"]) {
+        const raw = response.headers.get(key);
+        if (raw && /^\d{1,10}$/.test(raw)) row[key] = Number(raw);
+      }
+      if (row.http === 429 || row["x-ratelimit-remaining"] === 0 || response.headers.has("retry-after")
+        || (row.http === 403 && service === "github")) context.stop = true;
+      row.format = response.body ? "stream" : "no_body";
+      const bytes = await responseBytes(response, "READ", length => {
+        row.bytes = length;
+        if (length > 16 * 1024 * 1024) row.format = "size_limit";
+      });
+      if (css) {
+        row.format = "asset";
+        row.accepted = row.http === 200 && row.mime === "text/css";
+        return row.accepted ? bytes : undefined;
+      }
+      row.format = "invalid_json";
+      const doc = JSON.parse(bytes);
+      row.format = record(doc) ? "object" : "non_object";
+      if (!record(doc)) return;
+      const ok = row.http === 200 && row.mime === "application/json";
+      if (!cf) {
+        if (endpoint !== "source" && endpoint !== "head") {
+          row.count = Array.isArray(doc.workflow_runs) ? doc.workflow_runs.length : null;
+          row.total = number(doc.total_count) ? doc.total_count : null;
+          row.complete = row.count !== null && row.count <= 100 && row.total === row.count
+            && doc.workflow_runs.every(record);
+        }
+        row.accepted = ok && row.complete !== false;
+        return row.accepted ? doc : undefined;
+      }
+      row.success = doc.success === true;
+      row.errors = errorShape(doc);
+      const errors = Array.isArray(doc.errors) ? doc.errors : [doc.errors];
+      row.codes = errors.slice(0, 5).map(e => e?.code).filter(n => number(n) && n <= 99999999);
+      row.result = Array.isArray(doc.result) ? "array" : record(doc.result) ? "object"
+        : !Object.hasOwn(doc, "result") ? "missing" : doc.result === null ? "null" : "other";
+      if (Array.isArray(doc.result)) row.length = doc.result.length;
+      for (const key of ["page", "count", "total_count", "per_page", "total_pages"]) {
+        if (number(doc.result_info?.[key])) row["info_" + key] = doc.result_info[key];
+      }
+      const etag = response.headers.get("etag");
+      row.etagPresent = Boolean(etag);
+      const list = endpoint === "versions" && /^workers\/[a-f0-9]{32}\/versions\?page=([1-9]\d*)&per_page=100$/.exec(path);
+      row.accepted = Boolean(ok && acceptedResponse(doc, list, row.http)
+        && (doc.messages === undefined || doc.messages === null || empty(doc.messages))
+        && !Object.hasOwn(doc, "error"));
+      // A detail with a nullable envelope is NOT proof. Classify its shape
+      // locally so a missing manifest or incompatible export is still visible.
+      if (!row.accepted && !(ok && endpoint === "version" && row.success && doc.errors === null)) return;
+      return { result: doc.result, result_info: doc.result_info, accepted: row.accepted,
+        etagSha256: etag ? hash(etag) : null };
+    } catch {
+      if (signal.aborted) row.format = "timeout";
+    } finally {
+      report({ ...row, durationMs: now() - start });
+    }
+  };
+}
+
+function verifies(test) {
+  try { return Boolean(test()); } catch { return false; }
+}
+
+async function observeWorker(get, env, reference, gate, origin) {
+  const cf = (key, path, page) => get("cloudflare", key, path, page);
+  const script = "scripts/" + WORKER;
+  const metadata = await cf("worker", "workers/" + WORKER);
+  const deployments = await cf("deployments", script + "/deployments");
+  const subdomain = (await cf("subdomain", script + "/subdomain"))?.result;
+  const routePage = await cf("routes", script + "/routes?show_zonename=true");
+  const routes = routePage?.result;
+  const worker = metadata?.result;
+  const target = worker?.name === WORKER && matches(worker?.id, ID);
+  const originMatches = target && worker.subdomain?.url === origin;
+  const deployment = deployments?.result?.deployments?.[0];
+  const active = deployment?.versions?.[0];
+  const base = Array.isArray(deployments?.result?.deployments) && matches(deployment?.id, UUID) && deployment.strategy === "percentage"
+    && Array.isArray(deployment.versions) && deployment.versions.length === 1
+    && active?.percentage === 100 && matches(active.version_id, UUID)
+    && active.version_id.startsWith(reference.base);
+  let inventory, detail, css, page = 0;
+  const path = target ? "workers/" + worker.id + "/versions" : null;
+  if (target) {
+    try {
+      inventory = await allVersions(async url => {
+        const doc = await cf("versions", url, ++page);
+        check(doc?.accepted && completePage(doc, page), "INCOMPLETE_INVENTORY");
+        return doc;
+      }, path);
+    } catch { /* Never use an incomplete inventory as evidence. */ }
+    if (base) detail = await cf("version", path + "/" + active.version_id + "?include=modules,sourcemaps");
+    if (originMatches) css = await get("asset", "css");
+  }
+  const rows = inventory?.versions ?? [];
+  const latest = rows.reduce((a, b) => !a || a.number < b.number ? b : a, null);
+  const version = detail?.result;
+  const manifestSha256 = version?.assets?.asset_manifest_sha256;
+  const bindings = version?.bindings;
+  const state = { accountId: env.CLOUDFLARE_ACCOUNT_ID, environment: "production",
+    worker, deployment, subdomain, routes, inventory, version, etagSha256: detail?.etagSha256,
+    asset: { versionId: active?.version_id, path: "/assets/update-control.css", css, manifestSha256 } };
+  const intent = { accountId: state.accountId, workerId: worker?.id, deploymentId: deployment?.id,
+    versionId: active?.version_id, sha: env.GITHUB_SHA, ciRunId: gate.ci.id, manifestSha256,
+    jsSha256: reference.js, cssSha256: reference.css };
+  const flags = {
+    target, originMatches, base,
+    routeCoverage: empty(routes) && (routePage.result_info === undefined ||
+      (routePage.result_info?.total_count === 0 && (routePage.result_info.count ?? 0) === 0
+        && (routePage.result_info.page ?? 1) === 1 && [0, 1].includes(routePage.result_info.total_pages ?? 1))),
+    subdomain: subdomain?.enabled === true && subdomain.previews_enabled === false,
+    previewsOff: worker?.subdomain?.enabled === true && worker.subdomain.previews_enabled === false,
+    noDomains: empty(worker?.references?.domains),
+    logging: worker?.observability?.logs?.enabled === true && worker.observability.logs.invocation_logs === true,
+    inventory: Boolean(inventory) && rows.every(row => matches(row.id, UUID)
+      && Number.isSafeInteger(row.number) && row.number > 0)
+      && new Set(rows.map(row => row.id)).size === rows.length
+      && new Set(rows.map(row => row.number)).size === rows.length,
+    latestActive: base && latest?.id === active.version_id,
+    noAliasTags: Boolean(inventory) && rows.every(row => row.annotations === undefined ||
+      (record(row.annotations) && !Object.hasOwn(row.annotations, "workers/alias"))),
+    detailEnvelope: detail?.accepted === true,
+    versionIdentity: base && version?.id === active.version_id && version.number === latest?.number,
+    urlsEmpty: empty(version?.urls),
+    // urls excludes mutable aliases. Never infer a complete alias inventory from it.
+    aliasesExplicitlyEmpty: empty(version?.aliases),
+    noVersionAlias: record(version) && (version.annotations === undefined ||
+      (record(version.annotations) && !Object.hasOwn(version.annotations, "workers/alias"))),
+    compatibility: version?.compatibility_date === "2026-08-17"
+      && (version.compatibility_flags === undefined || empty(version.compatibility_flags)),
+    migration: version?.migration_tag === "v2" && (version.migrations === undefined ||
+      (record(version.migrations) && !Object.keys(version.migrations).length)),
+    stageExports: verifies(() => stageExports(version)),
+    exports: verifies(() => documentedExports(version) && Object.keys(version.exports).length === 3),
+    descriptors: verifies(() => descriptors(bindings)),
+    secretDescriptors: verifies(() => {
+      const secrets = bindings.filter(b => b.type === "secret_text");
+      const has = name => secrets.some(b => b.name === name);
+      return REQUIRED.every(has) && PAIRS.every(([a, b]) => has(a) === has(b))
+        && secrets.every(b => Object.keys(b).every(k => k === "name" || k === "type"));
+    }),
+    localClasses: verifies(() => Object.entries(DURABLE).every(([key, cls]) => bindings.some(b =>
+      b.name === key && b.type === "durable_object_namespace" && b.class_name === cls
+        && !b.script_name && !b.environment))),
+    namespaceIds: verifies(() => Object.entries(DURABLE).every(([key, cls]) => bindings.some(b =>
+      b.name === key && b.class_name === cls && matches(b.namespace_id, ID)))),
+    envMirror: verifies(() => record(version.env) && Object.keys(version.env).length === bindings.length
+      && bindings.every(({ name, ...descriptor }) => equal(version.env[name], descriptor))),
+    boundOrigin: verifies(() => {
+      const text = bindings.find(b => b.name === "MCP_UPDATE_CONTROL_PUBLIC_URL").text;
+      return text === origin || text === origin + "/";
+    }),
+    mainModule: version?.main_module === "worker.js",
+    moduleLayout: verifies(() => Array.isArray(version.modules) && version.modules.length === 1
+      && version.modules[0].name === "worker.js" && version.modules[0].content_type === MODULE),
+    moduleBytes: verifies(() => {
+      const data = version.modules[0].content_base64;
+      const bytes = Buffer.from(data, "base64");
+      return bytes.length > 0 && bytes.toString("base64") === data && hash(bytes) !== reference.js;
+    }),
+    assetsConfig: record(version?.assets?.config),
+    noAssetCredential: record(version?.assets) && !Object.hasOwn(version.assets, "jwt"),
+    manifest: matches(manifestSha256, HASH),
+    css: Boolean(css) && hash(css) === reference.css,
+    intent: matches(reference.operationId, UUID) && new Set([reference.operationId, deployment?.id,
+      active?.version_id]).size === 3 && Number.isSafeInteger(gate.ci.id) && gate.ci.id > 0,
+    stageInspection: verifies(() => inspect(intent, { ...state, ...gate }, null)),
+  };
+  const exportsState = Object.values(DURABLE).map(name => {
+    const entry = version?.exports?.[name];
+    if (!record(entry)) return "absent";
+    if (!Object.hasOwn(entry, "state")) return "implicit";
+    return ["created", "active", "expecting-transfer"].includes(entry.state) ? entry.state : "other";
+  });
+  return { state, flags, exportsState, pages: page, count: rows.length,
+    modules: Array.isArray(version?.modules) ? version.modules.length : null,
+    aliasesPresent: record(version) && Object.hasOwn(version, "aliases"),
+    manifestField: record(version?.assets) && Object.hasOwn(version.assets, "asset_manifest_sha256"),
+    envPresent: record(version) && Object.hasOwn(version, "env"),
+    bindingCount: Array.isArray(bindings) ? bindings.length : null,
+    detailRequested: Boolean(target && base), cssRequested: Boolean(originMatches) };
+}
+
 export async function diagnoseVersions(env, event, report, { send, now, reference }) {
   operator(env, event, DIAGNOSTIC);
   const account = env.CLOUDFLARE_ACCOUNT_ID;
+  const origin = env.MCP_UPDATE_CONTROL_PUBLIC_URL?.replace(/\/$/, "");
   check(matches(account, ID) && hash(account) === reference.accountHash
+    && matches(origin, /^https:\/\/mcp-v3-update-control\.[a-z0-9-]+\.workers\.dev$/)
     && matches(env.UPDATE_CONTROL_CF_API_TOKEN, /^\S+$/), "ENVIRONMENT");
-  const gate = await publicRun(env, send, reference, now(), reference.diagnosisId);
-  checkMainCi(gate.ci, env.GITHUB_SHA);
-
-  async function read(path, page) {
-    const start = now();
-    check(start < gate.deadline, "WINDOW");
-    const details = { page, http: null, codes: [], bytes: 0, mime: "absent", format: "transport" };
-    const signal = AbortSignal.timeout(15000);
-    try {
-      const response = await send("https://api.cloudflare.com/client/v4/accounts/" + account +
-        "/workers/workers/" + path, {
-        method: "GET", redirect: "error", signal,
-        headers: { authorization: "Bearer " + env.UPDATE_CONTROL_CF_API_TOKEN },
-      });
-      details.http = response.status;
-      const mime = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
-      if (mime) details.mime = ["application/json", "text/html", "text/plain"].includes(mime) ? mime : "other";
-      details.format = "no_body";
-      check(!response.redirected && response.body, "READ");
-      details.format = "stream";
-      const chunks = [];
-      for await (const chunk of response.body) {
-        details.bytes += chunk.length;
-        if (details.bytes > 16 * 1024 * 1024) {
-          details.format = "size_limit";
-          throw new Denial();
-        }
-        chunks.push(chunk);
-      }
-      details.format = "invalid_json";
-      const doc = JSON.parse(Buffer.concat(chunks));
-      details.format = "non_object";
-      check(record(doc), "READ");
-      details.format = "object";
-      details.success = doc.success === true;
-      details.errors = errorShape(doc);
-      const errors = Array.isArray(doc.errors) ? doc.errors : record(doc.errors) ? [doc.errors] : [];
-      details.codes = errors.slice(0, 5)
-        .map(e => e?.code).filter(n => Number.isSafeInteger(n) && n >= 0 && n <= 99999999);
-      details.result = !Object.hasOwn(doc, "result") ? "missing" : Array.isArray(doc.result)
-        ? "array" : record(doc.result) ? "object" : doc.result === null ? "null" : "other";
-      if (Array.isArray(doc.result)) details.length = doc.result.length;
-      details.pagination = record(doc.result_info);
-      for (const key of ["page", "count", "total_count", "per_page", "total_pages"]) {
-        const n = doc.result_info?.[key];
-        if (Number.isSafeInteger(n) && n >= 0) details["info_" + key] = n;
-      }
-      check(response.ok && details.success && empty(doc.errors) && doc.result !== undefined, "READ");
-      return doc;
-    } catch {
-      if (signal.aborted) details.format = "timeout";
-      throw new Denial("UC_CANDIDATE_DIAGNOSTIC_READ");
-    } finally {
-      report({ ...details, durationMs: now() - start });
-    }
+  const context = { origin, deadline: reference.end, round: 1, stop: false };
+  const get = qualificationReader(env, send, now, report, context);
+  let baseline, valid = true;
+  report({ status: "qualifying_get_only", operationId: reference.operationId,
+    runId: Number(env.GITHUB_RUN_ID), sha: env.GITHUB_SHA });
+  for (const round of [1, 2]) {
+    context.round = round;
+    const gate = await publicRun(env, send, reference, now(), {
+      get: (key, path) => get("github", key, path),
+      report: flags => report({ round, status: "github_checks", flags }),
+    });
+    check(!context.stop && now() < gate.deadline, "WINDOW");
+    context.deadline = gate.deadline;
+    const { state, ...summary } = await observeWorker(get, env, reference, gate, origin);
+    const stable = !baseline || (equal(baseline.state, state) && baseline.ci === gate.ci.id
+      && baseline.deadline === gate.deadline);
+    report({ round, status: "observation", ...summary, stable, ciRunId: gate.ci.id });
+    if (!baseline) baseline = { state, ci: gate.ci.id, deadline: gate.deadline };
+    valid = valid && stable && Object.values(summary.flags).every(v => v === true);
+    check(!context.stop && now() < gate.deadline, "WINDOW");
   }
-
-  const { result: worker } = await read(WORKER, null);
-  check(worker?.name === WORKER && matches(worker.id, ID), "WORKER_ID");
-  let page = 0;
-  await allVersions(path => read(path, ++page), worker.id + "/versions");
+  check(valid, "QUALIFICATION_INCOMPLETE");
+  report({ status: "get_checks_passed", operationId: reference.operationId, rounds: 2 });
 }
 
 function writeBuild(env, bootstrap) {
@@ -639,6 +865,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
       check(execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim() === env.GITHUB_SHA,
         "CHECKOUT");
+      check(hash(readFileSync(ROOT + "wrangler.jsonc")) === CONFIG_SHA, "CONFIG");
       await diagnoseVersions(env, event, row => console.log(JSON.stringify(row)),
         { send: fetch, now: Date.now, reference: DIAGNOSTIC_WINDOW });
     } else if (mode === "--pack-off") {
