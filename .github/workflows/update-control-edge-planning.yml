@@ -1,0 +1,75 @@
+name: Update Control planning tests
+
+# Keep the Linux bundle proof independent of the authority-pinned CI definition.
+on:
+  pull_request:
+    branches: [main]
+    paths: &planning_paths
+      - .github/workflows/ci.yml
+      - .github/workflows/update-control-edge-planning.yml
+      - package.json
+      - package-lock.json
+      - tsconfig*.json
+      - packages/mcp-core/**
+      - packages/edge-protocol/**
+      - packages/mcp-owner-auth/**
+      - packages/update-control-contract/**
+      - services/oracle-release-orchestrator/**
+      - services/update-control-worker/**
+      - deploy/linux/mcp-v3-oracle-read-api.service
+      - deploy/linux/mcp-v3-update-control-oracle-channel.service
+      - tooling/update-control-edge-planning.test.mjs
+      - tooling/update-control-oracle-runtime.mjs
+      - tooling/testing/edge-plan-*.mjs
+  push:
+    branches: [main]
+    paths: *planning_paths
+
+permissions:
+  contents: read
+
+jobs:
+  update-control-edge-planning:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up pinned Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 26.10.0
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Test private Edge planning offline against the Worker bundle and Oracle package
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          WRANGLER_SEND_METRICS: 'false'
+          UC_TEST_BUNDLE: '1'
+          TSX_TSCONFIG_PATH: services/update-control-worker/tsconfig.json
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(node --version)" = "v26.10.0"
+          npm ci
+          npm run build --workspace @mcp-access-stack/edge-protocol
+          npm run build --workspace @mcp-access-stack/mcp-owner-auth
+          npm run build --workspace @mcp-access-stack/update-control-contract
+          npm run build --workspace @mcp-access-stack/oracle-release-orchestrator
+          worker_dir="$PWD/services/update-control-worker"
+          node node_modules/typescript/bin/tsc --noEmit -p "$worker_dir"
+          npm run build:ui --workspace @mcp-access-stack/update-control-worker
+          # Resolve the dry-run output from the checkout, independent of npm's workspace cwd.
+          bundle_dir="$worker_dir/.wrangler/dry-run"
+          node node_modules/wrangler/bin/wrangler.js deploy --dry-run \
+            --config "$worker_dir/wrangler.jsonc" --outdir "$bundle_dir" \
+            --var MCP_UPDATE_CONTROL_PUBLIC_URL:https://uc-test.workers.dev/
+          test -s "$bundle_dir/worker.js"
+          sha256sum "$bundle_dir/worker.js" "$worker_dir/.wrangler/ui-assets/assets/update-control.css"
+          node --import tsx --test --test-reporter=spec --test-timeout=30000 tooling/update-control-edge-planning.test.mjs
