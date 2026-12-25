@@ -83,10 +83,6 @@ jobs:
         run: npm ci
       - name: Check Update Control Worker (uses locked workspace Wrangler, dry-run only)
         run: npm run check:update-control
-      - name: Verify code-only Worker candidate offline against the checked bundle
-        env:
-          UC_OFF_WORKER_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-        run: node --test tooling/update-control-code-only.test.mjs
       - name: Test Update Control Worker and operator workflows
         run: npm run test:update-control-worker
       - name: Build and test Oracle read API and runtime stager
@@ -95,6 +91,22 @@ jobs:
         run: node deploy/linux/Test-McpUpdateControlServices.mjs
       - name: Verify systemd unit syntax
         run: systemd-analyze verify deploy/linux/mcp-v3-oracle-read-api.service deploy/linux/mcp-v3-update-control-oracle-channel.service
+      - name: Build a fresh candidate without the validation origin or deployment settings
+        shell: bash
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          worker_dir="$PWD/services/update-control-worker"
+          out="$worker_dir/.wrangler/candidate-off"
+          test ! -e "$out"
+          node node_modules/wrangler/bin/wrangler.js deploy --dry-run \
+            --config "$worker_dir/wrangler.jsonc" --outdir "$out"
+          test -s "$out/worker.js"
+      - name: Verify code-only Worker candidate offline against the checked bundle
+        env:
+          UC_OFF_WORKER_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: node --test tooling/update-control-code-only.test.mjs
       - name: Package only the verified Worker module and CSS on main
         if: ${{ github.event_name == 'push' && github.run_attempt == 1 }}
         run: node tooling/update-control-code-only.mjs --pack-off
