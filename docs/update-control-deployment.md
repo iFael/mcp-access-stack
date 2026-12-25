@@ -40,13 +40,21 @@ Inside that boundary, require the full deployment and version IDs, the only acti
 
 Verify the immediate successor, exact code, all settings and the unchanged deployment. Reconcile ambiguous results under the original operation. Never retry a write, promote, delete or call a preview as recovery. A staged version becomes the latest upload. Keep the original active UUID for a separately authorized rollback. A code rollback does not undo data changes.
 
-### Read-only version inventory diagnosis
+### Read-only qualification of the administrative Worker
 
-The original private stage stopped before any version write. Both authorized `diagnose-versions` reads are complete. Do not rerun these jobs. The default `deploy` publishes immediately. The diagnostic resolves the fixed administrative Worker and reads the original paginated endpoint by ID. It stops at the first failure or inventory completion. Output contains only bounded response metadata and numeric error codes. The `errors` label distinguishes a missing field, JSON null, empty or nonempty arrays and objects, and scalar types. The diagnostic rejects every non-array form. An empty code list alone does not prove absence of an error. A successful read does not explain an earlier transient error or authorize a stage.
+Runs #384, #386, #388 and #390 are terminal. Preserve all four runs and their artifacts. Never retry them. Run #390 failed while reading GitHub, before a Cloudflare request. The exact failed endpoint is unknown.
+
+After review and successful CI on the exact main commit, the owner can select **diagnose-versions** once on protected main with the complete SHA in `expected_main_sha`. The existing job uses the production environment and the shared concurrency group. The default **deploy** publishes immediately. Do not select it. The window ends 30 minutes after the run was created or at 2026-12-26 14:57:09 UTC, whichever comes first.
+
+The diagnostic checks the checkout, pinned configuration and operator. Each of two observations starts with six serial public GitHub GETs. The protected provider reads require a valid main, reference and current CI, original owner, first attempt, exact terminal history and clear queues. A rate signal stops further requests. Each request has a 15-second and 16 MiB limit, with no redirects or retries.
+
+Read the fixed Worker, current deployment, subdomain, routes and complete version inventory. Check the active UUID independently of latest. Read its module detail only for the validated target and deployment. Fetch CSS without credentials from the pinned origin. Compare both complete observations in memory. Log only fixed labels, bounded response metadata, numeric codes, approved run references and boolean checks. Never log provider content, headers or protected values. Missing dependencies and failed checks block qualification. Both local SQLite exports must match their classes with no transfer. Report the documented state and the unchanged stage predicate separately. Explicit `created` fails the stage check. Explicit `active` fails the documented check. Any disagreement blocks qualification.
+
+The served CSS cannot establish the provider manifest digest. An empty URL list cannot establish alias coverage. Require explicit empty alias evidence and verify the scope of that evidence before considering a stage. A green diagnostic alone does not establish global writer exclusion or authorize a version upload. The diagnostic neither builds nor uploads an artifact. Verify the CI package and reference hashes separately.
 
 ### One-time administrative bootstrap
 
-The original stage and both diagnostics are terminal. Do not retry them. The replacement stage requires those exact three failed runs on their reviewed commits and blocks any other dispatch since the original cutoff. Its separate operation ID is bound to the new run, first attempt, reviewed main SHA and CI in the preflight receipt.
+The stage operation was consumed by #390. Its history guard still excludes any further dispatch. A later candidate needs a separate reviewed operation, exact history including this qualification, fresh SHA and artifact, and a new check of every gate. Never reuse the old operation.
 
 Only the paginated version-list GET can use the observed JSON null error field. It requires HTTP 200, explicit success, no conflicting fields or messages and a complete page matching the request. Other endpoints still require an empty error array. A failed read or missing manifest before the attempt stops the upload. After an attempt, reconcile the original IDs without resubmission.
 

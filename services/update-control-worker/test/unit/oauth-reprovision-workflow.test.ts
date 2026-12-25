@@ -140,6 +140,7 @@ describe("Update Control operational workflows", () => {
       "github.event.sender.id == github.event.repository.owner.id"]) expect(job.if).toContain(required);
     expect(job.steps).toHaveLength(3);
     expect(job.steps[0].with["persist-credentials"]).toBe(false);
+    expect(job.steps[2].env.MCP_UPDATE_CONTROL_PUBLIC_URL).toBe("${{ vars.MCP_UPDATE_CONTROL_PUBLIC_URL }}");
     expect(job.steps[2].run).toBe("node tooling/update-control-code-only.mjs --diagnose-versions");
     expect(JSON.stringify(job.steps.slice(0, 2))).not.toContain("secrets.");
     expect(JSON.stringify(job).match(/secrets\.\w+/gu)).toEqual(["secrets.UPDATE_CONTROL_CF_API_TOKEN"]);

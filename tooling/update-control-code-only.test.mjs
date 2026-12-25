@@ -417,55 +417,162 @@ if (process.env.UC_OFF_WORKER_SHA !== undefined || process.env.GITHUB_ACTIONS ==
   });
 }
 
-function diagnosticFixture(reply) {
+function diagnosticFixture() {
   const f = bootstrapFixture();
   f.event.inputs.operation = "diagnose-versions";
-  const calls = [];
-  const send = async (url, init) => {
-    if (new URL(url).origin === "https://api.github.com") return f.send(url, init);
-    const prefix = "https://api.cloudflare.com/client/v4/accounts/" + f.env.CLOUDFLARE_ACCOUNT_ID +
-      "/workers/workers/";
-    assert.ok(url.startsWith(prefix));
-    const path = url.slice(prefix.length);
-    calls.push([init.method, init.redirect, path]);
-    if (path === worker) return Response.json({ success: true, errors: [], result: f.state.worker });
-    return reply(calls.length - 1);
+  f.run.workflow_id = 374299629;
+  f.reference.start -= 10000;
+  f.reference.authorized = f.reference.start + 5000;
+  f.reference.diagnosticRuns = [18, 20, 21, 22].map((id, i) => [id, String(i + 1).repeat(40)]);
+  for (const [id, head_sha] of f.reference.diagnosticRuns) {
+    f.queue.push({ ...structuredClone(f.run), id, head_sha, status: "completed", conclusion: "failure",
+      created_at: new Date(f.reference.start).toISOString(),
+      updated_at: new Date(f.reference.start + 500).toISOString() });
+  }
+  f.prior = f.queue[1];
+  f.state.version.aliases = [];
+  f.state.version.env = Object.fromEntries(f.state.version.bindings.map(({ name, ...b }) => [name, b]));
+  f.calls = [];
+  f.sendGuarded = async (url, init) => {
+    const parsed = new URL(url);
+    const service = parsed.origin === "https://api.github.com" ? "github"
+      : parsed.origin === "https://api.cloudflare.com" ? "cloudflare" : "css";
+    f.calls.push({ service, method: init.method, redirect: init.redirect, path: parsed.pathname,
+      auth: init.headers?.authorization, body: init.body });
+    const raw = await f.send(url, { ...init, method: undefined });
+    raw.headers.set("content-type", service === "css" ? "text/css" : "application/json");
+    return await f.intercept?.(parsed, raw, f.calls.length) ?? raw;
   };
-  f.calls = calls;
   f.diagnose = () => diagnoseVersions(f.env, f.event, row => f.records.push(row),
-    { send, now: () => f.clock, reference: f.reference });
+    { send: f.sendGuarded, now: () => f.clock, reference: f.reference });
+  f.observations = () => f.records.filter(row => row.status === "observation");
   return f;
 }
 
-test("diagnosis reads the exact ID page once and emits only structural data", async () => {
-  const f = diagnosticFixture(page => Response.json({
-    success: true, errors: [], result: [{ id: uuid(page), number: page, bindings: ["sensitive"] }],
-    result_info: { page, count: 1, per_page: 1, total_count: 2, total_pages: 2 },
-  }));
+function assertPrivate(f) {
+  assert.equal(f.writes.length, 0);
+  assert.ok(f.calls.every(c => c.method === "GET" && c.redirect === "error" && !c.body &&
+    c.auth === (c.service === "cloudflare" ? "Bearer synthetic-publisher" : undefined)));
+  assert.doesNotMatch(JSON.stringify(f.records), /sensitive|synthetic-publisher|workers\.dev|content_base64|owner@example|github\.com/);
+  assert.ok(!f.records.some(row => row.status === "attempting_once"));
+}
+
+test("two serial GET rounds qualify the exact deployed snapshot without staging", async () => {
+  const f = diagnosticFixture();
+  f.intercept = async (url, raw) => {
+    if (url.pathname.endsWith("/versions")) {
+      const d = await raw.json();
+      return Response.json({ ...d, errors: null, result_info: { ...d.result_info, per_page: 100 } });
+    }
+  };
   await f.diagnose();
-  assert.deepEqual(f.calls, [["GET", "error", worker], ...[1, 2].map(page =>
-    ["GET", "error", f.state.worker.id + "/versions?page=" + page + "&per_page=100"])]);
-  assert.deepEqual(f.records.map(r => r.page), [null, 1, 2]);
-  assert.equal(f.records[2].info_total_count, 2);
-  assert.equal(f.records[1].length, 1);
-  assert.equal(f.records[1].http, 200);
-  assert.equal(f.records[1].result, "array");
-  assert.doesNotMatch(JSON.stringify(f.records), /sensitive|workers.dev|synthetic-publisher|bindings/);
+  assertPrivate(f);
+  const order = ["head", "source", "ci", "deployQueue", "adminQueue", "oauthQueue",
+    "worker", "deployments", "subdomain", "routes", "versions", "version", "css"];
+  assert.deepEqual(f.records.filter(r => r.endpoint).map(r => r.endpoint), [...order, ...order]);
+  assert.equal(f.calls.length, 26);
+  assert.equal(f.observations().length, 2);
+  assert.ok(f.observations().every(o => o.stable && Object.values(o.flags).every(Boolean)));
+  assert.equal(f.records.at(-1).status, "get_checks_passed");
+});
+
+for (const [i, endpoint] of ["head", "source", "ci", "deployQueue", "adminQueue", "oauthQueue"].entries()) {
+  test("identify the failed public GET " + endpoint + " and withhold Cloudflare", async () => {
+    const f = diagnosticFixture();
+    f.intercept = (path, raw, index) => index === i + 1 ? new Response("sensitive", { status: 502,
+      headers: { "x-ratelimit-reset": "sensitive", "x-ratelimit-remaining": "15" } }) : raw;
+    await assert.rejects(f.diagnose(), /GITHUB_READ/);
+    assertPrivate(f);
+    assert.equal(f.calls.length, 6);
+    assert.ok(f.calls.every(c => c.service === "github"));
+    const denial = f.records.find(r => r.http === 502);
+    assert.equal(denial.endpoint, endpoint);
+    assert.equal(denial["x-ratelimit-remaining"], 15);
+    assert.equal(denial.bytes, 9);
+  });
+}
+
+for (const [key, reply] of [
+  ["HTTP", () => new Response("sensitive", { status: 429 })],
+  ["retry", () => Response.json({}, { headers: { "retry-after": "5" } })],
+  ["quota", () => Response.json({}, { headers: { "x-ratelimit-remaining": "0" } })],
+]) test("no later call on rate signal " + key, async () => {
+  const f = diagnosticFixture();
+  f.intercept = reply;
+  await assert.rejects(f.diagnose());
+  assert.equal(f.calls.length, 1);
+  assertPrivate(f);
+});
+
+test("report all independent mismatches even without a manifest or alias evidence", async () => {
+  const f = diagnosticFixture();
+  delete f.state.version.assets.asset_manifest_sha256;
+  delete f.state.version.aliases;
+  f.state.version.exports.UpdateControlAuthState.state = "expecting-transfer";
+  f.state.version.bindings[2].text = "sensitive";
+  f.state.asset.css = Uint8Array.of(1);
+  f.state.version.modules.push({ name: "sensitive" });
+  f.state.routes.push({});
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.equal(f.observations().length, 2);
+  for (const { flags } of f.observations()) {
+    for (const k of ["routeCoverage", "aliasesExplicitlyEmpty", "manifest", "css", "exports",
+      "moduleLayout", "descriptors", "secretDescriptors", "envMirror"]) assert.equal(flags[k], false, k);
+  }
+});
+
+test("no derived request to an untrusted target", async () => {
+  const f = diagnosticFixture();
+  f.state.worker.id = "https://sensitive";
+  f.state.worker.subdomain.url = "https://sensitive";
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.ok(f.calls.every(c => !c.path.includes("sensitive") && c.service !== "css"));
+  assert.ok(f.observations().every(o => !o.detailRequested && !o.cssRequested));
+});
+
+test("an unverified version envelope cannot pass even if the shape looks usable", async () => {
+  const f = diagnosticFixture();
+  f.intercept = async (u, raw) => {
+    if (u.pathname.includes("/versions/")) return Response.json({ ...await raw.json(), errors: null });
+  };
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.ok(f.observations().every(o => o.flags.manifest && !o.flags.detailEnvelope));
+});
+
+test("second read detects drift even between individually valid snapshots", async () => {
+  const f = diagnosticFixture();
+  let n = 0;
+  f.beforeRead = () => { f.etag = String(++n); };
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.equal(f.observations()[1].stable, false);
+});
+
+test("another dispatch between rounds fences the second cloud read", async () => {
+  const f = diagnosticFixture();
+  f.beforeRead = () => f.previous.push({ status: "waiting" });
+  await assert.rejects(f.diagnose(), /QUEUE/);
+  assertPrivate(f);
+  assert.equal(f.observations().length, 1);
 });
 
 for (const [label, errors, codes] of [
-  ["missing", undefined, []], ["null", null, []], ["empty_object", {}, []],
+  ["missing", undefined, []], ["empty_object", {}, []],
   ["object", { code: 1234, message: "sensitive" }, [1234]],
   ["object", { code: "sensitive" }, []], ["string", "sensitive", []],
   ["boolean", false, []], ["number", 0, []], ["nonempty", [{ code: 1234 }], [1234]],
 ]) test("diagnosis distinguishes " + label + " without accepting an invalid envelope", async () => {
-  const f = diagnosticFixture(() => Response.json({
+  const f = diagnosticFixture();
+  f.intercept = u => u.pathname.endsWith("/versions") ? Response.json({
     success: true, errors, result: Array(81).fill({ id: "sensitive" }),
     result_info: { page: 1, count: 81, total_count: 81, per_page: 100 },
-  }));
-  await assert.rejects(f.diagnose(), /UC_CANDIDATE_DIAGNOSTIC_READ/);
-  assert.deepEqual(f.calls.map(([method]) => method), ["GET", "GET"]);
-  const row = f.records[1];
+  }) : undefined;
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  const row = f.records.find(r => r.endpoint === "versions");
   assert.equal(row.errors, label);
   assert.deepEqual(row.codes, codes);
   assert.equal(row.length, 81);
@@ -483,13 +590,14 @@ for (const [name, response, format, status] of [
   ["transport", () => { throw Error("sensitive"); }, "transport", null],
   ["size cap", () => new Response(new Uint8Array(16 * 1024 * 1024 + 1)), "size_limit", 200],
 ]) test("GET diagnostic stops and redacts " + name, async () => {
-  const f = diagnosticFixture(response);
-  await assert.rejects(f.diagnose(), /UC_CANDIDATE_(DIAGNOSTIC_READ|INCOMPLETE_INVENTORY)/);
-  assert.equal(f.calls.length, 2);
-  assert.ok(f.calls.every(([method]) => method === "GET"));
-  assert.equal(f.records[1].format, format);
-  assert.equal(f.records[1].http, status);
-  assert.deepEqual(f.records[1].codes, status === 403 ? [10000] : []);
+  const f = diagnosticFixture();
+  f.intercept = u => u.pathname.endsWith("/versions") ? response() : undefined;
+  await assert.rejects(f.diagnose(), /UC_CANDIDATE_/);
+  assertPrivate(f);
+  const row = f.records.find(r => r.endpoint === "versions");
+  assert.equal(row.format, format);
+  assert.equal(row.http, status);
+  assert.deepEqual(row.codes, status === 403 ? [10000] : []);
   assert.doesNotMatch(JSON.stringify(f.records), /sensitive|synthetic-publisher|workers.dev|message/);
 });
 
@@ -505,27 +613,8 @@ for (const [name, change] of Object.entries({
   const f = diagnosticFixture();
   change(f);
   await assert.rejects(f.diagnose(), /UC_CANDIDATE_/);
-  assert.deepEqual(f.calls, []);
-  assert.deepEqual(f.records, []);
-});
-
-function followUpFixture() {
-  const f = diagnosticFixture(() => Response.json({ success: true, errors: [],
-    result: [{ id: uuid(1), number: 1 }], result_info: { page: 1, count: 1, total_count: 1 } }));
-  f.reference.diagnosisId = 18;
-  f.reference.start -= 1000;
-  f.prior = { ...structuredClone(f.run), id: 18, workflow_id: 374299629,
-    head_sha: f.reference.source, status: "completed", conclusion: "failure",
-    created_at: new Date(f.reference.start).toISOString(),
-    updated_at: new Date(f.reference.start + 500).toISOString() };
-  f.queue.push(f.prior);
-  return f;
-}
-
-test("GET follow-up requires the exact completed diagnostic", async () => {
-  const f = followUpFixture();
-  await f.diagnose();
-  assert.deepEqual(f.calls.map(([method]) => method), ["GET", "GET"]);
+  assert.ok(f.calls.every(c => c.service === "github"));
+  assertPrivate(f);
 });
 
 for (const [name, mutate] of Object.entries({
@@ -540,14 +629,15 @@ for (const [name, mutate] of Object.entries({
   "another dispatch": f => f.queue.push({ ...f.prior, id: 20 }),
   "wrong time order": f => f.prior.created_at = f.run.created_at,
 })) test("no provider read on " + name, async () => {
-  const f = followUpFixture();
+  const f = diagnosticFixture();
   mutate(f);
   await assert.rejects(f.diagnose(), /UC_CANDIDATE_(PRIOR_RUN|QUEUE)/);
-  assert.deepEqual(f.calls, []);
+  assert.ok(f.calls.every(c => c.service === "github"));
+  assertPrivate(f);
 });
 
 test("stage cannot inherit the GET-only queue exception", async () => {
-  const f = followUpFixture();
+  const f = diagnosticFixture();
   f.event.inputs.operation = "stage-code-only-once";
   await assert.rejects(f.go(), /UC_CANDIDATE_QUEUE/);
   assert.equal(f.writes.length, 0);
@@ -649,11 +739,11 @@ for (const at of [2, 3]) test("list error on observation " + at + " stops withou
 });
 
 function stageWithHistory() {
-  const f = followUpFixture();
+  const f = diagnosticFixture();
   f.event.inputs.operation = "stage-code-only-once";
   f.reference.priorRuns = [f.prior, { ...f.prior, id: 20 }, { ...f.prior, id: 21 }]
     .map(row => [row.id, row.head_sha]);
-  f.queue.push({ ...f.prior, id: 20 }, { ...f.prior, id: 21 });
+  f.queue.splice(2, 3, { ...f.prior, id: 20 }, { ...f.prior, id: 21 });
   return f;
 }
 
@@ -675,4 +765,61 @@ for (const [name, mutate] of Object.entries({
   mutate(f);
   await assert.rejects(f.go(), /UC_CANDIDATE_(QUEUE|PRIOR_RUN)/);
   assert.equal(f.writes.length, 0);
+});
+
+test("report concurrent GitHub failures together before any protected read", async () => {
+  const f = diagnosticFixture();
+  f.state.mainSha = "c".repeat(40);
+  f.run.triggering_actor.id = "7";
+  f.state.ci.conclusion = "failure";
+  f.queue[1].run_attempt = 2;
+  f.previous.push({ status: "waiting" });
+  await assert.rejects(f.diagnose(), /HEAD/);
+  assertPrivate(f);
+  const { flags } = f.records.find(r => r.status === "github_checks");
+  for (const key of ["HEAD", "RUN", "REFERENCE_CI", "MAIN_CI", "PRIOR_RUN", "QUEUE"]) {
+    assert.equal(flags[key], false, key);
+  }
+  assert.equal(f.calls.length, 6);
+});
+
+test("two complete observations with paginated version lists", async () => {
+  const f = diagnosticFixture();
+  const rows = f.state.inventory.versions;
+  f.state.version.number = rows[0].number = 101;
+  for (let i = 1; i <= 100; i++) rows.push({ id: uuid(i + 10), number: i });
+  f.response = (doc, list, method, search) => {
+    if (!list) return;
+    const page = Number(search.get("page"));
+    const result = rows.slice((page - 1) * 100, page * 100);
+    return Response.json({ ...doc, result, errors: null, result_info: { page, per_page: 100,
+      count: result.length, total_count: 101, total_pages: 2 } });
+  };
+  await f.diagnose();
+  assertPrivate(f);
+  assert.deepEqual(f.records.filter(r => r.endpoint === "versions").map(r => r.page), [1, 2, 1, 2]);
+});
+
+for (const bad of [{ state: "active" }, { state: "created", storage: "kv" },
+  { state: "created", transfer_from: "sensitive" }]) {
+  test("reject unproven local SQLite export " + Object.keys(bad).join("/"), async () => {
+    const f = diagnosticFixture();
+    Object.assign(f.state.version.exports.UpdateControlAuthState, bad);
+    await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+    assertPrivate(f);
+    assert.ok(f.observations().every(o => !o.flags.exports));
+  });
+}
+
+test("documented created does not qualify or open the existing stage gate", async () => {
+  const f = diagnosticFixture();
+  f.state.version.exports.UpdateControlAuthState.state = "created";
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.ok(f.observations().every(o => o.flags.exports && !o.flags.stageExports
+    && o.exportsState.includes("created")));
+  const stage = bootstrapFixture();
+  stage.state.version.exports.UpdateControlAuthState.state = "created";
+  await assert.rejects(stage.go(), /EXPORTS/);
+  assert.equal(stage.writes.length, 0);
 });

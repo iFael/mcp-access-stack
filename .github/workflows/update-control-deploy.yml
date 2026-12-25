@@ -29,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Select diagnose-versions for GET only. The default deploy publishes immediately.
+        description: Select diagnose-versions for the full GET-only preflight. The default deploy publishes immediately.
         type: choice
         default: deploy
         options:
@@ -318,7 +318,7 @@ jobs:
       github.event.sender.id == github.event.repository.owner.id &&
       inputs.expected_main_sha == github.sha
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     environment:
       name: update-control-production
     permissions:
@@ -332,8 +332,9 @@ jobs:
         with:
           node-version: 26.10.0
           package-manager-cache: false
-      - name: Read only the administrative Worker version inventory with bounded diagnostics
+      - name: Qualify the administrative Worker in two GET-only rounds
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          MCP_UPDATE_CONTROL_PUBLIC_URL: ${{ vars.MCP_UPDATE_CONTROL_PUBLIC_URL }}
           UPDATE_CONTROL_CF_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
         run: node tooling/update-control-code-only.mjs --diagnose-versions
