@@ -1101,7 +1101,7 @@ export async function observeRecoveryPreserveAccess(
 // selector is exposed to the tool. The owner host supplies a single issuance.
 export async function commitBranchRequests(provider: ValidationInstallation, repositoryId: number,
   transport: typeof fetch, plan: CommitPlan, context: OperationContext,
-  grant: { expiresAtMs: number; beforeWrite(expectedSha: string | null): Promise<void> }) {
+  grant: { expiresAtMs: number; beforeWrite(expectedSha: string | null, checkIssuance: () => Promise<void>): Promise<void> }) {
   const { branch, baseSha, treeSha, workflows } = plan;
   requireCommit(/^(?:fix|feat|docs|chore|refactor|test)\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u.test(branch) &&
     gitId.test(baseSha) && gitId.test(treeSha) && repositoryId === commitRepoId &&
@@ -1127,15 +1127,18 @@ export async function commitBranchRequests(provider: ValidationInstallation, rep
     return call({ method: "GET", path, mutation: false, expectedStatus: 200,
       ...(optional ? { notFoundAsUndefined: true } : {}) });
   }
-  async function post(resource: "trees" | "commits" | "refs", body: object, bound: string | null = null) {
-    // Recheck the existing issuance without selecting a new identity mid-operation.
+  async function checkIssuance() {
     const now = await provider.getCredential(context);
     requireCommit(now.source === credential.source && now.token === credential.token &&
       now.issuance.purpose === proof.purpose && now.issuance.permissions.actions === proof.permissions.actions &&
       now.issuance.repositoryId === proof.repositoryId && now.issuance.expiresAt === proof.expiresAt &&
       now.issuance.permissions.contents === proof.permissions.contents &&
       now.issuance.permissions.workflows === proof.permissions.workflows, "COMMIT_IDENTITY_CHANGED");
-    await grant.beforeWrite(bound);
+  }
+  async function post(resource: "trees" | "commits" | "refs", body: object, bound: string | null = null) {
+    // Bracket the asynchronous approval read with checks of the pinned issuance.
+    await checkIssuance();
+    await grant.beforeWrite(bound, checkIssuance);
     return call({ method: "POST", path: root + "/git/" + resource, body, mutation: true, expectedStatus: 201 });
   }
   return {
