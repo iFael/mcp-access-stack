@@ -7,11 +7,14 @@ set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 umask 077
 fail() { printf '%s\n' 'remote_host_admin_enrollment_precondition_failed' >&2; exit 1; }
-[[ "$EUID" == 0 && "$#" == 1 && ( "$1" == prepare || "$1" == activate || "$1" == runtime-maintenance ) ]] || fail
+[[ "$EUID" == 0 && "$#" == 1 && ( "$1" == prepare || "$1" == activate || "$1" == runtime-maintenance || "$1" == runtime-maintenance-helper || "$1" == runtime-maintenance-helper-rollback ) ]] || fail
 phase="$1"
 role="$(hostname)"
 [[ "$role" == mcp-access-stack || "$role" == mcp-access-stack-free-2 ]] || fail
 root=/opt/mcp-access-stack/remote-host-admin/enrollment
+if [[ "$phase" == runtime-maintenance-helper || "$phase" == runtime-maintenance-helper-rollback ]]; then
+  root=/opt/mcp-access-stack/remote-host-admin/helper-update
+fi
 config=/etc/mcp-access-stack/remote-host-admin
 account=mcp-v3-host-admin
 program=/usr/local/libexec/mcp-v3-remote-host-admin.py
@@ -66,11 +69,12 @@ sudo_pin=4b90929c2492618a0c5784d357fd7e626f4f67e7dbb17df48f488d7e44994708
 check "$root/tooling/remote-host-admin.py" "$program_pin"
 trusted /usr/local
 if [[ ! -e /usr/local/libexec && ! -L /usr/local/libexec ]]; then
+  [[ "$phase" != runtime-maintenance-helper && "$phase" != runtime-maintenance-helper-rollback ]] || fail
   install -d -o root -g root -m 0755 /usr/local/libexec
 fi
 trusted /usr/local/libexec
 
-if [[ "$phase" == runtime-maintenance ]]; then
+if [[ "$phase" == runtime-maintenance || "$phase" == runtime-maintenance-helper || "$phase" == runtime-maintenance-helper-rollback ]]; then
   # A separate root gate installs the bounded operation on an already enrolled primary.
   [[ "$role" == mcp-access-stack && "$(id -gn "$account")" == "$account" ]] || fail
   /usr/bin/systemctl is-active --quiet mcp-v3-remote-host-admin.socket || fail
@@ -87,21 +91,53 @@ if [[ "$phase" == runtime-maintenance ]]; then
   previous_helper_pin=e6df40eb2c9ea4b03aafe67e53a46a6592c41b0c851a410bee18d72d859cbf7d
   coordinated_helper_pin=410c0cb3cdcfeaa5e0cde7b072769a48b14ad829142928ec428f6d787de10c71
   enrolled_helper_pin=f827ac4619dd8d5cf54e3f114b49f65678dcda855538edda71b9df98ce938cbe
-  helper_pin=cf4f4992391e16309386f0ff01047277b4febaef71bdfabb7737c17f7b1e60a2
+  previous_observability_pin=cf4f4992391e16309386f0ff01047277b4febaef71bdfabb7737c17f7b1e60a2
+  helper_pin=bfc00e47c3116dac1674a8b486dfd1ab47b5d6469a2ee8b769c24e93014197a6
   stager_pin=05ab393f68bd69a8efee0562c00c9bf139e065fe11cec1bdb2ffbf249f36423e
   unit_pin=518d5bca2ee12735716afdb255ca438b4fe01b99584d9874414dae21a82b0595
   policy_pin=d0a82e955581ce6179a6d184b9d9c175d1525d37223ba8b4ae863b230a392f17
+  helper=/usr/local/libexec/mcp-v3-oracle-runtime-maintenance.py
+  if [[ "$phase" != runtime-maintenance ]]; then
+    # Replace only the helper on an intact, independently enrolled primary.
+    [[ "$installed" == "$program_pin" ]] || fail
+    check /usr/local/libexec/mcp-v3-update-control-oracle-runtime.mjs "$stager_pin"
+    check /etc/systemd/system/mcp-v3-oracle-runtime-maintenance@.service "$unit_pin"
+    check /etc/polkit-1/rules.d/01-mcp-v3-oracle-runtime-maintenance.rules "$policy_pin"
+    [[ "$(stat -c '%a' -- /usr/local/libexec/mcp-v3-update-control-oracle-runtime.mjs /etc/systemd/system/mcp-v3-oracle-runtime-maintenance@.service /etc/polkit-1/rules.d/01-mcp-v3-oracle-runtime-maintenance.rules)" == $'644\n644\n644' ]] || fail
+    from="$previous_observability_pin"
+    to="$helper_pin"
+    if [[ "$phase" == runtime-maintenance-helper-rollback ]]; then
+      from="$helper_pin"
+      to="$previous_observability_pin"
+      helper_source="$root/tooling/oracle-runtime-maintenance.rollback.py"
+    fi
+    check "$helper_source" "$to"
+    trusted "$helper"
+    [[ "$(stat -c '%a %h' -- "$helper")" == '755 1' ]] || fail
+    read -r installed_helper _ < <(sha256sum -- "$helper")
+    if [[ "$installed_helper" != "$to" ]]; then
+      [[ "$installed_helper" == "$from" ]] || fail
+      stage="$(mktemp "$(dirname "$helper")/.mcp-maintenance-upgrade.XXXXXX")"
+      stages+=("$stage")
+      install -o root -g root -m 0755 -- "$helper_source" "$stage"
+      check "$stage" "$to"
+      check "$helper" "$from"
+      mv -T -- "$stage" "$helper"
+    fi
+    check "$helper" "$to"
+    printf '%s\n' 'oracle_runtime_maintenance_helper_pinned'
+    exit 0
+  fi
   check "$helper_source" "$helper_pin"
   check "$stager_source" "$stager_pin"
   check "$unit_source" "$unit_pin"
   check "$policy_source" "$policy_pin"
 
-  helper=/usr/local/libexec/mcp-v3-oracle-runtime-maintenance.py
   if [[ -e "$helper" || -L "$helper" ]]; then
     trusted "$helper"
     [[ "$(stat -c '%a %h' -- "$helper")" == '755 1' ]] || fail
     read -r installed_helper _ < <(sha256sum -- "$helper")
-    if [[ "$installed_helper" == "$enrolled_helper_pin" || "$installed_helper" == "$coordinated_helper_pin" || "$installed_helper" == "$previous_helper_pin" || "$installed_helper" == "$legacy_helper_pin" ]]; then
+    if [[ "$installed_helper" == "$previous_observability_pin" || "$installed_helper" == "$enrolled_helper_pin" || "$installed_helper" == "$coordinated_helper_pin" || "$installed_helper" == "$previous_helper_pin" || "$installed_helper" == "$legacy_helper_pin" ]]; then
       # A bounded upgrade of known predecessors; never replace an
       # unrecognized host binary or extend the Polkit grant.
       stage="$(mktemp "$(dirname "$helper")/.mcp-maintenance-upgrade.XXXXXX")"

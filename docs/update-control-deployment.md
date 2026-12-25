@@ -105,6 +105,15 @@ Only after independent proof of no effect may the same owner close the reservati
 
 Require a closed, audited reservation and no pending attempts before reverting to the previous v5 reader. Preserve all events and keep the legacy writer disabled. An older binary cannot enforce this fence. Never roll back the ledger over new state.
 
+
+### Maintenance helper observability transition
+
+Distribute the coordinated Companion release before changing the live maintenance helper. The enrollment capsule accepts exactly the previous and candidate SHA-256 digests of that helper. All other file and approval checks remain in force. The capsule preserves the exact previous protected enrollment installer when present and validates the installer again before invoking it. Unknown installer bytes stop enrollment.
+
+Use the root-admin installer from a verified package under `/opt/mcp-access-stack/remote-host-admin/helper-update`. The `runtime-maintenance-helper` phase replaces only the verified helper on the enrolled primary. The `runtime-maintenance-helper-rollback` phase restores the exact old helper from `tooling/oracle-runtime-maintenance.rollback.py` in that protected package. Confirm an exclusive administrative window without pending maintenance before either phase. Keep the compatible Companion active while changing or restoring the helper. Both phases leave the broker, stager, systemd units, policy and database intact. They neither enroll nor submit runtime maintenance.
+
+Submit diagnostics go to the existing broker journal. They identify the operation, plan digest and fixed phase code. A successful start request indicates queue acceptance. The original maintenance receipt remains authoritative for the result. A timeout, nonzero exit or uncertain response still requires reconciliation of the same operation.
+
 ## Oracle workflow bridge read enrollment
 
 `Update Control - Deployment` has a separate `oracle-workflow-read-enrollment` operation. This operation binds enrollment to the requested full `main` SHA and the existing `update-control-production` environment. It validates and installs just the dedicated workflow provider token and signing key. The existing Worker code, Oracle source-read credentials, and control settings are outside this operation. Wrangler secret changes can create Worker configuration versions.

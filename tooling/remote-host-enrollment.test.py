@@ -58,6 +58,16 @@ class Tests(unittest.TestCase):
                 enrollment.validate(bad)
 
     def test_maintenance_inspects_and_only_invokes_pinned_enrollment(self):
+        self.assertEqual(len(set(enrollment.MAINTENANCE_HELPER_PINS)), 2)
+        candidate = (ROOT / "tooling/oracle-runtime-maintenance.py").read_bytes()
+        self.assertEqual(hashlib.sha256(candidate).hexdigest(), enrollment.MAINTENANCE_HELPER_PINS[1])
+        predecessor = b"synthetic predecessor fixture"
+        pins = (hashlib.sha256(predecessor).hexdigest(), enrollment.MAINTENANCE_HELPER_PINS[1])
+        for binary in (predecessor, candidate):
+            with self.subTest(helper_sha256=hashlib.sha256(binary).hexdigest()):
+                self.assert_pinned_maintenance_enrollment(binary, pins)
+
+    def assert_pinned_maintenance_enrollment(self, binary, pins):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             subject = enrollment.Enrollment(root)
@@ -65,7 +75,7 @@ class Tests(unittest.TestCase):
             archive = root / "archive"
             archive.mkdir()
             helper = root / "helper.py"
-            helper.write_bytes(b"pinned helper")
+            helper.write_bytes(binary)
             helper.chmod(0o755)
             req = self.maintenance_request()
             inspect = {**req, "phase": "inspect_runtime_maintenance_approval"}
@@ -79,13 +89,16 @@ class Tests(unittest.TestCase):
                  patch.object(enrollment, "MAINTENANCE_CONFIG", config), \
                  patch.object(enrollment, "MAINTENANCE_ARCHIVE", archive), \
                  patch.object(enrollment, "MAINTENANCE_HELPER", helper), \
-                 patch.object(enrollment, "MAINTENANCE_HELPER_PIN", hashlib.sha256(helper.read_bytes()).hexdigest()), \
+                 patch.object(enrollment, "MAINTENANCE_HELPER_PINS", pins), \
                  patch.object(enrollment, "trusted_directory"), \
                  patch.object(enrollment, "trusted_bytes", side_effect=lambda path, limit=0: path.read_bytes()), \
                  patch.object(enrollment.time, "time", return_value=1000), \
                  patch.object(enrollment.subprocess, "run", side_effect=execute) as run:
-                with patch.object(enrollment, "MAINTENANCE_HELPER_PIN", "b" * 64):
-                    self.assertEqual(subject.runtime_maintenance_approval(inspect)["status"], "blocked")
+                helper.write_bytes(b"not one of the transition pins")
+                self.assertEqual(subject.runtime_maintenance_approval(inspect)["status"], "blocked")
+                self.assertEqual(subject.runtime_maintenance_approval(req)["status"], "blocked")
+                run.assert_not_called()
+                helper.write_bytes(binary)
                 self.assertEqual(subject.runtime_maintenance_approval(inspect)["status"], "not_found")
                 run.assert_not_called()
                 self.assertEqual(subject.runtime_maintenance_approval(req)["planSha256"], req["planSha256"])
@@ -96,6 +109,34 @@ class Tests(unittest.TestCase):
                 (archive / (ID + ".json")).write_text(req["plan"])
                 self.assertEqual(subject.runtime_maintenance_approval(req)["status"], "outcome_unknown")
                 run.assert_called_once()
+
+    def test_staging_preserves_only_the_trusted_previous_installer(self):
+        old = b"synthetic previous enrolled installer"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            installer = root / enrollment.INSTALLER
+            for name in enrollment.PINS:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+            installer.write_bytes(old)
+            installer.chmod(0o600)
+            with patch.object(enrollment, "ROOT", root), \
+                 patch.object(enrollment, "PREVIOUS_INSTALLER_PIN", hashlib.sha256(old).hexdigest()), \
+                 patch.object(enrollment, "trusted_directory"), \
+                 patch.object(enrollment, "trusted_bytes", side_effect=lambda path, limit=0: path.read_bytes()), \
+                 patch.object(enrollment, "publish", wraps=enrollment.publish) as publish, \
+                 patch.object(enrollment.subprocess, "run", return_value=SimpleNamespace(stdout=b'{"status":"prepared"}')) as execute:
+                # Skip only the exact predecessor; publish the rest normally.
+                enrollment.stage(request())
+                self.assertEqual(installer.read_bytes(), old)
+                self.assertNotIn(installer, [call.args[0] for call in publish.call_args_list])
+                self.assertEqual(enrollment.run_installer("prepare"), {"status": "prepared"})
+                execute.assert_called_once()
+                installer.write_bytes(b"unexpected installer")
+                with self.assertRaisesRegex(ValueError, "existing_file_drift"):
+                    enrollment.stage(request())
+                with self.assertRaisesRegex(ValueError, "installer_mismatch"):
+                    enrollment.run_installer("prepare")
+                execute.assert_called_once()
 
     def receipt_rehearsal_request(self, phase="issue_receipt_rehearsal_approval"):
         return {"phase": phase, "target": "primary", "operationId": ID,
@@ -670,7 +711,9 @@ class Tests(unittest.TestCase):
             self.assertEqual(calls, ["prepare"])
 
     def test_stage_uses_only_fixed_paths_and_peer_material(self):
-        with patch.object(enrollment, "publish") as publish:
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(enrollment, "ROOT", Path(directory)), \
+             patch.object(enrollment, "publish") as publish:
             enrollment.stage(request("activate", target="primary"))
             paths = [args[0] for args, _ in publish.call_args_list]
             self.assertEqual(set(paths), {enrollment.ROOT / name for name in enrollment.PINS} |
