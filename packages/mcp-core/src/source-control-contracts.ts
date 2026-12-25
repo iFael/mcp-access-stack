@@ -1055,10 +1055,11 @@ export function validVm2WorkflowRollout(input: {
   vm2RolloutLane?: unknown; vm2NativeRotation?: unknown; vm2AcquireOnly?: unknown;
   expectedActiveDeploymentId?: unknown; expectedActiveVersionId?: unknown;
   expectedContractRevision?: unknown; stageRunId?: unknown;
-}): boolean {
+}, privateLane?: "recovery-preserve"): boolean {
   const { vm2RolloutLane: lane, vm2NativeRotation: rotation, vm2AcquireOnly: acquire,
     expectedActiveDeploymentId: deployment, expectedActiveVersionId: version,
     expectedContractRevision: revision } = input;
+  if (privateLane !== undefined && (lane !== "recovery-preserve" || lane !== privateLane)) return false;
   if (lane === undefined && rotation === undefined && acquire === undefined && deployment === undefined &&
       version === undefined && revision === undefined) return true;
   const stage = input.workflow === "edge-cas-candidate-stage.yml";
@@ -1066,7 +1067,7 @@ export function validVm2WorkflowRollout(input: {
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\s\S])/u;
   return input.workspaceId === "mcp-access-stack" && input.owner === "iFael" &&
     input.repository === "mcp-access-stack" && (stage || activation) &&
-    (lane === "native" || lane === "launch") &&
+    (lane === "native" || lane === "launch" || (privateLane === "recovery-preserve" && lane === privateLane)) &&
     (rotation === undefined || (rotation === true && lane === "native")) &&
     (acquire === undefined || (acquire === true && stage && rotation === true && lane === "native")) &&
     typeof deployment === "string" && uuid.test(deployment) &&

@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { preparePreservation } from "./github-http-client.js";
+import { activationWorkflow, assertPreservation, preservationIdentity, stageWorkflow, workflowDigest, workflowInputs,
+  type PreservationContext } from "./github-preservation.js";
 import {
   AppError, isOracleOnlyReleaseTag, validVm2WorkflowRollout, type MutationReceiptIdentity, type MutationReceiptStore, type OperationContext,
 } from "@vs-code-gpt/shared";
@@ -9,8 +11,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const F09_WORKFLOW = "edge-f09-guarded-rollout.yml" as const;
 const TAG_BOOTSTRAP = "release-tag-bootstrap.yml" as const;
 const PUBLIC_RELEASE = "release.yml" as const;
-const EDGE_STAGE = "edge-cas-candidate-stage.yml" as const;
-const EDGE_ACTIVATE = "edge-catalog-activate.yml" as const;
+const EDGE_STAGE = stageWorkflow;
+const EDGE_ACTIVATE = activationWorkflow;
 const EDGE_RECOVER = "edge-catalog-recover-prepare.yml" as const;
 const COMPANION = "companion-only-distribution.yml" as const;
 const ORACLE_ONLY = "oracle-linux-only-distribution.yml" as const;
@@ -43,7 +45,7 @@ export interface GitHubReleaseWorkflowInput {
   bootstrapOperationId?: string | undefined;
   stageRunId?: number | undefined;
   ciRunId?: number | undefined;
-  vm2RolloutLane?: "native" | "launch" | undefined;
+  vm2RolloutLane?: "native" | "launch" | "recovery-preserve" | undefined;
   vm2NativeRotation?: true | undefined;
   vm2AcquireOnly?: true | undefined;
   expectedActiveDeploymentId?: string | undefined;
@@ -57,6 +59,7 @@ export type GitHubReleaseWorkflowObservation =
 
 export interface GitHubReleaseWorkflowOptions {
   client: GitHubWorkflowApiClient;
+  preservation?: PreservationContext;
   receipts: MutationReceiptStore;
   authorize: (input: GitHubReleaseWorkflowInput, context: OperationContext) => Promise<boolean>;
 }
@@ -70,6 +73,8 @@ export class GitHubReleaseWorkflowOperation {
   constructor(private readonly options: GitHubReleaseWorkflowOptions) {}
 
   async dispatch(input: GitHubReleaseWorkflowInput, context: OperationContext): Promise<GitHubReleaseWorkflowObservation> {
+    input = Object.freeze({ ...input });
+    context = { ...context };
     const identity = this.identity(input, context);
     if (input.workflow === PUBLIC_RELEASE && !UUID.test(input.bootstrapOperationId ?? "")) {
       throw new AppError("INVALID_ARGUMENT", "Public release dispatch requires the original bootstrap operation identity.");
@@ -94,11 +99,18 @@ export class GitHubReleaseWorkflowOperation {
     // bootstrap/CI evidence must never consume the one-shot dispatch receipt.
     if (input.workflow === PUBLIC_RELEASE && !await this.preflightPublicRelease(input,context)) return unknown;
     if (input.workflow === ORACLE_ONLY && !await this.preflightOracleOnly(input,context)) return unknown;
+    const client = await this.clientFor(input, context, "dispatch");
+    const route = this.options.preservation;
+    if (route) {
+      if (!route.live() || !route.beforeReserve || !route.verifyHealth) throw new AppError("CAPABILITY_UNSUPPORTED", "No pending admission.");
+      await route.beforeReserve();
+      if (!route.live()) throw new AppError("CAPABILITY_UNSUPPORTED", "Protected admission expired.");
+    }
     const reservation = await this.options.receipts.reserve(identity);
     if (reservation.disposition === "replay_completed") return {status:"submitted",operationId:input.operationId};
     if (reservation.disposition !== "execute") return unknown;
     try {
-      const ref = await this.options.client.getMainRef(input.owner,input.repository,context);
+      const ref = await client.getMainRef(input.owner,input.repository,context);
       if (ref.ref !== "refs/heads/main" || ref.object.type !== "commit" ||
           ref.object.sha !== input.expectedMainSha) throw new Error("RELEASE_MAIN_SHA_MISMATCH");
       if (input.workflow === PUBLIC_RELEASE && !await this.preflightPublicRelease(input,context)) {
@@ -107,20 +119,14 @@ export class GitHubReleaseWorkflowOperation {
       if (input.workflow === ORACLE_ONLY && !await this.preflightOracleOnly(input,context)) {
         throw new Error("ORACLE_ONLY_PRECONDITION_CHANGED");
       }
-      const prior = await this.matchingRuns(input,context);
+      const prior = await this.matchingRuns(input,context,client);
       if (prior !== null) throw new Error("RELEASE_WORKFLOW_ALREADY_EXISTS");
+      if (this.options.preservation && !await this.options.authorize(input, context)) {
+        throw new AppError("CAPABILITY_UNSUPPORTED", "Workflow authorization changed.");
+      }
       await this.options.receipts.markExecuting(identity);
-      await this.options.client.dispatchWorkflow(input.owner,input.repository,input.workflow,
-        input.expectedMainSha,{operation_id:input.operationId,
-          ...(input.tag===undefined?{}:{tag:input.tag}),
-          ...(input.stageRunId===undefined?{}:{stage_run_id:String(input.stageRunId)}),
-          ...(input.ciRunId===undefined?{}:{ci_run_id:String(input.ciRunId)}),
-          ...(input.vm2RolloutLane===undefined?{}:{vm2_rollout_lane:input.vm2RolloutLane}),
-          ...(input.vm2NativeRotation===undefined?{}:{vm2_native_rotation:"true"}),
-          ...(input.vm2AcquireOnly===undefined?{}:{vm2_acquire_only:"true"}),
-          ...(input.expectedActiveDeploymentId===undefined?{}:{expected_active_deployment_id:input.expectedActiveDeploymentId}),
-          ...(input.expectedActiveVersionId===undefined?{}:{expected_active_version_id:input.expectedActiveVersionId}),
-          ...(input.expectedContractRevision===undefined?{}:{expected_contract_revision:input.expectedContractRevision})},context);
+      await client.dispatchWorkflow(input.owner,input.repository,input.workflow,
+        input.expectedMainSha, workflowInputs(input), context);
       await this.options.receipts.markCompleted(identity,{status:"submitted",operationId:input.operationId});
       return {status:"submitted",operationId:input.operationId};
     } catch {
@@ -134,15 +140,20 @@ export class GitHubReleaseWorkflowOperation {
   }
 
   async reconcile(input: GitHubReleaseWorkflowInput, context: OperationContext): Promise<GitHubReleaseWorkflowObservation> {
+    input = Object.freeze({ ...input });
+    context = { ...context };
     const identity = this.identity(input,context);
     const receipt = await this.options.receipts.get(identity.idempotencyKey);
     // Oracle-only reconciliation must preserve all original inputs, including
     // CI/bootstrap identity; a run title alone cannot establish their receipt.
-    if ((input.workflow===ORACLE_ONLY || input.vm2RolloutLane!==undefined) && receipt===undefined)
+    if (((input.workflow === ORACLE_ONLY || input.vm2RolloutLane !== undefined) && receipt === undefined) ||
+        (this.options.preservation && receipt?.state === "reserved")) {
       return {status:"outcome_unknown",operationId:input.operationId};
+    }
     if (receipt !== undefined) await this.options.receipts.reserve(identity);
     try {
-      const observed = await this.matchingRuns(input,context);
+      const client = await this.clientFor(input, context, "reconcile");
+      const observed = await this.matchingRuns(input,context,client);
       if (observed !== null) {
         if (receipt?.state === "executing") {
           await this.options.receipts.markReconciliationRequired(identity);
@@ -246,8 +257,16 @@ export class GitHubReleaseWorkflowOperation {
     } catch { return false; }
   }
 
-  private async matchingRuns(input: GitHubReleaseWorkflowInput,context: OperationContext):Promise<GitHubWorkflowRunRecord|null> {
-    const response=await this.options.client.getWorkflowRuns(input.owner,input.repository,input.workflow,input.expectedMainSha,context);
+  private async clientFor(input: GitHubReleaseWorkflowInput, context: OperationContext,
+    mode: "dispatch" | "reconcile"): Promise<GitHubWorkflowApiClient> {
+    const route = this.options.preservation;
+    if (!route) return this.options.client;
+    return preparePreservation(route, input, mode, context, this.options.receipts);
+  }
+
+  private async matchingRuns(input: GitHubReleaseWorkflowInput, context: OperationContext,
+    client = this.options.client): Promise<GitHubWorkflowRunRecord|null> {
+    const response=await client.getWorkflowRuns(input.owner,input.repository,input.workflow,input.expectedMainSha,context);
     if (!Number.isSafeInteger(response.total_count) || response.total_count<0 ||
         response.total_count>=100 || !Array.isArray(response.workflow_runs) ||
         response.workflow_runs.length>100 || response.workflow_runs.length!==response.total_count) {
@@ -271,9 +290,11 @@ export class GitHubReleaseWorkflowOperation {
   }
 
   private identity(input:GitHubReleaseWorkflowInput,context:OperationContext):MutationReceiptIdentity {
+    const route = this.options.preservation;
+    if (route) assertPreservation(input, route);
     if(!input.workspaceId || !/^[a-zA-Z0-9-]{1,100}$/.test(input.owner) ||
       !/^[a-zA-Z0-9_.-]{1,100}$/.test(input.repository) ||
-      !WORKFLOWS.includes(input.workflow) || !validVm2WorkflowRollout(input) ||
+      !WORKFLOWS.includes(input.workflow) || !validVm2WorkflowRollout(input, route ? "recovery-preserve" : undefined) ||
       (input.workflow===GITHUB_CREDENTIAL_QUALIFICATION &&
         (input.workspaceId!=="mcp-access-stack" || input.owner!=="iFael" || input.repository!=="mcp-access-stack")) ||
       (input.workflow===PUBLIC_RELEASE || input.workflow===TAG_BOOTSTRAP || input.workflow===ORACLE_ONLY
@@ -296,21 +317,9 @@ export class GitHubReleaseWorkflowOperation {
       !UUID.test(input.operationId) || !context.ownerScope) {
       throw new AppError("INVALID_ARGUMENT","Invalid pinned release workflow operation identity.");
     }
+    if (route) return preservationIdentity(input, context.ownerScope, route);
     const targetResource=`github:${input.owner}/${input.repository}:workflow/${input.workflow}:operation/${input.operationId}`;
-    const canonicalArgumentsDigest=createHash("sha256").update(JSON.stringify({
-      workspaceId:input.workspaceId,owner:input.owner,repository:input.repository,
-      workflow:input.workflow,tag:input.tag??null,expectedMainSha:input.expectedMainSha,
-      operationId:input.operationId,bootstrapOperationId:input.bootstrapOperationId??null,
-      ...(input.stageRunId===undefined?{}:{stageRunId:input.stageRunId}),
-      ...(input.ciRunId===undefined?{}:{ciRunId:input.ciRunId}),
-      ...(input.vm2RolloutLane===undefined?{}:{vm2RolloutLane:input.vm2RolloutLane}),
-      ...(input.vm2NativeRotation===undefined?{}:{vm2NativeRotation:input.vm2NativeRotation}),
-      ...(input.vm2AcquireOnly===undefined?{}:{vm2AcquireOnly:input.vm2AcquireOnly}),
-      ...(input.expectedActiveDeploymentId===undefined?{}:{expectedActiveDeploymentId:input.expectedActiveDeploymentId}),
-      ...(input.expectedActiveVersionId===undefined?{}:{expectedActiveVersionId:input.expectedActiveVersionId}),
-      ...(input.expectedContractRevision===undefined?{}:{expectedContractRevision:input.expectedContractRevision}),
-      ownerScopeDigest:createHash("sha256").update(context.ownerScope).digest("hex"),
-    })).digest("hex");
+    const canonicalArgumentsDigest = workflowDigest(input, context.ownerScope);
     return {workspaceId:input.workspaceId,operation:"github_workflow_operation",
       targetResource,canonicalArgumentsDigest,
       // Reuse the original f09 identity; tag bootstrap is operation scoped.

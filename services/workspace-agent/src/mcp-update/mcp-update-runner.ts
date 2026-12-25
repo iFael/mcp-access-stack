@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { AppError, isOracleOnlyReleaseTag } from "@vs-code-gpt/shared";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
+import { matchesSnapshot, type PreservationSnapshot } from "../source-control/github-preservation.js";
 import type { CompanionUpdateRequest, CompanionUpdateStatus } from "./companion-update-runner.js";
 import {
   prepareOnce,
@@ -71,6 +72,8 @@ export type McpUpdateStatus = "running" | "succeeded" | "failed" | "needs_confir
 
 export interface McpUpdateWorkflowRun {
   operationId: string;
+  /** Cleared durably before receipt reservation. Absence never permits a retry. */
+  pendingAdmission?: true;
   runId?: number;
 }
 
@@ -97,6 +100,7 @@ export interface McpUpdateRecord {
   data: ReleaseInstallData & {
     connectorInstanceBefore?: string;
     catalog?: EdgeRolloutTarget;
+    preservation?: PreservationSnapshot;
     /** Successful push CI pinned before an Oracle-only release is dispatched. */
     oracleCiRunId?: number;
     stage?: McpUpdateWorkflowRun;
@@ -126,6 +130,14 @@ export type McpUpdateWorkflow =
   | "companion-only-distribution.yml";
 
 export interface McpUpdateWorkflowCall {
+  beforeReserve?: () => Promise<void>;
+  verifyHealth?: () => Promise<void>;
+  vm2RolloutLane?: "recovery-preserve";
+  expectedActiveDeploymentId?: string;
+  expectedActiveVersionId?: string;
+  expectedContractRevision?: string;
+  stageOperationId?: string;
+  enrollmentDigest?: string;
   workflow: McpUpdateWorkflow;
   expectedMainSha: string;
   operationId: string;
@@ -143,6 +155,7 @@ export type McpUpdateWorkflowObservation =
 export type McpUpdateConfirmation = ReleaseConfirmation;
 
 export interface EdgeRolloutTarget {
+  requiresGuardedEdge?: true;
   origin: string;
   previousRevision: string;
   targetRevision: string;
@@ -151,6 +164,7 @@ export interface EdgeRolloutTarget {
 }
 
 export interface McpUpdatePort extends ReleaseInstallPort {
+  preservation?(mainSha: string): PreservationSnapshot | undefined;
   mainHead(): Promise<string>;
   checks(sha: string): Promise<"passed" | "pending" | "failed">;
   /** Exact immutable GitHub tag ref, or null when absent. Read failures must reject. */
@@ -206,6 +220,43 @@ const PLAN_ID = /^plan_[0-9a-f-]{36}$/u;
 const UPDATE_FILE = /^upd_[0-9a-f-]{36}\.json$/u;
 const CONNECTOR_RELEASE = /^(\d+)\.(\d+)\.(\d+)-beta\.(\d+)-connector\.(\d+)$/u;
 const WINDOWS_STEPS = ["companion_release", "windows_prepare", "windows_promote"] as const;
+
+function sameCodeOnlyHealth(health: Awaited<ReturnType<McpUpdatePort["health"]>>, catalog: EdgeRolloutTarget) {
+  return health.ready === true && health.activeContractRevision === catalog.targetRevision &&
+    health.expectedContractRevision === catalog.targetRevision && health.runtimeContractRevision === catalog.targetRevision &&
+    health.candidateContractRevision === null && health.toolCount === catalog.targetToolCount;
+}
+
+function invalidPreservation(): never {
+  throw new StopUpdate("EDGE_PRESERVATION_MISMATCH", "The approved Edge preservation intent changed.");
+}
+
+// A resumed update may predate the persisted guard or lose its host binding.
+// Reclassify from the exact commit before honoring even a skipped Edge step.
+async function edgePins(record: McpUpdateRecord, port: McpUpdatePort, stage: boolean) {
+  const catalog = record.data.catalog;
+  const original = await port.rolloutTarget(record.mainSha);
+  const stored = record.data.preservation;
+  const trusted = port.preservation?.(record.mainSha);
+  if (!original.requiresGuardedEdge && !catalog?.requiresGuardedEdge &&
+      trusted === undefined && stored === undefined) return {};
+  if (!trusted || !stored || !matchesSnapshot(stored, trusted) || !record.ownerScope ||
+      stored.expectedMainSha !== record.mainSha || catalog?.mode !== "code-only" ||
+      original.mode !== catalog.mode || original.origin !== catalog.origin ||
+      original.requiresGuardedEdge !== catalog.requiresGuardedEdge ||
+      original.targetToolCount !== catalog.targetToolCount || original.targetRevision !== catalog.targetRevision ||
+      original.previousRevision !== catalog.previousRevision || catalog.previousRevision !== catalog.targetRevision ||
+      stored.expectedContractRevision !== catalog.targetRevision ||
+      record.skipped.includes("edge_stage") || record.skipped.includes("edge_activate") ||
+      (!stage && (!record.data.stage?.operationId || !record.data.stage.runId))) invalidPreservation();
+  return {
+    vm2RolloutLane: stored.vm2RolloutLane, enrollmentDigest: stored.enrollmentDigest,
+    expectedActiveDeploymentId: stored.expectedActiveDeploymentId,
+    expectedActiveVersionId: stored.expectedActiveVersionId,
+    ...(stage ? { expectedContractRevision: stored.expectedContractRevision }
+      : { stageOperationId: record.data.stage!.operationId }),
+  };
+}
 
 function topology(release: string | null | undefined): "oracle" | "connector" {
   if (release && isOracleOnlyReleaseTag(`v${release}`)) return "oracle";
@@ -510,6 +561,15 @@ export class McpUpdateRunner {
           throw new StopUpdate("EDGE_CONTRACT_MISMATCH",
             `The Edge runs ${health.activeContractRevision}; MAIN's rollout expects ${catalog.previousRevision} before ${catalog.targetRevision}.`);
         }
+        const target = port.preservation?.(record.mainSha);
+        if (catalog.requiresGuardedEdge || target !== undefined || record.data.preservation !== undefined) {
+          if (!target || !record.ownerScope || !matchesSnapshot(target, target) ||
+              (record.data.preservation && !matchesSnapshot(record.data.preservation, target)) ||
+              target.expectedMainSha !== record.mainSha || catalog.mode !== "code-only" ||
+              target.expectedContractRevision !== catalog.targetRevision || !sameCodeOnlyHealth(health, catalog)) {
+            invalidPreservation();
+          }
+        }
         // Do not derive a release tag exclusively from the active installation:
         // an unsuccessful previous update may already own that immutable tag.
         const tag = selected === "oracle"
@@ -527,16 +587,19 @@ export class McpUpdateRunner {
             ...(typeof oracleCiRunId === "number" ? { oracleCiRunId } : {}),
             ...(health.connectorInstanceId === null ? {} : { connectorInstanceBefore: health.connectorInstanceId }),
             catalog,
+            ...(target === undefined ? {} : { preservation: target }),
             tag,
           },
         };
       }
       case "edge_stage": {
+        const pins = await edgePins(record, port, true);
         if (record.skipped.includes("edge_stage")) return record;
-        const stage = await this.workflow(record, "stage", { workflow: "edge-cas-candidate-stage.yml" });
+        const stage = await this.workflow(record, "stage", { workflow: "edge-cas-candidate-stage.yml", ...pins });
         return { ...record, data: { ...record.data, stage } };
       }
       case "edge_activate": {
+        const pins = await edgePins(record, port, false);
         if (record.skipped.includes("edge_activate")) return record;
         if (record.data.edgeActivationFailed) {
           if (record.data.catalog?.mode === "code-only") {
@@ -548,6 +611,7 @@ export class McpUpdateRunner {
         try {
           activate = await this.workflow(record, "activate", {
             workflow: "edge-catalog-activate.yml",
+            ...pins,
             stageRunId: record.data.stage!.runId!,
           });
         } catch (error) {
@@ -563,10 +627,7 @@ export class McpUpdateRunner {
         const catalog = record.data.catalog!;
         if (catalog.mode === "code-only") {
           await this.until(record, "EDGE_HEALTH_MISMATCH", "the preserved Edge contract", async () => {
-            const health = await port.health(catalog.origin);
-            return health.ready === true && health.activeContractRevision === catalog.targetRevision &&
-              health.expectedContractRevision === catalog.targetRevision && health.runtimeContractRevision === catalog.targetRevision &&
-              health.candidateContractRevision === null && health.toolCount === catalog.targetToolCount;
+            return sameCodeOnlyHealth(await port.health(catalog.origin), catalog);
           });
         } else {
           await this.until(record, "EDGE_CANDIDATE_MISSING", "the Edge candidate", async () =>
@@ -767,14 +828,29 @@ export class McpUpdateRunner {
       ...(record.ownerScope === undefined ? {} : { ownerScope: record.ownerScope }) });
     let reconcileFirst = run !== undefined;
     if (run === undefined) {
-      run = { operationId: this.newId() };
+      run = { operationId: this.newId(), ...(call.vm2RolloutLane ? { pendingAdmission: true as const } : {}) };
       await this.save({ ...record, data: { ...record.data, [key]: run } });
     }
     const operationId = run.operationId;
     // A crash or failed receipt acquisition can leave a saved operationId
     // without a remote dispatch. Reconcile first, then admit the SAME identity
     // via the native receipt guard. Existing receipts prohibit a second POST.
-    let admissionPending = run.runId === undefined;
+    // Only a positive pre-reservation marker allows a protected admission.
+    // Missing receipts or legacy records are never evidence of non-submission.
+    let admissionPending = run.runId === undefined && (!call.vm2RolloutLane || run.pendingAdmission === true);
+    const beforeReserve = async () => {
+      if (!admissionPending) invalidPreservation();
+      admissionPending = false;
+      await this.save({ ...record, data: { ...record.data, [key]: { operationId } } });
+    };
+    const verifyHealth = async () => {
+      const catalog = record.data.catalog!;
+      const live = port.preservation?.(record.mainSha);
+      if (!live || !record.data.preservation || !matchesSnapshot(record.data.preservation, live)) invalidPreservation();
+      if (!sameCodeOnlyHealth(await port.health(catalog.origin), catalog)) {
+        throw new StopUpdate("EDGE_HEALTH_MISMATCH", "Edge health changed before preservation dispatch.");
+      }
+    };
     let leaseFailures = 0;
     let runId: number | undefined = run.runId;
     await this.until(record, "WORKFLOW_TIMEOUT", call.workflow, async () => {
@@ -786,7 +862,9 @@ export class McpUpdateRunner {
         reconcileFirst = true;
         if (observed.status === "observed") admissionPending = false;
         if (admissionPending) {
-          const dispatched = await port.dispatch(full(operationId));
+          if (call.vm2RolloutLane) await verifyHealth();
+          const dispatched = await port.dispatch({ ...full(operationId),
+            ...(call.vm2RolloutLane ? { beforeReserve, verifyHealth } : {}) });
           admissionPending = false;
           observed = dispatched.status === "observed" ? dispatched : await port.reconcile(full(operationId));
         }

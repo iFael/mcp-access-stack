@@ -2,6 +2,8 @@ import { AppError } from "@vs-code-gpt/shared";
 import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import type { LocalAgent } from "../local-agent.js";
+import { activationWorkflow, assertPreservation, matchesSnapshot, snapshotOf, stageWorkflow, withinPreservationDeadline,
+  type PreservationContext, type PreservationRoute } from "../source-control/github-preservation.js";
 import type { McpUpdatePort, McpUpdateRecord, McpUpdateWorkflowCall } from "./mcp-update-runner.js";
 import type { CutoverReceipt, ReleaseInstallPort } from "./release-install.js";
 
@@ -9,6 +11,8 @@ const WORKSPACE_ID = "mcp-access-stack";
 const REPOSITORY = { owner: "iFael", repository: "mcp-access-stack" } as const;
 
 export interface LocalAgentMcpUpdateCallbacks {
+  /** Resolve the current trusted host binding on every call, including after policy reloads. */
+  preservation?: (mainSha: string) => PreservationRoute | undefined;
   progress?: McpUpdatePort["progress"];
   finished?: (record: McpUpdateRecord) => void;
   requestCompanionUpdate: McpUpdatePort["requestCompanionUpdate"];
@@ -21,14 +25,67 @@ export interface LocalAgentMcpUpdateCallbacks {
  */
 export function createLocalAgentMcpUpdatePort(agent: () => LocalAgent, callbacks: LocalAgentMcpUpdateCallbacks): McpUpdatePort {
   const workspaceId = WORKSPACE_ID;
-  const workflow = (mode: "dispatch" | "reconcile") => async ({ ownerScope, ...call }: McpUpdateWorkflowCall) => {
-    const result = await agent().githubWorkflowOperation({ workspaceId, ...REPOSITORY, mode, ...call },
-      ownerScope === undefined ? {} : { ownerScope });
+  const routeFor = (sha: string) => {
+    const route = callbacks.preservation?.(sha);
+    return route?.target.expectedMainSha === sha ? route : undefined;
+  };
+  const workflow = (mode: "dispatch" | "reconcile") => async (request: McpUpdateWorkflowCall) => {
+    const { ownerScope, vm2RolloutLane, stageOperationId, enrollmentDigest, beforeReserve, verifyHealth, ...call } = request;
+    const current = agent();
+    const edge = call.workflow === stageWorkflow || call.workflow === activationWorkflow;
+    const route = edge ? routeFor(call.expectedMainSha) : undefined;
+    const args = { ...call, workspaceId, ...REPOSITORY, mode };
+    const context = ownerScope === undefined ? {} : { ownerScope };
+    let result;
+    if (route || vm2RolloutLane !== undefined || stageOperationId !== undefined || enrollmentDigest !== undefined || beforeReserve || verifyHealth ||
+        call.expectedActiveVersionId !== undefined || call.expectedActiveDeploymentId !== undefined ||
+        call.expectedContractRevision !== undefined) {
+      if (!route?.authority || vm2RolloutLane !== "recovery-preserve" || !ownerScope) {
+        throw new AppError("CAPABILITY_UNSUPPORTED", "Edge preservation authority unavailable.");
+      }
+      const snapshot = snapshotOf(route);
+      if (snapshot.enrollmentDigest !== enrollmentDigest) {
+        throw new AppError("CAPABILITY_UNSUPPORTED", "Edge preservation enrollment changed.");
+      }
+      const { authority } = route;
+      let writing: Promise<void> | undefined;
+      try {
+        result = await withinPreservationDeadline(context, async (active, deadlineMs) => {
+          const bound: PreservationContext = {
+            authority, snapshot, deadlineMs,
+            ...(beforeReserve === undefined ? {} : { beforeReserve: () => writing = beforeReserve() }),
+            ...(verifyHealth === undefined ? {} : { verifyHealth }),
+            ...(stageOperationId === undefined ? {} : { stageOperationId }),
+            live: () => {
+              const latest = routeFor(call.expectedMainSha);
+              return !active.signal?.aborted && Date.now() < deadlineMs && agent() === current &&
+                latest?.authority === authority && matchesSnapshot(snapshotOf(latest), snapshot);
+            },
+          };
+          const guarded = { ...args, vm2RolloutLane } as const;
+          assertPreservation(guarded, bound);
+          return current.githubWorkflowOperation(guarded, active, bound);
+        });
+      } finally {
+        // A deadline cancels admission, never a durable write already begun.
+        // Let it settle before the runner can persist a terminal failure.
+        if (writing) await writing;
+      }
+    } else {
+      if (edge && (await current.readEdgeCatalogRollout(call.expectedMainSha)).requiresGuardedEdge) {
+        throw new AppError("CAPABILITY_UNSUPPORTED", "Guarded Edge update cannot use ordinary dispatch.");
+      }
+      result = await current.githubWorkflowOperation(args, context);
+    }
     return result.status === "observed"
       ? { status: "observed" as const, runId: result.runId, state: result.state, conclusion: result.conclusion }
       : { status: result.status };
   };
   return {
+    preservation(sha) {
+      const host = routeFor(sha);
+      return host?.authority ? snapshotOf(host) : undefined;
+    },
     mainHead: () => agent().releaseReadGitHubMainHead({ workspaceId, ...REPOSITORY }),
     tagCommit: async (tag) => {
       const refs = await agent().githubRead({ workspaceId, ...REPOSITORY, kind: "refs",
@@ -57,6 +114,7 @@ export function createLocalAgentMcpUpdatePort(agent: () => LocalAgent, callbacks
         activeContractRevision?: unknown;
         expectedContractRevision?: unknown;
         candidateContractRevision?: unknown;
+        service?: unknown;
         status?: unknown;
         controlPlaneReady?: unknown;
         executionPlaneReady?: unknown;
@@ -64,14 +122,16 @@ export function createLocalAgentMcpUpdatePort(agent: () => LocalAgent, callbacks
         contractCompatible?: unknown;
         runtime?: { toolCount?: unknown; connectorInstanceId?: unknown; catalogContractRevision?: unknown };
       };
-      if (response.status !== 200 || typeof body.activeContractRevision !== "string") {
+      if (response.status !== 200 || typeof body.activeContractRevision !== "string" ||
+          (body.candidateContractRevision != null && typeof body.candidateContractRevision !== "string")) {
         throw new AppError("INTERNAL_ERROR", `The Edge /health answered ${response.status}.`);
       }
       return {
         activeContractRevision: body.activeContractRevision,
         ...(typeof body.expectedContractRevision === "string" ? { expectedContractRevision: body.expectedContractRevision } : {}),
         ...(typeof body.runtime?.catalogContractRevision === "string" ? { runtimeContractRevision: body.runtime.catalogContractRevision } : {}),
-        ready: body.status === "ok" && body.controlPlaneReady === true && body.executionPlaneReady === true &&
+        ready: body.service === "mcp-edge-gateway" && body.status === "ok" && body.candidateContractRevision !== null &&
+          body.controlPlaneReady === true && body.executionPlaneReady === true &&
           body.connectorReady === true && body.contractCompatible === true,
         candidateContractRevision: typeof body.candidateContractRevision === "string" ? body.candidateContractRevision : null,
         toolCount: typeof body.runtime?.toolCount === "number" ? body.runtime.toolCount : null,

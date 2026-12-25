@@ -1461,7 +1461,7 @@ export function registerWorkspaceTools(
           : update.status === "running" ? `MCP update ${update.updateId} is running (${update.step}). Reconcile the same updateId until terminal. Notifications are best-effort; automatic chat resumption is not guaranteed.${next("read")}`
             : update.status === "succeeded" ? `MCP update ${update.updateId} succeeded (${update.tag ?? "no tag"}). ${update.skipped.includes("edge_stage") && update.skipped.includes("edge_activate")
               ? "Catalog unchanged; no refresh is required for this update."
-              : "Catalog changed. Refresh the ChatGPT MCP connection and verify the actual tools and schemas; server readiness alone does not prove client refresh."}`
+              : "Refresh the ChatGPT MCP connection only if the catalog revision changed. After a refresh, verify the actual tools and schemas."}`
               : update.status === "needs_confirmation" ? `MCP update ${update.updateId} waits for confirmation at ${update.step}; show the reasons to the user and, once they approve,${next("confirm", { confirmationId: update.confirmation?.confirmationId ?? "" }).slice(0, -1)}.`
                 : `MCP update ${update.updateId} stopped at ${update.step}: ${update.error?.code}: ${update.error?.message}. Find and fix the cause yourself, then resume.${next("resume")}`;
         return { content: [{ type: "text", text }], structuredContent };
