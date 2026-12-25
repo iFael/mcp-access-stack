@@ -91,7 +91,7 @@ describe("Update Control operational workflows", () => {
     expect(definition.on.workflow_dispatch.inputs.operation).toMatchObject({
       default: "deploy",
       type: "choice",
-      options: ["deploy", "oracle-workflow-read-enrollment", "stage-code-only-once"],
+      options: ["deploy", "oracle-workflow-read-enrollment", "stage-code-only-once", "diagnose-versions"],
     });
     expect(deploy.if).toContain("inputs.operation == 'deploy'");
     expect(serialized).not.toMatch(/confirm_deploy|DEPLOY_UPDATE_CONTROL/u);
@@ -127,6 +127,23 @@ describe("Update Control operational workflows", () => {
     expect(JSON.stringify(stage).match(/secrets\.\w+/gu)).toEqual(["secrets.UPDATE_CONTROL_CF_API_TOKEN"]);
     expect(JSON.stringify(stage)).not.toMatch(/npm ci|wrangler |--pack-off|--oracle-workflow-enrollment/u);
     expect(stage.steps.at(-1).run).toBe("node tooling/update-control-code-only.mjs --bootstrap-stage");
+  });
+
+  it("runs the GET diagnostic alone with the protected owner and no artifact or install step", () => {
+    const definition = workflow("../../../../.github/workflows/update-control-deploy.yml");
+    const job = definition.jobs["diagnose-versions"];
+    expect(job.environment.name).toBe("update-control-production");
+    expect(job.permissions).toEqual({ contents: "read" });
+    for (const required of ["inputs.operation == 'diagnose-versions'", "github.ref_protected",
+      "github.ref == 'refs/heads/main'", "github.run_attempt == 1", "inputs.expected_main_sha == github.sha",
+      "github.actor == github.repository_owner", "github.triggering_actor == github.actor",
+      "github.event.sender.id == github.event.repository.owner.id"]) expect(job.if).toContain(required);
+    expect(job.steps).toHaveLength(3);
+    expect(job.steps[0].with["persist-credentials"]).toBe(false);
+    expect(job.steps[2].run).toBe("node tooling/update-control-code-only.mjs --diagnose-versions");
+    expect(JSON.stringify(job.steps.slice(0, 2))).not.toContain("secrets.");
+    expect(JSON.stringify(job).match(/secrets\.\w+/gu)).toEqual(["secrets.UPDATE_CONTROL_CF_API_TOKEN"]);
+    expect(JSON.stringify(job)).not.toMatch(/artifact|wrangler|npm ci|--bootstrap|--pack/u);
   });
 
   it("enrolls workflow credentials separately without redeploying code or replacing source secrets", () => {

@@ -40,6 +40,10 @@ Inside that boundary, require the full deployment and version IDs, the only acti
 
 Verify the immediate successor, exact code, all settings and the unchanged deployment. Reconcile ambiguous results under the original operation. Never retry a write, promote, delete or call a preview as recovery. A staged version becomes the latest upload. Keep the original active UUID for a separately authorized rollback. A code rollback does not undo data changes.
 
+### Read-only version inventory diagnosis
+
+The original private stage stopped before any version write. Do not retry it. For the separately approved read, use `diagnose-versions` on protected main with the full reviewed `expected_main_sha`. The default `deploy` publishes immediately. The diagnostic resolves the fixed administrative Worker and reads the original paginated endpoint by ID. It stops at the first failure or inventory completion. Output contains only bounded response metadata and numeric error codes. A successful read does not explain an earlier transient error or authorize a stage.
+
 ### One-time administrative bootstrap
 
 The owner accepted a bounded operational window for one private version of `mcp-v3-update-control`. During this window the owner must keep all other writers idle, including API clients, dashboard and queued or retried jobs. This exception does not grant atomic exclusion. A concurrent Cloudflare writer can change the base between the final observation and PATCH. The protected run records the original operation and version IDs. A lost response or any mismatch blocks promotion and requires read-only reconciliation under those IDs. Never repeat the dispatch, automatically inherit the new latest upload or delete a version to recover.

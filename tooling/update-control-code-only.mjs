@@ -82,15 +82,20 @@ function descriptors(bindings) {
   return names;
 }
 
+function checkMainCi(ci, sha) {
+  check(ci.workflow_id === 363022257 && ci.run_attempt === 1
+    && ci.event === "push" && ci.path === ".github/workflows/ci.yml"
+    && ci.repository?.full_name === "iFael/mcp-access-stack" && ci.head_repository?.id === ci.repository.id
+    && ci.head_repository.full_name === ci.repository.full_name && ci.repository.id === 1379020190 && ci.head_branch === "main" && ci.head_sha === sha
+    && ci.status === "completed" && ci.conclusion === "success", "MAIN_CI");
+}
+
 function inspect(intent, state, previous) {
   const { worker, deployment, version, inventory, asset, subdomain, ci, routes } = state;
   check(state.accountId === intent.accountId && worker.id === intent.workerId && worker.name === WORKER
     && state.environment === "production", "TARGET");
-  check(state.mainSha === intent.sha && ci.id === intent.ciRunId && ci.workflow_id === 363022257 && ci.run_attempt === 1
-    && ci.event === "push" && ci.path === ".github/workflows/ci.yml"
-    && ci.repository?.full_name === "iFael/mcp-access-stack" && ci.head_repository?.id === ci.repository.id
-    && ci.head_repository.full_name === ci.repository.full_name && ci.repository.id === 1379020190 && ci.head_branch === "main" && ci.head_sha === intent.sha
-    && ci.status === "completed" && ci.conclusion === "success", "MAIN_CI");
+  check(state.mainSha === intent.sha && ci.id === intent.ciRunId, "MAIN_CI");
+  checkMainCi(ci, intent.sha);
   check(deployment.id === intent.deploymentId && deployment.versions?.length === 1
     && deployment.versions[0].version_id === intent.versionId
     && deployment.versions[0].percentage === 100, "ACTIVE");
@@ -242,7 +247,7 @@ const APPROVAL = {
   start: Date.parse("2026-12-25T14:57:09Z"), end: Date.parse("2026-12-26T14:57:09Z"),
 };
 
-function operator(env, event) {
+function operator(env, event, choice = CHOICE) {
   const owner = event.repository?.owner;
   check(env.GITHUB_ACTIONS === "true" && env.GITHUB_EVENT_NAME === "workflow_dispatch"
     && env.GITHUB_REF === "refs/heads/main" && env.GITHUB_REF_PROTECTED === "true"
@@ -254,7 +259,7 @@ function operator(env, event) {
     && env.GITHUB_ACTOR_ID === String(owner.id) && env.GITHUB_REPOSITORY_OWNER_ID === String(owner.id)
     && env.GITHUB_WORKFLOW_REF === REPO + "/.github/workflows/" + WORKFLOW + "@refs/heads/main"
     && env.GITHUB_WORKFLOW_SHA === env.GITHUB_SHA && /^[a-f0-9]{40}$/.test(env.GITHUB_SHA)
-    && event.inputs?.operation === CHOICE && event.inputs.expected_main_sha === env.GITHUB_SHA
+    && event.inputs?.operation === choice && event.inputs.expected_main_sha === env.GITHUB_SHA
     && env.GITHUB_RUN_ATTEMPT === "1" && /^[1-9][0-9]*$/.test(env.GITHUB_RUN_ID)
     && Number.isSafeInteger(Number(env.GITHUB_RUN_ID)), "OPERATOR");
 }
@@ -468,6 +473,81 @@ export async function bootstrapOnce(env, event, build, report, { send, now, refe
   }
 }
 
+// Independent GET-only observation of the failed inventory. No stage or retry.
+const DIAGNOSTIC = "diagnose-versions";
+const DIAGNOSTIC_WINDOW = {
+  ...APPROVAL, start: Date.parse("2026-12-25T16:18:38Z"),
+  source: "ccb0030bf671e96b06dd3ddab5259b34d736bbfb", sourceCi: 51807613522,
+};
+
+export async function diagnoseVersions(env, event, report, { send, now, reference }) {
+  operator(env, event, DIAGNOSTIC);
+  const account = env.CLOUDFLARE_ACCOUNT_ID;
+  check(matches(account, ID) && hash(account) === reference.accountHash
+    && matches(env.UPDATE_CONTROL_CF_API_TOKEN, /^\S+$/), "ENVIRONMENT");
+  const gate = await publicRun(env, send, reference, now());
+  checkMainCi(gate.ci, env.GITHUB_SHA);
+
+  async function read(path, page) {
+    const start = now();
+    check(start < gate.deadline, "WINDOW");
+    const details = { page, http: null, codes: [], bytes: 0, mime: "absent", format: "transport" };
+    const signal = AbortSignal.timeout(15000);
+    try {
+      const response = await send("https://api.cloudflare.com/client/v4/accounts/" + account +
+        "/workers/workers/" + path, {
+        method: "GET", redirect: "error", signal,
+        headers: { authorization: "Bearer " + env.UPDATE_CONTROL_CF_API_TOKEN },
+      });
+      details.http = response.status;
+      const mime = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+      if (mime) details.mime = ["application/json", "text/html", "text/plain"].includes(mime) ? mime : "other";
+      details.format = "no_body";
+      check(!response.redirected && response.body, "READ");
+      details.format = "stream";
+      const chunks = [];
+      for await (const chunk of response.body) {
+        details.bytes += chunk.length;
+        if (details.bytes > 16 * 1024 * 1024) {
+          details.format = "size_limit";
+          throw new Denial();
+        }
+        chunks.push(chunk);
+      }
+      details.format = "invalid_json";
+      const doc = JSON.parse(Buffer.concat(chunks));
+      details.format = "non_object";
+      check(record(doc), "READ");
+      details.format = "object";
+      details.success = doc.success === true;
+      details.errors = !Object.hasOwn(doc, "errors") ? "missing"
+        : !Array.isArray(doc.errors) ? "invalid" : doc.errors.length ? "nonempty" : "empty";
+      if (Array.isArray(doc.errors)) details.codes = doc.errors.slice(0, 5)
+        .map(e => e?.code).filter(n => Number.isSafeInteger(n) && n >= 0 && n <= 99999999);
+      details.result = !Object.hasOwn(doc, "result") ? "missing" : Array.isArray(doc.result)
+        ? "array" : record(doc.result) ? "object" : doc.result === null ? "null" : "other";
+      if (Array.isArray(doc.result)) details.length = doc.result.length;
+      details.pagination = record(doc.result_info);
+      for (const key of ["page", "count", "total_count", "per_page", "total_pages"]) {
+        const n = doc.result_info?.[key];
+        if (Number.isSafeInteger(n) && n >= 0) details["info_" + key] = n;
+      }
+      check(response.ok && details.success && empty(doc.errors) && doc.result !== undefined, "READ");
+      return doc;
+    } catch {
+      if (signal.aborted) details.format = "timeout";
+      throw new Denial("UC_CANDIDATE_DIAGNOSTIC_READ");
+    } finally {
+      report({ ...details, durationMs: now() - start });
+    }
+  }
+
+  const { result: worker } = await read(WORKER, null);
+  check(worker?.name === WORKER && matches(worker.id, ID), "WORKER_ID");
+  let page = 0;
+  await allVersions(path => read(path, ++page), worker.id + "/versions");
+}
+
 function writeBuild(env, bootstrap) {
   check(env.GITHUB_REF === "refs/heads/main" && env.GITHUB_REPOSITORY === REPO
     && env.GITHUB_REPOSITORY_ID === "1379020190" && env.GITHUB_RUN_ATTEMPT === "1"
@@ -491,7 +571,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const mode = process.argv[2];
   try {
     check(process.argv.length === 3, "MODE");
-    if (mode === "--pack-off") {
+    if (mode === "--diagnose-versions") {
+      const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+      check(execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim() === env.GITHUB_SHA,
+        "CHECKOUT");
+      await diagnoseVersions(env, event, row => console.log(JSON.stringify(row)),
+        { send: fetch, now: Date.now, reference: DIAGNOSTIC_WINDOW });
+    } else if (mode === "--pack-off") {
       check(env.GITHUB_EVENT_NAME === "push", "PACK_SCOPE");
       writeBuild(env, false);
     } else {

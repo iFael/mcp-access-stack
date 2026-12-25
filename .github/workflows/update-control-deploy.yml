@@ -29,15 +29,16 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Select the operation. Only stage-code-only-once leaves traffic unchanged without writing secrets.
+        description: Select diagnose-versions for GET only. The default deploy publishes immediately.
         type: choice
         default: deploy
         options:
           - deploy
           - oracle-workflow-read-enrollment
           - stage-code-only-once
+          - diagnose-versions
       expected_main_sha:
-        description: Full main SHA required for enrollment and stage-code-only-once
+        description: Full main SHA required for enrollment, private stage and diagnosis
         type: string
         required: false
 
@@ -307,3 +308,32 @@ jobs:
           MCP_UPDATE_CONTROL_PUBLIC_URL: ${{ vars.MCP_UPDATE_CONTROL_PUBLIC_URL }}
           UPDATE_CONTROL_CF_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
         run: node tooling/update-control-code-only.mjs --bootstrap-stage
+
+  diagnose-versions:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.operation == 'diagnose-versions' &&
+      github.repository == 'iFael/mcp-access-stack' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && github.run_attempt == 1 && github.actor == github.repository_owner &&
+      github.triggering_actor == github.actor && github.event.sender.type == 'User' &&
+      github.event.sender.id == github.event.repository.owner.id &&
+      inputs.expected_main_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: update-control-production
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 26.10.0
+          package-manager-cache: false
+      - name: Read only the administrative Worker version inventory with bounded diagnostics
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          UPDATE_CONTROL_CF_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
+        run: node tooling/update-control-code-only.mjs --diagnose-versions

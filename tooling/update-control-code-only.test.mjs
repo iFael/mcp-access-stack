@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { bootstrapOnce, checkedBuild, stageCodeOnly } from "./update-control-code-only.mjs";
+import { bootstrapOnce, checkedBuild, diagnoseVersions, stageCodeOnly } from "./update-control-code-only.mjs";
 
 const uuid = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
 const hash = b => createHash("sha256").update(b).digest("hex");
@@ -321,6 +321,7 @@ function bootstrapFixture(build = local) {
     if (f.etag) response.headers.set("etag", f.etag);
     return response;
   };
+  f.send = send;
   f.go = () => bootstrapOnce(env, event, build, r => records.push(r), { send, now: () => f.clock, reference });
   return f;
 }
@@ -411,3 +412,76 @@ if (process.env.UC_OFF_WORKER_SHA !== undefined || process.env.GITHUB_ACTIONS ==
     console.log(JSON.stringify({ sha, jsSha256: hash(js), cssSha256: hash(css), mode: "offline" }));
   });
 }
+
+function diagnosticFixture(reply) {
+  const f = bootstrapFixture();
+  f.event.inputs.operation = "diagnose-versions";
+  const calls = [];
+  const send = async (url, init) => {
+    if (new URL(url).origin === "https://api.github.com") return f.send(url, init);
+    const prefix = "https://api.cloudflare.com/client/v4/accounts/" + f.env.CLOUDFLARE_ACCOUNT_ID +
+      "/workers/workers/";
+    assert.ok(url.startsWith(prefix));
+    const path = url.slice(prefix.length);
+    calls.push([init.method, init.redirect, path]);
+    if (path === worker) return Response.json({ success: true, errors: [], result: f.state.worker });
+    return reply(calls.length - 1);
+  };
+  f.calls = calls;
+  f.diagnose = () => diagnoseVersions(f.env, f.event, row => f.records.push(row),
+    { send, now: () => f.clock, reference: f.reference });
+  return f;
+}
+
+test("diagnosis reads the exact ID page once and emits only structural data", async () => {
+  const f = diagnosticFixture(page => Response.json({
+    success: true, errors: [], result: [{ id: uuid(page), number: page, bindings: ["sensitive"] }],
+    result_info: { page, count: 1, per_page: 1, total_count: 2, total_pages: 2 },
+  }));
+  await f.diagnose();
+  assert.deepEqual(f.calls, [["GET", "error", worker], ...[1, 2].map(page =>
+    ["GET", "error", f.state.worker.id + "/versions?page=" + page + "&per_page=100"])]);
+  assert.deepEqual(f.records.map(r => r.page), [null, 1, 2]);
+  assert.equal(f.records[2].info_total_count, 2);
+  assert.equal(f.records[1].length, 1);
+  assert.equal(f.records[1].http, 200);
+  assert.equal(f.records[1].result, "array");
+  assert.doesNotMatch(JSON.stringify(f.records), /sensitive|workers.dev|synthetic-publisher|bindings/);
+});
+
+for (const [name, response, format, status] of [
+  ["HTTP error", () => Response.json({ success: false, errors: [
+    { code: 10000, message: "sensitive" }, { code: "sensitive" }] }, { status: 403 }), "object", 403],
+  ["unexpected HTML", () => new Response("sensitive", { status: 502,
+    headers: { "content-type": "text/html; sensitive" } }), "invalid_json", 502],
+  ["empty body", () => new Response(null, { status: 204 }), "no_body", 204],
+  ["no errors array", () => Response.json({ success: true, result: [] }), "object", 200],
+  ["no pagination", () => Response.json({ success: true, result: [{}], errors: [] }), "object", 200],
+  ["transport", () => { throw Error("sensitive"); }, "transport", null],
+  ["size cap", () => new Response(new Uint8Array(16 * 1024 * 1024 + 1)), "size_limit", 200],
+]) test("GET diagnostic stops and redacts " + name, async () => {
+  const f = diagnosticFixture(response);
+  await assert.rejects(f.diagnose(), /UC_CANDIDATE_(DIAGNOSTIC_READ|INCOMPLETE_INVENTORY)/);
+  assert.equal(f.calls.length, 2);
+  assert.ok(f.calls.every(([method]) => method === "GET"));
+  assert.equal(f.records[1].format, format);
+  assert.equal(f.records[1].http, status);
+  assert.deepEqual(f.records[1].codes, status === 403 ? [10000] : []);
+  assert.doesNotMatch(JSON.stringify(f.records), /sensitive|synthetic-publisher|workers.dev|message/);
+});
+
+for (const [name, change] of Object.entries({
+  "other operation": f => f.event.inputs.operation = "stage-code-only-once",
+  "other actor": f => f.event.sender.id++,
+  "wrong account": f => f.env.CLOUDFLARE_ACCOUNT_ID = "e".repeat(32),
+  "re-run": f => f.env.GITHUB_RUN_ATTEMPT = "2",
+  "moved main": f => f.state.mainSha = "c".repeat(40),
+  "failed CI": f => f.state.ci.conclusion = "failure",
+  "second dispatch": f => f.queue.push({ status: "completed", updated_at: f.run.created_at }),
+})) test("GET diagnosis rejects " + name + " before Cloudflare", async () => {
+  const f = diagnosticFixture();
+  change(f);
+  await assert.rejects(f.diagnose(), /UC_CANDIDATE_/);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.records, []);
+});
