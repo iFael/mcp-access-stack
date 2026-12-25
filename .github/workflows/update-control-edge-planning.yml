@@ -7,6 +7,9 @@ on:
     paths: &planning_paths
       - .github/workflows/ci.yml
       - .github/workflows/update-control-edge-planning.yml
+      - .github/workflows/update-control-deploy.yml
+      - tooling/update-control-code-only.mjs
+      - tooling/update-control-code-only.test.mjs
       - package.json
       - package-lock.json
       - tsconfig*.json
@@ -73,3 +76,20 @@ jobs:
           test -s "$bundle_dir/worker.js"
           sha256sum "$bundle_dir/worker.js" "$worker_dir/.wrangler/ui-assets/assets/update-control.css"
           node --import tsx --test --test-reporter=spec --test-timeout=30000 tooling/update-control-edge-planning.test.mjs
+
+      - name: Verify the exact main bundle for code-only preparation
+        if: ${{ github.event_name == 'push' && github.repository == 'iFael/mcp-access-stack' }}
+        env:
+          UC_OFF_WORKER_SHA: ${{ github.sha }}
+        run: node --test tooling/update-control-code-only.test.mjs
+      - name: Package only the verified Worker module and CSS on main
+        if: ${{ github.event_name == 'push' && github.repository == 'iFael/mcp-access-stack' && github.run_attempt == 1 }}
+        run: node tooling/update-control-code-only.mjs --pack-off
+      - name: Retain the unprivileged code-only build for exact SHA reconciliation
+        if: ${{ github.event_name == 'push' && github.repository == 'iFael/mcp-access-stack' && github.run_attempt == 1 }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: update-control-code-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/uc-code-only
+          if-no-files-found: error
+          retention-days: 7

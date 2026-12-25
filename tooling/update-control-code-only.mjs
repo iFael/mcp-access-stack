@@ -209,14 +209,18 @@ export function checkedBuild(sha) {
   check(matches(sha, /^[a-f0-9]{40}$/)
     && execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim() === sha, "CHECKOUT");
   check(hash(readFileSync(ROOT + "wrangler.jsonc")) === CONFIG_SHA, "CONFIG");
-  const dry = ROOT + ".wrangler/candidate-off/";
+  // Main reuses the pinned planning job's isolated output. PR validation runs
+  // after the npm workspace check and therefore uses a separate absolute path.
+  const dry = ROOT + (process.env.GITHUB_EVENT_NAME === "push"
+    ? ".wrangler/dry-run/" : ".wrangler/candidate-off/");
   const ui = ROOT + ".wrangler/ui-assets/";
   exactFiles(dry, ["README.md", "worker.js.map", "worker.js"]);
   check(equal(readdirSync(ui), ["assets"]), "ASSET_TREE");
   exactFiles(ui + "assets", ["update-control.css"]);
   const js = readFileSync(dry + "worker.js");
   const css = readFileSync(ui + "assets/update-control.css");
-  check(js.length && css.length && !js.includes("https://mcp-v3-update-control.example.workers.dev/"),
+  check(js.length && css.length && !js.includes("https://mcp-v3-update-control.example.workers.dev/")
+    && !js.includes("https://uc-test.workers.dev/"),
     "BUNDLE");
   return { sha, js, css };
 }
