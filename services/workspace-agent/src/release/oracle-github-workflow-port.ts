@@ -2,6 +2,7 @@ import {
   githubWorkflowOperationInputSchema,
   githubWorkflowOperationResultSchema,
   type GitHubGetRepositoryInput,
+  type GitHubWorkflowExecutor,
   type GitHubWorkflowOperationInput,
   type OperationContext,
 } from "@vs-code-gpt/shared";
@@ -10,7 +11,10 @@ import type {LocalAgent} from "../local-agent.js";
 import {assertOracleReleaseGitHubConfig,
   type OracleReleaseGitHubReadConfig} from "./oracle-github-read-port.js";
 
-type WorkflowHost=Pick<LocalAgent,"githubWorkflowOperation"|"releaseVerifyGitHubLightweightTag"> &
+// The Oracle relay only forwards the public two-argument operation. Do not
+// inherit LocalAgent's private host-bound Edge overload across this boundary.
+type WorkflowHost=Pick<GitHubWorkflowExecutor,"githubWorkflowOperation"> &
+  Pick<LocalAgent,"releaseVerifyGitHubLightweightTag"> &
   Partial<Pick<LocalAgent,"releaseInspectGitHubPublicDistribution">>;
 type WorkflowInput=Omit<GitHubWorkflowOperationInput,"root">;
 export interface OracleReleaseGitHubWorkflowPolicy {
