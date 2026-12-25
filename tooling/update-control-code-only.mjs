@@ -276,9 +276,10 @@ async function responseBytes(response, code) {
   return Buffer.concat(chunks);
 }
 
-async function guardedFetch(send, url, init, code) {
+async function guardedFetch(send, url, init, code, observeETag) {
   try {
     const response = await send(url, { ...init, redirect: "error", signal: AbortSignal.timeout(15000) });
+    observeETag?.(response.headers.get("etag"));
     return await responseBytes(response, code);
   } catch { throw new Denial("UC_CANDIDATE_" + code); }
 }
@@ -331,10 +332,11 @@ function cfClient(accountId, token, send) {
       init.method = request.method;
       init.body = request.body;
     }
+    let etagSha256 = null;
     const doc = JSON.parse(await guardedFetch(send, "https://api.cloudflare.com/client/v4/accounts/" +
-      accountId + "/workers/" + path, init, code));
+      accountId + "/workers/" + path, init, code, etag => { if (etag) etagSha256 = hash(etag); }));
     check(doc.success === true && empty(doc.errors) && doc.result !== undefined, code);
-    return doc;
+    return { ...doc, etagSha256 };
   };
 }
 
@@ -378,8 +380,13 @@ async function snapshot(cf, accountId, origin, send, reference, report, afterWri
   const latest = inventory.versions.reduce((a,b) => a.number > b.number ? a : b);
   check(matches(latest.id, UUID) && (afterWrite || latest.id === active.version_id), "LATEST");
   check(inventory.versions.every(row => !Object.hasOwn(row.annotations ?? {}, "workers/alias")), "INVENTORY_ALIAS");
-  const { result: version } = await cf(path + "/" + latest.id + "?include=modules,sourcemaps", "VERSION");
+  const { result: version, etagSha256 } =
+    await cf(path + "/" + latest.id + "?include=modules,sourcemaps", "VERSION");
   check(version.id === latest.id && version.number === latest.number, "VERSION_ID");
+  if (afterWrite) {
+    report({ operationId: reference.operationId, status: "observed_after_attempt",
+      activeId: active.version_id, deploymentId: deployment.id, observedId: latest.id, etagSha256 });
+  }
   const exportsMatch = Object.values(DURABLE).every(name => {
     const entry = version.exports?.[name];
     return entry?.type === "durable-object" && entry.storage === "sqlite"
@@ -400,7 +407,7 @@ async function snapshot(cf, accountId, origin, send, reference, report, afterWri
   check(cssMatches, "ACTIVE_CSS");
   check(manifestAvailable, "MANIFEST_UNAVAILABLE");
   check(exportsMatch, "EXPORTS");
-  return { accountId, worker, updated_on, deployment, version, subdomain, routes, inventory,
+  return { accountId, worker, updated_on, deployment, version, etagSha256, subdomain, routes, inventory,
     environment: "production", asset: { versionId: active.version_id, path: cssPath, css, manifestSha256 } };
 }
 
@@ -431,7 +438,7 @@ export async function bootstrapOnce(env, event, build, report, { send, now, refe
       sha: intent.sha, ciRunId: intent.ciRunId, referenceSha: reference.source,
       referenceCi: reference.sourceCi, referenceArtifact: reference.artifact, archiveSha256: reference.archive,
       deploymentId: intent.deploymentId, rollbackVersionId: intent.versionId, jsSha256: reference.js,
-      cssSha256: reference.css, manifestSha256: intent.manifestSha256,
+      cssSha256: reference.css, manifestSha256: intent.manifestSha256, baseETagSha256: state.etagSha256,
     };
     report({ ...receipt, status: "preflight" });
 

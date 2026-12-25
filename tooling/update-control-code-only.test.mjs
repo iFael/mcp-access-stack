@@ -317,7 +317,9 @@ function bootstrapFixture(build = local) {
       { page: 1, count: state.inventory.versions.length, total_count: state.inventory.total });
     assert.equal(ep, versions + "/" + state.version.id);
     assert.equal(parsed.searchParams.get("include"), "modules,sourcemaps");
-    return cf(state.version);
+    const response = cf(state.version);
+    if (f.etag) response.headers.set("etag", f.etag);
+    return response;
   };
   f.go = () => bootstrapOnce(env, event, build, r => records.push(r), { send, now: () => f.clock, reference });
   return f;
@@ -331,7 +333,8 @@ async function bootstrapPositive(build) {
       "/workers/workers/" + f.state.worker.id + "/versions/latest",
     method: "PATCH", type: "application/merge-patch+json", body: { modules: [moduleFor(build.js)] },
   }]);
-  assert.deepEqual(f.records.map(x => x.status), ["preflight", "attempting_once", "reply", "staged_no_traffic"]);
+  assert.deepEqual(f.records.map(x => x.status),
+    ["preflight", "attempting_once", "reply", "observed_after_attempt", "staged_no_traffic"]);
   assert.equal(f.records.at(-1).candidatePercentage, 0);
   assert.equal(f.records.at(-1).rollbackVersionId, uuid(1));
   assert.doesNotMatch(JSON.stringify(f.records), /synthetic-publisher|owner@example|content_base64/);
@@ -367,6 +370,10 @@ for (const [name, mutate] of Object.entries({
   "DO migration": f => f.state.version.exports.UpdateControlAuthState.storage = "kv",
   "nonempty route": f => f.state.routes.push({}),
   "secret value": f => f.state.version.bindings[2].text = "do not print",
+  "different version ETag at recheck": f => {
+    let n = 0;
+    f.beforeRead = () => { f.etag = '"version-' + ++n + '"'; };
+  },
   "conflicting write at recheck": f => {
     let n = 0;
     f.beforeRead = () => { if (++n === 2) f.state.version.bindings[1].text = "changed"; };
@@ -392,6 +399,7 @@ for (const [name, mutate] of Object.entries({
   await assert.rejects(f.go(), /RECONCILE_ORIGINAL_NO_RETRY/);
   assert.equal(f.writes.length, 1);
   assert.ok(!f.records.some(x => x.status === "staged_no_traffic"));
+  if (f.lost) assert.equal(f.records.find(x => x.status === "observed_after_attempt").observedId, uuid(4));
 });
 
 // Exercise the real dry-run produced by the existing workflow, without uploading it.
