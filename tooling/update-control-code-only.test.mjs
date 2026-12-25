@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { checkedBuild, stageCodeOnly } from "./update-control-code-only.mjs";
+import { bootstrapOnce, checkedBuild, stageCodeOnly } from "./update-control-code-only.mjs";
 
 const uuid = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
 const hash = b => createHash("sha256").update(b).digest("hex");
@@ -235,11 +235,171 @@ test("local content must match the approved SHA and both digests", async () => {
   }
 });
 
+
+// HTTP contract test for the time-limited personal dispatch. No real endpoints.
+function bootstrapFixture(build = local) {
+  const { a, state } = fixture(build);
+  state.deployment.strategy = "percentage";
+  const origin = state.worker.subdomain.url;
+  const exports = { default: { type: "worker" } };
+  for (const name of ["UpdateControlAuthState", "UpdateControlOracleChannel"]) {
+    exports[name] = { type: "durable-object", storage: "sqlite" };
+  }
+  state.version.exports = exports;
+  const actor = { login: "iFael", id: 7, type: "User" };
+  const workflow = "update-control-deploy.yml";
+  const path = ".github/workflows/" + workflow;
+  const repo = { ...state.ci.repository, owner: actor };
+  const event = { repository: repo, sender: { ...actor },
+    inputs: { operation: "stage-code-only-once", expected_main_sha: a.sha } };
+  const env = {
+    GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main",
+    GITHUB_REF_PROTECTED: "true", GITHUB_REPOSITORY: repo.full_name, GITHUB_REPOSITORY_ID: String(repo.id),
+    GITHUB_REPOSITORY_OWNER_ID: "7", GITHUB_ACTOR: actor.login, GITHUB_ACTOR_ID: "7",
+    GITHUB_TRIGGERING_ACTOR: actor.login, GITHUB_WORKFLOW_REF: repo.full_name + "/" + path + "@refs/heads/main",
+    GITHUB_WORKFLOW_SHA: a.sha, GITHUB_SHA: a.sha, GITHUB_RUN_ATTEMPT: "1", GITHUB_RUN_ID: "17",
+    CLOUDFLARE_ACCOUNT_ID: a.accountId, MCP_UPDATE_CONTROL_PUBLIC_URL: origin,
+    UPDATE_CONTROL_CF_API_TOKEN: "synthetic-publisher",
+  };
+  const start = Date.parse("2026-12-25T15:00:00Z");
+  const reference = { operationId: a.operationId, accountHash: hash(a.accountId),
+    base: state.version.id.slice(0,9), source: "3".repeat(40), sourceCi: 19, artifact: 14,
+    archive: hash("zip"), js: a.jsSha256, css: a.cssSha256, start, end: start + 1800000 };
+  const run = { id: 17, path, event: "workflow_dispatch", repository: repo, head_repository: repo,
+    head_branch: "main", status: "in_progress", run_attempt: 1, head_sha: a.sha,
+    actor, triggering_actor: { ...actor }, created_at: new Date(start).toISOString() };
+  const writes = [], records = [];
+  const f = { env, event, run, state, reference, writes, records, clock: start + 20,
+    queue: [run], previous: [], beforeRead() {}, afterPatch() {}, lost: false };
+  const send = async (url, init) => {
+    assert.equal(init.redirect, "error");
+    const json = data => new Response(JSON.stringify(data));
+    const parsed = new URL(url);
+    if (parsed.origin !== "https://api.cloudflare.com") {
+      assert.equal(init.headers?.authorization, undefined);
+      assert.equal(init.method, undefined);
+      if (url === origin + "/assets/update-control.css") return new Response(state.asset.css);
+      assert.equal(parsed.origin, "https://api.github.com");
+      const root = "/repos/" + repo.full_name + "/";
+      assert.ok(parsed.pathname.startsWith(root));
+      const endpoint = parsed.pathname.slice(root.length);
+      if (endpoint === "branches/main") return json({ name: "main", protected: true, commit: { sha: state.mainSha } });
+      if (endpoint === "actions/runs/19") return json({ ...state.ci, id: 19, head_sha: reference.source });
+      const rows = endpoint === "actions/workflows/ci.yml/runs" ? [state.ci]
+        : endpoint === "actions/workflows/" + workflow + "/runs" ? f.queue : f.previous;
+      return json({ total_count: rows.length, workflow_runs: rows });
+    }
+    assert.equal(init.headers.authorization, "Bearer synthetic-publisher");
+    const prefix = "/client/v4/accounts/" + a.accountId + "/workers/";
+    assert.ok(parsed.pathname.startsWith(prefix));
+    const ep = parsed.pathname.slice(prefix.length);
+    const versions = "workers/" + a.workerId + "/versions";
+    const cf = (result, result_info) => json({ success: true, errors: [], result, result_info });
+    if (init.method !== undefined) {
+      writes.push({ url, method: init.method, type: init.headers["content-type"], body: JSON.parse(init.body) });
+      assert.equal(ep, versions + "/latest");
+      const id = uuid(4);
+      state.inventory.versions.unshift({ id, number: 8 });
+      state.inventory.total++;
+      Object.assign(state.version, { id, number: 8, modules: JSON.parse(init.body).modules });
+      f.afterPatch();
+      if (f.lost) throw Error("server message must stay private");
+      return cf({ id: f.wrongId ? uuid(9) : id });
+    }
+    if (ep === "workers/" + worker) {
+      f.beforeRead();
+      return cf(state.worker);
+    }
+    if (ep === "scripts/" + worker + "/deployments") return cf({ deployments: [state.deployment] });
+    if (ep === "scripts/" + worker + "/subdomain") return cf(state.subdomain);
+    if (ep === "scripts/" + worker + "/routes") return cf(state.routes);
+    if (ep === versions) return cf(state.inventory.versions,
+      { page: 1, count: state.inventory.versions.length, total_count: state.inventory.total });
+    assert.equal(ep, versions + "/" + state.version.id);
+    assert.equal(parsed.searchParams.get("include"), "modules,sourcemaps");
+    return cf(state.version);
+  };
+  f.go = () => bootstrapOnce(env, event, build, r => records.push(r), { send, now: () => f.clock, reference });
+  return f;
+}
+
+async function bootstrapPositive(build) {
+  const f = bootstrapFixture(build);
+  await f.go();
+  assert.deepEqual(f.writes, [{
+    url: "https://api.cloudflare.com/client/v4/accounts/" + f.env.CLOUDFLARE_ACCOUNT_ID +
+      "/workers/workers/" + f.state.worker.id + "/versions/latest",
+    method: "PATCH", type: "application/merge-patch+json", body: { modules: [moduleFor(build.js)] },
+  }]);
+  assert.deepEqual(f.records.map(x => x.status), ["preflight", "attempting_once", "reply", "staged_no_traffic"]);
+  assert.equal(f.records.at(-1).candidatePercentage, 0);
+  assert.equal(f.records.at(-1).rollbackVersionId, uuid(1));
+  assert.doesNotMatch(JSON.stringify(f.records), /synthetic-publisher|owner@example|content_base64/);
+  await assert.rejects(f.go(), /BASE_OR_DUPLICATE|LATEST/);
+  assert.equal(f.writes.length, 1);
+}
+test("operator bootstrap sends the module once and checks the immutable active deployment", () =>
+  bootstrapPositive(local));
+
+for (const [name, mutate] of Object.entries({
+  "legacy mode": f => f.event.inputs.operation = "deploy",
+  "unprotected ref": f => f.env.GITHUB_REF_PROTECTED = "false",
+  "owner impersonation": f => f.event.sender.id++,
+  "actor is bot": f => f.run.triggering_actor.type = "Bot",
+  "re-run": f => f.env.GITHUB_RUN_ATTEMPT = "2",
+  "wrong account": f => f.env.CLOUDFLARE_ACCOUNT_ID = "f".repeat(32),
+  "main moved": f => f.state.mainSha = "3".repeat(40),
+  "expected SHA": f => f.event.inputs.expected_main_sha = "a".repeat(40),
+  "changed package": f => f.reference.js = hash("drift"),
+  "expired approval": f => f.clock = f.reference.end,
+  "other group job": f => f.previous.push({ status: "pending" }),
+  "earlier dispatch": f => f.queue.push({ status: "completed", updated_at: f.run.created_at }),
+  "other active version": f => f.reference.base = "abcdef12-",
+  "preview enabled": f => f.state.subdomain.previews_enabled = true,
+  "alias": f => f.state.version.annotations["workers/alias"] = "test",
+  "CSS drift": f => f.state.asset.css = Uint8Array.of(0),
+  "no provider manifest": f => delete f.state.version.assets.asset_manifest_sha256,
+  "unexpected migrations": f => f.state.version.migrations = { new_tag: "v3" },
+  "malformed active ID": f => f.state.deployment.versions[0].version_id = "not-a-uuid",
+  "partial inventory": f => f.state.inventory.total = 11,
+  "changed workflow commit": f => f.env.GITHUB_WORKFLOW_SHA = "9".repeat(40),
+  "wrong original run actor": f => f.run.actor = { login: "iFael", type: "User", id: 42 },
+  "DO migration": f => f.state.version.exports.UpdateControlAuthState.storage = "kv",
+  "nonempty route": f => f.state.routes.push({}),
+  "secret value": f => f.state.version.bindings[2].text = "do not print",
+  "conflicting write at recheck": f => {
+    let n = 0;
+    f.beforeRead = () => { if (++n === 2) f.state.version.bindings[1].text = "changed"; };
+  },
+})) test("window stops before PATCH on " + name, async () => {
+  const f = bootstrapFixture();
+  mutate(f);
+  await assert.rejects(f.go(), /^Error: UC_CANDIDATE_[A-Z_]+$/);
+  assert.equal(f.writes.length, 0);
+});
+
+for (const [name, mutate] of Object.entries({
+  "lost response even when successor matches": f => f.lost = true,
+  "different returned ID": f => f.wrongId = true,
+  "another writer": f => f.state.version.number++,
+  "preview enabled": f => f.state.worker.subdomain.previews_enabled = true,
+  "deployment changed": f => f.state.deployment.id = uuid(9),
+  "binding change": f => f.state.version.bindings[1].text = "changed",
+  "queue conflict": f => f.queue.push({ status: "waiting" }),
+})) test("uncertain window never resubmits after " + name, async () => {
+  const f = bootstrapFixture();
+  f.afterPatch = () => mutate(f);
+  await assert.rejects(f.go(), /RECONCILE_ORIGINAL_NO_RETRY/);
+  assert.equal(f.writes.length, 1);
+  assert.ok(!f.records.some(x => x.status === "staged_no_traffic"));
+});
+
 // Exercise the real dry-run produced by the existing workflow, without uploading it.
 if (process.env.UC_OFF_WORKER_SHA !== undefined || process.env.GITHUB_ACTIONS === "true") {
   test("checked-out Worker bundle and UI assets pass the same OFF boundary", async () => {
     const { sha, js, css } = checkedBuild(process.env.UC_OFF_WORKER_SHA);
     await positive({ sha, js, css });
+    await bootstrapPositive({ sha, js, css });
     console.log(JSON.stringify({ sha, jsSha256: hash(js), cssSha256: hash(css), mode: "offline" }));
   });
 }

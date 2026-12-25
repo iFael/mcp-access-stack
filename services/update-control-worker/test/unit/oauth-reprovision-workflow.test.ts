@@ -91,7 +91,7 @@ describe("Update Control operational workflows", () => {
     expect(definition.on.workflow_dispatch.inputs.operation).toMatchObject({
       default: "deploy",
       type: "choice",
-      options: ["deploy", "oracle-workflow-read-enrollment"],
+      options: ["deploy", "oracle-workflow-read-enrollment", "stage-code-only-once"],
     });
     expect(deploy.if).toContain("inputs.operation == 'deploy'");
     expect(serialized).not.toMatch(/confirm_deploy|DEPLOY_UPDATE_CONTROL/u);
@@ -106,6 +106,27 @@ describe("Update Control operational workflows", () => {
     expect(serialized).not.toContain("MCP_OWNER_TOKEN");
     expect(serialized).not.toContain("UPDATE_CONTROL_OWNER_TOKEN_NEXT");
     expect(serialized).not.toContain("UPDATE_CONTROL_OAUTH_REPROVISION_HMAC_KEY");
+  });
+
+  it("isolates the one-time private candidate from the production deploy and enrollment", () => {
+    const definition = workflow("../../../../.github/workflows/update-control-deploy.yml");
+    const build = definition.jobs["bootstrap-build"];
+    const stage = definition.jobs["bootstrap-stage"];
+    expect(build.environment).toBeUndefined();
+    expect(JSON.stringify(build)).not.toContain("secrets.");
+    expect(stage.needs).toBe("bootstrap-build");
+    expect(stage.environment.name).toBe("update-control-production");
+    for (const job of [build, stage]) {
+      expect(job.permissions).toEqual({ contents: "read" });
+      expect(job.if).toContain("inputs.operation == 'stage-code-only-once'");
+      expect(job.if).toContain("github.run_attempt == 1");
+      expect(job.if).toContain("github.ref_protected");
+      expect(job.if).toContain("inputs.expected_main_sha == github.sha");
+      expect(job.if).toContain("github.actor == github.repository_owner");
+    }
+    expect(JSON.stringify(stage).match(/secrets\.\w+/gu)).toEqual(["secrets.UPDATE_CONTROL_CF_API_TOKEN"]);
+    expect(JSON.stringify(stage)).not.toMatch(/npm ci|wrangler |--pack-off|--oracle-workflow-enrollment/u);
+    expect(stage.steps.at(-1).run).toBe("node tooling/update-control-code-only.mjs --bootstrap-stage");
   });
 
   it("enrolls workflow credentials separately without redeploying code or replacing source secrets", () => {
