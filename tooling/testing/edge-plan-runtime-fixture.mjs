@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import {constants} from "node:fs";
 
 if (!process.send || process.env.UC_FIXTURE_PROCESS!=="test-only") throw Error("isolated test child required");
-const folder="/__edge_plan_fixture__";
+const folder=process.env.UC_TEST_WORKER==="1"
+  ? "/etc/mcp-access-stack/update-control/worker-reservation" : "/__edge_plan_fixture__";
 const files=new Map(JSON.parse(process.env.UC_FIXTURE_RECORDS));
 const reads=new Map();
 const handles=new Map();
@@ -24,7 +25,7 @@ function idOf(path) {
 const syntheticFs={
   constants,
   lstatSync(path) {
-    if(path==="/"||path===folder)return stat(true);
+    if(path==="/"||path===folder||folder.startsWith(path+"/"))return stat(true);
     return stat(false,files.get(idOf(path))??fail());
   },
   openSync(path,flags) {

@@ -1,6 +1,7 @@
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ReleaseOrchestratorError } from "./errors.js";
 import { ReleaseOrchestrator } from "./engine/release-orchestrator.js";
 import { createOraclePlanningHost } from "./oracle-edge-planning.js";
 import { createOracleReleaseReadApi } from "./read-api.js";
@@ -87,6 +88,14 @@ export function startOracleReleaseReadApiService(
     throw error;
   }
   try {
+    if(config.existingSchema===5 && !planning){
+      try { orchestrator.applyWorkerDecision(); }
+      catch(error){
+        // A conflicting or withdrawn decision cannot stop ordinary read service.
+        if(!(error instanceof ReleaseOrchestratorError))throw error;
+        process.stderr.write("update-control: worker reservation refused ("+error.code+")\n");
+      }
+    }
     orchestrator.recoverInterruptedOperations("system:oracle-startup");
     // Share this EXACT Oracle ledger instance; do not instantiate a second writer.
     const trustedControl = trustedExecution ? createTrustedOracleReleaseHost(orchestrator,
@@ -318,7 +327,9 @@ export function startFromEnvironment(
     bearerToken,
     host,
     port,
-    ...(schema==="5"?{existingSchema:5 as const}:{}),
+    // The installed read unit has no schema switch. Never create or migrate its database.
+    ...(schema==="5" || ledgerPath==="/var/lib/mcp-access-stack-update-control/orchestrator.sqlite"
+      ? {existingSchema:5 as const}:{}),
   },trustedExecution,control,enrollment?.readApproval,profile);
 }
 

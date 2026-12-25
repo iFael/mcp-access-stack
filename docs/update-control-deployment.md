@@ -89,6 +89,22 @@ The maintenance helper records the original channel state before making service 
 
 Successful preparation leaves both units stopped; activation of the new runtime is separate. Before starting the API, confirm schema compatibility and recovery of the verified snapshot. A prior binary that does not recognize a newly applied migration cannot be used as a binary-only rollback. Do not restore an earlier snapshot after new effects without reconciling them. Start the API before the WSS channel and verify the authenticated read path. No live receipt-authority migration is implied.
 
+### Private reservation for the administrative Worker
+
+Only the Oracle read process, in isolated existing-schema-5 mode, admits this reservation at startup. The installed ledger path requires v5 even without an environment override. Verify the original v5 DDL, migration checksums, settled attempts, sole writer, units, package provenance and restorable offline snapshot before maintenance. Do not start on a missing or empty database. The existing maintenance approval covers the runtime package only. It grants no publishing authority.
+
+An independent administrator must authenticate the repository owner separately and make the following two compact JSON records available through the protected approval reader under `/etc/mcp-access-stack/update-control/worker-reservation`. The directory chain must be root-owned and protected. Files must be single-link root-owned regular files, at most 4096 bytes, mode 0400, 0440, 0600 or 0640. Verify access under the actual service identity without changing permissions. Absent or inaccessible records leave admission off.
+
+- The active binding `68a4c956-49c6-42f7-97e2-3cdfa40956ed.json` contains only `kind=uc-worker-authority-v1`, the independently verified Update Control `ownerId`, `decisionId` and `decisionSha256`. The digest covers the exact compact UTF-8 serialization of the decision, preserving key order and excluding the optional final newline.
+- The decision in `<decisionId>.json` binds `ownerId`, fresh distinct UUIDs `decisionId` and `operationId`, the canonical `repositoryId`, resolved absolute `ledgerPath`, dedicated `account`, `worker=mcp-v3-update-control`, and UTC epoch milliseconds `issuedAt`, `expiresAt` valid for at most 30 minutes.
+- For `purpose=uc-worker-private-module-assets`, include `sourceSha`, `ciRunId`, `moduleSha256`, `manifestSha256`, `archiveSha256`, `configSha256`, `baseVersionId`, `deploymentId`, `workflowId=374299629`, `runId` and `attempt=1`. The administrator must check the protected run and package independently. Never include credentials or asset session material.
+
+The existing authenticated `get_run` with the exact operation UUID returns the receipt only under a matching live decision. Check the UUID, `uc-worker-reservation` version 1, `planned`, sequence 1, source SHA, zero steps and `targetRelease=uc-<decisionSha256>`. Verify the digest independently against the full approved decision. The digest alone, copied output and workflow logs cannot authorize effects. A lost ACK requires lookup of the original ID. Revocation or expiration prevents fresh receipt verification and leaves the fence in place. No workflow may rely on a cached receipt.
+
+Only after independent proof of no effect may the same owner close the reservation with a fresh decision and binding. Use the common fields above, the original operation ID, `purpose=uc-worker-confirm-no-effect`, `receiptSha256` equal to the original decision digest, `expectedLastSeq=1` and `evidenceSha256` for the reviewed proof. The terminal receipt is `failed` at sequence 2 with the original target digest. Unknown or applied outcomes remain fenced. There is no dispatch, claim, asset session or activation capability here.
+
+Require a closed, audited reservation and no pending attempts before reverting to the previous v5 reader. Preserve all events and keep the legacy writer disabled. An older binary cannot enforce this fence. Never roll back the ledger over new state.
+
 ## Oracle workflow bridge read enrollment
 
 `Update Control - Deployment` has a separate `oracle-workflow-read-enrollment` operation. This operation binds enrollment to the requested full `main` SHA and the existing `update-control-production` environment. It validates and installs just the dedicated workflow provider token and signing key. The existing Worker code, Oracle source-read credentials, and control settings are outside this operation. Wrangler secret changes can create Worker configuration versions.
