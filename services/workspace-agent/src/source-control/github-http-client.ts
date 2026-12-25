@@ -5,10 +5,13 @@ import {
   githubRepositoryFullNameSchema,
   isOracleOnlyReleaseTag,
   validVm2WorkflowRollout,
+  type MutationReceiptStore,
   type OperationContext,
 } from "@vs-code-gpt/shared";
 import { recoveryPurpose, type bindScopedInstallation, type GitHubCredential, type GitHubCredentialProvider } from "./github-credential-provider.js";
-
+import { assertPreservation, preservationDecision, preservationIdentity, requireReceipt, requireRunSource,
+  stageWorkflow, withinPreservationDeadline, workflowInputs, type PreservationContext } from "./github-preservation.js";
+import type { GitHubReleaseWorkflowInput } from "./github-release-workflow-operation.js";
 import { commitPurpose, commitRepo, commitRepoId, gitId, object, requireCommit, type CommitPlan, type TreeChange } from "./commit-branch-plan.js";
 
 const GITHUB_API_BASE_URL = "https://api.github.com";
@@ -1059,8 +1062,16 @@ export async function observeRecoveryPreserveAccess(
   binding: Awaited<ReturnType<typeof bindScopedInstallation>>, expectedMainSha: string,
   context: OperationContext, transport: typeof fetch = fetch,
 ) {
+  return withinPreservationDeadline(context, async (active, deadline) =>
+    (await qualifyPreservation(binding, expectedMainSha, active, transport, false, deadline)).evidence);
+}
+
+async function qualifyPreservation(
+  binding: Awaited<ReturnType<typeof bindScopedInstallation>>, expectedMainSha: string,
+  context: OperationContext, transport: typeof fetch, historical = false, deadlineMs = Infinity,
+) {
   try {
-    const limit = Math.min(Date.now() + 30_000,
+    const limit = Math.min(Date.now() + 30_000, deadlineMs,
       context.deadline ? Date.parse(context.deadline.deadlineAt) : Infinity);
     requireCommit(gitId.test(expectedMainSha) && binding.repositoryId === commitRepoId &&
       context.ownerScope === "user:" + binding.ownerId && limit > Date.now());
@@ -1083,17 +1094,103 @@ export async function observeRecoveryPreserveAccess(
       { method:"GET", path, mutation:false, expectedStatus:200, validationBranch:true }, active);
     verifyInstallationRepository(await read("/installation/repositories?per_page=2"), repositoryId);
     const root = "/repos/" + commitRepo;
+    const workflows = new Map<string, unknown>();
     for (const workflow of ["edge-cas-candidate-stage.yml", "edge-catalog-activate.yml"]) {
       const record = object(await read(root + "/actions/workflows/" + workflow));
       requireCommit(record.path === ".github/workflows/" + workflow && record.state === "active");
+      workflows.set(workflow, record.id);
     }
-    const ref = object(await read(root + "/git/ref/heads/main"));
-    const target = object(ref.object);
-    requireCommit(ref.ref === "refs/heads/main" && target.type === "commit" && target.sha === expectedMainSha);
+    if (!historical) {
+      const ref = object(await read(root + "/git/ref/heads/main"));
+      const target = object(ref.object);
+      requireCommit(ref.ref === "refs/heads/main" && target.type === "commit" && target.sha === expectedMainSha);
+    }
     await pinned.getCredential();
-    return { purpose, source:selected.source, repository:commitRepo, permissions, expiresAt } as const;
+    const evidence = { purpose, source: selected.source, repository: commitRepo, permissions, expiresAt } as const;
+    return { active, evidence, pinned, end, workflows };
   } catch {
     throw new AppError("CAPABILITY_UNSUPPORTED", "Protected recovery workflow access unverified.");
+  }
+}
+
+// A fixed, operation-scoped adapter over the same GitHub transport. A
+// reconciliation may only observe its own intent, even after MAIN advances.
+export async function preparePreservation(route: PreservationContext, target: GitHubReleaseWorkflowInput,
+  mode: "dispatch" | "reconcile", context: OperationContext, receipts: MutationReceiptStore): Promise<GitHubWorkflowApiClient> {
+  try {
+    const input = Object.freeze({ ...target });
+    assertPreservation(input, route);
+    const { workflow, operationId, expectedMainSha, stageRunId, owner, repository } = input;
+    const stage = workflow === stageWorkflow;
+    const observe = mode === "reconcile";
+    const transport = route.authority.transport ?? fetch;
+    requireCommit(!!context.ownerScope && (observe || mode === "dispatch"));
+    const identity = preservationIdentity(input, context.ownerScope, route);
+    const { active, pinned, end, workflows } = await qualifyPreservation(
+      route.authority.binding, expectedMainSha, context, transport, observe, route.deadlineMs);
+    const decision = preservationDecision(route, operationId, identity.canonicalArgumentsDigest, active, observe);
+    const approval = await decision();
+    const workflowId = workflows.get(workflow);
+    requireCommit(typeof workflowId === "number" && Number.isSafeInteger(workflowId) && workflowId > 0);
+    const client = new GitHubHttpClient({ credentialProvider: pinned,
+      fetchImpl: (url, init) => transport(url, { ...init, redirect: "error", cache: "no-store" }) });
+
+    const stageId = route.stageOperationId;
+    const stageReceipt = stageId === undefined ? undefined : preservationIdentity({
+      workspaceId: input.workspaceId, owner, repository, workflow: stageWorkflow, operationId: stageId,
+      expectedMainSha, vm2RolloutLane: recoveryPurpose, expectedContractRevision: route.snapshot.expectedContractRevision,
+      expectedActiveDeploymentId: input.expectedActiveDeploymentId, expectedActiveVersionId: input.expectedActiveVersionId,
+    }, context.ownerScope, { snapshot: route.snapshot });
+    const checkStage = async () => {
+      if (stage || observe) return;
+      requireCommit(stageId && stageReceipt && stageRunId);
+      await requireReceipt(receipts, stageReceipt, "completed", stageId);
+      const prior = requireRunSource(await client.getWorkflowRun(owner, repository, stageRunId, active),
+        stageWorkflow, workflows.get(stageWorkflow), expectedMainSha, approval.actorId, "mcp-edge-stage-" + stageId);
+      requireCommit(prior.id === stageRunId && prior.status === "completed" && prior.conclusion === "success");
+    };
+    await checkStage();
+    let started = false;
+    return {
+      getMainRef: () => client.getMainRef(owner, repository, active),
+      async getWorkflowRuns() {
+        const runs = await client.getWorkflowRuns(owner, repository, workflow, expectedMainSha, active);
+        const title = (stage ? "mcp-edge-stage-" : "mcp-edge-catalog-") + operationId;
+        for (const run of runs.workflow_runs) {
+          if (run.display_title === title) requireRunSource(run, workflow, workflowId, expectedMainSha, approval.actorId, title);
+        }
+        approval.assertCurrent();
+        return runs;
+      },
+      async dispatchWorkflow(sentOwner, sentRepo, sentWorkflow, sentSha, wire) {
+        requireCommit(!observe && !started);
+        started = true;
+        const expected = workflowInputs(input);
+        requireCommit(sentOwner === owner && sentRepo === repository && sentWorkflow === workflow &&
+          sentSha === expectedMainSha && wire.vm2_rollout_lane === recoveryPurpose &&
+          Object.keys(wire).length === Object.keys(expected).length &&
+          Object.entries(expected).every(([k, v]) => Object.hasOwn(wire, k) && wire[k] === v));
+        const inputs = { ...expected, expected_main_sha: expectedMainSha };
+        const finalDecision = await decision();
+        requireCommit(route.verifyHealth);
+        await route.verifyHealth();
+        await checkStage();
+        await requireReceipt(receipts, identity, "executing", operationId);
+        const ref = await client.getMainRef(owner, repository, active);
+        requireCommit(ref.ref === "refs/heads/main" && ref.object.type === "commit" && ref.object.sha === expectedMainSha);
+        // The transport is the last synchronous boundary after credential
+        // selection. A receipt cannot replace an unexpired live decision.
+        await performGitHubRequest(pinned, (url, init) => {
+          finalDecision.assertCurrent();
+          requireCommit(Date.now() < end);
+          return transport(url, init);
+        }, { method: "POST",
+          path: "/repos/" + commitRepo + "/actions/workflows/" + workflow + "/dispatches",
+          body: { ref: "main", inputs }, validationBranch: true, mutation: true, expectedStatus: 204 }, active);
+      },
+    };
+  } catch {
+    throw new AppError("CAPABILITY_UNSUPPORTED", "Protected workflow admission unavailable.");
   }
 }
 

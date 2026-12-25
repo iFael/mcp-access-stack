@@ -299,12 +299,13 @@ import { FileMutationReceiptStore } from "./source-control/file-mutation-receipt
 import { GhCliUserCredentialProvider } from "./source-control/gh-cli-user-credential-provider.js";
 import { GitHubHttpClient, parseGitHubRepositoryOrigin, type GitHubWorkflowApiClient } from "./source-control/github-http-client.js";
 import { GitHubReleaseWorkflowOperation } from "./source-control/github-release-workflow-operation.js";
+import { activationWorkflow, preservationSchema, stageWorkflow, type PreservationContext, type PreservationRequest } from "./source-control/github-preservation.js";
 import { GitHubCiRerun } from "./source-control/github-ci-rerun.js";
 import {inspectGitHubPublicReleaseAssets,
   type GitHubPublicDistributionInspection} from "./release/github-public-distribution-inspection.js";
 import { GitHubCommitChecksWatchManager, type GitHubCommitChecksWatchFinishedEvent } from "./source-control/github-checks-watch-manager.js";
 import { GitHubService } from "./source-control/github-service.js";
-import type { McpUpdateRecord } from "./mcp-update/mcp-update-runner.js";
+import type { EdgeRolloutTarget, McpUpdateRecord } from "./mcp-update/mcp-update-runner.js";
 import { mcpUpdateInputSchema, mcpUpdateResultSchema, type McpUpdateInput, type McpUpdateResult } from "@vs-code-gpt/shared";
 import { GitHubActionsArtifactIngestor } from "./source-control/github-actions-artifact-ingestor.js";
 import { GitRepositoryService } from "./source-control/git-repository-service.js";
@@ -764,7 +765,7 @@ export class LocalAgent {
   }
 
   /** tooling/release/edge-catalog-rollout.json of MAIN, read for mcp_update. */
-  async readEdgeCatalogRollout(sha: string): Promise<{ origin: string; previousRevision: string; targetRevision: string; targetToolCount: number; mode?: "catalog" | "code-only" }> {
+  async readEdgeCatalogRollout(sha: string): Promise<EdgeRolloutTarget> {
     const client = await this.getGitHubWorkflowApiClient() as Partial<Pick<GitHubHttpClient, "readRepositoryResource">>;
     if (!client.readRepositoryResource) throw new AppError("CAPABILITY_UNSUPPORTED", "Repository contents unavailable.");
     const file = await client.readRepositoryResource(MCP_UPDATE_OWNER, MCP_UPDATE_REPOSITORY,
@@ -783,7 +784,10 @@ export class LocalAgent {
           : rollout.previousRevision === rollout.targetRevision)) {
       throw new AppError("INTERNAL_ERROR", "edge-catalog-rollout.json has an invalid contract transition or mode.");
     }
+    // requiredTools is only a subset. Its omissions cannot establish
+    // that an existing code-only deployment has no protected bindings.
     return { origin: rollout.origin, previousRevision: rollout.previousRevision,
+      ...(rollout.mode === "code-only" ? { requiresGuardedEdge: true } : {}),
       targetRevision: rollout.targetRevision, targetToolCount: rollout.targetToolCount,
       ...(rollout.mode === "catalog" || rollout.mode === "code-only" ? { mode: rollout.mode } : {}) };
   }
@@ -2109,12 +2113,17 @@ export class LocalAgent {
       });
   }
 
+  async githubWorkflowOperation(input: PreservationRequest, context: OperationContext,
+    preservation: PreservationContext): Promise<GitHubWorkflowOperationResult>;
+  async githubWorkflowOperation(input: GitHubWorkflowOperationInput,
+    context?: OperationContext): Promise<GitHubWorkflowOperationResult>;
   async githubWorkflowOperation(
-    input: GitHubWorkflowOperationInput,
+    input: GitHubWorkflowOperationInput | PreservationRequest,
     context: OperationContext = {},
+    preservation?: PreservationContext,
   ): Promise<GitHubWorkflowOperationResult> {
-    return this.runSourceControlValidatedAudited(
-      "githubWorkflowOperation", githubWorkflowOperationInputSchema, input, context,
+    return this.runSourceControlValidatedAudited<typeof input, GitHubWorkflowOperationResult>(
+      "githubWorkflowOperation", preservation ? preservationSchema : githubWorkflowOperationInputSchema, input, context,
       async (workspace, parsed, activeContext, metadata) => {
         const repository = parsed.owner + "/" + parsed.repository;
         const capability = parsed.mode !== "dispatch"
@@ -2131,8 +2140,20 @@ export class LocalAgent {
         metadata.expectedSha = parsed.expectedMainSha;
         await this.assertGitHubRepositoryCapability(workspace, capability, repository,
           parsed.root ?? ".", parsed.mode === "dispatch", activeContext.signal);
+        if (!preservation && parsed.mode === "dispatch" && parsed.vm2RolloutLane === undefined &&
+            (parsed.workflow === stageWorkflow || parsed.workflow === activationWorkflow) &&
+            parsed.owner.toLowerCase() === MCP_UPDATE_OWNER.toLowerCase() &&
+            parsed.repository.toLowerCase() === MCP_UPDATE_REPOSITORY &&
+            (await this.readEdgeCatalogRollout(parsed.expectedMainSha)).requiresGuardedEdge) {
+          throw new AppError("CAPABILITY_UNSUPPORTED", "Guarded Edge update cannot use ordinary dispatch.");
+        }
+        const ordinary = preservation ? undefined : await this.getGitHubWorkflowApiClient();
         const coordinator = new GitHubReleaseWorkflowOperation({
-          client: await this.getGitHubWorkflowApiClient(),
+          ...(preservation ? { preservation } : {}),
+          get client() {
+            if (!ordinary) throw new AppError("CAPABILITY_UNSUPPORTED", "No fallback for protected workflows.");
+            return ordinary;
+          },
           receipts: this.mutationReceiptStoreFor(workspace),
           authorize: async () => {
             await this.assertGitHubRepositoryCapability(workspace,
@@ -3183,6 +3204,8 @@ const MCP_UPDATE_REPOSITORY = "mcp-access-stack";
 
 function publicMcpUpdate(record: McpUpdateRecord) {
   const { stage, activate, bootstrap, release, companion } = record.data;
+  const publicRun = ({ operationId, runId }: NonNullable<typeof stage>) =>
+    ({ operationId, ...(runId === undefined ? {} : { runId }) });
   return {
     updateId: record.updateId,
     mainSha: record.mainSha,
@@ -3196,8 +3219,8 @@ function publicMcpUpdate(record: McpUpdateRecord) {
     ...(record.data.activeBefore === undefined ? {} : { activeBefore: record.data.activeBefore }),
     ...(record.data.companionTag === undefined ? {} : { companionTag: record.data.companionTag }),
     workflows: {
-      ...(stage === undefined ? {} : { stage }),
-      ...(activate === undefined ? {} : { activate }),
+      ...(stage === undefined ? {} : { stage: publicRun(stage) }),
+      ...(activate === undefined ? {} : { activate: publicRun(activate) }),
       ...(bootstrap === undefined ? {} : { bootstrap }),
       ...(release === undefined ? {} : { release }),
       ...(companion === undefined ? {} : { companion }),

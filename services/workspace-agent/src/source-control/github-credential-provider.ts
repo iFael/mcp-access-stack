@@ -1,5 +1,5 @@
 import { AppError, type OperationContext } from "@vs-code-gpt/shared";
-import { commitPurpose, commitRepo, commitRepoId, commitWorkspace } from "./commit-branch-plan.js";
+import { commitPurpose, commitRepo, commitRepoId, commitWorkspace, sha256 } from "./commit-branch-plan.js";
 
 export interface GitHubCredential {
   readonly token: string;
@@ -60,8 +60,14 @@ export async function bindInstallationEnrollment(read: GitHubProtectedReader, en
 // selected repository IDs from a single issuance. A user scope, permission
 // request, API response header or successful GET cannot replace this evidence.
 export async function bindScopedInstallation(purpose: typeof commitPurpose | typeof recoveryPurpose,
-  id: string, enroll: GitHubProtectedReader, issue: GitHubProtectedReader) {
+  id: string, enroll: GitHubProtectedReader, issue: GitHubProtectedReader, issuanceId?: string) {
   if (purpose !== commitPurpose && purpose !== recoveryPurpose) throw unavailable();
+  if (issuanceId !== undefined && (purpose !== recoveryPurpose || typeof issuanceId !== "string" || !uuid.test(issuanceId))) {
+    throw unavailable();
+  }
+  // The host revision is opaque and survives reload. Detect reuse with
+  // different bytes in this process without persisting a token or its hash.
+  let selected: string | undefined;
   const binding = await bindInstallationEnrollment(enroll, id, purpose);
   const { ownerId, repositoryId, installationId, appId, revision } = binding;
   async function getCredential(context: OperationContext) {
@@ -84,6 +90,12 @@ export async function bindScopedInstallation(purpose: typeof commitPurpose | typ
         Object.keys(permissions).length !== Object.keys(expected).length ||
         !Object.entries(expected).every(([key, level]) => Object.hasOwn(permissions, key) && permissions[key] === level) ||
         ["contents","workflows","actions","administration"].some(key => Object.hasOwn(item, key))) throw unavailable();
+    if (issuanceId !== undefined) {
+      if (item.issuanceId !== issuanceId) throw unavailable();
+      const fingerprint = sha256(JSON.stringify([expiresAt, token]));
+      selected ??= fingerprint;
+      if (fingerprint !== selected) throw unavailable();
+    }
     await binding.assertCurrent();
     if (context.signal?.aborted || Date.now() >= expiresAt) throw unavailable();
     return { source:"github-app-installation" as const, token, issuance: {
@@ -92,6 +104,6 @@ export async function bindScopedInstallation(purpose: typeof commitPurpose | typ
         actions: branch ? "none" : "write" },
     } };
   }
-  return { ownerId, repositoryId, enrollmentId: id, enrollmentRevision: revision,
+  return { ownerId, repositoryId, appId, installationId, enrollmentId: id, enrollmentRevision: revision, issuanceId,
     installation: { getCredential }, assertCurrent: binding.assertCurrent };
 }

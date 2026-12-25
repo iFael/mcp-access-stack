@@ -701,16 +701,16 @@ describe("registerWorkspaceTools", () => {
     expect(executor.calls).toEqual(["mcpUpdate:start"]);
   });
 
-  it("reports the catalog refresh requirement only for a successful update that changed the catalog", async () => {
+  it("does not infer a catalog change from running Edge steps on a successful update", async () => {
     const executor = new MockWorkspaceExecutor();
     const server = new McpServer({name:"test",version:"0.0.0"},{capabilities:{tools:{}}});
     registerWorkspaceTools(server,executor,{includeTools:["mcp_fluxo","mcp_update"],securitySchemes:[{type:"noauth"}]});
     const tools = registeredTools(server);
     const extra = {signal:new AbortController().signal};
-    for (const changed of [true, false]) {
+    for (const ranEdge of [true, false]) {
       const result: import("@vs-code-gpt/shared").McpUpdateResult = {update:{
         updateId:"upd_00000000-0000-4000-8000-000000000001", mainSha:"a".repeat(40),
-        status:"succeeded",step:"windows_promote",skipped:changed ? [] : ["edge_stage","edge_activate"],
+        status:"succeeded",step:"windows_promote",skipped:ranEdge ? [] : ["edge_stage","edge_activate"],
         workflows:{},createdAt:"2026-10-29T03:00:00.000Z",updatedAt:"2026-10-29T03:01:00.000Z",
       }};
       const spy = jest.spyOn(executor,"mcpUpdate").mockResolvedValue(result);
@@ -720,8 +720,10 @@ describe("registerWorkspaceTools", () => {
           action:"read",workspaceId:"mcp-access-stack",updateId:result.update!.updateId,
         },extra);
         expect(reply.structuredContent).toEqual(result);
-        expect((reply.content as Array<{text:string}>)[0]!.text).toContain(changed
-          ? "Refresh the ChatGPT MCP connection"
+        const text = (reply.content as Array<{text:string}>)[0]!.text;
+        expect(text).not.toContain("Catalog changed.");
+        expect(text).toContain(ranEdge
+          ? "Refresh the ChatGPT MCP connection only if the catalog revision changed"
           : "Catalog unchanged; no refresh is required for this update");
       }
       spy.mockRestore();
