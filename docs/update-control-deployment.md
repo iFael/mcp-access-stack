@@ -30,6 +30,16 @@ Status: versioned deployment preparation only. This documentation does not provi
 - The public URL must be a valid HTTPS root origin on the canonical Worker subdomain under `workers.dev`; both administrative HMAC and TOTP encryption key must satisfy their 64-hex contracts. Missing or malformed inputs stop before deployment; secret values are never printed.
 - A published Worker with missing local-identity/admin-HMAC/channel configuration is not healthy. Stop and reconcile the same deploy before any bootstrap, OAuth reprovision, plugin connection, or Oracle connector activation.
 
+## Administrative Worker candidate (OFF)
+
+The validation job exercises the checked-out Worker module and CSS against a simulated publisher. On a matching main push, attempt one retains `worker.js`, `assets/update-control.css` and `build.json` for seven days. Match the source SHA, successful main CI, workflow run ID, artifact ID, archive digest and individual hashes before trusting the files. The package excludes Wrangler metadata, credentials, runtime variables and source maps. The retained files are build evidence only. A later successful retry cannot replace a missing first-attempt artifact.
+
+Production staging remains disabled. The existing `deploy` and enrollment operations still write settings or credentials. Never use either to stage a candidate. The OFF contract has no network client or dispatch input. Its test executor simulates a necessary condition that GitHub concurrency cannot enforce. A trusted executor must exclude all publishers to the dedicated account's `mcp-v3-update-control` Worker, including dashboard, API, builds and other jobs. It must bind and consume the approved Update Control operation exactly once, fence stale writers at the mutation and hold exclusivity through readback. Two matching reads, a queue, a flag or an operator-supplied lock ID cannot establish that property.
+
+Inside that boundary, require the full deployment and version IDs, the only active version at 100% equal to the latest upload, a complete inventory and unmodified runtime, secret descriptors and Durable Object namespaces. Prove the active CSS and provider manifest independently. Require Version URLs disabled, no alias and no new route. The [latest-version API](https://developers.cloudflare.com/api/workers/versions/latest/methods/edit/) inherits omitted fields. The only permitted body replaces the complete single-module array. Omit assets, bindings, aliases and deployment options. [Version URLs](https://developers.cloudflare.com/workers/versions-and-deployments/version-urls/) can reach production resources even without a deployment.
+
+Verify the immediate successor, exact code, all settings and the unchanged deployment. Reconcile ambiguous results under the original operation. Never retry a write, promote, delete or call a preview as recovery. A staged version becomes the latest upload. Keep the original active UUID for a separately authorized rollback. A code rollback does not undo data changes.
+
 ## Administrative HMAC boundary
 
 - `UPDATE_CONTROL_ADMIN_HMAC_KEY` is infrastructure authority only. It does not represent Rafael or any other human identity and cannot produce a local `userId`.
