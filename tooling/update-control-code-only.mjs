@@ -237,7 +237,13 @@ const REPO = "iFael/mcp-access-stack";
 const WORKFLOW = "update-control-deploy.yml";
 const CHOICE = "stage-code-only-once";
 const APPROVAL = {
-  operationId: "38b6acd1-fde0-414b-8085-f99ae3d05e39",
+  operationId: "5c438e89-e0ce-4c49-8de0-ca9822f0127d",
+  // New stage only. Keep the original queue cutoff and absolute expiry.
+  priorRuns: [
+    [51811604705, "ccb0030bf671e96b06dd3ddab5259b34d736bbfb"],
+    [51816599826, "355ead81ba2b23e44ca28adf96bf415a05155287"],
+    [51819647896, "3f49b2b300a102752408879bef20c82e2a6d8695"],
+  ],
   accountHash: "6bb69bfda670fd355ba985319c6a6f9bd483691f0a274169939177921be2b0bd",
   base: "66f27a00-", source: "8f47a8a57ac463e2f386c3c3f8b899b91f4ce5a2", sourceCi: 51797490392,
   artifact: 17853064210,
@@ -281,10 +287,10 @@ async function responseBytes(response, code) {
   return Buffer.concat(chunks);
 }
 
-async function guardedFetch(send, url, init, code, observeETag) {
+async function guardedFetch(send, url, init, code, observeResponse) {
   try {
     const response = await send(url, { ...init, redirect: "error", signal: AbortSignal.timeout(15000) });
-    observeETag?.(response.headers.get("etag"));
+    observeResponse?.(response.headers.get("etag"), response.status);
     return await responseBytes(response, code);
   } catch { throw new Denial("UC_CANDIDATE_" + code); }
 }
@@ -323,26 +329,42 @@ async function publicRun(env, send, reference, now, diagnosisId) {
   const start = Date.parse(run.created_at);
   check(start >= reference.start && start <= now && now < reference.end && now - start < 30 * 60000,
     "WINDOW");
-  // The GET-only follow-up must name the original terminal observation. It
-  // never resets the queue cutoff or grants an exception to the stage.
-  let prior;
-  if (diagnosisId !== undefined) {
-    prior = deploy.find(row => row.id === diagnosisId);
+  // Only the exact reconciled failures may precede this dispatch. A rerun,
+  // missing evidence or any other dispatch since the cutoff closes the gate.
+  const history = diagnosisId === undefined ? reference.priorRuns ?? [] : [[diagnosisId, reference.source]];
+  const reconciled = new Set();
+  for (const [id, head] of history) {
+    const prior = deploy.find(row => row.id === id);
     check(prior && prior !== run && prior.head_sha !== sha && prior.status === "completed" && prior.conclusion === "failure"
-      && prior.run_attempt === 1 && prior.head_sha === reference.source && prior.head_branch === "main"
+      && prior.run_attempt === 1 && prior.head_sha === head && prior.head_branch === "main"
       && prior.path === run.path && prior.workflow_id === 374299629 && prior.event === "workflow_dispatch"
       && prior.repository?.id === 1379020190 && prior.head_repository?.id === 1379020190
       && owner(prior.actor) && owner(prior.triggering_actor)
       && Date.parse(prior.created_at) >= reference.start
       && Date.parse(prior.created_at) <= Date.parse(prior.updated_at)
-      && Date.parse(prior.updated_at) < start, "PRIOR_DIAGNOSIS");
+      && Date.parse(prior.updated_at) < start, "PRIOR_RUN");
+    reconciled.add(prior);
   }
-  check([...deploy, ...admin, ...oauth].every(row => row === run || row === prior ||
+  check([...deploy, ...admin, ...oauth].every(row => row === run || reconciled.has(row) ||
     (row.status === "completed" && Date.parse(row.updated_at) < reference.start)), "QUEUE");
   return { ci: current[0], mainSha: sha, deadline: Math.min(reference.end, start + 30 * 60000) };
 }
 
-function cfClient(accountId, token, send) {
+// Only the modern GET list returned errors:null. Reject contradictory
+// envelopes, partial responses and metadata inconsistent with the request.
+function nullListPage(doc, page) {
+  const info = doc.result_info;
+  return doc.errors === null
+    && Object.keys(doc).every(key => ["success", "errors", "messages", "result", "result_info"].includes(key))
+    && (doc.messages === undefined || doc.messages === null || empty(doc.messages))
+    && Array.isArray(doc.result) && info?.page === page && info.per_page === 100
+    && Number.isSafeInteger(info.total_count) && info.total_count > 0
+    && (info.total_pages === undefined || info.total_pages === Math.ceil(info.total_count / 100))
+    && info.count === doc.result.length && info.count > 0
+    && info.count === Math.min(100, info.total_count - (page - 1) * 100);
+}
+
+function cfClient(accountId, token, send, report) {
   return async (path, code, request) => {
     const headers = { authorization: "Bearer " + token };
     const init = { headers };
@@ -351,10 +373,29 @@ function cfClient(accountId, token, send) {
       init.method = request.method;
       init.body = request.body;
     }
-    let etagSha256 = null;
-    const doc = JSON.parse(await guardedFetch(send, "https://api.cloudflare.com/client/v4/accounts/" +
-      accountId + "/workers/" + path, init, code, etag => { if (etag) etagSha256 = hash(etag); }));
-    check(doc.success === true && empty(doc.errors) && doc.result !== undefined, code);
+    let etagSha256 = null, http;
+    let doc;
+    try {
+      const bytes = await guardedFetch(send, "https://api.cloudflare.com/client/v4/accounts/" +
+        accountId + "/workers/" + path, init, code, (etag, status) => {
+          http = status;
+          if (etag) etagSha256 = hash(etag);
+        });
+      doc = JSON.parse(bytes);
+    } catch {
+      if (!request) report({ status: "read_denied", endpoint: code, http: http ?? null, errors: "unreadable" });
+      throw new Denial("UC_CANDIDATE_" + code);
+    }
+    const list = !request && code === "VERSIONS"
+      && /^workers\/[a-f0-9]{32}\/versions\?page=([1-9]\d*)&per_page=100$/.exec(path);
+    const accepted = record(doc) && doc.success === true && doc.result !== undefined
+      && (!list || http === 200)
+      && (empty(doc.errors) || (list && nullListPage(doc, Number(list[1]))));
+    if (!accepted && !request) {
+      report({ status: "read_denied", endpoint: code, http,
+        errors: record(doc) ? errorShape(doc) : "invalid_envelope" });
+    }
+    check(accepted, code);
     return { ...doc, etagSha256 };
   };
 }
@@ -442,7 +483,7 @@ export async function bootstrapOnce(env, event, build, report, { send, now, refe
     check(matches(account, ID) && hash(account) === reference.accountHash
       && matches(origin, /^https:\/\/mcp-v3-update-control\.[a-z0-9-]+\.workers\.dev$/)
       && matches(env.UPDATE_CONTROL_CF_API_TOKEN, /^\S+$/), "ENVIRONMENT");
-    const cf = cfClient(account, env.UPDATE_CONTROL_CF_API_TOKEN, send);
+    const cf = cfClient(account, env.UPDATE_CONTROL_CF_API_TOKEN, send, report);
     const read = (afterWrite = false) => snapshot(cf, account, origin, send, reference, report, afterWrite);
     const gate = await publicRun(env, send, reference, now());
     const state = await read();

@@ -294,14 +294,18 @@ function bootstrapFixture(build = local) {
     assert.ok(parsed.pathname.startsWith(prefix));
     const ep = parsed.pathname.slice(prefix.length);
     const versions = "workers/" + a.workerId + "/versions";
-    const cf = (result, result_info) => json({ success: true, errors: [], result, result_info });
+    const cf = (result, result_info) => {
+      const doc = { success: true, errors: [], result, result_info };
+      return f.response?.(doc, ep === versions, init.method, parsed.searchParams) ?? json(doc);
+    };
     if (init.method !== undefined) {
       writes.push({ url, method: init.method, type: init.headers["content-type"], body: JSON.parse(init.body) });
       assert.equal(ep, versions + "/latest");
       const id = uuid(4);
-      state.inventory.versions.unshift({ id, number: 8 });
+      const number = state.version.number + 1;
+      state.inventory.versions.unshift({ id, number });
       state.inventory.total++;
-      Object.assign(state.version, { id, number: 8, modules: JSON.parse(init.body).modules });
+      Object.assign(state.version, { id, number, modules: JSON.parse(init.body).modules });
       f.afterPatch();
       if (f.lost) throw Error("server message must stay private");
       return cf({ id: f.wrongId ? uuid(9) : id });
@@ -538,7 +542,7 @@ for (const [name, mutate] of Object.entries({
 })) test("no provider read on " + name, async () => {
   const f = followUpFixture();
   mutate(f);
-  await assert.rejects(f.diagnose(), /UC_CANDIDATE_(PRIOR_DIAGNOSIS|QUEUE)/);
+  await assert.rejects(f.diagnose(), /UC_CANDIDATE_(PRIOR_RUN|QUEUE)/);
   assert.deepEqual(f.calls, []);
 });
 
@@ -546,5 +550,129 @@ test("stage cannot inherit the GET-only queue exception", async () => {
   const f = followUpFixture();
   f.event.inputs.operation = "stage-code-only-once";
   await assert.rejects(f.go(), /UC_CANDIDATE_QUEUE/);
+  assert.equal(f.writes.length, 0);
+});
+
+// Use the observed page shape with synthetic identifiers and no provider content.
+function inventoryFixture(total = 81) {
+  const f = bootstrapFixture();
+  const rows = f.state.inventory.versions;
+  rows[0].number = f.state.version.number = total;
+  for (let n = total - 1; n > 0; n--) rows.push({ id: uuid(n + 10), number: n });
+  f.state.inventory.total = total;
+  f.response = (doc, list, method, query) => {
+    if (!list) return;
+    doc.errors = null;
+    const page = Number(query.get("page"));
+    doc.result = doc.result.slice((page - 1) * 100, page * 100);
+    Object.assign(doc.result_info, { page, per_page: 100, count: doc.result.length });
+    return f.page?.(doc) ?? Response.json(doc);
+  };
+  return f;
+}
+
+test("81 complete versions with literal null errors allow only the verified module update", async () => {
+  const f = inventoryFixture();
+  const counts = [];
+  f.page = doc => { counts.push(doc.result_info.count); };
+  await f.go();
+  assert.deepEqual(counts, [81, 81, 82]);
+  assert.equal(f.writes.length, 1);
+  assert.deepEqual(f.writes[0].body, { modules: [moduleFor(local.js)] });
+  assert.equal(f.records.at(-1).status, "staged_no_traffic");
+});
+
+for (const [name, mutate] of Object.entries({
+  "missing errors": d => { delete d.errors; },
+  "empty object": d => { d.errors = {}; },
+  "scalar": d => { d.errors = false; },
+  "reported error": d => { d.errors = [{ code: 1234, message: "sensitive" }]; },
+  "reported error object": d => { d.errors = { code: 1234 }; },
+  "unsuccessful": d => { d.success = false; },
+  "embedded error": d => { d.error = "sensitive"; },
+  "failed HTTP": d => Response.json(d, { status: 403 }),
+  "non-JSON": () => new Response("sensitive"),
+  "transport": () => { throw Error("sensitive"); },
+  "partial HTTP even with errors array": d => Response.json({ ...d, errors: [] }, { status: 206 }),
+  "partial HTTP": d => Response.json(d, { status: 206 }),
+  "nonempty message": d => { d.messages = [{ code: 1 }]; },
+  "wrong page": d => { d.result_info.page++; },
+  "null errors on empty page": d => { d.result = []; d.result_info.count = 0; },
+  "wrong count": d => { d.result_info.count--; },
+  "wrong page size": d => { d.result_info.per_page = 1; },
+  "wrong page total": d => { d.result_info.total_pages = 2; },
+  "short page": d => { d.result_info.total_count++; },
+  "duplicate": d => { d.result[1].id = d.result[0].id; },
+  "alias": d => { d.result[1].annotations = { "workers/alias": "sensitive" }; },
+})) test("no PATCH for invalid version list with " + name, async () => {
+  const f = inventoryFixture();
+  f.page = mutate;
+  await assert.rejects(f.go(), /UC_CANDIDATE_/);
+  assert.equal(f.writes.length, 0);
+  assert.doesNotMatch(JSON.stringify(f.records), /sensitive/);
+  if (["failed HTTP", "non-JSON", "transport"].includes(name)) {
+    assert.equal(f.records[0].endpoint, "VERSIONS");
+    assert.equal(f.records[0].errors, "unreadable");
+    assert.equal(f.records[0].http, name === "transport" ? null : name === "failed HTTP" ? 403 : 200);
+  }
+});
+
+test("null is not an empty array on other GETs or a PATCH reply", async () => {
+  for (const patch of [false, true]) {
+    const f = bootstrapFixture();
+    f.response = (doc, list, method) => {
+      if (!list && (method === "PATCH") === patch) return Response.json({ ...doc, errors: null });
+    };
+    await assert.rejects(f.go(), patch ? /RECONCILE_ORIGINAL_NO_RETRY/ : /UC_CANDIDATE_/);
+    assert.equal(f.writes.length, Number(patch));
+    assert.ok(!f.records.some(row => row.status === "staged_no_traffic"));
+  }
+});
+
+test("complete inventory crosses the 100-row boundary on readback", async () => {
+  const f = inventoryFixture(100);
+  const pages = [];
+  f.page = doc => { pages.push([doc.result_info.page, doc.result.length]); };
+  await f.go();
+  assert.deepEqual(pages, [[1, 100], [1, 100], [1, 100], [2, 1]]);
+  assert.equal(f.records.at(-1).candidatePercentage, 0);
+});
+
+for (const at of [2, 3]) test("list error on observation " + at + " stops without retry", async () => {
+  const f = inventoryFixture();
+  let n = 0;
+  f.page = d => { if (++n === at) d.errors = [{ code: 1234 }]; };
+  await assert.rejects(f.go(), at === 2 ? /VERSIONS/ : /RECONCILE_ORIGINAL_NO_RETRY/);
+  assert.equal(f.writes.length, at === 2 ? 0 : 1);
+  assert.equal(n, at);
+  assert.ok(!f.records.some(row => row.status === "staged_no_traffic"));
+});
+
+function stageWithHistory() {
+  const f = followUpFixture();
+  f.event.inputs.operation = "stage-code-only-once";
+  f.reference.priorRuns = [f.prior, { ...f.prior, id: 20 }, { ...f.prior, id: 21 }]
+    .map(row => [row.id, row.head_sha]);
+  f.queue.push({ ...f.prior, id: 20 }, { ...f.prior, id: 21 });
+  return f;
+}
+
+test("stage recognizes only its reconciled terminal runs", async () => {
+  const f = stageWithHistory();
+  await f.go();
+  assert.equal(f.writes.length, 1);
+});
+
+for (const [name, mutate] of Object.entries({
+  "one missing": f => f.queue.pop(),
+  "different SHA": f => f.prior.head_sha = "a".repeat(40),
+  "another attempt": f => f.queue[2].run_attempt++,
+  "different conclusion": f => f.queue[3].conclusion = "success",
+  "another run": f => f.queue.push({ ...f.prior, id: 22 }),
+  "new run after preflight": f => { f.beforeRead = () => f.queue.push({ ...f.prior, id: 23 }); },
+})) test("no stage on changed history: " + name, async () => {
+  const f = stageWithHistory();
+  mutate(f);
+  await assert.rejects(f.go(), /UC_CANDIDATE_(QUEUE|PRIOR_RUN)/);
   assert.equal(f.writes.length, 0);
 });
