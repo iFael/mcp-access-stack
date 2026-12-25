@@ -151,7 +151,7 @@ function readRun(orchestrator: ReleaseOrchestrator, runId: string, url: URL): Re
     "invalid_evidence_cursor",
   );
   const cursor = cursorValue === null ? undefined : decodeEvidenceCursor(cursorValue);
-  const snapshot = orchestrator.getRunForScope(runId);
+  const snapshot = orchestrator.readRunReceipt(runId);
   const evidence = orchestrator.pageEvidence(runId, evidenceLimit, cursor);
   return jsonResponse({
     run: toPublicRun(snapshot),

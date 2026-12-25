@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { fail } from "../errors.js";
 import {approvalPins, decisionDigest, edgeScope, edgePlan, checkedDecision, ownerScope, type EdgePlanHost, type Plan} from "../edge-plan.js";
+import {readWorkerDecision, workerReservation, workerScope} from "../worker-reservation.js";
 import { SqliteReleaseLedger } from "../storage/sqlite-release-ledger.js";
 import type {
   BeginStepResult,
@@ -264,7 +265,112 @@ export class ReleaseOrchestrator {
       proof.payload_json===canonicalJson({decisionId,digest,approval});
   }
 
-  private assertNoPendingEdge():void {
+  // A reservation is a scoped, non-executable run. Even a crash after COMMIT
+  // and before ACK must leave exactly one matching record and one audit event.
+  public applyWorkerDecision(): void {
+    if(!this.ledger.isPinnedV5 || this.edgeHost)return;
+    const decision=readWorkerDecision(this.ledger.databasePath);
+    if(!decision)return;
+    const {operationId:id,ownerId,decisionId,digest}=decision;
+    this.ledger.transaction(()=>{
+      const previous=this.ledger.get<RunRow>("SELECT * FROM release_runs WHERE run_id=?",[id]);
+      const now=new Date().toISOString();
+      const assertCurrent=()=>{
+        if(readWorkerDecision(this.ledger.databasePath)?.digest!==digest)fail("INVALID_ARGUMENT","Worker decision withdrawn.");
+      };
+      assertCurrent();
+      if(previous) {
+        const proof=this.workerOrigin(previous);
+        if(proof.actor_id!==ownerId)fail("INVALID_ARGUMENT","Different reservation owner.");
+        if(decision.action==="reserve") {
+          if(previous.create_request_sha256!==digest || previous.status!=="planned" ||
+             proof.decisionId!==decisionId || proof.workflowRun!==decision.runId || previous.source_commit_sha!==decision.sourceSha)
+            fail("IDEMPOTENCY_KEY_CONFLICT","Worker operation already used.");
+          assertCurrent();
+          return;
+        }
+        if(previous.create_request_sha256!==decision.receipt || proof.decisionId===decisionId)
+          fail("INVALID_ARGUMENT","Different worker receipt.");
+        if(previous.status==="failed" && proof.closingDigest===digest){assertCurrent();return;}
+        if(previous.status!=="planned")fail("INVALID_TRANSITION","Worker reservation closed.");
+      } else if(decision.action==="close")fail("RUN_NOT_FOUND","Worker reservation missing.");
+
+      const workflowRun=decision.action==="reserve"?decision.runId:null;
+      if(this.ledger.get("SELECT 1 FROM run_events e JOIN release_runs r USING(run_id) "+
+        "WHERE r.blueprint_id=? AND (json_extract(e.payload_json,'$.decisionId') IN (?,?) "+
+        "OR r.run_id=? OR json_extract(e.payload_json,'$.workflowRun')=?) LIMIT 1",
+        [workerReservation.id,id,decisionId,decisionId,workflowRun]))
+        fail("IDEMPOTENCY_KEY_CONFLICT","Worker decision or workflow reused.");
+      if(decision.action==="close"){
+        this.ledger.run("UPDATE release_runs SET status='failed' WHERE run_id=?",[id]);
+        this.appendEvent(id,"worker.confirmed_no_effect",{decisionId,digest,receipt:decision.receipt,
+          evidence:decision.evidence},ownerId,now);
+      } else {
+        this.assertNoPrivateReservation();
+        if(this.ledger.get("SELECT 1 FROM release_runs WHERE status IN ('planned','running','paused_outcome_unknown') "+
+           "OR run_id=? "+
+           "UNION ALL SELECT 1 FROM step_attempts WHERE status IN ('intent_recorded','outcome_unknown') "+
+           "OR operation_id IN (?,?) UNION ALL SELECT 1 FROM run_steps WHERE operation_id IN (?,?) LIMIT 1",
+           [decisionId,id,decisionId,id,decisionId]))
+          fail("RECONCILIATION_REQUIRED","Unsettled or conflicting operation.");
+        this.registerBlueprint(workerReservation);
+        this.ledger.run("INSERT INTO release_runs(run_id,blueprint_id,blueprint_version,blueprint_sha256,"+
+          "target_release,source_commit_sha,status,create_idempotency_key,create_request_sha256,created_at,updated_at,last_seq) "+
+          "VALUES(?,?,1,?,?,?,'planned',?,?,?,?,0)",[id,workerReservation.id,sha256(canonicalJson(workerReservation)),
+          "uc-"+digest,decision.sourceSha,"uc-worker/"+id,digest,now,now]);
+        this.ledger.run("INSERT INTO release_run_scopes(run_id,scope_json) VALUES(?,?)",[id,workerScope]);
+        this.appendEvent(id,"worker.reserved",{decisionId,digest,workflowRun,sourceSha:decision.sourceSha},ownerId,now);
+      }
+      this.workerOrigin(this.requireRun(id));
+      assertCurrent();
+    });
+  }
+
+  private workerOrigin(row:RunRow) {
+    const history=this.ledger.all<{seq:number;actor_id:string;event_type:string;payload_json:string}>(
+      "SELECT e.seq,a.actor_id,e.event_type,e.payload_json FROM run_events e JOIN audit_log a "+
+      "ON e.run_id=a.run_id AND e.seq=a.event_seq AND a.details_json=e.payload_json AND a.action=e.event_type "+
+      "JOIN release_run_scopes s ON s.run_id=e.run_id WHERE e.run_id=? AND s.scope_json=? ORDER BY e.seq",
+      [row.run_id,workerScope]);
+    const first=history[0], last=history[1];
+    const start=JSON.parse(first?.payload_json??"null");
+    const end=JSON.parse(last?.payload_json??"null");
+    if(row.blueprint_id!==workerReservation.id || row.blueprint_version!==1 ||
+       row.blueprint_sha256!==sha256(canonicalJson(workerReservation)) ||
+       row.create_idempotency_key!=="uc-worker/"+row.run_id ||
+       row.target_release!=="uc-"+row.create_request_sha256 || row.last_seq!==history.length ||
+       !first || first.seq!==1 || first.event_type!=="worker.reserved" ||
+       start?.digest!==row.create_request_sha256 || start.sourceSha!==row.source_commit_sha ||
+       typeof start.decisionId!=="string" || !Number.isSafeInteger(start.workflowRun) ||
+       this.ledger.get("SELECT 1 FROM run_steps WHERE run_id=? LIMIT 1",[row.run_id]) ||
+       !(row.status==="planned" && row.last_seq===1 ||
+         row.status==="failed" && row.last_seq===2 && last?.seq===2 && last.actor_id===first.actor_id &&
+         last.event_type==="worker.confirmed_no_effect" && end?.receipt===start.digest &&
+         end.decisionId!==start.decisionId && typeof end.decisionId==="string" && /^[0-9a-f]{64}$/u.test(end.digest) &&
+         /^[0-9a-f]{64}$/u.test(end.evidence)))
+      fail("RECONCILIATION_REQUIRED","Unverifiable Worker reservation.");
+    return {actor_id:first.actor_id,decisionId:start.decisionId,workflowRun:start.workflowRun,closingDigest:end?.digest};
+  }
+
+  // Only an exact authenticated get_run can recover the digest. Listing and
+  // generic scoped run access never disclose this private namespace.
+  public readRunReceipt(runId:string):ReleaseRunSnapshot {
+    const row=this.requireRun(runId);
+    if(row.blueprint_id!==workerReservation.id)return this.getRunForScope(runId);
+    const proof=this.workerOrigin(row);
+    const d=this.ledger.isPinnedV5 && !this.edgeHost ? readWorkerDecision(this.ledger.databasePath) : undefined;
+    if(!d || d.operationId!==runId || d.ownerId!==proof.actor_id ||
+       (d.action==="reserve" ? row.status!=="planned" || d.digest!==row.create_request_sha256 ||
+         d.sourceSha!==row.source_commit_sha || d.decisionId!==proof.decisionId || d.runId!==proof.workflowRun :
+         row.status!=="failed" || d.digest!==proof.closingDigest))
+      fail("RUN_NOT_FOUND","Reservation unavailable.");
+    return this.getRun(runId);
+  }
+
+  private assertNoPrivateReservation():void {
+    for(const row of this.ledger.all<RunRow>("SELECT * FROM release_runs WHERE blueprint_id=?",[workerReservation.id])){
+      if(!this.workerOrigin(row).closingDigest)fail("RECONCILIATION_REQUIRED","Worker reservation held.");
+    }
     for(const {run_id} of this.ledger.all<{run_id:string}>(
       "SELECT run_id FROM release_runs WHERE blueprint_id=?",[edgePlan.id])){
       if(!this.validCancellation(run_id))fail("RECONCILIATION_REQUIRED","Pending or unverifiable Edge plan.");
@@ -300,6 +406,7 @@ export class ReleaseOrchestrator {
   }
 
   private createScopedRun(request: ReleaseRunRequest, scope?: ReleaseRunScope, bound?:Plan): CreateRunResult {
+    if(request.blueprintId===workerReservation.id)fail("INVALID_ARGUMENT","Private administrative entry required.");
     if((request.blueprintId===edgePlan.id)!==Boolean(bound))fail("INVALID_ARGUMENT","Private Edge entry required.");
     validateRunRequest(request);
     const scopeJson = scope === undefined ? null : runScopeJson(scope);
@@ -340,7 +447,7 @@ export class ReleaseOrchestrator {
 
       if(bound&&this.cancellation(scope!,bound.decisionId))
         fail("IDEMPOTENCY_KEY_CONFLICT","Previous cancellation decision.");
-      this.assertNoPendingEdge();
+      this.assertNoPrivateReservation();
       if(bound&&this.ledger.get("SELECT 1 FROM release_runs WHERE status IN "+
         "('planned','running','paused_outcome_unknown') LIMIT 1"))
         fail("RECONCILIATION_REQUIRED","Another release is active or pending.");
@@ -438,8 +545,9 @@ export class ReleaseOrchestrator {
     return this.ledger.transaction(() => {
       const run = this.requireRun(runId);
       this.assertExpectedSequence(run, expectedLastSeq);
+      if(run.blueprint_id===workerReservation.id)fail("INVALID_TRANSITION","Worker effects unavailable.");
       if(run.blueprint_id===edgePlan.id)fail("INVALID_TRANSITION","Edge effects unavailable.");
-      this.assertNoPendingEdge();
+      this.assertNoPrivateReservation();
       if (run.status === "running") return this.getRun(runId);
       if (run.status !== "planned") {
         fail("INVALID_TRANSITION", `Cannot start run from ${run.status}.`);
@@ -469,8 +577,9 @@ export class ReleaseOrchestrator {
     return this.ledger.transaction(() => {
       const run = this.requireRun(runId);
       this.assertExpectedSequence(run, expectedLastSeq);
+      if(run.blueprint_id===workerReservation.id)fail("INVALID_TRANSITION","Worker effects unavailable.");
       if(run.blueprint_id===edgePlan.id)fail("INVALID_TRANSITION","Edge effects unavailable.");
-      this.assertNoPendingEdge();
+      this.assertNoPrivateReservation();
       if (run.status !== "running") {
         fail(
           run.status === "paused_outcome_unknown" ? "RECONCILIATION_REQUIRED" : "INVALID_TRANSITION",
