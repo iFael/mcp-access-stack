@@ -234,6 +234,8 @@ const updateControlWorker = {
     }
 
     if (url.pathname === ORACLE_CONTROL_DISPATCH_PATH) {
+      if (env.UPDATE_CONTROL_ORACLE_PLAN_ENABLED !== undefined && env.UPDATE_CONTROL_ORACLE_PLAN_ENABLED !== "0")
+        return jsonResponse({ error: "oracle_control_unavailable" }, 503);
       if (!env.UPDATE_CONTROL_ORACLE_CONTROL_HMAC_KEY ||
           env.UPDATE_CONTROL_ORACLE_CONTROL_HMAC_KEY === env.UPDATE_CONTROL_ADMIN_HMAC_KEY)
         return jsonResponse({error:"oracle_control_not_configured"},503);

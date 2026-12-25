@@ -1,4 +1,4 @@
-import {constants,type Stats} from "node:fs";
+import {constants,type Stats,closeSync,fstatSync,lstatSync,openSync,readSync} from "node:fs";
 import {lstat,open} from "node:fs/promises";
 import {posix} from "node:path";
 import {TextDecoder} from "node:util";
@@ -44,13 +44,7 @@ export function createOracleProtectedApprovalReader(
   maxBytes:number=MAX_BYTES,
 ):(operationId:string)=>Promise<unknown>{
   if(!Number.isSafeInteger(maxBytes)||maxBytes<1||maxBytes>16*1024*1024)throw new Error("ORACLE_CONTROL_APPROVAL_SIZE_INVALID");
-  if(!isAbsolute(directory) || resolve(directory)!==directory || dirname(directory)===directory)
-    throw new Error("ORACLE_CONTROL_APPROVAL_DIRECTORY_INVALID");
-  const directories:string[]=[];
-  for(let current=directory;;current=dirname(current)){
-    directories.unshift(current);
-    if(dirname(current)===current)break;
-  }
+  const directories=approvalDirectories(directory);
   return async operationId=>{
     if(typeof operationId!=="string" || !uuid.test(operationId) || (io===filesystem && process.platform!=="linux"))return undefined;
     try{
@@ -74,3 +68,40 @@ export function createOracleProtectedApprovalReader(
   };
 }
 
+
+function approvalDirectories(directory:string):string[] {
+  if(!isAbsolute(directory) || resolve(directory)!==directory || dirname(directory)===directory)
+    throw new Error("ORACLE_CONTROL_APPROVAL_DIRECTORY_INVALID");
+  const directories:string[]=[];
+  for(let current=directory;;current=dirname(current)){
+    directories.unshift(current);
+    if(dirname(current)===current)break;
+  }
+  return directories;
+}
+
+/** The same protection as the async reader, with synchronous revalidation
+ * during a SQLite transaction. Only compact, unambiguous plan JSON is accepted. */
+export function createOraclePlanReader(directory:string):(id:string)=>unknown {
+  const directories=approvalDirectories(directory);
+  return id=>{
+    if(process.platform!=="linux" || typeof id!=="string" || !uuid.test(id))return undefined;
+    try {
+      for(const ancestor of directories)if(!trustedDirectory(lstatSync(ancestor)))return undefined;
+      const path=join(directory,id+".json");
+      const before=lstatSync(path);
+      if(!trustedFile(before,MAX_BYTES))return undefined;
+      const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+      try {
+        const buffer=Buffer.alloc(before.size+1);
+        if(!sameFile(before,fstatSync(fd),MAX_BYTES) ||
+           readSync(fd,buffer,0,buffer.length,0)!==before.size ||
+           !sameFile(before,fstatSync(fd),MAX_BYTES) || !sameFile(before,lstatSync(path),MAX_BYTES))return undefined;
+        const raw=new TextDecoder("utf-8",{fatal:true}).decode(buffer.subarray(0,before.size));
+        const json:unknown=JSON.parse(raw);
+        const compact=JSON.stringify(json);
+        return raw===compact || raw===compact+"\n" ? json : undefined;
+      } finally { closeSync(fd); }
+    } catch { return undefined; }
+  };
+}

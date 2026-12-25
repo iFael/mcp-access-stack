@@ -16,9 +16,10 @@ import {
   type OracleChannelReadCommand,
   type OracleChannelResponseFrame,
   ORACLE_CONTROL_CONNECT_PATH, ORACLE_CONTROL_RPC_PATH, ORACLE_CONTROL_SCOPE,
-  ORACLE_CONTROL_ORIGIN, ORACLE_CONTROL_TIMEOUT_MS,
+  ORACLE_CONTROL_ORIGIN, EDGE_PLAN_ORIGIN, ORACLE_CONTROL_TIMEOUT_MS,
   parseOracleControlCommand, parseOracleControlResponse,
   type OracleControlRpcCommand,
+  parseEdgePlanCommand, parseEdgePlanResult, type EdgePlanCommand,
   ORACLE_SOURCE_CONNECT_PATH,ORACLE_SOURCE_RPC_PATH,ORACLE_SOURCE_SCOPE,
   ORACLE_SOURCE_ORIGIN,ORACLE_SOURCE_TIMEOUT_MS,ORACLE_SOURCE_MAX_RESULT_BYTES,
   parseOracleSourceCommand,parseOracleSourceResult,
@@ -46,6 +47,7 @@ const MAX_INTERNAL_BODY_BYTES = ORACLE_CHANNEL_MAX_ARGUMENT_BYTES;
 const MAX_URL_LENGTH = 8 * 1024;
 const MAX_HEADER_COUNT = 64;
 const MAX_HEADER_BYTES = 16 * 1024;
+const PLAN_TAG = "oracle-release-control-plan-v1";
 const TOKEN_MIN_LENGTH = 32;
 const TOKEN_MAX_LENGTH = 2_048;
 const REQUEST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -57,8 +59,15 @@ export interface OracleChannelDurableState {
 }
 
 export interface OracleChannelEnvironment {
+  readonly UPDATE_CONTROL_ORACLE_PLAN_ENABLED?: string;
+  readonly MCP_UPDATE_CONTROL_PUBLIC_URL?: string;
   readonly UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN?: string;
   readonly UPDATE_CONTROL_ORACLE_CONTROL_TOKEN?: string;
+  readonly UPDATE_CONTROL_ORACLE_CONTROL_HMAC_KEY?: string;
+  readonly UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY?: string;
+  readonly UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY?: string;
+  readonly UPDATE_CONTROL_ADMIN_HMAC_KEY?: string;
+  readonly UPDATE_CONTROL_TOTP_ENCRYPTION_KEY?: string;
   readonly UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN?: string;
   readonly UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN?: string;
 }
@@ -77,6 +86,7 @@ type ReadCommand = OracleChannelReadCommand;
 type OracleRpcResponse = OracleChannelResponseFrame;
 
 interface PendingRpc {
+  readonly plan?: EdgePlanCommand;
   readonly requestId: string;
   readonly socket: WebSocket;
   readonly sourceMethod?: OracleSourceReadCommand["method"];
@@ -130,10 +140,11 @@ export class UpdateControlOracleChannel {
         this.protocolViolation(socket, 1009, "frame too large");
         return;
       }
-      const control=this.state.getWebSockets(ORACLE_CONTROL_SCOPE).includes(socket);
+      const controlTag = this.env.UPDATE_CONTROL_ORACLE_PLAN_ENABLED === "1" ? PLAN_TAG : ORACLE_CONTROL_SCOPE;
+      const control=this.state.getWebSockets(controlTag).includes(socket);
       const source=this.state.getWebSockets(ORACLE_SOURCE_SCOPE).includes(socket);
       const workflow=this.state.getWebSockets(ORACLE_WORKFLOW_SCOPE).includes(socket);
-      const active = this.state.getWebSockets(control?ORACLE_CONTROL_SCOPE:source?ORACLE_SOURCE_SCOPE:
+      const active = this.state.getWebSockets(control?controlTag:source?ORACLE_SOURCE_SCOPE:
         workflow?ORACLE_WORKFLOW_SCOPE:ORACLE_CHANNEL_SCOPE);
       if (!active.includes(socket)) {
         this.protocolViolation(socket, 1008, "inactive Oracle connection");
@@ -160,7 +171,7 @@ export class UpdateControlOracleChannel {
         const responseBody = JSON.stringify({ result: frame.result });
         if (utf8ByteLength(responseBody) > (source?ORACLE_SOURCE_MAX_RESULT_BYTES:
           workflow?ORACLE_WORKFLOW_MAX_RESULT_BYTES:ORACLE_CHANNEL_MAX_FRAME_BYTES) ||
-            (control && !validControlResult(frame.result)) ||
+            (control && !validControlResult(frame.result, pending.plan)) ||
             (source && (!pending.sourceMethod || !validSourceResult(pending.sourceMethod,frame.result))) ||
             (workflow && (!pending.workflowMethod || !validWorkflowResult(pending.workflowMethod,frame.result)))) {
           this.finish(pending, jsonResponse({ error: "invalid_oracle_response" }, 502));
@@ -202,13 +213,27 @@ export class UpdateControlOracleChannel {
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
       return jsonResponse({ error: "websocket_required" }, 426);
     }
-    if (request.headers.get("origin") !== (control?ORACLE_CONTROL_ORIGIN:source?ORACLE_SOURCE_ORIGIN:
+    const planning = this.env.UPDATE_CONTROL_ORACLE_PLAN_ENABLED === "1";
+    const controlOrigin = planning ? EDGE_PLAN_ORIGIN : ORACLE_CONTROL_ORIGIN;
+    if (request.headers.get("origin") !== (control?controlOrigin:source?ORACLE_SOURCE_ORIGIN:
       workflow?ORACLE_WORKFLOW_ORIGIN:ORACLE_CHANNEL_ORIGIN)) {
       return jsonResponse({ error: "invalid_origin" }, 403);
     }
 
+    if (control && (request.headers.get("x-oracle-control-profile") !== (planning ? "edge-plan-v1" : null) ||
+        (!planning && this.env.UPDATE_CONTROL_ORACLE_PLAN_ENABLED !== undefined &&
+          this.env.UPDATE_CONTROL_ORACLE_PLAN_ENABLED !== "0"))) {
+      return jsonResponse({error:"invalid_control_profile"},403);
+    }
     const expected = control?this.env.UPDATE_CONTROL_ORACLE_CONTROL_TOKEN:source?this.env.UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN:
       workflow?this.env.UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN:this.env.UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN;
+    if (control && planning && [
+        this.env.UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN, this.env.UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN,
+        this.env.UPDATE_CONTROL_ORACLE_CONTROL_HMAC_KEY, this.env.UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY,
+        this.env.UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY, this.env.UPDATE_CONTROL_ADMIN_HMAC_KEY,
+        this.env.UPDATE_CONTROL_TOTP_ENCRYPTION_KEY,
+      ].some(other => other === expected))
+      return jsonResponse({error:"oracle_channel_not_configured"},503);
     if ((control && expected===this.env.UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN) ||
        (source && (expected===this.env.UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN || expected===this.env.UPDATE_CONTROL_ORACLE_CONTROL_TOKEN)) ||
        (workflow && (expected===this.env.UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN ||
@@ -230,9 +255,13 @@ export class UpdateControlOracleChannel {
     }
 
     try {
-      const scope=control?ORACLE_CONTROL_SCOPE:source?ORACLE_SOURCE_SCOPE:
+      const scope=control?(planning ? PLAN_TAG : ORACLE_CONTROL_SCOPE):source?ORACLE_SOURCE_SCOPE:
         workflow?ORACLE_WORKFLOW_SCOPE:ORACLE_CHANNEL_SCOPE;
-      for (const previous of this.state.getWebSockets(scope)) {
+      // Same Durable Object and transport, one active connection. Never route to
+      // an older hibernating socket whose handshake had a different purpose.
+      const prior=control ? [...this.state.getWebSockets(ORACLE_CONTROL_SCOPE),...this.state.getWebSockets(PLAN_TAG)]
+        : this.state.getWebSockets(scope);
+      for (const previous of new Set(prior)) {
         this.failPendingForSocket(previous);
         previous.close(1012, "Oracle connection replaced");
       }
@@ -270,10 +299,19 @@ export class UpdateControlOracleChannel {
       return jsonResponse({ error: "invalid_request" }, 400);
     }
 
-    let command: ReadCommand | OracleControlRpcCommand | OracleSourceReadCommand | OracleWorkflowCommand;
+    let command: ReadCommand | OracleControlRpcCommand | EdgePlanCommand | OracleSourceReadCommand | OracleWorkflowCommand;
     try {
-      command = control?parseOracleControlCommand(value):source?parseOracleSourceCommand(value):
-        workflow?parseOracleWorkflowCommand(value):parseReadCommand(value);
+      if (control && this.env.UPDATE_CONTROL_ORACLE_PLAN_ENABLED === "1") {
+        if (url.origin !== "https://oracle-control.internal") throw new InvalidRpcCommandError();
+        command = parseEdgePlanCommand(value, new URL(this.env.MCP_UPDATE_CONTROL_PUBLIC_URL ?? "").origin);
+      } else if (control) {
+        if (this.env.UPDATE_CONTROL_ORACLE_PLAN_ENABLED !== undefined &&
+            this.env.UPDATE_CONTROL_ORACLE_PLAN_ENABLED !== "0") throw new InvalidRpcCommandError();
+        command = parseOracleControlCommand(value);
+      } else {
+        command = source ? parseOracleSourceCommand(value) :
+          workflow ? parseOracleWorkflowCommand(value) : parseReadCommand(value);
+      }
     } catch (error) {
       if (error instanceof UpdateControlInputError || error instanceof InvalidRpcCommandError) {
         return jsonResponse({ error: "invalid_request" }, 400);
@@ -281,7 +319,7 @@ export class UpdateControlOracleChannel {
       return jsonResponse({ error: "invalid_request" }, 400);
     }
 
-    const socket = this.getActiveOracleSocket(control?ORACLE_CONTROL_SCOPE:source?ORACLE_SOURCE_SCOPE:
+    const socket = this.getActiveOracleSocket(command.method === "edge_plan" ? PLAN_TAG : control?ORACLE_CONTROL_SCOPE:source?ORACLE_SOURCE_SCOPE:
       workflow?ORACLE_WORKFLOW_SCOPE:ORACLE_CHANNEL_SCOPE);
     if (!socket) return jsonResponse({ error: "oracle_unavailable" }, 503);
     if (this.pending.size >= ORACLE_CHANNEL_MAX_IN_FLIGHT) {
@@ -298,7 +336,7 @@ export class UpdateControlOracleChannel {
       requestId,
       method: command.method,
       arguments: command.arguments,
-      ...(control ? {principal:(command as OracleControlRpcCommand).principal} : {}),
+      ...(control ? {principal:(command as OracleControlRpcCommand | EdgePlanCommand).principal} : {}),
     });
     if (utf8ByteLength(frame) > ORACLE_CHANNEL_MAX_FRAME_BYTES) {
       return jsonResponse({ error: "request_too_large" }, 413);
@@ -306,6 +344,7 @@ export class UpdateControlOracleChannel {
 
     return new Promise<Response>((resolve) => {
       const pending: PendingRpc = {
+        ...(command.method === "edge_plan" ? { plan: command } : {}),
         requestId,
         socket,
         ...(source?{sourceMethod:(command as OracleSourceReadCommand).method}:{}),
@@ -313,7 +352,8 @@ export class UpdateControlOracleChannel {
         resolve,
         timer: setTimeout(() => {
           this.finish(pending, jsonResponse({ error: "transport_timeout" }, 504));
-        }, control?ORACLE_CONTROL_TIMEOUT_MS:source?ORACLE_SOURCE_TIMEOUT_MS:
+        }, command.method === "edge_plan" ? Math.max(1,command.principal.expiresAt-Date.now()) :
+          control?ORACLE_CONTROL_TIMEOUT_MS:source?ORACLE_SOURCE_TIMEOUT_MS:
           workflow?ORACLE_WORKFLOW_TIMEOUT_MS:rpcTimeoutFor(command as ReadCommand)),
       };
       this.pending.set(requestId, pending);
@@ -368,8 +408,14 @@ function validWorkflowResult(method:OracleWorkflowCommand["method"],value:unknow
 function validSourceResult(method:OracleSourceReadCommand["method"],value:unknown):boolean {
   try{parseOracleSourceResult(method,value);return true;}catch{return false;}
 }
-function validControlResult(value:unknown):boolean {
-  try { parseOracleControlResponse(value); return true; }
+function validControlResult(value:unknown,plan?:EdgePlanCommand):boolean {
+  try {
+    if (plan) {
+      if (Date.now() >= plan.principal.expiresAt) return false;
+      parseEdgePlanResult(value,plan);
+    } else parseOracleControlResponse(value);
+    return true;
+  }
   catch { return false; }
 }
 

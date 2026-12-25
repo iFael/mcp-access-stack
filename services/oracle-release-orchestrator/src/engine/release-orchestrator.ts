@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { fail } from "../errors.js";
+import {approvalPins, decisionDigest, edgeScope, edgePlan, checkedDecision, ownerScope, type EdgePlanHost, type Plan} from "../edge-plan.js";
 import { SqliteReleaseLedger } from "../storage/sqlite-release-ledger.js";
 import type {
   BeginStepResult,
@@ -125,12 +126,165 @@ export interface ResolveHealthGateInput {
 }
 
 export class ReleaseOrchestrator {
+  private requireEdgeHost():EdgePlanHost {
+    if(!this.edgeHost)fail("INVALID_TRANSITION","Edge planning is not enrolled.");
+    return this.edgeHost;
+  }
+
+  private decisionKey(scope:ReleaseRunScope,id:string):string {
+    validateRunId(id);
+    return sha256(canonicalJson(["edge",runScopeJson(scope),id]));
+  }
+
+  public lookupEdgePlan(decisionId:string):ReleaseRunSnapshot {
+    const scope=ownerScope(this.requireEdgeHost());
+    const key="edge-plan/"+this.decisionKey(scope,decisionId);
+    const row=this.ledger.get<{run_id:string}>("SELECT run_id FROM release_runs WHERE create_idempotency_key=?",[key]);
+    if(!row)fail("RUN_NOT_FOUND","Plan not found.");
+    return this.privatePlan(row.run_id);
+  }
+
+  public privatePlan(runId:string):ReleaseRunSnapshot {
+    const host=this.requireEdgeHost();
+    const scope=ownerScope(host);
+    const snapshot=this.getRunForScope(runId,scope);
+    if(snapshot.blueprintId!==edgePlan.id||snapshot.blueprintSha256!==sha256(canonicalJson(edgePlan)))
+      fail("RUN_NOT_FOUND","Plan not found.");
+    const proof=this.planOrigin(snapshot);
+    if(!proof || (snapshot.status==="failed"&&!this.validCancellation(runId)))
+      fail("RECONCILIATION_REQUIRED","Unverifiable plan.");
+    if(proof.subjectBinding!==host.subjectBinding())fail("RUN_NOT_FOUND","Plan not found.");
+    return snapshot;
+  }
+
+  // Recovery and exclusion both check the original sealed event. A missing ID,
+  // a swapped step or an incomplete closure must never free a second plan.
+  private planOrigin(run:ReleaseRunSnapshot) {
+    const row=this.ledger.get<{payload_json:string;actor_id:string;scope_json:string;create_idempotency_key:string}>(
+      "SELECT e.payload_json,a.actor_id,s.scope_json,r.create_idempotency_key FROM run_events e "+
+      "JOIN audit_log a ON a.run_id=e.run_id AND a.event_seq=e.seq "+
+      "JOIN release_runs r ON r.run_id=e.run_id JOIN release_run_scopes s ON s.run_id=e.run_id "+
+      "WHERE e.run_id=? AND e.seq=1 AND e.event_type='run.created' AND e.payload_json=a.details_json "+
+      "AND a.action=e.event_type AND NOT EXISTS(SELECT 1 FROM step_attempts WHERE run_id=e.run_id)",
+      [run.runId]);
+    if(!row)return;
+    const event=JSON.parse(row.payload_json);
+    const scope=edgeScope(row.actor_id);
+    if(!event || typeof event.subjectBinding!=="string" || !HASH_PATTERN.test(event.subjectBinding) ||
+       row.scope_json!==runScopeJson(scope) || run.blueprintId!==edgePlan.id ||
+       row.create_idempotency_key!=="edge-plan/"+this.decisionKey(scope,event.decisionId) ||
+       event.blueprintId!==run.blueprintId || event.blueprintVersion!==run.blueprintVersion ||
+       run.blueprintVersion!==edgePlan.version || event.blueprintSha256!==run.blueprintSha256 ||
+       run.blueprintSha256!==sha256(canonicalJson(edgePlan)) || event.sourceCommitSha!==run.sourceCommitSha ||
+       event.targetRelease!==run.targetRelease || event.approval?.purpose!=="edge-plan" ||
+       event.approval.decisionId!==event.decisionId || event.approval.mainSha!==run.sourceCommitSha ||
+       "authenticatedActorId" in event.approval ||
+       "edge-"+decisionDigest({...event.approval,authenticatedActorId:row.actor_id})!==run.targetRelease ||
+       !((run.status==="planned"&&run.lastSeq===1)||(run.status==="failed"&&run.lastSeq===2)) ||
+       !Array.isArray(event.operations) || event.operations.length!==2 || run.steps.length!==2 ||
+       event.operations[0]===event.operations[1] || run.gates.length!==0 ||
+       run.steps.some((step,i)=>{
+         const expected=edgePlan.steps[i]!;
+         return !step.operationId || step.operationId!==event.operations[i] || step.stepId!==expected.id ||
+           step.action!==expected.action || step.executionClass!==expected.executionClass || step.stage!==expected.stage ||
+           step.attemptCount!==0 || step.status!=="pending" || step.idempotencyKey!==null;
+       }))return;
+    return {actorId:row.actor_id,subjectBinding:event.subjectBinding as string};
+  }
+
+  public registerEdgePlan(decisionId:string):CreateRunResult {
+    const authority=this.requireEdgeHost();
+    const scope=ownerScope(authority);
+    const {value:plan,digest}=checkedDecision(authority,decisionId,scope);
+    if(plan.purpose!=="edge-plan")fail("INVALID_ARGUMENT","Plan decision required.");
+    return this.createScopedRun({
+      blueprintId:edgePlan.id, blueprintVersion:edgePlan.version, sourceCommitSha:plan.mainSha,
+      actorId:plan.authenticatedActorId, idempotencyKey:"edge."+plan.decisionId,
+      targetRelease:"edge-"+digest,
+    },scope,plan);
+  }
+
+  // No-effect cancellation is the only terminal transition in this profile.
+  public cancelEdgePlan(decisionId:string):ReleaseRunSnapshot {
+    const authority=this.requireEdgeHost();
+    const scope=ownerScope(authority);
+    const {value:cancel,digest}=checkedDecision(authority,decisionId,scope);
+    if(cancel.purpose!=="edge-plan-cancel")fail("INVALID_ARGUMENT","Cancellation decision required.");
+    const receipt={decisionId,digest,approval:approvalPins(cancel)};
+    return this.ledger.transaction(()=>{
+      const record=this.privatePlan(cancel.runId);
+      if(record.targetRelease!=="edge-"+cancel.planDigest)
+        fail("RECONCILIATION_REQUIRED","No-effect cancellation not proven.");
+      if(checkedDecision(authority,decisionId,scope).digest!==digest)
+        fail("INVALID_ARGUMENT","Cancellation changed.");
+      const previous=this.cancellation(scope,decisionId);
+      if(previous?.run_id===record.runId&&previous.payload_json===canonicalJson(receipt)&&
+          record.status==="failed"&&this.validCancellation(record.runId))return record;
+      if(previous||this.ledger.get("SELECT 1 FROM release_runs WHERE create_idempotency_key=?",
+          ["edge-plan/"+this.decisionKey(scope,decisionId)]))
+        fail("IDEMPOTENCY_KEY_CONFLICT","A decision has already been bound.");
+      if(record.status!=="planned"||record.lastSeq!==cancel.expectedLastSeq)
+        fail("INVALID_TRANSITION","Stale or non-planned run.");
+      const now=new Date().toISOString();
+      this.ledger.run("UPDATE release_runs SET status='failed',updated_at=? WHERE run_id=?",[now,record.runId]);
+      this.appendEvent(record.runId,"edge.cancelled_before_attempt",receipt,
+                       cancel.authenticatedActorId,now);
+      if(!this.validCancellation(record.runId)||checkedDecision(authority,decisionId,scope).digest!==digest)
+        fail("INVALID_ARGUMENT","Invalid or revoked cancellation before commit.");
+      return this.getRun(record.runId);
+    });
+  }
+
+  // The immutable event and audit copy bind cancellations, never a caller's step key.
+  private cancellation(scope:ReleaseRunScope,id:string) {
+    return this.ledger.get<{run_id:string;payload_json:string}>(
+      "SELECT e.run_id,e.payload_json FROM run_events e JOIN release_runs r USING(run_id) "+
+      "JOIN release_run_scopes s USING(run_id) WHERE r.blueprint_id=? AND s.scope_json=? "+
+      "AND e.event_type='edge.cancelled_before_attempt' AND json_extract(e.payload_json,'$.decisionId')=? LIMIT 1",
+      [edgePlan.id,runScopeJson(scope),id]);
+  }
+
+  private validCancellation(runId:string):boolean {
+    const run=this.getRun(runId);
+    if(run.status!=="failed" || run.lastSeq!==2)return false;
+    const origin=this.planOrigin(run);
+    if(!origin)return false;
+    const proof=this.ledger.get<{payload_json:string}>(
+      "SELECT e.payload_json FROM run_events e JOIN audit_log a ON a.run_id=e.run_id AND a.event_seq=e.seq "+
+      "WHERE e.run_id=? AND e.seq=2 AND e.event_type='edge.cancelled_before_attempt' "+
+      "AND a.action=e.event_type AND a.details_json=e.payload_json AND a.actor_id=?",
+      [runId,origin.actorId]);
+    if(!proof)return false;
+    const {decisionId,digest,approval}=JSON.parse(proof.payload_json);
+    validateRunId(decisionId);
+    return approval?.purpose==="edge-plan-cancel" && approval.runId===runId && approval.expectedLastSeq===1 &&
+      approval.decisionId===decisionId && "edge-"+approval.planDigest===run.targetRelease &&
+      !("authenticatedActorId" in approval) &&
+      digest===decisionDigest({...approval,authenticatedActorId:origin.actorId}) &&
+      proof.payload_json===canonicalJson({decisionId,digest,approval});
+  }
+
+  private assertNoPendingEdge():void {
+    for(const {run_id} of this.ledger.all<{run_id:string}>(
+      "SELECT run_id FROM release_runs WHERE blueprint_id=?",[edgePlan.id])){
+      if(!this.validCancellation(run_id))fail("RECONCILIATION_REQUIRED","Pending or unverifiable Edge plan.");
+    }
+  }
+
   private readonly blueprints: ReadonlyMap<string, ReleaseWorkflowBlueprint>;
 
   public constructor(
     private readonly ledger: SqliteReleaseLedger,
     blueprints: readonly ReleaseWorkflowBlueprint[] = listWorkflowBlueprints(),
+    private readonly edgeHost?:EdgePlanHost,
   ) {
+    if(edgeHost){
+      if(typeof edgeHost.decision!=="function"||typeof edgeHost.authenticatedOwner!=="function"||
+          typeof edgeHost.subjectBinding!=="function"||
+          blueprints.some(b=>b.id===edgePlan.id)||!ledger.isPinnedV5)
+        fail("INVALID_ARGUMENT","An isolated v5 host is required.");
+      blueprints=[...blueprints,structuredClone(edgePlan)];
+    }
     this.blueprints = new Map(
       blueprints.map((blueprint) => [blueprintKey(blueprint.id, blueprint.version), blueprint]),
     );
@@ -142,14 +296,21 @@ export class ReleaseOrchestrator {
 
   /** Only in-process callers may supply scope, after resolving identity and access. */
   public createRun(request: ReleaseRunRequest, scope?: ReleaseRunScope): CreateRunResult {
+    return this.createScopedRun(request,scope);
+  }
+
+  private createScopedRun(request: ReleaseRunRequest, scope?: ReleaseRunScope, bound?:Plan): CreateRunResult {
+    if((request.blueprintId===edgePlan.id)!==Boolean(bound))fail("INVALID_ARGUMENT","Private Edge entry required.");
     validateRunRequest(request);
     const scopeJson = scope === undefined ? null : runScopeJson(scope);
     // '/' is forbidden in caller idempotency keys, so legacy keys cannot alias this namespace.
-    const createKey = scopeJson === null ? request.idempotencyKey
+    const createKey = bound ? "edge-plan/"+this.decisionKey(scope!,bound.decisionId)
+      : scopeJson === null ? request.idempotencyKey
       : "scoped/" + sha256(canonicalJson([scopeJson, request.idempotencyKey]));
     const blueprint = this.requireBlueprint(request.blueprintId, request.blueprintVersion);
     const blueprintJson = canonicalJson(blueprint);
     const blueprintSha256 = sha256(blueprintJson);
+    if(bound && blueprintJson!==canonicalJson(edgePlan))fail("BLUEPRINT_VERSION_CONFLICT","Invalid Edge definition.");
     const requestSha256 = sha256(
       canonicalJson({
         blueprintId: request.blueprintId,
@@ -161,6 +322,8 @@ export class ReleaseOrchestrator {
     );
 
     return this.ledger.transaction(() => {
+      if(bound&&checkedDecision(this.requireEdgeHost(),bound.decisionId,scope!).digest!==request.targetRelease.slice(5))
+        fail("INVALID_ARGUMENT","Approval changed.");
       const existing = this.ledger.get<RunRow>(
         "SELECT * FROM release_runs WHERE create_idempotency_key = ?",
         [createKey],
@@ -172,8 +335,15 @@ export class ReleaseOrchestrator {
             "Run idempotency key was already used with different release inputs.",
           );
         }
-        return { run: this.getRunForScope(existing.run_id, scope), created: false };
+        return { run: bound ? this.privatePlan(existing.run_id) : this.getRunForScope(existing.run_id, scope), created: false };
       }
+
+      if(bound&&this.cancellation(scope!,bound.decisionId))
+        fail("IDEMPOTENCY_KEY_CONFLICT","Previous cancellation decision.");
+      this.assertNoPendingEdge();
+      if(bound&&this.ledger.get("SELECT 1 FROM release_runs WHERE status IN "+
+        "('planned','running','paused_outcome_unknown') LIMIT 1"))
+        fail("RECONCILIATION_REQUIRED","Another release is active or pending.");
 
       const registered = this.ledger.get<{ sha256: string }>(
         "SELECT sha256 FROM workflow_blueprints WHERE blueprint_id = ? AND version = ?",
@@ -210,11 +380,15 @@ export class ReleaseOrchestrator {
       }
 
       blueprint.steps.forEach((step, ordinal) => {
+        const reserved=bound?randomUUID():null;
+        if(reserved && (reserved===bound?.decisionId || reserved===runId ||
+            this.ledger.get("SELECT 1 FROM run_steps WHERE operation_id=? UNION ALL SELECT 1 FROM step_attempts WHERE operation_id=? LIMIT 1",[reserved,reserved])))
+          fail("IDEMPOTENCY_KEY_CONFLICT","Edge identity collision.");
         this.ledger.run(
           `INSERT INTO run_steps (
             run_id, step_id, ordinal, stage, action, execution_class,
             definition_json, status, attempt_count, operation_id, idempotency_key
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, NULL)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL)`,
           [
             runId,
             step.id,
@@ -222,7 +396,7 @@ export class ReleaseOrchestrator {
             step.stage,
             step.action,
             step.executionClass,
-            canonicalJson(step),
+            canonicalJson(step), reserved,
           ],
         );
       });
@@ -244,11 +418,17 @@ export class ReleaseOrchestrator {
           blueprintSha256,
           targetRelease: request.targetRelease,
           sourceCommitSha: request.sourceCommitSha,
+          ...(bound?{decisionId:bound.decisionId,approval:approvalPins(bound),operations:this.getRun(runId).steps.map(s=>s.operationId),
+            subjectBinding:this.requireEdgeHost().subjectBinding(),
+          }:{}),
         },
         request.actorId,
         now,
       );
-      return { run: this.getRun(runId), created: true };
+      const created = bound ? this.privatePlan(runId) : this.getRun(runId);
+      if(bound&&checkedDecision(this.requireEdgeHost(),bound.decisionId,scope!).digest!==request.targetRelease.slice(5))
+        fail("INVALID_ARGUMENT","Plan revoked during registration.");
+      return { run: created, created: true };
     });
   }
 
@@ -258,6 +438,8 @@ export class ReleaseOrchestrator {
     return this.ledger.transaction(() => {
       const run = this.requireRun(runId);
       this.assertExpectedSequence(run, expectedLastSeq);
+      if(run.blueprint_id===edgePlan.id)fail("INVALID_TRANSITION","Edge effects unavailable.");
+      this.assertNoPendingEdge();
       if (run.status === "running") return this.getRun(runId);
       if (run.status !== "planned") {
         fail("INVALID_TRANSITION", `Cannot start run from ${run.status}.`);
@@ -287,6 +469,8 @@ export class ReleaseOrchestrator {
     return this.ledger.transaction(() => {
       const run = this.requireRun(runId);
       this.assertExpectedSequence(run, expectedLastSeq);
+      if(run.blueprint_id===edgePlan.id)fail("INVALID_TRANSITION","Edge effects unavailable.");
+      this.assertNoPendingEdge();
       if (run.status !== "running") {
         fail(
           run.status === "paused_outcome_unknown" ? "RECONCILIATION_REQUIRED" : "INVALID_TRANSITION",
@@ -429,6 +613,8 @@ export class ReleaseOrchestrator {
     );
     return this.ledger.transaction(() => {
       const attempt = this.requireLatestAttempt(operationId);
+      if(this.requireRun(attempt.run_id).blueprint_id===edgePlan.id)
+        fail("RECONCILIATION_REQUIRED","No generic Edge receipt transitions.");
       const step = this.requireStep(attempt.run_id, attempt.step_id);
       if (attempt.status === "succeeded" || attempt.status === "failed") {
         if (
@@ -517,6 +703,8 @@ export class ReleaseOrchestrator {
     validateActor(actorId);
     return this.ledger.transaction(() => {
       const attempt = this.requireLatestAttempt(operationId);
+      if(this.requireRun(attempt.run_id).blueprint_id===edgePlan.id)
+        fail("RECONCILIATION_REQUIRED","No generic Edge receipt transitions.");
       const step = this.requireStep(attempt.run_id, attempt.step_id);
       if (attempt.status === "outcome_unknown") return this.getRun(attempt.run_id);
       if (attempt.status !== "intent_recorded") {
@@ -573,6 +761,8 @@ export class ReleaseOrchestrator {
     }
     return this.ledger.transaction(() => {
       const attempt = this.requireLatestAttempt(operationId);
+      if(this.requireRun(attempt.run_id).blueprint_id===edgePlan.id)
+        fail("RECONCILIATION_REQUIRED","No generic Edge receipt transitions.");
       const requestSha256 = sha256(
         canonicalJson({
           operationId,

@@ -1,3 +1,4 @@
+import type { EdgePlanResult } from "@mcp-access-stack/update-control-contract";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ReactNode } from "react";
 import {
@@ -63,6 +64,7 @@ export interface AdminPageViewModel {
   actions: {
     invite: string;
     logout: string;
+    planning?: string;
   };
   users: readonly AdminUserViewModel[];
   error?: string;
@@ -304,6 +306,27 @@ export function renderUserSessionPage(viewModel: UserSessionPageViewModel): stri
   );
 }
 
+export function renderEdgePlanResult(result?: EdgePlanResult): string {
+  const facts = result ? [
+    ["Decision ID", result.decisionId], ["Plan run", result.runId], ["Main commit", result.sourceSha],
+    ["Plan digest", result.planDigest], ["Ledger sequence", String(result.lastSeq)],
+    ["Stage ID", result.stageId], ["Activation ID", result.activationId],
+  ] as const : [];
+  return documentMarkup("Edge plan", <Page wide>
+    <PageHeading eyebrow="Update Center"
+      title={result ? result.status === "planned" ? "Plan registered" : "Plan cancelled" : "Plan status unconfirmed"}
+      description={result ? "This plan does not authorize a workflow or change traffic." :
+        "Look up the original decision ID before any further action. Do not resubmit the request."} />
+    {result ? <Card><CardContent><dl className="grid gap-4">
+      {facts.map(([name, value]) => <div key={name}>
+        <dt className="text-sm font-medium">{name}</dt>
+        <dd className="break-all font-mono text-sm">{value}</dd>
+      </div>)}
+    </dl></CardContent></Card> : null}
+    <a className="font-medium underline" href="/admin">Back to administration</a>
+  </Page>);
+}
+
 export function renderAdminPage(viewModel: AdminPageViewModel): string {
   const csrfField = (
     <input type="hidden" name={viewModel.csrf.name} value={viewModel.csrf.value} />
@@ -354,6 +377,34 @@ export function renderAdminPage(viewModel: AdminPageViewModel): string {
           </Card>
         </div>
       </section>
+      {viewModel.actions.planning ? (
+        <Card>
+          <CardHeader>
+            <CardTitle>Edge plan</CardTitle>
+            <CardDescription>Reserve stage and activation IDs without running a workflow or changing traffic.</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-5">
+            <form action={viewModel.actions.planning} method="post" autoComplete="off" className="grid gap-3">
+              {csrfField}
+              <Label htmlFor="plan-id">Original decision ID</Label>
+              <Input id="plan-id" name="decisionId" required minLength={36} maxLength={36} />
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" name="action" value="lookup" variant="outline">Look up plan</Button>
+                <Button type="submit" name="action" value="register">Register approved plan</Button>
+              </div>
+            </form>
+            <Separator />
+            <form action={viewModel.actions.planning} method="post" autoComplete="off" className="grid gap-3">
+              {csrfField}
+              <Label htmlFor="cancel-plan-id">Original decision ID</Label>
+              <Input id="cancel-plan-id" name="decisionId" required minLength={36} maxLength={36} />
+              <Label htmlFor="cancellation-id">Separate cancellation decision ID</Label>
+              <Input id="cancellation-id" name="cancellationId" required minLength={36} maxLength={36} />
+              <Button type="submit" name="action" value="cancel" variant="destructive">Cancel unstarted plan</Button>
+            </form>
+          </CardContent>
+        </Card>
+      ) : null}
       <section aria-labelledby="users-heading" className="grid gap-4">
         <div className="grid gap-4">
           <h2 id="users-heading" className="text-lg font-semibold tracking-tight">

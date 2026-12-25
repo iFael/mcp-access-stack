@@ -15,6 +15,9 @@ export interface SqliteReleaseLedgerOptions {
   readonly databasePath: string;
   readonly releaseRoot: string;
   readonly busyTimeoutMs?: number;
+  /** Only the isolated read service with an enrolled plan host may pin v5. */
+  readonly existingSchema?: 5;
+  readonly preserveInstalledV5?: boolean;
 }
 
 export type RunDeliveryDestination = "progress" | "audit";
@@ -34,18 +37,35 @@ export class SqliteReleaseLedger {
   private constructor(
     database: DatabaseSync,
     public readonly databasePath: string,
+    public readonly isPinnedV5: boolean,
   ) {
     this.database = database;
   }
 
   public static open(options: SqliteReleaseLedgerOptions): SqliteReleaseLedger {
     const databasePath = resolveLedgerPath(options.databasePath, options.releaseRoot);
+    if(options.existingSchema!==undefined &&
+        (options.existingSchema!==5||!existsSync(databasePath)||lstatSync(databasePath).nlink!==1))
+      fail("LEDGER_SCHEMA_INVALID","Existing v5 database required.");
+    const protect=options.preserveInstalledV5===true && existsSync(databasePath);
     const database = new DatabaseSync(databasePath);
-    const ledger = new SqliteReleaseLedger(database, databasePath);
-
     try {
+      // The installed service has no schema flag. Never silently upgrade a
+      // populated pre-v6 ledger, including in the unauthenticated standby path.
+      let pinned=options.existingSchema===5;
+      if(protect){
+        const data=database.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all();
+        if(data.length){
+          if(!data.some(row=>row.name==="schema_migrations"))fail("LEDGER_SCHEMA_INVALID","Missing history.");
+          const current=database.prepare("SELECT max(version) AS v FROM schema_migrations").get();
+          if(current?.v!==6)pinned=true;
+          if(pinned && lstatSync(databasePath).nlink!==1)fail("LEDGER_SCHEMA_INVALID","Unsafe link.");
+        }
+      }
+      const ledger = new SqliteReleaseLedger(database, databasePath, pinned);
       database.exec("PRAGMA foreign_keys = ON");
       database.exec(`PRAGMA busy_timeout = ${boundedBusyTimeout(options.busyTimeoutMs)}`);
+      if(ledger.isPinnedV5) ledger.verifyV5();
       const journal = database.prepare("PRAGMA journal_mode = WAL").get() as
         | { journal_mode?: string }
         | undefined;
@@ -59,7 +79,8 @@ export class SqliteReleaseLedger {
       if (Number(synchronous?.synchronous) !== 2) {
         fail("LEDGER_SCHEMA_INVALID", "SQLite did not enable FULL synchronous mode.");
       }
-      ledger.migrate();
+      if(ledger.isPinnedV5) ledger.verifyV5();
+      else ledger.migrate();
       if (process.platform !== "win32") chmodSync(databasePath, 0o600);
       return ledger;
     } catch (error) {
@@ -178,6 +199,19 @@ export class SqliteReleaseLedger {
     if (this.closed) return;
     this.database.close();
     this.closed = true;
+  }
+
+  private verifyV5(): void {
+    // Hash of ordered DDL created by 1e9cf46a with the verified v5 migrations.
+    const ddl=this.all("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name");
+    if(createHash("sha256").update(JSON.stringify(ddl)).digest("hex")!=="ae335bc134c99fc64ca3618dd5daf56ee7bcf49413a3ff197a6313ecba442c68")
+      fail("LEDGER_SCHEMA_INVALID","Different ledger structure.");
+    const rows=this.all<{version:number;checksum:string}>("SELECT version,checksum FROM schema_migrations ORDER BY version");
+    if(rows.length!==5||rows.some((row,i)=>{
+      const expected=LEDGER_MIGRATIONS[i];
+      return !expected||row.version!==i+1||expected.version!==row.version||
+        row.checksum!==createHash("sha256").update(expected.sql).digest("hex");
+    }))fail("LEDGER_SCHEMA_INVALID","Different ledger history.");
   }
 
   private migrate(): void {

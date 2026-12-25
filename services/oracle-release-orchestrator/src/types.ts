@@ -48,6 +48,8 @@ export const RELEASE_ACTIONS = [
   "publish_signed_release",
   "verify_release_assets",
   "deploy_edge",
+  "edge_preserve_stage",
+  "edge_preserve_activate",
   "verify_edge_health",
   "prepare_oracle",
   "prepare_windows",

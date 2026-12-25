@@ -1,4 +1,10 @@
 import {
+  EDGE_PLAN_ADMIN_PATH, EDGE_PLAN_LIFETIME_MS, EDGE_PLAN_REPOSITORY, ORACLE_CONTROL_RPC_PATH,
+  ORACLE_CONTROL_SCOPE, parseEdgePlanCommand, parseEdgePlanRequest, parseEdgePlanResult,
+  type EdgePlanCommand,
+} from "@mcp-access-stack/update-control-contract";
+import type { OracleChannelNamespace } from "./oracle-channel.js";
+import {
   EdgeAuthenticationError,
   createBearerChallenge,
   parseScopes,
@@ -14,6 +20,7 @@ import {
 } from "./local-totp.js";
 import {
   renderAdminPage,
+  renderEdgePlanResult,
   renderEnrollmentPage,
   renderInviteCreatedPage,
   renderRecoveryPage,
@@ -194,6 +201,7 @@ type AccessClaims = {
 
 export interface UpdateControlIdentityOAuthConfig {
   publicBaseUrl: URL;
+  planningChannel?: OracleChannelNamespace;
   bootstrapAdminEmail: string;
   totpEncryptionKey: string;
   scopes: string[];
@@ -527,7 +535,10 @@ export class UpdateControlIdentityOAuth {
     const users = await this.listUsers();
     return htmlResponse(renderAdminPage({
       csrf: { name: "csrf", value: context.session.csrfToken },
-      actions: { invite: "/admin/invites", logout: "/admin/logout" },
+      actions: { invite: "/admin/invites", logout: "/admin/logout",
+        ...(this.config.planningChannel && this.isPlanningSession(context)
+          ? { planning: EDGE_PLAN_ADMIN_PATH } : {}),
+      },
       users: users.map((user) => ({
         email: user.email,
         displayName: user.displayName,
@@ -538,6 +549,91 @@ export class UpdateControlIdentityOAuth {
           : {}),
       })),
     }));
+  }
+
+  private isPlanningSession(context: HumanSessionContext): boolean {
+    return context.cookieName === HUMAN_SESSION_COOKIE && context.user.provider === "local-totp" &&
+      context.user.role === "admin" && context.user.status === "active" &&
+      normalizeEmail(context.user.email) === normalizeEmail(this.config.bootstrapAdminEmail) &&
+      context.session.userId === context.user.id && Date.parse(context.session.expiresAt) > Date.now();
+  }
+
+  // The auth controller serializes this request with logout, revocation and OAuth reprovision.
+  // Only the authenticated human session can construct the principal on this internal call.
+  async handleEdgePlan(request: Request): Promise<Response> {
+    const channel = this.config.planningChannel;
+    if (!channel) return jsonResponse({ error: "not_found" }, 404);
+    if (request.method !== "POST") return jsonResponse({ error: "method_not_allowed" }, 405);
+    const issuer = this.config.publicBaseUrl.origin;
+    if (new URL(request.url).href !== issuer + EDGE_PLAN_ADMIN_PATH ||
+        request.headers.get("origin") !== issuer || request.headers.has("authorization")) {
+      return jsonResponse({ error: "invalid_origin" }, 403);
+    }
+    const formDeadline = Date.now() + EDGE_PLAN_LIFETIME_MS;
+    const context = await beforePlanningDeadline(this.requireAdminPost(request), formDeadline);
+    if (context instanceof Response) return context;
+    const fields = context.fields;
+    const action = fields.get("action");
+    const names = ["csrf", "action", "decisionId", ...(action === "cancel" ? ["cancellationId"] : [])];
+    if (fields.size !== names.length || names.some(name => fields.getAll(name).length !== 1)) {
+      return jsonResponse({ error: "invalid_request" }, 400);
+    }
+    // Re-read after consuming the bounded form. A slow POST may have outlived its session.
+    const active = await beforePlanningDeadline(this.readAdminSession(request), formDeadline);
+    if (Date.now() >= formDeadline) return jsonResponse({ error: "planning_unavailable" }, 503);
+    if (!active || !this.isPlanningSession(active) || active.user.id !== context.user.id ||
+        active.session.createdAt !== context.session.createdAt || active.session.csrfToken !== context.session.csrfToken) {
+      return jsonResponse({ error: "admin_auth_required" }, 401);
+    }
+    let command: EdgePlanCommand;
+    try {
+      const now = Date.now();
+      command = parseEdgePlanCommand({
+        method: "edge_plan",
+        arguments: parseEdgePlanRequest({ action, decisionId: fields.get("decisionId"),
+          ...(action === "cancel" ? { cancellationId: fields.get("cancellationId") } : {}),
+        }),
+        principal: {
+          audience: "oracle-edge-planning-v1", issuer, subject: active.user.id, nonce: crypto.randomUUID(),
+          workspaceId: "mcp-access-stack", repositoryId: EDGE_PLAN_REPOSITORY, issuedAt: now,
+          expiresAt: Math.min(Date.parse(active.session.expiresAt), formDeadline),
+        },
+      }, issuer);
+    } catch {
+      return jsonResponse({ error: "invalid_request" }, 400);
+    }
+    const controller = new AbortController();
+    const deadline = command.principal.expiresAt;
+    const rpc = async () => {
+      const response = await channel.get(channel.idFromName(ORACLE_CONTROL_SCOPE)).fetch(
+        new Request("https://oracle-control.internal" + ORACLE_CONTROL_RPC_PATH, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify(command), signal: controller.signal, redirect: "manual", cache: "no-store",
+        }),
+      );
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        throw new Error("Planning unavailable");
+      }
+      const body: unknown = JSON.parse(await readBoundedText(response, 4096));
+      if (!body || typeof body !== "object" || !("result" in body) || Object.keys(body).length !== 1) {
+        throw new Error("Unexpected response");
+      }
+      return parseEdgePlanResult(body.result, command);
+    };
+    try {
+      const result = await beforePlanningDeadline(rpc(), deadline);
+      const current = await beforePlanningDeadline(this.readAdminSession(request), deadline);
+      if (!current || current.key !== active.key || current.session.csrfToken !== active.session.csrfToken || !this.isPlanningSession(current) ||
+          current.user.id !== active.user.id || current.session.createdAt !== active.session.createdAt ||
+          Date.now() >= command.principal.expiresAt) throw new Error("Session changed");
+      return htmlResponse(renderEdgePlanResult(result));
+    } catch {
+      // A lost acknowledgement is never permission to repeat a mutation.
+      return htmlResponse(renderEdgePlanResult(), 503);
+    } finally {
+      controller.abort();
+    }
   }
 
   async createInvite(request: Request): Promise<Response> {
@@ -1883,7 +1979,19 @@ function readCookie(header: string | null, name: string): string | null {
   return null;
 }
 
-async function readBoundedText(request: Request, maximumBytes: number): Promise<string> {
+async function beforePlanningDeadline<T>(pending: Promise<T>, deadline: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Planning deadline")), Math.max(1, deadline - Date.now()));
+    });
+    return await Promise.race([pending, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function readBoundedText(request: Request | Response, maximumBytes: number): Promise<string> {
   const declared = request.headers.get("content-length");
   if (declared !== null && (!/^\d+$/u.test(declared) || Number(declared) > maximumBytes)) {
     await request.body?.cancel();
