@@ -356,7 +356,8 @@ async function publicRun(env, send, reference, now, observe) {
   // missing evidence or any other dispatch since the cutoff closes the gate.
   const history = observe ? reference.diagnosticRuns : reference.priorRuns ?? [];
   if (observe) verify(start >= reference.authorized && run.workflow_id === 374299629
-    && Array.isArray(history) && history.length === 4 && new Set(history.map(([id]) => id)).size === 4, "WINDOW");
+    && Array.isArray(history) && history.length === (reference.rollback ? 5 : 4)
+    && new Set(history.map(([id]) => id)).size === history.length, "WINDOW");
   const reconciled = new Set();
   for (const [id, head] of history) {
     const prior = deploy.find(row => row.id === id);
@@ -587,6 +588,145 @@ const DIAGNOSTIC_WINDOW = {
   diagnosticRuns: [...APPROVAL.priorRuns, [51822579672, "7d6527eea085b3a5be649037dbec5fbc07499ae9"]],
 };
 
+const RELEASE = "qualify-module-assets";
+const RELEASE_WINDOW = {
+  ...DIAGNOSTIC_WINDOW, operationId: "fc3a8a5a-d084-4e1f-878d-2b146b70fd54",
+  authorized: Date.parse("2026-12-25T18:51:05.458Z"),
+  rollback: "66f27a00-7a78-4745-8f70-5e774eddcfa0",
+  diagnosticRuns: [...DIAGNOSTIC_WINDOW.diagnosticRuns, [51828312617, "ddeae48aaca67b4ba4c5a8d7f90dc7c9926ae1c5"]],
+};
+const ASSET_PATH = "/assets/update-control.css";
+const TREE_SHA = "586d9a1f40fe1170ec82557aebbe759d09ff3eac2f2c37bb750e6750a67e6b28";
+const CSS_KEY = "751abdabee9939e4838b4586afd0ceca";
+
+// Only the unprivileged pack step loads the lockfile-pinned hash implementation.
+// The protected reader rechecks all bytes against independent reviewed pins.
+export function releaseManifest(build) {
+  checkReference(build, build.sha, APPROVAL);
+  check(matches(build.sha, /^[a-f0-9]{40}$/), "RELEASE_SHA");
+  const tree = [{ bytes: build.css.length, mime: "text/css", path: ASSET_PATH, sha256: hash(build.css) }];
+  check(hash(JSON.stringify(tree)) === TREE_SHA, "ASSET_TREE");
+  return { tree, treeSha256: TREE_SHA, manifest: { [ASSET_PATH]: { hash: CSS_KEY, size: build.css.length } } };
+}
+
+// Return only fixed labels. Never echo an unexpected binding name, type or value.
+function descriptorIssues(bindings) {
+  if (!Array.isArray(bindings)) return ["missing_list"];
+  const issues = new Set(), seen = new Map();
+  const secrets = new Set([...REQUIRED, ...PAIRS.flat()]);
+  const plain = ["MCP_UPDATE_CONTROL_PUBLIC_URL", "UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL",
+    "UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED", "UPDATE_CONTROL_ORACLE_PLAN_ENABLED"];
+  for (const b of bindings) {
+    if (!record(b) || typeof b.name !== "string") { issues.add("invalid_entry"); continue; }
+    if (seen.has(b.name)) issues.add("duplicate_name");
+    seen.set(b.name, b);
+    if (secrets.has(b.name)) {
+      if (b.type !== "secret_text") issues.add("secret_type");
+      if (Object.keys(b).some(k => !["name", "type"].includes(k))) issues.add("secret_extra_field");
+    } else if (Object.hasOwn(DURABLE, b.name)) {
+      if (b.type !== "durable_object_namespace") issues.add("namespace_type");
+      if (b.class_name !== DURABLE[b.name]) issues.add("class_mismatch");
+      if (!matches(b.namespace_id, ID)) issues.add("namespace_format");
+      if (b.script_name || b.environment || b.namespace) issues.add("external_namespace");
+      if (Object.keys(b).some(k => !["name", "type", "class_name", "namespace_id"].includes(k)))
+        issues.add("namespace_extra_field");
+    } else if (plain.includes(b.name)) {
+      if (b.type !== "plain_text" || typeof b.text !== "string" || !b.text) issues.add("variable_shape");
+      if (Object.keys(b).some(k => !["name", "type", "text"].includes(k))) issues.add("variable_extra_field");
+      if (b.name === plain[3] && b.text !== "0") issues.add("plan_enabled");
+      if (b.name === plain[2] && !["0", "1"].includes(b.text)) issues.add("dispatch_flag");
+    } else {
+      issues.add(b.type === "secret_text" ? "unknown_secret" :
+        b.type === "plain_text" ? "unknown_variable" :
+        b.type === "durable_object_namespace" ? "unknown_namespace" : "unapproved_type");
+    }
+  }
+  if (!REQUIRED.every(k => seen.has(k))) issues.add("missing_secret");
+  if (!PAIRS.every(([a, b]) => seen.has(a) === seen.has(b))) issues.add("unpaired_secret");
+  if (!plain.slice(0, 2).every(k => seen.has(k))) issues.add("missing_variable");
+  const namespaces = Object.keys(DURABLE).map(k => seen.get(k)?.namespace_id);
+  if (!namespaces.every(Boolean)) issues.add("missing_namespace");
+  else if (new Set(namespaces).size !== namespaces.length) issues.add("shared_namespace");
+  return [...issues].sort();
+}
+
+// No object data or storage calls. Retain metadata only for the two classes of this Worker.
+async function readNamespaces(cf) {
+  const ids = new Set(), local = [];
+  let total;
+  for (let page = 1; page <= 100; page++) {
+    const doc = await cf("namespaces", "durable_objects/namespaces?page=" + page + "&per_page=100", page);
+    check(doc?.accepted && completePage(doc, page), "NAMESPACE_PAGE");
+    total ??= doc.result_info.total_count;
+    check(total === doc.result_info.total_count, "NAMESPACE_TOTAL");
+    for (const row of doc.result) {
+      check(record(row) && matches(row.id, ID), "NAMESPACE_ID");
+      check(!ids.has(row.id), "NAMESPACE_DUPLICATE");
+      check(typeof row.script === "string" && row.script.length > 0, "NAMESPACE_SCRIPT");
+      ids.add(row.id);
+      if (row.script === WORKER) local.push({ id: row.id, class: row.class, sqlite: row.use_sqlite });
+    }
+    if (ids.size === total) return { total, local: local.sort((a, b) => a.id.localeCompare(b.id)) };
+  }
+  throw new Denial("UC_CANDIDATE_NAMESPACE_LIMIT");
+}
+
+function releaseChecks(state, flags, reference) {
+  const { version: v, inventory, deployment, namespaces } = state;
+  const bindings = v?.bindings;
+  const issues = descriptorIssues(bindings);
+  const local = namespaces?.local;
+  const expected = deployment?.versions?.[0]?.version_id;
+  const namespaceMatch = verifies(() => local.length === 2 && Object.entries(DURABLE).every(([name, cls]) =>
+    local.some(row => row.class === cls && row.id === bindings.find(b => b.name === name)?.namespace_id)));
+  const lifecycle = v?.exports_reconciliation;
+  const config = v?.assets?.config;
+  const knownRouting = record(config) && Object.keys(config).every(k =>
+    ["base_path", "html_handling", "not_found_handling", "run_worker_first"].includes(k))
+    && (config.base_path === undefined || config.base_path === "/")
+    && (config.html_handling === undefined || config.html_handling === "auto-trailing-slash")
+    && (config.not_found_handling === undefined || config.not_found_handling === "none")
+    && (config.run_worker_first === undefined || config.run_worker_first === false);
+  const knownFields = new Set(["id", "number", "created_on", "author_id", "author_email", "source",
+    "startup_time_ms", "annotations", "assets", "bindings", "env", "compatibility_date",
+    "compatibility_flags", "exports", "exports_reconciliation", "main_module", "migration_tag",
+    "migrations", "modules", "urls", "aliases"]);
+  const extraFields = record(v) ? Object.keys(v).filter(k => !knownFields.has(k)).length : null;
+  // Code-only gates remain visible as observations, not claims about the new asset tree.
+  const { css, manifest, aliasesExplicitlyEmpty, stageExports, exports, stageInspection, ...common } = flags;
+  const checks = {
+    ...common,
+    activeCssReadable: state.asset.css?.length > 0,
+    exactRollback: flags.base && expected === reference.rollback && v?.id === reference.rollback,
+    rollbackRank: flags.inventory && flags.latestActive && inventory.versions
+      .filter(row => row.number > v?.number).length < 100,
+    namespaceCoverage: Boolean(namespaces),
+    namespaceMatch,
+    sqlite: namespaceMatch && local.every(row => row.sqlite === true),
+    descriptorPolicy: !issues.length && flags.descriptors,
+    legacyMode: flags.migration && record(v) && !Object.hasOwn(v, "exports"),
+    reconciliation: record(v) && (lifecycle === undefined || (record(lifecycle) &&
+      Object.values(lifecycle).every(empty))),
+    aliasConflictFree: record(v) && (!Object.hasOwn(v, "aliases") || aliasesExplicitlyEmpty),
+    routingShape: knownRouting,
+    knownVersionFields: extraFields === 0,
+  };
+  return { checks, issues, extraFields, namespaceCount: local?.length ?? null,
+    sqliteReported: Boolean(local?.length) && local.every(row => typeof row.sqlite === "boolean"),
+    exportsPresent: record(v) && Object.hasOwn(v, "exports"),
+    reconciliationPresent: record(v) && Object.hasOwn(v, "exports_reconciliation"),
+    activeCssBytes: state.asset.css?.length ?? null,
+    legacyObservations: { css, manifest, aliasesExplicitlyEmpty, stageExports, exports, stageInspection } };
+}
+
+// Build a non-executable binding projection. Never serialize env, text or secret material.
+export function inheritedBindings(version, rollback) {
+  check(matches(rollback, UUID) && version?.id === rollback &&
+    !descriptorIssues(version.bindings).length, "INHERIT");
+  return [...descriptors(version.bindings).keys()].sort().map(name =>
+    ({ name, type: "inherit", version_id: rollback }));
+}
+
 function errorShape(doc) {
   if (!Object.hasOwn(doc, "errors")) return "missing";
   const errors = doc.errors;
@@ -694,6 +834,14 @@ async function observeWorker(get, env, reference, gate, origin) {
   const deployments = await cf("deployments", script + "/deployments");
   const subdomain = (await cf("subdomain", script + "/subdomain"))?.result;
   const routePage = await cf("routes", script + "/routes?show_zonename=true");
+  let namespaces, namespaceError;
+  if (reference.rollback) {
+    try { namespaces = await readNamespaces(cf); }
+    catch (error) {
+      namespaceError = error instanceof Denial && /^UC_CANDIDATE_NAMESPACE_[A-Z]+$/.test(error.message)
+        ? error.message : "unverified";
+    }
+  }
   const routes = routePage?.result;
   const worker = metadata?.result;
   const target = worker?.name === WORKER && matches(worker?.id, ID);
@@ -722,7 +870,7 @@ async function observeWorker(get, env, reference, gate, origin) {
   const version = detail?.result;
   const manifestSha256 = version?.assets?.asset_manifest_sha256;
   const bindings = version?.bindings;
-  const state = { accountId: env.CLOUDFLARE_ACCOUNT_ID, environment: "production",
+  const state = { namespaces, accountId: env.CLOUDFLARE_ACCOUNT_ID, environment: "production",
     worker, deployment, subdomain, routes, inventory, version, etagSha256: detail?.etagSha256,
     asset: { versionId: active?.version_id, path: "/assets/update-control.css", css, manifestSha256 } };
   const intent = { accountId: state.accountId, workerId: worker?.id, deploymentId: deployment?.id,
@@ -797,7 +945,20 @@ async function observeWorker(get, env, reference, gate, origin) {
     if (!Object.hasOwn(entry, "state")) return "implicit";
     return ["created", "active", "expecting-transfer"].includes(entry.state) ? entry.state : "other";
   });
-  return { state, flags, exportsState, pages: page, count: rows.length,
+  const release = reference.rollback ? releaseChecks(state, flags, reference) : undefined;
+  if (release?.checks.descriptorPolicy && release.checks.exactRollback)
+    release.inheritedCount = inheritedBindings(version, reference.rollback).length;
+  return { state, flags: release?.checks ?? flags, exportsState, pages: page, count: rows.length,
+    ...(release && { descriptorIssues: release.issues, namespaceError,
+      extraVersionFields: release.extraFields,
+      ...(release.checks.exactRollback && release.checks.detailEnvelope && target && {
+        deploymentId: deployment.id, rollbackId: active.version_id }),
+      namespaceIdsDistinct: verifies(() => new Set(Object.keys(DURABLE).map(name =>
+        bindings.find(b => b.name === name).namespace_id)).size === 2 && flags.namespaceIds),
+      namespaceCount: release.namespaceCount, sqliteReported: release.sqliteReported,
+      inheritanceCount: release.inheritedCount ?? null, reconciliationPresent: release.reconciliationPresent,
+      exportsPresent: release.exportsPresent, activeCssBytes: release.activeCssBytes,
+      legacyObservations: release.legacyObservations }),
     modules: Array.isArray(version?.modules) ? version.modules.length : null,
     aliasesPresent: record(version) && Object.hasOwn(version, "aliases"),
     manifestField: record(version?.assets) && Object.hasOwn(version.assets, "asset_manifest_sha256"),
@@ -807,7 +968,7 @@ async function observeWorker(get, env, reference, gate, origin) {
 }
 
 export async function diagnoseVersions(env, event, report, { send, now, reference }) {
-  operator(env, event, DIAGNOSTIC);
+  operator(env, event, reference.rollback ? RELEASE : DIAGNOSTIC);
   const account = env.CLOUDFLARE_ACCOUNT_ID;
   const origin = env.MCP_UPDATE_CONTROL_PUBLIC_URL?.replace(/\/$/, "");
   check(matches(account, ID) && hash(account) === reference.accountHash
@@ -834,11 +995,20 @@ export async function diagnoseVersions(env, event, report, { send, now, referenc
     valid = valid && stable && Object.values(summary.flags).every(v => v === true);
     check(!context.stop && now() < gate.deadline, "WINDOW");
   }
+  if (reference.rollback) {
+    // No GET proves an asset session grant. No authenticated pre-write receipt
+    // or global writer fence is exposed to this job. Never probe with a POST.
+    report({ status: "release_hold", readChecksPassed: valid, rounds: 2,
+      assetSessionAuthority: "unverified", durablePrewrite: "unverified",
+      externalPublisherExclusion: "unverified", aliasInventory: "unverified",
+      lifecycleAndRollbackEligibility: "requires_review", attempted: false });
+    throw new Denial(valid ? "UC_CANDIDATE_EXTERNAL_PROOF_REQUIRED" : "UC_CANDIDATE_QUALIFICATION_INCOMPLETE");
+  }
   check(valid, "QUALIFICATION_INCOMPLETE");
   report({ status: "get_checks_passed", operationId: reference.operationId, rounds: 2 });
 }
 
-function writeBuild(env, bootstrap) {
+async function writeBuild(env, bootstrap, release = false) {
   check(env.GITHUB_REF === "refs/heads/main" && env.GITHUB_REPOSITORY === REPO
     && env.GITHUB_REPOSITORY_ID === "1379020190" && env.GITHUB_RUN_ATTEMPT === "1"
     && resolve(env.RUNNER_TEMP) === env.RUNNER_TEMP, "PACK_SCOPE");
@@ -846,6 +1016,11 @@ function writeBuild(env, bootstrap) {
   if (bootstrap) checkReference(build, env.GITHUB_SHA, APPROVAL);
   const { sha, js, css } = build;
   const manifest = { sha, worker: WORKER, jsSha256: hash(js), cssSha256: hash(css), configSha256: CONFIG_SHA };
+  if (release) {
+    const { hash: blake3 } = await import("blake3-wasm");
+    check(blake3(css.toString("base64") + "css").toString("hex").slice(0, 32) === CSS_KEY, "ASSET_KEY");
+    manifest.assets = releaseManifest(build);
+  }
   const out = join(env.RUNNER_TEMP, "uc-code-only");
   mkdirSync(out);
   mkdirSync(join(out, "assets"));
@@ -870,35 +1045,45 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         { send: fetch, now: Date.now, reference: DIAGNOSTIC_WINDOW });
     } else if (mode === "--pack-off") {
       check(env.GITHUB_EVENT_NAME === "push", "PACK_SCOPE");
-      writeBuild(env, false);
+      await writeBuild(env, false);
     } else {
       const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
-      operator(env, event);
-      if (mode === "--pack-bootstrap") {
-        writeBuild(env, true);
+      const release = mode === "--qualify-release" || mode === "--pack-release";
+      operator(env, event, release ? RELEASE : CHOICE);
+      if (mode === "--pack-bootstrap" || mode === "--pack-release") {
+        await writeBuild(env, true, release);
       } else {
-        check(mode === "--bootstrap-stage" && resolve(env.RUNNER_TEMP) === env.RUNNER_TEMP
+        check((mode === "--bootstrap-stage" || mode === "--qualify-release") && resolve(env.RUNNER_TEMP) === env.RUNNER_TEMP
           && execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim() === env.GITHUB_SHA
           && hash(readFileSync(ROOT + "wrangler.jsonc")) === CONFIG_SHA, "CHECKOUT");
         const dir = join(env.RUNNER_TEMP, "uc-code-only");
+        check(realpathSync(dir) === dir, "ARTIFACT");
         check(equal(readdirSync(dir).sort(), ["assets", "build.json", "worker.js"]), "ARTIFACT");
         exactFiles(join(dir, "assets"), ["update-control.css"]);
         for (const file of ["worker.js", "build.json"]) {
           const path = join(dir, file);
           check(realpathSync(path) === path, "ARTIFACT");
         }
-        check(equal(JSON.parse(readFileSync(join(dir, "build.json"), "utf8")), {
-          sha: env.GITHUB_SHA, worker: WORKER, jsSha256: APPROVAL.js, cssSha256: APPROVAL.css,
-          configSha256: CONFIG_SHA,
-        }), "MANIFEST");
         const build = { sha: env.GITHUB_SHA, js: readFileSync(join(dir, "worker.js")),
           css: readFileSync(join(dir, "assets/update-control.css")) };
+        const manifest = { sha: env.GITHUB_SHA, worker: WORKER, jsSha256: APPROVAL.js,
+          cssSha256: APPROVAL.css, configSha256: CONFIG_SHA };
+        if (release) manifest.assets = releaseManifest(build);
+        check(equal(JSON.parse(readFileSync(join(dir, "build.json"), "utf8")), manifest), "MANIFEST");
         const report = row => {
           const line = JSON.stringify(row);
           console.log(line);
           appendFileSync(env.GITHUB_STEP_SUMMARY, "    " + line + "\n\n");
         };
-        await bootstrapOnce(env, event, build, report, { send: fetch, now: Date.now, reference: APPROVAL });
+        if (release) {
+          check(matches(env.UC_ARCHIVE_ID, /^[1-9][0-9]{0,15}$/)
+            && matches(env.UC_ARCHIVE_DIGEST, HASH), "ARCHIVE");
+          report({ status: "release_package", ...manifest, artifactId: env.UC_ARCHIVE_ID,
+            archiveSha256: env.UC_ARCHIVE_DIGEST });
+          await diagnoseVersions(env, event, report, { send: fetch, now: Date.now, reference: RELEASE_WINDOW });
+        } else {
+          await bootstrapOnce(env, event, build, report, { send: fetch, now: Date.now, reference: APPROVAL });
+        }
       }
     }
   } catch (error) {

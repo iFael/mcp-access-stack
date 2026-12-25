@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { bootstrapOnce, checkedBuild, diagnoseVersions, stageCodeOnly } from "./update-control-code-only.mjs";
+import { bootstrapOnce, checkedBuild, diagnoseVersions, stageCodeOnly, inheritedBindings, releaseManifest } from "./update-control-code-only.mjs";
 
 const uuid = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
 const hash = b => createHash("sha256").update(b).digest("hex");
@@ -822,4 +822,118 @@ test("documented created does not qualify or open the existing stage gate", asyn
   stage.state.version.exports.UpdateControlAuthState.state = "created";
   await assert.rejects(stage.go(), /EXPORTS/);
   assert.equal(stage.writes.length, 0);
+});
+
+function releaseFixture() {
+  const f = diagnosticFixture();
+  f.event.inputs.operation = "qualify-module-assets";
+  const v = f.state.version;
+  f.response = (doc, list) => {
+    if (list) return Response.json({ ...doc, errors: null, result_info: { ...doc.result_info, per_page: 100 } });
+  };
+  f.reference.rollback = v.id;
+  const prior = { ...structuredClone(f.prior), id: 23, head_sha: "9".repeat(40) };
+  f.queue.push(prior);
+  f.reference.diagnosticRuns.push([prior.id, prior.head_sha]);
+  delete v.exports;
+  delete v.aliases;
+  delete v.assets.asset_manifest_sha256;
+  f.state.asset.css = Uint8Array.of(1);
+  f.namespaces = v.bindings.filter(b => b.namespace_id).map(b =>
+    ({ class: b.class_name, script: worker, id: b.namespace_id, use_sqlite: true }));
+  const previous = f.send;
+  f.send = async (url, init) => {
+    if (!url.includes("/durable_objects/")) return previous(url, init);
+    assert.equal(url, "https://api.cloudflare.com/client/v4/accounts/" + f.env.CLOUDFLARE_ACCOUNT_ID
+      + "/workers/durable_objects/namespaces?page=1&per_page=100");
+    const count = f.namespaces.length;
+    return Response.json({ success: true, errors: [], result: f.namespaces,
+      result_info: { page: 1, per_page: 100, count, total_count: count } });
+  };
+  return f;
+}
+
+test("two release observations can pass local checks but cannot prove external authority", async () => {
+  const f = releaseFixture();
+  await assert.rejects(f.diagnose(), /EXTERNAL_PROOF_REQUIRED/);
+  assertPrivate(f);
+  assert.equal(f.calls.length, 28);
+  assert.equal(f.observations().length, 2);
+  for (const o of f.observations()) {
+    assert.equal(o.namespaceCount, 2);
+    assert.ok(o.flags.exactRollback && o.flags.sqlite && o.flags.legacyMode && o.flags.namespaceMatch);
+    assert.ok(!o.legacyObservations.css && !o.legacyObservations.manifest && !o.legacyObservations.aliasesExplicitlyEmpty);
+    assert.equal(o.inheritanceCount, f.state.version.bindings.length);
+  }
+  assert.equal(f.records.at(-1).assetSessionAuthority, "unverified");
+  assert.equal(f.records.at(-1).durablePrewrite, "unverified");
+  assert.equal(f.records.at(-1).attempted, false);
+  assert.ok(!f.records.some(row => row.status === "get_checks_passed"));
+});
+
+for (const [label, mutate, flag] of [
+  ["different rollback", f => f.reference.rollback = uuid(99), "exactRollback"],
+  ["unknown storage", f => delete f.namespaces[0].use_sqlite, "sqlite"],
+  ["KV", f => f.namespaces[0].use_sqlite = false, "sqlite"],
+  ["other script", f => f.namespaces[1].script = "sensitive", "namespaceMatch"],
+  ["other class", f => f.namespaces[0].class = "sensitive", "namespaceMatch"],
+  ["missing ID", f => delete f.namespaces[0].id, "namespaceCoverage"],
+  ["duplicate ID", f => f.namespaces.push(f.namespaces[0]), "namespaceCoverage"],
+  ["new namespace", f => f.namespaces.push({ ...f.namespaces[0], id: "a".repeat(32) }), "namespaceMatch"],
+  ["transfer", f => f.state.version.exports_reconciliation = { transferred: ["sensitive"] }, "reconciliation"],
+  ["lifecycle", f => f.state.version.exports = { sensitive: { state: "created" } }, "legacyMode"],
+  ["migration", f => f.state.version.migrations = { new_tag: "sensitive" }, "migration"],
+  ["alias", f => f.state.version.aliases = ["sensitive"], "aliasConflictFree"],
+  ["unexpected asset setting", f => f.state.version.assets.config.sensitive = true, "routingShape"],
+  ["unknown property", f => f.state.version.bindings[0].extra = "sensitive", "descriptorPolicy"],
+  ["preview", f => f.state.subdomain.previews_enabled = true, "subdomain"],
+]) test("release is blocked by " + label, async () => {
+  const f = releaseFixture();
+  mutate(f);
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.equal(f.observations().length, 2);
+  assert.ok(f.observations().every(o => !o.flags[flag]));
+});
+
+test("release reports multiple descriptor reasons without binding data", async () => {
+  const f = releaseFixture();
+  const b = f.state.version.bindings;
+  b[2].value = "sensitive";
+  b.push(descriptor("sensitive", "sensitive"), b[0]);
+  b[5].name = "sensitive";
+  b[7].script_name = "sensitive";
+  b[8].namespace_id = b[7].namespace_id;
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  for (const issue of ["secret_extra_field", "duplicate_name", "unknown_variable", "unknown_secret",
+    "external_namespace", "unpaired_secret", "shared_namespace"]) {
+    assert.ok(f.observations()[0].descriptorIssues.includes(issue), issue);
+  }
+  assert.throws(() => inheritedBindings(f.state.version, f.reference.rollback), /INHERIT/);
+});
+
+test("release projection pins every binding to one UUID without transferring values", () => {
+  const f = releaseFixture();
+  const v = f.state.version;
+  const result = inheritedBindings(v, v.id);
+  assert.deepEqual(result, v.bindings.map(b => b.name).sort().map(name =>
+    ({ name, type: "inherit", version_id: v.id })));
+  for (const id of [undefined, "latest", v.id.slice(0, 8), uuid(88)])
+    assert.throws(() => inheritedBindings(v, id), /INHERIT/);
+  assert.throws(() => releaseManifest(local), /REFERENCE_BYTES/);
+});
+
+test("release never retries an uncertain read or uses a previous operation", async () => {
+  const f = releaseFixture();
+  f.intercept = (url, raw) => url.pathname.includes("durable_objects")
+    ? new Response("sensitive", { status: 429 }) : raw;
+  await assert.rejects(f.diagnose(), /WINDOW/);
+  assertPrivate(f);
+  assert.equal(f.calls.filter(c => c.path.includes("durable_objects")).length, 1);
+  const other = releaseFixture();
+  other.queue.pop();
+  await assert.rejects(other.diagnose(), /PRIOR_RUN/);
+  assertPrivate(other);
+  assert.ok(other.calls.every(c => c.service === "github"));
 });
