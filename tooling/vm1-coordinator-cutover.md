@@ -110,6 +110,29 @@ The authority checks the same boot, invocation, pins, sealed slot and durable
 claim. The unprivileged stage must return a proof for the exact input after
 cleanup. It may never select a command, service, destination or approval.
 
+### Isolated stage
+
+Build the data-only verifier with the same clean-main bundle command and
+an additional final `--stage` argument. Use a separate output file. The
+independent administrator must provision the verified `stage.pyz` at the
+same protected parent as `verify.pyz`, root:root mode 0444, readable by the
+dedicated staging identity. The static unit installer neither provisions
+this identity nor grants access to it. A pre-existing private empty
+`/run/mcp-vm1-private-stage` must belong to that UID and GID, mode 0700.
+Verify isolation from the producer, controller, supervisor, authority,
+reader, network and release service before using the adapter.
+
+The parent supplies the role, verified program hash and a live scope
+check. It invokes only the installed Python verifier as the dedicated
+unprivileged identity with an empty supplementary group list. A bounded
+request and archive travel on stdin. The worker validates the manifest,
+materializes and verifies the complete tree in disposable storage and
+cleans it up. Its response binds the exact request, one-time challenge,
+UID, GID, groups and scratch directory identity. The parent checks the
+original archive, program, empty scratch directory and authority again.
+No candidate code runs. A timeout, stale proof or leftover data blocks
+the pause. Retain uncertain evidence for independent reconciliation.
+
 The supervisor holds one maintenance lock and updates the existing receipt.
 It pauses the channel before the API, verifies offline writer exclusion on
 Linux, validates the existing v5 DDL, checksums, integrity, foreign keys and

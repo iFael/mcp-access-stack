@@ -16,14 +16,22 @@ from vm1_provision import PAYLOAD, UNIT
 
 
 def build(repo, source):
+    return _build(repo, source, "vm1_provision")
+
+
+def build_stage(repo, source):
+    return _build(repo, source, "vm1_stage")
+
+
+def _build(repo, source, entry):
     require(SHA.fullmatch(source) is not None)
     files = {"sourceCommit": source.encode("ascii")}
-    for name in ("vm1_provision", "vm1_package", "vm1_authority",
+    for name in (entry, "vm1_package", "vm1_authority",
                  "maintenance_with_sealed_slot", "sealed_pid1", "sealed_slot"):
         path = repo / "tooling" / (name + ".py")
         require(path.is_file() and not path.is_symlink())
-        files["__main__.py" if name == "vm1_provision" else path.name] = path.read_bytes()
-    for name in PAYLOAD:
+        files["__main__.py" if name == entry else path.name] = path.read_bytes()
+    for name in PAYLOAD if entry == "vm1_provision" else ():
         path = repo / ("deploy/linux" if name == UNIT else "tooling") / name
         require(path.is_file() and not path.is_symlink())
         data = path.read_bytes()
@@ -40,7 +48,7 @@ def build(repo, source):
 
 
 def main(args):
-    require(os.geteuid() != 0 and len(args) == 2)
+    require(os.geteuid() != 0 and (len(args) == 2 or (len(args) == 3 and args[2] == "--stage")))
     repo = Path(__file__).resolve().parents[1]
     output = Path(args[1])
     require(output.is_absolute() and output.parent.resolve(strict=True) == output.parent
@@ -55,7 +63,7 @@ def main(args):
                 and not git("status", "--porcelain=v1", "--untracked-files=all"))
 
     exact()
-    data = build(repo, args[0])
+    data = build_stage(repo, args[0]) if len(args) == 3 else build(repo, args[0])
     exact()
     with os.fdopen(os.open(output, os.O_WRONLY | os.O_EXCL | os.O_NOFOLLOW | os.O_CREAT, 0o600), "wb") as stream:
         stream.write(data)
