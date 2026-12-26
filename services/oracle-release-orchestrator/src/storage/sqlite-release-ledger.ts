@@ -38,15 +38,16 @@ export class SqliteReleaseLedger {
     database: DatabaseSync,
     public readonly databasePath: string,
     public readonly isPinnedV5: boolean,
+    private readonly initialFile: string | undefined,
   ) {
     this.database = database;
   }
 
   public static open(options: SqliteReleaseLedgerOptions): SqliteReleaseLedger {
     const databasePath = resolveLedgerPath(options.databasePath, options.releaseRoot);
-    if(options.existingSchema!==undefined &&
-        (options.existingSchema!==5||!existsSync(databasePath)||lstatSync(databasePath).nlink!==1))
+    if(options.existingSchema!==undefined && (options.existingSchema!==5||!existsSync(databasePath)))
       fail("LEDGER_SCHEMA_INVALID","Existing v5 database required.");
+    const initialFile = options.existingSchema === 5 ? fileIdentity(databasePath) : undefined;
     const protect=options.preserveInstalledV5===true && existsSync(databasePath);
     const database = new DatabaseSync(databasePath);
     try {
@@ -64,7 +65,9 @@ export class SqliteReleaseLedger {
           if(pinned && lstatSync(databasePath).nlink!==1)fail("LEDGER_SCHEMA_INVALID","Unsafe link.");
         }
       }
-      const ledger = new SqliteReleaseLedger(database, databasePath, pinned);
+      if (initialFile && initialFile !== fileIdentity(databasePath))
+        fail("LEDGER_SCHEMA_INVALID", "Ledger replaced during open.");
+      const ledger = new SqliteReleaseLedger(database, databasePath, pinned, initialFile);
       database.exec("PRAGMA foreign_keys = ON");
       database.exec(`PRAGMA busy_timeout = ${boundedBusyTimeout(options.busyTimeoutMs)}`);
       if(ledger.isPinnedV5) ledger.verifyV5();
@@ -203,6 +206,29 @@ export class SqliteReleaseLedger {
     this.closed = true;
   }
 
+  /** One deferred, read-only snapshot of the same ledger the process serves. */
+  public assertReaderSettled(): void {
+    this.assertOpen();
+    if (!this.isPinnedV5 || !this.initialFile || fileIdentity(this.databasePath) !== this.initialFile)
+      fail("LEDGER_SCHEMA_INVALID", "Expected the installed v5 ledger.");
+    this.database.exec("BEGIN DEFERRED");
+    try {
+      this.verifyV5();
+      if (this.get(`
+        SELECT 1 FROM release_runs WHERE status IN ('running','paused_outcome_unknown')
+          OR (status='planned' AND blueprint_id='uc-worker-reservation')
+        UNION ALL SELECT 1 FROM step_attempts WHERE status IN ('intent_recorded','outcome_unknown')
+        UNION ALL SELECT 1 FROM run_steps WHERE status IN ('in_progress','outcome_unknown')
+        UNION ALL SELECT 1 FROM run_health_gates WHERE status='outcome_unknown'
+        UNION ALL SELECT 1 FROM mutation_receipts WHERE state!='completed' LIMIT 1
+      `)) fail("RECONCILIATION_REQUIRED", "Unsettled reader.");
+    } finally {
+      this.database.exec("ROLLBACK");
+    }
+    if (fileIdentity(this.databasePath) !== this.initialFile)
+      fail("LEDGER_SCHEMA_INVALID", "Ledger replaced during read.");
+  }
+
   private verifyV5(): void {
     // Hash of ordered DDL created by 1e9cf46a with the verified v5 migrations.
     const ddl=this.all("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name");
@@ -266,6 +292,12 @@ export class SqliteReleaseLedger {
       fail("LEDGER_SCHEMA_INVALID", "SQLite release ledger is closed.");
     }
   }
+}
+
+function fileIdentity(file: string): string {
+  const s = lstatSync(file, { bigint: true });
+  if (!s.isFile() || s.nlink !== 1n) fail("LEDGER_SCHEMA_INVALID", "Unsafe ledger link.");
+  return [s.dev, s.ino].join(":");
 }
 
 function resolveLedgerPath(databasePath: string, releaseRoot: string): string {

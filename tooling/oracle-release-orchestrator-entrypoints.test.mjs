@@ -1,4 +1,5 @@
 import "./testing/edge-plan-worker-reservation.mjs";
+import "./testing/vm1-runtime-readback.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -131,6 +132,11 @@ test("read API main starts and stays alive when invoked through a symlink", asyn
     }, "read API");
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { runs: [], nextCursor: null, hasMore: false });
+    const health = await fetch(`http://127.0.0.1:${port}/internal/v1/runtime-health`, {
+      headers: { authorization: `Bearer ${token}`, "x-mcp-challenge": "a".repeat(64) },
+      signal: AbortSignal.timeout(1000),
+    });
+    assert.equal(health.status, 404, "an unpinned reader cannot attest a VM1 release");
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(processState.state.finished, false, "read API process should remain alive");
     const stopped = await stopChild(processState);
