@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import tarfile
+from uuid import uuid4
 
 from maintenance_with_sealed_slot import API, CHANNEL, sync_directory, unique_object
 from sealed_pid1 import UNIT
@@ -145,23 +147,34 @@ def verify_tree(root, source, manifest_pin):
 
 def prepare_files(root, entries, guard):
     # A newly reserved, private release only. Never overwrite an existing tree.
+    # Built aside and renamed, so a failed attempt never occupies the release name.
     guard()
     owned_directory(root.parent)
-    root.mkdir(mode=0o755)
-    dirs = {root}
-    for name, data in entries.items():
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-        directory = path.parent
-        while directory not in dirs:
-            owned_directory(directory)
-            dirs.add(directory)
-            directory = directory.parent
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644), "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-    for directory in sorted(dirs, key=lambda d: -len(d.parts)):
-        sync_directory(directory)
-    sync_directory(root.parent)
-    guard()
+    require(not os.path.lexists(root))
+    stage = root.parent / (".preparing-" + uuid4().hex)
+    stage.mkdir(mode=0o700)
+    try:
+        dirs = {stage}
+        for name, data in entries.items():
+            path = stage / name
+            for directory in reversed(path.parents):
+                if directory.is_relative_to(stage) and directory not in dirs:
+                    directory.mkdir(mode=0o700, exist_ok=True)
+                    dirs.add(directory)
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as stream:
+                stream.write(data)
+                # Explicit modes: the DynamicUser services must read the release
+                # whatever the supervisor's umask is.
+                os.fchmod(stream.fileno(), 0o644)
+                stream.flush()
+                os.fsync(stream.fileno())
+        for directory in sorted(dirs, key=lambda d: -len(d.parts)):
+            directory.chmod(0o755)
+            sync_directory(directory)
+        guard()
+        require(not os.path.lexists(root))
+        os.rename(stage, root)
+        sync_directory(root.parent)
+    finally:
+        if os.path.lexists(stage):
+            shutil.rmtree(stage)

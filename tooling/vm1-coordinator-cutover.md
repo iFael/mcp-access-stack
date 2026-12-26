@@ -76,6 +76,35 @@ independent observation. A terminal receipt describes the recorded operation,
 not current service health or permission to activate.
 Never restore a snapshot over later effects. Never reopen the legacy route.
 
+## Boot fence
+
+Stopping a unit does not survive a reboot. Before the release pointer moves,
+the host must keep API and channel from starting on boot and prove it
+(`fence_units`, `units_fenced`). A successful preparation stays fenced until a
+separate activation decision; recovery lifts the fence only after the previous
+pointer is verified. The host adapter chooses the mechanism, for example
+disabling the units and reading back `is-enabled`, and must qualify it on the
+real host. `systemctl mask` cannot replace a unit file installed in
+`/etc/systemd/system`.
+
+## After a reboot during an operation
+
+`reconcile` requires the original boot, so it keeps answering `outcome_unknown`
+and every later operation stays blocked. This is deliberate: no tool resolves
+it. With a separate administrative decision, an operator must:
+
+1. Confirm API and channel are stopped and fenced. Do not start them yet.
+2. Read the receipt. Keep it and the snapshot; never restore the snapshot.
+3. Confirm the ledger still matches `ledgerSha256`, when recorded. If it does
+   not, stop here.
+4. Verify the `expectedCurrentSha` tree against its manifest and point
+   `current` at it.
+5. Lift the fence, start the API, check health, then start the channel only if
+   `channelWasActive` was true.
+6. Move the receipt out of the state directory into the incident record.
+
+This procedure has not been rehearsed.
+
 ## Local verification
 
 Run as an unprivileged Linux user with a private writable temporary directory.

@@ -42,6 +42,11 @@ class SupervisorHost(Protocol):
     def stop_channel(self) -> None: ...
     def stop_api(self) -> None: ...
     def prepared(self, target: str) -> bool: ...
+    # Stopping does not survive a reboot. units_fenced is True only while neither
+    # API nor channel can start on boot; unfence restores both or raises.
+    def fence_units(self) -> None: ...
+    def units_fenced(self) -> bool: ...
+    def unfence_units(self) -> None: ...
     def rollback_compatible(self, source: str) -> bool: ...
     def start_previous_api(self) -> None: ...
     def start_previous_channel(self) -> None: ...
@@ -166,6 +171,8 @@ class Coordinator:
         require(self.units() == ("active", "inactive") and self.pointer() == self.previous and self.authorized())
         self.host.stop_api()
         require(self.units() == ("inactive", "inactive"))
+        self.host.fence_units()
+        require(self.host.units_fenced() is True)
 
     def snapshot(self, destination):
         self.guard()
@@ -196,7 +203,7 @@ class Coordinator:
             self.offline()
             require(self.record.get("pointerIntent") == self.intent and self.pointer() == source)
             if target == self.target:
-                require(self.authorized())
+                require(self.host.units_fenced() is True and self.authorized())
             os.replace(pending, self.current)
             sync_directory(self.root)
             require(self.pointer() == target)
@@ -209,7 +216,11 @@ class Coordinator:
         self.before_switch()
         self.verify_release(self.previous)
         entries = inspect_archive(self.archive, self.binding)
-        prepare_files(self.root / "releases" / self.target, entries, self.before_switch)
+        release = self.root / "releases" / self.target
+        # A tree left by an earlier attempt is reused only after the full
+        # manifest verification below; anything else stays blocked.
+        if not release.exists():
+            prepare_files(release, entries, self.before_switch)
         self.verify_release(self.target)
         self.before_switch()
         require(journal.record_intent(dict(self.intent)))
@@ -219,6 +230,7 @@ class Coordinator:
         self.offline()
         self.verify_release(self.target)
         require(plan == self.plan and self.pointer() == self.target and self.db.hash() == self.db.digest
+                and self.units() == ("inactive", "inactive") and self.host.units_fenced() is True
                 and self.host.prepared(self.target) is True)
 
     def claim_recovery(self, field):
@@ -252,6 +264,9 @@ class Coordinator:
                 self.replace(self.target, self.previous)
             require(self.pointer() == self.previous and self.db.hash() == self.db.digest)
             self.guard()
+            # Idempotent, and before the claim: a failure here can be retried.
+            self.host.unfence_units()
+            require(self.host.units_fenced() is False)
             self.claim_recovery("apiRestoreClaim")
             self.db.close()
             self.host.start_previous_api()

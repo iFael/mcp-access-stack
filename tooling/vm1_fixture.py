@@ -122,10 +122,9 @@ class Host:
         self.pins = {}
         for name, pin in STATIC_PINS.items():
             path = root / "pins" / name
-            source = (LINUX if name.endswith((".service", ".rules")) else REPO / "tooling") / name
+            source = (LINUX / "mcp-v3-oracle-sealed-maintenance-deny.rules" if name.endswith(".rules")
+                      else (LINUX if name.endswith(".service") else REPO / "tooling") / name)
             data = source.read_bytes()
-            if name.endswith(".rules"):
-                data = data.replace(b"polkit.Result.YES", b"polkit.Result.NO")
             require(digest(data) == pin)
             path.write_bytes(data)
             self.pins[path] = pin
@@ -167,6 +166,7 @@ class Host:
         self.hook = lambda event: None
         self.reject = False
         self.compatible = True
+        self.fenced = False
 
     def approve(self):
         self.op = self.plan["operationId"]
@@ -284,6 +284,18 @@ class Host:
         self.services[API] = "inactive"
         self.event("pause-api")
 
+    def fence_units(self):
+        require(set(self.services.values()) == {"inactive"})
+        self.hook("fence")
+        self.fenced = True
+
+    def units_fenced(self):
+        return self.fenced
+
+    def unfence_units(self):
+        self.hook("unfence")
+        self.fenced = False
+
     def prepared(self, target):
         require(os.readlink(self.current) == "releases/" + target)
         self.event("prepared")
@@ -293,7 +305,7 @@ class Host:
         return source == OLD and self.compatible
 
     def start_previous_api(self):
-        require(os.readlink(self.current) == "releases/" + OLD)
+        require(not self.fenced and os.readlink(self.current) == "releases/" + OLD)
         self.services[API] = "active"
         self.event("restore-api")
 

@@ -14,6 +14,7 @@ from uuid import uuid4
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import maintenance_with_sealed_slot as sealed
+import vm1_package as sealed_package
 from sealed_admin_policy import ControllerPolicy
 from sealed_admin_transport import serve_bound_request
 from vm1_authority import compact, digest
@@ -855,6 +856,61 @@ class Integrated(unittest.TestCase):
         self.assertEqual(h.receipt()["pointerIntent"], sealed.pointer_intent(h.plan, h.pin))
         self.assertNotIn("prepared", h.events)
         self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+
+    def test_prepared_release_stays_fenced_across_a_reboot(self):
+        self.assertEqual(prepare(self.h)["phase"], "prepared")
+        self.assertTrue(self.h.units_fenced())
+
+    def test_crash_after_switch_stays_fenced_until_recovery(self):
+        h = self.h
+        self.crash("prepared")
+        self.assertTrue(h.units_fenced())
+        self.assertEqual(self.recover()["phase"], "reader_restored")
+        self.assertFalse(h.units_fenced())
+        self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+
+    def test_unconfirmed_fence_never_switches(self):
+        h = self.h
+        def broken(event):
+            if event == "fence":
+                raise RuntimeError("fence")
+        h.hook = broken
+        self.assertEqual(prepare(h)["phase"], "reader_restored")
+        self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+        self.assertFalse((h.runtime / "releases" / NEW).exists())
+
+    def test_release_modes_ignore_the_supervisor_umask(self):
+        previous = os.umask(0o077)
+        try:
+            self.assertEqual(prepare(self.h)["phase"], "prepared")
+        finally:
+            os.umask(previous)
+        release = self.h.runtime / "releases" / NEW
+        for path in (release, *release.rglob("*")):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755 if path.is_dir() else 0o644, path)
+
+    def test_failed_preparation_leaves_nothing_behind(self):
+        releases = self.h.runtime / "releases"
+        calls = []
+        def guard():
+            calls.append(None)
+            if len(calls) > 1:
+                raise ValueError("authority expired")
+        with self.assertRaises(ValueError):
+            sealed_package.prepare_files(releases / NEW, self.h.candidate, guard)
+        self.assertEqual([p.name for p in releases.iterdir()], [OLD])
+        sealed_package.prepare_files(releases / NEW, self.h.candidate, lambda: None)
+        sealed_package.verify_tree(releases / NEW, NEW, digest(self.h.candidate["manifest.json"]))
+
+    def test_existing_release_is_reused_only_when_verified(self):
+        h = self.h
+        release = h.runtime / "releases" / NEW
+        sealed_package.prepare_files(release, h.candidate, lambda: None)
+        self.assertEqual(prepare(h)["phase"], "prepared")
+        case = self.new_host()
+        (case.runtime / "releases" / NEW).mkdir(mode=0o755)
+        self.assertEqual(prepare(case)["phase"], "reader_restored")
+        self.assertEqual(os.readlink(case.current), "releases/" + OLD)
 
 
 if __name__ == "__main__":
