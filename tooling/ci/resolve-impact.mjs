@@ -142,7 +142,13 @@ function classifyPath(repositoryPath, impact) {
     impact.operationsTooling = true;
     return;
   }
-  if (projectPath.startsWith("deploy/linux/") || projectPath.startsWith("config/linux-")) {
+  // Sources exercised by deploy/linux/Test-McpVm1AuthorityFence.sh on pr-linux-runtime.
+  if (
+    /^tooling\/(?:vm1[-_]|sealed[-_]|preparer-|disposable-sealed-|maintenance_with_sealed_slot|qualification-stager|qualified-runtime-files)/u.test(projectPath) ||
+    projectPath === "tooling/oracle-candidate-smoke-worker.mjs" ||
+    projectPath.startsWith("deploy/linux/") ||
+    projectPath.startsWith("config/linux-")
+  ) {
     impact.linuxRuntime = true;
     impact.operationsTooling = true;
     return;

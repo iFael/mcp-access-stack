@@ -1,0 +1,52 @@
+[Unit]
+Description=MCP V3 unprivileged package staging fixture (no installation)
+AssertPathExists=/var/lib/mcp-vm1-sealed-input/archive.tar.gz
+AssertPathExists=/var/lib/mcp-vm1-sealed-input/plan.json
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+DynamicUser=yes
+RuntimeDirectory=mcp-vm1-stage-ci
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C /usr/local/libexec/mcp-vm1-stage-ci/node /usr/local/libexec/mcp-vm1-stage-ci/stage-entry.mjs
+WorkingDirectory=/
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateMounts=yes
+# This disposable worker never needs mount propagation from the runner.
+MountFlags=private
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=none
+SystemCallArchitectures=native
+SystemCallFilter=~@network-io io_uring_setup io_uring_enter io_uring_register
+SystemCallErrorNumber=EPERM
+# A private /run hides the host manager; the worker verifies the effective mounts.
+TemporaryFileSystem=/run:ro /tmp:ro /var/tmp:ro
+BindReadOnlyPaths=/var/lib/mcp-vm1-sealed-input/archive.tar.gz:/run/mcp-vm1-sealed-input/archive.tar.gz
+BindReadOnlyPaths=/var/lib/mcp-vm1-sealed-input/plan.json:/run/mcp-vm1-sealed-input/plan.json
+InaccessiblePaths=-/etc/systemd/system -/etc/mcp-access-stack -/opt/mcp-access-stack -/var/lib/mcp-access-stack -/var/lib/private -/etc/mcp-vm2-release-authority -/var/lib/mcp-vm2-release-authority -/usr/local/libexec/mcp-vm2-release-authority -/run/mcp-vm2-release-authority
+StandardInput=null
+StandardOutput=null
+StandardError=null
+NotifyAccess=none
+FileDescriptorStoreMax=0
+UMask=0077
+LimitCORE=0
+TasksMax=48
+MemoryMax=384M
+TimeoutStartSec=45s
