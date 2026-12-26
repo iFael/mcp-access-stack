@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -18,7 +19,7 @@ from vm1_authority import digest
 from vm1_coordinator import prepare, reconcile
 from vm1_fixture import Host, NEW, OLD, REPO, Crash
 from vm1_host import LinuxHost
-from vm1_ledger import OfflineLedger
+from vm1_ledger import OfflineLedger, preflight_ledger
 from vm1_preparer_bundle import build_stage
 from vm1_reader_units_test import Dummy
 from vm1_stage_test import Lab
@@ -202,6 +203,29 @@ class BindingTests(unittest.TestCase):
         m = self.m
         self.parent = LinuxHost(m.authority, m.endpoint, m.roles, "a"*64, m)
         self.no_action()
+
+    def test_online_probe_without_a_live_wal_must_not_create_sidecars(self):
+        m = self.m
+        before = sorted(m.root.glob("orchestrator.sqlite*"))
+        self.assertEqual(before, [m.ledger])
+        with self.assertRaises(ValueError):
+            preflight_ledger(m.ledger)
+        self.assertEqual(before, sorted(m.root.glob("orchestrator.sqlite*")))
+
+    def test_sidecar_symlinks_or_shared_files_cannot_authorize_a_read(self):
+        m = self.m
+        shm = m.ledger.with_name(m.ledger.name+"-shm")
+        wal = m.ledger.with_name(m.ledger.name+"-wal")
+        shm.touch(mode=0o600)
+        wal.symlink_to(shm)
+        with patch.object(sqlite3, "connect") as connect, self.assertRaises(ValueError):
+            preflight_ledger(m.ledger)
+        connect.assert_not_called()
+        wal.unlink()
+        os.link(shm, wal)
+        with patch.object(sqlite3, "connect") as connect, self.assertRaises(ValueError):
+            preflight_ledger(m.ledger)
+        connect.assert_not_called()
 
     def test_offline_acquisition_refuses_to_follow_an_aliased_ledger_parent(self):
         m = self.m

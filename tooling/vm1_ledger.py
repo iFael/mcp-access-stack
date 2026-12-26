@@ -42,14 +42,31 @@ def verify_schema(db):
         require(db.execute(query + " LIMIT 1").fetchone() is None)
 
 
+def online_files(path):
+    # Even mode=ro can create missing WAL/SHM files. The trusted observer
+    # must keep the live writer stable throughout this read transaction.
+    require(path.is_absolute() and path.resolve(strict=True) == path)
+    rows = []
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            info = path.with_name(path.name + suffix).lstat()
+        except FileNotFoundError as error:
+            raise ValueError("active WAL required") from error
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == 0o600
+                and (not rows or (info.st_uid, info.st_gid) == rows[0][2:]))
+        rows.append((info.st_dev, info.st_ino, info.st_uid, info.st_gid))
+    require(len(set(rows)) == 3)
+    return rows
+
+
 def preflight_ledger(path):
-    # Online read transaction, including WAL. No create, migration or reservation.
-    info = path.lstat()
-    require(path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-            and stat.S_IMODE(info.st_mode) == 0o600)
+    before = online_files(path)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
         db.execute("BEGIN")
+        require(online_files(path) == before and db.execute("PRAGMA journal_mode").fetchone() == ("wal",))
         verify_schema(db)
+    require(online_files(path) == before)
 
 
 def check_v5(path):
