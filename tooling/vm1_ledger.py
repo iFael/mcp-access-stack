@@ -34,7 +34,7 @@ def verify_schema(db):
             and db.execute("PRAGMA foreign_key_check").fetchone() is None)
     assert_settled(db)
     for query in (
-        "SELECT 1 FROM release_runs WHERE status='planned' AND blueprint_id='uc-worker-reservation'",
+        "SELECT 1 FROM release_runs WHERE status='planned'",
         "SELECT 1 FROM run_steps WHERE status IN ('in_progress','outcome_unknown')",
         "SELECT 1 FROM run_health_gates WHERE status='outcome_unknown'",
         "SELECT 1 FROM mutation_receipts WHERE state != 'completed'",

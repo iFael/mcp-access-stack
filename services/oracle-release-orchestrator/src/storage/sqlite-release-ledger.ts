@@ -215,8 +215,7 @@ export class SqliteReleaseLedger {
     try {
       this.verifyV5();
       if (this.get(`
-        SELECT 1 FROM release_runs WHERE status IN ('running','paused_outcome_unknown')
-          OR (status='planned' AND blueprint_id='uc-worker-reservation')
+        SELECT 1 FROM release_runs WHERE status IN ('planned','running','paused_outcome_unknown')
         UNION ALL SELECT 1 FROM step_attempts WHERE status IN ('intent_recorded','outcome_unknown')
         UNION ALL SELECT 1 FROM run_steps WHERE status IN ('in_progress','outcome_unknown')
         UNION ALL SELECT 1 FROM run_health_gates WHERE status='outcome_unknown'

@@ -85,13 +85,19 @@ test("the reader rechecks v5 and outstanding work without reopening or writing t
     }
     ledger.assertReaderSettled();
     const key = hash("test");
-    db.prepare("INSERT INTO workflow_blueprints VALUES('uc-worker-reservation',1,?,'{}','before')").run(key);
-    db.prepare("INSERT INTO release_runs VALUES('a','uc-worker-reservation',1,?,'test',?,'planned','one',?,'a','b',1)")
-      .run(key, sourceCommit, key);
-    assert.throws(() => ledger.assertReaderSettled());
-    db.exec("UPDATE release_runs SET status='paused_outcome_unknown'");
-    assert.throws(() => ledger.assertReaderSettled());
-    db.exec("DELETE FROM release_runs");
+    for (const kind of ["uc-worker-reservation", "edge-code-only", "other"]) {
+      db.prepare("INSERT INTO workflow_blueprints VALUES(?,1,?,'{}','before')").run(kind, key);
+      db.prepare("INSERT INTO release_runs VALUES('a',?,1,?,'test',?,'planned','one',?,'a','b',1)")
+        .run(kind, key, sourceCommit, key);
+      for (const status of ["planned", "running", "paused_outcome_unknown", "failed", "succeeded"]) {
+        db.prepare("UPDATE release_runs SET status=?").run(status);
+        const stamp = version();
+        if (status === "failed" || status === "succeeded") ledger.assertReaderSettled();
+        else assert.throws(() => ledger.assertReaderSettled(), { code: "RECONCILIATION_REQUIRED" }, kind + "/" + status);
+        assert.equal(version(), stamp);
+      }
+      db.exec("DELETE FROM release_runs");
+    }
     ledger.assertReaderSettled();
     db.exec("UPDATE schema_migrations SET checksum='bad' WHERE version=5");
     assert.throws(() => ledger.assertReaderSettled());
