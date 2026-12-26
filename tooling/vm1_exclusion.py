@@ -1,0 +1,129 @@
+"""Local observations for the independent Linux parent, never an authorization.
+
+Inspect metadata only. A point-in-time scan supplements the maintenance
+lease, writer policy and SQLite locking. It cannot prevent a future open.
+"""
+import os
+from pathlib import Path
+import select
+import stat
+
+from maintenance_with_sealed_slot import API
+from sealed_pid1 import INVOCATION
+from vm1_authority import protected_directory, require
+from vm1_provision import READER_PROPS, exists, show
+
+PROC = Path("/proc")
+RESERVATION = Path("/etc/mcp-access-stack/update-control/worker-reservation")
+BINDING = "68a4c956-49c6-42f7-97e2-3cdfa40956ed.json"
+
+
+def no_worker_decision():
+    # The installed API may consume a decision on its *next* startup, before
+    # health can be observed. Even an unreadable or dangling binding blocks.
+    protected_directory(RESERVATION.parent)
+    if exists(RESERVATION):
+        protected_directory(RESERVATION)
+        require(not exists(RESERVATION / BINDING))
+
+
+def verify_proc():
+    require(os.geteuid() == 0 and (PROC / "1/exe").samefile("/usr/lib/systemd/systemd")
+            and (PROC / "self/ns/pid").samefile(PROC / "1/ns/pid")
+            and (PROC / "self/ns/mnt").samefile(PROC / "1/ns/mnt"))
+    with (PROC / "self/mounts").open("rb") as mounts:
+        entries = [row for row in map(bytes.split, mounts) if row[1] == b"/proc"]
+    require(len(entries) == 1 and entries[0][2] == b"proc" and
+            not any(o.startswith(b"hidepid=") and o not in (b"hidepid=off", b"hidepid=0")
+                    for o in entries[0][3].split(b",")))
+
+
+def numbers(folder):
+    with os.scandir(folder) as entries:
+        return {e.name for e in entries if e.name.isascii() and e.name.isdecimal()}
+
+
+def unrelated(task, targets, allowed_fd):
+    # Per-task FD tables can diverge. Never open another process's FD.
+    with os.scandir(task / "fd") as entries:
+        for entry in entries:
+            try:
+                info = entry.stat()
+            except FileNotFoundError:
+                continue  # descriptor closed during enumeration
+            if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) in targets:
+                require(entry.name == allowed_fd)
+    # A mapping can survive the descriptor. Do not retain or return paths.
+    with (task / "maps").open("rb") as mappings:
+        for line in mappings:
+            fields = line.split(None, 5)
+            require(len(fields) >= 5)
+            major, minor = fields[3].split(b":")
+            dev = os.makedev(int(major, 16), int(minor, 16))
+            require((dev, int(fields[4])) not in targets)
+
+
+def exclusive(rows, *, reader=None, locked=None):
+    """Online only the pinned API is allowed. Offline only our OFD lock is."""
+    verify_proc()
+    targets = {(row[0], row[1]) for row in rows}
+    require((reader is None) != (locked is None))
+    if locked is not None:
+        require(len(rows) == 1 and type(locked) is int and locked >= 0)
+        info = os.fstat(locked)
+        require(stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) in targets)
+    else:
+        require(len(rows) == len(targets) == 3 and type(reader) is str and reader.isdecimal())
+    me = str(os.getpid())
+    processes = numbers(PROC)
+    require(me in processes and (reader is None or reader in processes))
+    for pid in processes:
+        if pid == reader:
+            continue
+        tasks = PROC / pid / "task"
+        try:
+            threads = numbers(tasks)
+            require(pid in threads)
+            for tid in threads:
+                item = tasks / tid
+                try:
+                    unrelated(item, targets, str(locked) if locked is not None and pid == me else None)
+                except (FileNotFoundError, ProcessLookupError):
+                    require(not exists(item))
+            require(numbers(tasks) <= threads)
+        except (FileNotFoundError, ProcessLookupError):
+            require(not exists(PROC / pid))
+    # An unobserved new process, inaccessible procfs or changed namespace is
+    # uncertainty. The caller decides whether an effect is still possible.
+    require(numbers(PROC) <= processes)
+    verify_proc()
+
+
+def running_api():
+    rc, row, _ = show(API, READER_PROPS)
+    pid, invocation = row["MainPID"], row["InvocationID"]
+    require(rc == 0 and row["LoadState"] == "loaded" and row["NeedDaemonReload"] == "no"
+            and row["FragmentPath"] == "/etc/systemd/system/" + API
+            and row["ActiveState"] == "active" and row["SubState"] == "running"
+            and row["Result"] == "success" and pid.isascii() and pid.isdecimal()
+            and 1 < int(pid) < 2**31 and pid == str(int(pid))
+            and INVOCATION.fullmatch(invocation) is not None and invocation != "0"*32)
+    return pid, invocation
+
+
+def active_reader(rows):
+    # Reuse the API verifier's Node and descriptor checks. This verifies
+    # ownership only. It never opens a socket or a database connection.
+    from vm1_reader_probe import owner
+    pid, invocation = running_api()
+    handle = os.pidfd_open(int(pid))
+    try:
+        lifetime = select.poll()
+        lifetime.register(handle, select.POLLIN)
+        process = PROC / pid
+        require(not lifetime.poll(0) and owner(process) == rows)
+        exclusive(rows, reader=pid)
+        require(running_api() == (pid, invocation) and owner(process) == rows and not lifetime.poll(0))
+        return pid, invocation
+    finally:
+        os.close(handle)

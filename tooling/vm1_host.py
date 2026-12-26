@@ -16,6 +16,7 @@ from sealed_pid1 import UNIT, fixed_systemctl
 from sealed_slot import fingerprint, identity
 from vm1_authority import Authority, protected_bytes, protected_directory, require
 from vm1_coordinator import prepare, reconcile
+from vm1_exclusion import no_worker_decision
 from vm1_package import STATIC_PINS, owned_directory
 from vm1_provision import NODE, NODE_PIN, POLICY, SCRIPTS, enrolled_group, pinned
 from vm1_reader_units import DIRECTORY, ReaderUnits
@@ -75,6 +76,7 @@ class LinuxHost:
                 and stat.S_ISREG(db.st_mode) and db.st_nlink == 1 and stat.S_IMODE(db.st_mode) == 0o600
                 and db.st_uid != 0 and db.st_gid != 0
                 and (db.st_uid, db.st_gid) == (directory.st_uid, directory.st_gid))
+        no_worker_decision()
         return enrolled_group()
 
     def _history(self):

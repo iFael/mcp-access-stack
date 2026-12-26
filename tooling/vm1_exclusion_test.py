@@ -1,0 +1,206 @@
+"""Disposable process, file and mapping checks. Never inspect the machine's other tasks."""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from vm1_authority import require
+import vm1_exclusion as exclusion
+import vm1_ledger as ledger
+from vm1_fixture import ledger as database
+
+
+class ExclusionTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.proc = self.root / "proc"
+        self.proc.mkdir()
+        self.enterContext(patch.object(exclusion, "PROC", self.proc))
+        self.enterContext(patch.object(exclusion, "verify_proc"))
+        self.db = self.root / "orchestrator.sqlite"
+        self.files = [self.root / (self.db.name + suffix) for suffix in ("", "-wal", "-shm")]
+        for path in self.files:
+            path.write_bytes(b"x" * 4096)
+            path.chmod(0o600)
+        self.rows = ledger.online_files(self.db)
+        self.me = str(os.getpid())
+        (self.proc / self.me).symlink_to(Path("/proc") / self.me)
+        self.reservation = self.root / "worker-reservation"
+        self.enterContext(patch.object(exclusion, "RESERVATION", self.reservation))
+        self.slot = self.reservation / exclusion.BINDING
+
+    def test_reservation_slot_matches_startup_reader(self):
+        source = (Path(__file__).resolve().parents[1] /
+                  "services/oracle-release-orchestrator/src/worker-reservation.ts").read_text()
+        self.assertIn('const directory="/etc/mcp-access-stack/update-control/worker-reservation"', source)
+        self.assertIn('const slot="' + exclusion.BINDING.removesuffix(".json") + '"', source)
+        self.assertTrue(exclusion.BINDING.endswith(".json"))
+
+    def test_pending_worker_authority_is_never_read_or_consumed(self):
+        with patch.object(exclusion, "protected_directory", lambda p: require(p.is_dir() and not p.is_symlink())):
+            exclusion.no_worker_decision()
+            self.reservation.mkdir()
+            exclusion.no_worker_decision()
+            for create in (lambda: self.slot.touch(), lambda: self.slot.symlink_to("absent"),
+                           lambda: os.mkfifo(self.slot)):
+                create()
+                before = self.slot.lstat()
+                with self.assertRaises(ValueError):
+                    exclusion.no_worker_decision()
+                self.assertEqual(before, self.slot.lstat())
+                self.slot.unlink()
+            self.reservation.rmdir()
+            self.reservation.symlink_to(self.root)
+            with self.assertRaises(ValueError):
+                exclusion.no_worker_decision()
+
+    @contextmanager
+    def peer(self, program, path):
+        worker = subprocess.Popen((sys.executable, "-I", "-B", "-c",
+                                   program + "\nprint('ready',flush=True)\ninput()", str(path)),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={})
+        with worker:
+            link = self.proc / str(worker.pid)
+            try:
+                self.assertEqual(worker.stdout.readline(), "ready\n")
+                link.symlink_to(Path("/proc") / str(worker.pid))
+                yield
+            finally:
+                link.unlink(missing_ok=True)
+                worker.communicate("\n", timeout=5)
+
+    def test_only_the_expected_reader_may_have_any_live_inode(self):
+        handles = [self.enterContext(path.open("rb")) for path in self.files]
+        exclusion.exclusive(self.rows, reader=self.me)
+        for file in self.files:
+            with self.subTest(file=file.name), self.peer("import sys\nf=open(sys.argv[1],'rb')", file):
+                with self.assertRaises(ValueError):
+                    exclusion.exclusive(self.rows, reader=self.me)
+        self.assertTrue(all(not f.closed for f in handles))
+
+    def test_even_a_mapping_without_an_open_descriptor_blocks_offline_use(self):
+        # MAP_PRIVATE without a writable descriptor still proves another user.
+        with self.db.open("r+b") as handle:
+            fd = handle.fileno()
+            exclusion.exclusive(self.rows[:1], locked=fd)
+            program = ("import sys,mmap,os\nfd=os.open(sys.argv[1],os.O_RDONLY)\n"
+                       "m=mmap.mmap(fd,0,access=mmap.ACCESS_COPY)\n"
+                       "os.closerange(3,1024)\nassert m[0]==120")
+            with self.peer(program, self.db), self.assertRaises(ValueError):
+                exclusion.exclusive(self.rows[:1], locked=fd)
+
+    def test_process_or_invocation_changes_during_exclusion(self):
+        with patch.object(exclusion, "running_api", side_effect=[(self.me, "a"*32), (self.me, "b"*32)]), \
+                patch("vm1_reader_probe.owner", return_value=self.rows), self.assertRaises(ValueError):
+            exclusion.active_reader(self.rows)
+
+    def test_missing_open_sidecar_never_proves_reader_identity(self):
+        import vm1_reader_probe as probe
+        with patch.object(exclusion, "running_api", return_value=(self.me, "a"*32)), \
+                patch.object(probe, "PRIVATE_LEDGER", self.db), patch.object(probe, "NODE", Path(sys.executable)):
+            with self.db.open("rb"), self.assertRaises(ValueError):
+                exclusion.active_reader(self.rows)
+            with self.db.open("rb"), self.files[1].open("rb"), self.files[2].open("rb"):
+                self.assertEqual(exclusion.active_reader(self.rows), (self.me, "a"*32))
+
+    def test_offline_exempts_only_the_supervisors_exact_lock_descriptor(self):
+        with self.db.open("r+b") as handle:
+            exclusion.exclusive(self.rows[:1], locked=handle.fileno())
+            with self.db.open("rb"), self.assertRaises(ValueError):
+                exclusion.exclusive(self.rows[:1], locked=handle.fileno())
+            with self.peer("import sys\nf=open(sys.argv[1],'r+b')", self.db):
+                with self.assertRaises(ValueError):
+                    exclusion.exclusive(self.rows[:1], locked=handle.fileno())
+        with self.assertRaises((OSError, ValueError)):
+            exclusion.exclusive(self.rows[:1], locked=-1)
+
+    def test_unreadable_or_partial_visibility_never_means_exclusion(self):
+        with self.assertRaises(PermissionError), patch.object(exclusion, "verify_proc", side_effect=PermissionError):
+            exclusion.exclusive(self.rows, reader=self.me)
+        bad = self.proc / "3456" / "task" / "3456"
+        bad.mkdir(parents=True)
+        (bad / "fd").mkdir()
+        (bad / "maps").write_bytes(b"not a kernel mapping\n")
+        with self.assertRaises(ValueError):
+            exclusion.exclusive(self.rows, reader=self.me)
+        (bad / "maps").unlink()
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            exclusion.exclusive(self.rows, reader=self.me)
+
+    def test_an_unshared_thread_file_table_is_not_skipped(self):
+        leader = self.proc / "23456" / "task" / "23456"
+        (leader / "fd").mkdir(parents=True)
+        (leader / "maps").touch()
+        task = self.proc / "23456" / "task" / "23457"
+        task.mkdir(parents=True)
+        (task / "maps").touch()
+        (task / "fd").mkdir()
+        exclusion.exclusive(self.rows, reader=self.me)
+        (task / "fd" / "42").symlink_to(self.db)
+        with self.assertRaises(ValueError):
+            exclusion.exclusive(self.rows, reader=self.me)
+
+
+class ProtectedLedgerTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "orchestrator.sqlite"
+        database(self.path)
+        self.enterContext(patch.object(ledger, "PRIVATE_LEDGER", self.path))
+
+    def online(self):
+        writer = ledger.sqlite3.connect(self.path)
+        self.addCleanup(writer.close)
+        writer.execute("SELECT * FROM schema_migrations").fetchone()
+        return ledger.online_files(self.path)
+
+    def test_preflight_requires_live_reader_before_opening_sqlite(self):
+        self.online()
+        with patch.object(exclusion, "active_reader", side_effect=ValueError), \
+                patch.object(ledger.sqlite3, "connect") as connect:
+            with self.assertRaises(ValueError):
+                ledger.preflight_ledger(self.path)
+            connect.assert_not_called()
+
+    def test_preflight_loses_its_reader_during_read_only_transaction(self):
+        rows = self.online()
+        with patch.object(exclusion, "active_reader", side_effect=[("222", "a"*32), ("222", "b"*32)]) as check:
+            with self.assertRaises(ValueError):
+                ledger.preflight_ledger(self.path)
+            self.assertEqual(check.call_count, 2)
+            check.assert_called_with(rows)
+
+    def test_new_opener_after_offline_lock_blocks_hash_and_snapshot(self):
+        db = ledger.OfflineLedger(self.path)
+        self.addCleanup(db.close)
+        with patch.object(exclusion, "exclusive") as verify:
+            db.acquire()
+            verify.assert_called_with([db.stamp], locked=db.fd)
+            verify.side_effect = PermissionError
+            destination = self.path.with_name("snapshot")
+            for check in (db.guard, db.hash, lambda: db.snapshot(destination)):
+                with self.assertRaises(PermissionError):
+                    check()
+            self.assertFalse(destination.exists())
+
+    def test_offline_refusal_releases_the_original_lock(self):
+        db = ledger.OfflineLedger(self.path)
+        self.addCleanup(db.close)
+        with patch.object(exclusion, "exclusive", side_effect=ValueError):
+            with self.assertRaises(ValueError):
+                db.acquire()
+        self.assertIsNone(db.fd)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -316,6 +316,27 @@ approval and authenticated WSS round trip separately. Older readers lack
 the probe and still require independent verification for initial admission
 and rollback. A 404, an empty run list or a PID cannot replace that proof.
 
+### Local exclusion checks
+
+Before a private ledger read, `vm1_exclusion` checks the systemd invocation,
+the PID and the Node process holding the database, WAL and SHM. It checks
+again after closing SQLite. It compares device and inode numbers against
+the descriptor tables and memory mappings of other processes and their
+threads. Offline, the supervisor's own exact lock descriptor is the only
+exception. A second handle, including a read-only handle, blocks the check.
+These observations require the host process and mount namespaces and
+complete procfs visibility. A failed observation is inconclusive. Do not
+change access rights to obtain a passing result.
+
+The API can register an independently authorized Worker decision at startup.
+Even a dangling binding under `worker-reservation` stops the Linux parent.
+It never reads, spends or removes this binding. Resolve it under the
+separate Worker procedure. An empty ledger alone cannot exclude this case.
+
+These are point-in-time observations. Keep the independent writer policy,
+the maintenance lease and the SQLite lock in force throughout their respective
+windows. No scan can prevent a future opener.
+
 ## Boot fence
 
 Stopping a unit does not survive a reboot. Before the release pointer moves,
