@@ -150,6 +150,38 @@ fail closed. Do not remove or repair an existing release in place. The host
 must also prove that the service identities can traverse the runtime parents
 and cannot write the releases, pointers or state.
 
+### Linux parent for an existing legacy installation
+
+Use `vm1_host.LinuxHost.prepare()` or `LinuxHost.reconcile(operation, plan_hash)`
+inside the independent supervisor. Each call first checks the protected
+installation. Both use the original `maintenance.lock` in the root-owned
+0750 state directory with its registered administrative group. A missing
+lock is an error. Retain the original JSON files, group, modes and snapshots.
+Only expired, validated, terminal legacy records are eligible. Their
+operation IDs cannot be used as operation, decision or approval IDs.
+An altered receipt, swapped lock or changed boot invalidates the lease.
+
+New sealed receipts, snapshots and consumed markers require a pre-existing
+root-owned 0700 `sealed/` child of that directory. There is no lock in the
+child. The archive directory is `/var/lib/mcp-vm1-sealed-artifacts`, also
+root-owned 0700. The supervisor verifies the private path of the existing
+orchestrator SQLite file. It never creates a release database. The stage
+UID and group must be isolated from the other principals. Do not give the
+controller, producer or stage the legacy administrative group.
+
+The trusted parent must still provide the live observer, owner-bound
+authority, role assignments, independently verified stage digest and
+private listener. The observer must authenticate ownership and current
+membership, check role separation, prove the effective controls and
+writer exclusion even while both readers are offline, verify the running
+version and authenticated health, and assess predecessor compatibility.
+The host has no default observer, CLI or enrollment path. Installing only
+the inactive verifier cannot satisfy any of these requirements.
+
+The binding tests use a real unprivileged stage and SQLite database with
+disposable files and kernel locks. PID 1, health, roles and decisions are
+simulated. The separate hosted tests exercise PID 1 and the stage in isolation.
+
 ## Recovery
 
 The supervisor bounds the encoded receipt, including its final newline, to
@@ -201,6 +233,10 @@ agree. A mixed, stale or unreadable pair is inconclusive. Never infer that
 the fence is clear from a failed read. Only a matching lease can complete
 or remove an interrupted pair, and a changed boot blocks both actions.
 The adapter never starts a reader as part of fence removal.
+During same-boot recovery only, a matching, partially applied drop-in can
+establish that a unit is stopped. This observation cannot prove a complete
+fence or permit a forward action. Verify both files and PID 1 again before
+any restart.
 
 The disposable Ubuntu proof uses the same names and two inert, isolated
 sleep processes. It verifies direct refusal and a dependency's failed

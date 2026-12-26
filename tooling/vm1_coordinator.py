@@ -24,6 +24,7 @@ from vm1_supervisor import PrivateEndpoint, Verifier
 class SupervisorHost(Protocol):
     """Only host-provisioned capabilities. No provider comes from the package."""
     state: Path
+    lock_root: Path
     runtime: Path
     artifacts: Path
     slot: Path
@@ -32,6 +33,7 @@ class SupervisorHost(Protocol):
     authority: Authority
     endpoint: PrivateEndpoint
 
+    def bind_maintenance(self, coordinator) -> None: ...
     def isolated(self) -> bool: ...
     def effective_controls(self) -> dict: ...
     def boot_id(self) -> str: ...
@@ -76,6 +78,7 @@ def boundary(host: SupervisorHost):
 class Coordinator:
     def __init__(self, host, plan, binding):
         self.host, self.plan, self.binding = host, plan, binding
+        self.recovering = False
         self.intent = pointer_intent(plan, binding["planSha256"])
         self.path = host.state / (plan["operationId"] + ".json")
         self.archive = host.artifacts / (plan["sourceCommitSha"] + ".tar.gz")
@@ -109,6 +112,7 @@ class Coordinator:
     def attach(self, lease, save, record):
         self.lease, self.save, self.record = lease, save, record
         self.record["authority"] = self.binding
+        self.host.bind_maintenance(self)
 
     def guard(self):
         require(self.lease(self.intent))
@@ -122,7 +126,7 @@ class Coordinator:
     def authorized(self):
         try:
             self.guard()
-            if not self.host.authority.current(self.plan, self.binding):
+            if self.recovering or not self.host.authority.current(self.plan, self.binding):
                 return False
             # Once the intent is durable, check the live fence *after* the
             # grant read, both at the switch and before recording success.
@@ -269,6 +273,7 @@ class Coordinator:
     def restore_previous(self, plan, channel):
         # No DB replacement and no forward action on an expired grant.
         self.guard()
+        self.recovering = True
         require(plan == self.plan and self.record["channelWasActive"] is channel
                 and self.host.rollback_compatible(self.previous) is True)
         self.verify_release(self.previous)
@@ -331,7 +336,7 @@ def reconcile(host: SupervisorHost, operation, plan_hash):
         return {"status": "blocked"}
     try:
         boundary(host)
-        with pointer_maintenance_lock(host.state) as original:
+        with pointer_maintenance_lock(host.lock_root, existing=host.lock_root != host.state) as original:
             path = host.state / (operation + ".json")
             record = read_pointer_record(path)
             require(record["operationId"] == operation and record["planSha256"] == plan_hash)
@@ -345,7 +350,7 @@ def reconcile(host: SupervisorHost, operation, plan_hash):
             if "pauseChannel" in record:
                 plan["pauseChannel"] = record["pauseChannel"]
             c = Coordinator(host, plan, binding)
-            key = host.state / "maintenance.lock"
+            key = host.lock_root / "maintenance.lock"
             active = True
 
             def held(intent):

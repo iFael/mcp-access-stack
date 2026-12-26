@@ -123,6 +123,8 @@ def assert_settled(connection):
 def offline_ledger_stamp(ledger):
     # With both managed services stopped, only use immutable mode if there
     # are no sidecars that might contain state not present in the main file.
+    if not ledger.is_absolute() or ledger.resolve(strict=True) != ledger:
+        raise ValueError("aliased offline ledger")
     for suffix in ("-wal", "-shm", "-journal"):
         try:
             ledger.with_name(ledger.name + suffix).lstat()
@@ -324,10 +326,15 @@ def validate_checkpoint(record, *, allow_legacy=False):
         raise ValueError("inconsistent recovery claims")
 
 
+def open_lock(state, existing):
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(state / "maintenance.lock", flags if existing else flags | os.O_CREAT, 0o600)
+    return os.fdopen(fd, "rb")
+
+
 @contextmanager
-def pointer_maintenance_lock(state):
-    fd = os.open(state / "maintenance.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    with os.fdopen(fd, "rb") as lock_file:
+def pointer_maintenance_lock(state, *, existing=False):
+    with open_lock(state, existing) as lock_file:
         info = os.fstat(lock_file.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
                 or stat.S_IMODE(info.st_mode) != 0o600):
@@ -373,10 +380,10 @@ class PausePreconditionChanged(ValueError):
     """No service mutation was dispatched."""
 
 
-def run_maintenance(plan, plan_digest, state, runtime, authorized):
+def run_maintenance(plan, plan_digest, state, runtime, authorized, *, lock_root=None):
     receipt_path = state / (plan["operationId"] + ".json")
-    lock = os.open(state / "maintenance.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(lock, "rb") as lock_file:
+    lock_root = state if lock_root is None else lock_root
+    with open_lock(lock_root, existing=lock_root != state) as lock_file:
         info = os.fstat(lock_file.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
                 or stat.S_IMODE(info.st_mode) != 0o600):
@@ -385,6 +392,8 @@ def run_maintenance(plan, plan_digest, state, runtime, authorized):
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {"status": "busy"}
+        if not os.path.samestat(info, (lock_root / "maintenance.lock").lstat()):
+            raise ValueError("maintenance lock changed")
         state_record = {**plan, "planSha256": plan_digest}
         if receipt_path.exists() or receipt_path.is_symlink():
             if receipt_path.is_symlink():
@@ -420,7 +429,7 @@ def run_maintenance(plan, plan_digest, state, runtime, authorized):
             if intent != expected or lock_file.closed:
                 return False
             current = os.fstat(lock_file.fileno())
-            named = (state / "maintenance.lock").lstat()
+            named = (lock_root / "maintenance.lock").lstat()
             return ((current.st_dev, current.st_ino) == lock_identity == (named.st_dev, named.st_ino)
                     and stat.S_ISREG(named.st_mode) and named.st_uid == os.geteuid()
                     and named.st_nlink == 1 and stat.S_IMODE(named.st_mode) == 0o600)
@@ -648,7 +657,8 @@ def run_with_coordinator(plan, digest, state, coordinator, authorized):
     runtime = InstalledRuntime(coordinator)
     if not runtime.is_bound:
         return {"status": "blocked"}
-    return run_maintenance(plan, digest, state, runtime, authorized)
+    return run_maintenance(plan, digest, state, runtime, authorized,
+                           lock_root=coordinator.host.lock_root)
 
 
 def maintenance_details(plan, digest, phase=None):
