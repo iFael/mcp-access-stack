@@ -381,8 +381,8 @@ async function publicRun(env, send, reference, now, observe) {
   return { ci: current[0], mainSha: sha, deadline: Math.min(reference.end, start + 30 * 60000) };
 }
 
-// Only the modern GET list returned errors:null. Reject contradictory
-// envelopes, partial responses and metadata inconsistent with the request.
+// Only the explicitly approved GET lists may use a nullable errors field.
+// The runtime write client remains restricted to the versions exception.
 function nullListPage(doc, page) {
   return doc.errors === null
     && Object.keys(doc).every(key => ["success", "errors", "messages", "result", "result_info"].includes(key))
@@ -397,6 +397,23 @@ function completePage(doc, page) {
     && (info.total_pages === undefined || info.total_pages === Math.ceil(info.total_count / 100))
     && info.count === doc.result.length && info.count > 0
     && info.count === Math.min(100, info.total_count - (page - 1) * 100);
+}
+
+// Exact read-only qualification path. No widening of cfClient, version
+// details, deployment responses or mutation acknowledgments. A locally
+// valid page is still subject to cross-page, binding and stability checks.
+function nullableNamespacePage(doc, path, page) {
+  return Number.isSafeInteger(page) && page >= 1 && page <= 100
+    && path === "durable_objects/namespaces?page=" + page + "&per_page=100"
+    && doc.success === true && nullListPage(doc, page)
+    && doc.result_info.total_count <= 10000
+    && Object.keys(doc.result_info).every(k =>
+      ["page", "per_page", "count", "total_count", "total_pages"].includes(k))
+    && doc.result.every(row => record(row) && matches(row.id, ID)
+      && matches(row.script, /^[a-zA-Z0-9_-]{1,255}$/)
+      && matches(row.class, /^[a-zA-Z_$][a-zA-Z0-9_$]{0,254}$/)
+      && typeof row.use_sqlite === "boolean")
+    && new Set(doc.result.map(row => row.id)).size === doc.result.length;
 }
 
 function acceptedResponse(doc, list, http) {
@@ -807,7 +824,9 @@ function qualificationReader(env, send, now, report, context) {
       const etag = response.headers.get("etag");
       row.etagPresent = Boolean(etag);
       const list = endpoint === "versions" && /^workers\/[a-f0-9]{32}\/versions\?page=([1-9]\d*)&per_page=100$/.exec(path);
-      row.accepted = Boolean(ok && acceptedResponse(doc, list, row.http)
+      const namespacePage = cf && endpoint === "namespaces" && doc.errors === null;
+      row.accepted = Boolean(ok && (namespacePage
+        ? nullableNamespacePage(doc, path, page) : acceptedResponse(doc, list, row.http))
         && (doc.messages === undefined || doc.messages === null || empty(doc.messages))
         && !Object.hasOwn(doc, "error"));
       // A detail with a nullable envelope is NOT proof. Classify its shape

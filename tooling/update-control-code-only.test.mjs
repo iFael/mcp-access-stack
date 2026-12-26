@@ -853,6 +853,136 @@ function releaseFixture() {
   return f;
 }
 
+function nullableNamespaces(change = () => {}, status = 200) {
+  const f = releaseFixture();
+  f.intercept = async (url, response) => {
+    if (!url.pathname.endsWith("/durable_objects/namespaces")) return response;
+    const doc = await response.json();
+    doc.errors = null;
+    change(doc);
+    return Response.json(doc, { status });
+  };
+  return f;
+}
+
+test("nullable namespace envelope proves only a complete read without granting a write", async () => {
+  const f = nullableNamespaces();
+  await assert.rejects(f.diagnose(), /EXTERNAL_PROOF_REQUIRED/);
+  assertPrivate(f);
+  const rows = f.records.filter(r => r.endpoint === "namespaces");
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every(r => r.accepted && r.http === 200 && r.errors === "null" && r.length === 2));
+  assert.equal(f.observations().length, 2);
+  assert.ok(f.observations().every(o => o.flags.namespaceCoverage && o.flags.namespaceMatch && o.flags.sqlite));
+  const last = f.records.at(-1);
+  assert.equal(last.status, "release_hold");
+  assert.equal(last.assetSessionAuthority, "unverified");
+  assert.equal(last.externalPublisherExclusion, "unverified");
+  assert.equal(last.durablePrewrite, "unverified");
+  assert.equal(last.attempted, false);
+});
+
+for (const [label, mutate, status] of [
+  ["other HTTP status", () => {}, 201],
+  ["error despite success", d => d.errors = [{ message: "sensitive" }]],
+  ["contradictory error", d => d.error = "sensitive"],
+  ["partial notice", d => d.messages = ["sensitive"]],
+  ["missing success", d => delete d.success],
+  ["extra envelope field", d => d.sensitive = true],
+  ["non-array", d => d.result = {}],
+  ["empty response", d => { d.result = []; d.result_info.count = d.result_info.total_count = 0; }],
+  ["missing page", d => delete d.result_info.page],
+  ["wrong page", d => d.result_info.page = 2],
+  ["page size", d => d.result_info.per_page = 2],
+  ["partial page", d => d.result_info.total_count = 3],
+  ["mismatched count", d => d.result_info.count = 1],
+  ["page total", d => d.result_info.total_pages = 2],
+  ["ambiguous cursor", d => d.result_info.cursor = "sensitive"],
+  ["too many pages", d => d.result_info.total_count = 10001],
+  ["missing row", d => d.result[0] = null],
+  ["bad id", d => d.result[0].id = "sensitive"],
+  ["duplicate", d => d.result[0].id = d.result[1].id],
+  ["missing script", d => delete d.result[0].script],
+  ["blank class", d => d.result[0].class = " "],
+  ["unknown storage", d => delete d.result[0].use_sqlite],
+  ["storage type", d => d.result[0].use_sqlite = "true"],
+]) test("nullable namespace response rejects " + label, async () => {
+  const f = nullableNamespaces(mutate, status);
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.equal(f.observations().length, 2);
+  assert.ok(f.observations().every(o => !o.flags.namespaceCoverage));
+  assert.equal(f.records.at(-1).attempted, false);
+});
+
+test("nullable namespace metadata cannot substitute for SQLite or binding proof", async () => {
+  for (const [field, value, denied] of [["use_sqlite", false, "sqlite"],
+    ["script", "other", "namespaceMatch"], ["class", "Other", "namespaceMatch"]]) {
+    const f = nullableNamespaces(d => d.result[0][field] = value);
+    await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+    assertPrivate(f);
+    assert.ok(f.observations().every(o => o.flags.namespaceCoverage && !o.flags[denied]));
+  }
+});
+
+test("two complete but different namespace inventories block the release", async () => {
+  let round = 0;
+  const f = nullableNamespaces(d => {
+    if (++round === 2) {
+      d.result.push({ ...d.result[0], id: "f".repeat(32), script: "other" });
+      d.result_info.count = d.result_info.total_count = 3;
+    }
+  });
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.ok(f.observations().every(o => o.flags.namespaceMatch && o.flags.sqlite));
+  assert.deepEqual(f.observations().map(o => o.stable), [true, false]);
+  assert.equal(f.records.at(-1).attempted, false);
+});
+
+function paginatedNamespaces(change) {
+  const f = releaseFixture(), previous = f.send;
+  const others = Array.from({ length: 99 }, (_, i) => ({
+    id: (i + 1).toString(16).padStart(32, "0"), script: "other", class: "Other", use_sqlite: false,
+  }));
+  const all = [f.namespaces[0], ...others, f.namespaces[1]];
+  const pages = [];
+  f.send = async (url, init) => {
+    if (!url.includes("/durable_objects/")) return previous(url, init);
+    const page = Number(new URL(url).searchParams.get("page"));
+    assert.equal(url, "https://api.cloudflare.com/client/v4/accounts/" + f.env.CLOUDFLARE_ACCOUNT_ID
+      + "/workers/durable_objects/namespaces?page=" + page + "&per_page=100");
+    pages.push(page);
+    const result = structuredClone(all.slice((page - 1) * 100, page * 100));
+    const doc = { success: true, errors: null, messages: null, result,
+      result_info: { page, per_page: 100, total_pages: 2, count: result.length, total_count: 101 } };
+    if (page === 2) change?.(doc, all);
+    return Response.json(doc);
+  };
+  return { f, pages };
+}
+
+test("nullable namespaces require full coverage across all pages in both rounds", async () => {
+  const { f, pages } = paginatedNamespaces();
+  await assert.rejects(f.diagnose(), /EXTERNAL_PROOF_REQUIRED/);
+  assertPrivate(f);
+  assert.deepEqual(pages, [1, 2, 1, 2]);
+  assert.ok(f.observations().every(o => o.flags.namespaceCoverage && o.flags.namespaceMatch));
+  assert.equal(f.records.at(-1).attempted, false);
+});
+
+for (const [label, change] of [
+  ["duplicate across pages", (d, all) => d.result[0].id = all[0].id],
+  ["total drift", (d, all) => { d.result_info.total_count = 102; d.result_info.count = 2;
+    d.result.push({ ...all[1], id: "f".repeat(32) }); }],
+]) test("nullable namespaces reject " + label, async () => {
+  const { f, pages } = paginatedNamespaces(change);
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.deepEqual(pages, [1, 2, 1, 2]);
+  assert.ok(f.observations().every(o => !o.flags.namespaceCoverage));
+});
+
 test("two release observations can pass local checks but cannot prove external authority", async () => {
   const f = releaseFixture();
   await assert.rejects(f.diagnose(), /EXTERNAL_PROOF_REQUIRED/);
