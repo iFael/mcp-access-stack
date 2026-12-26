@@ -17,9 +17,10 @@ const explicitMode = args.some((arg) =>
   /^(?:--(?:detectOpenHandles|detect-open-handles|logHeapUsage|log-heap-usage|maxWorkers|max-workers|workerIdleMemoryLimit|worker-idle-memory-limit|watch|watchAll|watch-all|runInBand=)|-w)(?:=|$)/u.test(arg),
 );
 const workerIdleMemoryLimit = memoryLimit <= 2 * 1024 ** 3 ? "256MB" : "1GB";
+// The serial flags lead: after a "--" separator Jest reads them as test paths.
 const jestArgs = serial && !explicitMode
-  ? [...args.filter((arg) => arg !== "--runInBand" && arg !== "-i"),
-      "--maxWorkers=1", `--workerIdleMemoryLimit=${workerIdleMemoryLimit}`]
+  ? ["--maxWorkers=1", `--workerIdleMemoryLimit=${workerIdleMemoryLimit}`,
+      ...args.filter((arg) => arg !== "--runInBand" && arg !== "-i")]
   : args;
 
 const result = spawnSync(
