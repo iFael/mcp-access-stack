@@ -1,0 +1,156 @@
+"""Offline checks of the administrator artifacts. No service or installation."""
+import ast
+import io
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import vm1_preparer_bundle as bundle
+
+REPO = Path(__file__).resolve().parents[1]
+SOURCE = "a"*40
+
+
+def closure():
+    pending = ["vm1_parent", "vm1_handover"]
+    files = set()
+    while pending:
+        name = pending.pop() + ".py"
+        path = REPO / "tooling" / name
+        if name in files or not path.is_file():
+            continue
+        files.add(name)
+        for node in ast.walk(ast.parse(path.read_bytes())):
+            if isinstance(node, ast.ImportFrom):
+                pending.append(node.module)
+            if isinstance(node, ast.Import):
+                pending.extend(alias.name for alias in node.names)
+    return files
+
+
+class Bundles(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.archive = self.root / "supervisor.zip"
+
+    def test_library_has_only_the_exact_production_imports_and_commit(self):
+        data = bundle.build_supervisor(REPO, SOURCE)
+        self.assertEqual(data, bundle.build_supervisor(REPO, SOURCE))
+        self.assertNotEqual(data, bundle.build_supervisor(REPO, "b"*40))
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            files = closure()
+            self.assertIn("vm1_parent.py", files)
+            self.assertIn("vm1_readback.py", files)
+            self.assertFalse(any("test" in name or "fixture" in name for name in files))
+            self.assertEqual(z.namelist(), sorted(files | {"sourceCommit"}))
+            self.assertEqual(z.read("sourceCommit"), SOURCE.encode())
+            for name in files:
+                self.assertEqual(z.read(name), (REPO / "tooling" / name).read_bytes())
+                self.assertEqual(z.getinfo(name).external_attr >> 16, 0o100400)
+
+    def test_no_cli_and_import_without_checkout_listener_or_program(self):
+        self.archive.write_bytes(bundle.build_supervisor(REPO, SOURCE))
+        py = [sys.executable, "-I", "-B", "-S"]
+        opts = dict(check=False, capture_output=True, timeout=15, cwd=self.root, env={"LC_ALL": "C"})
+        attempt = subprocess.run([*py, str(self.archive), "prepare"], **opts)
+        self.assertNotEqual(attempt.returncode, 0)
+        self.assertIn(b"__main__", attempt.stderr)
+        probe = """
+import sys
+def audit(event, args):
+    if event in ("socket.__new__", "subprocess.Popen", "os.system", "os.exec", "os.fork"):
+        raise AssertionError(event)
+sys.addaudithook(audit)
+sys.path.insert(0, sys.argv[1])
+from vm1_parent import independent_host
+from vm1_handover import handover
+from vm1_membership import Sources, continuity
+from vm1_readback import Readback
+assert all(callable(c) for c in (independent_host, handover, Sources, Readback, continuity))
+for name, module in sys.modules.items():
+    if name.startswith(("sealed_", "vm1_", "maintenance_with_")):
+        assert module.__file__.startswith(sys.argv[1] + "/")
+"""
+        result = subprocess.run([*py, "-c", probe, str(self.archive)], **opts)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout + result.stderr, b"")
+        self.assertEqual(list(self.root.iterdir()), [self.archive])
+
+    def test_unknown_entry_or_missing_module_is_rejected(self):
+        with self.assertRaises(ValueError):
+            bundle._build(REPO, SOURCE, "vm1_fixture")
+        with self.assertRaises(ValueError):
+            bundle.build_supervisor(REPO, "branch")
+        folder = self.root / "tooling"
+        folder.mkdir()
+        for name in closure():
+            shutil.copyfile(REPO / "tooling" / name, folder / name)
+        self.assertEqual(bundle.build_supervisor(self.root, SOURCE), bundle.build_supervisor(REPO, SOURCE))
+        path = folder / "vm1_reader_probe.py"
+        path.unlink()
+        with self.assertRaises(ValueError):
+            bundle.build_supervisor(self.root, SOURCE)
+        path.symlink_to(REPO / "tooling" / path.name)
+        with self.assertRaises(ValueError):
+            bundle.build_supervisor(self.root, SOURCE)
+
+    def checkout(self, original):
+        def checkout(argv, **kwargs):
+            self.assertEqual(kwargs["cwd"], REPO)
+            if "branch" in argv:
+                return "main\n"
+            if "rev-parse" in argv:
+                return SOURCE + "\n"
+            if "status" in argv:
+                return ""
+            self.assertIn("cat-file", argv)
+            self.assertIn("--no-replace-objects", argv)
+            self.assertTrue(argv[-1].startswith(SOURCE + ":"))
+            return original(REPO / argv[-1][41:])
+        return checkout
+
+    def test_cli_refuses_to_pack_bytes_absent_from_the_pinned_commit(self):
+        # Even clean status is insufficient evidence of every input byte.
+        target = REPO / "tooling" / "vm1_package.py"
+        original = Path.read_bytes
+
+        def modified(path):
+            return original(path) + (b"\n# hidden edit\n" if path == target else b"")
+
+        with patch.object(Path, "read_bytes", modified), patch.object(subprocess, "check_output", self.checkout(original)), \
+                patch.object(os, "geteuid", return_value=1500):
+            for mode in ([], ["--stage"], ["--supervisor"]):
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    bundle.main([SOURCE, str(self.archive), *mode])
+                self.assertFalse(self.archive.exists())
+
+    def test_checks_each_module_and_never_replaces_an_existing_output(self):
+        with patch.object(subprocess, "check_output", side_effect=self.checkout(Path.read_bytes)) as git, \
+                patch.object(os, "geteuid", return_value=1500), patch("builtins.print") as output:
+            args = [SOURCE, str(self.archive), "--supervisor"]
+            bundle.main(args)
+            paths = [call.args[0][-1] for call in git.call_args_list if "cat-file" in call.args[0]]
+            self.assertEqual(sorted(paths), sorted(SOURCE + ":tooling/" + name for name in closure()))
+            data = self.archive.read_bytes()
+            self.assertEqual(data, bundle.build_supervisor(REPO, SOURCE))
+            output.assert_called_once_with(bundle.digest(data))
+            with self.assertRaises(FileExistsError):
+                bundle.main(args)
+            self.assertEqual(self.archive.read_bytes(), data)
+            for mode in ("--activate", "--serve", "--install", "", "--stage --supervisor"):
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    bundle.main([*args[:2], mode])
+
+
+if __name__ == "__main__":
+    unittest.main()

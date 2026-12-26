@@ -19,6 +19,9 @@ the matching origin/main, as an unprivileged builder, run
 Compare the printed SHA-256 with an independent build from the same commit.
 The builder uses the tracked Python modules, the two worker scripts and the
 unit file. No credentials, host configuration, archive or decision are inputs.
+For each mode the command also compares every input byte with the Git blob
+from the specified commit before opening the output. Use the command for
+qualification. The in-memory build helpers are intended for disposable tests.
 
 An independent administrator must verify the digest again **before execution**
 and install the exact bundle without replacement under root-owned ancestors
@@ -100,6 +103,22 @@ files protected against replacement by the producer, controller, reader and
 release service. Files contain no credential material.
 
 ### Independent parent
+
+Build the import-only supervisor library in the same clean, unprivileged
+environment with the same approved commit as the verifier and private stage.
+
+```sh
+python3 -I -B tooling/vm1_preparer_bundle.py <full-main-sha> <absolute-new-zip-outside-checkout> --supervisor
+```
+
+Compare the printed SHA-256 and the archive bytes with an independent build.
+Verify the approved digest before importing anything. The ZIP contains the
+source commit and an explicit set of Python modules. It has no `__main__.py`,
+worker payload, test provider, credential, site configuration or installer.
+Keep it under the independent administrator's control, separate from
+the candidate runtime. The protected parent must use an isolated interpreter
+and a trusted module path. Never import shadow modules from the checkout,
+the candidate, the current directory or a caller-provided path.
 
 `vm1_parent.independent_host` binds all seven observer methods to one Linux
 host. It accepts the protected authority, existing private endpoint, roles,

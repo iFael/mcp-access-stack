@@ -14,6 +14,14 @@ from vm1_authority import digest, require
 from vm1_package import STATIC_PINS
 from vm1_provision import PAYLOAD, UNIT
 
+SHARED = ("vm1_package", "vm1_authority", "maintenance_with_sealed_slot", "sealed_pid1", "sealed_slot")
+SUPERVISOR = (*SHARED, "vm1_parent", "vm1_membership", "vm1_provision", "vm1_stage",
+              "vm1_supervisor", "vm1_host", "vm1_coordinator", "vm1_coordinator_admission",
+              "vm1_exclusion", "vm1_handover", "vm1_ledger", "vm1_process", "vm1_readback",
+              "vm1_reader_probe", "vm1_reader_units", "sealed_admin_journal", "sealed_admin_observer",
+              "sealed_admin_policy", "sealed_admin_transport")
+MODES = {"": "vm1_provision", "--stage": "vm1_stage", "--supervisor": None}
+
 
 def build(repo, source):
     return _build(repo, source, "vm1_provision")
@@ -23,18 +31,33 @@ def build_stage(repo, source):
     return _build(repo, source, "vm1_stage")
 
 
-def _build(repo, source, entry):
-    require(SHA.fullmatch(source) is not None)
+def build_supervisor(repo, source):
+    return _build(repo, source, None)
+
+
+def _build(repo, source, entry, *, verify_git=False):
+    require(entry in MODES.values() and SHA.fullmatch(source) is not None)
     files = {"sourceCommit": source.encode("ascii")}
-    for name in (entry, "vm1_package", "vm1_authority",
-                 "maintenance_with_sealed_slot", "sealed_pid1", "sealed_slot"):
+
+    def read(path):
+        require(path.is_file() and path.resolve(strict=True) == path)
+        data = path.read_bytes()
+        if verify_git:
+            # Clean status alone cannot attest the bytes read from disk.
+            spec = source + ":" + path.relative_to(repo).as_posix()
+            blob = subprocess.check_output(["git", "--no-replace-objects", "cat-file", "blob", spec],
+                                           cwd=repo, timeout=15)
+            require(data == blob)
+        return data
+
+    # The supervisor is import-only. It never contains an executable
+    # package entry, test doubles, worker payloads or site-specific data.
+    for name in SUPERVISOR if entry is None else (entry, *SHARED):
         path = repo / "tooling" / (name + ".py")
-        require(path.is_file() and not path.is_symlink())
-        files["__main__.py" if name == entry else path.name] = path.read_bytes()
+        files["__main__.py" if name == entry else path.name] = read(path)
     for name in PAYLOAD if entry == "vm1_provision" else ():
         path = repo / ("deploy/linux" if name == UNIT else "tooling") / name
-        require(path.is_file() and not path.is_symlink())
-        data = path.read_bytes()
+        data = read(path)
         require(digest(data) == STATIC_PINS[name])
         files["payload/" + name] = data
     output = io.BytesIO()
@@ -48,7 +71,7 @@ def _build(repo, source, entry):
 
 
 def main(args):
-    require(os.geteuid() != 0 and (len(args) == 2 or (len(args) == 3 and args[2] == "--stage")))
+    require(os.geteuid() != 0 and (len(args) == 2 or (len(args) == 3 and args[2] in ("--stage", "--supervisor"))))
     repo = Path(__file__).resolve().parents[1]
     output = Path(args[1])
     require(output.is_absolute() and output.parent.resolve(strict=True) == output.parent
@@ -63,7 +86,7 @@ def main(args):
                 and not git("status", "--porcelain=v1", "--untracked-files=all"))
 
     exact()
-    data = build_stage(repo, args[0]) if len(args) == 3 else build(repo, args[0])
+    data = _build(repo, args[0], MODES[args[2] if len(args) == 3 else ""], verify_git=True)
     exact()
     with os.fdopen(os.open(output, os.O_WRONLY | os.O_EXCL | os.O_NOFOLLOW | os.O_CREAT, 0o600), "wb") as stream:
         stream.write(data)
