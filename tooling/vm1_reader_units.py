@@ -197,9 +197,10 @@ class ReaderUnits:
     def unfence_units(self):
         self._set(False)
 
-    def _move(self, name, verb, before, effect):
+    def _move(self, name, verb, before, effect, *, channel_fenced=False):
         expected = self._pair()
-        require(all(row[:3] == (state, False, False) for row, state in zip(expected, before)))
+        require(all(row[:3] == (state, held, held)
+                    for row, state, held in zip(expected, before, (False, channel_fenced))))
         self._permit(effect)
         require(self._pair() == expected)
         require(self.manager(verb, "--", name) == (0, ""))
@@ -221,3 +222,34 @@ class ReaderUnits:
 
     def start_previous_channel(self):
         self._move(CHANNEL, "start", ("active", "inactive"), "start_previous_channel")
+
+    def release_one(self, name):
+        # Open only the API first. The channel remains blocked on disk and
+        # in PID 1 until the independent parent has verified the live API.
+        require(name in UNITS)
+        effect = "release_api" if name == API else "release_channel"
+        before = self._pair()
+        index = UNITS.index(name)
+        peer = before[1-index]
+        require(before[index][:3] == ("inactive", True, True))
+        require(peer[:3] == (("inactive", True, True) if name == API else ("active", False, False)))
+        self._permit(effect)
+        require(self._pair() == before)
+        self.path(name).unlink()
+        sync_directory(self.path(name).parent)
+        rows = self._pair(transition=True)
+        require(rows[1-index] == peer and rows[index][:3] == ("inactive", False, True))
+        self._permit(effect)
+        require(self._pair(transition=True) == rows and self.manager("daemon-reload") == (0, ""))
+        final = self._pair()
+        require(final[1-index] == peer and final[index][:3] == ("inactive", False, False)
+                and self.boot_id() == self.scope[2])
+
+    def start_released_api(self):
+        self._move(API, "start", ("inactive", "inactive"), "start_api", channel_fenced=True)
+
+    def start_released_channel(self):
+        self._move(CHANNEL, "start", ("active", "inactive"), "start_channel")
+
+    def stop_released_api(self, *, channel_fenced):
+        self._move(API, "stop", ("active", "inactive"), "stop_api", channel_fenced=channel_fenced)

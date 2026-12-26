@@ -29,6 +29,8 @@ class Observer(Protocol):
     def effective_controls(self) -> dict: ...
     def healthy(self, source: str) -> bool: ...
     def rollback_compatible(self, source: str) -> bool: ...
+    def serving(self, source: str, api: str, channel: str) -> bool: ...
+    def owns_reader(self, source: str, api: str, channel: str) -> bool: ...
 
 
 WORKER = Path("/usr/local/libexec/mcp-vm1-sealed-preparer")
@@ -51,6 +53,7 @@ class LinuxHost:
         self.authority, self.endpoint = authority, endpoint
         self.roles, self.stage_hash, self.observer = deepcopy(roles), stage_hash, observer
         self._baseline = self._bound = self._units = None
+        self._handover = None
 
     def _platform(self):
         require(os.geteuid() == os.getuid() == os.getgid() == os.getegid() == 0
@@ -117,12 +120,25 @@ class LinuxHost:
             return {"status": "outcome_unknown" if self._baseline is not None else "blocked"}
         finally:
             self._bound = self._units = self._baseline = None
+            self._handover = None
 
     def prepare(self):
         return self._run(prepare)
 
     def reconcile(self, operation, plan_hash):
         return self._run(reconcile, operation, plan_hash)
+
+    def activate(self, operation, plan_hash):
+        from vm1_handover import handover
+        return self._run(handover, operation, plan_hash, "activate")
+
+    def revert(self, operation, plan_hash):
+        from vm1_handover import handover
+        return self._run(handover, operation, plan_hash, "revert")
+
+    def observe_handover(self, operation, plan_hash):
+        from vm1_handover import handover
+        return self._run(handover, operation, plan_hash, "observe")
 
     def isolated(self):
         require(self._baseline is not None and self.lock_root == self.outer
@@ -216,6 +232,8 @@ class LinuxHost:
 
     def _permit(self, operation, plan, boot, effect):
         c = self._current()
+        if self._handover is not None:
+            return self._handover.permit(c, operation, plan, boot, effect)
         r = c.record
         require((operation, plan, boot) == (c.intent["operationId"], c.intent["planSha256"],
                                             r["sealedAdminAnchor"]["boot"])

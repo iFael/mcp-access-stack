@@ -230,7 +230,7 @@ LEGACY_FIELDS = PLAN_FIELDS | {
 RECOVERY_CLAIMS = {"rollbackClaim", "apiRestoreClaim", "channelRestoreClaim"}
 SEALED_FIELDS = LEGACY_FIELDS | RECOVERY_CLAIMS | {
     "authority", "sealedSlot", "sealedAdminAnchor", "sealedAdminPhase", "sealedAdminObservedInvocation",
-    "sealedInvocationId", "stageFingerprint", "ledgerSha256", "pointerIntent",
+    "sealedInvocationId", "stageFingerprint", "ledgerSha256", "pointerIntent", "activate", "revert",
 }
 RUNNING_PHASES = ("reserved", "pausing", "paused", "snapshot_verified", "installing")
 PHASES = {
@@ -285,6 +285,49 @@ def validate_verifier_record(record, intent):
             raise ValueError("missing stage proof")
 
 
+def before_handover(record, action):
+    if action not in ("activate", "revert"):
+        raise ValueError("unknown handover")
+    skip = {"revert", "activate"} if action == "activate" else {"revert"}
+    return {key: value for key, value in record.items() if key not in skip}
+
+
+def validate_handovers(record):
+    ids = {record["operationId"], record["authority"]["decisionId"], record["authority"]["approvalId"]}
+    fields = {"decisionId", "approvalId", "decisionSha256", "approvalSha256", "receiptSha256", "phase"}
+    launching = {"release_api", "start_api", "release_channel", "start_channel", "verified"}
+    for action in ("activate", "revert"):
+        if action not in record:
+            continue
+        row = record[action]
+        allowed = launching if action == "activate" else launching | {"stop_channel", "stop_api", "fence", "switch"}
+        if (record["phase"] != "prepared" or type(row) is not dict or row.get("phase") not in allowed
+                or any(not matches(DIGEST, row.get(k)) for k in ("decisionSha256", "approvalSha256"))
+                or row.get("receiptSha256") != hashlib.sha256(receipt_bytes(before_handover(record, action))).hexdigest()):
+            raise ValueError("invalid handover evidence")
+        for name in ("decisionId", "approvalId"):
+            if not matches(UUID, row.get(name)) or row[name] in ids:
+                raise ValueError("invalid handover identity")
+            ids.add(row[name])
+        expected = set(fields)
+        if not record["channelWasActive"] and row["phase"] in ("stop_channel", "start_channel"):
+            raise ValueError("unexpected channel change")
+        if row["phase"] in ("release_channel", "start_channel", "verified"):
+            expected.add("api")
+        if row["phase"] == "verified" and record["channelWasActive"]:
+            expected.add("channel")
+        if (set(row) != expected or any(not matches(INVOCATION, row[k]) or row[k] == "0"*32
+                                        for k in expected - fields)
+                or ("channel" in row and row["channel"] == row["api"])):
+            raise ValueError("invalid reader evidence")
+
+
+def awaiting_handover(record):
+    if record.get("authority") and record["phase"] == "prepared":
+        return record.get("revert", record.get("activate", {})).get("phase") != "verified"
+    return False
+
+
 def validate_checkpoint(record, *, allow_legacy=False):
     """One readback contract for status, replay, prior operations and recovery."""
     status, phase = record.get("status"), record.get("phase")
@@ -301,6 +344,8 @@ def validate_checkpoint(record, *, allow_legacy=False):
     if not record.keys() <= SEALED_FIELDS:
         raise ValueError("unknown sealed receipt field")
     validate_receipt_authority(record.get("authority"), intent, expires)
+    if "activate" in record or "revert" in record:
+        validate_handovers(record)
     if phase != "reserved" or "channelWasActive" in record or "sealedSlot" in record:
         if (type(record.get("channelWasActive")) is not bool
                 or (record["channelWasActive"] and record.get("pauseChannel") is not True)):
@@ -419,7 +464,8 @@ def run_maintenance(plan, plan_digest, state, runtime, authorized, *, lock_root=
                 validate_checkpoint(old, allow_legacy=True)
                 if old.get("authority") and runtime.reuses_identity(old):
                     return {"status": "operation_conflict"}
-                if old["operationId"] != old_path.stem or old["status"] in ("running", "outcome_unknown"):
+                if (old["operationId"] != old_path.stem or old["status"] in ("running", "outcome_unknown")
+                        or awaiting_handover(old)):
                     return {"status": "blocked"}
 
         expected = pointer_intent(plan, plan_digest)

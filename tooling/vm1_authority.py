@@ -73,12 +73,15 @@ class Authority:
     read: Callable[[Path], bytes] = protected_bytes
     clock: Callable[[], int] = time.time_ns
 
-    def resolve(self):
+    def check_context(self):
         require(self.decisions.is_absolute() and self.administration.is_absolute() and self.ledger.is_absolute()
                 and not self.decisions.is_relative_to(self.administration)
                 and not self.administration.is_relative_to(self.decisions)
                 and type(self.owner) is str
                 and self.owner.startswith("usr_") and matches(UUID, self.owner[4:]))
+
+    def resolve(self):
+        self.check_context()
         grant_path = self.administration / "active.json"
         grant_bytes = self.read(grant_path)
         grant = document(grant_bytes)

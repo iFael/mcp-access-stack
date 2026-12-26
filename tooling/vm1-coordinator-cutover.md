@@ -201,6 +201,67 @@ independent observation. A terminal receipt describes the recorded operation,
 not current service health or permission to activate.
 Never restore a snapshot over later effects. Never reopen the legacy route.
 
+## Activation and reversal of a prepared release
+
+Preparation ends with both readers stopped and fenced. The independent
+parent may call `LinuxHost.activate(operation, plan_hash)` or
+`LinuxHost.revert(operation, plan_hash)` only on the original boot. Neither
+operation is exposed to a controller packet. Use the same lock, operation,
+plan digest, protected receipt and SQLite database throughout. Keep the
+receipt and all consumed markers until the incident or maintenance window
+is formally closed.
+
+1. The authenticated owner makes a new decision for the particular action.
+   The independent administrator verifies it and issues a fresh revocable
+   countersignature. The preparation approval cannot activate or revert.
+   Reversal may follow preparation directly or a failed or completed activation.
+2. Use the scope returned by `approve_scope(record, action)` with action
+   `activate` or `revert`. The purpose is `uc-vm1-sealed-<action>-v1`.
+   It binds the SHA-256 of the exact prior receipt, including any preceding
+   activation claim for a reversal. The protected decision in the existing
+   decision directory adds a fresh UUID `decisionId` and integer epoch
+   milliseconds `issuedAt` and `expiresAt`, at most 30 minutes apart.
+   The independently administered `active.json` binds the same fields,
+   kind `vm1-independent-<action>-v1`, a fresh UUID `approvalId` and the
+   exact decision file's `decisionSha256`. Its validity window must be
+   within the decision window. Never renew a claimed action by replacing
+   its approval.
+3. Confirm the same authority, effective OFF controls, absence of other
+   writers, immutable files, original boot, current pointer, complete
+   predecessor and target trees, compatible rollback and valid snapshot.
+   Both the exclusive offline v5 read and the ledger digest must match.
+   The parent persists a claim before each service or pointer effect.
+4. Release only the API fence. Start the API and confirm the expected
+   process version, invocation, authenticated health and settled v5 schema.
+   Only then release the channel fence. Start the channel only if it was
+   active before preparation. Require its authenticated read-only round trip
+   against the expected version, with stable invocation IDs and OFF controls.
+   The parent checks the files and services again before recording `verified`.
+   An independent observer must establish the identities and the results of
+   these checks. A PID alone, an HTTP success code or the pointer alone
+   cannot establish them.
+5. On a failed readback, stop advancing. To return to the exact predecessor,
+   obtain the separate reversal decision. If readers are active, prove their
+   identity and inspect the settled ledger before stopping the channel and
+   then the API. A nonempty WAL or changed database blocks this automatic
+   path. Online verification requires existing private WAL and SHM files and
+   a stable live writer. Never open an offline database as an online probe.
+   Verify the exclusive offline digest again, fence both services, claim and
+   verify the atomic pointer return, and apply the same ordered service and
+   health checks. Never replace the ledger or delete sidecars.
+6. A repeated call reports historical success or uncertainty. It does not
+   dispatch an effect twice. `LinuxHost.observe_handover(operation, plan_hash)`
+   may close an already dispatched final service claim with the original
+   valid decision and fresh complete readback. It cannot issue starts, stops,
+   pointer changes or fence changes. A partial, expired, inconsistent or
+   interrupted operation that cannot be closed this way requires independent
+   incident review. An unresolved handover blocks another preparation.
+
+These methods require prior enrollment and independent evidence. The
+laboratory supplies synthetic authorities, health checks and PID 1 state.
+The hosted Linux test separately demonstrates the order of release with
+inert services. It does not establish production health or operator consent.
+
 ## Boot fence
 
 Stopping a unit does not survive a reboot. Before the release pointer moves,

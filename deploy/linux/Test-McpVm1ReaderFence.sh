@@ -62,7 +62,8 @@ system("enable", "--", *UNITS)
 scope = "39643ce9-3247-428e-a124-da7fd57d196d", "3"*64, ReaderUnits.boot_id()
 def fixture_lease(op, pin, boot, effect):
     return (op, pin, boot) == scope and effect in {
-        "fence", "unfence", "stop_api", "stop_channel", "start_previous_api", "start_previous_channel"}
+        "fence", "unfence", "stop_api", "stop_channel", "start_previous_api", "start_previous_channel",
+        "release_api", "release_channel", "start_api", "start_channel"}
 
 # Only the two fixture byte hashes and the maintenance lease are synthetic.
 # systemctl, unit paths, PID state, jobs, drop-ins and boot ID come from the kernel and PID 1.
@@ -98,6 +99,22 @@ with patch.dict(STATIC_PINS, {n: digest(test_unit) for n in UNITS}):
     reader.stop_channel()
     reader.stop_api()
     print("VM1_BOOT_FENCE release=verified restart_order=api_then_channel")
+    reader.fence_units()
+    reader.release_one(API)
+    reader.start_released_api()
+    system("start", "--", CHANNEL, allowed=(1, 4, 5))
+    assert reader.observe(API) == "active" and reader.observe(CHANNEL) == "inactive"
+    assert reader.path(CHANNEL).exists()
+    reader.stop_released_api(channel_fenced=True)
+    reader.fence_units()
+    reader.release_one(API)
+    reader.start_released_api()
+    reader.release_one(CHANNEL)
+    reader.start_released_channel()
+    assert all(reader.observe(name) == "active" for name in UNITS)
+    reader.stop_channel()
+    reader.stop_released_api(channel_fenced=False)
+    print("VM1_HANDOVER channel_held=true api_only_stop=true ordered_release=true")
     system("disable", "--", *UNITS)
     for name in UNITS:
         reader.path(name).parent.rmdir()
