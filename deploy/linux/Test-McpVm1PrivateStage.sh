@@ -7,12 +7,14 @@ umask 077
 [[ "${EXPECTED_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$EXPECTED_HEAD_SHA" ]]
 [[ "$(hostname)" != mcp-access-stack && "$(hostname)" != mcp-access-stack-free-2 ]]
 
-sudo -n env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C /usr/bin/python3 -I -B - "$PWD" "$EXPECTED_HEAD_SHA" <<'PY'
+sudo -n env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C /usr/bin/unshare --mount --propagation private \
+    /usr/bin/python3 -I -B - "$PWD" "$EXPECTED_HEAD_SHA" <<'PY'
 import grp
 import os
 from pathlib import Path
 import pwd
 import socket
+import subprocess
 import sys
 
 assert __debug__ and socket.gethostname() not in ("mcp-access-stack", "mcp-access-stack-free-2")
@@ -20,7 +22,7 @@ assert os.getuid() == os.getgid() == 0
 os.umask(0o077)
 repo, head = Path(sys.argv[1]), sys.argv[2]
 sys.path.insert(0, str(repo / "tooling"))
-from vm1_authority import digest
+from vm1_authority import digest, protected_directory
 from vm1_fixture import OLD, pack, package
 from vm1_preparer_bundle import build_stage
 from vm1_provision import exists, write_new
@@ -33,6 +35,18 @@ for lookup, identifier in ((pwd.getpwuid, uid), (grp.getgrgid, gid)):
     except KeyError:
         continue
     raise AssertionError("fixture ID occupied")
+# A hosted image can have runner-writable ancestors. Record the failed
+# premise, then use disposable mount points. Never fix permissions in place.
+assert os.readlink("/proc/self/ns/mnt") != os.readlink("/proc/1/ns/mnt")
+for base in ("/opt", "/run"):
+    assert Path(base).resolve(strict=True) == Path(base)
+    try:
+        protected_directory(Path(base))
+    except ValueError:
+        print("CI_UNTRUSTED_ANCESTOR", base, flush=True)
+    subprocess.run(["/usr/bin/mount", "-n", "-t", "tmpfs", "-o",
+                    "nodev,nosuid,noexec,mode=0755,size=8m", "tmpfs", base], check=True)
+    protected_directory(Path(base))
 artifacts = Path("/run/mcp-vm1-stage-proof")
 for folder in (BASE.parent.parent, SCRATCH, artifacts):
     assert not exists(folder)

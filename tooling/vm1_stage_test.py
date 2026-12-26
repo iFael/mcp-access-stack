@@ -174,6 +174,16 @@ class StageTests(unittest.TestCase):
                     "getgrgid", "mcp-access-stack-free-2", "stage.qualify_stage", "build_stage("):
             self.assertIn(key, fixture)
 
+    def test_ci_uses_private_mounts_without_relaxing_the_real_ancestry_check(self):
+        fixture = (REPO / "deploy/linux/Test-McpVm1PrivateStage.sh").read_text()
+        self.assertIn("/usr/bin/unshare --mount --propagation private", fixture)
+        self.assertIn('for base in ("/opt", "/run"):', fixture)
+        self.assertIn('"/usr/bin/mount", "-n", "-t", "tmpfs"', fixture)
+        self.assertIn("protected_directory(Path(base))", fixture)
+        self.assertNotIn("StageProof.protect =", fixture)
+        self.assertLess(fixture.index("/usr/bin/unshare"), fixture.index("/usr/bin/mount"))
+        self.assertLess(fixture.index("/usr/bin/mount"), fixture.index("artifacts.mkdir"))
+
     def test_failure_after_child_does_not_turn_into_success(self):
         launch = self.stage.launch
         for name, action in (("revoked", lambda: setattr(self, "granted", False)),
