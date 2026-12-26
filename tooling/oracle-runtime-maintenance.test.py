@@ -623,7 +623,7 @@ def load_tests(loader, tests, pattern):
                            "vm1_provision_test", "vm1_reader_units_test", "vm1_stage_test",
                            "vm1_host_test", "vm1_handover_test", "vm1_reader_probe_test",
                            "vm1_exclusion_test", "vm1_process_test", "vm1_readback_test",
-                           "vm1_membership_test", "vm1_parent_test"):
+                           "vm1_membership_test", "vm1_parent_test", "vm1_bundle_test"):
                 tests.addTests(loader.loadTestsFromName(module))
         finally:
             sys.path.pop(0)

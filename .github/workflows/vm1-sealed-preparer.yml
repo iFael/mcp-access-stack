@@ -42,6 +42,7 @@ on:
       - tooling/sealed_pid1.py
       - tooling/vm1_provision.py
       - tooling/vm1_preparer_bundle.py
+      - tooling/vm1_bundle_test.py
       - tooling/vm1_package.py
       - tooling/vm1_authority.py
       - tooling/sealed_slot.py
