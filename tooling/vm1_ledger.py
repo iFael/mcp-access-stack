@@ -8,7 +8,8 @@ import sqlite3
 import stat
 import sys
 
-from maintenance_with_sealed_slot import assert_settled, offline_ledger_stamp, verified_snapshot
+from maintenance_with_sealed_slot import PRIVATE_LEDGER, assert_settled, offline_ledger_stamp, verified_snapshot
+import vm1_exclusion
 from vm1_authority import compact, digest, require
 
 # Same ordered DDL and migration SQL as SqliteReleaseLedger.verifyV5.
@@ -62,11 +63,15 @@ def online_files(path):
 
 def preflight_ledger(path):
     before = online_files(path)
+    if path == PRIVATE_LEDGER:
+        reader = vm1_exclusion.active_reader(before)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
         db.execute("BEGIN")
         require(online_files(path) == before and db.execute("PRAGMA journal_mode").fetchone() == ("wal",))
         verify_schema(db)
     require(online_files(path) == before)
+    if path == PRIVATE_LEDGER:
+        require(vm1_exclusion.active_reader(before) == reader)
 
 
 def check_v5(path):
@@ -118,6 +123,9 @@ class OfflineLedger:
         require(self.fd is not None)
         info = os.fstat(self.fd)
         require((info.st_dev, info.st_ino) == self.stamp[:2] and offline_ledger_stamp(self.path) == self.stamp)
+        if self.path == PRIVATE_LEDGER:
+            vm1_exclusion.exclusive([self.stamp], locked=self.fd)
+            require(offline_ledger_stamp(self.path) == self.stamp)
 
     def snapshot(self, destination):
         self.guard()

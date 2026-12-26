@@ -19,6 +19,10 @@ on:
       - tooling/vm1_handover_test.py
       - tooling/vm1_coordinator.py
       - tooling/vm1_ledger.py
+      - tooling/vm1_exclusion.py
+      - tooling/vm1_exclusion_test.py
+      - tooling/vm1_reader_probe.py
+      - tooling/vm1_reader_probe_test.py
       - deploy/linux/Test-McpVm1PrivateStage.sh
       - tooling/vm1_stage.py
       - tooling/vm1_stage_test.py
