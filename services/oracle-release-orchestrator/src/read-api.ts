@@ -2,6 +2,7 @@ import { timingSafeEqual, createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { ReleaseOrchestratorError } from "./errors.js";
 import type { ReleaseOrchestrator } from "./engine/release-orchestrator.js";
+import type { RuntimeIdentity } from "./runtime-readback.js";
 import type {
   EvidenceRecord,
   ReleaseRunEvent,
@@ -63,6 +64,7 @@ export interface PublicReleaseRunEvent {
 export interface OracleReleaseReadApiOptions {
   readonly orchestrator: ReleaseOrchestrator;
   readonly bearerToken: string;
+  readonly runtimeReadback?: () => RuntimeIdentity;
   readonly maxConcurrentWaits?: number;
   readonly pollIntervalMs?: number;
 }
@@ -93,6 +95,16 @@ export function createOracleReleaseReadApi(options: OracleReleaseReadApiOptions)
 
     try {
       const url = new URL(request.url);
+      if (url.pathname === `${API_PREFIX}/runtime-health` && options.runtimeReadback) {
+        assertOnlyQueryKeys(url, []);
+        const challenge = request.headers.get("x-mcp-challenge");
+        if (!challenge || !/^[0-9a-f]{64}$/u.test(challenge)) throw new ReadApiInputError("invalid_challenge");
+        const { sourceCommit, manifestSha256, invocationId } = options.runtimeReadback();
+        return jsonResponse({
+          sourceCommit, manifestSha256, invocationId, challenge, schema: 5,
+          planning: "off", control: "off", trustedExecution: "off", workerReservation: "absent",
+        });
+      }
       if (url.pathname === `${API_PREFIX}/runs`) {
         return listRuns(options.orchestrator, url);
       }

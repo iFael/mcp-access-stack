@@ -5,6 +5,7 @@ import { ReleaseOrchestratorError } from "./errors.js";
 import { ReleaseOrchestrator } from "./engine/release-orchestrator.js";
 import { createOraclePlanningHost } from "./oracle-edge-planning.js";
 import { createOracleReleaseReadApi } from "./read-api.js";
+import { captureRuntimeReadback } from "./runtime-readback.js";
 import { createOracleReadApiServer } from "./node-read-server.js";
 import { SqliteReleaseLedger } from "./storage/sqlite-release-ledger.js";
 import { createTrustedOracleReleaseHost, type TrustedOracleReleaseHostOptions } from "./release-trusted-host.js";
@@ -111,9 +112,17 @@ export function startOracleReleaseReadApiService(
       : controlTransport && trustedControl && readControlApproval
       ? new OracleReleaseControlConnector(controlTransport,
         bindOracleControlScope(trustedControl,readControlApproval)) : null;
+    const runtimeReadback = config.existingSchema === 5 && ledger.isPinnedV5 &&
+      config.ledgerPath === "/var/lib/mcp-access-stack-update-control/orchestrator.sqlite" &&
+      config.releaseRoot === "/var/lib/mcp-access-stack-update-control/artifacts" &&
+      config.host === "127.0.0.1" && config.port === 9381 &&
+      !planning && !connection && !trustedControl && !controlTransport && !readControlApproval
+      ? captureRuntimeReadback(fileURLToPath(import.meta.url), process.env.INVOCATION_ID, ledger)
+      : undefined;
     const handler = createOracleReleaseReadApi({
       orchestrator,
       bearerToken: config.bearerToken,
+      ...(runtimeReadback ? { runtimeReadback } : {}),
     });
     const server = createOracleReadApiServer({ handler, host: config.host });
     server.listen(config.port, config.host);

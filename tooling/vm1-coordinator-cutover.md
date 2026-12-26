@@ -262,6 +262,29 @@ laboratory supplies synthetic authorities, health checks and PID 1 state.
 The hosted Linux test separately demonstrates the order of release with
 inert services. It does not establish production health or operator consent.
 
+### Local API readback after startup
+
+The installed reader profile on loopback port 9381 can answer
+`GET /internal/v1/runtime-health` under the existing read authentication.
+Use a fresh random 32-byte lowercase hex `X-MCP-Challenge` header and no
+query or body. The WSS connector only implements its existing run operations.
+Keep credentials inside the independently trusted local observer. Verify
+that the listener belongs to the expected service before sending a request.
+
+Match the challenge, source commit, manifest SHA-256 and systemd invocation
+against independent live evidence. Expect schema 5, planning, control and
+trusted execution off, and no planned Worker reservation. The reader pins
+the resolved module path and manifest at startup. It rechecks them and the
+open ledger on each probe. A pointer change cannot relabel a running reader.
+Missing evidence, a changed identity or any unsuccessful response blocks
+this proof. Ordinary run reads remain separate.
+
+This probe covers the API process only. Check the full tree, service and
+database ownership, exclusive writers, effective policy, independent
+approval and authenticated WSS round trip separately. Older readers lack
+the probe and still require independent verification for initial admission
+and rollback. A 404, an empty run list or a PID cannot replace that proof.
+
 ## Boot fence
 
 Stopping a unit does not survive a reboot. Before the release pointer moves,
