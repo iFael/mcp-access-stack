@@ -94,6 +94,7 @@ class Handover:
         validate_checkpoint(updated)
         receipt_bytes(updated)
         if phase == "verified":
+            c.require_rollback()
             c.verify_release(self.target)
             self.snapshot()
             api, channel = self.units._pair()
@@ -166,9 +167,9 @@ class Handover:
         self.guard()
         if self.action == "activate":
             self.host.check_probe()
-        require(c.pointer() == c.target and self.host.rollback_compatible(c.previous) is True)
+        require(c.pointer() == c.target)
+        c.require_rollback()
         c.verify_release(c.target)
-        c.verify_release(c.previous)
         self.snapshot()
         rows = self.units._pair()
         if self.action == "activate" or "activate" not in c.record:
@@ -190,7 +191,7 @@ class Handover:
                 and c.record[self.action]["phase"] == effect)
         self.guard()
         if effect in ("stop_channel", "stop_api", "fence"):
-            require(self.action == "revert" and self.host.rollback_compatible(c.previous) is True)
+            require(self.action == "revert")
             source = c.target
             if effect == "fence":
                 c.db.guard()
@@ -214,7 +215,9 @@ class Handover:
                         and (effect != "start_channel" or c.record["channelWasActive"]))
                 evidence = self.live(source, connected=False, transition=effect == "release_channel")
                 require(evidence["api"] == c.record[self.action]["api"])
-        c.verify_release(source)
+        c.require_rollback()
+        if source == c.target:
+            c.verify_release(source)
         self.guard()
         return c.pointer() == source
 

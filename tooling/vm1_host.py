@@ -54,7 +54,7 @@ class LinuxHost:
         self.authority, self.endpoint = authority, endpoint
         self.roles, self.stage_hash, self.observer = deepcopy(roles), stage_hash, observer
         self._baseline = self._bound = self._units = None
-        self._handover = None
+        self._handover = self._admitted = None
 
     def _platform(self):
         require(os.geteuid() == os.getuid() == os.getgid() == os.getegid() == 0
@@ -121,7 +121,7 @@ class LinuxHost:
             return {"status": "outcome_unknown" if self._baseline is not None else "blocked"}
         finally:
             self._bound = self._units = self._baseline = None
-            self._handover = None
+            self._handover = self._admitted = None
 
     def prepare(self):
         return self._run(prepare)
@@ -214,10 +214,16 @@ class LinuxHost:
 
     def healthy(self, source):
         c = self._current()
-        require(c.previous == source == c.pointer() and self.observe(API) == "active")
+        rows = self._units._pair(transition=c.recovering)
+        require(c.previous == source == c.pointer() and rows[0][0] == "active")
         if not c.recovering:
+            require(self._admitted is None or rows == self._admitted)
             self.check_probe()
-        return self.observer.healthy(source) is True
+        require(self.observer.healthy(source) is True and c.pointer() == source
+                and self._units._pair(transition=c.recovering) == rows)
+        if not c.recovering:
+            self._admitted = rows
+        return True
 
     def check_probe(self):
         require(callable(getattr(self.observer, "send_health", None)))
@@ -264,6 +270,8 @@ class LinuxHost:
                 and c.pointer() == c.previous and r["status"] in ("running", "outcome_unknown"))
         c.verify_release(c.previous)
         if effect in ("stop_channel", "stop_api", "fence"):
+            if effect != "fence":
+                require(self._units._pair() == self._admitted and self.rollback_compatible(c.previous))
             require(not c.recovering and r["phase"] == "pausing" and r["status"] == "running" and c.authorized()
                     and (effect != "stop_channel" or r["channelWasActive"] is True))
         else:
@@ -283,6 +291,11 @@ class LinuxHost:
     def stop_channel(self):
         self._current()
         self._units.stop_channel()
+        # The channel is now stopped. The API must still be the exact
+        # invocation observed before qualification, even between calls.
+        rows = self._units._pair()
+        require(rows[0] == self._admitted[0] and rows[1][0] == "inactive")
+        self._admitted = rows
 
     def stop_api(self):
         self._current()

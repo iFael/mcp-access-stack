@@ -258,6 +258,33 @@ class BindingTests(unittest.TestCase):
             offline.acquire()
         self.assertIsNone(offline.fd)
 
+    def test_api_restart_between_admission_and_pause_does_not_stop_any_reader(self):
+        m = self.m
+        def restart(event):
+            if event == "stop":
+                def change(row):
+                    if row["Id"] == API and row["ActiveState"] == "active":
+                        row.update(MainPID="245", InvocationID="9"*32)
+                m.pid1.change = change
+        m.hook = restart
+        self.assertEqual(self.parent.prepare()["status"], "blocked")
+        self.assertEqual(m.events, ["start", "stop"])
+        self.assertFalse(m.pid1.effects)
+
+    def test_changed_invocation_during_health_readback_fails_before_verifier(self):
+        m = self.m
+        live = m.healthy
+        def restart(source):
+            def change(row):
+                if row["Id"] == CHANNEL and row["ActiveState"] == "active":
+                    row.update(InvocationID="8"*32)
+            m.pid1.change = change
+            return live(source)
+        m.healthy = restart
+        self.assertEqual(self.parent.prepare()["status"], "blocked")
+        self.assertEqual(m.receipt()["phase"], "reserved")
+        self.assertFalse(m.events or m.pid1.effects)
+
     def test_live_control_flip_before_pause_blocks_the_operation(self):
         m = self.m
         def flip(effect):

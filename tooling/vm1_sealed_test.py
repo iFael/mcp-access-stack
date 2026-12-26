@@ -363,6 +363,68 @@ class Integrated(unittest.TestCase):
                 self.assertIn(prepare(h)["status"], ("blocked", "outcome_unknown"))
                 self.assertNotIn("prepared", h.events)
 
+    def test_rollback_required_before_any_verifier_action(self):
+        self.h.compatible = False
+        self.denied()
+        self.assertFalse((self.h.state / "consumed").exists())
+
+    def test_loss_of_rollback_or_health_during_stage_does_not_stop_readers(self):
+        for change in ("compatibility", "health"):
+            with self.subTest(change=change):
+                h = self.new_host()
+                def revoke(event):
+                    if event == "stage":
+                        if change == "compatibility":
+                            h.compatible = False
+                        else:
+                            h.healthy = lambda _: False
+                h.hook = revoke
+                self.assertEqual(prepare(h)["status"], "blocked")
+                self.assertEqual(h.events, ["start", "stop", "stage"])
+                self.assertEqual(h.services, {CHANNEL: "active", API: "active"})
+                self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+
+    def test_loss_of_rollback_after_channel_stop_spares_the_api(self):
+        h = self.h
+        def revoke(event):
+            if event == "pause-channel":
+                h.compatible = False
+        h.hook = revoke
+        self.assertEqual(prepare(h)["status"], "outcome_unknown")
+        self.assertEqual(h.events[-1], "pause-channel")
+        self.assertEqual(h.services, {CHANNEL: "inactive", API: "active"})
+        self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+
+    def test_lost_rollback_after_durable_intent_cannot_move_pointer(self):
+        from vm1_coordinator import Coordinator
+        replace = Coordinator.replace
+        for change in ("compatibility", "tree"):
+            with self.subTest(change=change):
+                h = self.new_host()
+                def revoke(c, source, target):
+                    if change == "compatibility":
+                        h.compatible = False
+                    else:
+                        (h.runtime / "releases" / OLD / "manifest.json").chmod(0o600)
+                    return replace(c, source, target)
+                with patch.object(Coordinator, "replace", revoke):
+                    self.assertEqual(prepare(h)["status"], "outcome_unknown")
+                self.assertIn("pointerIntent", h.receipt())
+                self.assertNotIn("prepared", h.events)
+                self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+                self.assertTrue(h.fenced)
+
+    def test_observation_cannot_claim_success_after_losing_rollback(self):
+        h = self.h
+        def revoke(event):
+            if event == "prepared":
+                h.compatible = False
+        h.hook = revoke
+        self.assertEqual(prepare(h)["status"], "outcome_unknown")
+        self.assertEqual(os.readlink(h.current), "releases/" + NEW)
+        self.assertTrue(h.fenced)
+        self.assertNotIn("restore-api", h.events)
+
     def test_expired_before_pause(self):
         h = self.h
         def expire(event):
@@ -941,6 +1003,19 @@ class Integrated(unittest.TestCase):
         with patch.object(type(h.authority), "current", last_check), patch.object(os, "replace", observe_replace):
             self.assertEqual(prepare(h)["phase"], "reader_restored")
         self.assertEqual(moves, [])
+        self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+
+    def test_rollback_withdrawn_during_final_grant_read_prevents_switch(self):
+        h = self.h
+        original = h.authority.current
+        def last_check(authority, plan, binding):
+            valid = original(plan, binding)
+            if h.fenced and "pointerIntent" in h.receipt():
+                h.compatible = False
+            return valid
+        with patch.object(type(h.authority), "current", last_check):
+            self.assertEqual(prepare(h)["status"], "outcome_unknown")
+        self.assertNotIn("prepared", h.events)
         self.assertEqual(os.readlink(h.current), "releases/" + OLD)
 
     def test_prepared_observation_cannot_outlive_the_fence(self):
