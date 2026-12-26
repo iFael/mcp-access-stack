@@ -74,7 +74,7 @@ def accepted(process, peer, uid):
     return tcp_owner(process, uid, remote, "01")
 
 
-def check_response(peer, expected):
+def read_response(peer, maximum):
     with HTTPResponse(peer) as response:
         response.begin()
         require(response.status == 200 and response.version == 11
@@ -84,56 +84,73 @@ def check_response(peer, expected):
                 and response.getheader("Location") is None)
         length, transfer = response.getheader("Content-Length"), response.getheader("Transfer-Encoding")
         require((length is None and transfer == "chunked") or
-                (transfer is None and length is not None and length.isdecimal() and 0 < int(length) <= 2048))
-        raw = response.read(2049)
-        require(len(raw) <= 2048 and (length is None or int(length) == len(raw)))
-        value = document(raw)
-        require(type(value["schema"]) is int and value == expected)
+                (transfer is None and length is not None and length.isdecimal() and 0 < int(length) <= maximum))
+        raw = response.read(maximum + 1)
+        require(len(raw) <= maximum and (length is None or int(length) == len(raw)))
+        return document(raw)
+
+
+def exchange(pid, current, request, *, before_connect=None):
+    require(type(pid) is str and pid.isascii() and pid.isdecimal()
+            and 1 < int(pid) < 2**31 and pid == str(int(pid)))
+    require(current() is True)
+    process = Path("/proc") / pid
+    with ExitStack() as stack:
+        handle = os.pidfd_open(int(pid))
+        stack.callback(os.close, handle)
+        lifetime = select.poll()
+        lifetime.register(handle, select.POLLIN)
+
+        def live():
+            require(current() is True and not lifetime.poll(0))
+            return owner(process)
+
+        # Type=simple may be active before Node opens either file or
+        # listener. Wait only for local observations, never retry a GET.
+        deadline = time.monotonic() + WAIT
+        while True:
+            require(not lifetime.poll(0))
+            stamp = owner(process)
+            if stamp and tcp_owner(process, stamp[0][2], "00000000:0000", "0A"):
+                break
+            require(time.monotonic() < deadline)
+            time.sleep(0.01)
+        require(live() == stamp)
+        if before_connect is not None:
+            before_connect()
+            require(live() == stamp)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as peer:
+            peer.settimeout(WAIT)
+            peer.connect(ENDPOINT)
+            deadline = time.monotonic() + WAIT
+            while not accepted(process, peer, stamp[0][2]):
+                require(time.monotonic() < deadline)
+                time.sleep(0.01)
+            require(live() == stamp and accepted(process, peer, stamp[0][2]))
+            result = request(peer)
+            require(live() == stamp)
+            return result
+
+
+def check_response(peer, expected):
+    value = read_response(peer, 2048)
+    require(type(value["schema"]) is int and value == expected)
 
 
 def verify(pid, invocation, source, manifest, current, send):
     """Reject stale replies and any failure. No second authenticated request."""
     try:
-        require(type(pid) is str and pid.isascii() and pid.isdecimal()
-                and 1 < int(pid) < 2**31 and pid == str(int(pid))
-                and matches(INVOCATION, invocation) and invocation != "0"*32
+        require(matches(INVOCATION, invocation) and invocation != "0"*32
                 and matches(SHA, source) and matches(DIGEST, manifest))
-        require(current() is True)
-        process = Path("/proc") / pid
-        with ExitStack() as stack:
-            handle = os.pidfd_open(int(pid))
-            stack.callback(os.close, handle)
-            lifetime = select.poll()
-            lifetime.register(handle, select.POLLIN)
 
-            def live():
-                require(current() is True and not lifetime.poll(0))
-                return owner(process)
+        def health(peer):
+            challenge = secrets.token_hex(32)
+            send(peer, challenge)
+            check_response(peer, dict(sourceCommit=source, manifestSha256=manifest, invocationId=invocation,
+                                      challenge=challenge, schema=5, planning="off", control="off",
+                                      trustedExecution="off", workerReservation="absent"))
+            return True
 
-            # Type=simple may be active before Node opens either file or
-            # listener. Wait only for local observations, never retry a GET.
-            deadline = time.monotonic() + WAIT
-            while True:
-                require(not lifetime.poll(0))
-                stamp = owner(process)
-                if stamp and tcp_owner(process, stamp[0][2], "00000000:0000", "0A"):
-                    break
-                require(time.monotonic() < deadline)
-                time.sleep(0.01)
-            require(live() == stamp)
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as peer:
-                peer.settimeout(WAIT)
-                peer.connect(ENDPOINT)
-                deadline = time.monotonic() + WAIT
-                while not accepted(process, peer, stamp[0][2]):
-                    require(time.monotonic() < deadline)
-                    time.sleep(0.01)
-                require(live() == stamp and accepted(process, peer, stamp[0][2]))
-                challenge = secrets.token_hex(32)
-                send(peer, challenge)
-                check_response(peer, dict(sourceCommit=source, manifestSha256=manifest, invocationId=invocation,
-                                          challenge=challenge, schema=5, planning="off", control="off",
-                                          trustedExecution="off", workerReservation="absent"))
-                return live() == stamp
+        return exchange(pid, current, health)
     except (OSError, HTTPException, ValueError, KeyError, IndexError, OverflowError, RecursionError):
         return False
