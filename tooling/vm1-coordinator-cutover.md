@@ -150,6 +150,33 @@ jobs and all start paths. Reading back `is-enabled` alone is insufficient.
 The supervisor rechecks both units and their fence after the final grant
 read, including after the host reports the prepared release.
 
+### Persistent reader conditions
+
+`vm1_reader_units.ReaderUnits` supplies fixed systemd calls for the two
+reader units. Only an independent host can construct it with the existing
+operation, plan digest, original boot and a live, effect-specific lease.
+The parent has to verify the durable receipt, lock, previous pointer,
+authority and applicable recovery claim before permitting each effect.
+The adapter has no standalone invocation or default grant.
+
+With both readers stopped, it publishes an operation-bound drop-in for each
+unit. `RefuseManualStart=yes` blocks an explicit start. A negative
+`ConditionPathExists` names that same persistent drop-in, so pulling the unit
+in through a target also fails its condition. The original unit files,
+enablement and credentials are unchanged. Both pinned files and PID 1 must
+agree. A mixed, stale or unreadable pair is inconclusive. Never infer that
+the fence is clear from a failed read. Only a matching lease can complete
+or remove an interrupted pair, and a changed boot blocks both actions.
+The adapter never starts a reader as part of fence removal.
+
+The disposable Ubuntu proof uses the same names and two inert, isolated
+sleep processes. It verifies direct refusal and a dependency's failed
+condition after a manager reload, followed by explicit ordered recovery.
+The job does not reboot the machine. A reboot changes the kernel boot
+identifier and requires the independent incident procedure below.
+The condition protects launches by these systemd units. The trusted host
+must still exclude other writers and direct launches outside systemd.
+
 ## After a reboot during an operation
 
 For an in-flight receipt with a boot anchor, `reconcile` requires the original
