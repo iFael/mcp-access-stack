@@ -50,12 +50,19 @@ function fixture(build = local, accountId = "1".repeat(32)) {
     inventory: { total: 1, versions: [{ id: a.versionId, number: 7 }] },
   };
 
+  // Complete, independently observed aliases and namespace metadata in the OFF fixture only.
+  state.version.aliases = [];
+  state.inventory.versions[0].aliases = [];
+  state.namespaces = { total: 2, local: bindings.filter(b => b.type === "durable_object_namespace")
+    .map(b => ({ id: b.namespace_id, class: b.class_name, sqlite: true })) };
+
   // This is a simulated *provider-wide* critical section, not GitHub concurrency.
   // The real Worker has no qualified enforcement mechanism yet.
   let held = false;
   let spent = false;
   const calls = [];
   const f = { a, state, calls, beforePatch() {}, afterPatch() {},
+    reply: { success: true, errors: [], result: { id: uuid(4) } },
     otherWriter() {
       if (held) return false;
       state.inventory.versions.unshift({ id: uuid(6), number: 8 });
@@ -80,11 +87,11 @@ function fixture(build = local, accountId = "1".repeat(32)) {
             if (!held || spent) throw new Error("fence lost");
             spent = true;
             calls.push(request);
-            state.inventory.versions.unshift({ id: uuid(4), number: 8 });
+            state.inventory.versions.unshift({ id: uuid(4), number: 8, aliases: [] });
             state.inventory.total++;
             Object.assign(state.version, { id: uuid(4), number: 8, modules: JSON.parse(request.body).modules });
             await f.afterPatch();
-            return { success: true, result: { id: uuid(4) } };
+            return f.reply;
           },
         });
       } finally {
@@ -111,7 +118,7 @@ async function positive(build) {
   const { body, ...method } = f.calls[0];
   assert.deepEqual(method, {
     method: "PATCH", contentType: "application/merge-patch+json",
-    path: "/accounts/" + f.a.accountId + "/workers/workers/" + f.a.workerId + "/versions/latest",
+    path: "/accounts/" + f.a.accountId + "/workers/workers/" + f.a.workerId + "/versions/latest?deploy=false",
   });
   assert.ok(JSON.stringify({ modules: [moduleFor(build.js)] }) === body);
   await assert.rejects(f.run(), /UNVERIFIED/);
@@ -119,6 +126,17 @@ async function positive(build) {
 }
 
 test("stage only, no activation, alias, settings or second submission", () => positive(local));
+
+test("every upload has explicit alias coverage and both local classes match by ID", async () => {
+  const f = fixture();
+  f.state.inventory.versions.push({ id: uuid(7), number: 6, aliases: [], urls: [] });
+  f.state.inventory.total++;
+  f.state.namespaces.local.reverse();
+  f.state.namespaces.total++; // One unrelated namespace on the account.
+  const result = await f.run();
+  assert.equal(result.status, "staged_no_traffic");
+  assert.equal(f.calls.length, 1);
+});
 
 test("no flag, run ID, unguarded API or local queue can grant exclusivity", async () => {
   const f = fixture();
@@ -159,7 +177,42 @@ test("lost reply reconciles by exact successor, no automatic retry", async () =>
   assert.equal(f.calls.length, 1);
 });
 
+for (const [label, alter] of Object.entries({
+  "missing errors": reply => delete reply.errors,
+  "null errors in a mutation": reply => reply.errors = null,
+  "provider errors": reply => reply.errors = [{ message: "private" }],
+  "conflicting version": reply => reply.result.id = uuid(8),
+})) test("uncertain version response with " + label + " has no receipt or retry", async () => {
+  const f = fixture();
+  alter(f.reply);
+  await assert.rejects(f.run(), /^Error: UC_CANDIDATE_RECONCILE_ORIGINAL_NO_RETRY$/);
+  await assert.rejects(f.run(), /UNVERIFIED/);
+  assert.equal(f.calls.length, 1);
+});
+
 const invalid = {
+  "missing explicit alias inventory": s => delete s.version.aliases,
+  "activated staging preview": s => s.inventory.versions[0].urls = ["https://example.invalid/"],
+  "malformed namespace identity": s => s.namespaces.local[1].script = "external",
+  "module payload has extra fields": s => s.version.modules[0].extra = true,
+  "incomplete alias coverage": s => delete s.inventory.versions[0].aliases,
+  "unknown aliases on an older upload": s => {
+    s.inventory.versions.push({ id: uuid(87), number: 6 });
+    s.inventory.total++;
+  },
+  "missing namespace inventory": s => delete s.namespaces,
+  "invalid namespace count": s => s.namespaces.total = 1,
+  "namespace class borrowed from another Worker": s => s.namespaces.local[1].class = "DifferentClass",
+  "namespace identifier mismatch": s => s.namespaces.local[0].id = "9".repeat(32),
+  "namespace SQLite unreported": s => delete s.namespaces.local[0].sqlite,
+  "namespace not on SQLite": s => s.namespaces.local[1].sqlite = false,
+  "unverified extra class": s => s.namespaces.local.push(structuredClone(s.namespaces.local[0])),
+  "declarative class management": s => s.version.exports = { default: { type: "worker" } },
+  "unreconciled class transfer": s => s.version.exports_reconciliation = { transferred: ["example"] },
+  "unreviewed top level setting": s => s.version.limits = { cpu_ms: 20 },
+  "unknown routing setting": s => s.version.assets.config.extra = true,
+  "non-default routing": s => s.version.assets.config.run_worker_first = true,
+  "hidden asset changes": s => s.version.assets.extra = true,
   "wrong account": s => s.accountId = "4".repeat(32),
   "other Worker": s => s.worker.name = "mcp-access-stack",
   "different main": s => s.mainSha = "1".repeat(40),
@@ -251,6 +304,10 @@ test("local content must match the approved SHA and both digests", async () => {
 // HTTP contract test for the time-limited personal dispatch. No real endpoints.
 function bootstrapFixture(build = local, accountId) {
   const { a, state } = fixture(build, accountId);
+  // Preserve the historical wire responses of the expired workflow.
+  delete state.version.aliases;
+  delete state.inventory.versions[0].aliases;
+  delete state.namespaces;
   state.deployment.strategy = "percentage";
   const origin = state.worker.subdomain.url;
   const exports = { default: { type: "worker" } };
