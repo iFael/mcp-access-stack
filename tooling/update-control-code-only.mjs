@@ -55,31 +55,21 @@ function prepare(intent, build) {
 }
 
 function descriptors(bindings) {
-  check(Array.isArray(bindings), "BINDINGS");
-  const names = new Map();
-  for (const b of bindings) {
-    check(record(b) && typeof b.name === "string" && !names.has(b.name), "BINDING_NAME");
-    if (b.type === "secret_text") {
-      check([...REQUIRED, ...PAIRS.flat()].includes(b.name)
-        && Object.keys(b).every(k => k === "name" || k === "type"), "SECRET_DESCRIPTOR");
-    } else if (b.type === "durable_object_namespace") {
-      check(Object.hasOwn(DURABLE, b.name) && b.class_name === DURABLE[b.name]
-        && matches(b.namespace_id, ID) && !b.script_name && !b.environment, "DURABLE_OBJECT");
-    } else {
-      check(b.type === "plain_text" && ["MCP_UPDATE_CONTROL_PUBLIC_URL",
-        "UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL", "UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED",
-        "UPDATE_CONTROL_ORACLE_PLAN_ENABLED"].includes(b.name), "UNEXPECTED_BINDING");
-      if (b.name === "UPDATE_CONTROL_ORACLE_PLAN_ENABLED") check(b.text === "0", "PLAN_ENABLED");
-      check(typeof b.text === "string" && b.text.length > 0, "VARIABLE");
-    }
-    names.set(b.name, b);
-  }
-  check(REQUIRED.every(k => names.has(k)) && PAIRS.every(([a, b]) => names.has(a) === names.has(b))
-    && names.has("MCP_UPDATE_CONTROL_PUBLIC_URL") && names.has("UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL")
-    && Object.keys(DURABLE).every(k => names.has(k))
-    && names.get("UPDATE_CONTROL_AUTH_STATE").namespace_id !==
-      names.get("UPDATE_CONTROL_ORACLE_CHANNEL").namespace_id, "BINDING_CLOSURE");
-  return names;
+  check(!descriptorIssues(bindings).length, "BINDINGS");
+  return new Map(bindings.map(b => [b.name, b]));
+}
+
+// An omitted alias list is not positive evidence of a complete alias inventory.
+// Reject any observed conflict, including on versions older than the active one.
+function noAliasConflict(row) {
+  return record(row) && (row.annotations === undefined ||
+    (record(row.annotations) && !Object.hasOwn(row.annotations, "workers/alias")))
+    && (row.aliases === undefined || empty(row.aliases));
+}
+
+function noMigrations(version) {
+  return version?.migration_tag === "v2" && (version.migrations === undefined ||
+    (record(version.migrations) && !Object.keys(version.migrations).length));
 }
 
 function checkMainCi(ci, sha) {
@@ -102,12 +92,10 @@ function inspect(intent, state, previous) {
   check(subdomain.enabled === true && subdomain.previews_enabled === false
     && worker.subdomain?.enabled === true && worker.subdomain.previews_enabled === false
     && empty(worker.references?.domains) && empty(routes) && empty(version.urls)
-    && (version.annotations === undefined || (record(version.annotations)
-      && !Object.hasOwn(version.annotations, "workers/alias")))
-    && (version.aliases === undefined || empty(version.aliases)), "PUBLIC_ROUTE");
+    && noAliasConflict(version), "PUBLIC_ROUTE");
   check(worker.observability?.logs?.enabled === true && worker.observability.logs.invocation_logs === true
     && version.compatibility_date === "2026-08-17" && (version.compatibility_flags === undefined || empty(version.compatibility_flags))
-    && version.migration_tag === "v2" && version.main_module === "worker.js", "RUNTIME");
+    && noMigrations(version) && version.main_module === "worker.js", "RUNTIME");
   const bindings = descriptors(version.bindings);
   const url = new URL(bindings.get("MCP_UPDATE_CONTROL_PUBLIC_URL").text);
   check(url.origin === worker.subdomain.url && url.href === url.origin + "/"
@@ -128,8 +116,7 @@ function inspect(intent, state, previous) {
     && asset.css instanceof Uint8Array && hash(asset.css) === intent.cssSha256, "ASSETS");
   check(Array.isArray(inventory.versions) && inventory.versions.length > 0
     && inventory.total === inventory.versions.length, "INCOMPLETE_INVENTORY");
-  const latest = inventory.versions.find(row => row.id === version.id);
-  check(latest && !Object.hasOwn(latest.annotations ?? {}, "workers/alias"), "INVENTORY_ALIAS");
+  check(inventory.versions.every(noAliasConflict), "INVENTORY_ALIAS");
   const rows = inventory.versions.map(({ id, number }) => ({ id, number })).sort((a,b) => b.number - a.number);
   check(rows.every(r => matches(r.id, UUID) && Number.isSafeInteger(r.number) && r.number > 0)
     && new Set(rows.map(r => r.id)).size === rows.length
@@ -224,7 +211,8 @@ export function checkedBuild(sha) {
   exactFiles(ui + "assets", ["update-control.css"]);
   const js = readFileSync(dry + "worker.js");
   const css = readFileSync(ui + "assets/update-control.css");
-  check(js.length && css.length && !js.includes("https://mcp-v3-update-control.example.workers.dev/")
+  check(js.length && css.length && !preservePair.some(name => js.includes(name))
+    && !js.includes("https://mcp-v3-update-control.example.workers.dev/")
     && !js.includes("https://uc-test.workers.dev/"),
     "BUNDLE");
   return { sha, js, css };
@@ -465,7 +453,7 @@ async function allVersions(cf, path) {
     check(Array.isArray(result) && result.length && info?.page === page && info.count === result.length
       && Number.isSafeInteger(total) && total > 0 && total === info.total_count
       && versions.length + result.length <= total, "INCOMPLETE_INVENTORY");
-    versions.push(...result.map(({ id, number, annotations }) => ({ id, number, annotations })));
+    versions.push(...result.map(({ id, number, annotations, aliases }) => ({ id, number, annotations, aliases })));
     if (versions.length === total) return { total, versions };
   }
   throw new Denial("UC_CANDIDATE_INCOMPLETE_INVENTORY");
@@ -514,7 +502,7 @@ async function snapshot(cf, accountId, origin, send, reference, report, afterWri
   const inventory = await allVersions(cf, path);
   const latest = inventory.versions.reduce((a,b) => a.number > b.number ? a : b);
   check(matches(latest.id, UUID) && (afterWrite || latest.id === active.version_id), "LATEST");
-  check(inventory.versions.every(row => !Object.hasOwn(row.annotations ?? {}, "workers/alias")), "INVENTORY_ALIAS");
+  check(inventory.versions.every(noAliasConflict), "INVENTORY_ALIAS");
   const { result: version, etagSha256 } =
     await cf(path + "/" + latest.id + "?include=modules,sourcemaps", "VERSION");
   check(version.id === latest.id && version.number === latest.number, "VERSION_ID");
@@ -626,11 +614,24 @@ export function releaseManifest(build) {
   return { tree, treeSha256: TREE_SHA, manifest: { [ASSET_PATH]: { hash: CSS_KEY, size: build.css.length } } };
 }
 
+// Diagnostic labels only. These names came from retired authentication and
+// connection paths. Recognizing them never makes a binding eligible to inherit.
+const retiredSecrets = new Set(["MICROSOFT_CLIENT_SECRET", "ORACLE_ACCESS_CLIENT_SECRET",
+  "UPDATE_CONTROL_OAUTH_REPROVISION_HMAC_KEY", "UPDATE_CONTROL_ORCHESTRATOR_TOKEN", "MCP_OWNER_TOKEN"]);
+
+// This pair was retired by the identity migration. Account and version
+// approval applies only to a projection for the reviewed module digest.
+const preservePair = ["UPDATE_CONTROL_OAUTH_REPROVISION_HMAC_KEY", "MCP_OWNER_TOKEN"];
+const preservedSource = {
+  deployment: "0348e4fc-7fdb-485e-a890-497615741a16",
+  candidate: "0770a9a18e97e0316e5fd21d2931af5c4fc4b5d9605f0fec13f24eca17203564",
+};
+
 // Return only fixed labels. Never echo an unexpected binding name, type or value.
-function descriptorIssues(bindings) {
+function descriptorIssues(bindings, preserve = false) {
   if (!Array.isArray(bindings)) return ["missing_list"];
   const issues = new Set(), seen = new Map();
-  const secrets = new Set([...REQUIRED, ...PAIRS.flat()]);
+  const secrets = new Set([...REQUIRED, ...PAIRS.flat(), ...(preserve ? preservePair : [])]);
   const plain = ["MCP_UPDATE_CONTROL_PUBLIC_URL", "UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL",
     "UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED", "UPDATE_CONTROL_ORACLE_PLAN_ENABLED"];
   for (const b of bindings) {
@@ -651,14 +652,16 @@ function descriptorIssues(bindings) {
       if (b.type !== "plain_text" || typeof b.text !== "string" || !b.text) issues.add("variable_shape");
       if (Object.keys(b).some(k => !["name", "type", "text"].includes(k))) issues.add("variable_extra_field");
       if (b.name === plain[3] && b.text !== "0") issues.add("plan_enabled");
-      if (b.name === plain[2] && !["0", "1"].includes(b.text)) issues.add("dispatch_flag");
+      if (b.name === plain[2] && b.text !== "0") issues.add("dispatch_flag");
     } else {
+      if (b.type === "secret_text" && retiredSecrets.has(b.name)) issues.add("retired_secret");
       issues.add(b.type === "secret_text" ? "unknown_secret" :
         b.type === "plain_text" ? "unknown_variable" :
         b.type === "durable_object_namespace" ? "unknown_namespace" : "unapproved_type");
     }
   }
   if (!REQUIRED.every(k => seen.has(k))) issues.add("missing_secret");
+  if (preserve && !preservePair.every(k => seen.has(k))) issues.add("missing_preserved_pair");
   if (!PAIRS.every(([a, b]) => seen.has(a) === seen.has(b))) issues.add("unpaired_secret");
   if (!plain.slice(0, 2).every(k => seen.has(k))) issues.add("missing_variable");
   const namespaces = Object.keys(DURABLE).map(k => seen.get(k)?.namespace_id);
@@ -688,10 +691,28 @@ async function readNamespaces(cf) {
   throw new Denial("UC_CANDIDATE_NAMESPACE_LIMIT");
 }
 
+// Use fixed categories only. Even documented version settings outside our
+// reviewed projection require review, regardless of their value.
+const unsupportedVersionFields = new Map([
+  ["cache_options", "cache"], ["limits", "compute_limits"], ["containers", "containers"],
+  ["package_dependencies", "dependencies"], ["placement", "placement"], ["usage_model", "usage_model"],
+]);
+
 function releaseChecks(state, flags, reference) {
   const { version: v, inventory, deployment, namespaces } = state;
   const bindings = v?.bindings;
-  const issues = descriptorIssues(bindings);
+  // This exception is confined to the non-executable release projection.
+  // Never add these names to REQUIRED, PAIRS or the code-only publisher.
+  const pinnedSource = reference.rollback === RELEASE_WINDOW.rollback;
+  const preserve = pinnedSource && v?.id === RELEASE_WINDOW.rollback
+    && state.environment === "production" && hash(state.accountId) === APPROVAL.accountHash
+    && deployment?.id === preservedSource.deployment && reference.js === preservedSource.candidate
+    && flags.target && flags.base && flags.originMatches && flags.boundOrigin && flags.inventory
+    && flags.latestActive && flags.versionIdentity && flags.detailEnvelope && flags.envMirror
+    && flags.moduleBytes && flags.moduleLayout && flags.secretDescriptors
+    && !preservePair.some(name => Buffer.from(v.modules[0].content_base64, "base64").includes(name));
+  const issues = descriptorIssues(bindings, preserve);
+  if (pinnedSource && !preserve) issues.push("unverified_preservation_scope");
   const local = namespaces?.local;
   const expected = deployment?.versions?.[0]?.version_id;
   const namespaceMatch = verifies(() => local.length === 2 && Object.entries(DURABLE).every(([name, cls]) =>
@@ -708,7 +729,9 @@ function releaseChecks(state, flags, reference) {
     "startup_time_ms", "annotations", "assets", "bindings", "env", "compatibility_date",
     "compatibility_flags", "exports", "exports_reconciliation", "main_module", "migration_tag",
     "migrations", "modules", "urls", "aliases"]);
-  const extraFields = record(v) ? Object.keys(v).filter(k => !knownFields.has(k)).length : null;
+  const extra = record(v) ? Object.keys(v).filter(k => !knownFields.has(k)) : null;
+  const extraFields = extra?.length ?? null;
+  const unsupportedSettings = extra && [...new Set(extra.map(k => unsupportedVersionFields.get(k) ?? "other"))].sort();
   // Code-only gates remain visible as observations, not claims about the new asset tree.
   const { css, manifest, aliasesExplicitlyEmpty, stageExports, exports, stageInspection, ...common } = flags;
   const checks = {
@@ -720,7 +743,8 @@ function releaseChecks(state, flags, reference) {
     namespaceCoverage: Boolean(namespaces),
     namespaceMatch,
     sqlite: namespaceMatch && local.every(row => row.sqlite === true),
-    descriptorPolicy: !issues.length && flags.descriptors,
+    descriptors: !issues.length,
+    descriptorPolicy: !issues.length && (preserve || flags.descriptors),
     legacyMode: flags.migration && record(v) && !Object.hasOwn(v, "exports"),
     reconciliation: record(v) && (lifecycle === undefined || (record(lifecycle) &&
       Object.values(lifecycle).every(empty))),
@@ -728,7 +752,11 @@ function releaseChecks(state, flags, reference) {
     routingShape: knownRouting,
     knownVersionFields: extraFields === 0,
   };
-  return { checks, issues, extraFields, namespaceCount: local?.length ?? null,
+  const projection = checks.descriptorPolicy && checks.exactRollback
+    && (!pinnedSource || Object.values(checks).every(ok => ok === true))
+    ? projectBindings(bindings, reference.rollback) : null;
+  return { checks, issues, extraFields, unsupportedSettings, namespaceCount: local?.length ?? null,
+    inheritedCount: projection?.length, retiredPairProjected: Boolean(preserve && projection),
     sqliteReported: Boolean(local?.length) && local.every(row => typeof row.sqlite === "boolean"),
     exportsPresent: record(v) && Object.hasOwn(v, "exports"),
     reconciliationPresent: record(v) && Object.hasOwn(v, "exports_reconciliation"),
@@ -740,7 +768,12 @@ function releaseChecks(state, flags, reference) {
 export function inheritedBindings(version, rollback) {
   check(matches(rollback, UUID) && version?.id === rollback &&
     !descriptorIssues(version.bindings).length, "INHERIT");
-  return [...descriptors(version.bindings).keys()].sort().map(name =>
+  return projectBindings(version.bindings, rollback);
+}
+
+function projectBindings(bindings, rollback) {
+  check(matches(rollback, UUID), "INHERIT");
+  return bindings.map(b => b.name).sort().map(name =>
     ({ name, type: "inherit", version_id: rollback }));
 }
 
@@ -909,8 +942,7 @@ async function observeWorker(get, env, reference, gate, origin) {
       && new Set(rows.map(row => row.id)).size === rows.length
       && new Set(rows.map(row => row.number)).size === rows.length,
     latestActive: base && latest?.id === active.version_id,
-    noAliasTags: Boolean(inventory) && rows.every(row => row.annotations === undefined ||
-      (record(row.annotations) && !Object.hasOwn(row.annotations, "workers/alias"))),
+    noAliasTags: Boolean(inventory) && rows.every(noAliasConflict),
     detailEnvelope: detail?.accepted === true,
     versionIdentity: base && version?.id === active.version_id && version.number === latest?.number,
     urlsEmpty: empty(version?.urls),
@@ -920,8 +952,7 @@ async function observeWorker(get, env, reference, gate, origin) {
       (record(version.annotations) && !Object.hasOwn(version.annotations, "workers/alias"))),
     compatibility: version?.compatibility_date === "2026-08-17"
       && (version.compatibility_flags === undefined || empty(version.compatibility_flags)),
-    migration: version?.migration_tag === "v2" && (version.migrations === undefined ||
-      (record(version.migrations) && !Object.keys(version.migrations).length)),
+    migration: noMigrations(version),
     stageExports: verifies(() => stageExports(version)),
     exports: verifies(() => documentedExports(version) && Object.keys(version.exports).length === 3),
     descriptors: verifies(() => descriptors(bindings)),
@@ -965,11 +996,10 @@ async function observeWorker(get, env, reference, gate, origin) {
     return ["created", "active", "expecting-transfer"].includes(entry.state) ? entry.state : "other";
   });
   const release = reference.rollback ? releaseChecks(state, flags, reference) : undefined;
-  if (release?.checks.descriptorPolicy && release.checks.exactRollback)
-    release.inheritedCount = inheritedBindings(version, reference.rollback).length;
   return { state, flags: release?.checks ?? flags, exportsState, pages: page, count: rows.length,
     ...(release && { descriptorIssues: release.issues, namespaceError,
-      extraVersionFields: release.extraFields,
+      extraVersionFields: release.extraFields, unsupportedSettings: release.unsupportedSettings,
+      retiredPairProjected: release.retiredPairProjected,
       ...(release.checks.exactRollback && release.checks.detailEnvelope && target && {
         deploymentId: deployment.id, rollbackId: active.version_id }),
       namespaceIdsDistinct: verifies(() => new Set(Object.keys(DURABLE).map(name =>
