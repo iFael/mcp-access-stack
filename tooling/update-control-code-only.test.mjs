@@ -13,9 +13,9 @@ const moduleFor = bytes => ({ name: "worker.js", content_type: contentType,
 const local = { sha: "b".repeat(40), js: Buffer.from("export default {};"), css: Buffer.from("body{}") };
 const descriptor = (name, text) => ({ type: "plain_text", name, text });
 
-function fixture(build = local) {
+function fixture(build = local, accountId = "1".repeat(32)) {
   const a = {
-    accountId: "1".repeat(32), workerId: "2".repeat(32), versionId: uuid(1), deploymentId: uuid(2),
+    accountId, workerId: "2".repeat(32), versionId: uuid(1), deploymentId: uuid(2),
     operationId: uuid(3), sha: build.sha, ciRunId: 91, jsSha256: hash(build.js),
     cssSha256: hash(build.css), manifestSha256: hash("immutable provider manifest"),
   };
@@ -177,6 +177,12 @@ const invalid = {
   "alias without direct URL": s => s.version.annotations["workers/alias"] = "stage",
   "inventory alias": s => s.inventory.versions[0].annotations = { "workers/alias": "prod" },
   "alias list": s => s.version.aliases = ["public"],
+  "old aliased version": s => {
+    s.inventory.versions.push({ id: uuid(87), number: 6, annotations: { "workers/alias": "live" } });
+    s.inventory.total++;
+  },
+  "unverifiable inventory annotations": s => s.inventory.versions[0].annotations = null,
+  "non-empty inventory aliases": s => s.inventory.versions[0].aliases = ["live"],
   "unverifiable annotations": s => s.version.annotations = null,
   "unverified origin": s => {
     s.worker.subdomain.url = "https://another.example.workers.dev";
@@ -195,6 +201,11 @@ const invalid = {
   "merged namespaces": s => s.version.bindings.at(-1).namespace_id = s.version.bindings.at(-2).namespace_id,
   "different DO class": s => s.version.bindings.at(-1).class_name = "Other",
   "planning enabled": s => s.version.bindings.push(descriptor("UPDATE_CONTROL_ORACLE_PLAN_ENABLED", "1")),
+  "workflow dispatch enabled": s => s.version.bindings.push(descriptor("UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED", "1")),
+  "unknown dispatch mode": s => s.version.bindings.push(descriptor("UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED", "true")),
+  "unexpected DO attribute": s => s.version.bindings.at(-1).namespace = "remote",
+  "ambiguous variable descriptor": s => s.version.bindings[0].other = "sensitive",
+  "pending migration": s => s.version.migrations = { new_tag: "v3" },
   "stale CSS": s => s.asset.css = Uint8Array.from([1]),
   "wrong CSS origin version": s => s.asset.versionId = uuid(8),
   "wrong provider manifest": s => s.version.assets.asset_manifest_sha256 = "6".repeat(64),
@@ -211,6 +222,7 @@ for (const [reason, mutate] of Object.entries(invalid)) {
 }
 for (const [reason, mutate] of Object.entries({
   ...invalid,
+  "alias added to former active": s => s.inventory.versions[1].annotations = { "workers/alias": "live" },
   "changed namespace": s => s.version.bindings.at(-1).namespace_id = "f".repeat(32),
   "changed routing settings": s => s.version.assets.config.run_worker_first = true,
   "changed variable": s => s.version.bindings[1].text = "not-the-owner@example.test",
@@ -237,8 +249,8 @@ test("local content must match the approved SHA and both digests", async () => {
 
 
 // HTTP contract test for the time-limited personal dispatch. No real endpoints.
-function bootstrapFixture(build = local) {
-  const { a, state } = fixture(build);
+function bootstrapFixture(build = local, accountId) {
+  const { a, state } = fixture(build, accountId);
   state.deployment.strategy = "percentage";
   const origin = state.worker.subdomain.url;
   const exports = { default: { type: "worker" } };
@@ -417,8 +429,8 @@ if (process.env.UC_OFF_WORKER_SHA !== undefined || process.env.GITHUB_ACTIONS ==
   });
 }
 
-function diagnosticFixture() {
-  const f = bootstrapFixture();
+function diagnosticFixture(accountId) {
+  const f = bootstrapFixture(local, accountId);
   f.event.inputs.operation = "diagnose-versions";
   f.run.workflow_id = 374299629;
   f.reference.start -= 10000;
@@ -694,6 +706,8 @@ for (const [name, mutate] of Object.entries({
   "short page": d => { d.result_info.total_count++; },
   "duplicate": d => { d.result[1].id = d.result[0].id; },
   "alias": d => { d.result[1].annotations = { "workers/alias": "sensitive" }; },
+  "alias array in history": d => { d.result[1].aliases = ["sensitive"]; },
+  "unverifiable annotations": d => { d.result[1].annotations = null; },
 })) test("no PATCH for invalid version list with " + name, async () => {
   const f = inventoryFixture();
   f.page = mutate;
@@ -824,8 +838,8 @@ test("documented created does not qualify or open the existing stage gate", asyn
   assert.equal(stage.writes.length, 0);
 });
 
-function releaseFixture() {
-  const f = diagnosticFixture();
+function releaseFixture(accountId) {
+  const f = diagnosticFixture(accountId);
   f.event.inputs.operation = "qualify-module-assets";
   const v = f.state.version;
   f.response = (doc, list) => {
@@ -1014,6 +1028,8 @@ for (const [label, mutate, flag] of [
   ["lifecycle", f => f.state.version.exports = { sensitive: { state: "created" } }, "legacyMode"],
   ["migration", f => f.state.version.migrations = { new_tag: "sensitive" }, "migration"],
   ["alias", f => f.state.version.aliases = ["sensitive"], "aliasConflictFree"],
+  ["alias in inventory", f => f.state.inventory.versions[0].aliases = ["sensitive"], "noAliasTags"],
+  ["dispatch enabled", f => f.state.version.bindings.push(descriptor("UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED", "1")), "descriptorPolicy"],
   ["unexpected asset setting", f => f.state.version.assets.config.sensitive = true, "routingShape"],
   ["unknown property", f => f.state.version.bindings[0].extra = "sensitive", "descriptorPolicy"],
   ["preview", f => f.state.subdomain.previews_enabled = true, "subdomain"],
@@ -1024,6 +1040,121 @@ for (const [label, mutate, flag] of [
   assertPrivate(f);
   assert.equal(f.observations().length, 2);
   assert.ok(f.observations().every(o => !o.flags[flag]));
+});
+
+test("an explicit OFF dispatch setting and clean prior inventory remain eligible for simulation", async () => {
+  const f = fixture();
+  f.state.version.bindings.push(descriptor("UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED", "0"));
+  f.state.inventory.versions.push({ id: uuid(87), number: 6, annotations: {}, aliases: [] });
+  f.state.inventory.total++;
+  assert.equal((await f.run()).status, "staged_no_traffic");
+});
+
+test("release classifies unsupported version fields without allowing them or logging provider data", async () => {
+  const f = releaseFixture();
+  Object.assign(f.state.version, {
+    usage_model: "sensitive", containers: [], placement: { mode: "sensitive" },
+    limits: null, cache_options: {}, package_dependencies: [], sensitive_field: 1,
+  });
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  for (const o of f.observations()) {
+    assert.equal(o.flags.knownVersionFields, false);
+    assert.equal(o.extraVersionFields, 7);
+    assert.deepEqual(o.unsupportedSettings, ["cache", "compute_limits", "containers", "dependencies",
+      "other", "placement", "usage_model"]);
+  }
+});
+
+test("legacy and unrecognized secrets remain blocked, with no binding names in diagnostics", async () => {
+  const f = releaseFixture();
+  for (const name of ["MICROSOFT_CLIENT_SECRET", "UPDATE_CONTROL_OAUTH_REPROVISION_HMAC_KEY", "sensitive"]) {
+    f.state.version.bindings.push({ name, type: "secret_text" });
+    f.state.version.env[name] = { type: "secret_text" };
+  }
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.doesNotMatch(JSON.stringify(f.records), /MICROSOFT|REPROVISION/);
+  for (const o of f.observations()) {
+    assert.ok(o.flags.envMirror && !o.flags.descriptors && !o.flags.descriptorPolicy);
+    assert.equal(o.inheritanceCount, null);
+    assert.deepEqual(o.descriptorIssues, ["retired_secret", "unknown_secret"]);
+  }
+  assert.throws(() => inheritedBindings(f.state.version, f.reference.rollback), /INHERIT/);
+});
+
+const preservedPair = ["UPDATE_CONTROL_OAUTH_REPROVISION_HMAC_KEY", "MCP_OWNER_TOKEN"];
+
+function reviewedRelease(accountId = "e88f25a38c797ebbbd20f470ca988083") {
+  const f = releaseFixture(accountId);
+  const { version, inventory, deployment } = f.state;
+  const base = "66f27a00-7a78-4745-8f70-5e774eddcfa0";
+  f.reference.base = base.slice(0, 9);
+  f.reference.js = "0770a9a18e97e0316e5fd21d2931af5c4fc4b5d9605f0fec13f24eca17203564";
+  f.reference.rollback = version.id = inventory.versions[0].id = deployment.versions[0].version_id = base;
+  deployment.id = "0348e4fc-7fdb-485e-a890-497615741a16";
+  for (const name of [...preservedPair,
+    "UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY", "UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN"]) {
+    version.bindings.push({ name, type: "secret_text" });
+    version.env[name] = { type: "secret_text" };
+  }
+  return f;
+}
+
+test("only the dedicated reviewed release can project both inert bindings and still stops before any write", async () => {
+  const f = reviewedRelease();
+  await assert.rejects(f.diagnose(), /EXTERNAL_PROOF_REQUIRED/);
+  assertPrivate(f);
+  for (const o of f.observations()) {
+    assert.deepEqual(o.descriptorIssues, []);
+    assert.ok(o.flags.descriptors && o.flags.descriptorPolicy && o.flags.envMirror);
+    assert.equal(o.inheritanceCount, 13);
+    assert.equal(o.retiredPairProjected, true);
+  }
+  assert.doesNotMatch(JSON.stringify(f.records), /MCP_OWNER_TOKEN|OAUTH_REPROVISION/);
+  assert.equal(f.records.at(-1).attempted, false);
+  assert.throws(() => inheritedBindings(f.state.version, f.reference.rollback), /INHERIT/);
+});
+
+for (const [why, mutate] of [
+  ["wrong source", f => {
+    const v = f.state.version;
+    const id = v.id.slice(0, -1) + "1";
+    f.reference.rollback = v.id = f.state.inventory.versions[0].id = f.state.deployment.versions[0].version_id = id;
+  }],
+  ["other deployment", f => f.state.deployment.id = uuid(42)],
+  ["different module", f => f.reference.js = "b".repeat(64)],
+  ["a source module still referencing an old binding", f => {
+    f.state.version.modules[0] = moduleFor(Buffer.from("env." + preservedPair[1]));
+  }],
+  ["unsupported version setting", f => f.state.version.usage_model = "sensitive"],
+  ["alias conflict", f => f.state.inventory.versions[0].annotations = { "workers/alias": "sensitive" }],
+  ["non-SQLite namespace", f => f.namespaces[0].use_sqlite = false],
+  ["source previews enabled", f => f.state.subdomain.previews_enabled = true],
+  ["missing both", f => f.state.version.bindings.splice(-4, 2)],
+  ["missing first", f => f.state.version.bindings.splice(-4, 1)],
+  ["missing second", f => f.state.version.bindings.splice(-3, 1)],
+  ["secret with value", f => f.state.version.bindings.at(-3).value = "sensitive"],
+  ["wrong type", f => f.state.version.bindings.at(-4).type = "plain_text"],
+  ["another historic name", f => f.state.version.bindings.push({ name: "MICROSOFT_CLIENT_SECRET", type: "secret_text" })],
+  ["disagreeing mirror", f => delete f.state.version.env[preservedPair[0]]],
+  ["duplicate", f => f.state.version.bindings.push(f.state.version.bindings.at(-3))],
+  ["different Worker", f => f.state.worker.name = "mcp-access-stack"],
+  ["another account", () => {}],
+  ["non-latest source", f => {
+    f.state.inventory.versions.push({ id: uuid(51), number: 8 });
+    f.state.inventory.total++;
+  }],
+]) test("withhold legacy pair on " + why, async () => {
+  const f = reviewedRelease(why === "another account" ? "1".repeat(32) : undefined);
+  mutate(f);
+  const v = f.state.version;
+  if (why !== "disagreeing mirror")
+    v.env = Object.fromEntries(v.bindings.map(({ name, ...b }) => [name, b]));
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.equal(f.observations().length, 2);
+  assert.ok(f.observations().every(o => !o.retiredPairProjected && o.inheritanceCount === null));
 });
 
 test("release reports multiple descriptor reasons without binding data", async () => {
