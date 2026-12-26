@@ -82,11 +82,14 @@ nor a Worker reservation establishes maintenance consent.
 The protected decision root contains the exact plan bytes under
 `<operationId>.json` and a compact decision under `<decisionId>.json`.
 A separately administered root contains the revocable `active.json` approval.
-The owner uses the Update Control `usr_<UUID>` contract. The operation,
+The owner is the MCP V3 repository owner. Both the owner and the Update
+Control subject use `usr_<UUID>` identifiers, in separate contexts. A
+protected mapping is required even if the identifiers happen to match.
+The operation,
 decision and approval UUIDs are distinct. Both records bind the same owner,
 repository, ledger, operation, decision, exact plan hash, predecessor and
-target commits, archive and both manifest hashes, and the digest of the
-sorted verifier pin list. The pins cover the static worker, contract,
+target commits, archive and both manifest hashes, the continuity digest
+and the digest of the sorted verifier pin list. The pins cover the static worker, contract,
 interpreter, verifier unit, both runtime units and Polkit denial.
 
 The decision uses purpose `uc-vm1-sealed-prepare-v1`. The approval uses kind
@@ -95,6 +98,67 @@ decision lasts at most 30 minutes and ends at the plan expiry. The approval
 window must fit within it. Revocation fences forward actions. Keep all three
 files protected against replacement by the producer, controller, reader and
 release service. Files contain no credential material.
+
+### Independent parent
+
+`vm1_parent.independent_host` binds all seven observer methods to one Linux
+host. It accepts the protected authority, existing private endpoint, roles,
+stage digest, authenticated `Sources` and `Readback` capabilities. Create
+one parent per action. It registers no service and never creates a listener,
+login, enrollment, policy, approval or writer lease. Without the independent
+sources the host is unavailable. The test providers are ineligible.
+
+The administrator protects `membership.json` beside `active.json`. It is
+a compact, private, non-secret mapping. It has no grant semantics. The
+exact fields are defined by `Membership._scope`. Bind the workspace and
+repository, the approved issuer and human subject, the repository owner,
+boot, action, operation and plan, archive, both releases and manifests,
+verifier pins, stage program, sorted role digest and independent rollback
+rehearsal digest. The membership lasts at most 30 minutes. The action is
+one of `prepare`, `activate`, `revert`, `observe` or `reconcile`.
+An action change requires a fresh mapping. Removal or any byte change
+during an action invalidates it.
+
+The preparation decision and independent countersignature must include
+`continuitySha256` from `vm1_membership.continuity`. The receipt retains
+this digest without the identity mapping or lease ID. Only the action and
+membership timestamps can change between windows. The same exclusion must
+be held through the entire maintenance interval, including a prepared wait.
+A new process rechecks the same lease against the original receipt.
+Reacquisition, a new administrator, a different boot or changed evidence
+requires incident review. Prior receipts remain readable as history.
+Never add a digest to an existing receipt to enable a new effect.
+
+The trusted parent obtains live evidence in four steps.
+
+1. Read `get_current_user` before and after `get_repository` in the same
+   authenticated MCP V3 context. Check the designated owner and the stable
+   repository ID. A display name or a repository URL is insufficient.
+2. The pinned issuer must attest its own active human bootstrap session
+   using the Update Control identity checks, including revocation and
+   expiry. Expose only `issuer`, `subject`, `role`, `provider`, `status`
+   and the session deadline in Unix milliseconds (`expiresAt`). Keep
+   session and identity material inside its existing authority.
+3. An independent policy authority must hold the exclusive writer lease.
+   For a fresh challenge return the exact `vm1-live-exclusion-v1` evidence
+   checked by `Membership.observe`. It must reflect the current denials,
+   legacy scheduler, controls, private channel and successful rehearsal of
+   these two releases with v5 and the original database preserved. Use
+   host time in milliseconds and a deadline at most ten seconds from the
+   challenge. Any break in exclusion permanently ends that lease ID.
+   A hash alone cannot establish that a rehearsal took place.
+4. The checks can run many times inside one request. Supply synchronized,
+   revocable views of the existing live authorities. Do not replay tool
+   outputs or accept caller-provided snapshots. Disconnect, ambiguity,
+   unavailability or loss of any required evidence must fail closed.
+
+The parent verifies static accounts and supplementary groups through NSS,
+the listener and socket metadata, and the absence of relevant queued jobs
+and active legacy instances. Reader checks use the actual PID and invocation
+pair on both sides of the authenticated read. A failed target may be
+identified by its process and sole ownership of the SQLite files without
+sending a credential. This path only supports an authorized return.
+The separate handover decision and all database and tree checks still apply.
 
 ## Supervisor contract
 
@@ -178,9 +242,9 @@ orchestrator SQLite file. It never creates a release database. The stage
 UID and group must be isolated from the other principals. Do not give the
 controller, producer or stage the legacy administrative group.
 
-The trusted parent must still provide the live observer, owner-bound
-authority, role assignments, independently verified stage digest and
-private listener. The observer must authenticate ownership and current
+The independent administrator must supply the observer's live sources,
+owner-bound authority, role assignments, independently verified stage
+digest and private listener. The observer must authenticate ownership and current
 membership, check role separation, prove the effective controls and
 writer exclusion even while both readers are offline, verify the running
 version and authenticated health, and assess predecessor compatibility.

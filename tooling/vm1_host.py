@@ -57,9 +57,12 @@ class LinuxHost:
         self.roles, self.stage_hash, self.observer = deepcopy(roles), stage_hash, observer
         self._baseline = self._bound = self._units = None
         self._handover = self._admitted = None
+        self._request = None
 
     def _platform(self):
+        from vm1_parent import LinuxObserver
         require(os.geteuid() == os.getuid() == os.getgid() == os.getegid() == 0
+                and type(self.observer) is LinuxObserver and self.observer.host is self
                 and socket.gethostname() == "mcp-access-stack"
                 and type(self.authority) is Authority and self.authority.ledger == PRIVATE_LEDGER
                 and self.authority.read is protected_bytes and self.authority.clock is time.time_ns
@@ -114,9 +117,16 @@ class LinuxHost:
         return fingerprint(root), fingerprint(lock), identity(inner), receipts
 
     def _run(self, fn, *args):
-        if self._baseline is not None:
+        if self._request is not None or self._baseline is not None:
             return {"status": "busy"}
         try:
+            if fn is prepare:
+                self._request = ("prepare",)
+            elif fn is reconcile:
+                self._request = ("reconcile", *args)
+            else:
+                operation, plan_hash, action = args
+                self._request = (action, operation, plan_hash)
             self._baseline = self._history()
             # The coordinator acquires precisely lock_root/maintenance.lock.
             # No private lock may substitute for the one the old service sees.
@@ -128,6 +138,7 @@ class LinuxHost:
         finally:
             self._bound = self._units = self._baseline = None
             self._handover = self._admitted = None
+            self._request = None
 
     def prepare(self):
         return self._run(prepare)
