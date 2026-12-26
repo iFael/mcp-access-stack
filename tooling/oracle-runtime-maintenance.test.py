@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 import importlib.util
 import io
@@ -7,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -134,7 +136,7 @@ class EnrollmentTest(unittest.TestCase):
             self.assertEqual(set(state.values()), {"inactive"})
             self.assertEqual(maintenance.sha256(maintenance.artifact_path(plan)), plan["artifactSha256"])
             snapshot = self.state / "snapshots" / (OP + ".sqlite")
-            with sqlite3.connect(snapshot.as_uri() + "?mode=ro&immutable=1", uri=True) as copy:
+            with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro&immutable=1", uri=True)) as copy:
                 self.assertEqual(copy.execute("PRAGMA integrity_check").fetchone(), ("ok",))
                 self.assertEqual(copy.execute("SELECT status FROM release_runs").fetchall(), [("succeeded",)])
             current = plan["sourceCommitSha"]
@@ -518,7 +520,7 @@ class MaintenanceTest(unittest.TestCase):
                 digest = maintenance.InstalledRuntime().snapshot(destination)
             self.assertEqual(digest, hashlib.sha256(destination.read_bytes()).hexdigest())
             self.assertFalse(Path(str(database) + "-wal").exists())
-            with sqlite3.connect(destination.as_uri() + "?mode=ro&immutable=1", uri=True) as copy:
+            with closing(sqlite3.connect(destination.as_uri() + "?mode=ro&immutable=1", uri=True)) as copy:
                 self.assertEqual(copy.execute("SELECT status FROM release_runs").fetchall(), [("succeeded",)])
         finally:
             source.chmod(0o700)
@@ -558,7 +560,7 @@ class MaintenanceTest(unittest.TestCase):
             digest = maintenance.verified_snapshot(ledger, snapshot)
             self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
             self.assertEqual(digest, hashlib.sha256(snapshot.read_bytes()).hexdigest())
-            with sqlite3.connect(snapshot.as_uri() + "?mode=ro&immutable=1", uri=True) as recovered:
+            with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro&immutable=1", uri=True)) as recovered:
                 self.assertEqual(recovered.execute("PRAGMA integrity_check").fetchone(), ("ok",))
                 self.assertEqual(recovered.execute("SELECT status FROM release_runs").fetchone(), ("succeeded",))
             with self.assertRaises((FileExistsError, ValueError)):
@@ -610,6 +612,18 @@ class SubmitObservabilityTest(unittest.TestCase):
                     {"event": "oracle_maintenance_submit", "operationId": OP, "planSha256": PIN, "code": code}
                     for code in codes
                 ])
+
+
+def load_tests(loader, tests, pattern):
+    # Keep the published helper suite and the pinned workflow intact.
+    if sys.platform == "linux":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            for module in ("vm1_coordinator_admission_test", "vm1_sealed_test"):
+                tests.addTests(loader.loadTestsFromName(module))
+        finally:
+            sys.path.pop(0)
+    return tests
 
 
 if __name__ == "__main__":

@@ -257,3 +257,12 @@ test("ambiguous name fails closed to broad coverage", { skip: process.platform =
   assert.equal(result.resolverFailed, true);
   assert.equal(result.rootBroad, true);
 }));
+
+test("sealed maintenance includes Linux and Update Control without a workflow edit", () => {
+  for (const name of ["vm1_coordinator.py", "sealed_admin_policy.py", "maintenance_with_sealed_slot.py",
+    "preparer-worker.mjs", "oracle-runtime-maintenance.test.py"]) {
+    const result = classifyChangedPaths(["tooling/" + name]);
+    for (const key of ["linuxRuntime", "operationsTooling", "updateControl"]) assert.equal(result[key], true);
+    assert.equal(result.rootBroad, false);
+  }
+});

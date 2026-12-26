@@ -1,0 +1,115 @@
+"""Read-only v5 admission and offline writer exclusion. Never restore a ledger."""
+from contextlib import closing
+import ctypes
+import fcntl
+import hashlib
+import os
+import sqlite3
+import stat
+import sys
+
+from maintenance_with_sealed_slot import assert_settled, offline_ledger_stamp, verified_snapshot
+from vm1_authority import compact, digest, require
+
+# Same ordered DDL and migration SQL as SqliteReleaseLedger.verifyV5.
+DDL = "ae335bc134c99fc64ca3618dd5daf56ee7bcf49413a3ff197a6313ecba442c68"
+CHECKSUMS = (
+    "ce6c3ef8bf8182bcfe7d9b06e5f1a9d0e240f3cf9d89ef155fd00930763f187e",
+    "57ffc469c1647aee925bcca968d8567ad414dc03490689f47909d5aedb3e232a",
+    "6bbbca7ea6e20da6364b42108059e16bbbc75498144bc5049d794ba5fd32d7df",
+    "9f4442f99545d72f96c1922a53c75020042e6954a1a39548be415b03ee98291c",
+    "d5a4ed1976d4b1518bedd874ad0a9060d28ca386f30ab57a28288ebd3556cfcb",
+)
+
+
+def verify_schema(db):
+    db.execute("PRAGMA trusted_schema=OFF")
+    ddl = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema "
+                     "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name")
+    rows = [dict(zip(("type", "name", "tbl_name", "sql"), row)) for row in ddl]
+    require(digest(compact(rows)) == DDL)
+    require(db.execute("SELECT version,checksum FROM schema_migrations ORDER BY version").fetchall()
+            == list(enumerate(CHECKSUMS, 1)))
+    require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            and db.execute("PRAGMA foreign_key_check").fetchone() is None)
+    assert_settled(db)
+    for query in (
+        "SELECT 1 FROM release_runs WHERE status='planned' AND blueprint_id='uc-worker-reservation'",
+        "SELECT 1 FROM run_steps WHERE status IN ('in_progress','outcome_unknown')",
+        "SELECT 1 FROM run_health_gates WHERE status='outcome_unknown'",
+        "SELECT 1 FROM mutation_receipts WHERE state != 'completed'",
+    ):
+        require(db.execute(query + " LIMIT 1").fetchone() is None)
+
+
+def preflight_ledger(path):
+    # Online read transaction, including WAL. No create, migration or reservation.
+    info = path.lstat()
+    require(path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == 0o600)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        db.execute("BEGIN")
+        verify_schema(db)
+
+
+def check_v5(path):
+    # Only use immutable mode for stopped, fenced sources or private snapshots.
+    before = offline_ledger_stamp(path)
+    require(stat.S_IMODE(path.lstat().st_mode) == 0o600)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        verify_schema(db)
+    require(offline_ledger_stamp(path) == before)
+
+
+class _Lock(ctypes.Structure):
+    # Linux LP64 struct flock. Cover SQLite PENDING, RESERVED and SHARED bytes.
+    _fields_ = [("type", ctypes.c_short), ("whence", ctypes.c_short),
+                ("start", ctypes.c_long), ("length", ctypes.c_long), ("pid", ctypes.c_int)]
+
+
+class OfflineLedger:
+    """An open-file-description lock survives closing other snapshot/read FDs."""
+    def __init__(self, path):
+        self.path = path
+        self.fd = None
+
+    def acquire(self):
+        require(self.fd is None and sys.platform == "linux" and os.uname().machine in ("x86_64", "aarch64")
+                and ctypes.sizeof(ctypes.c_long) == 8)
+        self.stamp = offline_ledger_stamp(self.path)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            lock = _Lock(fcntl.F_WRLCK, os.SEEK_SET, 0x40000000, 512, 0)
+            # Linux asm-generic/fcntl.h. Some CPython builds omit the symbolic constant.
+            fcntl.fcntl(self.fd, getattr(fcntl, "F_OFD_SETLK", 37), bytes(lock))
+            self.guard()
+            check_v5(self.path)
+            self.digest = self.hash()
+            self.guard()
+        except BaseException:
+            self.close()
+            raise
+
+    def hash(self):
+        self.guard()
+        with self.path.open("rb") as stream:
+            result = hashlib.file_digest(stream, "sha256").hexdigest()
+        self.guard()
+        return result
+
+    def guard(self):
+        require(self.fd is not None)
+        info = os.fstat(self.fd)
+        require((info.st_dev, info.st_ino) == self.stamp[:2] and offline_ledger_stamp(self.path) == self.stamp)
+
+    def snapshot(self, destination):
+        self.guard()
+        result = verified_snapshot(self.path, destination, offline=True)
+        check_v5(destination)
+        require(self.hash() == self.digest)
+        return result
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
