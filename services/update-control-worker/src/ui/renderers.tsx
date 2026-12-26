@@ -388,7 +388,7 @@ export function renderAdminPage(viewModel: AdminPageViewModel): string {
               {csrfField}
               <Label htmlFor="plan-id">Original decision ID</Label>
               <Input id="plan-id" name="decisionId" required minLength={36} maxLength={36} />
-              <div className="flex flex-wrap gap-2">
+              <div className="grid gap-2 md:grid-cols-2">
                 <Button type="submit" name="action" value="lookup" variant="outline">Look up plan</Button>
                 <Button type="submit" name="action" value="register">Register approved plan</Button>
               </div>
@@ -426,7 +426,7 @@ export function renderAdminPage(viewModel: AdminPageViewModel): string {
             </form>
           </CardContent>
         </Card>
-        <Card>
+        <Card className="min-w-0">
           <CardHeader>
             <CardTitle>Current users</CardTitle>
             <CardDescription>Review existing accounts and server-provided revoke actions.</CardDescription>

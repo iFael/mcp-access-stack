@@ -15,6 +15,27 @@ import {
 import {setup,session,plan,accepted,reserve,lookup,cancel,release,row,issuer,uncertain,user,
   joinUser,login,grant} from "./testing/edge-plan-harness.mjs";
 
+test("only the canonical planning form sends same-origin referrers and requires an exact Origin", async () => {
+  for (const enabled of [true, false]) {
+    const a = await session(enabled);
+    for (const path of ["/admin", "/admin?query=private", "/user"]) {
+      const response = await a.app(new Request(issuer + path, {headers: {cookie: a.admin.cookie}}));
+      const planning = enabled && path === "/admin";
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("referrer-policy"), planning ? "same-origin" : "no-referrer");
+      assert.match(response.headers.get("content-security-policy"), /form-action 'self'/);
+      assert.equal((await response.text()).includes('action="/admin/edge-plans"'), planning);
+    }
+    if (!enabled) continue;
+    for (const origin of ["null", "https://other.invalid"]) {
+      const result = await a.post({action:"lookup",decisionId:randomUUID()},
+        {headers:{origin, referer:issuer+"/admin","sec-fetch-site":"same-origin"}});
+      assert.equal(result.status, 403);
+    }
+    assert.equal(a.frames.length, 0);
+  }
+});
+
 test("packaged planning-only entry, authenticated form, same scoped v5 IDs and safe return",async t=>{
   const s=await setup(t),p=plan(s.link);
   await s.allow(p);

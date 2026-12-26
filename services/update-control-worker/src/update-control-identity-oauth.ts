@@ -533,11 +533,12 @@ export class UpdateControlIdentityOAuth {
     }
     if (context.user.role !== "admin") return jsonResponse({ error: "admin_required" }, 403);
     const users = await this.listUsers();
-    return htmlResponse(renderAdminPage({
+    const planning = this.config.planningChannel && this.isPlanningSession(context) &&
+      new URL(request.url).href === this.config.publicBaseUrl.origin + "/admin";
+    const response = htmlResponse(renderAdminPage({
       csrf: { name: "csrf", value: context.session.csrfToken },
       actions: { invite: "/admin/invites", logout: "/admin/logout",
-        ...(this.config.planningChannel && this.isPlanningSession(context)
-          ? { planning: EDGE_PLAN_ADMIN_PATH } : {}),
+        ...(planning ? { planning: EDGE_PLAN_ADMIN_PATH } : {}),
       },
       users: users.map((user) => ({
         email: user.email,
@@ -549,6 +550,10 @@ export class UpdateControlIdentityOAuth {
           : {}),
       })),
     }));
+    // no-referrer makes browsers send Origin: null on form POST. Only the
+    // canonical planning page can send a referrer, and only to this origin.
+    if (planning) response.headers.set("referrer-policy", "same-origin");
+    return response;
   }
 
   private isPlanningSession(context: HumanSessionContext): boolean {

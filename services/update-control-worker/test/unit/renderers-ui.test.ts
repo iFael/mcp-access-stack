@@ -23,6 +23,18 @@ function expectStaticDarkDocument(markup: string): void {
 }
 
 describe("Update Center server-rendered UI", () => {
+  it("stacks the two planning buttons on small screens using the existing responsive grid", () => {
+    const markup = renderAdminPage({
+      actions: { invite: "/admin/invites", logout: "/admin/logout", planning: "/admin/edge-plans" },
+      csrf: { name: "csrf", value: "test-only" }, users: [],
+    });
+    const form = markup.match(/<form\b[^>]*\baction="\/admin\/edge-plans"[^>]*>[\s\S]*?<\/form>/)?.[0] ?? "";
+    assert.ok(form.includes("plan-id"));
+    assert.match(form, /<div class="grid gap-2 md:grid-cols-2"><button/);
+    assert.match(form, /value="lookup"/);
+    assert.match(form, /value="register"/);
+  });
+
   it("renders /user with state, email, and one code field for TOTP or recovery", () => {
     const markup = renderUserPage({
       state: "state-user",
@@ -88,6 +100,9 @@ describe("Update Center server-rendered UI", () => {
     expectStaticDarkDocument(markup);
     assert.match(markup, /<h1[^>]*>Update Center<\/h1>/);
     assert.match(markup, /<h2[^>]*>Users<\/h2>/);
+    const users = markup.slice(0, markup.indexOf(">Current users<"));
+    assert.match(users.slice(users.lastIndexOf('<section data-slot="card"')), /\bmin-w-0\b/);
+    assert.match(markup, /data-slot="table-container" class="[^"]*\boverflow-x-auto\b/);
     assert.match(markup, /<form[^>]*action="\/admin\/invite-action"[^>]*method="post"/);
     assert.match(markup, /<form[^>]*action="\/admin\/sign-out-action"[^>]*method="post"/);
     assert.match(markup, /<form[^>]*action="\/admin\/revoke\/user-1"[^>]*method="post"/);
