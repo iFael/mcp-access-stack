@@ -42,3 +42,18 @@ test("explicit modes keep the original arguments", () => {
     assert.deepEqual(buildJestArgs(args, 8 * gib), args);
   }
 });
+
+test("a separate boolean value belongs to the serial flag", () => {
+  for (const flag of ["--runInBand", "-i"]) {
+    const args = [flag, "false", "foo"];
+    assert.deepEqual(buildJestArgs(args, 8 * gib), args);
+    assert.deepEqual(buildJestArgs([flag, "true", "foo"], 8 * gib), [...serial, off, "foo"]);
+  }
+});
+
+test("an attached worker count is an explicit mode", () => {
+  for (const workers of ["-w2", "-w50%", "-w"]) {
+    const args = ["--runInBand", workers];
+    assert.deepEqual(buildJestArgs(args, 8 * gib), args);
+  }
+});
