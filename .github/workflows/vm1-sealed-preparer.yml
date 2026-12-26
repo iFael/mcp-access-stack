@@ -1,0 +1,40 @@
+# Kept out of ci.yml: the VM2 OFF approval pins that file's exact bytes.
+name: VM1 sealed preparer proof
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - .github/workflows/vm1-sealed-preparer.yml
+      - deploy/linux/Test-McpVm1SealedPreparer.sh
+      - deploy/linux/mcp-v3-oracle-sealed-preparer.service
+      - tooling/preparer-worker.mjs
+      - tooling/preparer-contract.mjs
+      - tooling/sealed_pid1.py
+
+permissions:
+  contents: read
+
+jobs:
+  systemd-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Use Node 26
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Prove the VM1 sealed preparer on disposable systemd
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash deploy/linux/Test-McpVm1SealedPreparer.sh

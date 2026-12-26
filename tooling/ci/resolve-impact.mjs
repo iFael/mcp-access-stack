@@ -142,6 +142,13 @@ function classifyPath(repositoryPath, impact) {
     impact.operationsTooling = true;
     return;
   }
+  // Sealed maintenance runs in the existing Linux and Update Control lanes.
+  if (/^tooling\/(?:vm1[_-]|sealed_|maintenance_with_sealed_slot\.|preparer-(?:contract|worker)\.|oracle-runtime-maintenance\.)/u.test(projectPath)) {
+    impact.linuxRuntime = true;
+    impact.operationsTooling = true;
+    impact.updateControl = true;
+    return;
+  }
   if (projectPath.startsWith("deploy/linux/") || projectPath.startsWith("config/linux-")) {
     impact.linuxRuntime = true;
     impact.operationsTooling = true;

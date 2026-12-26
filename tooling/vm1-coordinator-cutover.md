@@ -1,0 +1,158 @@
+# Sealed maintenance of the VM1 Update Control reader
+
+## Scope
+
+The independent supervisor can prepare a runtime and leave the API and WSS
+channel stopped. Activation requires a separate decision. No listener, grant,
+unit, account or installer is registered here. Keep the legacy Polkit denial
+with SHA-256 `b06012603ef8f90599f33629960e2de69cb2e66b4898fc3100e2586757e7e19c`.
+The existing helper and workflow pins remain unchanged. The existing installer
+with the permissive rule cannot bootstrap this path.
+
+## Authority
+
+`vm1_coordinator.prepare(host)` runs inside an independently provisioned
+supervisor. Only the trusted parent supplies the host, the Update Control
+owner and the protected paths. The parent must independently verify the
+authenticated owner, current repository membership and administrative
+approval. The classifier remains report-only even with complete evidence.
+Neither an artifact, a controller UID, a browser attestation, a TTY enrollment
+nor a Worker reservation establishes maintenance consent.
+
+The protected decision root contains the exact plan bytes under
+`<operationId>.json` and a compact decision under `<decisionId>.json`.
+A separately administered root contains the revocable `active.json` approval.
+The owner uses the Update Control `usr_<UUID>` contract. The operation,
+decision and approval UUIDs are distinct. Both records bind the same owner,
+repository, ledger, operation, decision, exact plan hash, predecessor and
+target commits, archive and both manifest hashes, and the digest of the
+sorted verifier pin list. The pins cover the static worker, contract,
+interpreter, verifier unit, both runtime units and Polkit denial.
+
+The decision uses purpose `uc-vm1-sealed-prepare-v1`. The approval uses kind
+`vm1-independent-maintenance-v1` and pins the exact decision bytes. The
+decision lasts at most 30 minutes and ends at the plan expiry. The approval
+window must fit within it. Revocation fences forward actions. Keep all three
+files protected against replacement by the producer, controller, reader and
+release service. Files contain no credential material.
+
+## Supervisor contract
+
+The release administrator must independently establish the supervisor
+identity, immutable program and unit paths, dedicated controller group,
+producer isolation, authoritative readbacks, OFF flags, settled jobs and
+writer exclusion before any operational use. The host supplies a previously
+bound private Unix sequential-packet listener with a finite timeout, root-owned
+ancestors and mode 0660. The only packet fields are action, operationId and
+planSha256. The kernel supplies the peer UID. The only actions are
+`verify_start`, `verify_reset_expected` for exit 47 and `verify_stop`.
+The authority checks the same boot, invocation, pins, sealed slot and durable
+claim. The unprivileged stage must return a proof for the exact input after
+cleanup. It may never select a command, service, destination or approval.
+
+The supervisor holds one maintenance lock and updates the existing receipt.
+It pauses the channel before the API, verifies offline writer exclusion on
+Linux, validates the existing v5 DDL, checksums, integrity, foreign keys and
+settled work, and verifies a private snapshot. It materializes only verified
+package bytes, records the exact pointer intent and rechecks authority before
+the atomic switch. Update Control retains the only release ledger.
+
+The release directory and all of its descendants must match the pinned
+manifest and the service access modes (0755 directories, 0644 regular files).
+Check the predecessor before pausing and on recovery. Check the target before
+switching and after the host observation. A missing candidate is staged in a
+private sibling and published using Linux renameat2 with RENAME_NOREPLACE.
+Unsupported filesystems, incomplete directory listings and name collisions
+fail closed. Do not remove or repair an existing release in place. The host
+must also prove that the service identities can traverse the runtime parents
+and cannot write the releases, pointers or state.
+
+## Recovery
+
+The supervisor bounds the encoded receipt, including its final newline, to
+4096 bytes before replacing the last observation. Journal updates compare the
+exact persisted bytes under the original lock. Replay, inspection and recovery
+check the decision scope and the evidence required by the recorded phase.
+Malformed evidence does not prove success or authorize another attempt. A
+legacy receipt remains readable for historical status only.
+
+`reconcile(host, operation, plan_hash)` uses the original receipt. It never
+resubmits the candidate. A claimed effect requires independent readback. An
+unknown boot, invocation, writer, incompatible release or changed ledger keeps
+the operation fenced. Recovery can finish verifier cleanup or restore the exact
+compatible predecessor, API first and channel only if previously active.
+After a snapshot, each restored service needs its own prior claim and
+independent observation. A terminal receipt describes the recorded operation,
+not current service health or permission to activate.
+Never restore a snapshot over later effects. Never reopen the legacy route.
+
+## Boot fence
+
+Stopping a unit does not survive a reboot. Before the release pointer moves,
+the host must keep API and channel from starting on boot and prove it
+(`fence_units`, `units_fenced`). A successful preparation stays fenced until a
+separate activation decision; recovery lifts the fence only after the previous
+pointer is verified. The host must prove durable exclusion across the entire
+maintenance window. A disabled unit may still be pulled in by a dependency,
+timer or other activation path. Check the effective units, drop-ins, queued
+jobs and all start paths. Reading back `is-enabled` alone is insufficient.
+`systemctl mask` cannot replace a unit file installed in `/etc/systemd/system`.
+The supervisor rechecks both units and their fence after the final grant
+read, including after the host reports the prepared release.
+
+## After a reboot during an operation
+
+For an in-flight receipt with a boot anchor, `reconcile` requires the original
+boot. A boot mismatch keeps the outcome unknown and blocks later operations.
+Terminal receipts only report history. With a separate administrative decision
+bound to the incident, the original identifiers and the exact predecessor,
+an operator must:
+
+1. Revoke the approval (remove `active.json`) and confirm it. Never issue the
+   same operation, decision or approval identifier again, and never delete
+   `consumed/` in the state directory.
+2. Re-establish the exclusive maintenance lock and independent writer
+   exclusion. Confirm the legacy denial, OFF controls, absence of pending
+   starts, stopped verifier, empty slot and both runtime units stopped
+   and fenced. Retain the fence if any observation is uncertain.
+3. Verify the receipt against the protected plan, authority, phase and
+   recorded pointer intent. Preserve it and any snapshot as incident
+   evidence. Never restore the snapshot over the ledger.
+4. Verify the offline v5 schema, checksums, integrity, foreign keys, settled
+   operations, ledger digest and snapshot digest. If the interruption
+   preceded a required digest, obtain an independent incident assessment
+   before recovery. Missing evidence, unexplained changes, prior effects or
+   an incompatible predecessor block this procedure.
+5. Observe `current`. If already at the verified predecessor, leave it there.
+   Only an exact target with a durable matching intent permits a return to
+   the independently verified `expectedCurrentSha` tree. Record the recovery
+   decision and read back the atomic switch before releasing the fence.
+6. Keep the channel stopped until the previous API has proved the expected
+   process version, authenticated health, v5 state and OFF controls. Then
+   restore the channel only if `channelWasActive` was true. Verify its
+   connection and the read-only round trip. Reconcile lost acknowledgements
+   by observation under the original ID before any further action.
+7. Only after closure, archive the exact receipt in the protected incident
+   record, retain the consumed markers, and verify that replay is refused.
+
+The local tests cover the recovery preconditions with simulated units.
+Production reboot recovery requires a separate supervised rehearsal.
+
+## Local verification
+
+Run as an unprivileged Linux user with a private writable temporary directory.
+
+```sh
+python3 -I -B tooling/oracle-runtime-maintenance.test.py -v
+node --test tooling/ci/resolve-impact.test.mjs
+```
+
+The fixture uses a separate controller process, a named Unix socket, real
+kernel peer credentials, a non-root staging subprocess, synthetic packages,
+the original v5 migration SQL, real SQLite WAL and file locks, persisted
+receipts, snapshots and runtime links. PID 1, service health, administrative
+roles, owner consent and verifier isolation are simulated. The processes share
+a test UID. Operational admission still requires independent review of actual
+host identities, socket ownership, service confinement, effective policies,
+package provenance, authenticated health and a separate administrative
+installation and reversal path.
