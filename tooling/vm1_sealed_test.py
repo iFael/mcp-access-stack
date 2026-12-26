@@ -912,6 +912,28 @@ class Integrated(unittest.TestCase):
         self.assertEqual(prepare(case)["phase"], "reader_restored")
         self.assertEqual(os.readlink(case.current), "releases/" + OLD)
 
+    def test_reused_release_needs_the_published_modes(self):
+        h = self.h
+        release = h.runtime / "releases" / NEW
+        sealed_package.prepare_files(release, h.candidate, lambda: None)
+        release.chmod(0o700)
+        self.assertEqual(prepare(h)["phase"], "reader_restored")
+        self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+
+    def test_archived_receipt_cannot_repeat_effects(self):
+        h = self.h
+        self.assertEqual(prepare(h)["phase"], "prepared")
+        # An operator restores the predecessor and archives the only receipt
+        # while the grant is still valid.
+        h.current.unlink()
+        h.current.symlink_to("releases/" + OLD)
+        h.services = dict.fromkeys(h.services, "active")
+        h.fenced = False
+        h.path.rename(h.root / "incident.json")
+        before = list(h.events)
+        self.assertEqual(prepare(h)["status"], "blocked")
+        self.assertEqual(h.events, before)
+
 
 if __name__ == "__main__":
     unittest.main()

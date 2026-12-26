@@ -17,7 +17,7 @@ from maintenance_with_sealed_slot import (
 from vm1_authority import Authority, require
 from vm1_coordinator_admission import principal
 from vm1_ledger import OfflineLedger, check_v5, preflight_ledger
-from vm1_package import check_pins, inspect_archive, owned_directory, prepare_files, verify_tree
+from vm1_package import check_modes, check_pins, inspect_archive, owned_directory, prepare_files, verify_tree
 from vm1_supervisor import PrivateEndpoint, Verifier
 
 
@@ -92,6 +92,20 @@ class Coordinator:
         keys = ("operationId", "decisionId", "approvalId")
         return bool({self.binding[k] for k in keys} & {previous["authority"][k] for k in keys})
 
+    def consumed(self):
+        return [self.host.state / "consumed" / self.binding[k] for k in ("operationId", "decisionId", "approvalId")]
+
+    def consume(self):
+        # Written before the first effect and never archived with the receipt.
+        markers = self.consumed()
+        folder = markers[0].parent
+        folder.mkdir(mode=0o700, exist_ok=True)
+        require(stat.S_IMODE(owned_directory(folder).st_mode) == 0o700)
+        for marker in markers:
+            os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+        sync_directory(folder)
+        sync_directory(self.host.state)
+
     def attach(self, lease, save, record):
         self.lease, self.save, self.record = lease, save, record
         self.record["authority"] = self.binding
@@ -131,6 +145,8 @@ class Coordinator:
 
     def preflight(self, plan):
         require(plan == self.plan and self.pointer() == self.previous and not any(self.host.slot.iterdir()))
+        # An archived receipt must not make its grant spendable again.
+        require(not any(os.path.lexists(marker) for marker in self.consumed()))
         self.verify_release(self.previous)
         api, channel = self.units()
         require(api == "active" and self.host.healthy(self.previous) is True)
@@ -141,6 +157,7 @@ class Coordinator:
 
     def qualify_sealed(self, plan, plan_hash, lease):
         require(lease is self.lease and plan == self.plan and plan_hash == self.intent["planSha256"])
+        self.consume()
         return Verifier(self, self.save).run()
 
     def qualify(self, plan, plan_hash):
@@ -222,6 +239,7 @@ class Coordinator:
         if not release.exists():
             prepare_files(release, entries, self.before_switch)
         self.verify_release(self.target)
+        check_modes(release)
         self.before_switch()
         require(journal.record_intent(dict(self.intent)))
         self.replace(self.previous, self.target)

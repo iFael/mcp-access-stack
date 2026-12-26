@@ -145,6 +145,13 @@ def verify_tree(root, source, manifest_pin):
     require(not remaining)
 
 
+def check_modes(root):
+    # The DynamicUser services read the release; a reused tree must allow that.
+    for path in (root, *root.rglob("*")):
+        info = path.lstat()
+        require(stat.S_IMODE(info.st_mode) == (0o755 if stat.S_ISDIR(info.st_mode) else 0o644))
+
+
 def prepare_files(root, entries, guard):
     # A newly reserved, private release only. Never overwrite an existing tree.
     # Built aside and renamed, so a failed attempt never occupies the release name.

@@ -93,15 +93,18 @@ real host. `systemctl mask` cannot replace a unit file installed in
 and every later operation stays blocked. This is deliberate: no tool resolves
 it. With a separate administrative decision, an operator must:
 
-1. Confirm API and channel are stopped and fenced. Do not start them yet.
-2. Read the receipt. Keep it and the snapshot; never restore the snapshot.
-3. Confirm the ledger still matches `ledgerSha256`, when recorded. If it does
+1. Revoke the approval (remove `active.json`) and confirm it. Never issue the
+   same operation, decision or approval identifier again, and never delete
+   `consumed/` in the state directory.
+2. Confirm API and channel are stopped and fenced. Do not start them yet.
+3. Read the receipt. Keep it and the snapshot; never restore the snapshot.
+4. Confirm the ledger still matches `ledgerSha256`, when recorded. If it does
    not, stop here.
-4. Verify the `expectedCurrentSha` tree against its manifest and point
+5. Verify the `expectedCurrentSha` tree against its manifest and point
    `current` at it.
-5. Lift the fence, start the API, check health, then start the channel only if
+6. Lift the fence, start the API, check health, then start the channel only if
    `channelWasActive` was true.
-6. Move the receipt out of the state directory into the incident record.
+7. Move the receipt out of the state directory into the incident record.
 
 This procedure has not been rehearsed.
 
