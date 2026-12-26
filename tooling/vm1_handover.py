@@ -139,16 +139,20 @@ class Handover:
         rows = self.units._pair(transition=transition)
         require(rows[0][0] == "active" and rows[1][0] == ("active" if connected else "inactive"))
         api, channel = rows[0][4], rows[1][4] if connected else ""
-        if healthy and source == self.c.target:
-            def current():
-                self.guard()
-                require(self.c.pointer() == source and self.units._pair(transition=transition) == rows)
-                return True
 
-            require(self.host.prove_api(rows[0][3], api, current) is True)
-        observer = self.host.observer
-        check = observer.serving if healthy else observer.owns_reader
-        require(self.c.pointer() == source and check(source, api, channel) is True)
+        def current():
+            self.guard()
+            require(self.c.pointer() == source and self.units._pair(transition=transition) == rows)
+            return True
+
+        def readback():
+            if healthy and source == self.c.target:
+                require(self.host.prove_api(rows[0][3], api, current) is True)
+            observer = self.host.observer
+            check = observer.serving if healthy else observer.owns_reader
+            return self.c.pointer() == source and check(source, api, channel) is True
+
+        require(self.host._attest(source, rows, readback) is True)
         preflight_ledger(self.c.db.path)
         self.guard()
         if not healthy:

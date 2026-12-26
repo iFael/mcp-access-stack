@@ -310,6 +310,17 @@ service change. Keep independent predecessor recovery available even then.
 There is no credential reader, automatic enrollment or alternate sender.
 The existing independent process and WSS checks remain mandatory.
 
+The Linux parent binds the previous reader's health check, activation
+and reversal to pidfds for all active readers. It checks their cgroups,
+effective identities and confinement, the fixed Node invocation and each
+process's view of its entrypoint. Before and after the observation, the
+link, Node executable and verified runtime tree must predate process
+startup. An ambiguous timestamp, a changed link even to the same target,
+an unreadable parent or a named file access ACL blocks the proof. These
+checks use the local clock to reject inconsistent ordering. They cannot
+establish which bytes were loaded in memory on their own. Keep independent
+launch provenance and authenticated readbacks in force.
+
 This probe covers the API process only. Check the full tree, service and
 database ownership, exclusive writers, effective policy, independent
 approval and authenticated WSS round trip separately. Older readers lack

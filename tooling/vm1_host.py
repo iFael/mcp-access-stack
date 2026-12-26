@@ -17,7 +17,8 @@ from sealed_slot import fingerprint, identity
 from vm1_authority import Authority, protected_bytes, protected_directory, require
 from vm1_coordinator import prepare, reconcile
 from vm1_exclusion import no_worker_decision
-from vm1_package import STATIC_PINS, owned_directory
+from vm1_package import STATIC_PINS, owned_directory, plain_access
+from vm1_process import observe as observe_processes, traversable
 from vm1_provision import NODE, NODE_PIN, POLICY, SCRIPTS, enrolled_group, pinned
 from vm1_reader_units import DIRECTORY, ReaderUnits
 from vm1_stage import StageProof, principal
@@ -68,6 +69,9 @@ class LinuxHost:
                      self.authority.decisions, self.authority.administration):
             protected_directory(path)
         require(stat.S_IMODE(owned_directory(self.artifacts).st_mode) == 0o700)
+        for parent in {self.runtime / "releases", self.runtime, *self.runtime.parents, *NODE.parents}:
+            traversable(parent)
+        plain_access(NODE)
         # DynamicUser can receive a different ID on a later start. Never
         # infer its identity from the service name or a previous boot.
         directory = PRIVATE_LEDGER.parent.lstat()
@@ -221,11 +225,18 @@ class LinuxHost:
         if not c.recovering:
             require(self._admitted is None or rows == self._admitted)
             self.check_probe()
-        require(self.observer.healthy(source) is True and c.pointer() == source
+        require(self._attest(source, rows, lambda: self.observer.healthy(source)) is True and c.pointer() == source
                 and self._units._pair(transition=c.recovering) == rows)
         if not c.recovering:
             self._admitted = rows
         return True
+
+    def _attest(self, source, rows, check):
+        c = self._current()
+        require(source in (c.previous, c.target) and c.pointer() == source)
+        key = "previousManifestSha256" if source == c.previous else "manifestSha256"
+        self._check_node()
+        return observe_processes(rows, self.roles, source, c.binding[key], check)
 
     def check_probe(self):
         require(callable(getattr(self.observer, "send_health", None)))
