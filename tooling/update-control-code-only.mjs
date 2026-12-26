@@ -152,13 +152,15 @@ export async function stageCodeOnly(approved, build, executor) {
   let receipt;
   try {
     const intent = Object.freeze(structuredClone(approved));
+    // Staging must never rely on a provider default for traffic allocation.
     const request = prepare(intent, build);
+    request.path += "?deploy=false";
     check(typeof executor?.withExclusivePublisher === "function", "EXCLUSION_REQUIRED");
     await executor.withExclusivePublisher(intent, async window => {
       check(!entered && typeof window?.read === "function" && typeof window.patchOnce === "function",
         "EXCLUSION_REQUIRED");
       entered = true;
-      const before = inspect(intent, structuredClone(await window.read()), null);
+      const before = inspectStage(intent, structuredClone(await window.read()), null);
       let reply;
       attempted = true;
       try {
@@ -167,8 +169,8 @@ export async function stageCodeOnly(approved, build, executor) {
         // Never attempt a second write. A lost reply can be reconciled only
         // within the same exclusive window and with exact immutable evidence.
       }
-      const after = inspect(intent, await window.read(), before);
-      check(reply === undefined || (reply.success === true && reply.result?.id === after.id), "REPLY");
+      const after = inspectStage(intent, await window.read(), before);
+      check(reply === undefined || (acceptedResponse(reply, false) && reply.result?.id === after.id), "REPLY");
       receipt = {
         status: "staged_no_traffic", operationId: intent.operationId, sha: intent.sha,
         deploymentId: intent.deploymentId, rollbackVersionId: before.id, candidateId: after.id,
@@ -698,6 +700,54 @@ const unsupportedVersionFields = new Map([
   ["package_dependencies", "dependencies"], ["placement", "placement"], ["usage_model", "usage_model"],
 ]);
 
+// Both projections require the original local SQLite classes, v2 migrations and
+// the reviewed routing shape. Missing data is not a positive observation.
+function legacySettings(v, namespaces) {
+  const bindings = v?.bindings;
+  const local = namespaces?.local;
+  const namespaceMatch = verifies(() => Number.isSafeInteger(namespaces?.total) && namespaces.total >= 2
+    && Array.isArray(local) && local.length === 2
+    && local.every(row => record(row) && Object.keys(row).every(k => ["id", "class", "sqlite"].includes(k)))
+    && Object.entries(DURABLE).every(([name, cls]) => local.some(row =>
+      row.class === cls && matches(row.id, ID) && row.id === bindings.find(b => b.name === name)?.namespace_id)));
+  const lifecycle = v?.exports_reconciliation;
+  const config = v?.assets?.config;
+  const knownRouting = record(config) && Object.keys(config).every(k =>
+    ["base_path", "html_handling", "not_found_handling", "run_worker_first"].includes(k))
+    && (config.base_path === undefined || config.base_path === "/")
+    && (config.html_handling === undefined || config.html_handling === "auto-trailing-slash")
+    && (config.not_found_handling === undefined || config.not_found_handling === "none")
+    && (config.run_worker_first === undefined || config.run_worker_first === false);
+  const knownFields = new Set(["id", "number", "created_on", "author_id", "author_email", "source",
+    "startup_time_ms", "annotations", "assets", "bindings", "env", "compatibility_date",
+    "compatibility_flags", "exports", "exports_reconciliation", "main_module", "migration_tag",
+    "migrations", "modules", "urls", "aliases"]);
+  const extra = record(v) ? Object.keys(v).filter(k => !knownFields.has(k)) : null;
+  return {
+    namespaceMatch,
+    sqlite: namespaceMatch && local.every(row => row.sqlite === true),
+    legacyMode: noMigrations(v) && !Object.hasOwn(v, "exports"),
+    reconciliation: record(v) && (lifecycle === undefined || (record(lifecycle) &&
+      Object.values(lifecycle).every(empty))),
+    routingShape: knownRouting,
+    extra,
+  };
+}
+
+function inspectStage(intent, state, previous) {
+  const observed = inspect(intent, state, previous);
+  const { version, inventory, namespaces } = state;
+  check(empty(version.aliases) && inventory.versions.every(row => empty(row.aliases) &&
+    (row.urls === undefined || empty(row.urls))), "ALIAS_COVERAGE");
+  check(Object.keys(version.modules[0]).every(k => ["name", "content_type", "content_base64"].includes(k)),
+    "MODULE_LAYOUT");
+  const settings = legacySettings(version, namespaces);
+  check(settings.sqlite && settings.legacyMode && settings.reconciliation, "DURABLE_OBJECT");
+  check(settings.extra?.length === 0 && settings.routingShape &&
+    Object.keys(version.assets).every(k => k === "config" || k === "asset_manifest_sha256"), "SETTINGS");
+  return observed;
+}
+
 function releaseChecks(state, flags, reference) {
   const { version: v, inventory, deployment, namespaces } = state;
   const bindings = v?.bindings;
@@ -715,21 +765,7 @@ function releaseChecks(state, flags, reference) {
   if (pinnedSource && !preserve) issues.push("unverified_preservation_scope");
   const local = namespaces?.local;
   const expected = deployment?.versions?.[0]?.version_id;
-  const namespaceMatch = verifies(() => local.length === 2 && Object.entries(DURABLE).every(([name, cls]) =>
-    local.some(row => row.class === cls && row.id === bindings.find(b => b.name === name)?.namespace_id)));
-  const lifecycle = v?.exports_reconciliation;
-  const config = v?.assets?.config;
-  const knownRouting = record(config) && Object.keys(config).every(k =>
-    ["base_path", "html_handling", "not_found_handling", "run_worker_first"].includes(k))
-    && (config.base_path === undefined || config.base_path === "/")
-    && (config.html_handling === undefined || config.html_handling === "auto-trailing-slash")
-    && (config.not_found_handling === undefined || config.not_found_handling === "none")
-    && (config.run_worker_first === undefined || config.run_worker_first === false);
-  const knownFields = new Set(["id", "number", "created_on", "author_id", "author_email", "source",
-    "startup_time_ms", "annotations", "assets", "bindings", "env", "compatibility_date",
-    "compatibility_flags", "exports", "exports_reconciliation", "main_module", "migration_tag",
-    "migrations", "modules", "urls", "aliases"]);
-  const extra = record(v) ? Object.keys(v).filter(k => !knownFields.has(k)) : null;
+  const { extra, namespaceMatch, sqlite, legacyMode, reconciliation, routingShape } = legacySettings(v, namespaces);
   const extraFields = extra?.length ?? null;
   const unsupportedSettings = extra && [...new Set(extra.map(k => unsupportedVersionFields.get(k) ?? "other"))].sort();
   // Code-only gates remain visible as observations, not claims about the new asset tree.
@@ -742,14 +778,13 @@ function releaseChecks(state, flags, reference) {
       .filter(row => row.number > v?.number).length < 100,
     namespaceCoverage: Boolean(namespaces),
     namespaceMatch,
-    sqlite: namespaceMatch && local.every(row => row.sqlite === true),
+    sqlite,
     descriptors: !issues.length,
     descriptorPolicy: !issues.length && (preserve || flags.descriptors),
-    legacyMode: flags.migration && record(v) && !Object.hasOwn(v, "exports"),
-    reconciliation: record(v) && (lifecycle === undefined || (record(lifecycle) &&
-      Object.values(lifecycle).every(empty))),
+    legacyMode,
+    reconciliation,
     aliasConflictFree: record(v) && (!Object.hasOwn(v, "aliases") || aliasesExplicitlyEmpty),
-    routingShape: knownRouting,
+    routingShape,
     knownVersionFields: extraFields === 0,
   };
   const projection = checks.descriptorPolicy && checks.exactRollback
