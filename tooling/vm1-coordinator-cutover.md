@@ -307,7 +307,7 @@ the enrolled supervisor. The probe reads the reply itself and requires an
 exact match before releasing the channel and again at final observation.
 An absent sender blocks both initial preflight and activation before any
 service change. Keep independent predecessor recovery available even then.
-There is no credential reader, automatic enrollment or alternate sender.
+There is no credential file reader, automatic enrollment or alternate sender.
 The existing independent process and WSS checks remain mandatory.
 
 The Linux parent binds the previous reader's health check, activation
@@ -326,6 +326,27 @@ database ownership, exclusive writers, effective policy, independent
 approval and authenticated WSS round trip separately. Older readers lack
 the probe and still require independent verification for initial admission
 and rollback. A 404, an empty run list or a PID cannot replace that proof.
+
+### Authenticated read-only comparison
+
+`vm1_readback.Readback` takes two trusted, already authenticated host
+capabilities. Only the enrolled parent may supply the existing local read
+authority as bytes and the Update Center `list_runs` call. The latter must
+make one fresh, time-bounded request over the authenticated Worker channel
+and return the unwrapped result. Never use fixtures, caches, log entries,
+copied results or another direct loopback call for this purpose.
+
+The adapter waits for the API to hold the listener and all three SQLite
+files. It sends one authenticated GET on the kernel-verified connection.
+For the standard read it checks the latest public result against the
+settled, unscoped v5 rows and verifies pagination. If the channel is active,
+the same fresh cursor and limit go through the Worker. The two complete
+JSON results must agree, the channel process must retain one outbound
+443 connection and both processes must hold the matching ends of a
+loopback connection. These socket checks alone cannot authenticate a TLS
+peer or prove which message was carried. Require the independent transport
+and the live authority throughout. Any changed reader, lost response or
+ledger discrepancy blocks the proof. Never persist response bodies.
 
 ### Local exclusion checks
 

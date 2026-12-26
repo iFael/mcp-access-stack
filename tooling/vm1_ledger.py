@@ -61,17 +61,39 @@ def online_files(path):
     return rows
 
 
-def preflight_ledger(path):
+def _online(path, *, latest=False):
     before = online_files(path)
+    reader = None
     if path == PRIVATE_LEDGER:
         reader = vm1_exclusion.active_reader(before)
+    recent = []
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
         db.execute("BEGIN")
         require(online_files(path) == before and db.execute("PRAGMA journal_mode").fetchone() == ("wal",))
         verify_schema(db)
+        if latest:
+            # Same unscoped, public order as ReleaseOrchestrator.listRuns(1).
+            # No payloads, operation IDs or idempotency keys are selected.
+            db.row_factory = sqlite3.Row
+            recent = [dict(r) for r in db.execute(
+                "SELECT r.run_id AS runId, r.blueprint_id AS blueprintId, r.blueprint_version AS blueprintVersion,"
+                " r.blueprint_sha256 AS blueprintSha256, r.target_release AS targetRelease,"
+                " r.source_commit_sha AS sourceCommitSha, r.status, r.created_at AS createdAt,"
+                " r.updated_at AS updatedAt, r.last_seq AS lastSeq FROM release_runs r"
+                " LEFT JOIN release_run_scopes s ON s.run_id=r.run_id WHERE s.scope_json IS NULL"
+                " ORDER BY r.created_at DESC, r.run_id DESC LIMIT 2")]
     require(online_files(path) == before)
     if path == PRIVATE_LEDGER:
         require(vm1_exclusion.active_reader(before) == reader)
+    return reader, recent
+
+
+def preflight_ledger(path):
+    _online(path)
+
+
+def latest_public():
+    return _online(PRIVATE_LEDGER, latest=True)
 
 
 def check_v5(path):

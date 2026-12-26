@@ -17,6 +17,8 @@ on:
       - tooling/vm1_host_test.py
       - tooling/vm1_process.py
       - tooling/vm1_process_test.py
+      - tooling/vm1_readback.py
+      - tooling/vm1_readback_test.py
       - tooling/vm1_handover.py
       - tooling/vm1_handover_test.py
       - tooling/vm1_coordinator.py
