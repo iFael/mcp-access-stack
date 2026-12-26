@@ -9,6 +9,56 @@ with SHA-256 `b06012603ef8f90599f33629960e2de69cb2e66b4898fc3100e2586757e7e19c`.
 The existing helper and workflow pins remain unchanged. The existing installer
 with the permissive rule cannot bootstrap this path.
 
+## Installing the inactive verifier
+
+This is an independent administrator operation on VM1. Keep the controller
+and release services out of the bootstrap. First verify the eligible main
+commit and its completed checks. On an isolated, clean main checkout with
+the matching origin/main, as an unprivileged builder, run
+`python3 -I -B tooling/vm1_preparer_bundle.py <full-main-sha> <absolute-new-file-outside-checkout>`.
+Compare the printed SHA-256 with an independent build from the same commit.
+The builder uses the tracked Python modules, the two worker scripts and the
+unit file. No credentials, host configuration, archive or decision are inputs.
+
+An independent administrator must verify the digest again **before execution**
+and install the exact bundle without replacement under root-owned ancestors
+that are not writable by others. The only entrypoint is
+`/usr/bin/python3 -I -B /opt/mcp-access-stack/remote-host-admin/sealed-preparer/verify.pyz`
+with a single action. The file must be regular, root:root, 0400, with one link.
+Do not use a shell wrapper, install a new sudo rule or grant an agent access.
+
+1. Use `inspect` first. Expect `absent` or an already verified
+   `installed_inactive`. A blocked result identifies a fixed check name.
+   Resolve discrepancies independently. Never replace a policy, installed
+   unit, occupied slot, active receipt or unknown file to pass this check.
+2. With explicit administrator approval use `install`. Verify
+   `installed_inactive` again via `inspect`. The program uses the existing
+   maintenance lock, creates a missing private state directory on first
+   install, copies the pinned Node 26.10.0 binary and scripts, creates an
+   empty private input directory and publishes the fixed unit last. It
+   requests a systemd daemon reload and compares API and channel invocation
+   IDs and PIDs before and after. It never starts or enables a unit.
+3. To undo this static installation while idle and empty, inspect and
+   explicitly use `rollback`. Confirm `absent`. The operation removes
+   the verified unit, reloads systemd and retires the verified worker
+   atomically before deleting its known files. Keep the lock, state,
+   receipts and independently supplied bundle. Runtime rollback is separate.
+
+After any lost response, inspect before deciding. `staged` admits
+completion or removal of the verified files. `install_reload_required`
+admits only an explicit install to finish the reload. For
+`rollback_reload_required` or `cleanup_required`, only explicit rollback
+can continue. Do not retry an uncertain start or maintenance operation.
+An existing root-owned 0750 legacy state directory in the registered group
+can be used for this static operation only. The supervisor still requires
+0700. A matching negative rule file alone does not attest effective policy.
+
+The disposable Ubuntu job exercises the real filesystem transaction,
+daemon reload, static service, kernel confinement and exit codes 0, 47, 0.
+Its reader identities, reader unit files and policy file are isolated test
+witnesses. Qualify the live host separately. None of these steps enrolls
+the supervisor or authorizes runtime preparation, activation or VM2 work.
+
 ## Authority
 
 `vm1_coordinator.prepare(host)` runs inside an independently provisioned

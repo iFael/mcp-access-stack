@@ -12,6 +12,13 @@ on:
       - tooling/preparer-worker.mjs
       - tooling/preparer-contract.mjs
       - tooling/sealed_pid1.py
+      - tooling/vm1_provision.py
+      - tooling/vm1_preparer_bundle.py
+      - tooling/vm1_package.py
+      - tooling/vm1_authority.py
+      - tooling/sealed_slot.py
+      - tooling/maintenance_with_sealed_slot.py
+      - deploy/linux/mcp-v3-oracle-sealed-maintenance-deny.rules
 
 permissions:
   contents: read
@@ -30,7 +37,7 @@ jobs:
       - name: Use Node 26
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
-          node-version: 26
+          node-version: 26.10.0
           package-manager-cache: false
 
       - name: Prove the VM1 sealed preparer on disposable systemd

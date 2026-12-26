@@ -619,7 +619,7 @@ def load_tests(loader, tests, pattern):
     if sys.platform == "linux":
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         try:
-            for module in ("vm1_coordinator_admission_test", "vm1_sealed_test"):
+            for module in ("vm1_coordinator_admission_test", "vm1_sealed_test", "vm1_provision_test"):
                 tests.addTests(loader.loadTestsFromName(module))
         finally:
             sys.path.pop(0)
