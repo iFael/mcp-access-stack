@@ -10,6 +10,9 @@
       "@vs-code-gpt/shared/browser-only-desktop-input": [
         "./packages/mcp-core/src/browser-only-desktop-input.ts"
       ],
+      "@vs-code-gpt/shared/browser-only-launch-contract": [
+        "./packages/mcp-core/src/browser-only-launch-contract.ts"
+      ],
       "@vs-code-gpt/local-agent": [
         "./services/workspace-agent/src/index.ts"
       ],
@@ -18,6 +21,15 @@
       ],
       "@mcp-access-stack/edge-protocol/browser-provider-tools": [
         "./packages/edge-protocol/src/browser-provider-tools.ts"
+      ],
+      "@mcp-access-stack/edge-protocol/companion-update-attempt": [
+        "./packages/edge-protocol/src/companion-update-attempt.ts"
+      ],
+      "@mcp-access-stack/edge-protocol/receipt-fence": [
+        "./packages/edge-protocol/src/receipt-fence.ts"
+      ],
+      "@mcp-access-stack/edge-protocol/receipt-origin": [
+        "./packages/edge-protocol/src/receipt-origin.ts"
       ],
       "@mcp-access-stack/update-control-contract": [
         "./packages/update-control-contract/src/index.ts"

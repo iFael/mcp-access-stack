@@ -29,9 +29,13 @@ test("uses one canonical source-resolution contract for internal packages", asyn
   assert.deepEqual(tsconfig.compilerOptions.paths, {
     "@vs-code-gpt/shared": ["./packages/mcp-core/src/index.ts"],
     "@vs-code-gpt/shared/browser-only-desktop-input": ["./packages/mcp-core/src/browser-only-desktop-input.ts"],
+    "@vs-code-gpt/shared/browser-only-launch-contract": ["./packages/mcp-core/src/browser-only-launch-contract.ts"],
     "@vs-code-gpt/local-agent": ["./services/workspace-agent/src/index.ts"],
     "@mcp-access-stack/edge-protocol": ["./packages/edge-protocol/src/index.ts"],
     "@mcp-access-stack/edge-protocol/browser-provider-tools": ["./packages/edge-protocol/src/browser-provider-tools.ts"],
+    "@mcp-access-stack/edge-protocol/companion-update-attempt": ["./packages/edge-protocol/src/companion-update-attempt.ts"],
+    "@mcp-access-stack/edge-protocol/receipt-fence": ["./packages/edge-protocol/src/receipt-fence.ts"],
+    "@mcp-access-stack/edge-protocol/receipt-origin": ["./packages/edge-protocol/src/receipt-origin.ts"],
     "@mcp-access-stack/update-control-contract": ["./packages/update-control-contract/src/index.ts"],
     "@mcp-access-stack/mcp-owner-auth": ["./packages/mcp-owner-auth/src/index.ts"],
   });
@@ -79,6 +83,19 @@ test("removes edge-protocol source escape hatches and test prebuild coupling", a
       `${path.relative(repoRoot, file)} still uses the obsolete /source subpath`,
     );
   }
+});
+
+test("root tests build the Update Control contract before the workspace agent", async () => {
+  const { scripts } = await readJson("package.json");
+  const contract = scripts.test.indexOf("tsc -p packages/update-control-contract/tsconfig.json");
+  const agent = scripts.test.indexOf("tsc -p services/workspace-agent/tsconfig.json");
+  assert.ok(contract >= 0 && contract < agent, "npm test must work without an existing contract dist");
+});
+
+test("Oracle artifact builds materialize the compile-time shared types on clean main", async () => {
+  const { scripts } = await readJson("package.json");
+  assert.equal(scripts["prebuild:update-control-oracle-runtime"], "npm run build --workspace @vs-code-gpt/shared");
+  assert.equal(scripts["build:update-control-oracle-runtime"], "node tooling/update-control-oracle-runtime.mjs build");
 });
 
 test("builds edge-protocol before compiling the main gateway shard", async () => {

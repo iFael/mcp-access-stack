@@ -24,8 +24,9 @@ test("serves deterministic legacy, large-menu, grid and counted POST fixtures", 
   }
 });
 
-test("models realistic LegacySite menu state and asynchronous target-frame replacement", async () => {
+test("models realistic LegacySite menu state and asynchronous target-frame replacement", async (t) => {
   const fixture = await startFlowBenchmarkFixture();
+  t.after(() => fixture.close());
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -76,12 +77,12 @@ test("models realistic LegacySite menu state and asynchronous target-frame repla
     assert.equal(state.requests.home, 2);
   } finally {
     await browser.close();
-    await fixture.close();
   }
 });
 
-test("models legacy focus, selection, keyboard, delayed panel, grid and nested-frame states", async () => {
+test("models legacy focus, selection, keyboard, delayed panel, grid and nested-frame states", async (t) => {
   const fixture = await startFlowBenchmarkFixture();
+  t.after(() => fixture.close());
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -126,12 +127,12 @@ test("models legacy focus, selection, keyboard, delayed panel, grid and nested-f
     assert.equal(await menu.locator("body").getAttribute("data-menu-state"), "expanded");
   } finally {
     await browser.close();
-    await fixture.close();
   }
 });
 
-test("serves deterministic Windows-1252 legacy text through direct and framed navigation", async () => {
+test("serves deterministic Windows-1252 legacy text through direct and framed navigation", async (t) => {
   const fixture = await startFlowBenchmarkFixture();
+  t.after(() => fixture.close());
   const browser = await chromium.launch({ headless: true });
   try {
     const nonce = "legacySite-encoding";
@@ -157,12 +158,12 @@ test("serves deterministic Windows-1252 legacy text through direct and framed na
     assert.equal(fixture.getLegacySiteRequestCount(nonce, "encoding"), 2);
   } finally {
     await browser.close();
-    await fixture.close();
   }
 });
 
-test("controlled POST replaces the target frame document exactly once", async () => {
+test("controlled POST replaces the target frame document exactly once", async (t) => {
   const fixture = await startFlowBenchmarkFixture();
+  t.after(() => fixture.close());
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -176,12 +177,12 @@ test("controlled POST replaces the target frame document exactly once", async ()
     assert.equal(fixture.getPostCount("browser-post"), 1);
   } finally {
     await browser.close();
-    await fixture.close();
   }
 });
 
-test("real browser reaches every deterministic local flow postcondition", async () => {
+test("real browser reaches every deterministic local flow postcondition", async (t) => {
   const fixture = await startFlowBenchmarkFixture();
+  t.after(() => fixture.close());
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -225,7 +226,6 @@ test("real browser reaches every deterministic local flow postcondition", async 
     assert.equal(await page.locator("#empty-state").innerText(), "Nenhum registro encontrado.");
   } finally {
     await browser.close();
-    await fixture.close();
   }
 });
 
