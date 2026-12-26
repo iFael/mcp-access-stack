@@ -131,6 +131,7 @@ class Coordinator:
             # Once the intent is durable, check the live fence *after* the
             # grant read, both at the switch and before recording success.
             if "pointerIntent" in self.record:
+                self.require_rollback()
                 return self.units() == ("inactive", "inactive") and self.host.units_fenced() is True
             return True
         except Exception:
@@ -148,6 +149,10 @@ class Coordinator:
         key = "previousManifestSha256" if source == self.previous else "manifestSha256"
         verify_tree(self.root / "releases" / source, source, self.binding[key])
 
+    def require_rollback(self):
+        require(self.host.rollback_compatible(self.previous) is True)
+        self.verify_release(self.previous)
+
     def units(self):
         states = tuple(self.host.observe(unit) for unit in (API, CHANNEL))
         require(all(s in ("active", "inactive") for s in states))
@@ -157,7 +162,7 @@ class Coordinator:
         require(plan == self.plan and self.pointer() == self.previous and not any(self.host.slot.iterdir()))
         # An archived receipt must not make its grant spendable again.
         require(not any(os.path.lexists(marker) for marker in self.consumed()))
-        self.verify_release(self.previous)
+        self.require_rollback()
         api, channel = self.units()
         require(api == "active" and self.host.healthy(self.previous) is True)
         preflight_ledger(self.db.path)
@@ -186,7 +191,8 @@ class Coordinator:
 
     def pause(self, plan, channel):
         try:
-            self.verify_release(self.previous)
+            self.require_rollback()
+            require(self.host.healthy(self.previous) is True)
             preflight_ledger(self.db.path)
             require(plan == self.plan and self.pointer() == self.previous and self.authorized()
                     and self.units() == ("active", "active" if channel else "inactive")
@@ -195,6 +201,11 @@ class Coordinator:
             raise PausePreconditionChanged() from error
         if channel:
             self.host.stop_channel()
+            # From here on a partial pause requires recovery or explicit
+            # uncertainty. Never report a clean precondition rejection.
+            self.require_rollback()
+            require(self.host.healthy(self.previous) is True)
+            preflight_ledger(self.db.path)
         require(self.units() == ("active", "inactive") and self.pointer() == self.previous and self.authorized())
         self.host.stop_api()
         require(self.units() == ("inactive", "inactive"))
@@ -219,6 +230,7 @@ class Coordinator:
         require(self.record["snapshotSha256"] == sha256(self.snapshot_path))
 
     def before_switch(self):
+        self.require_rollback()
         self.offline()
         require(self.pointer() == self.previous and self.authorized())
 
@@ -226,7 +238,11 @@ class Coordinator:
         pending = self.root / (".qualified-current-" + uuid4().hex)
         os.symlink("releases/" + target, pending)
         try:
-            self.verify_release(target)
+            self.require_rollback()
+            if target == self.target:
+                self.verify_release(target)
+            else:
+                require(target == self.previous)
             self.offline()
             require(self.record.get("pointerIntent") == self.intent and self.pointer() == source)
             if target == self.target:
@@ -243,7 +259,6 @@ class Coordinator:
         require(proof == self.proof and plan == self.plan and
                 self.record["stageFingerprint"] == proof["stageFingerprint"])
         self.before_switch()
-        self.verify_release(self.previous)
         entries = inspect_archive(self.archive, self.binding)
         release = self.root / "releases" / self.target
         # A tree left by an earlier attempt is reused only after the full
@@ -260,6 +275,7 @@ class Coordinator:
                 and self.units() == ("inactive", "inactive") and self.host.units_fenced() is True
                 and self.host.prepared(self.target) is True)
         # The observer can take time. Bind its result to fresh local evidence.
+        self.require_rollback()
         self.offline()
         self.verify_release(self.target)
         require(self.pointer() == self.target and self.db.hash() == self.db.digest)
@@ -276,9 +292,8 @@ class Coordinator:
         # No DB replacement and no forward action on an expired grant.
         self.guard()
         self.recovering = True
-        require(plan == self.plan and self.record["channelWasActive"] is channel
-                and self.host.rollback_compatible(self.previous) is True)
-        self.verify_release(self.previous)
+        require(plan == self.plan and self.record["channelWasActive"] is channel)
+        self.require_rollback()
         api, wss = self.units()
         if api == "active" and self.record["phase"] != "pausing":
             require(self.record.get("apiRestoreClaim") == self.previous)

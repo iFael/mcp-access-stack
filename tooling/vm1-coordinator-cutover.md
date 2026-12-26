@@ -134,6 +134,15 @@ No candidate code runs. A timeout, stale proof or leftover data blocks
 the pause. Retain uncertain evidence for independent reconciliation.
 
 The supervisor holds one maintenance lock and updates the existing receipt.
+It requires a verified rollback tree and live compatibility before any
+verifier action. After staging it rechecks health, the settled ledger and
+the original service invocations before stopping a reader. If the channel
+stops first, the API must still match and pass the checks before it stops.
+An interruption after the first stop requires recovery or an uncertain
+receipt. The supervisor rechecks rollback eligibility at the pointer
+switch, at final observation and during the separate handover. Never
+certify an activation after losing the verified route back.
+
 It pauses the channel before the API, verifies offline writer exclusion on
 Linux, validates the existing v5 DDL, checksums, integrity, foreign keys and
 settled work, and verifies a private snapshot. It materializes only verified

@@ -246,6 +246,27 @@ class HandoverTests(Prepared):
         self.assertTrue(self.m.pid1.loaded[CHANNEL])
         self.assertEqual(self.m.pid1.effects, [RELOAD, A])
 
+    def test_rollback_lost_after_api_health_keeps_channel_fenced(self):
+        self.grant("activate")
+        def revoke(event):
+            if event == "health":
+                self.m.compatible = False
+        self.m.hook = revoke
+        self.assertEqual(self.act(), "outcome_unknown")
+        self.assertEqual(self.m.pid1.effects, [RELOAD, A])
+        self.assertTrue(self.m.pid1.loaded[CHANNEL] and self.m.pid1.path(CHANNEL).exists())
+
+    def test_rollback_tree_changed_during_channel_read_cannot_certify_activation(self):
+        self.grant("activate")
+        def damage(event):
+            if event == "roundtrip":
+                (self.m.runtime / "releases" / OLD / "manifest.json").chmod(0o600)
+        self.m.hook = damage
+        self.assertEqual(self.act(), "outcome_unknown")
+        self.assertEqual(self.host.observe_handover(self.m.op, self.m.pin)["status"], "outcome_unknown")
+        self.assertEqual(self.m.receipt()["activate"]["phase"], "start_channel")
+        self.assertEqual(self.m.pid1.effects.count(W), 1)
+
     def test_no_reversion_over_a_later_write_or_incompatible_reader(self):
         m = self.m
         self.grant("activate")
