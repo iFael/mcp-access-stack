@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest.mock import patch
@@ -15,9 +16,10 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vm1_provision as p
 import vm1_preparer_bundle as bundle
-from maintenance_with_sealed_slot import API, CHANNEL, pointer_maintenance_lock
+from maintenance_with_sealed_slot import API, CHANNEL, pointer_maintenance_lock, save_receipt
+from vm1_fixture import package
 from sealed_pid1 import UNIT
-from vm1_package import STATIC_PINS
+from vm1_package import STATIC_PINS, prepare_files
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -145,6 +147,93 @@ class Provisioning(unittest.TestCase):
     def test_reserved_or_unknown_maintenance_blocks_every_change(self):
         (self.p.state / "broken.json").write_bytes(b"{}")
         self.unchanged("install")
+
+    def history(self):
+        # Same distribution as the aggregate administrator observation.
+        # No identifiers, user data or snapshot bytes come from a host.
+        self.p.state.chmod(0o750)
+        self.enterContext(patch.object(p, "enrolled_group", return_value=os.getegid()))
+        runtime = self.root / "opt/mcp-access-stack/update-control"
+        releases = runtime / "releases"
+        releases.mkdir(parents=True)
+        runtime.chmod(0o755)
+        releases.chmod(0o755)
+        source = "5" * 40
+        tree = package(source)
+        prepare_files(releases / source, tree, lambda: None)
+        self.link = runtime / "current"
+        self.link.symlink_to("releases/" + source)
+        self.enterContext(patch.object(p, "LEGACY_RELEASE", (source, sha(tree["manifest.json"])), create=True))
+        (self.p.state / "snapshots").mkdir(mode=0o700)
+        with pointer_maintenance_lock(self.p.state):
+            pass
+        self.receipts = []
+        for i in range(1, 7):
+            identity = f"20000000-0000-4000-8000-{i:012d}"
+            path = self.p.state / (identity + ".json")
+            receipt = dict(operationId=identity, planSha256=str(i)*64, expectedCurrentSha=str(i-1)*40,
+                           sourceCommitSha=str(i)*40, artifactSha256="a"*64, snapshotSha256="b"*64,
+                           pauseChannel=True, channelWasActive=True, expiresAtUnixSeconds=1700000000+i,
+                           status="succeeded" if i != 6 else "failed",
+                           phase="prepared" if i != 6 else "reader_restored")
+            save_receipt(path, receipt)
+            self.receipts.append((path, receipt))
+
+    def test_six_historical_receipts_are_kept_exact_with_existing_lock_and_snapshots(self):
+        self.history()
+        before = self.images()
+        self.assertEqual(self.p.run("inspect"), "absent")
+        self.assertEqual(self.p.run("install"), "installed_inactive")
+        self.assertEqual(self.p.run("rollback"), "absent")
+        self.assertEqual(before, self.images())
+
+    def test_legacy_history_is_not_evidence_for_another_pointer(self):
+        self.history()
+        self.link.unlink()
+        self.link.symlink_to("releases/" + "4"*40)
+        self.unchanged("install")
+
+    def test_matching_history_cannot_hide_a_changed_file_or_manifest(self):
+        self.history()
+        for name in ("services/oracle-release-orchestrator/dist/server.js", "manifest.json"):
+            path = self.link / name
+            original = path.read_bytes()
+            path.write_bytes(b"unknown")
+            self.unchanged("install")
+            path.write_bytes(original)
+
+    def test_pending_foreign_sealed_or_unexpired_preparation_is_never_historical(self):
+        self.history()
+        path, receipt = self.receipts[2]
+        for changes in (dict(status="running", phase="installing"),
+                        dict(status="outcome_unknown", phase="paused"),
+                        dict(authority={}), dict(pointerIntent={}), dict(unexpected=True),
+                        dict(expiresAtUnixSeconds=int(time.time())+3600),
+                        dict(operationId=self.receipts[0][1]["operationId"]),
+                        dict(channelWasActive=True, pauseChannel=False)):
+            save_receipt(path, dict(receipt, **changes))
+            self.unchanged("install")
+        save_receipt(path, receipt)
+        self.receipts[4][0].unlink()
+        self.unchanged("install")
+
+    def test_legacy_history_requires_the_original_administrative_group(self):
+        self.history()
+        self.p.state.chmod(0o700)
+        self.unchanged("install")
+
+    def test_legacy_history_cannot_change_while_held(self):
+        self.history()
+        path, receipt = self.receipts[0]
+        push = self.p.stage_worker
+        def changed():
+            push()
+            save_receipt(path, dict(receipt, artifactSha256="c"*64))
+        with patch.object(self.p, "stage_worker", changed), self.assertRaises(ValueError):
+            self.p.run("install")
+        self.assertTrue(self.p.worker.exists())
+        self.assertFalse(self.p.unit.exists())
+        self.assertEqual(self.observer.reloads, 0)
 
     def test_same_maintenance_lock(self):
         with pointer_maintenance_lock(self.p.state):
