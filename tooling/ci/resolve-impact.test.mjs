@@ -68,6 +68,22 @@ test("mcp-gateway changes include the Edge parity consumer", () => {
   assert.equal(result.linuxRuntime, true);
 });
 
+test("VM1 authority fence sources run the Linux lane that proves them", () => {
+  for (const filePath of [
+    "tooling/sealed_pid1.py",
+    "tooling/sealed_admin_ci.py",
+    "tooling/preparer-worker.mjs",
+    "tooling/disposable-sealed-maintenance.py",
+    "tooling/maintenance_with_sealed_slot.py",
+    "tooling/qualification-stager.mjs",
+    "tooling/qualified-runtime-files.mjs",
+    "tooling/vm1-stage-ci-run-stage-proof.sh",
+    "tooling/vm1_legacy_drain.py",
+  ]) {
+    assert.equal(classifyChangedPaths([filePath]).linuxRuntime, true, filePath);
+  }
+});
+
 test("personal Chrome smoke changes run the gateway lanes that execute it", () => {
   const result = classifyChangedPaths(["tooling/smoke/browser/personal-frame-sequence-smoke.ts"]);
   assert.equal(result.mcpGateway, true);

@@ -5,7 +5,7 @@ umask 077
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
    "${GITHUB_EVENT_NAME:-}" == pull_request && "${RUNNER_OS:-}" == Linux &&
    "${GITHUB_REPOSITORY:-}" == iFael/mcp-access-stack && "${GITHUB_BASE_REF:-}" == main &&
-   "${GITHUB_HEAD_REF:-}" == validation/vm1-unprivileged-stage && "$(id -u)" != 0 ]]
+   -n "${GITHUB_HEAD_REF:-}" && "$(id -u)" != 0 ]]
 [[ "${EXPECTED_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$EXPECTED_HEAD_SHA" ]]
 test "$(cat /proc/1/comm)" = systemd
 test -f /sys/fs/cgroup/cgroup.controllers

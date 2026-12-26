@@ -127,7 +127,7 @@ def exercise(work, source, pins, release_plan):
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
             and os.environ.get("GITHUB_REPOSITORY") == "iFael/mcp-access-stack"
-            and os.environ.get("GITHUB_HEAD_REF") == "validation/vm1-unprivileged-stage",
+            and bool(os.environ.get("GITHUB_HEAD_REF")),
             "disposable PR runner")
     caller, wrong = "nobody", "daemon"
     controller=pwd.getpwnam(caller)
