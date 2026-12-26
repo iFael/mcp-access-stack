@@ -398,15 +398,20 @@ def run_maintenance(plan, plan_digest, state, runtime, authorized):
                 return {**previous, "status": "outcome_unknown"}
             return previous
 
-        for old_path in state.glob("*.json"):
-            if not matches(UUID, old_path.stem) or old_path.is_symlink():
-                raise ValueError("untrusted maintenance state")
-            old = read_pointer_record(old_path)
-            validate_checkpoint(old, allow_legacy=True)
-            if old.get("authority") and runtime.reuses_identity(old):
-                return {"status": "operation_conflict"}
-            if old["operationId"] != old_path.stem or old["status"] in ("running", "outcome_unknown"):
-                return {"status": "blocked"}
+        # glob can silently omit outstanding receipts on directory I/O errors.
+        with os.scandir(state) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                old_path = state / entry.name
+                if not matches(UUID, old_path.stem) or old_path.is_symlink():
+                    raise ValueError("untrusted maintenance state")
+                old = read_pointer_record(old_path)
+                validate_checkpoint(old, allow_legacy=True)
+                if old.get("authority") and runtime.reuses_identity(old):
+                    return {"status": "operation_conflict"}
+                if old["operationId"] != old_path.stem or old["status"] in ("running", "outcome_unknown"):
+                    return {"status": "blocked"}
 
         expected = pointer_intent(plan, plan_digest)
         lock_identity = (info.st_dev, info.st_ino)

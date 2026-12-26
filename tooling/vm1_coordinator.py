@@ -17,7 +17,7 @@ from maintenance_with_sealed_slot import (
 from vm1_authority import Authority, require
 from vm1_coordinator_admission import principal
 from vm1_ledger import OfflineLedger, check_v5, preflight_ledger
-from vm1_package import check_modes, check_pins, inspect_archive, owned_directory, prepare_files, verify_tree
+from vm1_package import check_pins, inspect_archive, owned_directory, prepare_files, verify_tree
 from vm1_supervisor import PrivateEndpoint, Verifier
 
 
@@ -122,7 +122,13 @@ class Coordinator:
     def authorized(self):
         try:
             self.guard()
-            return self.host.authority.current(self.plan, self.binding)
+            if not self.host.authority.current(self.plan, self.binding):
+                return False
+            # Once the intent is durable, check the live fence *after* the
+            # grant read, both at the switch and before recording success.
+            if "pointerIntent" in self.record:
+                return self.units() == ("inactive", "inactive") and self.host.units_fenced() is True
+            return True
         except Exception:
             return False
 
@@ -220,7 +226,7 @@ class Coordinator:
             self.offline()
             require(self.record.get("pointerIntent") == self.intent and self.pointer() == source)
             if target == self.target:
-                require(self.host.units_fenced() is True and self.authorized())
+                require(self.authorized())
             os.replace(pending, self.current)
             sync_directory(self.root)
             require(self.pointer() == target)
@@ -239,17 +245,18 @@ class Coordinator:
         if not release.exists():
             prepare_files(release, entries, self.before_switch)
         self.verify_release(self.target)
-        check_modes(release)
         self.before_switch()
         require(journal.record_intent(dict(self.intent)))
         self.replace(self.previous, self.target)
 
     def verify_prepared(self, plan):
-        self.offline()
-        self.verify_release(self.target)
-        require(plan == self.plan and self.pointer() == self.target and self.db.hash() == self.db.digest
+        require(plan == self.plan and self.pointer() == self.target
                 and self.units() == ("inactive", "inactive") and self.host.units_fenced() is True
                 and self.host.prepared(self.target) is True)
+        # The observer can take time. Bind its result to fresh local evidence.
+        self.offline()
+        self.verify_release(self.target)
+        require(self.pointer() == self.target and self.db.hash() == self.db.digest)
 
     def claim_recovery(self, field):
         # A lost acknowledgement is reconciled by state, never by issuing the

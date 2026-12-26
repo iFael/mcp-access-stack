@@ -57,6 +57,16 @@ settled work, and verifies a private snapshot. It materializes only verified
 package bytes, records the exact pointer intent and rechecks authority before
 the atomic switch. Update Control retains the only release ledger.
 
+The release directory and all of its descendants must match the pinned
+manifest and the service access modes (0755 directories, 0644 regular files).
+Check the predecessor before pausing and on recovery. Check the target before
+switching and after the host observation. A missing candidate is staged in a
+private sibling and published using Linux renameat2 with RENAME_NOREPLACE.
+Unsupported filesystems, incomplete directory listings and name collisions
+fail closed. Do not remove or repair an existing release in place. The host
+must also prove that the service identities can traverse the runtime parents
+and cannot write the releases, pointers or state.
+
 ## Recovery
 
 The supervisor bounds the encoded receipt, including its final newline, to
@@ -82,31 +92,51 @@ Stopping a unit does not survive a reboot. Before the release pointer moves,
 the host must keep API and channel from starting on boot and prove it
 (`fence_units`, `units_fenced`). A successful preparation stays fenced until a
 separate activation decision; recovery lifts the fence only after the previous
-pointer is verified. The host adapter chooses the mechanism, for example
-disabling the units and reading back `is-enabled`, and must qualify it on the
-real host. `systemctl mask` cannot replace a unit file installed in
-`/etc/systemd/system`.
+pointer is verified. The host must prove durable exclusion across the entire
+maintenance window. A disabled unit may still be pulled in by a dependency,
+timer or other activation path. Check the effective units, drop-ins, queued
+jobs and all start paths. Reading back `is-enabled` alone is insufficient.
+`systemctl mask` cannot replace a unit file installed in `/etc/systemd/system`.
+The supervisor rechecks both units and their fence after the final grant
+read, including after the host reports the prepared release.
 
 ## After a reboot during an operation
 
-`reconcile` requires the original boot, so it keeps answering `outcome_unknown`
-and every later operation stays blocked. This is deliberate: no tool resolves
-it. With a separate administrative decision, an operator must:
+For an in-flight receipt with a boot anchor, `reconcile` requires the original
+boot. A boot mismatch keeps the outcome unknown and blocks later operations.
+Terminal receipts only report history. With a separate administrative decision
+bound to the incident, the original identifiers and the exact predecessor,
+an operator must:
 
 1. Revoke the approval (remove `active.json`) and confirm it. Never issue the
    same operation, decision or approval identifier again, and never delete
    `consumed/` in the state directory.
-2. Confirm API and channel are stopped and fenced. Do not start them yet.
-3. Read the receipt. Keep it and the snapshot; never restore the snapshot.
-4. Confirm the ledger still matches `ledgerSha256`, when recorded. If it does
-   not, stop here.
-5. Verify the `expectedCurrentSha` tree against its manifest and point
-   `current` at it.
-6. Lift the fence, start the API, check health, then start the channel only if
-   `channelWasActive` was true.
-7. Move the receipt out of the state directory into the incident record.
+2. Re-establish the exclusive maintenance lock and independent writer
+   exclusion. Confirm the legacy denial, OFF controls, absence of pending
+   starts, stopped verifier, empty slot and both runtime units stopped
+   and fenced. Retain the fence if any observation is uncertain.
+3. Verify the receipt against the protected plan, authority, phase and
+   recorded pointer intent. Preserve it and any snapshot as incident
+   evidence. Never restore the snapshot over the ledger.
+4. Verify the offline v5 schema, checksums, integrity, foreign keys, settled
+   operations, ledger digest and snapshot digest. If the interruption
+   preceded a required digest, obtain an independent incident assessment
+   before recovery. Missing evidence, unexplained changes, prior effects or
+   an incompatible predecessor block this procedure.
+5. Observe `current`. If already at the verified predecessor, leave it there.
+   Only an exact target with a durable matching intent permits a return to
+   the independently verified `expectedCurrentSha` tree. Record the recovery
+   decision and read back the atomic switch before releasing the fence.
+6. Keep the channel stopped until the previous API has proved the expected
+   process version, authenticated health, v5 state and OFF controls. Then
+   restore the channel only if `channelWasActive` was true. Verify its
+   connection and the read-only round trip. Reconcile lost acknowledgements
+   by observation under the original ID before any further action.
+7. Only after closure, archive the exact receipt in the protected incident
+   record, retain the consumed markers, and verify that replay is refused.
 
-This procedure has not been rehearsed.
+The local tests cover the recovery preconditions with simulated units.
+Production reboot recovery requires a separate supervised rehearsal.
 
 ## Local verification
 

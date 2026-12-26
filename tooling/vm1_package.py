@@ -1,4 +1,5 @@
 """Bounded data-only validation of the Update Control runtime. No package code runs."""
+import ctypes
 import gzip
 import io
 import json
@@ -49,12 +50,14 @@ def check_pins(pins, binding):
             os.close(fd)
 
 
-def read_file(path, limit):
+def read_file(path, limit, *, published=False):
     with os.fdopen(open_checked(path), "rb") as stream:
         before = path.lstat()
         require(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid()
                 and before.st_gid == os.getegid() and before.st_nlink == 1
                 and not before.st_mode & 0o7022 and 0 <= before.st_size <= limit)
+        if published:
+            require(stat.S_IMODE(before.st_mode) == 0o644)
         data = stream.read(before.st_size + 1)
         require(len(data) == before.st_size and fingerprint(before)
                 == fingerprint(os.fstat(stream.fileno())) == fingerprint(path.lstat()))
@@ -124,8 +127,10 @@ def owned_directory(path):
 
 
 def verify_tree(root, source, manifest_pin):
-    owned_directory(root)
-    files = manifest_files(read_file(root / "manifest.json", MIB), source, manifest_pin)
+    # DynamicUser must be able to read both the target and the rollback tree.
+    # Check modes in the mandatory manifest walk, never in a best-effort glob.
+    require(stat.S_IMODE(owned_directory(root).st_mode) == 0o755)
+    files = manifest_files(read_file(root / "manifest.json", MIB, published=True), source, manifest_pin)
     expected_dirs = {p for k in files for p in Path(k).parents}
     remaining = set(files) | {"manifest.json"}
     todo = [root]
@@ -134,22 +139,28 @@ def verify_tree(root, source, manifest_pin):
         for path in directory.iterdir():
             rel = path.relative_to(root)
             if rel in expected_dirs:
-                owned_directory(path)
+                require(stat.S_IMODE(owned_directory(path).st_mode) == 0o755)
                 todo.append(path)
             else:
                 remaining.remove(str(rel))
                 if str(rel) != "manifest.json":
                     size, pin = files[str(rel)]
-                    data = read_file(path, size)
+                    data = read_file(path, size, published=True)
                     require(len(data) == size and digest(data) == pin)
     require(not remaining)
 
 
-def check_modes(root):
-    # The DynamicUser services read the release; a reused tree must allow that.
-    for path in (root, *root.rglob("*")):
-        info = path.lstat()
-        require(stat.S_IMODE(info.st_mode) == (0o755 if stat.S_ISDIR(info.st_mode) else 0o644))
+def publish_directory(stage, root):
+    # Linux rename(2) can overwrite an empty directory created after a lookup.
+    # Require atomic no-replace semantics, including on a filesystem without
+    # support (where publication must fail).
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    at_fdcwd, rename_noreplace = -100, 1
+    if rename(at_fdcwd, os.fsencode(stage), at_fdcwd, os.fsencode(root), rename_noreplace) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), root)
 
 
 def prepare_files(root, entries, guard):
@@ -179,8 +190,7 @@ def prepare_files(root, entries, guard):
             directory.chmod(0o755)
             sync_directory(directory)
         guard()
-        require(not os.path.lexists(root))
-        os.rename(stage, root)
+        publish_directory(stage, root)
         sync_directory(root.parent)
     finally:
         if os.path.lexists(stage):

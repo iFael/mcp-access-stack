@@ -678,6 +678,25 @@ class Integrated(unittest.TestCase):
         self.assertEqual(prepare(h)["status"], "blocked")
         self.assertEqual(h.events.count("start"), 1)
 
+    def test_receipt_directory_listing_error_is_not_an_empty_history(self):
+        h = self.h
+        self.crash("stage")
+        old_receipt, before = h.path, list(h.events)
+        h.plan["operationId"] = str(uuid4())
+        h.approve()
+        scandir = os.scandir
+
+        def unavailable(path):
+            if path == h.state:
+                raise PermissionError("cannot inspect pending receipts")
+            return scandir(path)
+
+        with patch.object(os, "scandir", unavailable):
+            self.assertIn(prepare(h)["status"], ("blocked", "outcome_unknown"))
+        self.assertEqual(h.events, before)
+        self.assertFalse(h.path.exists())
+        self.assertTrue(old_receipt.exists())
+
     def test_no_pause_consent(self):
         self.h.plan.pop("pauseChannel")
         self.h.approve()
@@ -879,6 +898,80 @@ class Integrated(unittest.TestCase):
         self.assertEqual(os.readlink(h.current), "releases/" + OLD)
         self.assertFalse((h.runtime / "releases" / NEW).exists())
 
+    def test_fence_lost_while_checking_the_grant_prevents_pointer_change(self):
+        h = self.h
+        original = h.authority.current
+        moves = []
+        replace = os.replace
+
+        def observe_replace(source, destination):
+            if destination == h.current:
+                moves.append(os.readlink(source))
+            return replace(source, destination)
+
+        def last_check(authority, plan, binding):
+            self.assertIs(authority, h.authority)
+            valid = original(plan, binding)
+            if h.fenced and "pointerIntent" in h.receipt():
+                h.fenced = False
+            return valid
+
+        with patch.object(type(h.authority), "current", last_check), patch.object(os, "replace", observe_replace):
+            self.assertEqual(prepare(h)["phase"], "reader_restored")
+        self.assertEqual(moves, [])
+        self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+
+    def test_prepared_observation_cannot_outlive_the_fence(self):
+        h = self.h
+
+        def interrupt(event):
+            if event == "prepared":
+                h.fenced = False
+
+        h.hook = interrupt
+        self.assertEqual(prepare(h)["phase"], "reader_restored")
+        self.assertIn("prepared", h.events)
+        self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+        self.assertEqual(h.receipt()["status"], "failed")
+
+    def test_prepared_observation_must_still_match_the_release_and_pointer(self):
+        for change in ("permissions", "pointer", "snapshot"):
+            with self.subTest(change=change):
+                h = self.new_host()
+
+                def interrupt(event):
+                    if event != "prepared":
+                        return
+                    if change == "permissions":
+                        (h.runtime / "releases" / NEW / "manifest.json").chmod(0o600)
+                    elif change == "pointer":
+                        h.current.unlink()
+                        h.current.symlink_to("releases/" + OLD)
+                    else:
+                        (h.state / "snapshots" / (h.op + ".sqlite")).unlink()
+
+                h.hook = interrupt
+                result = prepare(h)
+                self.assertIn("prepared", h.events)
+                if change == "snapshot":
+                    self.assertEqual(result["status"], "outcome_unknown")
+                    self.assertTrue(h.units_fenced())
+                else:
+                    self.assertEqual(result["phase"], "reader_restored")
+                    self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+
+    def test_service_started_during_final_observation_cannot_prove_prepared(self):
+        h = self.h
+
+        def interrupt(event):
+            if event == "prepared":
+                h.services[API] = "active"
+
+        h.hook = interrupt
+        self.assertEqual(prepare(h)["status"], "outcome_unknown")
+        self.assertTrue(h.units_fenced())
+        self.assertNotIn("restore-api", h.events)
+
     def test_release_modes_ignore_the_supervisor_umask(self):
         previous = os.umask(0o077)
         try:
@@ -902,6 +995,25 @@ class Integrated(unittest.TestCase):
         sealed_package.prepare_files(releases / NEW, self.h.candidate, lambda: None)
         sealed_package.verify_tree(releases / NEW, NEW, digest(self.h.candidate["manifest.json"]))
 
+    def test_publication_never_replaces_an_empty_concurrent_directory(self):
+        h = self.h
+        release = h.runtime / "releases" / NEW
+        exists = os.path.lexists
+        observed = []
+
+        def collision():
+            if any(p.name.startswith(".preparing-") for p in release.parent.iterdir()):
+                release.mkdir()
+                observed.append(release.stat().st_ino)
+
+        # Even a stale negative lookup cannot authorize replacing an entry.
+        with patch.object(os.path, "lexists", lambda p: False if p == release else exists(p)):
+            with self.assertRaises((FileExistsError, ValueError)):
+                sealed_package.prepare_files(release, h.candidate, collision)
+        self.assertEqual(observed, [release.stat().st_ino])
+        self.assertFalse(list(release.iterdir()))
+        self.assertEqual({p.name for p in release.parent.iterdir()}, {OLD, NEW})
+
     def test_existing_release_is_reused_only_when_verified(self):
         h = self.h
         release = h.runtime / "releases" / NEW
@@ -919,6 +1031,50 @@ class Integrated(unittest.TestCase):
         release.chmod(0o700)
         self.assertEqual(prepare(h)["phase"], "reader_restored")
         self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+
+    def test_manifest_verification_requires_published_modes_on_every_entry(self):
+        h = self.h
+        release = h.runtime / "releases" / NEW
+        sealed_package.prepare_files(release, h.candidate, lambda: None)
+        manifest_pin = digest(h.candidate["manifest.json"])
+        dist = release / "services/oracle-release-orchestrator/dist"
+        for path, mode in ((release, 0o700), (dist, 0o750), (dist / "server.js", 0o600),
+                           (dist / "server.js", 0o755), (release / "manifest.json", 0o640)):
+            with self.subTest(path=path.relative_to(release), mode=oct(mode)):
+                original = path.stat().st_mode & 0o777
+                path.chmod(mode)
+                try:
+                    with self.assertRaises(ValueError):
+                        sealed_package.verify_tree(release, NEW, manifest_pin)
+                finally:
+                    path.chmod(original)
+        sealed_package.verify_tree(release, NEW, manifest_pin)
+
+    def test_partial_recursive_glob_cannot_approve_a_private_file(self):
+        h = self.h
+        release = h.runtime / "releases" / NEW
+        sealed_package.prepare_files(release, h.candidate, lambda: None)
+        (release / "services/oracle-release-orchestrator/dist/server.js").chmod(0o600)
+        # A recursive glob may silently skip directories when enumeration fails.
+        with patch.object(Path, "rglob", return_value=iter(())):
+            self.assertEqual(prepare(h)["phase"], "reader_restored")
+        self.assertNotIn("prepared", h.events)
+        self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+
+    def test_private_previous_release_blocks_before_stopping_services(self):
+        previous = self.h.runtime / "releases" / OLD
+        (previous / "services/oracle-release-orchestrator/dist/server.js").chmod(0o600)
+        self.denied()
+
+    def test_private_previous_release_blocks_recovery_before_unfencing(self):
+        h = self.h
+        self.crash("prepared")
+        (h.runtime / "releases" / OLD / "manifest.json").chmod(0o600)
+        before = list(h.events)
+        self.assertEqual(self.recover()["status"], "outcome_unknown")
+        self.assertEqual(h.events, before)
+        self.assertTrue(h.units_fenced())
+        self.assertEqual(os.readlink(h.current), "releases/" + NEW)
 
     def test_archived_receipt_cannot_repeat_effects(self):
         h = self.h
