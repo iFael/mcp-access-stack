@@ -795,7 +795,7 @@ jobs:
       github.event_name == 'pull_request' &&
       needs.impact.result == 'success' &&
       needs.impact.outputs.linuxRuntime == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Checkout exact source commit
@@ -821,6 +821,18 @@ jobs:
           python3 -I -B tooling/credential-service-dispatcher.test.py
           bash -n deploy/linux/Install-McpV3CredentialQualificationBootstrap.sh
           bash -n deploy/linux/Install-McpV3OracleAdminPolicy.sh
+
+      - name: Use Node 26 for the sealed preparer proof
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Prove the VM1 sealed preparer on disposable systemd
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash deploy/linux/Test-McpVm1SealedPreparer.sh
 
   pr-vm2-snap-scope-supervisor:
     needs: impact
