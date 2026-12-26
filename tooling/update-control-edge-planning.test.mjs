@@ -1,7 +1,8 @@
 import "./testing/edge-plan-worker-reservation.mjs";
 import {test} from "node:test";
-import {mkdtempSync,mkdirSync,rmSync} from "node:fs";
-import {join} from "node:path";
+import {mkdtempSync,mkdirSync,readFileSync,rmSync} from "node:fs";
+import {join,posix} from "node:path";
+import {parse} from "yaml";
 import {tmpdir} from "node:os";
 import {SqliteReleaseLedger} from "../services/oracle-release-orchestrator/dist/storage/sqlite-release-ledger.js";
 import {LEDGER_MIGRATIONS} from "../services/oracle-release-orchestrator/dist/storage/migrations.js";
@@ -14,6 +15,24 @@ import {
 } from "../packages/update-control-contract/dist/index.js";
 import {setup,session,plan,accepted,reserve,lookup,cancel,release,row,issuer,uncertain,user,
   joinUser,login,grant} from "./testing/edge-plan-harness.mjs";
+
+test("a VM1 maintenance change qualifies the Worker bundle at the same commit", () => {
+  const file = new URL("../.github/workflows/update-control-edge-planning.yml", import.meta.url);
+  const {on} = parse(readFileSync(file, "utf8"));
+  for (const event of [on.pull_request, on.push]) {
+    assert.deepEqual(event.branches, ["main"]);
+    const included = path => event.paths.some(glob => posix.matchesGlob(path, glob));
+    for (const path of [
+      "tooling/vm1_reader_probe.py", "tooling/vm1_handover.py", "tooling/sealed_admin_observer.py",
+      "tooling/maintenance_with_sealed_slot.py", "tooling/oracle-runtime-maintenance.py",
+      "tooling/preparer-contract.mjs", "tooling/preparer-worker.mjs",
+      "deploy/linux/mcp-v3-oracle-sealed-preparer.service",
+      "deploy/linux/mcp-v3-oracle-sealed-maintenance-deny.rules",
+    ]) assert.ok(included(path), path);
+    assert.equal(included("tooling/vm1-coordinator-cutover.md"), false);
+    assert.equal(included("deploy/linux/vm2-off-approval/test_vm2_off_approval.py"), false);
+  }
+});
 
 test("only the canonical planning form sends same-origin referrers and requires an exact Origin", async () => {
   for (const enabled of [true, false]) {

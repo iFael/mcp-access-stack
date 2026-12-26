@@ -21,6 +21,15 @@ on:
       - services/update-control-worker/**
       - deploy/linux/mcp-v3-oracle-read-api.service
       - deploy/linux/mcp-v3-update-control-oracle-channel.service
+      # VM1 maintenance and the private Worker build need the same reviewed SHA.
+      - deploy/linux/mcp-v3-oracle-sealed-preparer.service
+      - deploy/linux/mcp-v3-oracle-sealed-maintenance-deny.rules
+      - tooling/vm1_*.py
+      - tooling/sealed_*.py
+      - tooling/maintenance_with_sealed_slot.py
+      - tooling/oracle-runtime-maintenance.py
+      - tooling/preparer-contract.mjs
+      - tooling/preparer-worker.mjs
       - tooling/update-control-edge-planning.test.mjs
       - tooling/update-control-oracle-runtime.mjs
       - tooling/testing/edge-plan-*.mjs
