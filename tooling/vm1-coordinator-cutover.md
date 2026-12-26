@@ -282,6 +282,25 @@ running reader.
 Missing evidence, a changed identity or any unsuccessful response blocks
 this proof. Ordinary run reads remain separate.
 
+For activation of the new reader the Linux parent also calls
+`vm1_reader_probe.verify`. It opens a pidfd for the API's systemd MainPID,
+checks the pinned Node executable and open database, WAL and SHM inodes,
+and waits briefly for the same process to hold the IPv4 loopback listener.
+Before sending anything it checks the kernel socket inode of the accepted
+connection against that PID. A matching port or user alone is insufficient.
+Missing procfs access, process exit, a new invocation, an expired decision
+or a lost reply stops the handover. Do not change permissions to pass.
+
+The trusted observer's `send_health(connection, challenge)` must send one
+authenticated GET on that already verified connection, with the fixed path
+and header above. It cannot reconnect or reroute. Keep authentication in
+the enrolled supervisor. The probe reads the reply itself and requires an
+exact match before releasing the channel and again at final observation.
+An absent sender blocks both initial preflight and activation before any
+service change. Keep independent predecessor recovery available even then.
+There is no credential reader, automatic enrollment or alternate sender.
+The existing independent process and WSS checks remain mandatory.
+
 This probe covers the API process only. Check the full tree, service and
 database ownership, exclusive writers, effective policy, independent
 approval and authenticated WSS round trip separately. Older readers lack

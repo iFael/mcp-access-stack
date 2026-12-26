@@ -17,7 +17,7 @@ from sealed_slot import fingerprint, identity
 from vm1_authority import Authority, protected_bytes, protected_directory, require
 from vm1_coordinator import prepare, reconcile
 from vm1_package import STATIC_PINS, owned_directory
-from vm1_provision import NODE_PIN, POLICY, SCRIPTS, enrolled_group
+from vm1_provision import NODE, NODE_PIN, POLICY, SCRIPTS, enrolled_group, pinned
 from vm1_reader_units import DIRECTORY, ReaderUnits
 from vm1_stage import StageProof, principal
 from vm1_supervisor import PrivateEndpoint
@@ -31,6 +31,7 @@ class Observer(Protocol):
     def rollback_compatible(self, source: str) -> bool: ...
     def serving(self, source: str, api: str, channel: str) -> bool: ...
     def owns_reader(self, source: str, api: str, channel: str) -> bool: ...
+    def send_health(self, connection: socket.socket, challenge: str) -> None: ...
 
 
 WORKER = Path("/usr/local/libexec/mcp-vm1-sealed-preparer")
@@ -214,7 +215,30 @@ class LinuxHost:
     def healthy(self, source):
         c = self._current()
         require(c.previous == source == c.pointer() and self.observe(API) == "active")
+        if not c.recovering:
+            self.check_probe()
         return self.observer.healthy(source) is True
+
+    def check_probe(self):
+        require(callable(getattr(self.observer, "send_health", None)))
+        self._check_node()
+
+    def _check_node(self):
+        protected_directory(NODE.parent)
+        pinned(NODE, NODE_PIN, 0o755)
+
+    def prove_api(self, pid, invocation, current):
+        from vm1_reader_probe import verify
+        c = self._current()
+        require(self._handover is not None and c.pointer() == c.target)
+        stamp = fingerprint(NODE.lstat())
+        self.check_probe()
+
+        def stable():
+            return current() is True and fingerprint(NODE.lstat()) == stamp
+
+        return verify(pid, invocation, c.target, c.binding["manifestSha256"],
+                      stable, self.observer.send_health)
 
     def prepared(self, target):
         c = self._current()

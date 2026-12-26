@@ -108,6 +108,26 @@ class Prepared(unittest.TestCase):
         self.assertFalse((m.state / "maintenance.lock").exists())
 
 class HandoverTests(Prepared):
+    def test_missing_sender_blocks_before_activation_without_disabling_reversal(self):
+        self.grant("activate")
+        self.m.send_health = None
+        self.denied()
+        self.assertTrue(self.m.pid1.units_fenced())
+        self.grant("revert")
+        self.verified("revert", OLD)
+
+    def test_positive_observer_without_a_local_api_proof_cannot_release_channel(self):
+        self.grant("activate")
+        self.m.api_proof = False
+        self.assertEqual(self.act(), "outcome_unknown")
+        self.assertEqual(self.m.pid1.effects, [RELOAD, A])
+        self.assertTrue(self.m.pid1.loaded[CHANNEL])
+        self.assertEqual(self.m.receipt()["activate"]["phase"], "start_api")
+        self.assertEqual(self.act(), "outcome_unknown")
+        self.assertEqual(self.m.pid1.effects, [RELOAD, A])
+        self.grant("revert")
+        self.verified("revert", OLD)
+
     def test_separate_authority_and_historical_readback(self):
         self.denied()
         self.denied("revert")

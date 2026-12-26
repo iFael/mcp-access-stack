@@ -58,6 +58,7 @@ class Machine(Host):
         self.scratch = root / "scratch"
         self.scratch.mkdir(mode=0o700)
         self.trusted = True
+        self.api_proof = True
 
     def move(self):
         effect = self.pid1.effects[-1]
@@ -71,6 +72,9 @@ class Machine(Host):
 
     def isolated(self, owner, roles):
         return (self.trusted and owner == self.owner and roles == self.roles and super().isolated())
+
+    def send_health(self, connection, challenge):
+        raise AssertionError("the simulated reader must not use a real connection")
 
 
 class Bound(LinuxHost):
@@ -101,6 +105,14 @@ class Bound(LinuxHost):
 
     def _system(self, *args):
         return self.m.system(*args)
+
+    def prove_api(self, pid, invocation, current):
+        current()
+        return self.m.healthy(NEW) and self.m.api_proof and (pid, invocation) == ("155", "b"*32)
+
+    def _check_node(self):
+        # This fixture has only an inert executable witness.
+        pass
 
 
 class BindingTests(unittest.TestCase):
@@ -141,6 +153,15 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(self.m.events, [])
         self.assertEqual(self.m.pid1.effects, [])
         self.assertFalse(self.m.path.exists())
+
+    def test_missing_sender_blocks_before_maintenance(self):
+        with patch.object(self.m, "send_health", None):
+            result = self.parent.prepare()
+        self.assertEqual((result["status"], result["phase"]), ("blocked", "reserved"))
+        self.assertEqual(self.m.receipt(), result)
+        self.assertEqual(self.parent.prepare(), result)
+        self.assertEqual(self.m.events, [])
+        self.assertEqual(self.m.pid1.effects, [])
 
     def test_no_unlocked_entry_or_manufactured_lock(self):
         self.assertEqual(prepare(self.parent)["status"], "blocked")

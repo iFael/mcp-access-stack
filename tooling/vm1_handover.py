@@ -138,6 +138,13 @@ class Handover:
         rows = self.units._pair(transition=transition)
         require(rows[0][0] == "active" and rows[1][0] == ("active" if connected else "inactive"))
         api, channel = rows[0][4], rows[1][4] if connected else ""
+        if healthy and source == self.c.target:
+            def current():
+                self.guard()
+                require(self.c.pointer() == source and self.units._pair(transition=transition) == rows)
+                return True
+
+            require(self.host.prove_api(rows[0][3], api, current) is True)
         observer = self.host.observer
         check = observer.serving if healthy else observer.owns_reader
         require(self.c.pointer() == source and check(source, api, channel) is True)
@@ -157,6 +164,8 @@ class Handover:
     def preflight(self):
         c = self.c
         self.guard()
+        if self.action == "activate":
+            self.host.check_probe()
         require(c.pointer() == c.target and self.host.rollback_compatible(c.previous) is True)
         c.verify_release(c.target)
         c.verify_release(c.previous)
