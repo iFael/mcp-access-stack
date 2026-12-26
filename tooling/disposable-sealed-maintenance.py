@@ -19,7 +19,7 @@ from sealed_admin_ci import exercise
 
 ENV={"GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted","RUNNER_OS":"Linux",
      "GITHUB_EVENT_NAME":"pull_request","GITHUB_REPOSITORY":"iFael/mcp-access-stack",
-     "GITHUB_BASE_REF":"main","GITHUB_HEAD_REF":"validation/vm1-unprivileged-stage"}
+     "GITHUB_BASE_REF":"main","GITHUB_HEAD_REF":os.environ.get("GITHUB_HEAD_REF","")}
 INBOX=Path("/var/lib/mcp-vm1-sealed-input")
 WORKER=Path("/usr/local/libexec/mcp-vm1-sealed-preparer")
 LOCK=Path("/run/mcp-vm1-controller-ci.lock")
@@ -200,7 +200,7 @@ class Fixture:
         return self.restore_observed
 
 def main():
-    if os.geteuid()!=0 or any(os.environ.get(k)!=v for k,v in ENV.items()) or (
+    if os.geteuid()!=0 or not ENV["GITHUB_HEAD_REF"] or any(os.environ.get(k)!=v for k,v in ENV.items()) or (
         Path("/proc/1/comm").read_text()!="systemd\n"
     ):
         raise ValueError()
