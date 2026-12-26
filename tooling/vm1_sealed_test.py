@@ -324,6 +324,28 @@ class Integrated(unittest.TestCase):
             self.assertEqual(os.readlink(h.current), "releases/" + OLD)
             other.rollback()
 
+    def test_all_plans_block_before_verification_but_terminal_history_survives(self):
+        for kind in ("edge-code-only", "uc-worker-reservation", "other"):
+            for status in ("planned", "failed", "succeeded"):
+                with self.subTest(kind=kind, status=status):
+                    h = self.new_host()
+                    key = digest(b"plan")
+                    with closing(sqlite3.connect(h.ledger)) as db:
+                        db.execute("INSERT INTO workflow_blueprints VALUES(?,1,?,'{}','before')", (kind, key))
+                        db.execute("INSERT INTO release_runs VALUES('r',?,1,?,'test',?,?,'one',?,'a','b',1)",
+                                   (kind, key, OLD, status, key))
+                        db.commit()
+                    before = digest(h.ledger.read_bytes())
+                    if status == "planned":
+                        self.denied(h)
+                        h.close()
+                        with self.assertRaises(ValueError):
+                            check_v5(h.ledger)
+                    else:
+                        check_v5(h.ledger)
+                        self.assertEqual(prepare(h)["status"], "succeeded")
+                    self.assertEqual(digest(h.ledger.read_bytes()), before)
+
     def test_schema_checksums_integrity_fk_and_pending(self):
         for sql in ("DROP TRIGGER release_run_scopes_no_update", "UPDATE schema_migrations SET checksum='bad'",
                     "INSERT INTO schema_migrations VALUES(6,'invalid','invalid')",

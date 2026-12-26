@@ -273,9 +273,12 @@ that the listener belongs to the expected service before sending a request.
 
 Match the challenge, source commit, manifest SHA-256 and systemd invocation
 against independent live evidence. Expect schema 5, planning, control and
-trusted execution off, and no planned Worker reservation. The reader pins
-the resolved module path and manifest at startup. It rechecks them and the
-open ledger on each probe. A pointer change cannot relabel a running reader.
+trusted execution off, and no pending release plan. Both maintenance and
+the health probe reject every planned run, including an Edge plan or a
+Worker reservation. Reconcile it through its own workflow before maintenance.
+The reader pins the resolved module path and manifest at startup. It rechecks
+them and the open ledger on each probe. A pointer change cannot relabel a
+running reader.
 Missing evidence, a changed identity or any unsuccessful response blocks
 this proof. Ordinary run reads remain separate.
 
