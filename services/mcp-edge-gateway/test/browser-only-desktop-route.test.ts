@@ -1,4 +1,4 @@
-import { describe, expect, it, jest } from "@jest/globals";
+import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import { handleBrowserOnlyDesktopSetup, readBrowserOnlyDesktopSocketScope, serveBrowserOnlyDesktopSocket,
   type BrowserOnlyDesktopRoutePorts } from "../src/control-plane/browser-only-desktop-route.js";
 import type { DesktopControlSnapshot } from "../src/control-plane/browser-only-desktop-control.js";
@@ -26,10 +26,16 @@ class Socket {
   addEventListener(event: string, listener: (event: MessageEvent) => void | Promise<void>) {
     this.listeners.set(event, listener);
   }
+  end() { void this.listeners.get("close")?.({} as MessageEvent); }
   async input(value: unknown) { await this.listeners.get("message")?.({ data: JSON.stringify(value) } as MessageEvent); }
 }
+// Accepted sockets arm an expiry timer; close them so no test leaves it running.
+const sockets: Socket[] = [];
+afterEach(() => { for (const socket of sockets.splice(0)) socket.end(); });
+
 function fixture(authorized = true, enabled = true, nativeProvider = false) {
   const socket = new Socket();
+  sockets.push(socket);
   const forward = jest.fn<BrowserOnlyDesktopRoutePorts["forward"]>(async () => "applied");
   const beginControl = jest.fn(async () => ({ id, statement: "fixture proof", expiresAtMs: Date.now() + 60_000 }));
   const confirmControl = jest.fn(async () => authorized);
