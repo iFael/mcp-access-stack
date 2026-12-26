@@ -222,7 +222,7 @@ class Coordinator:
         self.offline()
         require(self.pointer() == self.previous and self.authorized())
 
-    def replace(self, source, target):
+    def replace(self, source, target, *, commit_guard=None):
         pending = self.root / (".qualified-current-" + uuid4().hex)
         os.symlink("releases/" + target, pending)
         try:
@@ -231,6 +231,8 @@ class Coordinator:
             require(self.record.get("pointerIntent") == self.intent and self.pointer() == source)
             if target == self.target:
                 require(self.authorized())
+            if commit_guard is not None:
+                require(commit_guard() is True)
             os.replace(pending, self.current)
             sync_directory(self.root)
             require(self.pointer() == target)

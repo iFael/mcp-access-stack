@@ -173,6 +173,23 @@ class ReaderProof(unittest.TestCase):
         self.u.unfence_units()
         self.assertFalse(self.u.units_fenced())
 
+    def test_handover_fixture_and_ordered_release(self):
+        self.u.fence_units()
+        self.blocked(lambda: self.u.release_one(CHANNEL))
+        self.u.release_one(API)
+        self.assertTrue(self.u.loaded[CHANNEL])
+        self.blocked(self.u.start_released_channel)
+        self.u.start_released_api()
+        self.assertTrue(self.u.path(CHANNEL).exists())
+        self.assertEqual(self.u.observe(CHANNEL), "inactive")
+        self.u.release_one(CHANNEL)
+        self.u.start_released_channel()
+        self.assertTrue(all(self.u.active.values()))
+        script = (REPO / "deploy/linux/Test-McpVm1ReaderFence.sh").read_text()
+        self.assertIn("reader.release_one(API)", script)
+        self.assertIn("reader.release_one(CHANNEL)", script)
+        self.assertIn("VM1_HANDOVER", script)
+
     def test_no_replay_of_uncertain_reload_after_readback(self):
         def lost():
             for name in (API, CHANNEL):
