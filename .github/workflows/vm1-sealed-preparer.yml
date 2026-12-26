@@ -13,6 +13,9 @@ on:
       - deploy/linux/mcp-v3-update-control-oracle-channel.service
       - tooling/vm1_reader_units.py
       - tooling/vm1_reader_units_test.py
+      - deploy/linux/Test-McpVm1PrivateStage.sh
+      - tooling/vm1_stage.py
+      - tooling/vm1_stage_test.py
       - deploy/linux/mcp-v3-oracle-sealed-preparer.service
       - tooling/preparer-worker.mjs
       - tooling/preparer-contract.mjs
@@ -44,6 +47,21 @@ jobs:
         env:
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash deploy/linux/Test-McpVm1ReaderFence.sh
+
+  private-stage-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Checkout exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Prove unprivileged staging with a separate UID and no inherited groups
+        shell: bash
+        env:
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash deploy/linux/Test-McpVm1PrivateStage.sh
 
   systemd-proof:
     runs-on: ubuntu-24.04
