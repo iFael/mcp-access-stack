@@ -180,6 +180,7 @@ class Host:
         self.grant_path = self.administration / "active.json"
         self.subject = dict(**pointer_intent(self.plan, self.pin), decisionId=decision_id, ownerId=self.owner,
                             repositoryId=REPOSITORY, ledgerPath=str(self.ledger),
+                            continuitySha256=digest(b"synthetic membership for this fixture"),
                             manifestSha256=digest(self.candidate["manifest.json"]),
                             previousManifestSha256=digest(self.previous["manifest.json"]),
                             pinsSha256=digest(compact(sorted((p.name, v) for p, v in self.pins.items()))))

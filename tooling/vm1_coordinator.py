@@ -54,6 +54,11 @@ class SupervisorHost(Protocol):
     def start_previous_channel(self) -> None: ...
 
 
+def required_controls():
+    return dict(schema=5, planning="off", control="off", dispatch="off", trustedExecution="off",
+                workerReservation="absent", legacy="denied", pendingJobs="none", otherWriters="denied")
+
+
 def boundary(host: SupervisorHost):
     # Facts come from a trusted live observer, never from an admission report.
     require(host.isolated() is True)
@@ -65,11 +70,7 @@ def boundary(host: SupervisorHost):
             and roles["controller_uid"] == host.endpoint.uid and type(roles["producer_gids"]) is list
             and len(roles["producer_gids"]) > 0 and all(principal(gid) for gid in roles["producer_gids"])
             and roles["controller_gid"] not in roles["producer_gids"])
-    require(host.effective_controls() == {
-        "schema": 5, "planning": "off", "control": "off", "dispatch": "off",
-        "trustedExecution": "off", "workerReservation": "absent", "legacy": "denied",
-        "pendingJobs": "none", "otherWriters": "denied",
-    })
+    require(host.effective_controls() == required_controls())
     require(stat.S_IMODE(owned_directory(host.state).st_mode) == 0o700)
     for directory in (host.runtime, host.runtime / "releases", host.slot, host.artifacts):
         owned_directory(directory)

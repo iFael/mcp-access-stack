@@ -103,7 +103,7 @@ class Authority:
         require(plan["operationId"] == operation)
         subject = dict(ownerId=self.owner, repositoryId=REPOSITORY, decisionId=decision_id,
                        ledgerPath=str(self.ledger), **pointer_intent(plan, plan_hash))
-        for key in ("manifestSha256", "previousManifestSha256", "pinsSha256"):
+        for key in ("manifestSha256", "previousManifestSha256", "pinsSha256", "continuitySha256"):
             require(matches(DIGEST, decision[key]))
             subject[key] = decision[key]
         start, end = decision["issuedAt"], decision["expiresAt"]

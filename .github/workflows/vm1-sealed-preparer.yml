@@ -15,6 +15,12 @@ on:
       - tooling/vm1_reader_units_test.py
       - tooling/vm1_host.py
       - tooling/vm1_host_test.py
+      - tooling/vm1_parent.py
+      - tooling/vm1_parent_test.py
+      - tooling/vm1_membership.py
+      - tooling/vm1_membership_test.py
+      - tooling/vm1_fixture.py
+      - tooling/vm1_sealed_test.py
       - tooling/vm1_process.py
       - tooling/vm1_process_test.py
       - tooling/vm1_readback.py

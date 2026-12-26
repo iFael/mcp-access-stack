@@ -242,6 +242,10 @@ PHASES = {
 def validate_receipt_authority(binding, intent, expires):
     """Validate the recorded scope without renewing a decision during recovery."""
     pins = {"decisionSha256", "approvalSha256", "manifestSha256", "previousManifestSha256", "pinsSha256"}
+    # Preserve earlier evidence for historical reads only. New decisions
+    # and all live Linux effects require the continuity pin.
+    if type(binding) is dict and "continuitySha256" in binding:
+        pins.add("continuitySha256")
     fields = set(intent) | pins | {
         "decisionId", "approvalId", "authorityExpiresAt", "purpose", "ownerId", "repositoryId", "ledgerPath",
     }

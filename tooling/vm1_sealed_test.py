@@ -627,6 +627,16 @@ class Integrated(unittest.TestCase):
         self.assertEqual(h.events, ["start", "stop", "stage"])
         self.assertEqual(os.readlink(h.current), "releases/" + OLD)
 
+    def test_preparation_needs_the_same_continuity_in_decision_and_countersignature(self):
+        h = self.h
+        h.grant["continuitySha256"] = "b"*64
+        h.grant_path.write_bytes(compact(h.grant))
+        self.assertEqual(prepare(h)["status"], "blocked")
+        h.subject.pop("continuitySha256")
+        h.issue()
+        self.assertEqual(prepare(h)["status"], "blocked")
+        self.assertFalse(h.events)
+
     def test_recovery_requires_the_recorded_administrative_decision(self):
         h = self.h
         complete = prepare(h)
@@ -640,6 +650,21 @@ class Integrated(unittest.TestCase):
                 sealed.save_receipt(h.path, dict(complete, authority=authority))
                 self.assertEqual(self.recover()["status"], "outcome_unknown")
         self.assertEqual(h.events, before)
+
+    def test_historical_receipt_remains_readable_but_does_not_match_a_new_preparation(self):
+        h = self.h
+        old = prepare(h)
+        self.assertEqual(old["status"], "succeeded")
+        events = list(h.events)
+        old["authority"].pop("continuitySha256")
+        sealed.save_receipt(h.path, old)
+        self.assertEqual(self.recover(), old)
+        self.assertEqual(prepare(h)["status"], "operation_conflict")
+        self.assertEqual(h.events, events)
+        old["authority"]["continuitySha256"] = "missing"
+        sealed.save_receipt(h.path, old)
+        self.assertEqual(self.recover()["status"], "outcome_unknown")
+        self.assertEqual(h.events, events)
 
     def test_clean_slot_does_not_substitute_for_a_valid_reservation(self):
         h = self.h
