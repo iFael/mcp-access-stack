@@ -126,10 +126,17 @@ def owned_directory(path):
     return info
 
 
-def verify_tree(root, source, manifest_pin):
+def plain_access(path):
+    # A named ACL entry can deny a DynamicUser access even at 0755/0644.
+    require("system.posix_acl_access" not in os.listxattr(path, follow_symlinks=False))
+
+
+def verify_tree(root, source, manifest_pin, *, before=None):
     # DynamicUser must be able to read both the target and the rollback tree.
     # Check modes in the mandatory manifest walk, never in a best-effort glob.
-    require(stat.S_IMODE(owned_directory(root).st_mode) == 0o755)
+    info = owned_directory(root)
+    require(stat.S_IMODE(info.st_mode) == 0o755 and (before is None or info.st_ctime_ns < before))
+    plain_access(root)
     files = manifest_files(read_file(root / "manifest.json", MIB, published=True), source, manifest_pin)
     expected_dirs = {p for k in files for p in Path(k).parents}
     remaining = set(files) | {"manifest.json"}
@@ -137,6 +144,9 @@ def verify_tree(root, source, manifest_pin):
     while todo:
         directory = todo.pop()
         for path in directory.iterdir():
+            plain_access(path)
+            if before is not None:
+                require(path.lstat().st_ctime_ns < before)
             rel = path.relative_to(root)
             if rel in expected_dirs:
                 require(stat.S_IMODE(owned_directory(path).st_mode) == 0o755)

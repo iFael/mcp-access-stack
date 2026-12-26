@@ -58,6 +58,7 @@ class Machine(Host):
         self.scratch = root / "scratch"
         self.scratch.mkdir(mode=0o700)
         self.trusted = True
+        self.program_trusted = True
         self.api_proof = True
 
     def move(self):
@@ -114,6 +115,10 @@ class Bound(LinuxHost):
         # This fixture has only an inert executable witness.
         pass
 
+    def _attest(self, source, rows, check):
+        # PID 1 and Node are simulated in this suite.
+        return self.m.program_trusted and check()
+
 
 class BindingTests(unittest.TestCase):
     def setUp(self):
@@ -153,6 +158,13 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(self.m.events, [])
         self.assertEqual(self.m.pid1.effects, [])
         self.assertFalse(self.m.path.exists())
+
+    def test_wrong_program_blocks_before_health_or_verification(self):
+        self.m.program_trusted = False
+        with patch.object(self.m, "healthy", return_value=True) as read:
+            self.assertEqual(self.parent.prepare()["status"], "blocked")
+        read.assert_not_called()
+        self.assertFalse(self.m.events or self.m.pid1.effects)
 
     def test_missing_sender_blocks_before_maintenance(self):
         with patch.object(self.m, "send_health", None):

@@ -108,6 +108,23 @@ class Prepared(unittest.TestCase):
         self.assertFalse((m.state / "maintenance.lock").exists())
 
 class HandoverTests(Prepared):
+    def test_unexpected_program_never_receives_authenticated_request(self):
+        self.grant("activate")
+        self.m.program_trusted = False
+        with patch.object(self.host, "prove_api", return_value=True) as send:
+            self.assertEqual(self.act(), "outcome_unknown")
+        send.assert_not_called()
+        self.assertEqual(self.m.pid1.effects, [RELOAD, A])
+        self.assertFalse(self.m.proofs)
+
+    def test_revert_must_identify_the_program_even_if_unhealthy(self):
+        self.grant("activate")
+        self.verified("activate", NEW)
+        self.grant("revert")
+        self.m.program_trusted = False
+        self.denied("revert")
+        self.assertEqual(self.m.pid1.effects, [RELOAD, A, RELOAD, W])
+
     def test_missing_sender_blocks_before_activation_without_disabling_reversal(self):
         self.grant("activate")
         self.m.send_health = None
