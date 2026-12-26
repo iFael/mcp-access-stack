@@ -207,6 +207,13 @@ class Host:
     def receipt(self):
         return read_pointer_record(self.path)
 
+    def bind_maintenance(self, coordinator):
+        require(coordinator.host is self and coordinator.lease(coordinator.intent))
+
+    @property
+    def lock_root(self):
+        return self.state
+
     def isolated(self):
         return self.root.is_dir() and all(p.resolve().is_relative_to(self.root) for p in (
             self.ledger, self.runtime, self.artifacts, self.state, self.slot))

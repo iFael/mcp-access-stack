@@ -127,6 +127,14 @@ class ReaderUnits:
     def observe(self, name):
         return self._state(name)[0]
 
+    def observe_recovery(self, name):
+        # A crash can separate publication/removal from daemon-reload. This
+        # can prove inactivity for recovery, never the state of the fence.
+        require(self.boot_id() == self.scope[2])
+        state = self._state(name, transition=True)[0]
+        require(self.boot_id() == self.scope[2])
+        return state
+
     def _pair(self, *, transition=False):
         boot = self.boot_id()
         rows = tuple(self._state(name, transition=transition) for name in UNITS)

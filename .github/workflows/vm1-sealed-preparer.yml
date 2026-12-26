@@ -13,6 +13,10 @@ on:
       - deploy/linux/mcp-v3-update-control-oracle-channel.service
       - tooling/vm1_reader_units.py
       - tooling/vm1_reader_units_test.py
+      - tooling/vm1_host.py
+      - tooling/vm1_host_test.py
+      - tooling/vm1_coordinator.py
+      - tooling/vm1_ledger.py
       - deploy/linux/Test-McpVm1PrivateStage.sh
       - tooling/vm1_stage.py
       - tooling/vm1_stage_test.py
