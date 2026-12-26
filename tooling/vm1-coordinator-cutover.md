@@ -53,6 +53,16 @@ An existing root-owned 0750 legacy state directory in the registered group
 can be used for this static operation only. The supervisor still requires
 0700. A matching negative rule file alone does not attest effective policy.
 
+For the original 0750 state directory, treat expired successful legacy
+preparations as history solely for static installation. Require a complete
+list of valid receipts, their original lock, the enrolled group, both live
+readers and a prior success for the independently pinned release
+`1e9cf46ad49287450d03ca697655e141abc89aed`. Verify its pointer, manifest,
+all files and modes. Recheck receipt identities and the link under the lock.
+Running, uncertain, foreign or unexpired preparations and a successful
+sealed preparation block this path. Keep every receipt and snapshot. This
+check does not attest the ledger, consent or activation of a new release.
+
 The disposable Ubuntu job exercises the real filesystem transaction,
 daemon reload, static service, kernel confinement and exit codes 0, 47, 0.
 Its reader identities, reader unit files and policy file are isolated test

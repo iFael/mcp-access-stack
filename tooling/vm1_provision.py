@@ -13,20 +13,25 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 from maintenance_with_sealed_slot import (
-    API, CHANNEL, STATE, UUID, pointer_maintenance_lock, read_pointer_record,
+    API, CHANNEL, LEGACY_FIELDS, RUNTIME, STATE, UUID, pointer_maintenance_lock, read_pointer_record,
     sync_directory, validate_checkpoint,
 )
 from sealed_pid1 import INVOCATION, PROPS, UNIT, idle, parse_readback
 from sealed_slot import MAX, digest_fd, fingerprint, open_checked
 from vm1_authority import digest, protected_directory, require
-from vm1_package import STATIC_PINS, publish_directory
+from vm1_package import STATIC_PINS, publish_directory, verify_tree
 
 BUNDLE = Path("/opt/mcp-access-stack/remote-host-admin/sealed-preparer/verify.pyz")
 NODE = Path("/opt/mcp-access-stack/node-v26.10.0-linux-x64/bin/node")
 NODE_PIN = "ab9c8eecf9f82d6693cdc3accced17034065c8d96213b0aa76a7e803d20ae1da"
+# Independently observed baseline for the first legacy-to-sealed enrollment.
+# No receipt can supply or change this reference.
+LEGACY_RELEASE = ("1e9cf46ad49287450d03ca697655e141abc89aed",
+                  "b39795f997c9b101ea0531b60e73afdef6ca6b0df728f3d66f956bf697e0f3d6")
 POLICY = "01-mcp-v3-oracle-runtime-maintenance.rules"
 SCRIPTS = ("preparer-worker.mjs", "preparer-contract.mjs")
 PAYLOAD = (UNIT, *SCRIPTS)
@@ -168,6 +173,54 @@ class Provision:
                 return
         raise ValueError("unexpected parent")
 
+    def legacy_release(self):
+        self.check = "legacy_release"
+        source, manifest = LEGACY_RELEASE
+        root = self.root / RUNTIME.relative_to("/")
+        self.directory(root, 0o755)
+        self.directory(root / "releases", 0o755)
+        link = root / "current"
+        before = link.lstat()
+        require(stat.S_ISLNK(before.st_mode) and before.st_nlink == 1
+                and before.st_uid == os.geteuid() and before.st_gid == os.getegid()
+                and os.readlink(link) == "releases/" + source)
+        verify_tree(root / "releases" / source, source, manifest)
+        require(fingerprint(before) == fingerprint(link.lstat()))
+        return fingerprint(before)
+
+    def history(self):
+        self.check = "receipts"
+        legacy = set()
+        observed = []
+        state = self.state.lstat()
+        with os.scandir(self.state) as entries:
+            for item in entries:
+                if not item.name.endswith(".json"):
+                    continue
+                path = self.state / item.name
+                require(UUID.fullmatch(path.stem) is not None)
+                before = path.lstat()
+                receipt = read_pointer_record(path)
+                validate_checkpoint(receipt, allow_legacy=True)
+                require(receipt["operationId"] == path.stem
+                        and fingerprint(before) == fingerprint(path.lstat()))
+                if receipt["status"] == "succeeded":
+                    # A sealed preparation may await activation. It is never
+                    # classified as a completed legacy handover here.
+                    require(stat.S_IMODE(state.st_mode) == 0o750 and before.st_gid == state.st_gid
+                            and receipt.keys() <= LEGACY_FIELDS and receipt["phase"] == "prepared"
+                            and receipt["expiresAtUnixSeconds"] < int(time.time())
+                            and type(receipt.get("channelWasActive", False)) is bool
+                            and (not receipt.get("channelWasActive") or receipt.get("pauseChannel") is True))
+                    legacy.add(receipt["sourceCommitSha"])
+                else:
+                    require(receipt["status"] in ("failed", "blocked"))
+                observed.append((item.name, fingerprint(before)))
+        if not legacy:
+            return sorted(observed), None
+        require(LEGACY_RELEASE[0] in legacy and exists(self.state / "maintenance.lock"))
+        return sorted(observed), self.legacy_release()
+
     def prerequisites(self):
         self.check = "directories"
         for folder in (self.unit.parent, self.worker.parent, self.slot.parent, self.policy.parent,
@@ -219,18 +272,10 @@ class Provision:
         self.check = "readers"
         if not has_state:
             require(not any(exists(f) for f in (self.worker, self.retired, self.slot, self.unit)))
-            return self.manager.readers()
-        self.check = "receipts"
-        with os.scandir(self.state) as entries:
-            for item in entries:
-                if item.name.endswith(".json"):
-                    path = self.state / item.name
-                    require(UUID.fullmatch(path.stem) is not None)
-                    receipt = read_pointer_record(path)
-                    validate_checkpoint(receipt, allow_legacy=True)
-                    require(receipt["operationId"] == path.stem and receipt["status"] in ("failed", "blocked"))
+            return self.manager.readers(), ([], None)
+        history = self.history()
         self.check = "readers"
-        return self.manager.readers()
+        return self.manager.readers(), history
 
     def worker_files(self, directory, *, partial=False):
         self.directory(directory, 0o755)
@@ -332,7 +377,7 @@ class Provision:
 
     def run(self, action):
         require(action in ACTIONS)
-        readers = self.prerequisites()
+        baseline = self.prerequisites()
         initial = self.observe()
         expected = "installed_inactive" if action == "install" else "absent"
         if action == "inspect" or initial == expected:
@@ -346,7 +391,7 @@ class Provision:
             sync_directory(self.state.parent)
         with pointer_maintenance_lock(self.state) as lock:
             def guard():
-                require(self.prerequisites() == readers and
+                require(self.prerequisites() == baseline and
                         os.path.samestat(lock, (self.state / "maintenance.lock").lstat()))
 
             guard()
