@@ -910,6 +910,18 @@ These observations require the host process and mount namespaces and
 complete procfs visibility. A failed observation is inconclusive. Do not
 change access rights to obtain a passing result.
 
+Check the Worker decision directory before starting a reader. The
+`worker-reservation-held` sibling of `worker-reservation` blocks maintenance
+even if empty, inaccessible or a dangling link. Leave either directory
+untouched on ambiguity. For a running API, compare the configuration
+directory, reservation directory and absence of a binding in the host and
+the reader's own filesystem view. A reader can keep a private mount after
+the source directory has been renamed. A missing host path alone cannot
+exclude this situation. Repeat the comparison while the same pidfd is
+held, before and after the descriptor scan and reader observation.
+These metadata checks do not grant access, close a reservation or replace
+the independent writer policy.
+
 Both readers register the same immutable `mcp-v3-public-release` v1
 definition during startup. An absent definition would trigger an insert
 after the snapshot. The supervisor checks the registered checksum and the

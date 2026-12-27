@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {createServer} from "node:http";
-import {mkdtemp,readFile,readdir,rm} from "node:fs/promises";
+import {mkdtemp,readFile,readdir,rm,symlink} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {fileURLToPath,pathToFileURL} from "node:url";
@@ -68,7 +68,7 @@ async function laboratory(t){
     }
     children.delete(child);
   }
-  async function launch(records,trial){
+  async function launch(records,trial,configuredLedger=file){
     const port=await unusedLoopbackPort();
     const fixture=new URL("./edge-plan-runtime-fixture.mjs",import.meta.url).href;
     const {before,build,change,scope,run,artifact}=trial??{};
@@ -76,7 +76,7 @@ async function laboratory(t){
       env:{UC_FIXTURE_PROCESS:"test-only",UC_TEST_WORKER:"1",UC_TEST_INHERIT:trial?"1":"0",
         UC_FIXTURE_RECORDS:JSON.stringify(records),
         UC_FIXTURE_ORIGIN:JSON.stringify({before,build,change,scope,run,artifact}),
-        ORCHESTRATOR_LEDGER_PATH:file,ORCHESTRATOR_RELEASE_ROOT:path.join(root,"artifacts"),
+        ORCHESTRATOR_LEDGER_PATH:configuredLedger,ORCHESTRATOR_RELEASE_ROOT:path.join(root,"artifacts"),
         ORCHESTRATOR_EXISTING_SCHEMA:"5",ORCHESTRATOR_READ_API_PORT:String(port),
         UPDATE_CONTROL_ORCHESTRATOR_TOKEN:token}});
     children.add(child);
@@ -437,6 +437,29 @@ async function checkInheritedHistory({db, file, trial, launch, stop, randomUUID,
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
   assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check,"ok");
 }
+
+test("the private reservation requires the canonical v5 path behind a state directory alias",
+  {skip: process.platform !== "linux"}, async t => {
+    const {decision, files, stop, launch, count, db, file, root} = await laboratory(t);
+    const alias = path.join(root, "state");
+    await symlink(root, alias, "dir");
+    const installed = path.join(alias, path.basename(file));
+    const input = decision(458);
+    const wrong = await launch(files({...input, ledgerPath:installed}), undefined, installed);
+    assert.equal((await wrong.read(input.operationId)).status,404);
+    await stop(wrong.child);
+    assert.equal(count(),0);
+    const held = await launch(files(input), undefined, installed);
+    assert.equal((await held.read(input.operationId)).status,200);
+    await stop(held.child);
+    assert.equal(count(),1);
+    const other = await launch(files({...input, ledgerPath:installed}), undefined, installed);
+    assert.equal((await other.read(input.operationId)).status,404);
+    await stop(other.child);
+    assert.equal(count(),1);
+    assert.equal(db.prepare("SELECT count(*) n FROM audit_log").get().n,1);
+    assert.equal(db.prepare("SELECT count(*) n FROM run_steps").get().n,0);
+  });
 
 test(process.platform==="linux"
   ? "protected Worker reservation survives lost ACK and excludes concurrent writers on v5"

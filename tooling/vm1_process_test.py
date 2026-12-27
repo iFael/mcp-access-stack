@@ -15,6 +15,7 @@ from vm1_authority import digest
 from vm1_fixture import OLD, package
 from vm1_package import prepare_files, verify_tree
 import vm1_process as process
+import vm1_exclusion as exclusion
 
 
 class ClockTests(unittest.TestCase):
@@ -36,6 +37,8 @@ class ReaderTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = root = Path(temp.name)
+        self.reservation = root / "worker-reservation"
+        self.enterContext(patch.object(exclusion, "RESERVATION", self.reservation))
         self.runtime = root / "runtime"
         (self.runtime / "releases").mkdir(parents=True)
         self.tree = self.runtime / "releases" / OLD
@@ -85,6 +88,19 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             self.check()
         self.assertFalse(self.calls)
+
+    def test_reader_identity_includes_pending_and_replaced_reservations(self):
+        self.reservation.mkdir()
+        binding = self.reservation / exclusion.BINDING
+        binding.symlink_to("absent")
+        self.refused()
+        binding.unlink()
+        def move():
+            self.reservation.rename(self.base / "moved")
+            self.reservation.mkdir()
+        with self.assertRaises(ValueError):
+            self.check(move)
+        self.assertEqual(self.calls, ["observed"])
 
     def test_process_and_reader_tree_are_bound_to_one_observation(self):
         self.assertTrue(self.check())

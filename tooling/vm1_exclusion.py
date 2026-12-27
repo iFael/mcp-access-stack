@@ -21,13 +21,37 @@ RESERVATION = Path("/etc/mcp-access-stack/update-control/worker-reservation")
 BINDING = "68a4c956-49c6-42f7-97e2-3cdfa40956ed.json"
 
 
+def _empty_view(directory):
+    # A detached per-invocation directory can still contain the reader's
+    # live binding after the next startup directory becomes empty.
+    require(not exists(directory.with_name("worker-reservation-held")))
+    parent = directory.parent.lstat()
+    require(stat.S_ISDIR(parent.st_mode))
+    child = None
+    if exists(directory):
+        info = directory.lstat()
+        require(stat.S_ISDIR(info.st_mode) and not exists(directory / BINDING))
+        child = fingerprint(info)
+    return fingerprint(parent), child
+
+
 def no_worker_decision():
     # The installed API may consume a decision on its *next* startup, before
     # health can be observed. Even an unreadable or dangling binding blocks.
     protected_directory(RESERVATION.parent)
-    if exists(RESERVATION):
+    view = _empty_view(RESERVATION)
+    if view[1] is not None:
         protected_directory(RESERVATION)
-        require(not exists(RESERVATION / BINDING))
+    require(_empty_view(RESERVATION) == view)
+
+
+def reader_worker_view(proc):
+    # The real reader may see a private mount. Check metadata in both
+    # namespaces under the pinned process lifetime, never decision contents.
+    expected = _empty_view(RESERVATION)
+    seen = _empty_view(proc / "root" / RESERVATION.relative_to("/"))
+    require(expected == seen == _empty_view(RESERVATION))
+    return expected
 
 
 def verify_proc():
@@ -160,8 +184,10 @@ def active_reader(rows, *, stopping=None):
         lifetime.register(handle, select.POLLIN)
         process = PROC / pid
         require(not lifetime.poll(0) and owner(process) == rows)
+        view = reader_worker_view(process)
         exclusive(rows, reader=pid)
-        require(identity() == (pid, invocation) and owner(process) == rows and not lifetime.poll(0))
+        require(identity() == (pid, invocation) and owner(process) == rows
+                and reader_worker_view(process) == view and not lifetime.poll(0))
         return pid, invocation
     finally:
         os.close(handle)

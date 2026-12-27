@@ -14,6 +14,7 @@ from maintenance_with_sealed_slot import API, CHANNEL, DIGEST, RUNTIME, SHA, mat
 from sealed_pid1 import INVOCATION
 from sealed_slot import fingerprint
 from vm1_authority import require
+from vm1_exclusion import reader_worker_view
 from vm1_package import plain_access, verify_tree
 from vm1_provision import NODE, checked_current
 from vm1_stage import principal
@@ -108,9 +109,10 @@ def observe(rows, roles, source, manifest, check, *, origin=False, stopping=None
             node = NODE.lstat()
             require(max(link.st_ctime_ns, node.st_ctime_ns) < before)
             users = tuple(launched(proc, unit, tree, roles) for proc, unit in active)
+            view = reader_worker_view(PROC / rows[0][3])
             verify_tree(tree, source, manifest, before=before)
             require(not lifetime.poll(0))
-            return fingerprint(link), fingerprint(node), users
+            return fingerprint(link), fingerprint(node), users, view
 
         prior = identity()
         require(check() is True and identity() == prior)
