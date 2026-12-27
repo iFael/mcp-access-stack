@@ -87,6 +87,44 @@ every publisher at the mutation through readback and independent rollback
 proof. The historical observations and this report satisfy none of these
 requirements. Keep all production paths closed for this comparison.
 
+#### A separate pre-write receipt in the laboratory
+
+The lab uses a separate binding (`uc-worker-inherited-review-v1`) and purpose
+(`uc-worker-private-inherited-module`). The installed reader rejects both.
+The dispatch name `stage-inherited-module` exists only in test projections.
+It is unavailable in Actions. There is no new grant, file on the host,
+Cloudflare request, session, migration or traffic change.
+
+`assessInheritedReservation` compares a hypothetical first-attempt owner
+dispatch and an earlier successful main build against the reviewed source,
+the exact module-only request and a v5 receipt. The build must finish
+before the dispatch second. The private decision must follow that entire
+second. Express both GitHub times as whole seconds in epoch milliseconds.
+Bind distinct operation,
+decision and publisher lease IDs, the owner, repository, absolute ledger
+path, account, Worker ID, version and deployment. The decision pins the
+source SHA, CI, build run, artifact ID and archive digest, module, config,
+CSS and complete request body. It names the unknown provider manifest and
+alias inventory explicitly. A local asset tree cannot stand in for either.
+
+The inventory digest covers compact JSON pairs `[number, id]` in descending
+version order. The namespace digest covers the two `[class, id]` pairs in
+ascending class order. Both use SHA-256 over UTF-8. The receipt must match
+the compact decision digest and blueprint, remain planned at sequence one
+with no steps or gates, and fall inside the original half-open approval
+window of at most 30 minutes. Even a match leaves the publisher unverified.
+A lease ID cannot block other writers. The caller would need to authenticate
+the sources and enforce exclusivity at the provider independently.
+
+The Linux test substitutes a parser only in isolated child processes. It
+uses a simulated protected directory, the compiled transaction and a
+throwaway SQLite database. Concurrent inserts, a lost reply, restart,
+revocation and conflict with the normal reader must preserve a single
+private reservation. Stop if the pre-write receipt cannot be confirmed.
+The receipt alone cannot consume a provider write. The existing closure
+for **no effect** is invalid after an upload or an uncertain outcome.
+Resolving effects and proving rollback remain separate requirements.
+
 ### Completed Worker checks
 
 The default `no-action` starts no jobs. The remaining manual choices, `deploy` and `oracle-workflow-read-enrollment`, both write to production. Neither is a diagnostic or a private staging operation.

@@ -70,6 +70,10 @@ class TestSocket extends EventEmitter {
 globalThis.__ucFixture={syntheticFs,TestSocket};
 registerHooks({
   resolve(specifier,context,next) {
+    if(process.env.UC_TEST_WORKER==="1" && process.env.UC_TEST_INHERIT==="1"
+       && specifier==="../worker-reservation.js"
+       && context.parentURL?.endsWith("/oracle-release-orchestrator/dist/engine/release-orchestrator.js"))
+      return {url:new URL("./edge-plan-inherited-fixture.mjs",import.meta.url).href,shortCircuit:true};
     if(specifier==="ws")return {url:"fixture:socket",shortCircuit:true};
     if(specifier==="node:fs"&&context.parentURL?.endsWith("/oracle-protected-approval-reader.js"))
       return {url:"fixture:approvals",shortCircuit:true};

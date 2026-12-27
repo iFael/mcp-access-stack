@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import {createServer} from "node:http";
-import {mkdtemp,rm} from "node:fs/promises";
+import {mkdtemp,readFile,readdir,rm} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {fileURLToPath,pathToFileURL} from "node:url";
 import test from "node:test";
+import {reservation} from "./edge-plan-inheritance.mjs";
+import {assessInheritedReservation} from "../update-control-code-only.mjs";
 
 const repositoryRoot=fileURLToPath(new URL("../../",import.meta.url));
 const orchestratorDist=path.join(repositoryRoot,"services/oracle-release-orchestrator/dist");
@@ -18,9 +20,7 @@ async function unusedLoopbackPort(){
   return port;
 }
 
-test(process.platform==="linux"
-  ? "protected Worker reservation survives lost ACK and excludes concurrent writers on v5"
-  : "non-Linux readers reject even a valid protected Worker reservation", async t => {
+async function laboratory(t){
   const {DatabaseSync}=await import("node:sqlite");
   const {createHash,randomUUID}=await import("node:crypto");
   const {fork}=await import("node:child_process");
@@ -65,11 +65,11 @@ test(process.platform==="linux"
     }
     children.delete(child);
   }
-  async function launch(records){
+  async function launch(records,inherited=false){
     const port=await unusedLoopbackPort();
     const fixture=new URL("./edge-plan-runtime-fixture.mjs",import.meta.url).href;
     const child=fork(serverEntry,[],{cwd:root,execArgv:["--import",fixture],silent:true,
-      env:{UC_FIXTURE_PROCESS:"test-only",UC_TEST_WORKER:"1",UC_FIXTURE_RECORDS:JSON.stringify(records),
+      env:{UC_FIXTURE_PROCESS:"test-only",UC_TEST_WORKER:"1",UC_TEST_INHERIT:inherited?"1":"0",UC_FIXTURE_RECORDS:JSON.stringify(records),
         ORCHESTRATOR_LEDGER_PATH:file,ORCHESTRATOR_RELEASE_ROOT:path.join(root,"artifacts"),
         ORCHESTRATOR_EXISTING_SCHEMA:"5",ORCHESTRATOR_READ_API_PORT:String(port),
         UPDATE_CONTROL_ORCHESTRATOR_TOKEN:token}});
@@ -90,6 +90,105 @@ test(process.platform==="linux"
     assert.fail("entrypoint startup timeout "+err);
   }
   const count=()=>db.prepare("SELECT count(*) n FROM run_events").get().n;
+  return {common,decision,files,stop,launch,count,db,file,root,hash,slot,ownerId,randomUUID,once,
+    ReleaseOrchestrator,SqliteReleaseLedger};
+}
+
+test("the inherited review schema is absent from workflows and the installed reservation reader",async()=>{
+  const workflows=path.join(repositoryRoot,".github/workflows");
+  const paths=(await readdir(workflows)).filter(f=>/\.ya?ml$/.test(f)).map(f=>path.join(workflows,f));
+  assert.ok(paths.some(f=>f.endsWith("update-control-deploy.yml")));
+  paths.push(path.join(orchestratorDist,"worker-reservation.js"),serverEntry);
+  for(const file of paths){
+    assert.doesNotMatch(await readFile(file,"utf8"),
+      /uc-worker-inherited-review|uc-worker-private-inherited-module|stage-inherited-module|UC_TEST_INHERIT|matchesInheritedDecision/);
+  }
+});
+
+test("OFF inherited module uses the existing v5 fence and a distinct non-executable receipt",
+  {skip:process.platform!=="linux"},async t=>{
+  const {decision,files,stop,launch,count,db,file,hash,slot,ownerId,randomUUID,once}=await laboratory(t);
+  function prepare(runId=60000000003){
+    const trial=reservation(undefined,Date.now());
+    trial.run.id=trial.decision.runId=runId;
+    Object.assign(trial.scope,{ledgerPath:file,ownerId,decisionId:randomUUID(),
+      operationId:randomUUID(),publisherLeaseId:randomUUID()});
+    Object.assign(trial.decision,trial.scope);
+    Object.assign(trial.binding,{ownerId,decisionId:trial.decision.decisionId,
+      decisionSha256:hash(JSON.stringify(trial.decision))});
+    const records=[[slot,{raw:JSON.stringify(trial.binding)}],
+      [trial.decision.decisionId,{raw:JSON.stringify(trial.decision)}]];
+    return {trial,records};
+  }
+
+  const first=prepare(),second=prepare(60000000004);
+  const {trial,records}=first;
+  // The ordinary installed reader must not recognize either the lab binding
+  // or the new purpose, even under a correctly hashed standard binding.
+  for(const set of [records,files(trial.decision)]){
+    const app=await launch(set);
+    assert.equal(count(),0);
+    assert.equal((await app.read(trial.scope.operationId)).status,404);
+    await stop(app.child);
+  }
+
+  for(const patch of [{uid:1000},{symlink:true},{revokeAt:3},
+    {raw:records[1][1].raw+" "}]){
+    const invalid=structuredClone(records);
+    Object.assign(invalid[1][1],patch);
+    const app=await launch(invalid,true);
+    assert.equal(count(),0);
+    await stop(app.child);
+  }
+  const pair=await Promise.all([launch(records,true),launch(second.records,true)]);
+  assert.equal(count(),1);
+  const id=db.prepare("SELECT run_id FROM release_runs").get().run_id;
+  const winner=id===trial.scope.operationId?first:second;
+  assert.equal(winner.trial.scope.operationId,id);
+  await Promise.all(pair.map(app=>stop(app.child))); // Lost reply after commit. No receipt was cached.
+  const other=winner===first?second:first;
+  for(const [set,alternate] of [[files(decision(60000000005)),false],[other.records,true],
+    [winner.records,false]]){
+    const app=await launch(set,alternate);
+    assert.equal((await app.read(id)).status,404);
+    assert.equal(count(),1);
+    await stop(app.child);
+  }
+  const changed={...winner.trial.decision,archiveSha256:hash("different package")};
+  const changedBinding={...winner.trial.binding,decisionSha256:hash(JSON.stringify(changed))};
+  const replaced=await launch([[slot,{raw:JSON.stringify(changedBinding)}],
+    [changed.decisionId,{raw:JSON.stringify(changed)}]],true);
+  assert.equal((await replaced.read(id)).status,404);
+  await stop(replaced.child);
+  const restored=await launch(winner.records,true);
+  assert.equal((await restored.read(id,"wrong")).status,401);
+  const result=await restored.read(id);
+  assert.equal(result.status,200);
+  winner.trial.receipt=(await result.json()).run;
+  winner.trial.now=Date.now();
+  const report=assessInheritedReservation(winner.trial);
+  assert.equal(report.reservation,"matching");
+  assert.equal(report.authorizes,false);
+  assert.equal(report.attempted,false);
+  assert.equal(report.exclusivePublisher,"unverified");
+  assert.equal(count(),1);
+  assert.equal(db.prepare("SELECT count(*) n FROM audit_log").get().n,1);
+  assert.equal(db.prepare("SELECT count(*) n FROM run_steps").get().n,0);
+  const ack=once(restored.child,"message");
+  restored.child.send({kind:"put",id:slot});
+  await ack;
+  assert.equal((await restored.read(id)).status,404);
+  await stop(restored.child);
+  assert.equal(db.prepare("SELECT status FROM release_runs").get().status,"planned");
+  assert.equal(count(),1);
+  assert.equal(db.prepare("SELECT max(version) v FROM schema_migrations").get().v,5);
+});
+
+test(process.platform==="linux"
+  ? "protected Worker reservation survives lost ACK and excludes concurrent writers on v5"
+  : "non-Linux readers reject even a valid protected Worker reservation", async t => {
+  const {common,decision,files,stop,launch,count,db,file,root,hash,slot,ownerId,randomUUID,once,
+    ReleaseOrchestrator,SqliteReleaseLedger}=await laboratory(t);
   const a=decision(456),b=decision(457);
   // Completed deployments, qualifications, unsuccessful and skipped reads
   // cannot be repurposed under a freshly bound decision, even as the CI ID.
