@@ -1,0 +1,751 @@
+"""Offline tests of the disabled path. No host authority or provider access."""
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from maintenance_with_sealed_slot import PRIVATE_LEDGER, PURPOSE
+from vm1_authority import ADMIN, compact, digest
+from maintenance_with_sealed_slot import pointer_intent, read_pointer_record, save_receipt, validate_checkpoint
+from sealed_slot import ARCHIVE, PLAN, plan_bytes
+from vm1_coordinator import Coordinator
+from vm1_handover import approve_scope, consumed, resolve
+import vm1_first_update as first
+from vm1_membership import BINDING, continuity
+from vm1_membership_test import uid
+import vm1_owner_intent_test as observation
+from vm1_preparer_bundle import SUPERVISOR
+from vm1_provision import LEGACY_RELEASE, ORIGINAL_POINTER
+
+ROOT = Path(__file__).resolve().parents[1]
+TEMPLATE = ROOT / "tooling/vm1-first-owner.yml.in"
+RUN, HEAD = observation.RUN, observation.HEAD
+OBSERVATION = 52058944109
+
+
+def script(env):
+    workflow = TEMPLATE.read_text()
+    code = textwrap.dedent(workflow.split("python3 -I -B -S - <<'PY'\n")[1].split("\n          PY\n")[0])
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "output"
+        result = subprocess.run([sys.executable, "-I", "-B", "-S", "-"], input=code, cwd=folder,
+                                env=dict(env, GITHUB_OUTPUT=str(path)), text=True, timeout=8, capture_output=True)
+        return result.returncode, path.read_text() if path.exists() else "", result.stdout, result.stderr
+
+
+class Inactive(unittest.TestCase):
+    def test_template_is_neither_a_workflow_nor_a_host_module(self):
+        self.assertFalse((ROOT / first.PATH).exists())
+        self.assertNotIn("vm1_first_update", SUPERVISOR)
+        self.assertNotIn("vm1_owner_intent", SUPERVISOR)
+        self.assertEqual(digest(TEMPLATE.read_bytes()), first.TEMPLATE_SHA256)
+        text = TEMPLATE.read_text()
+        self.assertIn("permissions: {}", text.splitlines())
+        self.assertIn("        default: no-action", text.splitlines())
+        self.assertIn("run-name: VM1 first $" + "{{ inputs.phase }} $" + "{{ inputs.intent_sha256 }}",
+                      text.splitlines())
+        for forbidden in ("uses:", "secrets.", "environment:", "pull_request", "workflow_call", "id-token:"):
+            self.assertNotIn(forbidden, text)
+        for item in (ROOT / ".github/workflows").iterdir():
+            if item.suffix in (".yml", ".yaml"):
+                self.assertNotIn("vm1-first-owner", item.read_text())
+
+    def test_disjoint_phases_and_bound_owner(self):
+        token = "5"*64
+        env = dict(observation.runner(token), PHASE="prepare",
+                   GITHUB_WORKFLOW_REF=f"iFael/mcp-access-stack/{first.PATH}@refs/heads/main")
+        for phase in ("prepare", "activate", "revert"):
+            with self.subTest(phase=phase):
+                expected = first.marker(RUN, phase, HEAD, token)
+                self.assertTrue(expected.startswith("vm1-first-"))
+                self.assertEqual(script(dict(env, PHASE=phase)),
+                                 (0, "digest=" + expected.removeprefix("vm1-first-") + "\n", "", ""))
+        for key, bad in (("PHASE", "no-action"), ("PHASE", "observe"), ("PHASE", "activate\n"),
+                         ("GITHUB_ACTOR_ID", "1"), ("GITHUB_TRIGGERING_ACTOR", "other"),
+                         ("GITHUB_REPOSITORY_ID", "0"), ("GITHUB_REPOSITORY_OWNER_ID", "1"),
+                         ("GITHUB_WORKFLOW_SHA", "c"*40), ("GITHUB_REF_PROTECTED", "false"),
+                         ("GITHUB_REF", "refs/tags/main"), ("GITHUB_RUN_ATTEMPT", "2"),
+                         ("GITHUB_WORKFLOW_REF", observation.runner(token)["GITHUB_WORKFLOW_REF"]),
+                         ("GITHUB_RUN_ID", str(OBSERVATION)), ("INTENT_SHA256", "0"*64),
+                         ("EXPECTED_MAIN_SHA", HEAD.upper()), ("GITHUB_EVENT_NAME", "push")):
+            with self.subTest(key=key, value=bad):
+                self.assertEqual(script(dict(env, **{key: bad})), (1, "", "", ""))
+
+
+class Case:
+    def __init__(self):
+        self.obs = o = observation.Proof()
+        o.setUp()
+        self.w = w = o.w
+        o.checks.update(totalCount=2, returnedCount=2, successfulCount=2, checks=[
+            dict(id=j, name=name, status="completed", conclusion="success",
+                 detailsUrl=f"{o.ci['url']}/job/{j}", startedAt="2033-05-18T03:24:10.000Z",
+                 completedAt="2033-05-18T03:29:00.000Z")
+            for j, name in ((31, "check"), (32, "main-linux-runtime"))])
+        row = w.record
+        self.op = row["operationId"]
+        self.pin = continuity(row, o.intent.lease_id)
+        self.auth = replace(w.authority, read=self.read)
+        self.files = {self.auth.decisions / (self.op + ".json"): o.intent.plan}
+        self.history = dict(locked=True, uninterrupted=True, rollbackVerified=True, legacyVerified=True,
+                            operationIds=(), consumed=frozenset(), record=None, recordedAt=None,
+                            originalPointer=ORIGINAL_POINTER, currentSha=LEGACY_RELEASE[0],
+                            rehearsalSha256=row["rehearsalSha256"], bootId=w.boot,
+                            supervisorSha256=o.intent.supervisor_sha256, stageSha256=w.stage)
+        self.events = []
+        self.on_read = lambda event: None
+        self.extra = []
+        self.dispatch(o.intent, RUN)
+
+    def read(self, path):
+        if path == self.auth.administration / "membership.json":
+            return self.w.read(path)
+        if path not in self.files:
+            raise FileNotFoundError
+        return self.files[path]
+
+    def snapshot(self, *, challenge):
+        assert challenge not in self.w.challenges
+        self.w.challenges.add(challenge)
+        return dict(deepcopy(self.history), challenge=challenge)
+
+    def dispatch(self, intent, rid):
+        w, o, r = self.w, self.obs, self.w.record
+        self.intent = intent
+        self.rid = rid
+        self.action = a = r["action"]
+        start, end = r["issuedAt"], r["expiresAt"]
+        if a == "prepare":
+            fields = dict({k: r[k] for k in BINDING}, ledgerPath=str(PRIVATE_LEDGER), purpose=PURPOSE,
+                          continuitySha256=self.pin)
+        else:
+            fields = approve_scope(self.history["record"], a)
+        self.decision = dict(fields, decisionId=intent.decision_id, issuedAt=start, expiresAt=end)
+        self.decision_path = self.auth.decisions / (intent.decision_id + ".json")
+        raw = self.files[self.decision_path] = compact(self.decision)
+        self.value = first.commitment(intent, raw, w.now)
+        self.mark = first.marker(rid, a, HEAD, self.value)
+        self.run = dict(o.run, id=rid, workflowPath=first.PATH, name=f"VM1 first {a} {self.value}",
+                        url=observation.BASE+str(rid), createdAt=observation.utc(w.now-60_000),
+                        updatedAt=observation.utc(w.now-10_000))
+        self.jobs = [dict(job, name=name, url=f"{observation.BASE}{rid}/job/{job['id']}",
+                          startedAt=observation.utc(w.now-s), completedAt=observation.utc(w.now-e))
+                     for job, name, s, e in zip(o.jobs, ("verify-vm1-intent", self.mark),
+                                                (55_000, 38_000), (39_000, 10_000))]
+        self.approval = uid()
+        self.active = self.auth.administration / "active.json"
+        self.side = self.auth.administration / ("first-"+self.approval+".json")
+        grant = dict(fields, decisionId=intent.decision_id, approvalId=self.approval,
+                     issuedAt=w.now-5000, expiresAt=end, decisionSha256=digest(raw))
+        if a == "prepare":
+            grant.pop("purpose")
+        grant["kind"] = ADMIN if a == "prepare" else f"vm1-independent-{a}-v1"
+        self.files[self.active] = compact(grant)
+        self.proof = dict(kind=first.DOMAIN, operationId=self.op, action=a, mainSha=HEAD,
+                          originalPointer=ORIGINAL_POINTER, continuitySha256=self.pin,
+                          supervisorSha256=intent.supervisor_sha256, challengeSha256=digest(intent.challenge.encode()),
+                          decisionId=intent.decision_id, decisionSha256=digest(raw),
+                          approvalId=self.approval, approvalSha256=digest(self.files[self.active]),
+                          runId=rid, marker=self.mark, intentSha256=self.value,
+                          receiptSha256=fields.get("receiptSha256"), approvedAt=grant["issuedAt"])
+        self.files[self.side] = compact(self.proof)
+
+    def github(self, *, kind, owner, repository, perPage, **params):
+        assert (owner, repository, perPage) == ("iFael", "mcp-access-stack", 100)
+        self.events.append(kind)
+        if kind == "refs":
+            assert params == dict(refType="heads", prefix="main")
+            items = [self.obs.ref]
+        elif kind == "run_jobs":
+            assert params == dict(runId=self.rid)
+            items = self.jobs
+        else:
+            assert kind == "workflow_runs"
+            ci = params["workflow"] == "ci.yml"
+            assert params == dict(event="push" if ci else "workflow_dispatch", headSha=HEAD, branch="main",
+                                  workflow="ci.yml" if ci else "vm1-first-owner.yml")
+            items = [self.obs.ci] if ci else [self.run, *self.extra]
+        reply = dict(kind=kind, page=1, items=deepcopy(items))
+        self.on_read(kind)
+        return reply
+
+    def review(self, *, keep=False, **changes):
+        args = dict(intent=self.intent, run_id=self.rid, workflow=TEMPLATE.read_bytes(), authority=self.auth,
+                    sources=self.w.sources, roles=self.w.roles, boot=self.w.boot, stage=self.w.stage,
+                    supervisor=self.intent.supervisor_sha256, snapshot=self.snapshot,
+                    github_read=self.github, github_get_commit_checks=self.obs.check)
+        return (first.open_phase if keep else first.qualify)(**dict(args, **changes))
+
+
+class Preparation(unittest.TestCase):
+    def test_new_evidence_required_and_no_authorization(self):
+        c = Case()
+        self.assertNotEqual(c.obs.n, c.value)
+        self.assertNotEqual(c.obs.mark, c.mark)
+        c.w.sources = replace(c.w.sources, administrator=lambda: self.fail("no simulated Worker session"))
+        before = deepcopy((c.files, c.history))
+        self.assertEqual(c.review(), dict(action="prepare", runId=RUN, mainSha=HEAD,
+                                          intentSha256=c.value, authorizes=False))
+        self.assertEqual(before, (c.files, c.history))
+        self.assertEqual(c.events.count("run_jobs"), 2)
+        self.assertGreaterEqual(len(c.w.challenges), 4)
+
+    def test_observation_never_becomes_a_decision(self):
+        c = Case()
+        with self.assertRaises(ValueError):
+            c.review(run_id=OBSERVATION)
+        with self.assertRaises(ValueError):
+            c.review(workflow=c.obs.workflow)
+        with self.assertRaises(ValueError):
+            c.review(workflow=TEMPLATE.read_bytes()+b"\n")
+        c.run = c.obs.run
+        c.jobs = c.obs.jobs
+        with self.assertRaises(ValueError):
+            c.review()
+
+    def test_live_approval_revocation_and_owner_loss(self):
+        for event in ("owner", "role", "grant", "side", "modified", "decision", "plan", "membership",
+                      "approval-date", "rehearsal", "challenge", "exclusion", "boot", "authority", "lease"):
+            c = Case()
+
+            def mutate(kind):
+                if kind != "run_jobs" or c.events.count(kind) != 1:
+                    return
+                if event == "owner":
+                    c.w.user["id"] = "usr_"+uid()
+                elif event == "role":
+                    c.w.repo["role"] = "editor"
+                elif event == "membership":
+                    c.w.extra = b"\n"
+                elif event == "modified":
+                    c.files[c.side] += b"\n"
+                elif event == "approval-date":
+                    c.w.now += 100_000
+                elif event == "exclusion":
+                    c.w.policy["controls"]["otherWriters"] = "allowed"
+                elif event == "challenge":
+                    c.w.policy["challenge"] = "0"*64
+                elif event == "lease":
+                    c.w.policy["writerLeaseId"] = uid()
+                elif event == "rehearsal":
+                    c.w.policy["rehearsalSha256"] = "1"*64
+                elif event == "boot":
+                    c.history["bootId"] = "1"*32
+                elif event == "authority":
+                    c.history["locked"] = False
+                else:
+                    path = {"grant": c.active, "side": c.side, "decision": c.decision_path,
+                            "plan": c.auth.decisions / (c.op+".json")}[event]
+                    del c.files[path]
+
+            c.on_read = mutate
+            with self.subTest(lost=event), self.assertRaises(ValueError):
+                c.review()
+
+    def test_exclusive_proof_surrounds_every_observation(self):
+        for key in ("writerLeaseId", "denials", "legacy", "channel", "controls", "rehearsalSha256"):
+            c = Case()
+            c.w.policy.pop(key)
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                c.review()
+        for event in ("user", "policy", "repository"):
+            c = Case()
+            def lose(event_name):
+                if event_name == event:
+                    c.files.pop(c.active, None)
+            c.w.update = lose
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                c.review()
+        c = Case()
+        c.w.controls["schema"] = 5.0
+        with self.assertRaises(ValueError):
+            c.review()
+
+    def test_no_other_origin_replay_or_partial_host_evidence(self):
+        for key, value in (("consumed", frozenset([uid()])), ("operationIds", (uid(),)), ("record", {}),
+                           ("locked", 1), ("uninterrupted", False), ("rollbackVerified", False),
+                           ("originalPointer", "b"*64), ("currentSha", HEAD), ("legacyVerified", False),
+                           ("rehearsalSha256", "1"*64), ("supervisorSha256", "2"*64), ("stageSha256", "2"*64)):
+            c = Case()
+            c.history[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                c.review()
+            self.assertEqual(c.events, [])
+        c = Case()
+        for args in (dict(boot="3"*32), dict(supervisor="9"*64), dict(stage="1"*64),
+                     dict(roles=dict(c.w.roles, producer_uid=c.w.roles["controller_uid"])),
+                     dict(intent=replace(c.intent, lease_id=uid())),
+                     dict(intent=replace(c.intent, challenge="a"*64)),
+                     dict(authority=replace(c.auth, ledger=Path("/elsewhere")))):
+            with self.subTest(field=tuple(args)), self.assertRaises(ValueError):
+                c.review(**args)
+
+    def test_grant_is_bound_to_dispatch_and_follows_it(self):
+        for key, value in (("marker", "x"), ("intentSha256", "0"*64), ("approvedAt", True),
+                           ("runId", RUN+8), ("action", "activate"), ("decisionId", uid()),
+                           ("receiptSha256", "3"*64), ("approvalSha256", "8"*64), ("extra", True)):
+            c = Case()
+            c.files[c.side] = compact(dict(c.proof, **{key: value}))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                c.review()
+        c = Case()
+        c.run["updatedAt"] = observation.utc(c.proof["approvedAt"])
+        with self.assertRaises(ValueError):
+            c.review()
+
+    def test_latest_exact_dispatch_ci_and_jobs(self):
+        for code in ("rerun", "duplicate", "attempt", "workflow", "sha", "job", "truncated", "late",
+                     "actor-proof", "empty", "ref", "before", "future", "swap", "wrong_marker", "partial"):
+            c = Case()
+            if code == "rerun":
+                c.run["runAttempt"] = 2
+            elif code == "duplicate":
+                c.extra = [dict(c.run, id=RUN-1, runNumber=1)]
+            elif code == "attempt":
+                c.obs.ci["runAttempt"] = True
+            elif code == "workflow":
+                c.run["workflowPath"] = observation.WORKFLOW
+            elif code == "sha":
+                c.run["headSha"] = "b"*40
+            elif code == "job":
+                c.jobs[-1]["conclusion"] = "skipped"
+            elif code == "truncated":
+                c.obs.checks["truncated"] = True
+            elif code == "late":
+                c.obs.ci["updatedAt"] = c.run["createdAt"]
+            elif code == "actor-proof":
+                c.jobs[0]["name"] = "approve"
+            elif code == "empty":
+                c.jobs.clear()
+            elif code == "ref":
+                c.obs.ref["sha"] = "1"*40
+            elif code == "before":
+                c.run["createdAt"] = observation.utc(c.decision["issuedAt"])
+            elif code == "future":
+                c.run["updatedAt"] = observation.utc(c.w.now+1000)
+            elif code == "swap":
+                c.on_read = lambda event: c.run.update(runNumber=6) if event == "run_jobs" else None
+            elif code == "wrong_marker":
+                c.jobs[-1]["name"] = c.obs.mark
+            else:
+                c.extra = [dict(c.run, id=RUN-j, name=str(j), runNumber=1) for j in range(1, 100)]
+            with self.subTest(reason=code), self.assertRaises(ValueError):
+                c.review()
+
+
+def prepared(c):
+    plan, binding = c.auth.resolve()
+    intent = pointer_intent(plan, binding["planSha256"])
+
+    def entry(inode, mode):
+        return [1, inode, mode, os.geteuid(), os.getegid()]
+
+    slot = dict(root=entry(1, stat.S_IFDIR | 0o700), files={
+        ARCHIVE: [entry(2, stat.S_IFREG | 0o444), intent["artifactSha256"]],
+        PLAN: [entry(3, stat.S_IFREG | 0o444), digest(plan_bytes(intent))]})
+    record = dict(plan, planSha256=binding["planSha256"], authority=binding, pointerIntent=intent,
+                  status="succeeded", phase="prepared", sealedSlot=slot, channelWasActive=True,
+                  sealedAdminAnchor=dict(boot=c.w.boot, previous=""), sealedAdminPhase="sealed_stopped",
+                  sealedInvocationId="a"*32, sealedAdminObservedInvocation="a"*32,
+                  stageFingerprint="2"*64, ledgerSha256="d"*64, snapshotSha256="e"*64)
+    validate_checkpoint(record)
+    return record
+
+
+def next_phase(c, record, action):
+    validate_checkpoint(record)
+    ids = {c.op, record["authority"]["decisionId"], record["authority"]["approvalId"]}
+    if "activate" in record:
+        ids.update((record["activate"]["decisionId"], record["activate"]["approvalId"]))
+    c.history.update(record=record, recordedAt=c.w.now, consumed=frozenset(ids),
+                     operationIds=(c.op,), currentSha=HEAD)
+    c.w.now += 210_000
+    c.w.record.update(action=action, issuedAt=c.w.now-90_000, expiresAt=c.w.now+100_000)
+    intent = replace(c.intent, plan=None, membership=compact(c.w.record), decision_id=uid(),
+                     challenge=digest(uid().encode()), handover=compact(approve_scope(record, action)))
+    c.dispatch(intent, c.rid+1)
+
+
+def activated(c, record, phase="verified"):
+    proof = resolve(c.auth, record, "activate")
+    if phase == "verified":
+        proof.update(api="b"*32, channel="c"*32)
+    updated = dict(record, activate=dict(proof, phase=phase))
+    validate_checkpoint(updated)
+    return updated
+
+
+class Handover(unittest.TestCase):
+    def test_three_fresh_owner_and_admin_decisions(self):
+        c = Case()
+        results = [c.review()]
+        r = prepared(c)
+        next_phase(c, r, "activate")
+        results.append(c.review())
+        next_phase(c, activated(c, r), "revert")
+        results.append(c.review())
+        self.assertEqual([i["action"] for i in results], ["prepare", "activate", "revert"])
+        self.assertEqual(len({i["runId"] for i in results}), 3)
+        self.assertEqual(len({i["intentSha256"] for i in results}), 3)
+        self.assertFalse(any(i["authorizes"] for i in results))
+
+    def test_reversal_before_start_and_after_interrupted_activation(self):
+        for started in (False, True):
+            c = Case()
+            r = prepared(c)
+            if started:
+                next_phase(c, r, "activate")
+                r = activated(c, r, "start_api")
+            next_phase(c, r, "revert")
+            self.assertFalse(c.review()["authorizes"])
+
+    def test_real_consumption_survives_archiving(self):
+        c = Case()
+        plan, binding = c.auth.resolve()
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            host = SimpleNamespace(state=state, runtime=state, artifacts=state, authority=c.auth)
+            coordinator = Coordinator(host, plan, binding)
+            self.assertFalse(c.review()["authorizes"])
+            coordinator.consume()
+            save_receipt(coordinator.path, prepared(c))
+            validate_checkpoint(read_pointer_record(coordinator.path))
+            coordinator.path.rename(state / "archived")
+            ids = frozenset(path.name for path in coordinator.consumed())
+            consumed(state / "consumed", ids)
+            c.history["consumed"] = ids
+            with self.assertRaises(ValueError):
+                c.review()
+            with self.assertRaises(FileExistsError):
+                coordinator.consume()
+
+    def test_missing_or_inconsistent_predecessor(self):
+        for key in ("counterproof", "extra", "lost", "new_boot", "continuity", "snapshot", "ledger",
+                    "operation", "old_pointer", "future", "changed", "same_run", "alternate_flow"):
+            c = Case()
+            side, grant = c.side, c.proof
+            r = prepared(c)
+            next_phase(c, r, "activate")
+            if key == "counterproof":
+                del c.files[side]
+            elif key == "extra":
+                c.history["consumed"] |= {uid()}
+            elif key == "lost":
+                c.history["consumed"] -= {c.op}
+            elif key == "new_boot":
+                r["sealedAdminAnchor"]["boot"] = "a"*32
+            elif key == "continuity":
+                r["authority"]["continuitySha256"] = "a"*64
+            elif key in ("snapshot", "ledger"):
+                r[key+"Sha256"] = "7"*64
+            elif key == "operation":
+                c.history["operationIds"] = (c.op, uid())
+            elif key == "old_pointer":
+                c.history["currentSha"] = LEGACY_RELEASE[0]
+            elif key == "future":
+                c.history["recordedAt"] = c.w.now
+            elif key == "changed":
+                c.on_read = lambda event: r.update(stageFingerprint="6"*64) if event == "run_jobs" else None
+            elif key == "same_run":
+                c.files[side] = compact(dict(grant, runId=c.rid,
+                    marker=first.marker(c.rid, "prepare", HEAD, grant["intentSha256"])))
+            else:
+                c.files[side] = compact(dict(grant, kind="vm1-owner-observation-v1"))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                c.review()
+
+    def test_cannot_activate_again_or_ignore_recorded_activation_on_revert(self):
+        c = Case()
+        r = prepared(c)
+        next_phase(c, r, "activate")
+        used = activated(c, r)
+        next_phase(c, used, "activate")
+        with self.assertRaises(ValueError):
+            c.review()
+        next_phase(c, used, "revert")
+        c.history["record"] = r
+        with self.assertRaises(ValueError):
+            c.review()
+
+
+class ProviderFailure(unittest.TestCase):
+    def test_complete_consistent_checks_are_required(self):
+        for code in ("empty", "more", "pending", "wrong-run", "missing", "changed", "count-bool", "renamed"):
+            c = Case()
+            report = c.obs.checks
+            check, other = report["checks"]
+            if code == "empty":
+                report.update(checks=[], totalCount=0, returnedCount=0, successfulCount=0)
+            elif code == "more":
+                report["totalCount"] = 3
+            elif code == "pending":
+                other.update(status="running", conclusion=None)
+            elif code == "wrong-run":
+                check["detailsUrl"] = f"{observation.BASE}{RUN}/job/{check['id']}"
+            elif code == "missing":
+                del report["successfulCount"]
+            elif code == "changed":
+                c.on_read = lambda event: other.update(name="other") if event == "run_jobs" else None
+            elif code == "count-bool":
+                report["returnedCount"] = True
+            else:
+                check["name"] = "other"
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                c.review()
+
+    def test_no_raw_transport_error(self):
+        def unavailable(**kwargs):
+            raise RuntimeError("sensitive test failure")
+        c = Case()
+        for callback in ("github_get_commit_checks", "github_read", "snapshot"):
+            with self.subTest(callback=callback), self.assertRaisesRegex(ValueError, first.UNAVAILABLE):
+                c.review(**{callback: unavailable})
+
+
+def preparing(c, record):
+    reserved = dict(c.auth.resolve()[0], planSha256=record["planSha256"], authority=record["authority"],
+                    channelWasActive=True, phase="reserved", status="running")
+    yield reserved
+    staged = dict(reserved, sealedSlot=record["sealedSlot"])
+    yield staged
+    anchored = dict(staged, sealedAdminAnchor=record["sealedAdminAnchor"])
+    for step in ("sealed_ready", "start_claimed"):
+        yield dict(anchored, sealedAdminPhase=step)
+    signal = dict(anchored, sealedAdminObservedInvocation=record["sealedInvocationId"])
+    for step in ("sealed_exited", "stop_claimed", "sealed_stopped"):
+        yield dict(signal, sealedAdminPhase=step)
+    cleaned = dict(signal, sealedAdminPhase="sealed_stopped", sealedInvocationId=record["sealedInvocationId"])
+    yield cleaned
+    checked = dict(cleaned, stageFingerprint=record["stageFingerprint"])
+    for step in ("reserved", "pausing", "paused"):
+        yield dict(checked, phase=step)
+    saved = dict(checked, ledgerSha256=record["ledgerSha256"], snapshotSha256=record["snapshotSha256"])
+    for step in ("snapshot_verified", "installing"):
+        yield dict(saved, phase=step)
+
+
+def claim(c, *, advance=True):
+    phase = c.review(keep=True)
+    c.history.update(consumed=c.history["consumed"] | {c.op, c.intent.decision_id, c.approval},
+                     operationIds=(c.op,))
+    if c.action == "prepare":
+        record = prepared(c)
+        record.update(status="running", phase="installing")
+        c.history.update(recordedAt=c.w.now)
+        if advance:
+            for evidence in preparing(c, record):
+                c.history["record"] = evidence
+                phase.check_claimed(evidence)
+    else:
+        record = deepcopy(c.history["record"])
+        phase.check_claimed(record)
+        proof = resolve(c.auth, record, c.action)
+        record[c.action] = dict(proof, phase="release_api" if c.action == "activate" else "fence")
+    validate_checkpoint(record)
+    c.history.update(record=deepcopy(record), recordedAt=c.w.now)
+    return phase, record
+
+
+class LiveClaim(unittest.TestCase):
+    def test_loss_after_consumption_is_final_for_that_window(self):
+        for loss in ("admin", "owner", "lease", "origin", "rollback", "history", "lock", "current",
+                     "receipt", "role", "run", "boot", "deadline", "tamper"):
+            c = Case()
+            phase, record = claim(c)
+            self.assertIsNone(phase.check_claimed(record))
+            before = deepcopy((c.files, c.history, c.w.user, c.w.policy, c.w.repo, c.run, c.w.now))
+            if loss == "admin":
+                del c.files[c.active]
+            if loss == "owner":
+                c.w.user["id"] = "usr_"+uid()
+            if loss == "lease":
+                c.w.policy["writerLeaseId"] = uid()
+            if loss == "origin":
+                c.history["originalPointer"] = "1"*64
+            if loss == "rollback":
+                c.history["rollbackVerified"] = False
+            if loss == "history":
+                c.history["consumed"] -= {c.approval}
+            if loss == "lock":
+                c.history["locked"] = False
+            if loss == "current":
+                c.history["currentSha"] = "e"*40
+            if loss == "receipt":
+                c.history["record"]["stageFingerprint"] = "f"*64
+            if loss == "role":
+                c.w.repo["role"] = "member"
+            if loss == "run":
+                c.run["runAttempt"] = 2
+            if loss == "boot":
+                c.history["bootId"] = "1"*32
+            if loss == "deadline":
+                c.w.now += 200_000
+            if loss == "tamper":
+                c.files[c.side] += b"\n"
+            with self.subTest(loss=loss), self.assertRaises(ValueError):
+                phase.check_claimed(record)
+            c.files, c.history, c.w.user, c.w.policy, c.w.repo, c.run, c.w.now = before
+            with self.subTest(restored=loss), self.assertRaises(ValueError):
+                phase.check_claimed(record)
+            with self.assertRaises(ValueError):
+                c.review(keep=True)
+
+    def test_claimed_handover_and_terminal_cannot_be_reused(self):
+        c = Case()
+        phase, record = claim(c)
+        phase.check_claimed(record)
+        c.history["currentSha"] = HEAD
+        phase.check_claimed(record)
+        r = dict(record, status="succeeded", phase="prepared")
+        c.history["record"] = r
+        phase.check_claimed(r)
+        with self.assertRaises(ValueError):
+            phase.check_claimed(r)
+        for action in ("activate", "revert"):
+            next_phase(c, r, action)
+            window, running = claim(c)
+            window.check_claimed(running)
+            for step in (["switch", "release_api"] if action == "revert" else []) + [
+                    "start_api", "release_channel", "start_channel"]:
+                if step == "release_api":
+                    c.history["currentSha"] = LEGACY_RELEASE[0]
+                row = dict(running[action], phase=step)
+                if step in ("release_channel", "start_channel"):
+                    row["api"] = "a"*32
+                c.history["record"] = dict(running, **{action: row})
+                window.check_claimed(c.history["record"])
+            r = dict(running, **{action: dict(running[action], phase="verified", api="a"*32, channel="b"*32)})
+            c.history["record"] = r
+            window.check_claimed(r)
+            with self.assertRaises(ValueError):
+                window.check_claimed(r)
+
+    def test_claim_must_belong_to_the_reviewed_window(self):
+        for action in ("prepare", "activate", "revert"):
+            c = Case()
+            if action != "prepare":
+                next_phase(c, prepared(c), action)
+            phase, record = claim(c)
+            binding = record["authority" if action == "prepare" else action]
+            binding["decisionSha256"] = "e"*64
+            c.history["record"] = deepcopy(record)
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                phase.check_claimed(record)
+
+    def test_exact_marker_pair_before_first_handover_write_then_no_regression(self):
+        for action in ("activate", "revert"):
+            c = Case()
+            r = prepared(c)
+            next_phase(c, r, action)
+            initial = c.history["recordedAt"]
+            phase, active = claim(c)
+            c.history.update(record=r, recordedAt=initial)
+            phase.check_claimed(r)
+            c.history.update(record=active, recordedAt=c.w.now)
+            phase.check_claimed(active)
+            c.history.update(record=r, recordedAt=initial)
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                phase.check_claimed(r)
+
+    def test_pointer_cannot_switch_back_or_change_within_a_check(self):
+        c = Case()
+        phase, record = claim(c)
+        c.history["currentSha"] = HEAD
+        phase.check_claimed(record)
+        c.history["currentSha"] = LEGACY_RELEASE[0]
+        with self.assertRaises(ValueError):
+            phase.check_claimed(record)
+        c = Case()
+        phase, record = claim(c)
+        c.on_read = lambda event: c.history.update(currentSha=HEAD) if event == "run_jobs" else None
+        with self.assertRaises(ValueError):
+            phase.check_claimed(record)
+
+    def test_phase_cannot_regress_after_start(self):
+        c = Case()
+        next_phase(c, prepared(c), "activate")
+        phase, record = claim(c)
+        phase.check_claimed(record)
+        record["activate"]["phase"] = "start_api"
+        c.history["record"] = record
+        phase.check_claimed(record)
+        record["activate"]["phase"] = "release_api"
+        with self.assertRaises(ValueError):
+            phase.check_claimed(record)
+
+    def test_plan_deadline_and_recorded_evidence_cannot_drift(self):
+        for change in ("expires", "channel", "snapshot", "ledger", "pointer", "verifier"):
+            c = Case()
+            phase, record = claim(c)
+            phase.check_claimed(record)
+            if change == "expires":
+                record["expiresAtUnixSeconds"] += 1
+            if change == "channel":
+                record["channelWasActive"] = False
+            if change == "snapshot":
+                record["snapshotSha256"] = "c"*64
+            if change == "ledger":
+                record["ledgerSha256"] = "a"*64
+            if change == "pointer":
+                del record["pointerIntent"]
+            if change == "verifier":
+                record["sealedInvocationId"] = record["sealedAdminObservedInvocation"] = "f"*32
+            c.history["record"] = deepcopy(record)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                phase.check_claimed(record)
+
+    def test_slot_is_transient_only_after_a_matching_reservation(self):
+        for mode in ("missing", "wrong", "extra", "rewind", "drop", "skipped"):
+            c = Case()
+            phase, record = claim(c, advance=False)
+            reserved, staged, ready, start, *_ = preparing(c, record)
+            with self.assertRaises(ValueError):
+                validate_checkpoint(staged)
+
+            def feed(r):
+                c.history["record"] = deepcopy(r)
+                phase.check_claimed(r)
+
+            if mode != "missing":
+                feed(reserved)
+            if mode == "wrong":
+                staged["sealedSlot"]["files"][ARCHIVE][1] = "5"*64
+            if mode == "extra":
+                staged["unexpected"] = True
+            if mode in ("wrong", "extra", "missing"):
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    feed(staged)
+                continue
+            feed(staged)
+            if mode == "rewind":
+                feed(ready)
+                feed(start)
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                feed(dict(rewind=ready, drop=reserved, skipped=record)[mode])
+
+    def test_handover_cannot_jump_directly_to_verified(self):
+        for action in ("activate", "revert"):
+            c = Case()
+            next_phase(c, prepared(c), action)
+            phase, record = claim(c)
+            phase.check_claimed(record)
+            record[action].update(phase="verified", api="b"*32, channel="c"*32)
+            c.history["record"] = record
+            if action == "revert":
+                c.history["currentSha"] = LEGACY_RELEASE[0]
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                phase.check_claimed(record)
+
+
+if __name__ == "__main__":
+    unittest.main()

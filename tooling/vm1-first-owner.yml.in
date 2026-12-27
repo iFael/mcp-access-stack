@@ -1,0 +1,92 @@
+name: VM1 first owner decision
+run-name: VM1 first ${{ inputs.phase }} ${{ inputs.intent_sha256 }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Reviewed first VM1 action
+        type: choice
+        required: true
+        default: no-action
+        options:
+          - no-action
+          - prepare
+          - activate
+          - revert
+      expected_main_sha:
+        description: Exact protected main commit (40 lowercase hexadecimal characters)
+        type: string
+        required: true
+      intent_sha256:
+        description: Digest of the exact reviewed phase and decision
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  verify:
+    name: verify-vm1-intent
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      digest: ${{ steps.bind.outputs.digest }}
+    steps:
+      - name: Check the owner, protected ref and exact inputs
+        id: bind
+        shell: bash
+        env:
+          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          PHASE: ${{ inputs.phase }}
+          INTENT_SHA256: ${{ inputs.intent_sha256 }}
+        run: |
+          python3 -I -B -S - <<'PY'
+          from hashlib import sha256
+          import os
+          import re
+
+          env = os.environ
+          repo = "iFael/mcp-access-stack"
+          path = ".github/workflows/vm1-first-owner.yml"
+          expected = {
+              "GITHUB_EVENT_NAME": "workflow_dispatch",
+              "GITHUB_REPOSITORY": repo,
+              "GITHUB_REPOSITORY_ID": "1379020190",
+              "GITHUB_REPOSITORY_OWNER": "iFael",
+              "GITHUB_REPOSITORY_OWNER_ID": "185357494",
+              "GITHUB_ACTOR": "iFael",
+              "GITHUB_ACTOR_ID": "185357494",
+              "GITHUB_TRIGGERING_ACTOR": "iFael",
+              "GITHUB_REF": "refs/heads/main",
+              "GITHUB_REF_TYPE": "branch",
+              "GITHUB_REF_PROTECTED": "true",
+              "GITHUB_RUN_ATTEMPT": "1",
+              "GITHUB_WORKFLOW_REF": f"{repo}/{path}@refs/heads/main",
+          }
+          head = env.get("EXPECTED_MAIN_SHA", "")
+          intent = env.get("INTENT_SHA256", "")
+          phase = env.get("PHASE", "")
+          run = env.get("GITHUB_RUN_ID", "")
+          if (any(env.get(k) != v for k, v in expected.items())
+                  or not re.fullmatch("[0-9a-f]{40}", head) or head == "0"*40
+                  or head != env.get("GITHUB_SHA") or head != env.get("GITHUB_WORKFLOW_SHA")
+                  or not re.fullmatch("[0-9a-f]{64}", intent) or intent == "0"*64
+                  or phase not in ("prepare", "activate", "revert") or run == "52058944109"
+                  or not re.fullmatch("[1-9][0-9]{0,15}", run) or int(run) >= 2**53):
+              raise SystemExit(1)
+          material = "\n".join(("vm1-first-owner-v1", repo, "1379020190", "185357494",
+                                path, head, phase, intent, run))
+          with open(env["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+              print("digest=" + sha256(material.encode("ascii")).hexdigest(), file=output)
+          PY
+
+  record:
+    needs: verify
+    name: vm1-first-${{ needs.verify.outputs.digest }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Record one owner decision
+        shell: bash
+        run: printf '%s\n' 'Independent host checks remain mandatory. No host access or deployment.'
