@@ -32,6 +32,8 @@ NODE_PIN = "ab9c8eecf9f82d6693cdc3accced17034065c8d96213b0aa76a7e803d20ae1da"
 # No receipt can supply or change this reference.
 LEGACY_RELEASE = ("1e9cf46ad49287450d03ca697655e141abc89aed",
                   "b39795f997c9b101ea0531b60e73afdef6ca6b0df728f3d66f956bf697e0f3d6")
+LEGACY_GROUP = 986
+ORIGINAL_POINTER = "f8bc5caf320c0bb30a483a80d7976e6cd0119d9ed676d2f4a5a3cde8a709f221"
 POLICY = "01-mcp-v3-oracle-runtime-maintenance.rules"
 SCRIPTS = ("preparer-worker.mjs", "preparer-contract.mjs")
 PAYLOAD = (UNIT, *SCRIPTS)
@@ -148,6 +150,66 @@ def write_new(path, content, mode):
         os.fsync(out.fileno())
 
 
+def legacy_records(folder, *, original=False):
+    successes, observed = [], []
+    state = folder.lstat()
+    with os.scandir(folder) as entries:
+        for item in entries:
+            if not item.name.endswith(".json"):
+                continue
+            path = folder / item.name
+            require(UUID.fullmatch(path.stem) is not None)
+            before = path.lstat()
+            receipt = read_pointer_record(path)
+            validate_checkpoint(receipt, allow_legacy=True)
+            require(receipt["operationId"] == path.stem
+                    and fingerprint(before) == fingerprint(path.lstat()))
+            if original or receipt["status"] == "succeeded":
+                require(stat.S_IMODE(state.st_mode) == 0o750 and before.st_gid == state.st_gid
+                        and receipt.keys() <= LEGACY_FIELDS and receipt["expiresAtUnixSeconds"] < int(time.time())
+                        and type(receipt.get("channelWasActive", False)) is bool
+                        and (not receipt.get("channelWasActive") or receipt.get("pauseChannel") is True))
+            if receipt["status"] == "succeeded":
+                # Never classify a pending sealed handover as historical.
+                require(receipt["phase"] == "prepared")
+                successes.append(receipt["sourceCommitSha"])
+            else:
+                require(receipt["status"] in ("failed", "blocked"))
+            observed.append((item.name, fingerprint(before)))
+    return sorted(observed), successes
+
+
+def checked_current(path, source, manifest, *, origin=False):
+    """Only the original, independently observed predecessor may have the old group."""
+    info = path.lstat()
+    # The production entrypoints require root:root. Never reinterpret a
+    # legacy service's effective group as the normal publication group.
+    require(os.geteuid() != 0 or os.getegid() == 0)
+    target = "releases/" + source
+    require(stat.S_ISLNK(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+            and os.readlink(path) == target)
+    if info.st_gid != os.getegid():
+        require(origin is True and path == RUNTIME / "current" and (source, manifest) == LEGACY_RELEASE
+                and info.st_gid == LEGACY_GROUP == enrolled_group())
+        # chgrp would invalidate the process launch proof. A new link to
+        # identical bytes must not inherit the old link's exception.
+        stamp = (info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+        raw = "vm1-legacy-current-v1\n" + target + "\n" + ",".join(map(str, stamp)) + "\n"
+        require(digest(raw.encode("ascii")) == ORIGINAL_POINTER)
+        protected_directory(path.parent)
+        protected_directory(STATE)
+        state = STATE.lstat()
+        lock = (STATE / "maintenance.lock").lstat()
+        require(stat.S_IMODE(state.st_mode) == 0o750 and state.st_gid == LEGACY_GROUP
+                and stat.S_ISREG(lock.st_mode) and stat.S_IMODE(lock.st_mode) == 0o600
+                and lock.st_uid == os.geteuid() and lock.st_gid == LEGACY_GROUP and lock.st_nlink == 1)
+        _, successes = legacy_records(STATE, original=True)
+        require(successes.count(source) == 1 and fingerprint(STATE.lstat()) == fingerprint(state)
+                and fingerprint((STATE / "maintenance.lock").lstat()) == fingerprint(lock))
+    require(fingerprint(path.lstat()) == fingerprint(info))
+    return info
+
+
 class Provision:
     def __init__(self, root, data, manager):
         self.check = "entry"
@@ -180,46 +242,21 @@ class Provision:
         self.directory(root, 0o755)
         self.directory(root / "releases", 0o755)
         link = root / "current"
-        before = link.lstat()
-        require(stat.S_ISLNK(before.st_mode) and before.st_nlink == 1
-                and before.st_uid == os.geteuid() and before.st_gid == os.getegid()
-                and os.readlink(link) == "releases/" + source)
+        before = checked_current(link, source, manifest, origin=True)
         verify_tree(root / "releases" / source, source, manifest)
         require(fingerprint(before) == fingerprint(link.lstat()))
         return fingerprint(before)
 
     def history(self):
         self.check = "receipts"
-        legacy = set()
-        observed = []
-        state = self.state.lstat()
-        with os.scandir(self.state) as entries:
-            for item in entries:
-                if not item.name.endswith(".json"):
-                    continue
-                path = self.state / item.name
-                require(UUID.fullmatch(path.stem) is not None)
-                before = path.lstat()
-                receipt = read_pointer_record(path)
-                validate_checkpoint(receipt, allow_legacy=True)
-                require(receipt["operationId"] == path.stem
-                        and fingerprint(before) == fingerprint(path.lstat()))
-                if receipt["status"] == "succeeded":
-                    # A sealed preparation may await activation. It is never
-                    # classified as a completed legacy handover here.
-                    require(stat.S_IMODE(state.st_mode) == 0o750 and before.st_gid == state.st_gid
-                            and receipt.keys() <= LEGACY_FIELDS and receipt["phase"] == "prepared"
-                            and receipt["expiresAtUnixSeconds"] < int(time.time())
-                            and type(receipt.get("channelWasActive", False)) is bool
-                            and (not receipt.get("channelWasActive") or receipt.get("pauseChannel") is True))
-                    legacy.add(receipt["sourceCommitSha"])
-                else:
-                    require(receipt["status"] in ("failed", "blocked"))
-                observed.append((item.name, fingerprint(before)))
-        if not legacy:
-            return sorted(observed), None
-        require(LEGACY_RELEASE[0] in legacy and exists(self.state / "maintenance.lock"))
-        return sorted(observed), self.legacy_release()
+        observed, successes = legacy_records(self.state) if exists(self.state) else ([], [])
+        if not successes:
+            link = self.root / RUNTIME.relative_to("/") / "current"
+            if exists(link):
+                require(link.lstat().st_gid == os.getegid())
+            return observed, None
+        require(LEGACY_RELEASE[0] in successes and exists(self.state / "maintenance.lock"))
+        return observed, self.legacy_release()
 
     def prerequisites(self):
         self.check = "directories"
@@ -272,7 +309,6 @@ class Provision:
         self.check = "readers"
         if not has_state:
             require(not any(exists(f) for f in (self.worker, self.retired, self.slot, self.unit)))
-            return self.manager.readers(), ([], None)
         history = self.history()
         self.check = "readers"
         return self.manager.readers(), history

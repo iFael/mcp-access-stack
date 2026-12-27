@@ -179,6 +179,102 @@ class Provisioning(unittest.TestCase):
             save_receipt(path, receipt)
             self.receipts.append((path, receipt))
 
+    def original(self):
+        """Use the test user's group for legacy state, with a separate verifier group."""
+        self.history()
+        group = os.getegid()
+        self.enterContext(patch.object(p, "RUNTIME", self.link.parent))
+        self.enterContext(patch.object(p, "STATE", self.p.state))
+        self.enterContext(patch.object(p, "LEGACY_GROUP", group, create=True))
+        self.enterContext(patch.object(p, "protected_directory", side_effect=self.p.directory))
+        raw = self.link.lstat()
+        stamp = (raw.st_ino, raw.st_mode, raw.st_nlink, raw.st_size, raw.st_ctime_ns, raw.st_mtime_ns)
+        proof = "vm1-legacy-current-v1\n" + os.readlink(self.link) + "\n" + ",".join(map(str, stamp)) + "\n"
+        self.enterContext(patch.object(p, "ORIGINAL_POINTER", sha(proof.encode("ascii")), create=True))
+        self.enterContext(patch.object(os, "getegid", return_value=group + 1))
+
+    def test_enrolled_pointer_is_only_an_origin_not_a_new_destination(self):
+        self.original()
+        before = self.images()
+        self.assertEqual(p.checked_current(self.link, *p.LEGACY_RELEASE, origin=True), self.link.lstat())
+        with self.assertRaises(ValueError):
+            p.checked_current(self.link, *p.LEGACY_RELEASE)
+        self.assertEqual(before, self.images())
+
+    def test_same_target_recreated_or_moved_to_another_root_does_not_match(self):
+        self.original()
+        other = self.root / "current"
+        other.symlink_to(os.readlink(self.link))
+        with self.assertRaises(ValueError):
+            p.checked_current(other, *p.LEGACY_RELEASE, origin=True)
+        os.replace(other, self.link)
+        with self.assertRaises(ValueError):
+            p.checked_current(self.link, *p.LEGACY_RELEASE, origin=True)
+
+    def test_legacy_service_group_cannot_become_the_publication_group(self):
+        self.history()
+        fields = list(self.link.lstat())
+        fields[stat.ST_UID], fields[stat.ST_GID] = 0, 986
+        with patch.object(os, "geteuid", return_value=0), patch.object(os, "getegid", return_value=986), \
+                patch.object(Path, "lstat", return_value=os.stat_result(fields)), self.assertRaises(ValueError):
+            p.checked_current(self.link, *p.LEGACY_RELEASE)
+
+    def test_original_requires_enrollment_and_independent_digests(self):
+        self.original()
+        source, manifest = p.LEGACY_RELEASE
+        for args in (("6"*40, manifest), (source, "0"*64)):
+            with self.assertRaises(ValueError):
+                p.checked_current(self.link, *args, origin=True)
+        for change in (patch.object(p, "enrolled_group", return_value=p.LEGACY_GROUP+2),
+                       patch.object(p, "LEGACY_GROUP", p.LEGACY_GROUP+1),
+                       patch.object(p, "ORIGINAL_POINTER", "0"*64)):
+            with change, self.assertRaises(ValueError):
+                p.checked_current(self.link, source, manifest, origin=True)
+
+    def test_original_requires_one_corresponding_terminal_legacy_receipt(self):
+        self.original()
+        path, row = self.receipts[4]
+        for change in (dict(status="failed", phase="reader_restored"),
+                       dict(sourceCommitSha="9"*40), dict(expiresAtUnixSeconds=int(time.time())+30),
+                       dict(authority={}), dict(status="running", phase="installing")):
+            save_receipt(path, dict(row, **change))
+            with self.assertRaises(ValueError):
+                p.checked_current(self.link, *p.LEGACY_RELEASE, origin=True)
+        save_receipt(path, row)
+        p.checked_current(self.link, *p.LEGACY_RELEASE, origin=True)
+        other = self.receipts[1][0]
+        save_receipt(other, dict(row, operationId=other.stem))
+        with self.assertRaises(ValueError):
+            p.checked_current(self.link, *p.LEGACY_RELEASE, origin=True)
+        other.unlink()
+        path.unlink()
+        with self.assertRaises(ValueError):
+            p.checked_current(self.link, *p.LEGACY_RELEASE, origin=True)
+
+    def test_original_needs_the_protected_state_and_original_lock(self):
+        self.original()
+        self.p.state.chmod(0o700)
+        with self.assertRaises(ValueError):
+            p.checked_current(self.link, *p.LEGACY_RELEASE, origin=True)
+        self.p.state.chmod(0o750)
+        (self.p.state / "maintenance.lock").unlink()
+        with self.assertRaises((ValueError, OSError)):
+            p.checked_current(self.link, *p.LEGACY_RELEASE, origin=True)
+
+    def test_noncanonical_pointer_cannot_be_ignored_when_all_history_is_gone(self):
+        self.history()
+        for path, _ in self.receipts:
+            path.unlink()
+        real = Path.lstat
+        def metadata(path):
+            from types import SimpleNamespace
+            row = real(path)
+            if path == self.link:
+                return SimpleNamespace(st_gid=row.st_gid+1, st_uid=row.st_uid, st_mode=row.st_mode)
+            return row
+        with patch.object(Path, "lstat", metadata), self.assertRaises(ValueError):
+            self.p.run("inspect")
+
     def test_six_historical_receipts_are_kept_exact_with_existing_lock_and_snapshots(self):
         self.history()
         before = self.images()

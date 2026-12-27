@@ -15,7 +15,7 @@ from sealed_pid1 import INVOCATION
 from sealed_slot import fingerprint
 from vm1_authority import require
 from vm1_package import plain_access, verify_tree
-from vm1_provision import NODE
+from vm1_provision import NODE, checked_current
 from vm1_stage import principal
 
 PROC = Path("/proc")
@@ -75,7 +75,7 @@ def launched(proc, unit, tree, roles):
     return account(proc, unit, roles)
 
 
-def observe(rows, roles, source, manifest, check):
+def observe(rows, roles, source, manifest, check, *, origin=False):
     require(matches(SHA, source) and matches(DIGEST, manifest)
             and len(rows) == 2 and rows[0][0] == "active" and rows[1][0] in ("active", "inactive"))
     if rows[1][0] == "active":
@@ -100,11 +100,9 @@ def observe(rows, roles, source, manifest, check):
 
         def identity():
             require(not lifetime.poll(0))
-            link = current.lstat()
+            link = checked_current(current, source, manifest, origin=origin)
             node = NODE.lstat()
-            require(stat.S_ISLNK(link.st_mode) and link.st_nlink == 1 and link.st_uid == os.geteuid()
-                    and link.st_gid == os.getegid() and os.readlink(current) == "releases/" + source
-                    and max(link.st_ctime_ns, node.st_ctime_ns) < before)
+            require(max(link.st_ctime_ns, node.st_ctime_ns) < before)
             users = tuple(launched(proc, unit, tree, roles) for proc, unit in active)
             verify_tree(tree, source, manifest, before=before)
             require(not lifetime.poll(0))

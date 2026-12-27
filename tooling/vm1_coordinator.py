@@ -18,6 +18,7 @@ from vm1_authority import Authority, require
 from vm1_coordinator_admission import principal
 from vm1_ledger import OfflineLedger, check_v5, preflight_ledger
 from vm1_package import check_pins, inspect_archive, owned_directory, prepare_files, verify_tree
+from vm1_provision import checked_current
 from vm1_supervisor import PrivateEndpoint, Verifier
 
 
@@ -139,12 +140,12 @@ class Coordinator:
             return False
 
     def pointer(self):
-        info = self.current.lstat()
-        require(stat.S_ISLNK(info.st_mode) and info.st_uid == os.geteuid()
-                and info.st_gid == os.getegid() and info.st_nlink == 1)
         link = os.readlink(self.current)
         require(link in ("releases/" + self.previous, "releases/" + self.target))
-        return link.split("/")[1]
+        source = link.split("/")[1]
+        key = "previousManifestSha256" if source == self.previous else "manifestSha256"
+        checked_current(self.current, source, self.binding[key], origin=source == self.previous)
+        return source
 
     def verify_release(self, source):
         key = "previousManifestSha256" if source == self.previous else "manifestSha256"
@@ -250,6 +251,9 @@ class Coordinator:
                 require(self.authorized())
             if commit_guard is not None:
                 require(commit_guard() is True)
+            # Always require the normal owner on a newly created link, including rollback.
+            key = "previousManifestSha256" if target == self.previous else "manifestSha256"
+            checked_current(pending, target, self.binding[key])
             os.replace(pending, self.current)
             sync_directory(self.root)
             require(self.pointer() == target)

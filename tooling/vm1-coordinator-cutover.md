@@ -66,6 +66,20 @@ Running, uncertain, foreign or unexpired preparations and a successful
 sealed preparation block this path. Keep every receipt and snapshot. This
 check does not attest the ledger, consent or activation of a new release.
 
+The original legacy service created the predecessor link as root with
+effective group `mcp-v3-host-admin` (986). Do not change this link's
+ownership in place. Its change time must predate both running readers.
+Only the independently pinned original link at the fixed `current` path
+can use that group as the predecessor. The digest binds the exact target,
+inode, mode, link count, size, ctime and mtime to the pre-enrollment
+observation. The pinned release and manifest, administrative group, protected
+state, original lock and exactly one matching expired successful legacy
+receipt must also agree. Check again on each read, including process
+attestation. Never learn a new pin from a request or receipt. Recreating
+the link, even with the same target, invalidates this exception. Verify
+every pending link as root:root before the atomic rename in either
+direction, including return to the predecessor.
+
 The disposable Ubuntu job exercises the real filesystem transaction,
 daemon reload, static service, kernel confinement and exit codes 0, 47, 0.
 Its reader identities, reader unit files and policy file are isolated test
