@@ -20,7 +20,7 @@ assert __debug__ and socket.gethostname() not in ("mcp-access-stack", "mcp-acces
 assert os.getuid() == os.getgid() == 0
 os.umask(0o077)
 sys.path.insert(0, str(Path(sys.argv[1]) / "tooling"))
-from vm1_reader_units import API, CHANNEL, DIRECTORY, ReaderUnits, UNITS
+from vm1_reader_units import API, CHANNEL, DIRECTORY, ReaderUnits, UNITS, reversal_rows
 from vm1_provision import exists, write_new
 from vm1_package import STATIC_PINS
 from vm1_authority import digest
@@ -63,7 +63,7 @@ scope = "39643ce9-3247-428e-a124-da7fd57d196d", "3"*64, ReaderUnits.boot_id()
 def fixture_lease(op, pin, boot, effect):
     return (op, pin, boot) == scope and effect in {
         "fence", "unfence", "stop_api", "stop_channel", "start_previous_api", "start_previous_channel",
-        "release_api", "release_channel", "start_api", "start_channel"}
+        "release_api", "release_channel", "start_api", "start_channel", "protect_reversal"}
 
 # Only the two fixture byte hashes and the maintenance lease are synthetic.
 # systemctl, unit paths, PID state, jobs, drop-ins and boot ID come from the kernel and PID 1.
@@ -112,9 +112,30 @@ with patch.dict(STATIC_PINS, {n: digest(test_unit) for n in UNITS}):
     reader.release_one(CHANNEL)
     reader.start_released_channel()
     assert all(reader.observe(name) == "active" for name in UNITS)
-    reader.stop_channel()
-    reader.stop_released_api(channel_fenced=False)
     print("VM1_HANDOVER channel_held=true api_only_stop=true ordered_release=true")
+    # The same PID 1 must retain the live invocations while loading both
+    # guards. A return cannot create a gap between the two stop commands.
+    live = reader._pair()
+    with reader.protect_reversal(live):
+        protected = reversal_rows(reader)
+        for current, original in zip(protected, live):
+            assert current[:3] == ("active", True, True) and current[3:] == original[3:]
+        reader.stop_channel()
+        assert reversal_rows(reader)[0] == protected[0]
+        system("start", "--", CHANNEL, allowed=(1, 4, 5))
+        assert reader.observe(CHANNEL) == "inactive"
+        reader.stop_released_api(channel_fenced=True)
+    assert reader.units_fenced()
+    system("start", "--", target)
+    for name in UNITS:
+        assert reader.observe(name) == "inactive" and property_of(name, "ConditionResult") == "no"
+    system("stop", "--", target)
+    reader.release_one(API)
+    reader.start_released_api()
+    reader.release_one(CHANNEL)
+    reader.stop_released_api(channel_fenced=False)
+    assert not reader.units_fenced()
+    print("VM1_RETURN_FENCE pinned_invocations=true both_protected_before_stop=true dependency=condition_false")
     system("disable", "--", *UNITS)
     for name in UNITS:
         reader.path(name).parent.rmdir()

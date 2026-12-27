@@ -90,6 +90,22 @@ class ReaderTests(unittest.TestCase):
         self.assertTrue(self.check())
         self.assertEqual(self.calls, ["observed"])
 
+    def test_persistent_condition_on_active_reader_is_never_a_normal_readback(self):
+        guarded = (("active", True, True, self.pid, "1"*32), self.rows[1])
+        def read():
+            self.calls.append(1)
+            return True
+        with self.assertRaises(ValueError):
+            process.observe(guarded, self.roles, OLD, self.manifest, read)
+        with self.assertRaises(ValueError):
+            process.observe(guarded, self.roles, OLD, self.manifest, read, stopping=object())
+        with self.assertRaises(ValueError):
+            process.observe(guarded, self.roles, OLD, self.manifest, read, stopping=object(), origin=True)
+        self.assertFalse(self.calls)
+        with patch("vm1_reader_units.reversal_rows", side_effect=[guarded, self.rows]), self.assertRaises(ValueError):
+            process.observe(guarded, self.roles, OLD, self.manifest, read, stopping=object())
+        self.assertEqual(self.calls, [1])
+
     def test_original_group_exception_never_waives_launch_order(self):
         with patch.object(process, "started", return_value=self.current.lstat().st_ctime_ns), \
                 self.assertRaises(ValueError):

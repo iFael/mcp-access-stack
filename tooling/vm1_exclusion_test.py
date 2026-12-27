@@ -104,6 +104,28 @@ class ExclusionTests(unittest.TestCase):
                 patch("vm1_reader_probe.owner", return_value=self.rows), self.assertRaises(ValueError):
             exclusion.active_reader(self.rows)
 
+    def test_return_never_inherits_a_generic_running_api_observation(self):
+        with patch.object(exclusion, "running_api", return_value=(self.me, "a"*32)) as generic:
+            with self.assertRaises(ValueError):
+                exclusion.active_reader(self.rows, stopping=object())
+            generic.assert_not_called()
+
+    def test_stop_requires_same_invocation_and_actual_exclusive_descriptor_owner(self):
+        import vm1_reader_probe as probe
+        def identity(key):
+            return (("active", True, True, self.me, key*32), ("inactive", True, True, "0", ""))
+        guard = object()
+        with patch.object(probe, "PRIVATE_LEDGER", self.db), patch.object(probe, "NODE", Path(sys.executable)), \
+                patch("vm1_reader_units.reversal_rows", return_value=identity("b")) as pair:
+            with self.db.open("rb"), self.assertRaises(ValueError):
+                exclusion.active_reader(self.rows, stopping=guard)
+            with self.db.open("rb"), self.files[1].open("rb"), self.files[2].open("rb"):
+                self.assertEqual(exclusion.active_reader(self.rows, stopping=guard), (self.me, "b"*32))
+                pair.assert_called_with(guard)
+                pair.side_effect = [identity("b"), identity("c")]
+                with self.assertRaises(ValueError):
+                    exclusion.active_reader(self.rows, stopping=guard)
+
     def test_missing_open_sidecar_never_proves_reader_identity(self):
         import vm1_reader_probe as probe
         with patch.object(exclusion, "running_api", return_value=(self.me, "a"*32)), \
@@ -172,6 +194,17 @@ class ProtectedLedgerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ledger.preflight_ledger(self.path)
             connect.assert_not_called()
+
+    def test_reversal_uses_the_same_stop_context_on_both_sides_of_the_query(self):
+        rows = self.online()
+        guard = object()
+        with patch.object(exclusion, "active_reader", side_effect=[("222", "a"*32), ("222", "b"*32)]) as check:
+            with self.assertRaises(ValueError):
+                ledger.preflight_ledger(self.path, stopping=guard)
+        self.assertEqual(check.call_count, 2)
+        for args, kwargs in check.call_args_list:
+            self.assertEqual(args, (rows,))
+            self.assertEqual(kwargs, {"stopping": guard})
 
     def test_preflight_loses_its_reader_during_read_only_transaction(self):
         rows = self.online()

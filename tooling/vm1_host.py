@@ -247,6 +247,9 @@ class LinuxHost:
         require(source in (c.previous, c.target) and c.pointer() == source)
         key = "previousManifestSha256" if source == c.previous else "manifestSha256"
         self._check_node()
+        if any(row[0] == "active" and row[1] for row in rows):
+            require(source == c.target and self._handover is not None and self._handover.action == "revert")
+            return observe_processes(rows, self.roles, source, c.binding[key], check, stopping=self._units)
         return observe_processes(rows, self.roles, source, c.binding[key], check, origin=source == c.previous)
 
     def check_probe(self):

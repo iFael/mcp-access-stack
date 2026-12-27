@@ -153,7 +153,11 @@ class Handover:
             return self.c.pointer() == source and check(source, api, channel) is True
 
         require(self.host._attest(source, rows, readback) is True)
-        preflight_ledger(self.c.db.path)
+        if rows[0][1]:
+            require(not healthy and self.action == "revert")
+            preflight_ledger(self.c.db.path, stopping=self.units)
+        else:
+            preflight_ledger(self.c.db.path)
         self.guard()
         if not healthy:
             # Reject evidence of a later write *before* stopping either
@@ -191,6 +195,11 @@ class Handover:
         self.initial = rows
 
     def permit(self, c, operation, plan, boot, effect):
+        if effect == "protect_reversal":
+            require(self.action == "revert" and self.units._stopping is not None)
+            effect = "stop_channel" if self.initial[1][0] == "active" else "stop_api"
+        elif effect in ("stop_channel", "stop_api"):
+            self.units.require_reversal_pair()
         require(c is self.c and (operation, plan, boot) == self.units.scope
                 and c.record[self.action]["phase"] == effect)
         self.guard()
@@ -236,12 +245,14 @@ class Handover:
     def return_previous(self):
         c = self.c
         api, channel = self.initial
-        if channel[0] == "active":
-            self.save("stop_channel")
-            self.units.stop_channel()
         if api[0] == "active":
-            self.save("stop_api")
-            self.units.stop_released_api(channel_fenced=channel[1])
+            connected = channel[0] == "active"
+            self.save("stop_channel" if connected else "stop_api")
+            with self.units.protect_reversal(self.initial):
+                if connected:
+                    self.units.stop_channel()
+                    self.save("stop_api")
+                self.units.stop_released_api(channel_fenced=True)
         self.offline()
         self.save("fence")
         self.units.fence_units()
