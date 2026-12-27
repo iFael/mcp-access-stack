@@ -137,7 +137,9 @@ test(process.platform==="linux"
   assert.equal(result.run.sourceCommitSha,winner.sourceSha);
   assert.equal(result.run.status,"planned");
   assert.deepEqual(result.run.steps,[]);
-  assert.ok(!JSON.stringify(result).includes(ownerId));
+  assert.deepEqual(result.run.gates,[]);
+  for(const field of [ownerId,winner.decisionId,"payload_json","actor_id","create_idempotency_key"])
+    assert.ok(!JSON.stringify(result).includes(field));
   assert.equal((await read(id+"/events")).status,404);
   const ack=once(child,"message");
   child.send({kind:"put",id:slot});
@@ -163,17 +165,100 @@ test(process.platform==="linux"
   await stop((await launch(files({...close,receiptSha256:hash("wrong")}))).child);
   assert.equal(count(),1);
   const closed=await launch(files(close));
-  assert.equal((await (await closed.read(id)).json()).run.status,"failed");
+  const terminal=(await (await closed.read(id)).json()).run;
+  assert.equal(terminal.status,"failed");
+  assert.equal(terminal.targetRelease,"uc-"+digest);
+  assert.equal(terminal.lastSeq,2);
+  for(const field of [ownerId,close.decisionId,close.evidenceSha256,"actor_id","payload_json"])
+    assert.ok(!JSON.stringify(terminal).includes(field));
   await stop(closed.child);
   for(const d of [close,winner,{...decision(winner.runId)},{...decision(492),decisionId:winner.decisionId}]){
     await stop((await launch(files(d))).child);
     assert.equal(count(),2);
   }
-  await stop((await launch(files(decision(999)))).child);
+  // The immutable scope identifies the reservation even if its run's
+  // mutable blueprint reference disagrees. Use a disposable snapshot.
+  const copy=path.join(root,"mismatch.sqlite");
+  db.prepare("VACUUM INTO ?").run(copy);
+  const alternate=SqliteReleaseLedger.open({databasePath:copy,releaseRoot:path.join(root,"artifacts"),existingSchema:5});
+  const isolated=new ReleaseOrchestrator(alternate);
+  try{
+    alternate.run("UPDATE release_runs SET blueprint_id='mcp-v3-public-release' WHERE run_id=?",[id]);
+    assert.throws(()=>isolated.createRun({blueprintId:"mcp-v3-public-release",blueprintVersion:1,
+      sourceCommitSha:winner.sourceSha,idempotencyKey:"held-on-mismatch",targetRelease:"test",actorId:"actor"}),
+      {code:"RECONCILIATION_REQUIRED"});
+  }finally{isolated.close()}
+  const pending=decision(999);
+  await stop((await launch(files(pending))).child);
   assert.equal(count(),3);
   assert.equal(db.prepare("SELECT count(*) n FROM audit_log").get().n,3);
   assert.equal(db.prepare("SELECT count(*) n FROM step_attempts").get().n,0);
   assert.equal(db.prepare("SELECT max(version) v FROM schema_migrations").get().v,5);
   assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check,"ok");
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
+
+  // Applied or uncertain outcomes have no verified terminal record here.
+  // Neither a proposed success nor a new reservation may release the first.
+  const applied={...close,operationId:pending.operationId,decisionId:randomUUID(),
+    receiptSha256:hash(JSON.stringify(pending)),purpose:"uc-worker-confirm-staged",
+    evidenceSha256:hash("staging-observation")};
+  for(const d of [applied,decision(1000)]){
+    await stop((await launch(files(d))).child);
+    assert.equal(count(),3);
+  }
+  const held=await launch(files(pending));
+  assert.equal((await (await held.read(pending.operationId)).json()).run.status,"planned");
+  await stop(held.child);
+
+  // A complete pair must still match the original action and canonical payload.
+  // Roll back each synthetic case. The append-only triggers remain in force.
+  const probe=SqliteReleaseLedger.open({databasePath:file,releaseRoot:path.join(root,"artifacts"),existingSchema:5});
+  const view=new ReleaseOrchestrator(probe);
+  try{
+    const undo=new Error("undo synthetic gate");
+    assert.throws(()=>probe.transaction(()=>{
+      probe.run("INSERT INTO run_health_gates VALUES(?, 'extra', 'deployment', 'passed', '[]', '[]')",
+        [pending.operationId]);
+      assert.throws(()=>view.readRunReceipt(pending.operationId),{code:"RECONCILIATION_REQUIRED"});
+      throw undo;
+    }),e=>e===undo);
+    const receipt=hash(JSON.stringify(pending));
+    const event={decisionId:randomUUID(),digest:hash("close"),evidence:hash("review"),receipt};
+    const stamp=new Date().toISOString(), action="worker.confirmed_no_effect";
+    for(const [body,actor,date] of [
+      [JSON.stringify(event),ownerId,stamp],
+      [JSON.stringify({...event,extra:true}),ownerId,stamp],
+      [JSON.stringify({...event,receipt:hash("other")}),ownerId,stamp],
+      [JSON.stringify({...event,decisionId:pending.operationId}),ownerId,stamp],
+      [JSON.stringify(event),"usr_"+randomUUID(),stamp],
+      [JSON.stringify(event),ownerId,"different"],
+    ]){
+      const rollback=new Error("undo synthetic transaction");
+      assert.throws(()=>probe.transaction(()=>{
+        probe.run("UPDATE release_runs SET status='failed',last_seq=2,updated_at=? WHERE run_id=?",
+          [stamp,pending.operationId]);
+        probe.run("INSERT INTO run_events VALUES(?,2,?,?,?,?)",[pending.operationId,randomUUID(),action,body,stamp]);
+        probe.run("INSERT INTO audit_log VALUES(?,?,2,?,?,?,?)",[randomUUID(),pending.operationId,actor,action,body,date]);
+        const intact=body===JSON.stringify(event)&&actor===ownerId&&date===stamp;
+        assert.throws(()=>view.readRunReceipt(pending.operationId),
+          {code:intact?"RUN_NOT_FOUND":"RECONCILIATION_REQUIRED"});
+        throw rollback;
+      }),e=>e===rollback);
+      assert.equal(count(),3);
+    }
+  }finally{view.close()}
+
+  // An event without an audit partner is invisible to an inner join.
+  // This fixture remains valid to SQLite but its receipt must be withheld.
+  db.prepare("INSERT INTO run_events VALUES(?,2,?,?,?,?)").run(pending.operationId,randomUUID(),
+    "worker.confirmed_no_effect","{}",new Date().toISOString());
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
+  const inconsistent=await launch(files(pending));
+  const response=await inconsistent.read(pending.operationId);
+  assert.equal(response.status,503);
+  assert.deepEqual(await response.json(),{error:"orchestrator_unavailable"});
+  assert.deepEqual((await (await inconsistent.read()).json()).runs,[]);
+  await stop(inconsistent.child);
+  assert.equal(count(),4);
+  assert.equal(db.prepare("SELECT count(*) n FROM audit_log").get().n,3);
 });
