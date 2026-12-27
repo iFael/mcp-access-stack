@@ -201,6 +201,32 @@ stays in `paused_outcome_unknown`. The simulated return neither proves
 publisher exclusion nor supplies the provider manifest or alias inventory.
 The fixture verifies that the same reservation and history remain held.
 
+### Filesystem isolation in a disposable v5 reader
+
+Bind the decision to the path resolved by the ledger inside the actual
+reader. With a systemd private state directory the configured path can
+traverse an alias. The resolved parent can be under `/var/lib/private`.
+The configured name and the resolved name are different decision inputs
+even when they currently address the same file. Do not accept both forms
+or derive a trusted path from the decision.
+
+The isolated Linux rehearsal uses a synthetic v5 ledger and a fresh
+read-only mount for one invocation. It starts empty. The administrator
+separates that directory from the next startup view **before** placing
+any test instruction. The detached directory has the reserved sibling
+name `worker-reservation-held`. A private binding can remain visible to
+the original process even when a host lookup or a subsequent invocation
+sees an empty directory. Removal must deny further receipt reads while
+preserving the reservation. Reuse of a numeric service UID must never
+confer a previous instruction.
+
+No such mount or startup coordination is configured in the service.
+The host must identify the real invocation and verify isolation, revocation,
+reader access and the absolute path independently. An ordinary restart,
+a shared group directory or a copy of a decision does not establish these
+properties. Keep the production configuration private. The rehearsal
+neither enables inherited settings nor authorizes a provider write.
+
 ### Completed Worker checks
 
 The default `no-action` starts no jobs. The remaining manual choices, `deploy` and `oracle-workflow-read-enrollment`, both write to production. Neither is a diagnostic or a private staging operation.

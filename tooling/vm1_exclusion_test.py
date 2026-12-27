@@ -64,6 +64,57 @@ class ExclusionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 exclusion.no_worker_decision()
 
+    def test_detached_binding_blocks_even_after_removal_from_the_startup_view(self):
+        held = self.root / "worker-reservation-held"
+        with patch.object(exclusion, "protected_directory", lambda p: require(p.is_dir() and not p.is_symlink())):
+            self.reservation.mkdir()
+            self.slot.write_bytes(b"unread")
+            self.reservation.rename(held)
+            self.reservation.mkdir()
+            with self.assertRaises(ValueError):
+                exclusion.no_worker_decision()
+            self.assertEqual((held / exclusion.BINDING).read_bytes(), b"unread")
+            (held / exclusion.BINDING).unlink()
+            with self.assertRaises(ValueError):
+                exclusion.no_worker_decision()
+            held.rmdir()
+            held.symlink_to("missing")
+            with self.assertRaises(ValueError):
+                exclusion.no_worker_decision()
+            held.unlink()
+            exclusion.no_worker_decision()
+
+    def test_startup_directory_replaced_during_permission_check_blocks(self):
+        self.reservation.mkdir()
+        def check(path):
+            require(path.is_dir() and not path.is_symlink())
+            if path == self.reservation:
+                path.rename(self.root / "other")
+                path.mkdir()
+        with patch.object(exclusion, "protected_directory", side_effect=check), self.assertRaises(ValueError):
+            exclusion.no_worker_decision()
+
+    def test_same_empty_names_in_a_different_mount_do_not_qualify(self):
+        self.reservation.mkdir()
+        reader = self.root / "other"
+        projected = reader / "root" / self.reservation.relative_to("/")
+        projected.mkdir(parents=True)
+        with self.assertRaises(ValueError):
+            exclusion.reader_worker_view(reader)
+        (projected / exclusion.BINDING).symlink_to("missing")
+        with self.assertRaises(ValueError):
+            exclusion.reader_worker_view(reader)
+
+    def test_reader_view_cannot_change_during_descriptor_scan(self):
+        self.reservation.mkdir()
+        def replace(*args, **kwargs):
+            self.reservation.rename(self.root / "unrelated")
+            self.reservation.mkdir()
+        with patch.object(exclusion, "running_api", return_value=(self.me, "a"*32)), \
+                patch("vm1_reader_probe.owner", return_value=self.rows), \
+                patch.object(exclusion, "exclusive", side_effect=replace), self.assertRaises(ValueError):
+            exclusion.active_reader(self.rows)
+
     @contextmanager
     def peer(self, program, path):
         worker = subprocess.Popen((sys.executable, "-I", "-B", "-c",
