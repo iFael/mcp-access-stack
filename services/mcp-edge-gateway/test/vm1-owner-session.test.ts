@@ -28,12 +28,11 @@ class Store implements AccountStorage {
 const repositoryId = "repo_a3c7aaa6-9fb9-4d06-ba79-29f3c4cf1767";
 const originSha = "1e9cf46ad49287450d03ca697655e141abc89aed";
 const purpose = "vm1-first-session-v2";
-const challenge = () => randomBytes(32).toString("hex");
+const challenge = () => Array.from(randomBytes(32), n => n.toString(16).padStart(2, "0")).join("");
 const denied = "First VM1 owner session unavailable";
 
-async function example() {
+async function example(origin = "https://issuer.invalid/", client_name = "Disposable", redirect_uri = "http://127.0.0.1:32451/test") {
   const raw = new Store();
-  const origin = "https://issuer.invalid/";
   const api = origin + "mcp";
   const config = { publicBaseUrl: new URL(origin), mcpPath: "/mcp", ownerSecret: challenge(),
     resourceName: "unit", scopes: ["workspaces:read"], accessTokenTtlSeconds: 90, refreshTokenTtlSeconds: 180 };
@@ -47,8 +46,7 @@ async function example() {
   await login.activateSingleUser(owner.id);
   const post = (path: string, body: string | URLSearchParams) => login.handle(
     new Request(origin + path, { method: "POST", body }));
-  const redirect_uri = "http://127.0.0.1:32451/test";
-  const registered = await post("register", JSON.stringify({ client_name: "Disposable", redirect_uris: [redirect_uri] }));
+  const registered = await post("register", JSON.stringify({ client_name, redirect_uris: [redirect_uri] }));
   const { client_id } = await registered!.json() as { client_id: string };
   const fields = { client_id, resource: api, redirect_uri };
   const verifier = challenge();
@@ -94,7 +92,7 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-describe("First VM1 observation (not registered or routable)", () => {
+describe("First VM1 observation core", () => {
   it.each(["prepare", "activate", "revert"])("binds the verified session to %s and emits no owner or secret", async action => {
     const { observer, raw, config, scope, request } = await example();
     const bound = { ...scope, action };
@@ -359,8 +357,7 @@ describe("First VM1 observation (not registered or routable)", () => {
   });
 });
 
-// Only the test and the unregistered composition import this factory. Exercise
-// the routed writes through McpSession rather than its private storage adapter.
+// Exercise routed writes through McpSession with the import-only fixture.
 jest.unstable_mockModule("cloudflare:workers", () => ({
   WorkerEntrypoint: class {},
   DurableObject: class { constructor(protected readonly ctx: unknown) {} },
@@ -412,7 +409,7 @@ async function gatewayExample() {
   return { bound, raw, request, scope, project, rename, logout, ctx, env, firstOwnerGateway };
 }
 
-describe("Dormant VM1 gateway composition", () => {
+describe("VM1 gateway fixture for the three disabled maintenance phases", () => {
   it.each(["prepare", "activate", "revert"])("records a restored project change during %s", async action => {
     const { bound, raw, project, scope, request, rename } = await gatewayExample();
     const session = await bound.open(request, { ...scope, action });
@@ -486,5 +483,145 @@ describe("Dormant VM1 gateway composition", () => {
     const session = await bound.open(request, scope);
     try { expect((await session.check(challenge(), 1)).authorizes).toBe(false); }
     finally { session.close(); }
+  });
+});
+
+const issuedBy = "https://mcp-access-stack.rafaeldamasio77.workers.dev/";
+const trial = "6c163088-33eb-4f0a-bc73-38c0bd6e2e53";
+const name = "VM1 - observacao sem troca - 6c163088";
+const header = "X-MCP-VM1-Observation";
+const target = "419385503a9f9c47d8613d5ec183f94940d85564";
+const record = "vm1:first-owner:v1:" + trial + ":prepare";
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+async function pilotExample(clientName = name, redirect = "http://127.0.0.1:34791/callback") {
+  const { default: worker, McpSession } = await import("../src/index.js");
+  const { MCP_CONTRACT_ROLLOUT_STORAGE_KEY, EXPECTED_MCP_CONTRACT_REVISION } = await import("../src/contract-compatibility.js");
+  const { raw, request, scope, config, channel, clientKey } = await example(issuedBy, clientName, redirect);
+  await raw.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, { version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION });
+  await raw.put("account:user-repositories:" + scope.ownerId, [repositoryId]);
+  let cold: Promise<unknown> | undefined;
+  const work: Promise<unknown>[] = [];
+  const ctx = {
+    storage: raw, getWebSockets: () => [],
+    blockConcurrencyWhile(fn: () => Promise<unknown>) { cold = fn(); return cold; },
+    waitUntil(p: Promise<unknown>) { work.push(p); },
+  } as unknown as ConstructorParameters<typeof McpSession>[0];
+  const get = jest.fn(() => actor);
+  const env = {
+    MCP_PUBLIC_BASE_URL: issuedBy, MCP_EDGE_ENABLED: "true",
+    MCP_OWNER_OAUTH_SCOPES: config.scopes.join(","),
+    MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS: String(config.accessTokenTtlSeconds),
+    MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS: String(config.refreshTokenTtlSeconds),
+    MCP_OWNER_RESOURCE_NAME: config.resourceName,
+    MCP_SESSION: { idFromName: () => "singleton", get },
+  } as unknown as ConstructorParameters<typeof McpSession>[1];
+  const actor = new McpSession(ctx, env);
+  await cold;
+  const nonce = challenge();
+  const headers = new Headers(request.headers);
+  headers.set(header, trial + "." + nonce);
+  const call = (h = headers, url = request.url, method = "GET") =>
+    worker.fetch(new Request(url, { headers: h, method, signal: channel.signal }), env);
+  return { call, headers, work, channel, actor, raw, scope, nonce, get, clientKey, env, ctx };
+}
+
+describe("One-use VM1 session observation on the gateway", () => {
+  const Normal = Response;
+  beforeEach(() => {
+    // Node Response has no Workers-specific upgrade response.
+    globalThis.Response = class extends Normal {
+      constructor(body: BodyInit | null, init?: ResponseInit & { webSocket?: unknown }) {
+        if (init?.status !== 101) { super(body, init); return; }
+        super(null);
+        Object.defineProperty(this, "status", { value: 101 });
+        Object.defineProperty(this, "webSocket", { value: init.webSocket });
+      }
+    } as typeof Response;
+  });
+  afterEach(() => { globalThis.Response = Normal; });
+
+  it("fixes the observation plan and sends a negative authority bit only after three live checks", async () => {
+    const { call, work, raw, scope, nonce, headers, get } = await pilotExample();
+    const result = await call();
+    expect(result.status).toBe(101);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect((result as Response & { webSocket?: unknown }).webSocket).toBeDefined();
+    await Promise.all(work);
+    const socket = Pair.latest;
+    const id = await raw.get(record);
+    const iat = JSON.parse(Buffer.from(headers.get("authorization")!.split(".")[1]!, "base64url").toString()).iat * 1000;
+    const plan = digest(["vm1-observation-only-v1", repositoryId, trial, "prepare", originSha, target, 3, 90]);
+    expect(plan).toBe("7ed081807a45d5a4b0be1c87538f40819d03c337df131cac533e91c1e05e9fe5");
+    const hash = digest([purpose, repositoryId, scope.ownerId, trial, "prepare", originSha, target, plan, nonce, iat, iat + 90000]);
+    const frames = socket.replies.map(v => JSON.parse(v));
+    expect(frames).toHaveLength(4);
+    for (let i = 0; i < 3; i++) {
+      expect(frames[i]).toEqual(["vm1-owner-probe-v1", id, hash, i + 1, expect.stringMatching(/^[a-f0-9]{64}$/u)]);
+    }
+    expect(frames[3]).toEqual(["vm1-owner-observed-v1", id, hash, 3, false]);
+    expect(socket.readyState).toBe(3);
+    expect((await call()).status).toBe(404);
+    expect(await raw.get(record)).toBe(id);
+  });
+
+  it("rejects unrelated clients, wrong callback paths and unsigned requests before consumption", async () => {
+    for (const [label, redirect] of [["Unrelated"], [name, "http://127.0.0.1:34251/other"], [name]]) {
+      const { call, headers, raw } = await pilotExample(label, redirect);
+      if (label === name && !redirect) headers.set("authorization", "Bearer invalid");
+      const res = await call();
+      expect([res.status, await res.text(), await raw.get(record)]).toEqual([404, "", undefined]);
+    }
+  });
+  it("blocks non-canonical handshakes at the outer worker and again at the actor", async () => {
+    const { get, call, headers, env, actor, raw } = await pilotExample();
+    for (const [key, value] of [[header, trial], [header, randomUUID() + "." + challenge()], ["upgrade", ""],
+      ["cookie", "test=1"], ["origin", issuedBy], ["sec-websocket-protocol", "other"], ["authorization", ""]] as const) {
+      const h = new Headers(headers);
+      h.set(key, value);
+      expect((await call(h)).status).toBe(404);
+      expect((await actor.fetch(new Request(issuedBy + "mcp", { headers: h }))).status).toBe(404);
+    }
+    for (const url of [issuedBy + "mcp?a=1", issuedBy + "health", "https://other.invalid/mcp"]) {
+      expect((await call(headers, url)).status).toBe(404);
+    }
+    expect((await call(headers, issuedBy + "mcp", "POST")).status).toBe(404);
+    env.MCP_EDGE_ENABLED = "false";
+    expect((await call()).status).toBe(404);
+    expect(get).not.toHaveBeenCalled();
+    expect(await raw.get(record)).toBeUndefined();
+  });
+  it.each(["access", "registration", "future", "redirect", "method"])("rejects a stale or altered %s before any claim", async how => {
+    const { call, raw, clientKey } = await pilotExample();
+    const row = await raw.get<{ client_id_issued_at: number }>(clientKey);
+    expect(row).toBeDefined();
+    if (how === "access") jest.spyOn(Date, "now").mockReturnValue(Date.now() + 90_000);
+    if (how === "registration") await raw.put(clientKey, { ...row, client_id_issued_at: row!.client_id_issued_at - 300 });
+    if (how === "future") await raw.put(clientKey, { ...row, client_id_issued_at: row!.client_id_issued_at + 60 });
+    if (how === "method") await raw.put(clientKey, { ...row, token_endpoint_auth_method: "private_key_jwt" });
+    if (how === "redirect") await raw.put(clientKey, { ...row, redirect_uris: ["http://localhost:34567/callback"] });
+    expect((await call()).status).toBe(404);
+    expect(await raw.get(record)).toBeUndefined();
+  });
+  it("refuses another actor over the pilot handle", async () => {
+    const { McpSession } = await import("../src/index.js");
+    const { ctx, env } = await pilotExample();
+    expect(() => new McpSession(ctx, env)).toThrow(denied);
+  });
+  it.each(["logout", "disconnect"])("reports no completion after %s and consumes the observation", async how => {
+    const { call, headers, channel, work, raw, actor } = await pilotExample();
+    expect((await call()).status).toBe(101);
+    if (how === "logout") {
+      const revoke = await actor.fetch(new Request(issuedBy + "revoke", {
+        method: "POST", body: new URLSearchParams({ token: headers.get("authorization")!.slice(7) }),
+      }));
+      expect(revoke.status).toBe(200);
+      expect(await raw.get(record)).toBe(false);
+    } else channel.abort();
+    await Promise.all(work);
+    expect(Pair.latest.readyState).toBe(3);
+    expect(Pair.latest.replies.join("")).not.toContain("vm1-owner-observed");
+    expect(await raw.get(record)).toBeDefined();
+    expect((await call()).status).toBe(404);
   });
 });

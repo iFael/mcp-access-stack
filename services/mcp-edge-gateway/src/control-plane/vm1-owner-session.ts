@@ -1,6 +1,6 @@
 /**
- * Dormant first-update observer. No route, binding or runtime registration.
- * A future parent must own the connection and mediate ALL account and OAuth
+ * First-update observer. Only the fixed pilot may return an observation frame.
+ * The parent owns the connection and must mediate ALL account and OAuth
  * writes through one instance in the same transactional actor. An observation
  * alone cannot grant an approval, hold a host fence or authorize an effect.
  */
@@ -149,7 +149,11 @@ function ownerConnection(active: Observation, scope: string) {
     });
     live();
   }
-  return { peer, live, confirm };
+  function observed(sequence: number) {
+    live();
+    socket.send(JSON.stringify(["vm1-owner-observed-v1", active.id, scope, sequence, false]));
+  }
+  return { peer, live, confirm, observed };
 }
 
 // Cover storage as well as the client's reply. A delayed operation may
@@ -167,7 +171,8 @@ async function bounded<T>(active: Observation, verify: () => Promise<T>, limit =
   }
 }
 
-function session(raw: AtomicStorage, active: Observation, owner: string, pin: Pin, scopeSha256: string, started: number) {
+function session(raw: AtomicStorage, active: Observation, owner: string, pin: Pin, scopeSha256: string, started: number,
+  reportAfter?: number) {
   let last = started;
   let busy = false;
   const challenges = new Set<string>();
@@ -197,6 +202,7 @@ function session(raw: AtomicStorage, active: Observation, owner: string, pin: Pi
         client.live();
         const issuedAt = Date.now();
         ensure(start <= issuedAt && issuedAt < pin.expires && issuedAt - start < liveMs);
+        if (sequence === reportAfter) client.observed(sequence);
         last = issuedAt;
         busy = false;
         return Object.freeze({ kind: "vm1-first-session-check-v2", observationId: active.id, scopeSha256,
@@ -209,8 +215,22 @@ function session(raw: AtomicStorage, active: Observation, owner: string, pin: Pi
   });
 }
 
+async function verifyPilotClient(tx: AccountStorage, pin: Pin, name: string, issued: number) {
+  const client = await tx.get<{ client_name?: unknown; client_id_issued_at?: unknown; redirect_uris?: unknown;
+    token_endpoint_auth_method?: unknown }>("owner:client:" + pin.client);
+  ensure(client?.client_name === name && client.token_endpoint_auth_method === "none" &&
+    positive(client.client_id_issued_at) && client.client_id_issued_at * 1000 <= issued &&
+    issued - client.client_id_issued_at * 1000 < 300_000 &&
+    Array.isArray(client.redirect_uris) && client.redirect_uris.length === 1);
+  const uri: unknown = client.redirect_uris[0];
+  ensure(typeof uri === "string");
+  const port = new URL(uri).port;
+  ensure(Number(port) >= 1024 && uri === "http://127.0.0.1:" + port + "/callback");
+}
+
 /** Instantiate once per authority actor. Never expose storage or open to callers. */
-export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthConfig) {
+export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthConfig,
+  pilot?: Readonly<{ clientName: string; checks: number }>) {
   const publicBaseUrl = new URL(trusted.publicBaseUrl.href);
   ensure(publicBaseUrl.protocol === "https:" && publicBaseUrl.href === publicBaseUrl.origin + "/" &&
     trusted.mcpPath === "/mcp" && trusted.scopes.includes("workspaces:read"));
@@ -266,7 +286,9 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
         const pin = await raw.transaction(async tx => {
           obs.live();
           ensure(await tx.get(scope.marker) === undefined);
-          const result = await authenticate(reader(tx, obs.watch), config, snapshot, scope.ownerId);
+          const view = reader(tx, obs.watch);
+          const result = await authenticate(view, config, snapshot, scope.ownerId);
+          if (pilot) await verifyPilotClient(view, result, pilot.clientName, scope.issued);
           obs.live();
           ensure(Date.now() < Math.min(scope.expires, result.expires));
           await tx.put(scope.marker, obs.id);
@@ -276,7 +298,7 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
       }, Math.min(liveMs, scope.expires - started));
       const end = Date.now();
       ensure(started <= end && end - started < liveMs && end < pin.expires);
-      return session(raw, obs, scope.ownerId, pin, scopeSha256, end);
+      return session(raw, obs, scope.ownerId, pin, scopeSha256, end, pilot?.checks);
     } catch {
       next?.stop();
       throw unavailable();
