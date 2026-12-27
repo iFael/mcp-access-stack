@@ -86,6 +86,49 @@ Its reader identities, reader unit files and policy file are isolated test
 witnesses. Qualify the live host separately. None of these steps enrolls
 the supervisor or authorizes runtime preparation, activation or VM2 work.
 
+### Inactive directories and unprivileged stage
+
+The import-only [layout library](vm1_layout.py) targets the original VM1
+after the static verifier from [#609](https://github.com/iFael/mcp-access-stack/pull/609)
+has been installed and checked. It has no service, CLI or enrollment path.
+No application or workflow calls it. Use it only with a separate, specific
+administrative decision and exclusive control of these paths. Keep the
+installed verifier, its predecessor and the denial policy intact.
+
+On two clean, unprivileged builders at the same eligible main SHA, use the
+bundle command above with `--layout` and separately with `--stage`. Compare
+both archives byte for byte, including the embedded `stage.pyz`. Authenticate
+the two digests independently before import. On VM1 the administrator must
+keep the verified ZIP immutable throughout use and run isolated Python
+with `-I -B -S`. Never import from the runtime, a writable checkout or a
+controller-supplied module path.
+
+1. Open the verified library with `open_layout(stage_digest)`. Call
+   `run("inspect")` first. Only `absent` supplies an observation suitable for
+   creation. A busy lock, missing history, occupied input slot, changed
+   services, reserved Worker, mismatched predecessor or verifier blocks
+   the operation. Kernel lock verification requires the host PID and mount
+   namespaces. The library never opens the ledger or snapshot contents.
+2. With explicit authorization, pass that observation once to
+   `run("prepare", observation)`. This creates only the private `sealed`
+   child and `/var/lib/mcp-vm1-sealed-artifacts` (root 0700), followed by
+   the verified `stage.pyz` beside `verify.pyz` (root 0444). Anonymous
+   file publication must work without replacement. Keep the returned
+   `prepared_inactive` receipt private. Confirm `present` by inspection.
+   The stage user, scratch area, supervisor, authority, writer exclusion
+   and runtime handover remain separate. No unit starts or reloads.
+3. Only a separately approved withdrawal while idle can use
+   `run("withdraw", receipt)`. It checks the original readers, history,
+   lock, file identities and empty directories again before each removal.
+   Confirm `withdrawn` and inspect for `absent`. Inspection never supplies
+   a withdrawal receipt. Neither an existing installation nor replacement
+   bytes establish ownership of an item.
+
+On interruption, unexpected state or lost response, inspect and preserve
+the original evidence. A partial or occupied layout requires independent
+reconciliation. Never retry, replace a file, change modes or clear a directory
+to make the inspection pass. This step grants no maintenance authority.
+
 ## Authority
 
 `vm1_coordinator.prepare(host)` runs inside an independently provisioned
