@@ -431,6 +431,12 @@ const unrelated=v(2,"ordinary"),alias={...v(3),preview_alias:tag,annotations:{"w
 const read=(items)=>async url=>{if(!url.startsWith("https://api.cloudflare.com/client/v4/accounts/"+"e".repeat(32)+"/workers/workers/mcp-access-stack/versions?"))throw Error("URL unexpected");const m=url.match(/page=(\d+)&per_page=(\d+)$/),page=+m[1],per_page=+m[2];return {success:true,result:items.slice((page-1)*per_page,page*per_page),result_info:{page,per_page,total_count:items.length,total_pages:Math.max(1,Math.ceil(items.length/per_page))}};};
 const noMetadata=f=>async url=>{const data=await f(url);delete data.result_info;return data;};
 const cases=[
+ ["provider error blocks staging even on a successful HTTP status",[unrelated],null,"INVENTORY_ERRORS",
+   f=>async url=>({...await f(url),errors:[{message:"private"}]})],
+ ["unexpected error object blocks activation",[unrelated,wanted],wanted.id,"INVENTORY_ERRORS",
+   f=>async url=>({...await f(url),errors:{}})],
+ ["error on the last empty page blocks the operation",[unrelated],null,"INVENTORY_ERRORS",
+   f=>async url=>({...await f(url),errors:url.includes("?page=2&")?[{}]:[]})],
  ["before/0, alias and message ignored",[unrelated,alias],null,null],
  ["unrelated write and candidate on page 2",[unrelated,alias,wanted],wanted.id,null],
  ["zero after upload",[unrelated,alias],wanted.id,"CANDIDATE_NOT_OBSERVED"],

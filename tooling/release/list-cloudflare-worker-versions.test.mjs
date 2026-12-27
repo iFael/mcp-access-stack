@@ -218,7 +218,7 @@ function fixture(options = {}) {
     assert.equal(url, versionsRoot + "/versions?page=1&per_page=20");
     versions++;
     const items = (versions === 2 && options.later ? options.later : options.first ?? [1, 2])
-      .map(n => ({ id: VERSION(n), number: 100 - n, source: "api", created_on: "2026-01-01T00:00:00Z" }));
+      .map(n => ({ id: VERSION(n), number: 100 - n + (options.renumber ? versions : 0), source: "api", created_on: "2026-01-01T00:00:00Z" }));
     return Response.json(options.badList ?? { success: true, result: items, errors: [] });
   };
   return { calls, run: () => inventoryGatewayTraffic(args, fetchImpl) };
@@ -257,6 +257,44 @@ test("requires the same collection shape as the protected stage and names only t
     [{ badList: { success: true, result: { items: [createItem(1)] } } }, "RESPONSE_SHAPE_INVALID"],
     [{ badList: { success: true, result: [createItem(1)], result_info: { count: 2 } } }, "PAGINATION_COUNT_MISMATCH"],
   ]) await assert.rejects(fixture(params).run(), e => formatInventoryError(e) === "cloudflare_inventory: " + code);
+});
+
+test("a null errors field on a positive numbered collection is explicitly reported, never exhaustive", async () => {
+  const items = [{ id: VERSION(1), number: 91 }, { id: VERSION(2), number: 90 }];
+  const result = await fixture({ badList: { success: true, result: items, errors: null,
+    result_info: { page: 1, per_page: 20, total_pages: 1, count: 2 } } }).run();
+  assert.equal(result.versionErrorsField, "null");
+  assert.equal(result.status, "bounded_partial");
+  assert.equal(result.traffic.firstListed, true);
+});
+
+for (const [name, change, code] of [
+  ["reported error", { errors: [{ message: "private" }] }, "VERSIONS_ERRORS"],
+  ["bad error field", { errors: {} }, "VERSIONS_ERRORS_SHAPE"],
+  ["missing sequence", { errors: null, result: [createItem(1)] }, "VERSION_NUMBERS_UNVERIFIED"],
+  ["duplicate sequence", { errors: null, result: [{ id: VERSION(1), number: 9 }, { id: VERSION(2), number: 9 }] }, "VERSION_NUMBERS_UNVERIFIED"],
+  ["negative result", { errors: null, success: false }, "RESPONSE_SHAPE_INVALID"],
+  ["malformed list", { errors: null, result: {} }, "RESPONSE_SHAPE_INVALID"],
+]) test("reports only independently checked traffic on " + name, async () => {
+  const f = fixture({ badList: { success: true, result: [{ id: VERSION(1), number: 1 }], ...change } });
+  await assert.rejects(f.run(), err => {
+    assert.equal(err.code, code);
+    assert.deepEqual(err.trafficOnly, { deploymentId: VERSION(3), versionId: VERSION(1), percentage: 100 });
+    assert.doesNotMatch(JSON.stringify(err), /private|firstListed/u);
+    return true;
+  });
+  assert.equal(f.calls.filter(q => q.endsWith("/deployments")).length, 2);
+});
+test("an ambiguous list and changed traffic yield no evidence", async () => {
+  for (const change of [
+    { envelope: { errors: null } },
+    { badList: { success: true, errors: [{}], result: [] }, after: [{ ...active, id: VERSION(4) }] },
+    { badList: { success: true, errors: [{}], result: [] }, after: [] },
+  ]) await assert.rejects(fixture(change).run(), err => err instanceof InventoryError && !err.trafficOnly);
+});
+test("a changed version number on the same IDs cannot be reconciled", async () => {
+  const f = fixture({ renumber: true });
+  await assert.rejects(f.run(), err => err.code === "INVENTORY_CHANGED" && !err.trafficOnly);
 });
 
 test("reports an active version separately from a newer unserved version", async () => {
