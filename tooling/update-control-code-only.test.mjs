@@ -210,6 +210,7 @@ const invalid = {
   "declarative class management": s => s.version.exports = { default: { type: "worker" } },
   "unreconciled class transfer": s => s.version.exports_reconciliation = { transferred: ["example"] },
   "unreviewed top level setting": s => s.version.limits = { cpu_ms: 20 },
+  "usage model allowed for observation only": s => s.version.usage_model = "standard",
   "unknown routing setting": s => s.version.assets.config.extra = true,
   "non-default routing": s => s.version.assets.config.run_worker_first = true,
   "hidden asset changes": s => s.version.assets.extra = true,
@@ -1258,7 +1259,8 @@ test("release never retries an uncertain read or uses a previous operation", asy
 
 function originFixture() {
   const f = reviewedRelease();
-  f.event.inputs.operation = "inspect-worker-origin";
+  f.event.inputs.operation = "inspect-worker-model";
+  f.state.version.usage_model = "standard";
   f.parents = [{ sha: f.reference.source }];
   const send = f.send;
   f.send = async (url, init) => {
@@ -1269,15 +1271,16 @@ function originFixture() {
     return Response.json(head);
   };
   const prior = { ...structuredClone(f.prior), id: 24, head_sha: "8".repeat(40) };
-  f.queue.push(prior);
-  f.reference.diagnosticRuns.push([prior.id, prior.head_sha]);
+  const held = { ...structuredClone(f.prior), id: 25, head_sha: "7".repeat(40) };
+  f.queue.push(prior, held);
+  f.reference.diagnosticRuns.push([prior.id, prior.head_sha], [held.id, held.head_sha]);
   Object.assign(f.reference, { observationOnly: true, origin,
     deployment: f.state.deployment.id, css: hash(f.state.asset.css),
     previousJs: hash(Buffer.from(f.state.version.modules[0].content_base64, "base64")) });
   return f;
 }
 
-test("a single owner dispatch over six reconciled runs observes the reviewed origin without publishing", async () => {
+test("a fresh owner inspection after seven spent runs observes the reviewed standard model without publishing", async () => {
   const f = originFixture();
   await f.diagnose();
   assertPrivate(f);
@@ -1289,6 +1292,10 @@ test("a single owner dispatch over six reconciled runs observes the reviewed ori
   assert.equal(f.observations().length, 2);
   for (const o of f.observations()) {
     assert.ok(o.stable && o.flags.originDeployment && o.flags.originModule && o.flags.originCss);
+    assert.equal(o.usageModel, "standard");
+    assert.ok(o.flags.standardUsageModel && o.flags.knownVersionFields);
+    assert.deepEqual(o.unsupportedSettings, []);
+    assert.equal(o.extraVersionFields, 0);
     assert.ok(o.flags.namespaceMatch && o.flags.sqlite && o.retiredPairProjected);
   }
   assert.ok(f.calls.every(c => !/upload|\/objects|\/query|\/secrets|\/export/.test(c.path)));
@@ -1297,6 +1304,7 @@ test("a single owner dispatch over six reconciled runs observes the reviewed ori
 
 for (const [label, change] of Object.entries({
   "old selector": f => f.event.inputs.operation = "qualify-module-assets",
+  "spent origin selector": f => f.event.inputs.operation = "inspect-worker-origin",
   "old profile": f => delete f.reference.observationOnly,
   "different origin": f => f.env.MCP_UPDATE_CONTROL_PUBLIC_URL = origin.replace("example", "other"),
   "unapproved start": f => f.reference.authorized = f.clock + 1,
@@ -1353,4 +1361,53 @@ for (const [label, change] of Object.entries({
   assert.doesNotMatch(JSON.stringify(f.records), /MCP_OWNER_TOKEN|REPROVISION_HMAC|Bearer |unknown-key/);
   if (label === "wrong release" || label === "wrong deployment" || label === "account transfer")
     assert.ok(!f.calls.some(c => c.path.includes("/versions/")));
+});
+
+for (const [label, input, category] of [
+  ["missing", undefined, "missing"], ["null", null, "invalid"], ["boolean", false, "invalid"],
+  ["integer", 1, "invalid"], ["empty", "", "invalid"], ["unexpected", "sensitive", "invalid"],
+  ["case", "Standard", "invalid"], ["whitespace", "standard ", "invalid"],
+  ["array", ["standard"], "invalid"], ["object", { name: "sensitive" }, "invalid"],
+  ["bundled", "bundled", "bundled"], ["unbound", "unbound", "unbound"],
+]) test("usage model stays read-only and blocks on " + label, async () => {
+  const f = originFixture();
+  if (input === undefined) delete f.state.version.usage_model;
+  else f.state.version.usage_model = input;
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.equal(f.observations().length, 2);
+  for (const o of f.observations()) {
+    assert.equal(o.usageModel, category);
+    assert.equal(o.flags.standardUsageModel, false);
+    assert.equal(o.retiredPairProjected, false);
+    assert.equal(o.inheritanceCount, null);
+  }
+  assert.equal(f.records.at(-1).status, "origin_hold");
+  assert.equal(f.records.at(-1).releaseAuthorized, false);
+  assert.equal(f.records.at(-1).attempted, false);
+});
+
+test("an unstable usage model cannot qualify or change the active subscription", async () => {
+  const f = originFixture();
+  f.intercept = async (url, r) => {
+    if (url.pathname.endsWith("/update-control.css")) f.state.version.usage_model = "bundled";
+    return r;
+  };
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.deepEqual(f.observations().map(o => [o.usageModel, o.stable]), [["standard", true], ["bundled", false]]);
+  assert.equal(f.records.at(-1).status, "origin_hold");
+});
+
+test("the spent release qualifier still refuses standard as an unreviewed setting", async () => {
+  const f = reviewedRelease();
+  f.state.version.usage_model = "standard";
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  for (const o of f.observations()) {
+    assert.equal(o.flags.knownVersionFields, false);
+    assert.deepEqual(o.unsupportedSettings, ["usage_model"]);
+    assert.equal(o.retiredPairProjected, false);
+    assert.equal(Object.hasOwn(o, "usageModel"), false);
+  }
 });
