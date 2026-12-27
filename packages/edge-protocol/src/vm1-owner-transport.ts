@@ -8,6 +8,7 @@ export type OwnerSocket = Readonly<{ hello: string; instance: string; generation
 export type OwnerBinding = OwnerSocket & Readonly<{ attempt: string; scope: string; until: number }>;
 type Payload =
   | ["wait"]
+  | ["waiting"]
   | ["stop"]
   | ["open", observation: string, expiry: number]
   | ["probe", challenge: string, sequence: number]
@@ -103,7 +104,7 @@ export function readOwnerFrame(
     return;
   const key = { hello, instance, generation, attempt, scope, until };
   const [a, b, c, d, e, f] = rest;
-  if ((tag === "wait" || tag === "stop") && !rest.length) return { key, payload: [tag] };
+  if ((tag === "wait" || tag === "waiting" || tag === "stop") && !rest.length) return { key, payload: [tag] };
   if (tag === "probe" && rest.length === 2 && ownerDigest(a) && positive(b) && b <= 65_536)
     return { key, payload: [tag, a, b] };
   if (!uuid(a) || !positive(b) || b > until) return;

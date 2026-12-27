@@ -167,12 +167,12 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
   }
   // Capture the actual pending attempt before any authentication awaits.
   // Unknown bearers and unrelated proposals cannot take or abort the slot.
-  async function match(request: Request, authenticate: () => Promise<{ input: unknown; digest: string }>) {
+  async function match(request: Request, authenticate: () => Promise<{ input: unknown; digest: string; attempt: string }>) {
     const slot = active;
     ensure(slot && !slot.busy && !slot.session);
     live(slot);
-    const { input, digest } = await authenticate();
-    ensure(slot === active && digest === slot.key.scope && !request.signal.aborted);
+    const { input, digest, attempt } = await authenticate();
+    ensure(slot === active && digest === slot.key.scope && attempt === slot.key.attempt && !request.signal.aborted);
     return open(request, input);
   }
   async function processFrame(current: Link, raw: string) {
@@ -201,6 +201,9 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
           busy: false,
         };
         confirmed(slot);
+        // Let the private caller release the proposal only once this actor
+        // actually has the matching wait. This conveys no owner observation.
+        current.socket.send(ownerFrame(key, ["waiting"]));
         return;
       }
       if (payload[0] === "stop") return end(slot, false);

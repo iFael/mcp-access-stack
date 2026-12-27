@@ -27,6 +27,7 @@ from sealed_slot import ARCHIVE, PLAN, plan_bytes
 from vm1_coordinator import Coordinator
 from vm1_handover import approve_scope, consumed, resolve
 import vm1_first_update as first
+import vm1_connector_peer as connector
 from vm1_membership import BINDING, continuity
 from vm1_membership_test import Window, uid
 from vm1_first_channel import LocalOwnerChannel, LocalOwnerStream
@@ -1068,6 +1069,112 @@ class LocalStream(LocalChannel):
                 with self.assertRaises(ValueError):
                     session.check()
                 self.assertTrue(session.closed)
+
+
+ARM_RELAY = """
+import json, os, socket, sys, uuid
+addr, mode = sys.argv[1:]
+peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+peer.settimeout(4)
+peer.connect(addr)
+raw = peer.recv(1024)
+if not raw:
+    sys.exit()
+while not raw.endswith(b"\\n"):
+    part = peer.recv(1024)
+    assert part
+    raw += part
+arm = json.loads(raw)
+assert list(arm) == ["kind", "scopeSha256", "expiresAt"] and arm["kind"] == "vm1-first-arm-v1"
+if mode == "silent":
+    assert not peer.recv(1)
+    sys.exit()
+answer = dict(kind="vm1-first-waiting-v1", scopeSha256=arm["scopeSha256"], expiresAt=arm["expiresAt"],
+              attemptId=str(uuid.uuid4()), authorizes=False)
+if mode == "grant":
+    answer["authorizes"] = 0
+if mode == "extra":
+    answer["route"] = 1
+if mode == "pin":
+    answer["scopeSha256"] = "a"*64
+if mode == "attempt":
+    answer["attemptId"] = "."
+if mode == "expiry":
+    answer["expiresAt"] -= 1
+data = json.dumps(answer, separators=(",", ":")).encode() + b"\\n"
+peer.sendall(data[:9])
+if mode == "fork":
+    pid = os.fork()
+    if not pid:
+        peer.sendall(data[9:])
+        os._exit(0)
+    assert os.waitpid(pid, 0)[1] == 0
+else:
+    peer.sendall(data[9:])
+assert not peer.recv(1)
+"""
+
+
+@unittest.skipUnless(os.getuid() and os.getgid(), "requires unprivileged local peer")
+class ConnectorPeer(unittest.TestCase):
+    def scope(self):
+        from maintenance_with_sealed_slot import REPOSITORY
+        now = time.time_ns()//1_000_000
+        return dict(kind="vm1-first-session-v2", repositoryId=REPOSITORY, ownerId="usr_" + uid(),
+                    operationId=uid(), action="prepare", originSha=LEGACY_RELEASE[0], mainSha="a"*40,
+                    intentSha256="b"*64, challengeSha256="d"*64, issuedAt=now-500, expiresAt=now+60000)
+
+    def exchange(self, scope, mode, deliver):
+        with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as server:
+            address = str(Path(folder) / "peer")
+            server.bind(address)
+            server.settimeout(5)
+            server.listen(1)
+            with subprocess.Popen([sys.executable, "-I", "-B", "-S", "-c", ARM_RELAY, address, mode]) as child:
+                worker = os.pidfd_open(os.getpid() if mode == "other" else child.pid)
+                try:
+                    with server.accept()[0] as peer:
+                        deadline = time.monotonic_ns() + (60_000_000 if mode == "silent" else 3_000_000_000)
+                        channel = connector.join(scope, peer, pid=child.pid, uid=os.getuid(), gid=os.getgid(),
+                                                 pidfd=worker, deliver=deliver, deadline_ns=deadline)
+                        try:
+                            self.assertEqual(channel.pin, digest(compact(list(scope.values()))))
+                            self.assertTrue(channel.handle is not None)
+                        finally:
+                            channel.close()
+                finally:
+                    os.close(worker)
+                    self.assertEqual(child.wait(6), 0)
+
+    def test_delivers_only_the_bound_proposal_after_the_ack(self):
+        for action in ("prepare", "activate", "revert"):
+            scope = dict(self.scope(), action=action)
+            sent = []
+            self.exchange(scope, "ok", lambda *args: sent.append(args))
+            (header, pin), = sent
+            self.assertNotIn(scope["ownerId"], header)
+            self.assertNotIn(scope["repositoryId"], header)
+            self.assertEqual(header.split(".")[:-1], ["first-v2", scope["operationId"], action, "a"*40, "b"*64,
+                                                       "d"*64, str(scope["issuedAt"]), str(scope["expiresAt"])])
+            self.assertEqual(pin, digest(compact(list(scope.values()))))
+
+    def test_cannot_use_different_process_even_with_identical_credentials(self):
+        for mode in ("other", "fork", "pin", "expiry", "extra", "attempt", "silent", "grant"):
+            sent = []
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                self.exchange(self.scope(), mode, lambda *args: sent.append(args))
+            self.assertEqual(sent, [])
+
+    def test_closed_on_an_unexpected_return_or_expired_scope(self):
+        with self.assertRaises(ValueError):
+            self.exchange(self.scope(), "ok", lambda *args: True)
+        for update in [dict(operationId=connector.PILOT), dict(mainSha=LEGACY_RELEASE[0]),
+                       dict(ownerId="owner"), dict(action="observe"), dict(expiresAt=1),
+                       dict(intentSha256="0"*64), dict(challengeSha256="a.b")]:
+            sent = []
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                self.exchange(dict(self.scope(), **update), "ok", lambda *args: sent.append(args))
+            self.assertEqual(sent, [])
 
 
 class FirstAttempt(unittest.TestCase):
