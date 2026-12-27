@@ -906,7 +906,7 @@ class TestSession:
                   "intentSha256", "challengeSha256", "issuedAt", "expiresAt")
         assert self.scope.keys() == set(fields)
         pin = digest(compact([self.scope[key] for key in fields]))
-        return self.rewrite(dict(kind="vm1-first-session-check-v1", observationId=self.identifier,
+        return self.rewrite(dict(kind="vm1-first-session-check-v2", observationId=self.identifier,
                                  scopeSha256=pin, challenge=challenge, sequence=sequence,
                                  issuedAt=self.c.w.now, sessionExpiresAt=self.scope["expiresAt"],
                                  active=True, authorizes=False))
@@ -1006,7 +1006,7 @@ class FirstAttempt(unittest.TestCase):
                 def sign(review):
                     self.assertTrue(c.session.probes)
                     self.assertEqual(c.session.scope, dict(
-                        kind="vm1-first-session-v1", repositoryId=c.w.repo["id"], ownerId=c.w.owner,
+                        kind="vm1-first-session-v2", repositoryId=c.w.repo["id"], ownerId=c.w.owner,
                         operationId=c.op, action=action, originSha=LEGACY_RELEASE[0],
                         issuedAt=c.w.record["issuedAt"], expiresAt=c.w.record["expiresAt"], **{
                             k: review[k] for k in ("mainSha", "intentSha256", "challengeSha256")}))
@@ -1030,6 +1030,17 @@ class FirstAttempt(unittest.TestCase):
                     return self.publish(c, review)
                 with self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c, sign):
                     self.fail("revoked")
+                self.assertTrue(c.session.closed)
+                self.assertFalse(c.events)
+
+    def test_old_issuer_cannot_confirm_client_liveness(self):
+        for action in ("prepare", "activate", "revert"):
+            with self.subTest(action=action), self.ready(action) as c:
+                def sign(review):
+                    c.session.rewrite = lambda reply: dict(reply, kind="vm1-first-session-check-v1")
+                    return self.publish(c, review)
+                with self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c, sign):
+                    self.fail("owner client presence not checked")
                 self.assertTrue(c.session.closed)
                 self.assertFalse(c.events)
 

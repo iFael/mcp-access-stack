@@ -43,7 +43,7 @@ function scopeFor(input: unknown) {
     return d.value as unknown;
   });
   const [kind, repositoryId, ownerId, operation, action, origin, head, intent, challenge, issued, expires] = values;
-  ensure(kind === "vm1-first-session-v1" && repositoryId === repository &&
+  ensure(kind === "vm1-first-session-v2" && repositoryId === repository &&
     typeof ownerId === "string" && ownerId.startsWith("usr_") && uuid(ownerId.slice(4)) &&
     uuid(operation) && (action === "prepare" || action === "activate" || action === "revert") &&
     origin === legacy && hex(head, 40) && head !== legacy && hex(intent) && hex(challenge) &&
@@ -116,12 +116,69 @@ function reader(tx: AccountStorage, watch: Set<string>): AccountStorage {
   };
 }
 
+// Only the original authenticated upgrade may receive the client endpoint.
+// A request signal alone can remain open after a client has disappeared.
+function ownerConnection(active: Observation, scope: string) {
+  const { 0: peer, 1: socket } = new WebSocketPair();
+  let pending: { expected: string; finish: () => void } | undefined;
+  const live = () => { active.live(); ensure(socket.readyState === 1); };
+  active.signal.addEventListener("abort", () => {
+    pending = undefined;
+    try { socket.close(1000); } catch { /* Already disconnected. */ }
+  }, { once: true });
+  socket.addEventListener("close", active.stop);
+  socket.addEventListener("error", active.stop);
+  socket.addEventListener("message", event => {
+    if (!pending || socket.readyState !== 1 || event.data !== pending.expected) return active.stop();
+    const { finish } = pending;
+    pending = undefined;
+    finish();
+  });
+  socket.accept();
+  live();
+
+  async function confirm(sequence: number) {
+    live();
+    ensure(!pending);
+    const random = crypto.getRandomValues(new Uint8Array(32));
+    const nonce = [...random].map(n => n.toString(16).padStart(2, "0")).join("");
+    const fields = [active.id, scope, sequence, nonce];
+    await new Promise<void>(finish => {
+      pending = { expected: JSON.stringify(["vm1-owner-ack-v1", ...fields]), finish };
+      socket.send(JSON.stringify(["vm1-owner-probe-v1", ...fields]));
+    });
+    live();
+  }
+  return { peer, live, confirm };
+}
+
+// Cover storage as well as the client's reply. A delayed operation may
+// finish later but cannot restore the observation or emit another frame.
+async function bounded<T>(active: Observation, verify: () => Promise<T>, limit = liveMs) {
+  active.live();
+  const lost = Promise.withResolvers<never>();
+  const onAbort = () => lost.reject(unavailable());
+  active.signal.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(active.stop, limit);
+  try { return await Promise.race([lost.promise, verify()]); }
+  finally {
+    clearTimeout(timer);
+    active.signal.removeEventListener("abort", onAbort);
+  }
+}
+
 function session(raw: AtomicStorage, active: Observation, owner: string, pin: Pin, scopeSha256: string, started: number) {
   let last = started;
   let busy = false;
   const challenges = new Set<string>();
   active.arm(pin.expires);
+  const client = ownerConnection(active, scopeSha256);
+  const verify = () => raw.transaction(async tx => {
+    ensure(await tx.get(active.marker) === active.id);
+    await current(reader(tx, active.watch), owner, pin);
+  });
   return Object.freeze({
+    peer: client.peer,
     signal: active.signal,
     close: active.stop,
     async check(challenge: string, sequence: number) {
@@ -132,16 +189,17 @@ function session(raw: AtomicStorage, active: Observation, owner: string, pin: Pi
           sequence === challenges.size + 1 && sequence <= 65_536);
         busy = true;
         challenges.add(challenge);
-        await raw.transaction(async tx => {
-          ensure(await tx.get(active.marker) === active.id);
-          await current(reader(tx, active.watch), owner, pin);
+        await bounded(active, async () => {
+          await verify();
+          await client.confirm(sequence);
+          await verify();
         });
-        active.live();
+        client.live();
         const issuedAt = Date.now();
         ensure(start <= issuedAt && issuedAt < pin.expires && issuedAt - start < liveMs);
         last = issuedAt;
         busy = false;
-        return Object.freeze({ kind: "vm1-first-session-check-v1", observationId: active.id, scopeSha256,
+        return Object.freeze({ kind: "vm1-first-session-check-v2", observationId: active.id, scopeSha256,
           challenge, sequence, issuedAt, sessionExpiresAt: pin.expires, active: true, authorizes: false });
       } catch {
         active.stop();
@@ -195,22 +253,27 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
       ensure(!active || active.signal.aborted);
       const scope = scopeFor(input);
       const started = Date.now();
-      ensure(scope.issued <= started && started < scope.expires && !request.signal.aborted &&
+      ensure(typeof WebSocketPair === "function" && request.method === "GET" &&
+        request.headers.get("upgrade")?.toLowerCase() === "websocket" &&
+        scope.issued <= started && started < scope.expires && !request.signal.aborted &&
         request.url === new URL(config.mcpPath, publicBaseUrl).href);
       const snapshot = new Request(request.url, { headers: { authorization: request.headers.get("authorization") ?? "" } });
       const obs = observation(request.signal, scope.marker);
       active = next = obs;
-      const digest = await crypto.subtle.digest("SHA-256", scope.bytes);
-      const scopeSha256 = [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2, "0")).join("");
-      const pin = await raw.transaction(async tx => {
-        obs.live();
-        ensure(await tx.get(scope.marker) === undefined);
-        const result = await authenticate(reader(tx, obs.watch), config, snapshot, scope.ownerId);
-        obs.live();
-        ensure(Date.now() < Math.min(scope.expires, result.expires));
-        await tx.put(scope.marker, obs.id);
-        return { ...result, expires: Math.min(result.expires, scope.expires) };
-      });
+      const { scopeSha256, pin } = await bounded(obs, async () => {
+        const digest = await crypto.subtle.digest("SHA-256", scope.bytes);
+        const scopeSha256 = [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2, "0")).join("");
+        const pin = await raw.transaction(async tx => {
+          obs.live();
+          ensure(await tx.get(scope.marker) === undefined);
+          const result = await authenticate(reader(tx, obs.watch), config, snapshot, scope.ownerId);
+          obs.live();
+          ensure(Date.now() < Math.min(scope.expires, result.expires));
+          await tx.put(scope.marker, obs.id);
+          return { ...result, expires: Math.min(result.expires, scope.expires) };
+        });
+        return { scopeSha256, pin };
+      }, Math.min(liveMs, scope.expires - started));
       const end = Date.now();
       ensure(started <= end && end - started < liveMs && end < pin.expires);
       return session(raw, obs, scope.ownerId, pin, scopeSha256, end);

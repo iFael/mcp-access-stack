@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, jest } from "@jest/globals";
+import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { EdgeAccountStore, type AccountStorage } from "../src/control-plane/account-store.js";
 import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
@@ -27,7 +27,7 @@ class Store implements AccountStorage {
 
 const repositoryId = "repo_a3c7aaa6-9fb9-4d06-ba79-29f3c4cf1767";
 const originSha = "1e9cf46ad49287450d03ca697655e141abc89aed";
-const purpose = "vm1-first-session-v1";
+const purpose = "vm1-first-session-v2";
 const challenge = () => randomBytes(32).toString("hex");
 const denied = "First VM1 owner session unavailable";
 
@@ -61,14 +61,38 @@ async function example() {
   const revoke = (token = access_token) => post("revoke", new URLSearchParams({ token }));
   await revoke(refresh_token);
   const channel = new AbortController();
-  const request = new Request(api, { signal: channel.signal, headers: { authorization: "Bearer " + access_token } });
+  const request = new Request(api, { signal: channel.signal, headers: { upgrade: "websocket", authorization: "Bearer " + access_token } });
   const scope = { kind: purpose, repositoryId, ownerId: owner.id, operationId: randomUUID(), action: "prepare",
     originSha, mainSha: "a".repeat(40), intentSha256: challenge(), challengeSha256: challenge(),
     issuedAt: Date.now() - 1000, expiresAt: Date.now() + 120000 };
   return { observer, raw, config, scope, login, project, channel, request, revoke, clientKey: "owner:client:" + client_id };
 }
 
-afterEach(() => { jest.restoreAllMocks(); });
+class ProbeSocket extends EventTarget {
+  readyState = 1;
+  accept() {}
+  replies: string[] = [];
+  respond: (frame: string) => void = frame => this.message(frame.replace("owner-probe", "owner-ack"));
+  message(data: unknown) { this.dispatchEvent(new MessageEvent("message", { data })); }
+  send(frame: string) {
+    this.replies.push(frame);
+    this.respond(frame);
+  }
+  close() { this.readyState = 3; }
+}
+class Pair {
+  static latest: ProbeSocket;
+  0 = {};
+  1 = new ProbeSocket();
+  constructor() { Pair.latest = this[1]; }
+}
+const previous = Object.getOwnPropertyDescriptor(globalThis, "WebSocketPair");
+beforeEach(() => { Object.defineProperty(globalThis, "WebSocketPair", { configurable: true, value: Pair }); });
+afterEach(() => {
+  if (previous) Object.defineProperty(globalThis, "WebSocketPair", previous);
+  else Reflect.deleteProperty(globalThis, "WebSocketPair");
+  jest.restoreAllMocks();
+});
 
 describe("First VM1 observation (not registered or routable)", () => {
   it.each(["prepare", "activate", "revert"])("binds the verified session to %s and emits no owner or secret", async action => {
@@ -79,7 +103,7 @@ describe("First VM1 observation (not registered or routable)", () => {
       const nonce = challenge();
       const report = await session.check(nonce, 1);
       const pin = createHash("sha256").update(JSON.stringify(Object.values(bound))).digest("hex");
-      expect(report).toEqual({ kind: "vm1-first-session-check-v1", observationId: expect.any(String),
+      expect(report).toEqual({ kind: "vm1-first-session-check-v2", observationId: expect.any(String),
         scopeSha256: pin, challenge: nonce, sequence: 1, issuedAt: expect.any(Number),
         sessionExpiresAt: expect.any(Number), active: true, authorizes: false });
       expect(report.sessionExpiresAt).toBeLessThan(scope.expiresAt);
@@ -153,6 +177,104 @@ describe("First VM1 observation (not registered or routable)", () => {
       expect((await session.check(challenge(), 1)).scopeSha256).toBe(original);
     } finally { session.close(); }
   });
+  it("requires a live duplex request even if a completed HTTP request has no abort signal", async () => {
+    const { observer, raw, request, scope } = await example();
+    const plain = new Request(request.url, { headers: { authorization: request.headers.get("authorization")! } });
+    const before = structuredClone(raw.rows);
+    await expect(observer.open(plain, scope)).rejects.toThrow(denied);
+    expect(raw.rows).toEqual(before);
+  });
+  it.each(["silence", "same frame", "old nonce", "wrong scope", "extra field", "binary", "duplicate", "send error",
+    "close", "error", "closing", "logout", "expiry", "late"])("requires a fresh client reply on %s", async reason => {
+    const { observer, request, scope, revoke, raw, config } = await example();
+    const session = await observer.open(request, scope);
+    const server = Pair.latest;
+    const original = challenge();
+    const report = await session.check(original, 1);
+    const frame = server.replies[0]!;
+    const [type, id, pin, sequence, nonce] = JSON.parse(frame);
+    expect(type).toBe("vm1-owner-probe-v1");
+    expect(frame).toBe(JSON.stringify([type, report.observationId, report.scopeSha256, 1, nonce]));
+    expect(nonce).toMatch(/^[a-f0-9]{64}$/u);
+    expect(nonce).not.toBe(original);
+    const ack = (value: string) => value.replace("owner-probe", "owner-ack");
+    let notify!: () => void;
+    const sent = new Promise<void>(resolve => { notify = resolve; });
+    let second = "";
+    server.respond = value => {
+      second = ack(value);
+      notify();
+      if (reason === "send error") throw Error("private transport failure");
+    };
+    jest.useFakeTimers({ doNotFake: ["queueMicrotask"] });
+    try {
+      const pending = expect(session.check(challenge(), 2)).rejects.toThrow(denied);
+      await sent;
+      expect(JSON.parse(second)).toEqual(["vm1-owner-ack-v1", id, pin, sequence + 1, expect.any(String)]);
+      expect(JSON.parse(second)[4]).not.toBe(nonce);
+      if (reason === "silence") jest.advanceTimersByTime(10000);
+      if (reason === "late") { jest.advanceTimersByTime(10000); server.message(second); }
+      if (reason === "same frame") server.message(server.replies[1]);
+      if (reason === "old nonce") server.message(ack(frame));
+      if (reason === "wrong scope") server.message(second.replace(pin, challenge()));
+      if (reason === "extra field") server.message(second.replace("]", ",true]"));
+      if (reason === "binary") server.message(new TextEncoder().encode(second));
+      if (reason === "duplicate") { server.message(second); server.message(second); }
+      if (reason === "close" || reason === "error") server.dispatchEvent(new Event(reason));
+      if (reason === "closing") { server.readyState = 2; server.message(second); }
+      if (reason === "logout") { await revoke(); server.message(second); }
+      if (reason === "expiry") { jest.setSystemTime(report.sessionExpiresAt); server.message(second); }
+      await pending;
+      expect(session.signal.aborted).toBe(true);
+      expect(server.readyState).toBe(3);
+      await expect(session.check(challenge(), 3)).rejects.toThrow(denied);
+      jest.useRealTimers();
+      await expect(firstOwnerSession(raw, config).open(request, scope)).rejects.toThrow(denied);
+    } finally { session.close(); jest.useRealTimers(); }
+  });
+  it("rejects unsolicited client replies before the first probe", async () => {
+    const { observer, request, scope } = await example();
+    const session = await observer.open(request, scope);
+    Pair.latest.message("unexpected");
+    expect(session.signal.aborted).toBe(true);
+    await expect(session.check(challenge(), 1)).rejects.toThrow(denied);
+  });
+  it("stops an opening attempt even when its first authority read stalls", async () => {
+    const { observer, request, scope, raw } = await example();
+    const saved = raw.transaction.bind(raw);
+    const gate = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    raw.transaction = async fn => {
+      reading.resolve();
+      await gate.promise;
+      try { return await saved(fn); }
+      finally { finished.resolve(); }
+    };
+    const before = structuredClone(raw.rows);
+    jest.useFakeTimers();
+    try {
+      const result = observer.open(request, scope).then(s => { s.close(); return "opened"; }, () => "blocked");
+      await reading.promise;
+      await jest.advanceTimersByTimeAsync(10000);
+      expect(await Promise.race([result, Promise.resolve("stalled")])).toBe("blocked");
+      gate.resolve();
+      await finished.promise;
+      expect(raw.rows).toEqual(before);
+    } finally { gate.resolve(); jest.useRealTimers(); }
+  });
+  it("retires both a stalled authority read and the session without waiting for a reply", async () => {
+    const { observer, request, scope, raw } = await example();
+    const session = await observer.open(request, scope);
+    raw.transaction = () => new Promise<never>(() => {});
+    jest.useFakeTimers();
+    try {
+      const pending = expect(session.check(challenge(), 1)).rejects.toThrow(denied);
+      await jest.advanceTimersByTimeAsync(10000);
+      await pending;
+      expect(session.signal.aborted).toBe(true);
+    } finally { session.close(); jest.useRealTimers(); }
+  });
   it("terminates both outstanding probes on overlap", async () => {
     const { observer, request, scope } = await example();
     const session = await observer.open(request, scope);
@@ -184,7 +306,7 @@ describe("First VM1 observation (not registered or routable)", () => {
     const { observer, request, scope, raw, clientKey } = await example();
     const wrong = new Request(request.url + "?other", { headers: request.headers });
     await expect(observer.open(wrong, scope)).rejects.toThrow(denied);
-    const badHeaders = { authorization: request.headers.get("authorization")! + "a" };
+    const badHeaders = { upgrade: "websocket", authorization: request.headers.get("authorization")! + "a" };
     await expect(observer.open(new Request(request.url, { headers: badHeaders }), scope)).rejects.toThrow(denied);
     for (const key of ["owner:user-id:v1", "owner:credential-material:v1", clientKey]) {
       const previous = raw.rows.get(key);
@@ -201,7 +323,7 @@ describe("First VM1 observation (not registered or routable)", () => {
     const before = structuredClone(raw.rows);
     for (const delta of [
       { action: "publish" }, { mainSha: originSha }, { mainSha: "0".repeat(40) }, { mainSha: scope.mainSha + "\n" },
-      { originSha: scope.mainSha }, { kind: "legacy" }, { repositoryId: "repo_" + randomUUID() },
+      { originSha: scope.mainSha }, { kind: "vm1-first-session-v1" }, { repositoryId: "repo_" + randomUUID() },
       { ownerId: "usr_" + randomUUID() }, { intentSha256: "1" }, { challengeSha256: "0".repeat(64) },
       { operationId: "other" }, { issuedAt: Date.now() + 60000 }, { expiresAt: Date.now() }, { expiresAt: Date.now()+1800000 },
       { extra: true }, { action: "revert\n" },
@@ -213,7 +335,7 @@ describe("First VM1 observation (not registered or routable)", () => {
     await revoke();
     const before = structuredClone(raw.rows);
     await expect(observer.open(request, scope)).rejects.toThrow(denied);
-    await expect(observer.open(new Request(request.url), scope)).rejects.toThrow(denied);
+    await expect(observer.open(new Request(request.url, { headers: { upgrade: "websocket" } }), scope)).rejects.toThrow(denied);
     expect(raw.rows).toEqual(before);
   });
   it("refuses confirmation when the connection is lost during commit", async () => {
