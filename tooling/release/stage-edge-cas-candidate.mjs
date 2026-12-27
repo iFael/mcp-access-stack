@@ -1,3 +1,4 @@
+import { checkPilotStage } from "./edge-owner-pilot.mjs";
 import {readVm2AutomationBindings,vm2AutomationCommitment} from "./edge-vm2-launch-rollout.mjs";
 import { readFile, writeFile, appendFile } from "node:fs/promises";
 import path from "node:path";
@@ -337,6 +338,7 @@ async function main() {
   const tag = operationTag(operationId);
   if (mode === "before") {
     const first = await activeSnapshot(input);
+    await checkPilotStage(input, first, operationId, process.env);
     const publisherConfig = stagePublisherConfig(config,input,first);
     const report = await inspectPublisherReadOnly({
       accountId: input.accountId, token: input.token,

@@ -1,6 +1,6 @@
 name: Edge - Catalog and Code Activation (Guarded)
 
-run-name: mcp-edge-catalog-${{ inputs.operation_id }}
+run-name: ${{ inputs.pilot_action == 'return-to-origin' && 'mcp-edge-pilot-return' || 'mcp-edge-catalog' }}-${{ inputs.operation_id }}
 
 on:
   workflow_dispatch:
@@ -46,6 +46,17 @@ on:
         required: false
         default: false
         type: boolean
+      pilot_action:
+        description: Activation or the protected one-shot return of the first VM1 session pilot
+        type: choice
+        required: false
+        default: activate
+        options: [activate, return-to-origin]
+      pilot_deployment_id:
+        description: Exact currently serving deployment UUID for return-to-origin only. Leave empty for activation.
+        type: string
+        required: false
+        default: ""
       operation_id:
         description: Stable UUID identifying the one-shot Edge catalog operation
         required: true
@@ -88,6 +99,8 @@ jobs:
           EXPECTED_ACTIVE_DEPLOYMENT_ID: ${{ inputs.expected_active_deployment_id }}
           EXPECTED_ACTIVE_VERSION_ID: ${{ inputs.expected_active_version_id }}
           OPERATION_ID: ${{ inputs.operation_id }}
+          EDGE_PILOT_ACTION: ${{ inputs.pilot_action }}
+          EDGE_PILOT_DEPLOYMENT_ID: ${{ inputs.pilot_deployment_id }}
           EDGE_VM2_ROLLOUT_LANE: ${{ inputs.vm2_rollout_lane }}
           EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
           EDGE_VM2_REVIEWED_STAGE_CONTINUATION: ${{ inputs.vm2_reviewed_stage_continuation }}
@@ -100,6 +113,14 @@ jobs:
           [[ "$STAGE_RUN_ID" =~ ^[1-9][0-9]{4,20}$ ]]
           [[ "$OPERATION_ID" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]]
           uuid='^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+          if [[ "$EDGE_PILOT_ACTION" == "return-to-origin" ]]; then
+            [[ "$EDGE_PILOT_DEPLOYMENT_ID" =~ $uuid ]]
+            [[ "$EDGE_VM2_ROLLOUT_LANE" == recovery-preserve && "$EDGE_VM2_NATIVE_ROTATION" == false ]]
+            [[ "$EDGE_VM2_REVIEWED_STAGE_CONTINUATION" == false && "$GITHUB_REF_PROTECTED" == true ]]
+            [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid && "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]]
+          else
+            [[ "$EDGE_PILOT_ACTION" == activate && -z "$EDGE_PILOT_DEPLOYMENT_ID" ]]
+          fi
           if [[ -n "$EXPECTED_ACTIVE_DEPLOYMENT_ID$EXPECTED_ACTIVE_VERSION_ID" ]]; then
             [[ "$EXPECTED_ACTIVE_DEPLOYMENT_ID" =~ $uuid ]]
             [[ "$EXPECTED_ACTIVE_VERSION_ID" =~ $uuid ]]
@@ -113,7 +134,7 @@ jobs:
           # Never reuse this operationId across multiple dispatches, even after failure.
           existing="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow edge-catalog-activate.yml \
             --limit 100 --json databaseId,displayTitle \
-            --jq '[.[] | select(.displayTitle == ("mcp-edge-catalog-" + env.OPERATION_ID))] | length')"
+            --jq '[.[] | select(.displayTitle == ("mcp-edge-catalog-" + env.OPERATION_ID) or .displayTitle == ("mcp-edge-pilot-return-" + env.OPERATION_ID))] | length')"
           [[ "$existing" == "1" ]]
 
           stage="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGE_RUN_ID" \
@@ -218,6 +239,9 @@ jobs:
       EDGE_VM2_NATIVE_ROTATION: ${{ inputs.vm2_native_rotation }}
       EDGE_VM2_REVIEWED_STAGE_CONTINUATION: ${{ inputs.vm2_reviewed_stage_continuation }}
       EDGE_CATALOG_STAGE_SOURCE_SHA: ${{ needs.preflight.outputs.stage_source_sha }}
+      EDGE_CATALOG_STAGE_OPERATION_ID: ${{ needs.preflight.outputs.stage_operation_id }}
+      EDGE_PILOT_ACTION: ${{ inputs.pilot_action }}
+      EDGE_PILOT_DEPLOYMENT_ID: ${{ inputs.pilot_deployment_id }}
       MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-preserve' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_AUTOMATION_BOOTSTRAP_ENABLED || '' }}
       MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-preserve' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_OIDC_SUBJECT || '' }}
       MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID: ${{ (inputs.vm2_rollout_lane == 'launch' || inputs.vm2_rollout_lane == 'preserve' || inputs.vm2_rollout_lane == 'recovery-observe' || inputs.vm2_rollout_lane == 'recovery-preserve' || inputs.vm2_rollout_lane == 'recovery-placement' || inputs.vm2_native_rotation) && vars.MCP_VM2_NATIVE_ROTATION_ENV_NODE_ID || '' }}
@@ -251,7 +275,7 @@ jobs:
           [[ "$(gh api repos/iFael/mcp-access-stack/git/ref/heads/main --jq '.object.sha')" == "$EXPECTED_MAIN_SHA" ]]
           same="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow edge-catalog-activate.yml \
             --limit 100 --json databaseId,displayTitle \
-            --jq '[.[] | select(.displayTitle == ("mcp-edge-catalog-" + env.OPERATION_ID))] | length')"
+            --jq '[.[] | select(.displayTitle == ("mcp-edge-catalog-" + env.OPERATION_ID) or .displayTitle == ("mcp-edge-pilot-return-" + env.OPERATION_ID))] | length')"
           [[ "$same" == "1" ]]
           if [[ "$EDGE_VM2_REVIEWED_STAGE_CONTINUATION" == true ]]; then
             EDGE_CATALOG_OPERATION_ID="$OPERATION_ID" node --input-type=module -e 'import {assertReviewedStageContinuationLineage} from "./tooling/release/vm2-reviewed-stage-continuation.mjs"; try { await assertReviewedStageContinuationLineage(process.env); } catch (e) { const phase=/^EDGE_CATALOG_REVIEWED_CONTINUATION_(TUPLE|LINEAGE|GITHUB)$/u.test(e?.message??"")?e.message:"EDGE_CATALOG_REVIEWED_CONTINUATION_INVALID"; console.error(phase); process.exitCode=1; }'

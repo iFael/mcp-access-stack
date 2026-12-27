@@ -283,6 +283,24 @@ function scriptReader(input, fetchImpl) {
   };
 }
 
+// Only the gateway catalog's public, canonical receipt fields may leave this reader.
+export async function readCatalogTransitions(input, count, fetchImpl = fetch) {
+  const payload = await scriptReader(input, fetchImpl)("/deployments");
+  deployment(payload);
+  const rows = payload.result.deployments;
+  const refuse = () => { throw new ProvenanceError("DEPLOYMENT_CHAIN_UNVERIFIED"); };
+  if (![1, 2, 3].includes(count) || rows.length < count || new Set(rows.map(r => r.id)).size !== rows.length ||
+      (payload.errors !== undefined && (!Array.isArray(payload.errors) || payload.errors.length))) refuse();
+  return rows.slice(0, count).map(row => {
+    const message = row.annotations?.["workers/message"];
+    if (row.strategy !== "percentage" || row.versions.length !== 1 || row.versions[0].percentage !== 100 ||
+        typeof message !== "string" || message.length > 200) refuse();
+    const parts = /^MCP Edge catalog 151 stage ([1-9][0-9]{4,20}) operation ([a-f0-9-]{36}) run ([1-9][0-9]{4,20})$/u.exec(message);
+    if (!parts || !UUID.test(parts[2])) refuse();
+    return { id: row.id, versionId: row.versions[0].version_id, stageRun: parts[1], operation: parts[2], run: parts[3] };
+  });
+}
+
 /** The active 100% deployment and its version, read twice so a concurrent
  * deployment is never pinned. Read-only. */
 export async function readActiveDeployment(input, fetchImpl = fetch) {

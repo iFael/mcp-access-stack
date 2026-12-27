@@ -9,7 +9,7 @@ const TOKEN = "synthetic-read-token";
 const VERSION = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const createItem = (n, meta = {}) => ({
   id: VERSION(n),
-  metadata: { created_on: "2026-10-11T02:17:05.000Z", source: "wrangler", ...meta },
+  created_on: "2026-10-11T02:17:05.000Z", source: "wrangler", ...meta,
   author_email: "private@example.com",
   resources: { bindings: [{ name: "SECRET_TOKEN", value: "private-credential" }] },
 });
@@ -19,7 +19,7 @@ function mockPages(pages, opts = {}) {
     const u = new URL(url);
     calls.push({ url: u.href, method: init.method });
     assert.equal(u.origin, "https://api.cloudflare.com");
-    assert.equal(u.pathname, `/client/v4/accounts/${ACCOUNT}/workers/scripts/mcp-access-stack/versions`);
+    assert.equal(u.pathname, `/client/v4/accounts/${ACCOUNT}/workers/workers/mcp-access-stack/versions`);
     assert.equal(u.searchParams.get("per_page"), "20");
     assert.equal(init.method, "GET");
     assert.equal(init.body, undefined);
@@ -27,7 +27,7 @@ function mockPages(pages, opts = {}) {
     assert.equal(init.headers.authorization, "Bearer " + TOKEN);
     if (opts.networkError) throw new Error("private-network-secret");
     const page = Number(u.searchParams.get("page"));
-    const data = opts.badPayload || { success: true, result: { items: pages[page - 1] ?? [] },
+    const data = opts.badPayload || { success: true, result: pages[page - 1] ?? [],
       result_info: opts.noResultInfo ? undefined : { page, per_page: 20, total_pages: pages.length } };
     return new Response(JSON.stringify(data), { status: opts.httpStatus ?? 200 });
   };
@@ -94,7 +94,7 @@ test("optional pagination fields do not cause rejection or assert exhaustive cov
   for (const resultInfo of shapes) {
     const m = mockPages([], { badPayload: {
       success: true,
-      result: { items: [createItem(1)] },
+      result: [createItem(1)],
       result_info: resultInfo,
     } });
     const result = await inventoryWorkerVersions({ accountId: ACCOUNT, token: TOKEN }, m.fetchImpl);
@@ -111,9 +111,9 @@ test("incomplete metadata still fetches bounded full pages without claiming comp
     calls.push(page);
     return new Response(JSON.stringify({
       success: true,
-      result: { items: page === 1
+      result: page === 1
         ? Array.from({ length: 20 }, (_, i) => createItem(i + 1))
-        : [createItem(21)] },
+        : [createItem(21)],
       result_info: { count: page === 1 ? 20 : 1 },
     }), { status: 200 });
   };
@@ -132,23 +132,23 @@ test("invalid or contradictory optional fields fail closed with fixed diagnostic
   ];
   for (const [resultInfo, code] of scenarios) {
     await fails(mockPages([], { badPayload: {
-      success: true, result: { items: [createItem(1)] }, result_info: resultInfo,
+      success: true, result: [createItem(1)], result_info: resultInfo,
     } }).fetchImpl, code);
   }
 });
 test("empty non-final page and invalid pagination shape fail closed", async () => {
   await fails(mockPages([], { badPayload: { success: true,
-    result: { items: [] }, result_info: { total_pages: 3, page: 1, per_page: 20 },
+    result: [], result_info: { total_pages: 3, page: 1, per_page: 20 },
   } }).fetchImpl, "PAGINATION_EMPTY_NONFINAL");
   await fails(mockPages([], { badPayload: { success: true,
-    result: { items: [] }, result_info: ["unsafe"],
+    result: [], result_info: ["unsafe"],
   } }).fetchImpl, "PAGINATION_SHAPE_INVALID");
 });
 test("duplicate IDs and conflicting pagination fail closed", async () => {
   const list = Array.from({ length: 20 }, (_, i) => createItem(i + 1));
   await fails(mockPages([list, [createItem(1)]]).fetchImpl, "DUPLICATE_VERSION_ID");
   await fails(mockPages([[createItem(1)]], { badPayload: {
-    success: true, result: { items: [createItem(1)] },
+    success: true, result: [createItem(1)],
     result_info: { page: 2, per_page: 20, total_pages: 2 },
   }}).fetchImpl, "PAGINATION_PAGE_MISMATCH");
 });
@@ -157,7 +157,7 @@ test("negative API responses, shape errors, and network errors are sanitized", a
   await fails(mockPages([], { networkError: true }).fetchImpl, "CLOUDFLARE_NETWORK_FAILED");
   await fails(mockPages([], { badPayload: { success: false, errors: [{ message: "secret" }] } }).fetchImpl, "RESPONSE_SHAPE_INVALID");
   await fails(mockPages([], { badPayload: { success: true, result: { items: "unsafe" } } }).fetchImpl, "RESPONSE_SHAPE_INVALID");
-  await fails(mockPages([], { badPayload: { success: true, result: { items: [{ id: "bad" }] } } }).fetchImpl, "VERSION_ID_INVALID");
+  await fails(mockPages([], { badPayload: { success: true, result: [{ id: "bad" }] } }).fetchImpl, "VERSION_ID_INVALID");
 });
 test("HTTP failures expose only the numeric status, never credentials or response data", async () => {
   for (const status of [401, 403, 404, 429, 503]) {
@@ -195,6 +195,7 @@ test("oversized responses fail closed without exposing body", async () => {
 // Check the command used by the read-only inventory, including the active deployment.
 const args = { accountId: ACCOUNT, token: TOKEN };
 const root = "https://api.cloudflare.com/client/v4/accounts/" + args.accountId + "/workers/scripts/mcp-access-stack";
+const versionsRoot = root.replace("/workers/scripts/", "/workers/workers/");
 const active = { id: VERSION(3), versions: [{ version_id: VERSION(1), percentage: 100 }] };
 
 function fixture(options = {}) {
@@ -214,11 +215,11 @@ function fixture(options = {}) {
       return Response.json({ success: options.success ?? true, result: { deployments: entries,
         annotation: "private data", ...options.extra }, ...options.envelope }, { status: options.status ?? 200 });
     }
-    assert.equal(url, root + "/versions?page=1&per_page=20");
+    assert.equal(url, versionsRoot + "/versions?page=1&per_page=20");
     versions++;
     const items = (versions === 2 && options.later ? options.later : options.first ?? [1, 2])
-      .map(n => ({ id: VERSION(n), metadata: { source: "api", created_on: "2026-01-01T00:00:00Z" } }));
-    return Response.json({ success: true, result: { items } });
+      .map(n => ({ id: VERSION(n), number: 100 - n, source: "api", created_on: "2026-01-01T00:00:00Z" }));
+    return Response.json(options.badList ?? { success: true, result: items, errors: [] });
   };
   return { calls, run: () => inventoryGatewayTraffic(args, fetchImpl) };
 }
@@ -232,6 +233,30 @@ test("sandwiches immutable inventory in matching single-deployment GETs and rere
     "/deployments", "/versions?page=1&per_page=20", "/versions?page=1&per_page=20", "/deployments",
   ]);
   for (const s of ["private", args.accountId, args.token, "author_email"]) assert.ok(!JSON.stringify(result).includes(s));
+});
+
+test("checks the exact public origin receipt, with no free text in the report", async () => {
+  const observed = { id: "4c2a6b0a-a3b5-4194-a507-78f30bd60533", strategy: "percentage",
+    versions: [{ version_id: "5a4d684e-67b0-44a6-88e3-16e06cf9dd8f", percentage: 100 }],
+    annotations: { "workers/message": "MCP Edge catalog 151 stage 51629767117 operation c3200a9f-0b9b-4de9-b287-9c8cff65eae7 run 51631370722" } };
+  for (const change of [{}, { strategy: undefined }, { annotations: { "workers/message": "private" } }]) {
+    const result = await fixture({ before: [{ ...observed, ...change }], badList: {
+      success: true, result: [{ id: observed.versions[0].version_id, number: 17 }],
+    } }).run();
+    assert.equal(result.traffic.historicalOrigin, !Object.keys(change).length);
+    assert.doesNotMatch(JSON.stringify(result), /private|workers\/message|MCP Edge/u);
+  }
+  await assert.rejects(fixture({ before: [observed], after: [{ ...observed, annotations: {} }],
+    badList: { success: true, result: [{ id: observed.versions[0].version_id, number: 17 }] } }).run(), /INVENTORY_CHANGED/u);
+});
+
+test("requires the same collection shape as the protected stage and names only the failing read", async () => {
+  for (const [params, code] of [
+    [{ envelope: { errors: [{ message: "private" }] } }, "DEPLOYMENTS_ERRORS"],
+    [{ badList: { success: true, result: [createItem(1)], errors: ["private"] } }, "VERSIONS_ERRORS"],
+    [{ badList: { success: true, result: { items: [createItem(1)] } } }, "RESPONSE_SHAPE_INVALID"],
+    [{ badList: { success: true, result: [createItem(1)], result_info: { count: 2 } } }, "PAGINATION_COUNT_MISMATCH"],
+  ]) await assert.rejects(fixture(params).run(), e => formatInventoryError(e) === "cloudflare_inventory: " + code);
 });
 
 test("reports an active version separately from a newer unserved version", async () => {

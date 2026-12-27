@@ -1,3 +1,4 @@
+import { pilotOriginReport } from "./edge-owner-pilot.mjs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 
@@ -62,15 +63,13 @@ async function boundedJson(response) {
   } catch { fail("RESPONSE_JSON_INVALID"); }
 }
 function parsePage(body, page) {
-  if (!record(body) || body.success !== true || !record(body.result) ||
-      !Array.isArray(body.result.items) || body.result.items.length > PER_PAGE) {
-    fail("RESPONSE_SHAPE_INVALID");
-  }
-  // Cloudflare's Versions endpoint documents result.items but does not
-  // guarantee the optional result_info fields. Validate each field *if*
-  // supplied, never trust missing metadata as evidence of completeness.
+  // Use the array endpoint used by edge-stage-operation-versions.mjs.
+  // The legacy scripts endpoint exposes a different, nested representation.
+  if (!record(body) || body.success !== true || !Array.isArray(body.result) ||
+      body.result.length > PER_PAGE) fail("RESPONSE_SHAPE_INVALID");
   const info = body.result_info;
   if (info !== undefined && !record(info)) fail("PAGINATION_SHAPE_INVALID");
+  if (info && "count" in info && info.count !== body.result.length) fail("PAGINATION_COUNT_MISMATCH");
   if (info && "page" in info && info.page !== page) {
     fail("PAGINATION_PAGE_MISMATCH");
   }
@@ -82,17 +81,17 @@ function parsePage(body, page) {
     fail("PAGINATION_TOTAL_PAGES_INVALID");
   }
   if (info && Number.isSafeInteger(info.total_pages) &&
-      info.total_pages > page && body.result.items.length === 0) {
+      info.total_pages > page && body.result.length === 0) {
     fail("PAGINATION_EMPTY_NONFINAL");
   }
-  const items = body.result.items.map(item => {
+  const items = body.result.map(item => {
     if (!record(item) || typeof item.id !== "string" || !UUID.test(item.id)) {
       fail("VERSION_ID_INVALID");
     }
     return {
       id: item.id,
-      createdOn: time(item.metadata?.created_on),
-      source: SOURCES.has(item.metadata?.source) ? item.metadata.source : "unverified",
+      createdOn: time(item.created_on),
+      source: SOURCES.has(item.source) ? item.source : "unverified",
     };
   });
   const hasTotalPages = info && Number.isSafeInteger(info.total_pages);
@@ -107,7 +106,7 @@ function validateInput(input) {
     fail("ACCOUNT_ID_INVALID");
   }
   if (typeof input.token !== "string" || input.token.length < 12) fail("READ_TOKEN_MISSING");
-  return API + input.accountId + "/workers/scripts/" + WORKER;
+  return API + input.accountId + "/workers";
 }
 
 async function read(url, input, fetchImpl) {
@@ -121,13 +120,15 @@ async function read(url, input, fetchImpl) {
     });
   } catch { fail("CLOUDFLARE_NETWORK_FAILED"); }
   const body = await boundedJson(response);
-  if (record(body) && Object.hasOwn(body, "errors") &&
-      (!Array.isArray(body.errors) || body.errors.length)) fail("RESPONSE_SHAPE_INVALID");
+  if (record(body) && body.success === true && Object.hasOwn(body, "errors") &&
+      (!Array.isArray(body.errors) || body.errors.length)) {
+    fail(url.endsWith("/deployments") ? "DEPLOYMENTS_ERRORS" : "VERSIONS_ERRORS");
+  }
   return body;
 }
 
 async function pageAt(prefix, page, input, fetchImpl) {
-  const url = prefix + "/versions?page=" + page + "&per_page=" + PER_PAGE;
+  const url = prefix + "/workers/" + WORKER + "/versions?page=" + page + "&per_page=" + PER_PAGE;
   return parsePage(await read(url, input, fetchImpl), page);
 }
 
@@ -155,7 +156,7 @@ export async function inventoryWorkerVersions(input, fetchImpl = fetch) {
 }
 
 async function readTraffic(prefix, input, fetchImpl) {
-  const body = await read(prefix + "/deployments", input, fetchImpl);
+  const body = await read(prefix + "/scripts/" + WORKER + "/deployments", input, fetchImpl);
   const rows = body?.result?.deployments;
   // As in the protected metadata witness, the first deployment serves traffic.
   if (body?.success !== true || !Array.isArray(rows) || !rows.length || rows.length > 100)
@@ -166,7 +167,7 @@ async function readTraffic(prefix, input, fetchImpl) {
       !Array.isArray(versions) || versions.length !== 1 || versions[0]?.percentage !== 100 ||
       typeof versions[0].version_id !== "string" || !UUID.test(versions[0].version_id))
     fail("SINGLE_DEPLOYMENT_UNVERIFIED");
-  return { deploymentId: current.id, versionId: versions[0].version_id, percentage: 100 };
+  return { deploymentId: current.id, versionId: versions[0].version_id, percentage: 100, ...pilotOriginReport(current) };
 }
 
 // A point-in-time observation. An independent stage must still enforce its
@@ -179,6 +180,7 @@ export async function inventoryGatewayTraffic(input, fetchImpl = fetch) {
   const again = await pageAt(prefix, 1, input, fetchImpl);
   const after = await readTraffic(prefix, input, fetchImpl);
   if (before.deploymentId !== after.deploymentId || before.versionId !== after.versionId ||
+      before.historicalOrigin !== after.historicalOrigin ||
       JSON.stringify(again.items) !== JSON.stringify(inventory.versions.slice(0, PER_PAGE)))
     fail("INVENTORY_CHANGED");
   return { ...inventory, traffic: { ...before, firstListed: inventory.versions[0].id === before.versionId } };
