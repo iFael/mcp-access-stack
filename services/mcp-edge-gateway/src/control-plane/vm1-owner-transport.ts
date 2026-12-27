@@ -165,6 +165,16 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
       throw unavailable();
     }
   }
+  // Capture the actual pending attempt before any authentication awaits.
+  // Unknown bearers and unrelated proposals cannot take or abort the slot.
+  async function match(request: Request, authenticate: () => Promise<{ input: unknown; digest: string }>) {
+    const slot = active;
+    ensure(slot && !slot.busy && !slot.session);
+    live(slot);
+    const { input, digest } = await authenticate();
+    ensure(slot === active && digest === slot.key.scope && !request.signal.aborted);
+    return open(request, input);
+  }
   async function processFrame(current: Link, raw: string) {
     let slot = active;
     try {
@@ -221,6 +231,6 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
   }
   const ownsWriters = (raw: DurableObjectStorage, storage: unknown) =>
     raw === rawStore && storage === observer.storage;
-  return Object.freeze({ admits, offer, ready, open, receive, disconnect, ownsWriters });
+  return Object.freeze({ admits, offer, ready, open, match, receive, disconnect, ownsWriters });
 }
 export type Vm1OwnerTransport = ReturnType<typeof createOwnerTransport>;

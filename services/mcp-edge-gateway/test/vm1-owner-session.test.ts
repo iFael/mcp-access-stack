@@ -366,11 +366,11 @@ jest.unstable_mockModule("cloudflare:workers", () => ({
   DurableObject: class { constructor(protected readonly ctx: unknown) {} },
 }), { virtual: true });
 
-async function gatewayExample(productionShape = false) {
+async function gatewayExample(productionShape = false, entry = false) {
   const { firstOwnerGateway } = await import("../src/control-plane/vm1-owner-gateway.js");
   const { MCP_CONTRACT_ROLLOUT_STORAGE_KEY, EXPECTED_MCP_CONTRACT_REVISION } =
     await import("../src/contract-compatibility.js");
-  const { raw, scope, config, request, project } = await example(productionShape ? issuedBy : undefined);
+  const { raw, scope, config, request, project, clientKey } = await example(productionShape ? issuedBy : undefined);
   if (productionShape) await raw.put(record, false);
   await raw.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, { version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION });
   await raw.put("account:user-repositories:" + scope.ownerId, [repositoryId]);
@@ -394,7 +394,9 @@ async function gatewayExample(productionShape = false) {
     MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS: String(config.refreshTokenTtlSeconds),
     MCP_OWNER_RESOURCE_NAME: config.resourceName,
   } as Parameters<typeof firstOwnerGateway>[1];
-  const bound = firstOwnerGateway(ctx, env);
+  const bound = entry
+    ? { gateway: new (await import("../src/control-plane/vm1-owner-entry.js")).McpSession(ctx, env) } as ReturnType<typeof firstOwnerGateway>
+    : firstOwnerGateway(ctx, env);
   expect(cold).toBeDefined();
   await cold;
   const url = request.url;
@@ -416,7 +418,7 @@ async function gatewayExample(productionShape = false) {
     }));
     expect(r.status).toBe(200);
   };
-  return { bound, raw, request, scope, project, rename, logout, ctx, env, firstOwnerGateway, primaries, work, token };
+  return { bound, raw, request, scope, project, rename, logout, ctx, env, firstOwnerGateway, primaries, work, token, clientKey };
 }
 
 describe("VM1 gateway fixture for the three disabled maintenance phases", () => {
@@ -543,7 +545,7 @@ function workersResponses() {
     globalThis.Response = class extends Normal {
       constructor(body: BodyInit | null, init?: ResponseInit & { webSocket?: unknown }) {
         if (init?.status !== 101) { super(body, init); return; }
-        super(null);
+        super(null, { headers: init.headers });
         Object.defineProperty(this, "status", { value: 101 });
         Object.defineProperty(this, "webSocket", { value: init.webSocket });
       }
@@ -642,7 +644,7 @@ describe("One-use VM1 session observation on the gateway", () => {
 
 async function linked(action = "prepare", setup = "ok") {
   const { EXPECTED_MCP_CONTRACT_REVISION } = await import("../src/contract-compatibility.js");
-  const f = await gatewayExample(setup === "issuer");
+  const f = await gatewayExample(setup === "issuer" || setup === "entry", setup === "entry");
   const { primaries, bound, request, token, work } = f;
   const { gateway } = bound;
   const scope = { ...f.scope, action };
@@ -898,5 +900,137 @@ describe("VM1 negotiated primary connector", () => {
     } finally {
       peer.close();
     }
+  });
+});
+
+async function phaseRequest(action = "prepare", setup = "entry") {
+  const f = await linked(action, setup);
+  const { scope, bound, request, env } = f;
+  const { default: entry } = await import("../src/control-plane/vm1-owner-entry.js");
+  const get = jest.fn(() => bound.gateway);
+  Object.assign(env, { MCP_SESSION: { idFromName: () => "singleton", get } });
+  const parts = ["first-v2", scope.operationId, scope.action, scope.mainSha, scope.intentSha256,
+    scope.challengeSha256, scope.issuedAt, scope.expiresAt];
+  const call = (value = parts.join("."), extra = {}, path = "/mcp", method = "GET") =>
+    entry.fetch(new Request(new URL(path, request.url),
+      { method, headers: { authorization: request.headers.get("authorization")!, upgrade: "websocket",
+        [header]: value, ...extra } }), env);
+  return { ...f, get, parts, call };
+}
+
+describe("Disabled first-owner entry", () => {
+  workersResponses();
+  it("keeps the registered worker closed to a new proposal and requires the exact environment", async () => {
+    const { default: registered } = await import("../src/index.js");
+    const { get, call, env, parts, request, receive, packet, work } = await phaseRequest();
+    const headers = new Headers(request.headers);
+    headers.set(header, parts.join("."));
+    expect((await registered.fetch(new Request(request.url, { headers }), env)).status).toBe(404);
+    for (const change of [
+      { MCP_EDGE_ENABLED: "false" }, { MCP_PUBLIC_BASE_URL: "https://issuer.invalid/" },
+      { MCP_OWNER_OAUTH_SCOPES: "workspaces:read workspaces:write" },
+    ]) {
+      const saved = { ...env };
+      Object.assign(env, change);
+      expect((await call()).status).toBe(404);
+      Object.assign(env, saved);
+    }
+    expect(get).not.toHaveBeenCalled();
+    receive(packet("stop"));
+    await Promise.all(work);
+  });
+  it("does not let a completed authentication cross to the next attempt for the same phase", async () => {
+    const { call, raw, receive, packet, scope, key, ws, work, logout } = await phaseRequest();
+    const release = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    const get = raw.get.bind(raw);
+    const paused = jest.spyOn(raw, "get").mockImplementationOnce(async key => {
+      reading.resolve();
+      await release.promise;
+      return get(key);
+    });
+    try {
+      const stale = call();
+      await reading.promise;
+      receive(packet("stop"));
+      await Promise.all(work);
+      key[3] = randomUUID();
+      receive(packet("wait"));
+      await Promise.all(work);
+      release.resolve();
+      expect((await stale).status).toBe(404);
+      expect(await raw.get("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBeUndefined();
+      expect(ws.replies).toEqual([]);
+      expect((await call()).status).toBe(101);
+      await logout();
+    } finally {
+      release.resolve();
+      paused.mockRestore();
+    }
+  });
+  it("opens at most one socket for two simultaneous matching upgrades", async () => {
+    const { call, ws, logout } = await phaseRequest();
+    const responses = await Promise.all([call(), call()]);
+    expect(responses.map(r => r.status).sort()).toEqual([101, 404]);
+    expect(ws.replies).toHaveLength(1);
+    expect(JSON.parse(ws.replies[0]!)[1]).toBe("open");
+    await logout();
+  });
+  it("rejects the pilot client even with the right scope and a fresh operation", async () => {
+    const { call, clientKey, raw, scope, ws } = await phaseRequest();
+    await raw.put(clientKey, { ...raw.rows.get(clientKey) as object, client_name: name });
+    expect((await call()).status).toBe(404);
+    expect(await raw.get(record)).toBe(false);
+    expect(await raw.get("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBeUndefined();
+    expect(ws.replies.every(reply => JSON.parse(reply)[1] === "stop")).toBe(true);
+  });
+  it.each(["prepare", "activate", "revert"])("matches the waiting %s and immediately observes withdrawal", async action => {
+    const { call, get, logout, key, ws, work, receive, packet, request, raw, scope } = await phaseRequest(action);
+    const answer = await call();
+    expect(answer.status).toBe(101);
+    expect(answer.headers.get("cache-control")).toBe("no-store");
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(await raw.get(record)).toBe(false);
+    expect((await call()).status).toBe(404);
+    const nonce = challenge();
+    receive(packet("probe", nonce, 1));
+    await Promise.all(work);
+    const [, label, ...args] = JSON.parse(ws.replies[0]!);
+    expect(label).toBe("open");
+    const [id, expiry] = args.slice(key.length);
+    expect(ws.replies[1]).toBe(packet("reply", id, expiry, nonce, 1, JSON.parse(ws.replies[1]!)[12], false));
+    await logout();
+    expect(ws.replies.at(-1)).toBe(packet("stop"));
+    for (const item of [scope.ownerId, scope.intentSha256, scope.challengeSha256,
+      scope.operationId, request.headers.get("authorization")!.slice(7)]) {
+      expect(ws.replies.join(" ")).not.toContain(item);
+    }
+    expect((await call()).status).toBe(404);
+  });
+  it("does not let a stray upgrade consume or cancel the exact pending request", async () => {
+    const { call, get, parts, scope, raw, ws, logout } = await phaseRequest();
+    for (const invalid of [
+      "", trial + "." + challenge(), parts.join(".") + ".", parts.join(".") + ",x",
+      parts.join(".").replace(scope.operationId, trial), parts.join(".").replace("prepare", "observe"),
+      parts.join(".").replace(scope.mainSha, originSha), parts.join(".").replace(scope.intentSha256, "0".repeat(64)),
+      parts.join(".").replace(String(scope.expiresAt), "0" + scope.expiresAt),
+    ]) expect((await call(invalid)).status).toBe(404);
+    for (const h of [{ origin: issuedBy }, { cookie: "s=0" }, { "sec-websocket-protocol": "bearer" },
+      { authorization: "" }, { upgrade: "h2c" }]) expect((await call(undefined, h)).status).toBe(404);
+    expect((await call(undefined, {}, "/mcp?x")).status).toBe(404);
+    expect((await call(undefined, {}, "/connector")).status).toBe(404);
+    expect((await call(undefined, {}, "/mcp", "POST")).status).toBe(404);
+    expect(get).not.toHaveBeenCalled();
+    for (const [index, value] of [[1, randomUUID()], [2, "activate"], [3, "b".repeat(40)], [4, challenge()],
+      [5, challenge()], [6, scope.issuedAt - 1], [7, scope.expiresAt - 1]] as const) {
+      const attempt = [...parts];
+      attempt[index] = value;
+      expect((await call(attempt.join("."))).status).toBe(404);
+    }
+    expect((await call(undefined, { authorization: "Bearer invalid.token.value" })).status).toBe(404);
+    expect(await raw.get("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBeUndefined();
+    expect(ws.replies).toEqual([]);
+    expect((await call()).status).toBe(101);
+    await logout();
   });
 });
