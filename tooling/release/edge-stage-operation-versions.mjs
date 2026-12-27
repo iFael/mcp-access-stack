@@ -17,6 +17,8 @@ export async function verifyOperationVersions({accountId,operationId,requiredAct
   async function pageData(page) {
     const datum=await readPage(base+"?page="+page+"&per_page="+perPage);
     if(datum?.success!==true||!Array.isArray(datum.result)) fail("INVENTORY_FORMAT_INVALID");
+    if(datum.errors!==undefined&&datum.errors!==null&&(!Array.isArray(datum.errors)||datum.errors.length))
+      fail("INVENTORY_ERRORS");
     if("result_info" in datum&&!isObject(datum.result_info)) fail("INVENTORY_METADATA_INVALID");
     const meta=datum.result_info??{};
     for(const key of ["page","per_page","count","total_count","total_pages"]){

@@ -88,8 +88,11 @@ function parsePage(body, page) {
     if (!record(item) || typeof item.id !== "string" || !UUID.test(item.id)) {
       fail("VERSION_ID_INVALID");
     }
+    if ((body.errors === null || Object.hasOwn(item, "number")) &&
+        (!Number.isSafeInteger(item.number) || item.number <= 0)) fail("VERSION_NUMBERS_UNVERIFIED");
     return {
       id: item.id,
+      ...(item.number === undefined ? {} : { number: item.number }),
       createdOn: time(item.created_on),
       source: SOURCES.has(item.source) ? item.source : "unverified",
     };
@@ -99,7 +102,7 @@ function parsePage(body, page) {
     ? page < info.total_pages : items.length === PER_PAGE;
   const completenessVerified = Boolean(hasTotalPages &&
     info.page === page && info.per_page === PER_PAGE);
-  return { items, hasMore, completenessVerified };
+  return { items, hasMore, completenessVerified, nullErrors: body.errors === null };
 }
 function validateInput(input) {
   if (typeof input?.accountId !== "string" || !ACCOUNT.test(input.accountId)) {
@@ -122,7 +125,10 @@ async function read(url, input, fetchImpl) {
   const body = await boundedJson(response);
   if (record(body) && body.success === true && Object.hasOwn(body, "errors") &&
       (!Array.isArray(body.errors) || body.errors.length)) {
-    fail(url.endsWith("/deployments") ? "DEPLOYMENTS_ERRORS" : "VERSIONS_ERRORS");
+    if (url.endsWith("/deployments")) fail("DEPLOYMENTS_ERRORS");
+    // Only a positive, numbered list may report a null optional errors
+    // field. Preserve that fact in the result. No list can grant a write.
+    if (body.errors !== null) fail(Array.isArray(body.errors) ? "VERSIONS_ERRORS" : "VERSIONS_ERRORS_SHAPE");
   }
   return body;
 }
@@ -139,10 +145,18 @@ export async function inventoryWorkerVersions(input, fetchImpl = fetch) {
   let pagesRead = 0;
   let hasMore = false;
   let completenessVerified = false;
+  let nullErrors;
+  const numbers = new Set();
   for (let page = 1; page <= MAX_PAGES; page++) {
     const parsed = await pageAt(prefix, page, input, fetchImpl);
+    if (page === 1) nullErrors = parsed.nullErrors;
+    if (parsed.nullErrors !== nullErrors) fail("INVENTORY_CHANGED");
     for (const item of parsed.items) {
       if (seen.has(item.id)) fail("DUPLICATE_VERSION_ID");
+      if (item.number !== undefined) {
+        if (numbers.has(item.number)) fail("VERSION_NUMBERS_UNVERIFIED");
+        numbers.add(item.number);
+      }
       seen.add(item.id);
       versions.push(item);
     }
@@ -151,8 +165,8 @@ export async function inventoryWorkerVersions(input, fetchImpl = fetch) {
     completenessVerified = parsed.completenessVerified;
     if (!hasMore) break;
   }
-  return { worker: WORKER, status: hasMore || !completenessVerified ? "bounded_partial" : "complete",
-    pagesRead, versions };
+  return { worker: WORKER, status: nullErrors || hasMore || !completenessVerified ? "bounded_partial" : "complete",
+    ...(nullErrors ? { versionErrorsField: "null" } : {}), pagesRead, versions };
 }
 
 async function readTraffic(prefix, input, fetchImpl) {
@@ -175,12 +189,25 @@ async function readTraffic(prefix, input, fetchImpl) {
 export async function inventoryGatewayTraffic(input, fetchImpl = fetch) {
   const prefix = validateInput(input);
   const before = await readTraffic(prefix, input, fetchImpl);
-  const inventory = await inventoryWorkerVersions(input, fetchImpl);
-  if (!inventory.versions.some(v => v.id === before.versionId)) fail("ACTIVE_VERSION_OUTSIDE_INVENTORY");
-  const again = await pageAt(prefix, 1, input, fetchImpl);
+  let inventory, again, problem;
+  try {
+    inventory = await inventoryWorkerVersions(input, fetchImpl);
+    if (!inventory.versions.some(v => v.id === before.versionId)) fail("ACTIVE_VERSION_OUTSIDE_INVENTORY");
+    again = await pageAt(prefix, 1, input, fetchImpl);
+  } catch (error) {
+    if (!(error instanceof InventoryError)) throw error;
+    problem = error;
+  }
+  // A list failure cannot establish the latest version. Recheck traffic
+  // independently and keep the command failed, even if both reads agree.
   const after = await readTraffic(prefix, input, fetchImpl);
   if (before.deploymentId !== after.deploymentId || before.versionId !== after.versionId ||
-      before.historicalOrigin !== after.historicalOrigin ||
+      before.historicalOrigin !== after.historicalOrigin) fail("INVENTORY_CHANGED");
+  if (problem) {
+    problem.trafficOnly = before;
+    throw problem;
+  }
+  if (again.nullErrors !== (inventory.versionErrorsField === "null") ||
       JSON.stringify(again.items) !== JSON.stringify(inventory.versions.slice(0, PER_PAGE)))
     fail("INVENTORY_CHANGED");
   return { ...inventory, traffic: { ...before, firstListed: inventory.versions[0].id === before.versionId } };
@@ -194,6 +221,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     });
     console.log(JSON.stringify(result));
   } catch (error) {
+    if (error instanceof InventoryError && error.trafficOnly) {
+      console.log(JSON.stringify({ worker: WORKER, status: "versions_unverified", trafficOnly: error.trafficOnly }));
+    }
     console.error(formatInventoryError(error));
     process.exitCode = 1;
   }
