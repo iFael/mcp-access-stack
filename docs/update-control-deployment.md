@@ -125,6 +125,30 @@ The receipt alone cannot consume a provider write. The existing closure
 for **no effect** is invalid after an upload or an uncertain outcome.
 Resolving effects and proving rollback remain separate requirements.
 
+### Reviewing an uncertain attempt in the offline fixture
+
+The [history check](../tooling/testing/edge-plan-inherited-history.mjs)
+uses the original reservation and one isolated v5 snapshot. It cannot
+publish, retry, or release a reservation. It has no transport or storage
+adapter. The installed reader has no support for this schema. Only the
+test inserts the following events in a temporary database.
+
+| Sequence | Event | State held in v5 | What the test establishes |
+| --- | --- | --- | --- |
+| 1 | `worker.reserved` | `planned` | The original private reservation and both audit streams agree. |
+| 2 | `worker.inherited_attempt` | `paused_outcome_unknown` | A single claim was recorded before a possible request. Delivery is unknown. |
+| 3 | `worker.inherited_observation` | `paused_outcome_unknown` | The immediate successor was observed with the original deployment still active. Attribution and exclusivity remain unproved. |
+
+Compare the exact scope, blueprint, event sequence, time, actor and
+canonical payload of both streams. Keep every attempted operation on hold
+across restarts and after the decision expires. A later review can report
+an earlier observation without renewing the decision. A successful SQLite
+integrity check or a terminal run status cannot establish compatibility.
+The ordinary reader must withhold unsupported receipts. The
+ordinary no-effect decision cannot close an uncertain attempt. Reconcile
+the original operation before considering any new write, traffic change,
+or return to an older reader. No such resolution is enabled by this test.
+
 ### Completed Worker checks
 
 The default `no-action` starts no jobs. The remaining manual choices, `deploy` and `oracle-workflow-read-enrollment`, both write to production. Neither is a diagnostic or a private staging operation.
