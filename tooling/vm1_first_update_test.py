@@ -901,7 +901,26 @@ class FirstAttempt(unittest.TestCase):
             c.requests = []
             yield c
 
-    def publish(self, c, review, *, stale=False, order=(0, 1)):
+    @staticmethod
+    def install_once(dest, payload):
+        # An anonymous inode has no previous link. Close the only writable
+        # handle before the linkat that makes its complete contents visible.
+        with os.fdopen(os.open(dest.parent.parent, os.O_TMPFILE | os.O_RDWR, 0o600), "wb") as stage:
+            stage.write(payload)
+            stage.flush()
+            os.fsync(stage.fileno())
+            read_fd = os.open(f"/proc/self/fd/{stage.fileno()}", os.O_RDONLY)
+        with os.fdopen(read_fd, "rb") as source:
+            assert os.fstat(source.fileno()).st_nlink == 0
+            directory = os.open(dest.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.link(f"/proc/self/fd/{read_fd}", dest.name, dst_dir_fd=directory, follow_symlinks=True)
+                assert os.fstat(source.fileno()).st_nlink == 1
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
+    def publish(self, c, review, *, stale=False, order=(0, 1), rename=False):
         self.assertEqual(set(review), {"action", "mainSha", "intentSha256", "challengeSha256"})
         self.assertEqual((review["action"], review["mainSha"]), (c.action, HEAD))
         self.assertNotEqual(review["intentSha256"], c.value)
@@ -916,10 +935,13 @@ class FirstAttempt(unittest.TestCase):
         payload = (compact(c.proof), c.files[c.active])
         for index in order:
             dest = c.targets[index]
-            stage = dest.parent.parent / "stage"
-            stage.write_bytes(payload[index])
-            stage.chmod(0o600)
-            stage.rename(dest)
+            if rename:
+                stage = dest.parent.parent / "stage"
+                stage.write_bytes(payload[index])
+                stage.chmod(0o600)
+                stage.rename(dest)
+            else:
+                self.install_once(dest, payload[index])
         return c.rid
 
     @contextmanager
@@ -971,6 +993,35 @@ class FirstAttempt(unittest.TestCase):
             with self.subTest(order=order), self.ready() as c, self.assertRaises(ValueError):
                 with self.begin(c, lambda r: self.publish(c, r, order=order)):
                     self.fail("unexpected publication")
+
+    def test_moves_are_not_evidence_of_single_publication(self):
+        # Some kernels coalesce consecutive MOVED_TO events for the same
+        # target, even with distinct move cookies. Reject even one move.
+        for order in ((0, 1), (0, 0, 1), (0, 1, 1)):
+            with self.subTest(order=order), self.ready() as c, self.assertRaises(ValueError):
+                with self.begin(c, lambda r: self.publish(c, r, order=order, rename=True)):
+                    self.fail("replaceable deposit admitted")
+
+    def test_publication_cannot_replace_an_existing_name(self):
+        with self.ready() as c:
+            dest = c.targets[0]
+            self.install_once(dest, b"initial")
+            with self.assertRaises(FileExistsError):
+                self.install_once(dest, b"second")
+            self.assertEqual((dest.read_bytes(), dest.stat().st_nlink), (b"initial", 1))
+
+    def test_removing_then_recreating_the_same_name_invalidates_the_grant(self):
+        for index in (0, 1):
+            with self.subTest(index=index), self.ready() as c, self.assertRaises(ValueError):
+                def sign(review):
+                    rid = self.publish(c, review)
+                    path = c.targets[index]
+                    payload = path.read_bytes()
+                    path.unlink()
+                    self.install_once(path, payload)
+                    return rid
+                with self.begin(c, sign):
+                    self.fail("restored grant admitted")
 
     def test_no_blind_interval_at_administrator_confirmation(self):
         for mutation in ("plan", "membership", "approval", "counterproof", "extra", "authority"):
@@ -1039,14 +1090,14 @@ class FirstAttempt(unittest.TestCase):
         head = files._EVENT
         names = ("proof", "active.json")
 
-        def event(name, *, watch=10, mask=files.MOVED_TO, cookie=7):
+        def event(name, *, watch=10, mask=files.CREATE, cookie=0):
             return head.pack(watch, mask, cookie, 16) + name.encode().ljust(16, b"\0")
 
-        proof, active = event("proof"), event("active.json", cookie=8)
+        proof, active = event("proof"), event("active.json")
         files._published(proof + active, 10, names)
-        for earlier in (proof[:-1], proof + proof, proof[:6], event("proof", cookie=0),
+        for earlier in (proof[:-1], proof + proof, proof[:6], event("proof", mask=files.MOVED_TO, cookie=7),
                         event("proof", cookie=8), event("proof", watch=11),
-                        event("proof", mask=files.CREATE), head.pack(-1, 0x4000, 0, 0)):
+                        event("proof", mask=files.MOVED_TO), head.pack(-1, 0x4000, 0, 0)):
             with self.assertRaises(ValueError):
                 files._published(earlier + active, 10, names)
         with self.assertRaises(ValueError):

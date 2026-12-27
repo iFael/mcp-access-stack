@@ -235,13 +235,22 @@ also retain durable revocations and all consumed IDs across processes.
 The laboratory witness receives the phase, SHA, intent digest and challenge
 digest. Only the first three are workflow inputs. After the protected
 dispatch completes, the independent administrator verifies the exact
-decision and prepares both protected files on the same filesystem, outside
-the watched roots. Close and sync them before publishing. Atomically move
-`first-<approvalId>.json` into the administration directory first and
-`active.json` second, both without replacement. Sync the directories before
-returning the run ID. No other writes are permitted. The same watches remain
-armed across publication. A different order, extra event, lost watch or
-queue overflow ends this attempt. Normal reads remain possible.
+decision and prepares each protected file as an anonymous `O_TMPFILE` on
+the same filesystem outside the watched roots. Flush and sync it, retain a
+read-only descriptor and close the writer. Use `linkat` on that descriptor
+to publish `first-<approvalId>.json` first and `active.json` second. Each
+inode goes from zero links to exactly one. An existing name must fail.
+Sync the directory before returning the run ID. If the filesystem cannot
+do this, stop. Do not fall back to rename or an in-place write.
+
+The same watches remain armed throughout publication. Only the two ordered
+`IN_CREATE` events are accepted. Linux can coalesce consecutive
+`IN_MOVED_TO` events for the same name, hiding a replacement even when the
+move cookies differ. Two creates of that name require an intervening
+removal or move. A different order, extra event, lost watch or queue
+overflow ends this attempt. Normal reads remain possible. The events do
+not attest how an inode was prepared. The independent administrator must
+also enforce the write protocol and protect all open handles.
 
 Under the original maintenance lock, call the function yielded by
 `open_attempt` exactly once with the trusted `snapshot` capability. The

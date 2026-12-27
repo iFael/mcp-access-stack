@@ -115,17 +115,20 @@ _EVENT = struct.Struct("=iIII")
 
 
 def _published(data, watch, names):
-    """Only the two expected atomic moves, in order, from outside both roots."""
+    """Only two creates, in order. A move can silently replace an entry.
+
+    Older kernels can merge consecutive MOVED_TO events for the same name
+    despite distinct cookies. A second CREATE requires removing or moving
+    the old entry first. Neither that event nor MOVED_TO is accepted.
+    """
     offset = 0
-    cookies = set()
     for name in names:
         require(offset + _EVENT.size <= len(data))
         wd, mask, cookie, size = _EVENT.unpack_from(data, offset)
         offset += _EVENT.size
-        require(wd == watch and mask == MOVED_TO and cookie > 0 and cookie not in cookies
+        require(wd == watch and mask == CREATE and cookie == 0
                 and len(name) < size <= 256 and offset + size <= len(data)
                 and data[offset:offset+size] == os.fsencode(name).ljust(size, b"\0"))
-        cookies.add(cookie)
         offset += size
     require(offset == len(data))
 
