@@ -157,8 +157,10 @@ exclude other publishers, settle a run or change the installed reader.
 
 Compare the exact scope, blueprint, event sequence, time, actor and
 canonical payload of both streams. Keep every attempted operation on hold
-across restarts and after the decision expires. A later review can report
-an earlier observation without renewing the decision. A successful SQLite
+across restarts and after the decision expires. All recorded events,
+including the observation of a successor, must predate expiration.
+A later review can report an earlier observation without renewing the
+decision. A successful SQLite
 integrity check or a terminal run status cannot establish compatibility.
 The ordinary reader must withhold unsupported receipts. The
 ordinary no-effect decision cannot close an uncertain attempt. Reconcile

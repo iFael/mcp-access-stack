@@ -60,8 +60,8 @@ function inspect(input) {
       seen.add(key);
     }
     const at=stamp(occurred_at), [event_type,payload]=proof[i], payload_json=canonical(payload);
-    requireMatch(earliest<=at && at<=observedAt && (i!==0 || occurred_at===r.createdAt)
-      && (i!==1 || (trial.now<=at && at<d.expiresAt)));
+    requireMatch(earliest<=at && at<=observedAt && at<d.expiresAt
+      && (i===0 ? occurred_at===r.createdAt : trial.now<=at));
     earliest=at;
     requireMatch(equal(events[i],{run_id:id,seq:i+1,event_id,event_type,payload_json,occurred_at}) &&
       equal(audit[i],{run_id:id,event_seq:i+1,audit_id,actor_id:d.ownerId,action:event_type,
