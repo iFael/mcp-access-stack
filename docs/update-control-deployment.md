@@ -43,6 +43,50 @@ The simulated executor supplies complete alias lists for each upload, a provider
 
 Verify the immediate successor, exact code, all settings and the unchanged deployment. A returned success must have an empty error list and identify the observed version. Reconcile ambiguous results under the original operation. Never retry a write, promote, delete or call a preview as recovery. A staged version becomes the latest upload. Keep the original active UUID for a separately authorized rollback. A code rollback does not undo data changes.
 
+### Offline comparison of inherited settings
+
+`assessInheritedTrial` compares a simulated observation before a code-only
+change with one after it. There is no workflow mode, HTTP client, executor,
+reservation or approval in this comparison. The inputs are laboratory
+projections. They cannot authenticate an observation or establish that an
+upload occurred. Every report has `authorizes: false` and `attempted: false`.
+
+The origin profile is specific to the dedicated production account and
+Worker, its public origin, the full deployment and rollback UUIDs, the
+previous module digest and the 81 uploads counted in both observations.
+The projection includes one module measurement for each version detail
+and the path, SHA-256 and byte count of the CSS served by the active
+deployment. The build binds the main SHA, push CI, configuration, candidate
+module and CSS. The comparison requires the digest of the entire reviewed
+single-module JSON Merge Patch with `deploy=false`. The
+[latest-version API](https://developers.cloudflare.com/api/workers/versions/latest/methods/edit/)
+inherits omitted fields from the latest upload. No asset upload, binding,
+secret value, migration or routing instruction belongs in that body.
+
+Require the original release to be latest before the hypothetical change,
+one immediate successor, unchanged earlier uploads and 100% traffic still
+on the original deployment. Compare the legacy SQLite classes, namespace
+identities, routing, model, mirrored environment and binding descriptors.
+Both retired labels must be present as inert descriptors on each side.
+An unknown secret, a value attached to a secret or a change to either
+namespace blocks the comparison. The code checks cannot establish whether
+a secret value changed independently.
+
+Both preview settings must be disabled. Check for conflicting URLs, domains,
+routes and alias metadata throughout the inventory. Cloudflare documents
+that disabling [Version URLs](https://developers.cloudflare.com/workers/versions-and-deployments/version-urls/)
+also disables access through aliases. This property does not enumerate
+aliases. A CSS response does not enumerate assets. The full provider
+manifest and alias inventory remain `unknown`, including on a consistent
+comparison. This evidence cannot replace either field in the generic
+publisher or a private module-and-assets reservation.
+
+A real change still requires fresh owner approval, a protected one-use
+reservation for that purpose, authenticated measurements, exclusion of
+every publisher at the mutation through readback and independent rollback
+proof. The historical observations and this report satisfy none of these
+requirements. Keep all production paths closed for this comparison.
+
 ### Completed Worker checks
 
 The default `no-action` starts no jobs. The remaining manual choices, `deploy` and `oracle-workflow-read-enrollment`, both write to production. Neither is a diagnostic or a private staging operation.

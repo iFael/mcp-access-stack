@@ -854,6 +854,88 @@ function releaseChecks(state, flags, reference) {
     legacyObservations: { css, manifest, aliasesExplicitlyEmpty, stageExports, exports, stageInspection } };
 }
 
+// Offline comparison of projected metadata only. No provider, callback, clock,
+// operation or receipt. SHA fields are measurements in a laboratory transcript.
+// None is a substitute for independent collection inside an exclusive window.
+function inheritedSnapshot(state, build, previous) {
+  const { worker, deployment, version: v, inventory, asset, subdomain, ci, routes, namespaces } = state;
+  const { rollback, origin, previousJs, js, css, deployment: deploymentId } = ORIGIN_WINDOW;
+  check(equal(state, { worker, deployment, version: v, inventory, asset, subdomain, ci, routes, namespaces,
+    accountId: state.accountId, environment: "production", mainSha: build.sha })
+    && matches(state.accountId, ID) && hash(state.accountId) === APPROVAL.accountHash
+    && matches(worker.id, ID) && ci.id === build.ciRunId, "TRIAL_TARGET");
+  checkMainCi(ci, build.sha);
+  check(equal(deployment, { id: deploymentId, strategy: "percentage",
+    versions: [{ version_id: rollback, percentage: 100 }] }), "TRIAL_ACTIVE");
+  const publicOnly = { enabled: true, previews_enabled: false };
+  check(equal(subdomain, publicOnly) && equal(worker, { name: WORKER, id: worker.id,
+    subdomain: { ...publicOnly, url: origin }, references: { domains: [] },
+    observability: { logs: { enabled: true, invocation_logs: true } } })
+    && empty(routes) && empty(v.urls) && noAliasConflict(v), "TRIAL_ROUTES");
+  check(v.compatibility_date === "2026-08-17"
+    && (v.compatibility_flags === undefined || empty(v.compatibility_flags))
+    && v.usage_model === "standard" && v.main_module === "worker.js"
+    && equal(v.modules, [{ name: "worker.js", content_type: MODULE, sha256: previous ? js : previousJs }]),
+    "TRIAL_MODULE");
+  check(equal(asset, { versionId: rollback, path: ASSET_PATH, cssSha256: css, bytes: 20095 })
+    && equal(v.assets, { config: v.assets.config }), "TRIAL_CSS");
+
+  // The dedicated origin and both modules are pinned. The two retired names
+  // are mandatory here and cannot carry values. Keep the generic policy intact.
+  check(!descriptorIssues(v.bindings, true).length && v.bindings.length === 13, "TRIAL_BINDINGS");
+  const url = v.bindings.find(b => b.name === "MCP_UPDATE_CONTROL_PUBLIC_URL").text;
+  check((url === origin || url === origin + "/")
+    && equal(v.env, Object.fromEntries(v.bindings.map(({ name, ...b }) => [name, b]))), "TRIAL_ENV");
+  const settings = legacySettings(v, namespaces);
+  check(equal(namespaces, { total: namespaces.total, local: namespaces.local })
+    && settings.sqlite && settings.legacyMode && settings.reconciliation && settings.routingShape
+    && !Object.hasOwn(v, "exports_reconciliation") && equal(settings.extra, ["usage_model"]), "TRIAL_SETTINGS");
+
+  // Both origin observations counted 81 uploads. The transcript may only
+  // add one, with every prior identity, number and routing observation intact.
+  const rows = inventory.versions;
+  check(Array.isArray(rows) && rows.length === (previous ? 82 : 81)
+    && equal(inventory, { versions: rows, total: rows.length })
+    && rows.every(row => matches(row.id, UUID) && Number.isSafeInteger(row.number) && row.number > 0
+      && Object.keys(row).every(k => ["id", "number", "annotations", "urls", "aliases"].includes(k))
+      && noAliasConflict(row) && (row.urls === undefined || empty(row.urls)))
+    && new Set(rows.map(r => r.id)).size === rows.length
+    && new Set(rows.map(r => r.number)).size === rows.length, "TRIAL_INVENTORY");
+  const sorted = [...rows].sort((a, b) => b.number - a.number);
+  const { id, number, created_on, author_id, author_email, startup_time_ms, source, modules, ...stable } = v;
+  check(sorted[0].id === id && sorted[0].number === number && id !== deploymentId, "TRIAL_LATEST");
+  const fixed = { worker, deployment, subdomain, ci, namespaces, stable };
+  if (!previous) {
+    check(id === rollback, "TRIAL_ORIGIN");
+  } else {
+    check(id !== rollback && number === previous.number + 1 && equal(sorted.slice(1), previous.sorted)
+      && equal(fixed, previous.fixed), "TRIAL_SUCCESSOR");
+  }
+  return { sorted, fixed, number };
+}
+
+export function assessInheritedTrial(transcript) {
+  const comparison = verifies(() => {
+    const { before, after, build, change } = transcript;
+    check(equal(transcript, { before, after, build, change }) && matches(build.sha, /^[a-f0-9]{40}$/)
+      && Number.isSafeInteger(build.ciRunId) && build.ciRunId > 0
+      && equal(build, { sha: build.sha, ciRunId: build.ciRunId, jsSha256: ORIGIN_WINDOW.js,
+        cssSha256: ORIGIN_WINDOW.css, configSha256: CONFIG_SHA }), "TRIAL_BUILD");
+    const original = inheritedSnapshot(before, build, null);
+    // Digest covers the entire canonical one-module JSON body, including its
+    // exact base64 contents. There are no asset, alias or binding directives.
+    check(equal(change, { method: "PATCH", contentType: "application/merge-patch+json",
+      path: "/accounts/" + before.accountId + "/workers/workers/" + before.worker.id + "/versions/latest?deploy=false",
+      bodySha256: "2568f996822ac134bc7565740b154ac87721cecbeefa79d137041fd6021c997f" }), "TRIAL_CHANGE");
+    inheritedSnapshot(after, build, original);
+    return true;
+  });
+  return { mode: "offline", authorizes: false, attempted: false,
+    providerManifest: "unknown", aliasInventory: "unknown",
+    reservation: "required", exclusivePublisher: "required",
+    comparison: comparison ? "consistent" : "blocked" };
+}
+
 // Build a non-executable binding projection. Never serialize env, text or secret material.
 export function inheritedBindings(version, rollback) {
   check(matches(rollback, UUID) && version?.id === rollback &&
