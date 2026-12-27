@@ -218,6 +218,23 @@ changes to VM2 or reconciliation after a reboot.
    on the first error or terminal receipt. A new process cannot open the
    same window over existing markers.
 
+In the Linux laboratory, after the administrator has countersigned and
+before any qualification read, enter `vm1_first_files.watch_decisions`
+with the protected authority. Give its returned authority to `open_phase`
+or `qualify`. Keep that context open through the last check. It observes
+both already protected directories for this phase only. A change, transient
+removal, write-enabled close, lost watch, queue overflow or inability to
+watch ends the window even if the old bytes are restored. All direct entries
+must remain quiet. Keep mutable receipts and consumption markers separate.
+Check context exit, including when the final read passed. Never reopen a
+watch to recover an interrupted window.
+
+This local check supplements independent revocation. It cannot recover
+events before setup, close races between a check and an effect or remember
+an earlier process's decisions. The host still has to fence effects,
+retain revocations across processes and maintain the writer lease without
+interruption. The Linux observer is outside the administrator bundles.
+
 The live coordinator has no binding to this code. Any future integration
 must independently qualify its sources and timing, preserve the existing
 checks before and after each effect and keep revocation and writer exclusion

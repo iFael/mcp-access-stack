@@ -11,6 +11,7 @@ from maintenance_with_sealed_slot import (
 )
 from sealed_slot import validate_slot_record
 from vm1_authority import Authority, compact, digest, document, require
+from vm1_first_files import watch_for
 from vm1_handover import approve_scope, resolve
 from vm1_membership import BINDING, Membership, PROJECT, continuity, exact
 from vm1_owner_intent import (
@@ -116,6 +117,7 @@ class _Window(Membership):
     """
     def __init__(self, authority, sources, intent, run_id, supervisor):
         require(type(authority) is Authority and authority.ledger == PRIVATE_LEDGER)
+        self.check_files = watch_for(authority)
         super().__init__(authority, sources)
         require(type(intent) is Intent and intent.membership == self.raw and intent.supervisor_sha256 == supervisor)
         self.intent, self.rid = intent, run_id
@@ -343,11 +345,13 @@ class _Window(Membership):
         return binding
 
     def check(self, snapshot, boot, roles, stage, expected_receipt=None):
+        self.check_files()
         _roles(roles)
         binding = self._binding(snapshot, boot, stage, expected_receipt)
         self.observe(action=self.action, boot=boot, roles=roles, stage=stage, binding=binding)
         require(self.lease == self.intent.lease_id)
         exact(self._binding(snapshot, boot, stage, expected_receipt), binding)
+        self.check_files()
 
 
 def _provider(window, read, checks):
@@ -380,6 +384,7 @@ class _Phase:
             require(_provider(window, *self._provider) == self._evidence)
             window.check(*self._host, raw)
             require(receipt_bytes(expected) == raw and window._now() < window.until)
+            window.check_files()
             self._closed = window.terminal
         except Exception:
             # Never resume this window, even if a removed file reappears.
@@ -406,6 +411,7 @@ def open_phase(*, intent, run_id, workflow, authority, sources, roles, boot, sta
         require(_provider(window, *provider) == evidence)
         window.check(*host)
         require(commitment(intent, window.decision, window._now()) == window.value and window._now() < window.until)
+        window.check_files()
         return _Phase(window, host, provider, evidence)
     except Exception:
         # Do not expose transport errors, private decisions or identities.
