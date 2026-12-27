@@ -257,6 +257,25 @@ No token crosses this boundary. Every valid answer says
 `authorizes: false`. Check before and after witnessing, around each
 receipt check and again before leaving the context.
 
+In the Linux laboratory the parent can pass an already accepted private
+Unix `SOCK_SEQPACKET` connection to [LocalOwnerChannel](vm1_first_channel.py).
+Keep custody of the original unprivileged child until the channel closes.
+Pin its PID, UID and GID independently of any message. The endpoint compares
+the connection credentials and each packet's kernel credentials, watches the
+child's pidfd, and refuses queued data, hangup, truncation or a silent peer.
+The only outbound packet is a compact JSON object with `kind` set to
+`vm1-first-probe-v2`, `scopeSha256`, `challenge` and `sequence`. The peer must
+already have independently bound that scope. It returns the existing v2
+check object. The receiver supplies an absolute monotonic deadline in
+`deadline_ns` for the entire exchange. A custom transport must enforce it
+during I/O. A time check after a blocking call cannot stop a stalled read.
+
+The local endpoint has no listener or remote client. The child in the test
+is a stand-in. Local process credentials cannot prove that the child has a
+live authenticated session with the gateway. They cannot fence host writes.
+A failed or repeated use of the observer, a thread change or an interrupted
+receipt check invalidates the attempt even if the caller catches the error.
+
 A plain HTTP request can lose its client before the first response byte
 without an immediate abort event. Use the `vm1-first-session-v2` scope
 and require a `vm1-first-session-check-v2` response. Refuse both earlier

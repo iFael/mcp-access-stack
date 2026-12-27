@@ -6,11 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 import os
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -26,7 +28,8 @@ from vm1_coordinator import Coordinator
 from vm1_handover import approve_scope, consumed, resolve
 import vm1_first_update as first
 from vm1_membership import BINDING, continuity
-from vm1_membership_test import uid
+from vm1_membership_test import Window, uid
+from vm1_first_channel import LocalOwnerChannel
 import vm1_owner_intent_test as observation
 from vm1_preparer_bundle import SUPERVISOR
 from vm1_provision import LEGACY_RELEASE, ORIGINAL_POINTER
@@ -53,6 +56,7 @@ class Inactive(unittest.TestCase):
         self.assertNotIn("vm1_first_update", SUPERVISOR)
         self.assertNotIn("vm1_first_files", SUPERVISOR)
         self.assertNotIn("vm1_first_session", SUPERVISOR)
+        self.assertNotIn("vm1_first_channel", SUPERVISOR)
         self.assertNotIn("vm1_owner_intent", SUPERVISOR)
         self.assertEqual(digest(TEMPLATE.read_bytes()), first.TEMPLATE_SHA256)
         text = TEMPLATE.read_text()
@@ -898,7 +902,7 @@ class TestSession:
         self.rewrite = lambda reply: reply
         self.closed = False
 
-    def check(self, *, challenge, sequence):
+    def check(self, *, challenge, sequence, deadline_ns):
         assert not self.closed and len(challenge) == 64 and challenge not in self.probes
         self.probes.append(challenge)
         assert sequence == len(self.probes)
@@ -913,6 +917,95 @@ class TestSession:
 
     def close(self):
         self.closed = True
+
+
+# Disposable stand-in for a trusted local relay, never an OAuth client.
+RELAY = """
+import json, os, socket, sys, uuid
+addr, mode, start = sys.argv[1:]
+peer = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+peer.settimeout(5)
+peer.connect(addr)
+identifier = str(uuid.uuid4())
+while raw := peer.recv(1024):
+    p = json.loads(raw)
+    assert set(p) == {"kind", "scopeSha256", "challenge", "sequence"}
+    assert p["kind"] == "vm1-first-probe-v2"
+    if mode == "silent":
+        assert not peer.recv(1)
+        break
+    if mode == "drop":
+        break
+    if mode == "exit" and p["sequence"] == 2:
+        os._exit(0)
+    p.update(kind="vm1-first-session-check-v2", observationId=identifier,
+             issuedAt=int(start), sessionExpiresAt=int(start)+10000, active=True, authorizes=False)
+    if mode == "grant":
+        p["authorizes"] = True
+    answer = json.dumps(p, separators=(",", ":")).encode()
+    if mode == "fork":
+        child = os.fork()
+        if not child:
+            peer.send(answer)
+            os._exit(0)
+        assert os.waitpid(child, 0)[1] == 0
+    else:
+        peer.send(answer if mode != "large" else answer + b" " * 2048)
+"""
+
+
+@unittest.skipUnless(os.getuid() and os.getgid(), "requires unprivileged local peer")
+class LocalChannel(unittest.TestCase):
+    @contextmanager
+    def session(self, mode):
+        w = Window()
+        with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
+            address = str(Path(folder) / "peer")
+            server.bind(address)
+            server.settimeout(5)
+            server.listen(1)
+            with subprocess.Popen([sys.executable, "-I", "-B", "-S", "-c", RELAY, address, mode, str(w.now)]) as relay:
+                with server.accept()[0] as peer:
+                    def start(scope):
+                        return LocalOwnerChannel(scope, peer, pid=relay.pid, uid=os.getuid(),
+                                                 gid=os.getgid() + int(mode == "wrong-group"))
+                    member = first.Membership(w.authority, w.sources)
+                    review = dict(intentSha256="1"*64, challengeSha256="2"*64)
+                    session = first.OwnerSession(start, member, review)
+                    try:
+                        yield session
+                    finally:
+                        session.close()
+                self.assertEqual(relay.wait(timeout=5), 0)
+
+    def test_bound_replies_and_relay_exit(self):
+        with self.session("exit") as session:
+            self.assertIsNone(session.check())
+            self.assertTrue(session.binding)
+            with self.assertRaises(ValueError):
+                session.check()
+            self.assertTrue(session.closed)
+
+    def test_rejects_wrong_identity_inherited_socket_and_invalid_replies(self):
+        with self.assertRaises(ValueError), self.session("wrong-group"):
+            self.fail("wrong relay")
+        for mode in ("drop", "fork", "grant", "large"):
+            with self.subTest(mode=mode), self.session(mode) as session:
+                with self.assertRaises(ValueError):
+                    session.check()
+                with self.assertRaises(ValueError):
+                    session.check()
+                self.assertEqual(session.sequence, 1)
+                self.assertTrue(session.closed)
+
+    def test_silent_peer_exhausts_one_budget(self):
+        with self.session("silent") as session, patch("vm1_first_session.LIVE_MS", 80):
+            started = time.monotonic()
+            with self.assertRaises(ValueError):
+                session.check()
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertEqual(session.channel.peer.fileno(), -1)
+            self.assertIsNone(session.channel.handle)
 
 
 class FirstAttempt(unittest.TestCase):
@@ -1097,6 +1190,21 @@ class FirstAttempt(unittest.TestCase):
                         session.check()
                     self.assertEqual(len(c.session.probes), before + int(reason != "expiry"))
 
+    def test_direct_session_check_cannot_change_thread(self):
+        with self.ready() as c, self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c) as phase:
+            session = phase._window.session
+            probes = len(c.session.probes)
+            with ThreadPoolExecutor(max_workers=1) as pool, self.assertRaises(ValueError):
+                pool.submit(session.check).result()
+            self.assertEqual(len(c.session.probes), probes)
+
+    def test_interrupted_claim_cannot_exit_cleanly(self):
+        with self.ready() as c, self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c) as phase:
+            with patch.object(c, "review", return_value=phase):
+                _, record = claim(c)
+            with patch.object(phase._window, "check", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                phase.check_claimed(record)
+
     def test_nested_claim_cannot_hide_a_session_loss(self):
         with self.ready() as c, self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c) as phase:
             with patch.object(c, "review", return_value=phase):
@@ -1210,11 +1318,18 @@ class FirstAttempt(unittest.TestCase):
                         self.fail("unlocked snapshot admitted")
                     c.snapshot = replace_snapshot
                 else:
-                    with self.begin(c):
+                    with self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c):
                         with self.assertRaises(ValueError):
                             c.observe(snapshot=c.snapshot)
                 with self.assertRaises(ValueError):
                     c.observe(snapshot=c.snapshot)
+
+    def test_wrong_thread_cannot_return_the_unused_observer(self):
+        with self.ready() as c, self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c, defer=True) as observe:
+            with ThreadPoolExecutor(max_workers=1) as pool, self.assertRaises(ValueError):
+                pool.submit(observe, snapshot=c.snapshot).result()
+            with self.assertRaises(ValueError):
+                observe(snapshot=c.snapshot)
 
     def test_observation_cannot_move_to_another_thread(self):
         with self.assertRaises(ValueError), self.ready() as c, self.begin(c) as phase, ThreadPoolExecutor(max_workers=1) as pool:
