@@ -68,6 +68,9 @@ async function example(origin = "https://issuer.invalid/", client_name = "Dispos
 
 class ProbeSocket extends EventTarget {
   readyState = 1;
+  attachment: unknown;
+  serializeAttachment(value: unknown) { this.attachment = structuredClone(value); }
+  deserializeAttachment() { return structuredClone(this.attachment); }
   accept() {}
   replies: string[] = [];
   respond: (frame: string) => void = frame => this.message(frame.replace("owner-probe", "owner-ack"));
@@ -370,15 +373,20 @@ async function gatewayExample() {
   const { raw, scope, config, request, project } = await example();
   await raw.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, { version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION });
   await raw.put("account:user-repositories:" + scope.ownerId, [repositoryId]);
+  const primaries: ProbeSocket[] = [];
+  const work: Promise<unknown>[] = [];
+  const token = challenge();
   let cold: Promise<unknown> | undefined;
   const context = {
-    storage: raw, getWebSockets: () => [],
+    storage: raw, getWebSockets: (tag?: string) => !tag || tag === "connector" ? primaries : [],
+    acceptWebSocket(socket: ProbeSocket) { socket.respond = () => {}; primaries.push(socket); },
     blockConcurrencyWhile(fn: () => Promise<unknown>) { cold = fn(); return cold; },
-    waitUntil(p: Promise<unknown>) { void p; },
+    waitUntil(p: Promise<unknown>) { work.push(p); },
   };
   const ctx = context as unknown as Parameters<typeof firstOwnerGateway>[0];
   const env = {
     MCP_PUBLIC_BASE_URL: config.publicBaseUrl.origin,
+    MCP_CONNECTOR_TOKEN: token,
     MCP_OWNER_OAUTH_SCOPES: config.scopes.join(","),
     MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS: String(config.accessTokenTtlSeconds),
     MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS: String(config.refreshTokenTtlSeconds),
@@ -406,7 +414,7 @@ async function gatewayExample() {
     }));
     expect(r.status).toBe(200);
   };
-  return { bound, raw, request, scope, project, rename, logout, ctx, env, firstOwnerGateway };
+  return { bound, raw, request, scope, project, rename, logout, ctx, env, firstOwnerGateway, primaries, work, token };
 }
 
 describe("VM1 gateway fixture for the three disabled maintenance phases", () => {
@@ -526,7 +534,7 @@ async function pilotExample(clientName = name, redirect = "http://127.0.0.1:3479
   return { call, headers, work, channel, actor, raw, scope, nonce, get, clientKey, env, ctx };
 }
 
-describe("One-use VM1 session observation on the gateway", () => {
+function workersResponses() {
   const Normal = Response;
   beforeEach(() => {
     // Node Response has no Workers-specific upgrade response.
@@ -540,6 +548,10 @@ describe("One-use VM1 session observation on the gateway", () => {
     } as typeof Response;
   });
   afterEach(() => { globalThis.Response = Normal; });
+}
+
+describe("One-use VM1 session observation on the gateway", () => {
+  workersResponses();
 
   it("fixes the observation plan and sends a negative authority bit only after three live checks", async () => {
     const { call, work, raw, scope, nonce, headers, get } = await pilotExample();
@@ -623,5 +635,195 @@ describe("One-use VM1 session observation on the gateway", () => {
     expect(Pair.latest.replies.join("")).not.toContain("vm1-owner-observed");
     expect(await raw.get(record)).toBeDefined();
     expect((await call()).status).toBe(404);
+  });
+});
+
+async function linked(action = "prepare", setup = "ok") {
+  const { EXPECTED_MCP_CONTRACT_REVISION } = await import("../src/contract-compatibility.js");
+  const f = await gatewayExample();
+  const { primaries, bound, request, token, work } = f;
+  const { gateway } = bound;
+  const scope = { ...f.scope, action };
+  const connect = (secret = token) =>
+    gateway.fetch(
+      new Request(new URL("/connector?protocol=3", request.url), {
+        headers: { upgrade: "websocket", authorization: "Bearer " + secret },
+      }),
+    );
+  expect((await connect(challenge())).status).toBe(401);
+  expect(
+    (
+      await gateway.fetch(
+        new Request(new URL("/connector?protocol=3", request.url), {
+          headers: {
+            upgrade: "websocket",
+            authorization: "Bearer " + token,
+            origin: "https://issuer.invalid",
+          },
+        }),
+      )
+    ).status,
+  ).toBe(401);
+  expect(primaries).toHaveLength(0);
+  expect((await connect()).status).toBe(101);
+  const ws = primaries[0]!;
+  const socket = ws as unknown as Parameters<typeof gateway.webSocketMessage>[0];
+  const hello = JSON.parse(ws.replies.shift()!).vm1ObservationV1;
+  expect(typeof hello).toBe("string");
+  const instance = randomUUID();
+  const runtime = {
+    version: 1,
+    connectorInstanceId: instance,
+    connectionGeneration: 1,
+    processStartedAt: new Date().toISOString(),
+    catalogContractRevision: setup === "contract" ? challenge() : EXPECTED_MCP_CONTRACT_REVISION,
+    toolSetRevision: challenge(),
+    toolCount: 151,
+    serverVersion: "test",
+    hostPid: 3,
+    nodePid: 4,
+  };
+  const ready = JSON.stringify({
+    type: "connector-ready",
+    protocolVersion: 3,
+    runtime,
+    vm1ObservationV1: setup === "legacy" ? undefined : setup === "stale" ? randomUUID() : hello,
+  });
+  const receive = (raw: string) => gateway.webSocketMessage(socket, raw);
+  receive(ready);
+  const key = [hello, instance, 1, randomUUID(), digest(Object.values(scope)), scope.expiresAt];
+  if (setup === "generation") key[2] = 2;
+  if (setup === "scope") key[4] = challenge();
+  if (setup === "until") key[5] = scope.expiresAt - 1;
+  const packet = (kind: string, ...rest: unknown[]) =>
+    JSON.stringify(["vm1-owner-link-v1", kind, ...key, ...rest]);
+  if (setup !== "unsolicited") receive(packet("wait"));
+  await Promise.all(work);
+  const start = () => bound.openTransport(request, scope);
+  return { ...f, scope, start, receive, packet, socket, ready, connect, ws, key };
+}
+
+describe("VM1 negotiated primary connector", () => {
+  workersResponses();
+  it("keeps a claim spent when the host disconnects during the commit", async () => {
+    const { raw, scope, start, receive, packet, ws, bound, request } = await linked();
+    raw.beforeCommit = () => {
+      delete raw.beforeCommit;
+      receive(packet("stop"));
+    };
+    await expect(start()).rejects.toThrow("unavailable");
+    expect(ws.replies).toHaveLength(0);
+    expect(raw.rows.has("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBe(true);
+    await expect(bound.open(request, scope)).rejects.toThrow("unavailable");
+  });
+  it("expires a silent host even while the owner is available", async () => {
+    const { start, ws, packet } = await linked();
+    jest.useFakeTimers();
+    try {
+      const peer = await start();
+      jest.advanceTimersByTime(10_000);
+      expect(peer.signal.aborted).toBe(true);
+      expect(ws.replies.at(-1)).toBe(packet("stop"));
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it("cannot promote an unauthenticated owner or consume the phase", async () => {
+    const { bound, request, scope, raw, ws, packet } = await linked();
+    const invalid = new Request(request.url, {
+      headers: { upgrade: "websocket", authorization: "Bearer " + challenge() },
+    });
+    await expect(bound.openTransport(invalid, scope)).rejects.toThrow("unavailable");
+    expect(ws.replies).toEqual([packet("stop")]);
+    expect(raw.rows.has("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBe(false);
+  });
+  it.each(["prepare", "activate", "revert"])(
+    "authenticates and observes %s, withdraws between probes",
+    async (action) => {
+      const { start, receive, ws, packet, key, logout, work, request, scope } = await linked(action);
+      const peer = await start();
+      try {
+        const [, tag, ...values] = JSON.parse(ws.replies[0]!);
+        expect(tag).toBe("open");
+        const [id, expiry] = values.slice(key.length);
+        expect(ws.replies[0]).toBe(packet("open", id, expiry));
+        for (const sequence of [1, 2]) {
+          const nonce = challenge();
+          receive(packet("probe", nonce, sequence));
+          await Promise.all(work);
+          const issued = JSON.parse(ws.replies[sequence]!)[12];
+          expect(typeof issued).toBe("number");
+          expect(ws.replies[sequence]).toBe(packet("reply", id, expiry, nonce, sequence, issued, false));
+        }
+        await logout();
+        expect(peer.signal.aborted).toBe(true);
+        expect(ws.replies.at(-1)).toBe(packet("stop"));
+        expect(JSON.stringify(ws.replies)).not.toContain(request.headers.get("authorization")!.slice(7));
+        expect(JSON.stringify(ws.replies)).not.toContain(scope.ownerId);
+      } finally {
+        peer.close();
+      }
+    },
+  );
+  it.each(["legacy", "stale", "contract", "unsolicited", "scope", "generation", "until"])(
+    "refuses %s without a claim",
+    async (setup) => {
+      const { raw, start, scope, ws } = await linked("prepare", setup);
+      await expect(start()).rejects.toThrow("unavailable");
+      expect(raw.rows.has("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBe(false);
+      expect(ws.replies.some((s) => s.includes('"open"'))).toBe(false);
+    },
+  );
+  it.each([
+    "duplicate",
+    "replacement",
+    "role",
+    "close",
+    "error",
+    "lost",
+    "sequence",
+    "replay",
+    "abort",
+    "extra",
+    "generation",
+    "parallel",
+    "restored",
+  ])("fails closed on %s and refuses a resume", async (reason) => {
+    const { bound, start, socket, ws, packet, receive, connect, ready, work, key, rename } = await linked();
+    const peer = await start();
+    const probe = packet("probe", challenge(), 1);
+    try {
+      if (reason === "close") bound.gateway.webSocketClose(socket, 1000, "", true);
+      if (reason === "error") bound.gateway.webSocketError(socket, new Error("private"));
+      if (reason === "lost") {
+        ws.close();
+        receive(probe);
+      }
+      if (reason === "duplicate") receive(ready);
+      if (reason === "replacement") await connect();
+      if (reason === "role") {
+        ws.serializeAttachment({});
+        receive(probe);
+      }
+      if (reason === "sequence") receive(packet("probe", challenge(), 2));
+      if (reason === "abort") receive(packet("stop"));
+      if (reason === "extra") receive(probe + " ");
+      if (reason === "generation") receive(probe.replace(String(key[1]), randomUUID()));
+      if (reason === "parallel" || reason === "replay") {
+        receive(probe);
+        if (reason === "replay") await Promise.all(work);
+        receive(probe);
+      }
+      if (reason === "restored") {
+        await rename("mcp-access-stack", "other", "apply");
+        await rename("other", "mcp-access-stack", "apply");
+      }
+      await Promise.all(work);
+      expect(peer.signal.aborted).toBe(true);
+      expect(ws.replies.filter((s) => s.includes('"reply"'))).toHaveLength(reason === "replay" ? 1 : 0);
+      await expect(start()).rejects.toThrow("unavailable");
+    } finally {
+      peer.close();
+    }
   });
 });

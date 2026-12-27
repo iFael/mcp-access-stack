@@ -14,12 +14,15 @@ from vm1_authority import compact, digest, document, require
 
 
 class LocalOwnerChannel:
+    _kind = socket.SOCK_SEQPACKET
+    _ending = b""
+
     def __init__(self, scope, peer, *, pid, uid, gid):
         self.peer = peer
         self.handle = None
         try:
             require(type(peer) is socket.socket and peer.family == socket.AF_UNIX
-                    and peer.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_SEQPACKET
+                    and peer.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == self._kind
                     and not peer.get_inheritable() and all(type(n) is int and n > 0 for n in (pid, uid, gid))
                     and pid not in (1, os.getpid()))
             self.sender = CREDENTIALS.pack(pid, uid, gid)
@@ -36,19 +39,31 @@ class LocalOwnerChannel:
             self.close()
             raise
 
+    def idle(self, timeout_ms):
+        # During the witness wait any packet is unsolicited. A hangup or
+        # process exit interrupts the wait before the next scheduled probe.
+        require(self.handle is not None and type(timeout_ms) is int and 0 < timeout_ms <= 2000
+                and not self.pending.poll(timeout_ms))
+
     def check(self, *, challenge, sequence, deadline_ns):
         try:
             packet = compact(dict(kind="vm1-first-probe-v2", scopeSha256=self.pin,
-                                  challenge=challenge, sequence=sequence))
+                                  challenge=challenge, sequence=sequence)) + self._ending
             require(self.handle is not None and not self.pending.poll(0) and time.monotonic_ns() < deadline_ns)
             require(self.peer.send(packet) == len(packet))
-            remaining = deadline_ns - time.monotonic_ns()
-            require(remaining > 0 and self.pending.poll((remaining + 999_999) // 1_000_000)
-                    == [(self.peer.fileno(), select.POLLIN)])
-            # Accept only kernel credentials, no passed handles. A fork can
-            # inherit the socket but cannot answer as the pinned child.
-            raw, ancillary, flags, _ = self.peer.recvmsg(1024, socket.CMSG_SPACE(CREDENTIALS.size))
-            require(not flags and ancillary == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, self.sender)])
+            raw = b""
+            while True:
+                remaining = deadline_ns - time.monotonic_ns()
+                require(len(raw) < 1024 and remaining > 0 and self.pending.poll((remaining + 999_999) // 1_000_000)
+                        == [(self.peer.fileno(), select.POLLIN)])
+                # A fork can inherit the socket. Check every fragment against
+                # the original process, including after a partial stream read.
+                chunk, ancillary, flags, _ = self.peer.recvmsg(1024-len(raw), socket.CMSG_LEN(CREDENTIALS.size))
+                require(chunk and not flags and ancillary == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, self.sender)])
+                raw += chunk
+                if not self._ending or self._ending in raw:
+                    require(raw.endswith(self._ending))
+                    break
             reply = document(raw)
             require(not self.pending.poll(0) and time.monotonic_ns() < deadline_ns)
             return reply  # OwnerSession checks every field and both clocks.
@@ -63,3 +78,9 @@ class LocalOwnerChannel:
             if self.handle is not None:
                 handle, self.handle = self.handle, None
                 os.close(handle)
+
+
+class LocalOwnerStream(LocalOwnerChannel):
+    """Direct Node peer on an accepted private Unix stream. One LF per frame."""
+    _kind = socket.SOCK_STREAM
+    _ending = b"\n"

@@ -1,0 +1,214 @@
+/** Volatile, non-authorizing bridge for the import-only owner composition.
+ * No persisted socket can resume a phase. Only a trusted caller can open one.
+ */
+import {
+  offerId,
+  ownerFrame,
+  ownerFramePrefix,
+  ownerSilenceMs,
+  readOwnerFrame,
+  type OwnerBinding,
+  type OwnerSocket,
+} from "@mcp-access-stack/edge-protocol/vm1-owner-transport";
+import { EDGE_PROTOCOL_VERSION, type ConnectorRuntimeIdentity } from "@mcp-access-stack/edge-protocol";
+import { connectorTokenMatches } from "../protocol.js";
+import type { firstOwnerSession } from "./vm1-owner-session.js";
+
+type Observer = ReturnType<typeof firstOwnerSession>;
+type Session = Awaited<ReturnType<Observer["open"]>>;
+type Snapshot = { receipt: string; runtime: ConnectorRuntimeIdentity };
+type Link = {
+  socket: WebSocket;
+  hello: string;
+  read: () => Snapshot | undefined;
+  identity?: OwnerSocket;
+  snapshot?: string;
+  spent: Set<string>;
+};
+type Attempt = {
+  link: Link;
+  key: OwnerBinding;
+  stop: AbortController;
+  expires: number;
+  timer?: ReturnType<typeof setTimeout>;
+  session?: Session;
+  busy: boolean;
+  last: number;
+};
+const unavailable = () => new Error("VM1 observation unavailable");
+function ensure(value: unknown): asserts value {
+  if (!value) throw unavailable();
+}
+
+export function createOwnerTransport(observer: Observer) {
+  let link: Link | undefined;
+  let active: Attempt | undefined;
+
+  async function admits(request: Request, expected: string | undefined, origin: string | undefined) {
+    if (
+      !expected ||
+      expected.length < 32 ||
+      !origin ||
+      request.method !== "GET" ||
+      request.signal.aborted ||
+      request.headers.has("cookie") ||
+      request.headers.has("origin") ||
+      request.headers.has("sec-websocket-protocol") ||
+      new URL(request.url).protocol !== "https:" ||
+      request.url !== new URL("/connector?protocol=" + EDGE_PROTOCOL_VERSION, origin).href
+    )
+      return false;
+    return (
+      (await connectorTokenMatches(request.headers.get("authorization"), expected)) && !request.signal.aborted
+    );
+  }
+  function end(slot: Attempt | undefined, notify = true) {
+    if (!slot || slot !== active) return;
+    active = undefined;
+    clearTimeout(slot.timer);
+    slot.stop.abort();
+    slot.session?.close();
+    if (notify && slot.link.socket.readyState === WebSocket.OPEN) {
+      try {
+        slot.link.socket.send(ownerFrame(slot.key, ["stop"]));
+      } catch {
+        /* Host also has its own deadline. */
+      }
+    }
+  }
+  function disconnect(socket?: WebSocket) {
+    if (socket && link?.socket !== socket) return;
+    link = undefined;
+    end(active);
+  }
+  function offer(socket: WebSocket, read: Link["read"]) {
+    disconnect();
+    const hello = crypto.randomUUID();
+    link = { socket, hello, read, spent: new Set() };
+    return { vm1ObservationV1: hello };
+  }
+  function ready(socket: WebSocket, raw: string, duplicate: boolean) {
+    if (link?.socket !== socket) return;
+    const snapshot = link.read();
+    if (duplicate || link.identity || !snapshot || offerId(raw, "connector-ready") !== link.hello) {
+      return disconnect(socket);
+    }
+    link.snapshot = JSON.stringify(snapshot);
+    link.identity = {
+      hello: link.hello,
+      instance: snapshot.runtime.connectorInstanceId,
+      generation: snapshot.runtime.connectionGeneration,
+    };
+  }
+  function live(slot: Attempt) {
+    const now = Date.now();
+    ensure(
+      active === slot &&
+        slot.link === link &&
+        link.identity &&
+        !slot.stop.signal.aborted &&
+        !slot.session?.signal.aborted &&
+        now >= slot.last &&
+        now - slot.last < ownerSilenceMs &&
+        now < slot.expires &&
+        link.socket.readyState === WebSocket.OPEN &&
+        JSON.stringify(link.read()) === link.snapshot,
+    );
+    return now;
+  }
+  function confirmed(slot: Attempt) {
+    slot.last = live(slot);
+    clearTimeout(slot.timer);
+    slot.timer = setTimeout(() => end(slot), Math.min(ownerSilenceMs, slot.expires - slot.last));
+  }
+  async function open(request: Request, scope: unknown) {
+    const slot = active;
+    ensure(slot && !slot.busy && !slot.session);
+    try {
+      live(slot);
+      ensure(
+        !request.headers.has("origin") &&
+          !request.headers.has("cookie") &&
+          !request.headers.has("sec-websocket-protocol") &&
+          !request.headers.has("x-mcp-vm1-observation"),
+      );
+      slot.busy = true;
+      const session = await observer.open(request, scope, {
+        scope: slot.key.scope,
+        until: slot.key.until,
+        signal: slot.stop.signal,
+      });
+      if (slot !== active) {
+        session.close();
+        throw unavailable();
+      }
+      slot.session = session;
+      slot.expires = session.sessionExpiresAt;
+      session.signal.addEventListener("abort", () => end(slot), { once: true });
+      confirmed(slot);
+      slot.busy = false;
+      slot.link.socket.send(ownerFrame(slot.key, ["open", session.observationId, slot.expires]));
+      live(slot);
+      return Object.freeze({ peer: session.peer, signal: session.signal, close: session.close });
+    } catch {
+      end(slot);
+      throw unavailable();
+    }
+  }
+  async function processFrame(current: Link, raw: string) {
+    let slot = active;
+    try {
+      ensure(current.identity && JSON.stringify(current.read()) === current.snapshot);
+      const frame = readOwnerFrame(raw, slot?.key ?? current.identity);
+      ensure(frame);
+      const { key, payload } = frame;
+      if (!slot) {
+        const now = Date.now();
+        ensure(
+          payload[0] === "wait" &&
+            now < key.until &&
+            key.until - now <= 1_800_000 &&
+            !current.spent.has(key.attempt) &&
+            current.spent.size < 64,
+        );
+        current.spent.add(key.attempt);
+        active = slot = {
+          link: current,
+          key,
+          stop: new AbortController(),
+          last: now,
+          expires: key.until,
+          busy: false,
+        };
+        confirmed(slot);
+        return;
+      }
+      if (payload[0] === "stop") return end(slot, false);
+      live(slot);
+      ensure(!slot.busy && slot.session && payload[0] === "probe");
+      slot.busy = true;
+      const report = await slot.session.check(payload[1], payload[2]);
+      confirmed(slot);
+      ensure(report.scopeSha256 === slot.key.scope && report.authorizes === false && report.active === true);
+      slot.busy = false;
+      current.socket.send(
+        ownerFrame(slot.key, [
+          "reply",
+          report.observationId,
+          report.sessionExpiresAt,
+          report.challenge,
+          report.sequence,
+          report.issuedAt,
+          report.authorizes,
+        ]),
+      );
+    } catch {
+      end(slot);
+    }
+  }
+  function receive(socket: WebSocket, raw: string) {
+    if (link?.socket === socket && raw.startsWith(ownerFramePrefix)) return processFrame(link, raw);
+  }
+  return Object.freeze({ admits, offer, ready, open, receive, disconnect });
+}
+export type Vm1OwnerTransport = ReturnType<typeof createOwnerTransport>;

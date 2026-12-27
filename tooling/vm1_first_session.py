@@ -3,6 +3,7 @@
 A trusted parent supplies the authenticated, continuously supervised channel.
 This verifier rejects stale replies. It cannot fence effects between checks.
 """
+from concurrent.futures import Future
 import os
 import secrets
 import threading
@@ -27,6 +28,7 @@ class OwnerSession:
         self.sequence = 0
         self.binding = None
         self.busy = False
+        self.waited = False
         self.closed = False
         self.pid = os.getpid()
         self.thread = threading.current_thread()
@@ -35,10 +37,42 @@ class OwnerSession:
     def invalidate(self):
         self.closed = True
 
+    def _available(self):
+        require(not self.closed and not self.busy and os.getpid() == self.pid
+                and threading.current_thread() is self.thread)
+
+    def wait_for_witness(self, result):
+        """Keep checking on the original thread while a single dispatch completes.
+
+        A trusted parent can supply a Future for a slow external witness.
+        Never issue, cancel, repeat or infer the outcome of that request.
+        """
+        try:
+            self._available()
+            require(self.binding is not None and not self.waited)
+            self.waited = True
+            if type(result) is Future:
+                while not result.done():
+                    remaining = self.binding[1] - self.now()
+                    require(remaining > 0)
+                    self.busy = True
+                    self.channel.idle(min(2000, remaining))
+                    self.busy = False
+                    if not result.done():
+                        self.check()
+                result = result.result(timeout=0)
+            require(positive(result))
+            self.check()
+            return result
+        except BaseException as error:
+            self.invalidate()
+            if not isinstance(error, Exception):
+                raise
+            raise ValueError("owner observation closed") from None
+
     def check(self):
         try:
-            require(not self.closed and not self.busy and os.getpid() == self.pid
-                    and threading.current_thread() is self.thread)
+            self._available()
             self.busy = True
             self._probe()
             require(not self.closed)

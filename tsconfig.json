@@ -31,6 +31,9 @@
       "@mcp-access-stack/edge-protocol/receipt-origin": [
         "./packages/edge-protocol/src/receipt-origin.ts"
       ],
+      "@mcp-access-stack/edge-protocol/vm1-owner-transport": [
+        "./packages/edge-protocol/src/vm1-owner-transport.ts"
+      ],
       "@mcp-access-stack/update-control-contract": [
         "./packages/update-control-contract/src/index.ts"
       ],

@@ -470,8 +470,7 @@ def open_attempt(*, approval_id, decision_id, lease_id, supervisor, handover, au
         session = OwnerSession(owner_session, member, review)
         stack.callback(session.close)
         session.check()
-        run_id = witness(review)
-        session.check()
+        run_id = session.wait_for_witness(witness(review))
         return intent, started, run_id, session
 
     with ExitStack() as stack:

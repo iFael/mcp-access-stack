@@ -13,6 +13,7 @@ import {
   MAX_EDGE_REQUEST_BODY_BYTES,
   MAX_EDGE_RESPONSE_BODY_BYTES,
   isAllowedEdgeRequest,
+  parseConnectorToEdgeMessage,
   utf8ByteLength,
   type ConnectorRuntimeIdentity,
   type EdgeHttpResponseMessage,
@@ -25,6 +26,9 @@ import {
   encodeEdgeAuthenticatedPrincipal,
 } from "./internal-trust.js";
 import WebSocket, { type RawData } from "ws";
+import { TLSSocket } from "node:tls";
+import { offerId, ownerFramePrefix } from "@mcp-access-stack/edge-protocol/vm1-owner-transport";
+import type { Vm1OwnerPort } from "./vm1-owner-port.js";
 import { WakeOutbox } from "./wake-outbox.js";
 
 export type RuntimeProgressUpdate = ProgressUpdate & {
@@ -76,6 +80,8 @@ export interface EdgeConnectorOptions {
   /** A companion's answer to requestCompanionUpdate. */
   onCompanionUpdateStatus?: (status: CompanionUpdateStatus) => void;
   wakeOutbox?: WakeOutbox;
+  /** Import-only observation. No production composition supplies this port. */
+  vm1Observation?: Vm1OwnerPort;
 }
 
 export type EdgeConnectorCloseClassification = "normal" | "service_restart" | "abnormal";
@@ -119,6 +125,8 @@ export interface EdgeConnectorLog {
 }
 
 type ConnectionState = {
+  verifiedTls?: boolean;
+  observation?: ReturnType<Vm1OwnerPort["bind"]>;
   protocolReady: boolean;
   connectionStartedAtMs: number;
   connectedAtMs?: number;
@@ -129,6 +137,7 @@ type ConnectionState = {
 };
 
 export class EdgeConnector {
+  private readonly observation: Vm1OwnerPort | undefined;
   private readonly edgeUrl: URL;
   private readonly localBaseUrl: URL;
   private readonly maxPayloadBytes: number;
@@ -141,6 +150,7 @@ export class EdgeConnector {
   private readonly recordLatency = createBrowserLatencyRecorder(e => this.log({ ...e, event: String(e.event) }), "oracle_connector");
   private readonly activeRequests = new Map<string, AbortController>();
   private socket: WebSocket | undefined;
+  private connection: ConnectionState | undefined;
   private stopped = false;
   private generation = 0;
   private connectionFailures = 0;
@@ -158,6 +168,18 @@ export class EdgeConnector {
   constructor(private readonly options: EdgeConnectorOptions) {
     this.wakeOutbox = options.wakeOutbox ?? new WakeOutbox();
     this.edgeUrl = validateEdgeUrl(options.edgeUrl);
+    this.observation = options.vm1Observation;
+    if (this.observation) {
+      const ready = parseConnectorToEdgeMessage(JSON.stringify({
+        type: "connector-ready", protocolVersion: EDGE_PROTOCOL_VERSION,
+        runtime: { ...options.runtimeIdentity, connectionGeneration: 1 },
+      }));
+      if (this.edgeUrl.protocol !== "wss:" || !options.runtimeIdentity ||
+          ready?.type !== "connector-ready" || !ready.runtime) {
+        throw new AppError("INVALID_ARGUMENT", "VM1 observation requires an identified WSS connector.");
+      }
+      this.options = { ...options, runtimeIdentity: { ...options.runtimeIdentity } };
+    }
     this.edgeUrl.searchParams.set("protocol", String(EDGE_PROTOCOL_VERSION));
     this.localBaseUrl = validateLocalBaseUrl(options.localBaseUrl);
     this.maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
@@ -286,6 +308,7 @@ export class EdgeConnector {
 
   stop(): void {
     this.stopped = true;
+    this.connection?.observation?.close();
     this.abortAllRequests("connector_stopped");
     const socket = this.socket;
     this.socket = undefined;
@@ -309,12 +332,21 @@ export class EdgeConnector {
         heartbeatTimeout: false,
       };
       const socket = new WebSocket(this.edgeUrl, {
+        ...(this.observation ? { rejectUnauthorized: true } : {}),
         headers: { authorization: `Bearer ${this.options.token}` },
         maxPayload: this.maxPayloadBytes,
         perMessageDeflate: false,
         handshakeTimeout: 15_000,
       });
+      this.connection?.observation?.close();
+      this.connection = connectionState;
       this.socket = socket;
+      if (this.observation) {
+        socket.once("upgrade", response => {
+          const tls = response.socket;
+          connectionState.verifiedTls = tls instanceof TLSSocket && tls.encrypted && tls.authorized;
+        });
+      }
       this.edgeTakesWakeEvents = false;
       this.edgeTakesWakeAck = false;
       this.wakeOutbox.resetConnection();
@@ -331,6 +363,8 @@ export class EdgeConnector {
       const finish = () => {
         if (settled) return;
         settled = true;
+        connectionState.observation?.close();
+        if (this.connection === connectionState) this.connection = undefined;
         if (heartbeat) clearInterval(heartbeat);
         signal?.removeEventListener("abort", abort);
         if (this.socket === socket) this.socket = undefined;
@@ -346,6 +380,7 @@ export class EdgeConnector {
         heartbeat = setInterval(() => {
           if (!isAlive) {
             connectionState.heartbeatTimeout = true;
+            connectionState.observation?.close();
             this.log({
               event: "edge_connector_heartbeat_timeout",
               generation,
@@ -395,6 +430,7 @@ export class EdgeConnector {
       socket.on("ping", () => { isAlive = true; });
       socket.on("message", (data, isBinary) => {
         void this.handleMessage(socket, data, isBinary, generation, connectionState).catch((error) => {
+          connectionState.observation?.close();
           const diagnostic = sanitizeErrorDiagnostic(error);
           this.log({
             event: "edge_connector_message_failed",
@@ -407,6 +443,7 @@ export class EdgeConnector {
         });
       });
       socket.on("error", (error) => {
+        connectionState.observation?.close();
         const diagnostic = sanitizeErrorDiagnostic(error);
         this.log({
           event: "edge_connector_connection_error",
@@ -419,6 +456,7 @@ export class EdgeConnector {
         });
       });
       socket.once("close", (code, rawReason) => {
+        connectionState.observation?.close();
         const endedAtMs = this.now();
         if (!connectionState.protocolReady) {
           this.connectionFailures += 1;
@@ -461,23 +499,32 @@ export class EdgeConnector {
     connectionState: ConnectionState,
   ): Promise<void> {
     if (isBinary) {
+      connectionState.observation?.close();
       socket.close(1003, "binary messages are not supported");
       return;
     }
     const buffer = toBuffer(data);
     if (buffer.byteLength > this.maxPayloadBytes) {
+      connectionState.observation?.close();
       socket.close(1009, "message too large");
       return;
     }
 
-    const message = parseEdgeToConnectorMessage(buffer.toString("utf8"));
+    const raw = buffer.toString("utf8");
+    if (connectionState.observation && raw.startsWith(ownerFramePrefix)) {
+      connectionState.observation.receive(raw);
+      return;
+    }
+    const message = parseEdgeToConnectorMessage(raw);
     if (!message) {
+      connectionState.observation?.close();
       socket.close(1008, "invalid edge message");
       return;
     }
 
     if (message.type === "edge-hello") {
       if (connectionState.protocolReady) {
+        connectionState.observation?.close();
         socket.close(1008, "duplicate edge hello");
         return;
       }
@@ -494,11 +541,23 @@ export class EdgeConnector {
       const runtime = this.options.runtimeIdentity === undefined
         ? undefined
         : { ...this.options.runtimeIdentity, connectionGeneration: generation };
+      const port = this.observation;
+      const hello = connectionState.verifiedTls && port && runtime?.version === 1 ? offerId(raw) : undefined;
       socket.send(JSON.stringify({
         type: "connector-ready",
         protocolVersion: EDGE_PROTOCOL_VERSION,
         ...(runtime === undefined ? {} : { runtime }),
+        ...(hello ? { vm1ObservationV1: hello } : {}),
       }));
+      if (hello && port && runtime && socket === this.socket && !this.stopped) {
+        const live = () => !this.stopped && socket === this.socket &&
+          generation === this.generation && socket.readyState === WebSocket.OPEN;
+        connectionState.observation = port.bind({ hello, instance: runtime.connectorInstanceId, generation },
+          frame => {
+            if (!live()) throw new Error("VM1 observation unavailable");
+            socket.send(frame, error => { if (error) connectionState.observation?.close(); });
+          }, live);
+      }
       this.flushWakeEvents();
       this.flushProgress();
       this.log({
@@ -538,6 +597,7 @@ export class EdgeConnector {
     }
 
     if (this.activeRequests.has(message.requestId)) {
+      connectionState.observation?.close();
       socket.close(1008, "duplicate request id");
       return;
     }

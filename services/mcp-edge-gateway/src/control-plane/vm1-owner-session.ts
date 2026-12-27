@@ -1,5 +1,5 @@
 /**
- * First-update observer. Only the fixed pilot may return an observation frame.
+ * First-update observer. Only the fixed pilot has a registered handler.
  * The parent owns the connection and must mediate ALL account and OAuth
  * writes through one instance in the same transactional actor. An observation
  * alone cannot grant an approval, hold a host fence or authorize an effect.
@@ -85,17 +85,18 @@ async function authenticate(view: AccountStorage, config: EdgeOwnerOAuthConfig, 
   return pin;
 }
 
-function observation(signal: AbortSignal, marker: string) {
+function observation(signal: AbortSignal, marker: string, transport?: AbortSignal) {
   const controller = new AbortController();
   const watch = new Set<string>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   function stop() {
     signal.removeEventListener("abort", stop);
+    transport?.removeEventListener("abort", stop);
     clearTimeout(timer);
     controller.abort();
   }
   function live() {
-    ensure(!signal.aborted && !controller.signal.aborted);
+    ensure(!signal.aborted && !transport?.aborted && !controller.signal.aborted);
   }
   function arm(until: number) {
     live();
@@ -104,6 +105,7 @@ function observation(signal: AbortSignal, marker: string) {
     timer = setTimeout(stop, remaining);
   }
   signal.addEventListener("abort", stop, { once: true });
+  transport?.addEventListener("abort", stop, { once: true });
   return { marker, watch, stop, live, arm, id: crypto.randomUUID(), signal: controller.signal };
 }
 type Observation = ReturnType<typeof observation>;
@@ -184,6 +186,8 @@ function session(raw: AtomicStorage, active: Observation, owner: string, pin: Pi
   });
   return Object.freeze({
     peer: client.peer,
+    observationId: active.id,
+    sessionExpiresAt: pin.expires,
     signal: active.signal,
     close: active.stop,
     async check(challenge: string, sequence: number) {
@@ -267,7 +271,8 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
     transaction,
   };
 
-  async function open(request: Request, input: unknown) {
+  async function open(request: Request, input: unknown,
+    binding?: Readonly<{ scope: string; until: number; signal: AbortSignal }>) {
     let next: Observation | undefined;
     try {
       ensure(!active || active.signal.aborted);
@@ -278,11 +283,14 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
         scope.issued <= started && started < scope.expires && !request.signal.aborted &&
         request.url === new URL(config.mcpPath, publicBaseUrl).href);
       const snapshot = new Request(request.url, { headers: { authorization: request.headers.get("authorization") ?? "" } });
-      const obs = observation(request.signal, scope.marker);
+      ensure(!binding || (!pilot && binding.until === scope.expires && !binding.signal.aborted));
+      const obs = observation(request.signal, scope.marker, binding?.signal);
       active = next = obs;
       const { scopeSha256, pin } = await bounded(obs, async () => {
         const digest = await crypto.subtle.digest("SHA-256", scope.bytes);
         const scopeSha256 = [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2, "0")).join("");
+        // A mismatched local pin must not consume a legitimate phase.
+        ensure(!binding || scopeSha256 === binding.scope);
         const pin = await raw.transaction(async tx => {
           obs.live();
           ensure(await tx.get(scope.marker) === undefined);

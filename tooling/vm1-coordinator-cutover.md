@@ -270,9 +270,13 @@ check object. The receiver supplies an absolute monotonic deadline in
 `deadline_ns` for the entire exchange. A custom transport must enforce it
 during I/O. A time check after a blocking call cannot stop a stalled read.
 
-The local endpoint has no listener or remote client. The child in the test
-is a stand-in. Local process credentials cannot prove that the child has a
-live authenticated session with the gateway. They cannot fence host writes.
+The local endpoint has no listener or remote client. For a direct connection
+to Node, use the separate `LocalOwnerStream` endpoint on an already accepted
+Unix stream. Frame each compact document with one LF, limit each frame to
+1024 bytes and keep one deadline across all fragments. Check credentials
+on every fragment. Both endpoints require the same independent process
+pin. Local process credentials alone cannot prove a live authenticated
+session with the gateway or fence host writes.
 A failed or repeated use of the observer, a thread change or an interrupted
 receipt check invalidates the attempt even if the caller catches the error.
 
@@ -323,6 +327,48 @@ another handle, another process or a writer using the underlying storage
 directly. The registered gateway binds the writer protections and its own
 fixed observer in [the pilot adapter](../services/mcp-edge-gateway/src/control-plane/vm1-session-pilot.ts).
 The fixture remains outside the registered gateway.
+
+### Negotiated transport in the Linux laboratory
+
+The [gateway bridge](../services/mcp-edge-gateway/src/control-plane/vm1-owner-transport.ts)
+and [connector port](../services/mcp-gateway/src/edge/vm1-owner-port.ts)
+are available only through trusted code. No workflow, public route, CLI
+option, listener or deployed configuration enables them. The installed
+connector does not implement the extension. Never send a new frame to it.
+
+1. Construct the isolated fixture and supply a new port to the existing
+   primary connector. Require verified WSS, primary bearer authentication,
+   the persisted active contract and a single identified primary connection.
+   The gateway adds a random `vm1ObservationV1` UUID to its hello. Only a
+   capable connector echoes it in its ready message. Without both messages
+   the transport stays inactive. A new connection gets a different offer.
+2. The trusted host supplies the port with an already connected private
+   Unix stream, its independently calculated scope digest and the original
+   deadline. The port sends a fresh attempt ID. The trusted actor calls
+   `openTransport` with the owner's authenticated upgrade and the independently
+   supplied scope. A mismatched digest or deadline fails before consumption.
+   Return the peer only on that upgrade. The connector never receives the
+   owner's credential, a plan or a decision. The actor retains the only
+   capability to check the owner.
+3. Each [frame](../packages/edge-protocol/src/vm1-owner-transport.ts) binds
+   the offer, connector instance, generation, attempt, digest and expiry.
+   Recheck the actual socket, receipt and runtime before and after processing.
+   The actor verifies the owner for every fresh host challenge. No observation
+   is queued for reconnect. A withdrawal closes the local stream even between
+   probes. Each side enforces an independent ten-second silence deadline.
+4. The witness returns the run ID directly or a single
+   `concurrent.futures.Future` for a longer wait. In the latter case the
+   original thread watches the peer and pidfd, sends fresh owner probes
+   at most two seconds after each confirmation and checks once more on
+   completion. This does not extend the expiry or change the dispatch.
+   Reconcile any outstanding request separately if the observation ends.
+   Other blocking callbacks must finish inside the remaining budget.
+
+Keep the private stream and both processes under independent supervision.
+Termination of an observation cannot stop a host write by itself. A separate
+authority must interrupt effects on loss, enforce writer exclusion even
+between phases and attest the boot and rollback controls. No automatic
+probe establishes human presence or permission to update.
 
 Before any operational use, prove that **every** identity, client, project
 and revocation mutation uses the same transactional actor. A storage path

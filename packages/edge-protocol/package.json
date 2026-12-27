@@ -25,6 +25,10 @@
     "./receipt-origin": {
       "types": "./dist/receipt-origin.d.ts",
       "import": "./dist/receipt-origin.js"
+    },
+    "./vm1-owner-transport": {
+      "types": "./dist/vm1-owner-transport.d.ts",
+      "import": "./dist/vm1-owner-transport.js"
     }
   },
   "scripts": {
