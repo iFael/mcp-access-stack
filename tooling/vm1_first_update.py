@@ -148,6 +148,7 @@ class _Window(Membership):
         self.last_receipt = 0
         self.reserved = None
         self.step = -1
+        self.stage_ready = False
         self.preserved = {}
         self.switched = False
         self.position = None
@@ -234,6 +235,7 @@ class _Window(Membership):
                 "stop_claimed", "sealed_stopped", "cleaned", "qualified", "pausing", "paused",
                 "snapshot_verified", "installing", "switch", "prepared").index(stage)
         require(rank <= self.step + 1)
+        self.stage_ready = stage == "cleaned"
         return rank
 
     def _claimed(self, live, expected, binding, signed):
@@ -382,6 +384,7 @@ class _Phase:
         self._host = host
         self._provider = provider
         self._evidence = evidence
+        self._stage_used = False
         self._closed = False
 
     def check_claimed(self, expected):
