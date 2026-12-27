@@ -13,8 +13,17 @@ export const workerReservation: ReleaseWorkflowBlueprint = {
 export const workerScope = JSON.stringify([workerReservation.id, EDGE_PLAN_REPOSITORY]);
 const directory="/etc/mcp-access-stack/update-control/worker-reservation";
 const slot="68a4c956-49c6-42f7-97e2-3cdfa40956ed";
-// These historical runs were either spent or read-only.
-const consumed=new Set([51811604705,51816599826,51819647896,51822579672,51828312617,51835815448]);
+// Terminal manual runs of Update Control - Deployment through #414. None
+// can be a new publication or its push CI. The administrator must still
+// verify both fresh runs independently before binding a decision.
+const consumed=new Set([
+  37300885541, 37305736539, 37403331209, 37406014654, 37407438005, 37408373527,
+  37413989802, 37418526788, 37459604939, 37467247253, 37493521287, 37544165558,
+  37551324386, 37654473733, 37674068365, 47198859639, 47222630273, 47239306128,
+  47244644382, 47254756332, 47327379336, 47338699154, 47341387326, 47345628614,
+  47439311710, 51811604705, 51816599826, 51819647896, 51822579672, 51828312617,
+  51835815448, 52037028664, 52040300637, 52045214185,
+]);
 const digest=(value:unknown)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const sha=(v:unknown,n=64):v is string=>typeof v==="string" && v.length===n && /^[0-9a-f]+$/u.test(v);
 function exact(v:unknown,fields:string[]):v is Record<string,unknown>{
@@ -55,6 +64,6 @@ export function readWorkerDecision(ledgerPath:string) {
      !isPlanId(d.baseVersionId)||!isPlanId(d.deploymentId)||d.baseVersionId===d.deploymentId||
      typeof d.ciRunId!=="number"||!Number.isSafeInteger(d.ciRunId)||d.ciRunId<=0||
      typeof d.runId!=="number"||!Number.isSafeInteger(d.runId)||d.runId<=0||
-     d.runId===d.ciRunId||consumed.has(d.runId)||d.attempt!==1)return;
+     d.runId===d.ciRunId||consumed.has(d.runId)||consumed.has(d.ciRunId)||d.attempt!==1)return;
   return {...subject,action:"reserve" as const,sourceSha:d.sourceSha,runId:d.runId};
 }
