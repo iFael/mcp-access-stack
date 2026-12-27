@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 // Keep VM2 receipt and composition regressions in the existing protected suite.
 import "./vm2-stage-receipt-lines.test.mjs";
+import "./edge-owner-pilot.test.mjs";
 import "./edge-vm2-recovery-metadata.test.mjs";
 import "./vm2-reviewed-stage-continuation.test.mjs";
 import {
@@ -418,7 +419,7 @@ test("workflow isolates CI/Stage identity, Environment and Cloudflare mutation",
   const workflow=parsed.toJS();
   assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs),[
     "expected_main_sha","stage_run_id","expected_active_deployment_id",
-    "expected_active_version_id","vm2_rollout_lane", "vm2_native_rotation", "vm2_reviewed_stage_continuation", "operation_id",
+    "expected_active_version_id","vm2_rollout_lane", "vm2_native_rotation", "vm2_reviewed_stage_continuation", "pilot_action", "pilot_deployment_id", "operation_id",
   ]);
   assert.deepEqual(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.options, ["none", "native", "launch", "preserve","recovery-observe","recovery-preserve","recovery-placement"]);
   assert.equal(workflow.on.workflow_dispatch.inputs.vm2_rollout_lane.default, "none");

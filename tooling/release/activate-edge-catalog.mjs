@@ -1,3 +1,4 @@
+import { PILOT, pilotAction, checkPilotHistory } from "./edge-owner-pilot.mjs";
 import {readVm2AutomationBindings,vm2AutomationCommitment} from "./edge-vm2-launch-rollout.mjs";
 import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -5,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { compareWorkerVersions, validRequestSignalRollout } from "./compare-cloudflare-worker-versions.mjs";
 import { readCloudflareOperationVersions } from "./edge-stage-operation-versions.mjs";
 import { vm2NativeRotation, vm2RolloutLane,isRecoveryLane } from "./edge-vm2-launch-rollout.mjs";
-import { assertActivationNativeRotationWitness,assertActivationRecoveryPlacementMetadata } from "./vm2-native-rotation-witness.mjs";
+import { verifyVm2AutomationJob, assertActivationNativeRotationWitness,assertActivationRecoveryPlacementMetadata } from "./vm2-native-rotation-witness.mjs";
 import { expectedVm2BindingDelta } from "./edge-vm2-recovery-metadata.mjs";
 
 const REVISION = /^[a-f0-9]{64}$/u;
@@ -242,14 +243,7 @@ export async function preflight(input, {compare = compareWorkerVersions, fetchIm
   return "fresh";
 }
 
-export async function deployOnce(input, {
-  compare = compareWorkerVersions, fetchImpl = fetch, sleep = sleepDefault, codeOnly = false,
-  readStageInventory = readCloudflareOperationVersions, onWriteAcknowledged = () => {}, verifyRotation,
-} = {}) {
-  if (!UUID.test(input.stageOperationId ?? "") || input.stageOperationId === input.operationId) {
-    deny("STAGE_OPERATION_INVALID");
-  }
-  const phase = await preflight(input, {compare, fetchImpl, codeOnly});
+async function verifyStagedVersion(input, readStageInventory, fetchImpl) {
   let observed;
   try {
     observed = await readStageInventory({
@@ -260,6 +254,17 @@ export async function deployOnce(input, {
     }, {fetchImpl});
   } catch { deny("STAGE_INVENTORY_UNVERIFIED"); }
   if (observed?.count !== 1 || observed.versionId !== input.targetVersion) deny("STAGE_INVENTORY_UNVERIFIED");
+}
+
+export async function deployOnce(input, {
+  compare = compareWorkerVersions, fetchImpl = fetch, sleep = sleepDefault, codeOnly = false,
+  readStageInventory = readCloudflareOperationVersions, onWriteAcknowledged = () => {}, verifyRotation,
+} = {}) {
+  if (!UUID.test(input.stageOperationId ?? "") || input.stageOperationId === input.operationId) {
+    deny("STAGE_OPERATION_INVALID");
+  }
+  const phase = await preflight(input, {compare, fetchImpl, codeOnly});
+  await verifyStagedVersion(input, readStageInventory, fetchImpl);
   if ((input.vm2Rotation||input.vm2Lane==="recovery-placement") && phase !== "deployed") {
     if (typeof verifyRotation !== "function") deny("VM2_ROTATION_WITNESS_UNVERIFIED");
     try { await verifyRotation(); } catch { deny("VM2_ROTATION_WITNESS_UNVERIFIED"); }
@@ -271,6 +276,10 @@ export async function deployOnce(input, {
     console.error("EDGE_CATALOG_ALREADY_DEPLOYED id=" + input.deployment);
     return input.deployment;
   }
+  return submitOnce(input, {compare, fetchImpl, sleep, codeOnly, onWriteAcknowledged});
+}
+
+async function submitOnce(input, {compare, fetchImpl, sleep, codeOnly, onWriteAcknowledged}) {
   let response;
   try {
     response = await fetchImpl(API + input.accountId + "/workers/scripts/" + CATALOG.worker + "/deployments", {
@@ -399,6 +408,57 @@ export async function prepareOnce(input, {compare = compareWorkerVersions, fetch
   verifyHealth(await health(fetchImpl), "prepared");
   return true;
 }
+// Both directions use the same protected workflow, single POST and read-only
+// reconciliation. The stage and inheritance proof always point FORWARD.
+export async function runPilot(input, mode, env, {
+  compare = compareWorkerVersions, fetchImpl = fetch, sleep = sleepDefault,
+  readStageInventory = readCloudflareOperationVersions, verifyIdentity = verifyVm2AutomationJob,
+} = {}) {
+  const action = pilotAction(input, env);
+  if (!action || !["preflight", "deploy", "prepare"].includes(mode) ||
+      CATALOG.mode !== "code-only" || CATALOG.targetRevision !== PILOT.revision ||
+      CATALOG.previousRevision !== PILOT.revision || CATALOG.targetToolCount !== 151)
+    deny("PILOT_INPUT_INVALID");
+  if (await verifyIdentity(env, "activate", { fetchImpl }) !== true) deny("PILOT_IDENTITY_INVALID");
+  const from = action === "return" ? env.EDGE_PILOT_DEPLOYMENT_ID : null;
+  const effective = from ? { ...input, deployment: from, activeVersion: input.targetVersion, targetVersion: PILOT.activeVersion } : input;
+  const checkHistory = receipt => checkPilotHistory(input, from, receipt, fetchImpl);
+  const verify = async (pins, phase, receipt) => {
+    const proof = await provenance(pins, compare);
+    verifyProvenance(proof, pins, phase, receipt);
+    if (proof.activeVersionSource !== "wrangler" || proof.vm2RecoveryPreserveState !== "placement" ||
+        proof.vm2SourceBindings !== "ready") deny("PILOT_BINDINGS_UNVERIFIED");
+  };
+  if (mode === "prepare") {
+    await checkHistory(effective.newDeployment);
+    await prepareOnce(effective, { compare, fetchImpl, sleep, codeOnly: true });
+    await verify(effective, "after", effective.newDeployment);
+    await checkHistory(effective.newDeployment);
+    return true;
+  }
+  await checkHistory(null);
+  await verify(effective, "before");
+  // Validate the immutable origin as a reference in its own right before
+  // routing traffic. An unhealthy candidate must not prevent a proven return.
+  if (!from) {
+    await verify({ ...input, targetVersion: input.activeVersion }, "after", input.deployment);
+    verifyCodeOnlyHealth(await health(fetchImpl));
+  }
+  await verifyStagedVersion(input, readStageInventory, fetchImpl);
+  await checkHistory(null);
+  await verify(effective, "before");
+  if (mode === "preflight") return true;
+  try {
+    const receipt = await submitOnce(effective, { compare, fetchImpl, sleep, codeOnly: true, onWriteAcknowledged: () => {} });
+    // Matching traffic alone cannot attribute a lost response to this run.
+    await checkHistory(receipt);
+    await verify(effective, "after", receipt);
+    return receipt;
+  } catch {
+    deny("PILOT_DEPLOYMENT_OUTCOME_UNKNOWN_DO_NOT_REPEAT");
+  }
+}
+
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   try {
     if (process.argv.length !== 3) deny("MODE_INVALID");
@@ -406,7 +466,17 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
     const manifest = readFileSync(new URL("../../services/mcp-edge-gateway/src/generated/mcp-tool-manifest.ts", import.meta.url), "utf8");
     requireExactSource(manifest);
     const input = parseInput(process.env, mode);
-    if (mode === "preflight") {
+    const pilot = pilotAction(input, process.env);
+    if (pilot) {
+      if (mode === "deploy" && !process.env.GITHUB_OUTPUT) deny("GITHUB_OUTPUT_MISSING");
+      const result = await runPilot(input, mode, process.env);
+      if (mode === "deploy") {
+        appendFileSync(process.env.GITHUB_OUTPUT, "deployment_id=" + result + "\n");
+        console.log("EDGE_PILOT_DEPLOYMENT_VERIFIED direction=" + pilot + " id=" + result);
+      } else {
+        console.log("EDGE_PILOT_VERIFIED direction=" + pilot + " check=" + mode);
+      }
+    } else if (mode === "preflight") {
       await preflight(input, { codeOnly: CATALOG.mode === "code-only" || input.vm2Lane !== "none" });
       console.log("EDGE_CATALOG_PREFLIGHT_VERIFIED");
     } else if (mode === "deploy") {
