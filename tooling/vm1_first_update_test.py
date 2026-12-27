@@ -1,4 +1,4 @@
-"""Offline tests of the disabled path. No host authority or provider access."""
+"""Offline tests of the manual witness and disabled host path. No provider access."""
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -35,7 +35,7 @@ from vm1_preparer_bundle import SUPERVISOR
 from vm1_provision import LEGACY_RELEASE, ORIGINAL_POINTER
 
 ROOT = Path(__file__).resolve().parents[1]
-TEMPLATE = ROOT / "tooling/vm1-first-owner.yml.in"
+TEMPLATE = ROOT / first.PATH
 RUN, HEAD = observation.RUN, observation.HEAD
 OBSERVATION = 52058944109
 
@@ -50,9 +50,11 @@ def script(env):
         return result.returncode, path.read_text() if path.exists() else "", result.stdout, result.stderr
 
 
-class Inactive(unittest.TestCase):
-    def test_template_is_neither_a_workflow_nor_a_host_module(self):
-        self.assertFalse((ROOT / first.PATH).exists())
+class ManualWitness(unittest.TestCase):
+    def test_exact_manual_workflow_is_isolated_from_the_host(self):
+        self.assertEqual(first.PATH, ".github/workflows/vm1-first-owner.yml")
+        self.assertTrue(stat.S_ISREG(TEMPLATE.lstat().st_mode))
+        self.assertFalse((ROOT / "tooling/vm1-first-owner.yml.in").exists())
         self.assertNotIn("vm1_first_update", SUPERVISOR)
         self.assertNotIn("vm1_first_files", SUPERVISOR)
         self.assertNotIn("vm1_first_session", SUPERVISOR)
@@ -60,14 +62,16 @@ class Inactive(unittest.TestCase):
         self.assertNotIn("vm1_owner_intent", SUPERVISOR)
         self.assertEqual(digest(TEMPLATE.read_bytes()), first.TEMPLATE_SHA256)
         text = TEMPLATE.read_text()
+        self.assertIn("\non:\n  workflow_dispatch:\n    inputs:\n", text)
         self.assertIn("permissions: {}", text.splitlines())
         self.assertIn("        default: no-action", text.splitlines())
         self.assertIn("run-name: VM1 first $" + "{{ inputs.phase }} $" + "{{ inputs.intent_sha256 }}",
                       text.splitlines())
-        for forbidden in ("uses:", "secrets.", "environment:", "pull_request", "workflow_call", "id-token:"):
+        for forbidden in ("uses:", "secrets.", "environment:", "pull_request", "workflow_call", "id-token:",
+                          "self-hosted", "checkout", "github.token", "write-all", "workflow_run:", "push:"):
             self.assertNotIn(forbidden, text)
         for item in (ROOT / ".github/workflows").iterdir():
-            if item.suffix in (".yml", ".yaml"):
+            if item != TEMPLATE and item.suffix in (".yml", ".yaml"):
                 self.assertNotIn("vm1-first-owner", item.read_text())
 
     def test_disjoint_phases_and_bound_owner(self):

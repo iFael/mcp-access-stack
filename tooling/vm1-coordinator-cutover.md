@@ -152,14 +152,19 @@ consume a decision or replace independent administrative confirmation.
 The verifier is outside the supervisor bundle. No host action, Worker
 reservation, publication or VM2 operation accepts this report as a grant.
 
-### First VM1 update in the laboratory only
+### Manual witness for the first VM1 update
 
-The first-update path is **disabled**. The [decision template](vm1-first-owner.yml.in)
-is outside GitHub's workflow directory. The [qualifier](vm1_first_update.py)
+The [manual workflow](../.github/workflows/vm1-first-owner.yml) records the
+owner's action on a protected main commit. It has no checkout, repository
+permissions, secrets, host access or deployment step. Its default phase
+`no-action` fails closed. Leave it idle until a supervised attempt is open.
+Do not dispatch a test run, reuse an earlier digest or rerun a job.
+
+The host path remains **disabled**. The [qualifier](vm1_first_update.py)
 is excluded from every administrator bundle. The live parent still requires
 the original Worker session. No switch or controller parameter can select
 the alternative. The earlier observation workflow and its run #1 can never
-satisfy a decision. There is no dispatch to perform.
+satisfy a decision.
 
 The laboratory checks what a future independent parent would have to verify
 to replace only the missing session confirmation on the first move away
@@ -176,7 +181,7 @@ changes to VM2 or reconciliation after a reboot.
    supervisor and continuity digests. A handover includes the previous
    receipt, snapshot and ledger hashes. Reversal also covers any recorded
    activation attempt. The previous approval cannot be renewed.
-2. The proposed template binds the protected main branch, repository and
+2. The pinned workflow binds the protected main branch, repository and
    account IDs, workflow path, first attempt, phase, digest and run ID.
    The qualifier checks main, successful push CI, complete checks, latest
    dispatch and both jobs twice through trusted MCP V3 capabilities. The
@@ -187,7 +192,7 @@ changes to VM2 or reconciliation after a reboot.
    `first-<approvalId>.json` binding the exact approval and action to the
    run. Its strict fields are defined by `_counterproof`. Retain the prior
    bindings for the receipt chain. A missing or changed binding blocks
-   the check. Neither the template nor the qualifier creates these files.
+   the check. Neither the workflow nor the qualifier creates these files.
    The host must remember revocation even if old bytes reappear.
 4. Only a trusted parent holding the original lock could supply `snapshot`.
    Its fresh challenge covers the verified origin, actual current release,
