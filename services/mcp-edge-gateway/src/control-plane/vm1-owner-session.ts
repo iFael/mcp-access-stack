@@ -15,6 +15,7 @@ type AtomicStorage = AccountStorage & {
 const repository = "repo_a3c7aaa6-9fb9-4d06-ba79-29f3c4cf1767";
 const project = "mcp-access-stack";
 const legacy = "1e9cf46ad49287450d03ca697655e141abc89aed";
+export const pilotOperationId = "6c163088-33eb-4f0a-bc73-38c0bd6e2e53";
 const prefix = "vm1:first-owner:v1:";
 const liveMs = 10_000;
 const unavailable = () => new Error("First VM1 owner session unavailable");
@@ -49,7 +50,8 @@ function scopeFor(input: unknown) {
     origin === legacy && hex(head, 40) && head !== legacy && hex(intent) && hex(challenge) &&
     positive(issued) && positive(expires) && issued < expires && expires - issued <= 1_800_000);
   // Fixed array order, independent of transport field order. Only ASCII primitives.
-  return { marker: prefix + operation + ":" + action, ownerId, issued, expires, bytes: new TextEncoder().encode(JSON.stringify(values)) };
+  return { marker: prefix + operation + ":" + action, operation, ownerId, issued, expires,
+    bytes: new TextEncoder().encode(JSON.stringify(values)) };
 }
 
 type Pin = { epoch: string; client: string; revocationSlot: string; expires: number };
@@ -277,6 +279,9 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
     try {
       ensure(!active || active.signal.aborted);
       const scope = scopeFor(input);
+      // Historical observation IDs cannot be repurposed for another action,
+      // even if that action's durable marker has never existed.
+      ensure((scope.operation === pilotOperationId) === (pilot !== undefined));
       const started = Date.now();
       ensure(typeof WebSocketPair === "function" && request.method === "GET" &&
         request.headers.get("upgrade")?.toLowerCase() === "websocket" &&

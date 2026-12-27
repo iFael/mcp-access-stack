@@ -87,7 +87,7 @@ import {
 } from "./contract-compatibility.js";
 import { isPreferredConnectorRuntime } from "./connector-handover.js";
 import { EdgeOwnerOAuth, type OwnerOAuthStorage } from "./control-plane/owner-oauth.js";
-import { gatewayOwnerStorage } from "./control-plane/gateway-owner-storage.js";
+import { gatewayOwnerStorage, takeOwnerTransport } from "./control-plane/gateway-owner-storage.js";
 import { bindSessionPilot, requestsObservation, observationDenied } from "./control-plane/vm1-session-pilot.js";
 import type { Vm1OwnerTransport } from "./control-plane/vm1-owner-transport.js";
 import {
@@ -327,13 +327,13 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     ctx: DurableObjectState, private readonly edgeEnv: EdgeGatewayEnv,
     browserOnlyLane?: BrowserOnlyConnectorLane, browserOnlyWireGate?: BrowserOnlyProtectedWireGate,
     nativeBrowserProvider?: BrowserOnlyNativeProviderPort,
-    ownerTransport?: Vm1OwnerTransport,
   ) {
     super(ctx, edgeEnv);
-    this.#ownerTransport = ownerTransport;
     // Pin both identity writers once, including after a lazy runtime rebuild.
-    this.#sessionPilot = bindSessionPilot(this.ctx, edgeEnv);
-    this.#ownerStorage = this.#sessionPilot?.storage ?? gatewayOwnerStorage(this.ctx.storage);
+    const bound = takeOwnerTransport(this.ctx.storage);
+    this.#ownerTransport = bound?.transport;
+    this.#sessionPilot = bound ? undefined : bindSessionPilot(this.ctx, edgeEnv);
+    this.#ownerStorage = bound?.storage ?? this.#sessionPilot?.storage ?? gatewayOwnerStorage(this.ctx.storage);
     // Default remains OFF without the exact protected deployment binding.
     // Config only selects the lane: the durable receipt and possession proof
     // are independently required before openPair.
@@ -2031,7 +2031,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   override webSocketClose(webSocket: WebSocket, code: number, _reason: string, wasClean: boolean): void {
-    this.#ownerTransport?.disconnect(webSocket);
+    this.#ownerTransport?.disconnect(webSocket, code);
     if (this.#browserOnlyLane?.forget(webSocket)) {
       this.#nativeBrowserMembers.forget(webSocket);
       this.#nativeViewerWire.forget(webSocket);

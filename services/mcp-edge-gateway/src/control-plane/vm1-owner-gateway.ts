@@ -11,8 +11,7 @@ import { createOwnerTransport } from "./vm1-owner-transport.js";
 export function firstOwnerGateway(ctx: DurableObjectState, env: EdgeGatewayEnv) {
   const raw = ctx.storage;
   const observer = firstOwnerSession(raw, edgeOwnerSettings(env));
-  const transport = createOwnerTransport(observer);
-  const gateway = withFirstOwnerWriters(raw, observer.storage, () =>
-    new McpSession(ctx, env, undefined, undefined, undefined, transport));
+  const transport = createOwnerTransport(raw, observer);
+  const gateway = withFirstOwnerWriters(raw, observer.storage, () => new McpSession(ctx, env), transport);
   return Object.freeze({ gateway, open: observer.open, openTransport: transport.open });
 }

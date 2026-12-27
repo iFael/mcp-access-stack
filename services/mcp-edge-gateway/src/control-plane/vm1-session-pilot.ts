@@ -4,10 +4,9 @@ import { decodeJwt } from "edge-browser-jose";
 import { gatewayOwnerStorage, withFirstOwnerWriters } from "./gateway-owner-storage.js";
 import { EdgeOwnerOAuth } from "./owner-oauth.js";
 import { edgeOwnerSettings, type EdgeControlPlaneEnv } from "./runtime.js";
-import { firstOwnerSession } from "./vm1-owner-session.js";
+import { firstOwnerSession, pilotOperationId as operationId } from "./vm1-owner-session.js";
 
 const issuer = "https://mcp-access-stack.rafaeldamasio77.workers.dev/";
-const operationId = "6c163088-33eb-4f0a-bc73-38c0bd6e2e53";
 const clientName = "VM1 - observacao sem troca - 6c163088";
 const header = "x-mcp-vm1-observation";
 const marker = operationId + ".";
