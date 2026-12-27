@@ -366,11 +366,12 @@ jest.unstable_mockModule("cloudflare:workers", () => ({
   DurableObject: class { constructor(protected readonly ctx: unknown) {} },
 }), { virtual: true });
 
-async function gatewayExample() {
+async function gatewayExample(productionShape = false) {
   const { firstOwnerGateway } = await import("../src/control-plane/vm1-owner-gateway.js");
   const { MCP_CONTRACT_ROLLOUT_STORAGE_KEY, EXPECTED_MCP_CONTRACT_REVISION } =
     await import("../src/contract-compatibility.js");
-  const { raw, scope, config, request, project } = await example();
+  const { raw, scope, config, request, project } = await example(productionShape ? issuedBy : undefined);
+  if (productionShape) await raw.put(record, false);
   await raw.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, { version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION });
   await raw.put("account:user-repositories:" + scope.ownerId, [repositoryId]);
   const primaries: ProbeSocket[] = [];
@@ -385,7 +386,8 @@ async function gatewayExample() {
   };
   const ctx = context as unknown as Parameters<typeof firstOwnerGateway>[0];
   const env = {
-    MCP_PUBLIC_BASE_URL: config.publicBaseUrl.origin,
+    MCP_PUBLIC_BASE_URL: productionShape ? issuedBy : config.publicBaseUrl.origin,
+    ...(productionShape ? { MCP_EDGE_ENABLED: "true" } : {}),
     MCP_CONNECTOR_TOKEN: token,
     MCP_OWNER_OAUTH_SCOPES: config.scopes.join(","),
     MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS: String(config.accessTokenTtlSeconds),
@@ -640,7 +642,7 @@ describe("One-use VM1 session observation on the gateway", () => {
 
 async function linked(action = "prepare", setup = "ok") {
   const { EXPECTED_MCP_CONTRACT_REVISION } = await import("../src/contract-compatibility.js");
-  const f = await gatewayExample();
+  const f = await gatewayExample(setup === "issuer");
   const { primaries, bound, request, token, work } = f;
   const { gateway } = bound;
   const scope = { ...f.scope, action };
@@ -705,6 +707,77 @@ async function linked(action = "prepare", setup = "ok") {
 
 describe("VM1 negotiated primary connector", () => {
   workersResponses();
+  it("only consumes matching writer and transport claims as a pair", async () => {
+    const { gatewayOwnerStorage, takeOwnerTransport, withFirstOwnerWriters } =
+      await import("../src/control-plane/gateway-owner-storage.js");
+    const { createOwnerTransport } = await import("../src/control-plane/vm1-owner-transport.js");
+    const f = await example();
+    const raw = f.raw as unknown as Parameters<typeof createOwnerTransport>[0];
+    const other = new Store() as unknown as typeof raw;
+    const transport = createOwnerTransport(raw, f.observer);
+    const make = jest.fn();
+    expect(() => withFirstOwnerWriters(other, f.observer.storage, make, transport)).toThrow(denied);
+    expect(() => withFirstOwnerWriters(raw, new Store(), make, transport)).toThrow(denied);
+    expect(make).not.toHaveBeenCalled();
+    withFirstOwnerWriters(raw, f.observer.storage, () => {
+      expect(() => gatewayOwnerStorage(raw)).toThrow(denied);
+      expect(takeOwnerTransport(other)).toBeUndefined();
+      const selected = takeOwnerTransport(raw);
+      expect(selected?.storage).toBe(f.observer.storage);
+      expect(selected?.transport).toBe(transport);
+      expect(takeOwnerTransport(raw)).toBeUndefined();
+    }, transport);
+    expect(() => gatewayOwnerStorage(raw)).toThrow(denied);
+  });
+  it.each(["prepare", "activate", "revert"])("never recycles the fixed observation for %s", async action => {
+    const { observer, scope, request, raw } = await example();
+    await expect(observer.open(request, { ...scope, operationId: trial, action })).rejects.toThrow(denied);
+    expect(raw.rows.has("vm1:first-owner:v1:" + trial + ":" + action)).toBe(false);
+  });
+  it("uses one writer guard on the configured issuer and leaves the historical pilot closed", async () => {
+    const { start, bound, request, raw, rename, work, ctx, env, firstOwnerGateway } = await linked("prepare", "issuer");
+    const headers = new Headers(request.headers);
+    headers.set(header, trial + "." + challenge());
+    expect((await bound.gateway.fetch(new Request(request.url, { headers }))).status).toBe(404);
+    expect(() => firstOwnerGateway(ctx, env)).toThrow(denied);
+    const active = await start();
+    await rename("mcp-access-stack", "other", "apply");
+    await rename("other", "mcp-access-stack", "apply");
+    await Promise.all(work);
+    expect(active.signal.aborted).toBe(true);
+    expect(await raw.get(record)).toBe(false);
+  });
+  it("revokes before answering a normal close on a hibernatable socket exactly once", async () => {
+    const { start, ws, socket, bound, work } = await linked();
+    const peer = await start();
+    ws.readyState = WebSocket.CLOSING;
+    let revokedOnClose = false;
+    const closed = jest.spyOn(ws, "close").mockImplementation(() => {
+      revokedOnClose = peer.signal.aborted;
+      throw Error("peer has already gone");
+    });
+    const finish = () => bound.gateway.webSocketClose(socket, 1000, "private", true);
+    finish();
+    finish();
+    await Promise.all(work);
+    expect(peer.signal.aborted).toBe(true);
+    expect(revokedOnClose).toBe(true);
+    expect(closed).toHaveBeenCalledTimes(1);
+    expect(closed).toHaveBeenCalledWith(1000);
+    await expect(start()).rejects.toThrow("unavailable");
+  });
+  it.each(["legacy", "stale", "abnormal", "closed", "replaced"])(
+    "never fabricates a normal close for %s",
+    async reason => {
+      const { ws, socket, bound, connect, work } = await linked("prepare", reason);
+      if (reason === "replaced") await connect();
+      ws.readyState = reason === "closed" ? WebSocket.CLOSED : WebSocket.CLOSING;
+      const closed = jest.spyOn(ws, "close");
+      bound.gateway.webSocketClose(socket, reason === "abnormal" ? 1006 : 1000, "private", false);
+      await Promise.all(work);
+      expect(closed).not.toHaveBeenCalled();
+    },
+  );
   it("keeps a claim spent when the host disconnects during the commit", async () => {
     const { raw, scope, start, receive, packet, ws, bound, request } = await linked();
     raw.beforeCommit = () => {

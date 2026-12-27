@@ -40,7 +40,7 @@ function ensure(value: unknown): asserts value {
   if (!value) throw unavailable();
 }
 
-export function createOwnerTransport(observer: Observer) {
+export function createOwnerTransport(rawStore: DurableObjectStorage, observer: Observer) {
   let link: Link | undefined;
   let active: Attempt | undefined;
 
@@ -76,10 +76,20 @@ export function createOwnerTransport(observer: Observer) {
       }
     }
   }
-  function disconnect(socket?: WebSocket) {
+  function disconnect(socket?: WebSocket, closeCode?: number) {
     if (socket && link?.socket !== socket) return;
+    const negotiated = link?.identity !== undefined;
     link = undefined;
     end(active);
+    // The hibernation API may deliver the peer's Close while still CLOSING.
+    // Revoke first. Only answer an actual normal close of the negotiated link.
+    if (negotiated && closeCode === 1000 && socket?.readyState === WebSocket.CLOSING) {
+      try {
+        socket.close(1000);
+      } catch {
+        /* The peer may already be gone. The link stays terminal. */
+      }
+    }
   }
   function offer(socket: WebSocket, read: Link["read"]) {
     disconnect();
@@ -209,6 +219,8 @@ export function createOwnerTransport(observer: Observer) {
   function receive(socket: WebSocket, raw: string) {
     if (link?.socket === socket && raw.startsWith(ownerFramePrefix)) return processFrame(link, raw);
   }
-  return Object.freeze({ admits, offer, ready, open, receive, disconnect });
+  const ownsWriters = (raw: DurableObjectStorage, storage: unknown) =>
+    raw === rawStore && storage === observer.storage;
+  return Object.freeze({ admits, offer, ready, open, receive, disconnect, ownsWriters });
 }
 export type Vm1OwnerTransport = ReturnType<typeof createOwnerTransport>;
