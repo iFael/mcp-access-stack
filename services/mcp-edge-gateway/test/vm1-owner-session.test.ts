@@ -358,3 +358,133 @@ describe("First VM1 observation (not registered or routable)", () => {
     } finally { session.close(); }
   });
 });
+
+// Only the test and the unregistered composition import this factory. Exercise
+// the routed writes through McpSession rather than its private storage adapter.
+jest.unstable_mockModule("cloudflare:workers", () => ({
+  WorkerEntrypoint: class {},
+  DurableObject: class { constructor(protected readonly ctx: unknown) {} },
+}), { virtual: true });
+
+async function gatewayExample() {
+  const { firstOwnerGateway } = await import("../src/control-plane/vm1-owner-gateway.js");
+  const { MCP_CONTRACT_ROLLOUT_STORAGE_KEY, EXPECTED_MCP_CONTRACT_REVISION } =
+    await import("../src/contract-compatibility.js");
+  const { raw, scope, config, request, project } = await example();
+  await raw.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, { version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION });
+  await raw.put("account:user-repositories:" + scope.ownerId, [repositoryId]);
+  let cold: Promise<unknown> | undefined;
+  const context = {
+    storage: raw, getWebSockets: () => [],
+    blockConcurrencyWhile(fn: () => Promise<unknown>) { cold = fn(); return cold; },
+    waitUntil(p: Promise<unknown>) { void p; },
+  };
+  const ctx = context as unknown as Parameters<typeof firstOwnerGateway>[0];
+  const env = {
+    MCP_PUBLIC_BASE_URL: config.publicBaseUrl.origin,
+    MCP_OWNER_OAUTH_SCOPES: config.scopes.join(","),
+    MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS: String(config.accessTokenTtlSeconds),
+    MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS: String(config.refreshTokenTtlSeconds),
+    MCP_OWNER_RESOURCE_NAME: config.resourceName,
+  } as Parameters<typeof firstOwnerGateway>[1];
+  const bound = firstOwnerGateway(ctx, env);
+  expect(cold).toBeDefined();
+  await cold;
+  const url = request.url;
+  const authorization = request.headers.get("authorization")!;
+  async function rename(expectedName: string, targetName: string, mode: "validate" | "apply") {
+    const res = await bound.gateway.fetch(new Request(url, { method: "POST",
+      headers: { authorization, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 101, method: "tools/call", params: {
+        name: "rename_repository", arguments: { repositoryId, expectedName, targetName, mode },
+      } }),
+    }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ result: { structuredContent: { repositoryId,
+      status: mode === "apply" ? "completed" : "validated" } } });
+  }
+  const logout = async () => {
+    const r = await bound.gateway.fetch(new Request(new URL("/revoke", url), {
+      method: "POST", body: new URLSearchParams({ token: authorization.slice(7) }),
+    }));
+    expect(r.status).toBe(200);
+  };
+  return { bound, raw, request, scope, project, rename, logout, ctx, env, firstOwnerGateway };
+}
+
+describe("Dormant VM1 gateway composition", () => {
+  it.each(["prepare", "activate", "revert"])("records a restored project change during %s", async action => {
+    const { bound, raw, project, scope, request, rename } = await gatewayExample();
+    const session = await bound.open(request, { ...scope, action });
+    const marker = "vm1:first-owner:v1:" + scope.operationId + ":" + action;
+    try {
+      await rename("mcp-access-stack", "temporary", "validate");
+      expect((await session.check(challenge(), 1)).authorizes).toBe(false);
+      await rename("mcp-access-stack", "temporary", "apply");
+      await rename("temporary", "mcp-access-stack", "apply");
+      expect(await raw.get(project)).toMatchObject({ name: "mcp-access-stack" });
+      expect(session.signal.aborted).toBe(true);
+      expect(await raw.get(marker)).toBe(false);
+      await expect(session.check(challenge(), 2)).rejects.toThrow(denied);
+    } finally { session.close(); }
+    await expect(bound.open(request, { ...scope, action })).rejects.toThrow(denied);
+  });
+  it("invalidates the observer on the OAuth write without waiting for the next read", async () => {
+    const { bound, request, scope, raw, logout } = await gatewayExample();
+    const session = await bound.open(request, scope);
+    try {
+      await session.check(challenge(), 1);
+      await logout();
+      expect(session.signal.aborted).toBe(true);
+      expect(await raw.get("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBe(false);
+      await expect(session.check(challenge(), 2)).rejects.toThrow(denied);
+    } finally { session.close(); }
+  });
+  it("rejects an ordinary second gateway over a bound store", async () => {
+    const { ctx, env } = await gatewayExample();
+    const { McpSession } = await import("../src/mcp-session.js");
+    expect(() => new McpSession(ctx, env)).toThrow(denied);
+  });
+  it("never adds the observer on top of an existing ordinary gateway", async () => {
+    const { env, firstOwnerGateway } = await gatewayExample();
+    const { McpSession } = await import("../src/mcp-session.js");
+    const storage = new Store();
+    let cold: Promise<unknown> | undefined;
+    const ctx = { storage, blockConcurrencyWhile(fn: () => Promise<unknown>) { cold = fn(); return cold; } } as never;
+    const chooseStorage = jest.fn(() => storage);
+    // There is no additional constructor option for a caller-selected identity store.
+    const normal = Reflect.construct(McpSession, [ctx, env, undefined, undefined, undefined, { take: chooseStorage }]);
+    expect(chooseStorage).not.toHaveBeenCalled();
+    await cold;
+    expect("open" in normal).toBe(false);
+    expect([...storage.rows.keys()]).toHaveLength(0);
+    expect(() => firstOwnerGateway(ctx, env)).toThrow(denied);
+  });
+  it.each(["before", "after", "missing"])("keeps a failed writer claim closed (%s)", async failure => {
+    const { withFirstOwnerWriters, gatewayOwnerStorage } = await import("../src/control-plane/gateway-owner-storage.js");
+    const raw = new Store() as unknown as Parameters<typeof gatewayOwnerStorage>[0];
+    const guarded = new Store();
+    expect(() => withFirstOwnerWriters(raw, guarded, () => {
+      if (failure === "missing") return;
+      if (failure === "after") expect(gatewayOwnerStorage(raw)).toBe(guarded);
+      throw new Error("test interruption");
+    })).toThrow(failure === "missing" ? denied : "test interruption");
+    expect(() => gatewayOwnerStorage(raw)).toThrow(denied);
+    expect(() => withFirstOwnerWriters(raw, guarded, () => gatewayOwnerStorage(raw))).toThrow(denied);
+  });
+  it("does not allow the original storage to stand in for the guard", async () => {
+    const { withFirstOwnerWriters } = await import("../src/control-plane/gateway-owner-storage.js");
+    const raw = new Store() as unknown as Parameters<typeof withFirstOwnerWriters>[0];
+    const make = jest.fn();
+    expect(() => withFirstOwnerWriters(raw, raw, make)).toThrow(denied);
+    expect(make).not.toHaveBeenCalled();
+  });
+  it("refuses a competing composition on the same store", async () => {
+    const { bound, request, scope, ctx, env, firstOwnerGateway } = await gatewayExample();
+    expect(() => firstOwnerGateway(ctx, env)).toThrow(denied);
+    expect(() => firstOwnerGateway({ ...ctx, storage: ctx.storage }, env)).toThrow(denied);
+    const session = await bound.open(request, scope);
+    try { expect((await session.check(challenge(), 1)).authorizes).toBe(false); }
+    finally { session.close(); }
+  });
+});

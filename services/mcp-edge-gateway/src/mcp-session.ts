@@ -86,7 +86,8 @@ import {
   type McpContractRolloutStateV1,
 } from "./contract-compatibility.js";
 import { isPreferredConnectorRuntime } from "./connector-handover.js";
-import { EdgeOwnerOAuth } from "./control-plane/owner-oauth.js";
+import { EdgeOwnerOAuth, type OwnerOAuthStorage } from "./control-plane/owner-oauth.js";
+import { gatewayOwnerStorage } from "./control-plane/gateway-owner-storage.js";
 import {
   BrowserLiveViewer,
   type BrowserViewerScope,
@@ -303,6 +304,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   private readonly recordLatency = createBrowserLatencyRecorder(e => console.log(JSON.stringify(e)), "relay");
   private readonly pending = new Map<string, PendingRelay>();
   private readonly connectorTelemetry: ConnectorTelemetryStore;
+  readonly #ownerStorage: OwnerOAuthStorage;
   private readonly accountStore: EdgeAccountStore;
   private readonly repositoryControlPlane: EdgeRepositoryControlPlane;
   private readonly progressPlans: ProgressPlans;
@@ -323,6 +325,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     nativeBrowserProvider?: BrowserOnlyNativeProviderPort,
   ) {
     super(ctx, edgeEnv);
+    // Pin both identity writers once, including after a lazy runtime rebuild.
+    this.#ownerStorage = gatewayOwnerStorage(this.ctx.storage);
     // Default remains OFF without the exact protected deployment binding.
     // Config only selects the lane: the durable receipt and possession proof
     // are independently required before openPair.
@@ -393,7 +397,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     this.#nativeViewerWire = new NativeBrowserViewerWire(this.ctx.storage, edgeEnv,
       () => this.#browserOnlyLane, this.#nativeBrowserMembers);
     this.connectorTelemetry = new ConnectorTelemetryStore(this.ctx.storage);
-    this.accountStore = new EdgeAccountStore(this.ctx.storage);
+    this.accountStore = new EdgeAccountStore(this.#ownerStorage);
     this.progressPlans = new ProgressPlans(this.ctx.storage);
     this.completionEvents = new CompletionEvents(this.ctx.storage);
     this.repositoryControlPlane = new EdgeRepositoryControlPlane(this.accountStore, {
@@ -2104,7 +2108,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     const catalog = this.activeMcpCatalog;
     this.controlRuntime ??= createEdgeControlPlaneRuntime(
       this.edgeEnv,
-      this.ctx.storage,
+      this.#ownerStorage,
       {
         isReady: () => this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION) !== null,
         getGeneration: () => this.getExecutionReadyConnectorGeneration(),
