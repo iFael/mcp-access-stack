@@ -90,6 +90,12 @@ class ReaderTests(unittest.TestCase):
         self.assertTrue(self.check())
         self.assertEqual(self.calls, ["observed"])
 
+    def test_original_group_exception_never_waives_launch_order(self):
+        with patch.object(process, "started", return_value=self.current.lstat().st_ctime_ns), \
+                self.assertRaises(ValueError):
+            process.observe(self.rows, self.roles, OLD, self.manifest, lambda: self.calls.append(1), origin=True)
+        self.assertFalse(self.calls)
+
     def test_named_acl_cannot_hide_behind_safe_mode_bits(self):
         for target in (self.tree, self.tree / "manifest.json", self.tree / "node_modules",
                        self.tree / "node_modules/ws/package.json"):

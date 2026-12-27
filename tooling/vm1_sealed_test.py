@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import stat
 import sys
 import tempfile
 import unittest
@@ -1006,6 +1007,55 @@ class Integrated(unittest.TestCase):
         self.assertEqual(prepare(h)["phase"], "reader_restored")
         self.assertEqual(os.readlink(h.current), "releases/" + OLD)
         self.assertFalse((h.runtime / "releases" / NEW).exists())
+
+    def test_wrong_group_on_pending_link_never_reaches_current(self):
+        h = self.h
+        moves = []
+        lstat, replace = Path.lstat, os.replace
+
+        def metadata(path):
+            row = lstat(path)
+            if path.name.startswith(".qualified-current-"):
+                data = list(row)
+                data[stat.ST_GID] = os.getegid() + 1
+                return os.stat_result(data)
+            return row
+
+        def publish(path, destination):
+            if destination == h.current:
+                moves.append(path)
+            return replace(path, destination)
+
+        with patch.object(Path, "lstat", metadata), patch.object(os, "replace", publish):
+            result = prepare(h)
+        self.assertFalse(moves)
+        self.assertEqual(result["phase"], "reader_restored")
+        self.assertEqual(os.readlink(h.current), "releases/" + OLD)
+        self.assertFalse(list(h.runtime.glob(".qualified-current-*")))
+
+    def test_pending_link_retargeted_during_final_grant_check_is_never_published(self):
+        h = self.h
+        original = h.authority.current
+        moves = []
+        replace = os.replace
+
+        def corrupt(authority, plan, binding):
+            ok = original(plan, binding)
+            for path in h.runtime.glob(".qualified-current-*"):
+                path.unlink()
+                path.symlink_to("releases/" + OLD)
+            return ok
+
+        def publish(path, destination):
+            if destination == h.current:
+                moves.append(path)
+            return replace(path, destination)
+
+        with patch.object(type(h.authority), "current", corrupt), patch.object(os, "replace", publish):
+            result = prepare(h)
+        self.assertFalse(moves)
+        self.assertEqual(result["phase"], "reader_restored")
+        self.assertEqual(os.readlink(h.current), "releases/" + OLD)
 
     def test_fence_lost_while_checking_the_grant_prevents_pointer_change(self):
         h = self.h

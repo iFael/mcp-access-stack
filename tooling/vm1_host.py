@@ -247,7 +247,7 @@ class LinuxHost:
         require(source in (c.previous, c.target) and c.pointer() == source)
         key = "previousManifestSha256" if source == c.previous else "manifestSha256"
         self._check_node()
-        return observe_processes(rows, self.roles, source, c.binding[key], check)
+        return observe_processes(rows, self.roles, source, c.binding[key], check, origin=source == c.previous)
 
     def check_probe(self):
         require(callable(getattr(self.observer, "send_health", None)))
