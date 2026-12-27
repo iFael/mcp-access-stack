@@ -23,6 +23,7 @@ from vm1_coordinator import prepare, reconcile
 from vm1_coordinator_admission import report
 from vm1_coordinator_admission_test import FIXTURE
 from vm1_fixture import API, CHANNEL, NEW, NOW, OLD, REPO, Crash, Host, Packet, pack
+from vm1_fixture import migrated, startup_blueprint
 from vm1_ledger import check_v5
 
 spec = importlib.util.spec_from_file_location("published", REPO / "tooling/oracle-runtime-maintenance.py")
@@ -346,6 +347,31 @@ class Integrated(unittest.TestCase):
                         check_v5(h.ledger)
                         self.assertEqual(prepare(h)["status"], "succeeded")
                     self.assertEqual(digest(h.ledger.read_bytes()), before)
+
+    def test_incomplete_startup_blueprint_stops_before_verification(self):
+        name, version, checksum, definition = startup_blueprint()
+        for case, row in (
+            ("absent", None),
+            ("other name", (name + "-other", version, checksum, definition)),
+            ("other version", (name, version + 1, checksum, definition)),
+            ("wrong checksum", (name, version, "0" * 64, definition)),
+            ("wrong bytes", (name, version, checksum, definition.replace("MCP V3", "MCP V4"))),
+            ("truncated", (name, version, checksum, "{}")),
+            ("not text", (name, version, checksum, definition.encode())),
+        ):
+            with self.subTest(case=case):
+                with patch("vm1_fixture.ledger", migrated):
+                    h = self.new_host()
+                if row is not None:
+                    with closing(sqlite3.connect(h.ledger)) as db:
+                        db.execute("INSERT INTO workflow_blueprints VALUES(?,?,?,?,'fixture')", row)
+                        db.commit()
+                before = digest(h.ledger.read_bytes())
+                self.denied(h)
+                h.close()
+                with self.assertRaises(ValueError):
+                    check_v5(h.ledger)
+                self.assertEqual(digest(h.ledger.read_bytes()), before)
 
     def test_schema_checksums_integrity_fk_and_pending(self):
         for sql in ("DROP TRIGGER release_run_scopes_no_update", "UPDATE schema_migrations SET checksum='bad'",
