@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { inventoryWorkerVersions, InventoryError, formatInventoryError } from "./list-cloudflare-worker-versions.mjs";
+import { inventoryGatewayTraffic, inventoryWorkerVersions, InventoryError, formatInventoryError } from "./list-cloudflare-worker-versions.mjs";
 import { collectProductionWitness, commitment } from "./cloudflare-vm2-prod-witness.mjs";
 
 const ACCOUNT = "a".repeat(32);
@@ -192,6 +192,88 @@ test("oversized responses fail closed without exposing body", async () => {
   const payload = { success: true, result: { items: [], noise: "private-".repeat(40000) } };
   await fails(mockPages([], { badPayload: payload }).fetchImpl, "RESPONSE_TOO_LARGE");
 });
+// Check the command used by the read-only inventory, including the active deployment.
+const args = { accountId: ACCOUNT, token: TOKEN };
+const root = "https://api.cloudflare.com/client/v4/accounts/" + args.accountId + "/workers/scripts/mcp-access-stack";
+const active = { id: VERSION(3), versions: [{ version_id: VERSION(1), percentage: 100 }] };
+
+function fixture(options = {}) {
+  const calls = [];
+  let deployments = 0, versions = 0;
+  const fetchImpl = async (url, init) => {
+    calls.push(url);
+    assert.equal(init.method, "GET");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.headers.authorization, "Bearer " + args.token);
+    assert.equal(init.body, undefined);
+    assert.ok(init.signal instanceof AbortSignal);
+    if (url === root + "/deployments") {
+      deployments++;
+      if (options.network) throw new Error("private transport text");
+      const entries = deployments === 2 && options.after ? options.after : options.before ?? [active];
+      return Response.json({ success: options.success ?? true, result: { deployments: entries,
+        annotation: "private data", ...options.extra }, ...options.envelope }, { status: options.status ?? 200 });
+    }
+    assert.equal(url, root + "/versions?page=1&per_page=20");
+    versions++;
+    const items = (versions === 2 && options.later ? options.later : options.first ?? [1, 2])
+      .map(n => ({ id: VERSION(n), metadata: { source: "api", created_on: "2026-01-01T00:00:00Z" } }));
+    return Response.json({ success: true, result: { items } });
+  };
+  return { calls, run: () => inventoryGatewayTraffic(args, fetchImpl) };
+}
+
+test("sandwiches immutable inventory in matching single-deployment GETs and rereads the first page", async () => {
+  const f = fixture({ before: [{ ...active, author_email: "private", annotations: { "workers/message": "private" } }] });
+  const result = await f.run();
+  assert.deepEqual(result.traffic, { deploymentId: VERSION(3), versionId: VERSION(1), percentage: 100, firstListed: true });
+  assert.equal(result.status, "bounded_partial");
+  assert.deepEqual(f.calls.map(u => u.slice(root.length)), [
+    "/deployments", "/versions?page=1&per_page=20", "/versions?page=1&per_page=20", "/deployments",
+  ]);
+  for (const s of ["private", args.accountId, args.token, "author_email"]) assert.ok(!JSON.stringify(result).includes(s));
+});
+
+test("reports an active version separately from a newer unserved version", async () => {
+  const result = await fixture({ first: [2, 1] }).run();
+  assert.equal(result.traffic.firstListed, false);
+  assert.equal(result.traffic.versionId, VERSION(1));
+  assert.equal(result.versions[0].id, VERSION(2));
+});
+
+for (const [label, change] of Object.entries({
+  "ambiguous deployment": { before: [] },
+  "extra deployment": { before: Array(101).fill(active) },
+  "split traffic": { before: [{ ...active, versions: [...active.versions, ...active.versions] }] },
+  "partial traffic": { before: [{ ...active, versions: [{ version_id: VERSION(1), percentage: 99 }] }] },
+  "string percentage": { before: [{ ...active, versions: [{ version_id: VERSION(1), percentage: "100" }] }] },
+  "private ID": { before: [{ ...active, id: "private" }] },
+  "non-version": { before: [{ ...active, versions: [{ version_id: "private", percentage: 100 }] }] },
+  "unknown active": { first: [2, 3] },
+  "same version redeployed": { after: [{ ...active, id: VERSION(4) }] },
+  "reroute": { after: [{ ...active, versions: [{ version_id: VERSION(2), percentage: 100 }] }] },
+  "version during read": { later: [4, 1, 2] },
+  "error in provider reply": { envelope: { errors: [{ message: "private" }] } },
+  "oversized response": { extra: { note: "private".repeat(50000) } },
+  "access denied": { status: 403 },
+  "provider error": { success: false },
+  "network failure": { network: true },
+})) test("returns no traffic evidence on " + label, async () => {
+  await assert.rejects(fixture(change).run(), e => {
+    assert.ok(e instanceof InventoryError);
+    assert.doesNotMatch(formatInventoryError(e), /private|synthetic-read/u);
+    return true;
+  });
+});
+
+test("rejects incorrect inputs before the first read", async () => {
+  let count = 0;
+  for (const input of [{ ...args, accountId: "wrong" }, { ...args, token: "" }]) {
+    await assert.rejects(inventoryGatewayTraffic(input, async () => { count++; }), InventoryError);
+  }
+  assert.equal(count, 0);
+});
+
 test("inventory workflow is isolated, main-pinned, read-only, and has no release action", async () => {
   const yaml = await import("yaml");
   const text = await readFile(".github/workflows/cloudflare-version-inventory.yml", "utf8");

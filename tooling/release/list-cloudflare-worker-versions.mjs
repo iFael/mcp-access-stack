@@ -102,29 +102,44 @@ function parsePage(body, page) {
     info.page === page && info.per_page === PER_PAGE);
   return { items, hasMore, completenessVerified };
 }
-export async function inventoryWorkerVersions(input, fetchImpl = fetch) {
+function validateInput(input) {
   if (typeof input?.accountId !== "string" || !ACCOUNT.test(input.accountId)) {
     fail("ACCOUNT_ID_INVALID");
   }
   if (typeof input.token !== "string" || input.token.length < 12) fail("READ_TOKEN_MISSING");
-  const prefix = API + input.accountId + "/workers/scripts/" + WORKER + "/versions";
+  return API + input.accountId + "/workers/scripts/" + WORKER;
+}
+
+async function read(url, input, fetchImpl) {
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: "GET",
+      headers: { authorization: "Bearer " + input.token, accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch { fail("CLOUDFLARE_NETWORK_FAILED"); }
+  const body = await boundedJson(response);
+  if (record(body) && Object.hasOwn(body, "errors") &&
+      (!Array.isArray(body.errors) || body.errors.length)) fail("RESPONSE_SHAPE_INVALID");
+  return body;
+}
+
+async function pageAt(prefix, page, input, fetchImpl) {
+  const url = prefix + "/versions?page=" + page + "&per_page=" + PER_PAGE;
+  return parsePage(await read(url, input, fetchImpl), page);
+}
+
+export async function inventoryWorkerVersions(input, fetchImpl = fetch) {
+  const prefix = validateInput(input);
   const seen = new Set();
   const versions = [];
   let pagesRead = 0;
   let hasMore = false;
   let completenessVerified = false;
   for (let page = 1; page <= MAX_PAGES; page++) {
-    const url = prefix + "?page=" + page + "&per_page=" + PER_PAGE;
-    let response;
-    try {
-      response = await fetchImpl(url, {
-        method: "GET",
-        headers: { authorization: "Bearer " + input.token, accept: "application/json" },
-        redirect: "error",
-        signal: AbortSignal.timeout(10_000),
-      });
-    } catch { fail("CLOUDFLARE_NETWORK_FAILED"); }
-    const parsed = parsePage(await boundedJson(response), page);
+    const parsed = await pageAt(prefix, page, input, fetchImpl);
     for (const item of parsed.items) {
       if (seen.has(item.id)) fail("DUPLICATE_VERSION_ID");
       seen.add(item.id);
@@ -138,9 +153,40 @@ export async function inventoryWorkerVersions(input, fetchImpl = fetch) {
   return { worker: WORKER, status: hasMore || !completenessVerified ? "bounded_partial" : "complete",
     pagesRead, versions };
 }
+
+async function readTraffic(prefix, input, fetchImpl) {
+  const body = await read(prefix + "/deployments", input, fetchImpl);
+  const rows = body?.result?.deployments;
+  // As in the protected metadata witness, the first deployment serves traffic.
+  if (body?.success !== true || !Array.isArray(rows) || !rows.length || rows.length > 100)
+    fail("INVALID_DEPLOYMENT_HISTORY");
+  const current = rows[0];
+  const versions = current?.versions;
+  if (typeof current?.id !== "string" || !UUID.test(current.id) ||
+      !Array.isArray(versions) || versions.length !== 1 || versions[0]?.percentage !== 100 ||
+      typeof versions[0].version_id !== "string" || !UUID.test(versions[0].version_id))
+    fail("SINGLE_DEPLOYMENT_UNVERIFIED");
+  return { deploymentId: current.id, versionId: versions[0].version_id, percentage: 100 };
+}
+
+// A point-in-time observation. An independent stage must still enforce its
+// own exact pins, configuration, exclusion and inheritance checks before upload.
+export async function inventoryGatewayTraffic(input, fetchImpl = fetch) {
+  const prefix = validateInput(input);
+  const before = await readTraffic(prefix, input, fetchImpl);
+  const inventory = await inventoryWorkerVersions(input, fetchImpl);
+  if (!inventory.versions.some(v => v.id === before.versionId)) fail("ACTIVE_VERSION_OUTSIDE_INVENTORY");
+  const again = await pageAt(prefix, 1, input, fetchImpl);
+  const after = await readTraffic(prefix, input, fetchImpl);
+  if (before.deploymentId !== after.deploymentId || before.versionId !== after.versionId ||
+      JSON.stringify(again.items) !== JSON.stringify(inventory.versions.slice(0, PER_PAGE)))
+    fail("INVENTORY_CHANGED");
+  return { ...inventory, traffic: { ...before, firstListed: inventory.versions[0].id === before.versionId } };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   try {
-    const result = await inventoryWorkerVersions({
+    const result = await inventoryGatewayTraffic({
       accountId: process.env.CF_ACCOUNT_ID,
       token: process.env.CF_PROVENANCE_READ_TOKEN,
     });
