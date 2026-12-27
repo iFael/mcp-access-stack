@@ -24,6 +24,7 @@ Status: versioned deployment preparation only. This documentation does not provi
 
 ## GitHub Actions deploy boundary
 
+- The manual form requires the full 40-character SHA. Each manual job compares it with the dispatch commit. Deployment and workflow enrollment also check for an exact lowercase match before the first Wrangler write. Matching the SHA alone does not qualify the Worker for release.
 - Workflow: `.github/workflows/update-control-deploy.yml`. Pull requests run validation without entering the Environment or reading secrets/variables. Deployment is `workflow_dispatch` only on `main`, has no magic confirmation input, and uses the `update-control-production` Environment for secrets plus the `main` deployment branch policy. The Environment must not require a human reviewer for an already delegated deploy objective. There is no push-triggered deployment.
 - Wrangler is the locked workspace dependency. The workflow deploys only `services/update-control-worker/wrangler.jsonc`, passes the public URL plus bootstrap-admin e-mail variable, and installs protected Worker secrets through Wrangler stdin. It does not participate in the Edge release workflow.
 - Before Wrangler runs, the preflight validates all required Environment inputs and reports setting names/status only. Required **secrets** are `UPDATE_CONTROL_CF_API_TOKEN`, `UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN`, `UPDATE_CONTROL_ADMIN_HMAC_KEY`, and `UPDATE_CONTROL_TOTP_ENCRYPTION_KEY`. Required **variables** are `CLOUDFLARE_ACCOUNT_ID`, `MCP_UPDATE_CONTROL_PUBLIC_URL`, and `UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL`.
@@ -46,7 +47,7 @@ Verify the immediate successor, exact code, all settings and the unchanged deplo
 
 The first inspection (#409) found an unreviewed usage model. All six jobs in #411 were skipped when the expected SHA was empty. The reader checks that exact skipped run alongside the seven prior failures. Never rerun them. Any other dispatch, even a skipped one, blocks the inspection.
 
-The manual form requires the full 40-character SHA for all operations. The default `no-action` runs no jobs. In **Update Control - Deployment**, the repository owner can select **inspect-worker-model** on protected `main` and enter the full reviewed commit in `expected_main_sha`. Selecting **deploy** publishes immediately. Leave the form unsubmitted if the inspection option is missing or the SHA has changed.
+The default `no-action` runs no jobs. In **Update Control - Deployment**, the repository owner can select **inspect-worker-model** on protected `main` and enter the full reviewed commit in `expected_main_sha`. Selecting **deploy** publishes immediately. Leave the form unsubmitted if the inspection option is missing or the SHA has changed.
 
 The inspection is limited to one new dispatch, attempt 1, on the direct successor of the reviewed source. Both commits require successful CI. The window ends at 2026-12-27 22:30 UTC or 30 minutes after dispatch, whichever comes first. The reader verifies the original queue cutoff and all eight reconciled dispatches on each pass. Keep the run URL even if a job is skipped or fails. Reconcile that run before any further action.
 

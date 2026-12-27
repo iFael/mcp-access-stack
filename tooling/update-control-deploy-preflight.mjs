@@ -62,8 +62,16 @@ function settingError(kind, name, value, valid) {
   return undefined;
 }
 
+function matchesApprovedCommit(env) {
+  const sha = env.UPDATE_CONTROL_EXPECTED_MAIN_SHA;
+  return typeof sha === "string" && /^[a-f0-9]{40}$/u.test(sha) && sha === env.UPDATE_CONTROL_ACTUAL_MAIN_SHA;
+}
+
 export function validateUpdateControlDeployEnvironment(env) {
   const errors = [];
+  if (!matchesApprovedCommit(env)) {
+    errors.push("Deployment must match the approved main commit.");
+  }
   const cleanText = (minimum, maximum) => (value) =>
     value.length >= minimum && value.length <= maximum && !containsControlCharacters(value);
 
@@ -111,9 +119,7 @@ export function validateUpdateControlDeployEnvironment(env) {
 
 export function validateOracleWorkflowEnrollmentEnvironment(env) {
   const errors = [];
-  const sha = env.UPDATE_CONTROL_EXPECTED_MAIN_SHA;
-  if (typeof sha !== "string" || !/^[a-f0-9]{40}$/u.test(sha) ||
-      sha !== env.UPDATE_CONTROL_ACTUAL_MAIN_SHA) {
+  if (!matchesApprovedCommit(env)) {
     errors.push("Workflow enrollment must match the approved main commit.");
   }
 
