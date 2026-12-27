@@ -28,17 +28,30 @@ export function gatewayOwnerStorage(raw: DurableObjectStorage): OwnerOAuthStorag
   return state.storage;
 }
 
-// Both the pilot and the import-only fixture bind synchronously to the
-// first gateway on this handle. Never make a failed claim reusable.
-export function withFirstOwnerWriters<T>(raw: DurableObjectStorage, guarded: OwnerOAuthStorage,
-  construct: () => T, transport?: Vm1OwnerTransport): T {
+// The alternate Durable Object has to call super directly. Hold the
+// same one-shot claim across that synchronous call and close it in finally.
+export function claimFirstOwnerWriters(raw: DurableObjectStorage, guarded: OwnerOAuthStorage,
+  transport?: Vm1OwnerTransport) {
   if (stores.has(raw) || raw === guarded || (transport && !transport.ownsWriters(raw, guarded))) throw unavailable();
   stores.set(raw, { storage: guarded, transport });
+  let closed = false;
+  return () => {
+    const taken = !closed && stores.get(raw) === "observed";
+    stores.set(raw, "observed");
+    closed = true;
+    return taken;
+  };
+}
+
+export function withFirstOwnerWriters<T>(raw: DurableObjectStorage, guarded: OwnerOAuthStorage,
+  construct: () => T, transport?: Vm1OwnerTransport): T {
+  const finish = claimFirstOwnerWriters(raw, guarded, transport);
+  let complete = false;
   try {
     const gateway = construct();
-    if (stores.get(raw) !== "observed") throw unavailable();
+    complete = true;
     return gateway;
   } finally {
-    stores.set(raw, "observed");
+    if (!finish() && complete) throw unavailable();
   }
 }

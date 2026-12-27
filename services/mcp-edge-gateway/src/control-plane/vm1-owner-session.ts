@@ -16,6 +16,7 @@ const repository = "repo_a3c7aaa6-9fb9-4d06-ba79-29f3c4cf1767";
 const project = "mcp-access-stack";
 const legacy = "1e9cf46ad49287450d03ca697655e141abc89aed";
 export const pilotOperationId = "6c163088-33eb-4f0a-bc73-38c0bd6e2e53";
+export const pilotClientName = "VM1 - observacao sem troca - 6c163088";
 const prefix = "vm1:first-owner:v1:";
 const liveMs = 10_000;
 const unavailable = () => new Error("First VM1 owner session unavailable");
@@ -52,6 +53,31 @@ function scopeFor(input: unknown) {
   // Fixed array order, independent of transport field order. Only ASCII primitives.
   return { marker: prefix + operation + ":" + action, operation, ownerId, issued, expires,
     bytes: new TextEncoder().encode(JSON.stringify(values)) };
+}
+
+// The external owner can echo only the variable fields. The repository and
+// predecessor are local constants. Authentication supplies the actual owner.
+export function firstOwnerProposal(value: string) {
+  const [tag, operationId, action, mainSha, intentSha256, challengeSha256, issued, until, ...extra] = value.split(".");
+  ensure(tag === "first-v2" && !extra.length && issued && until &&
+    /^[1-9][0-9]{12}$/u.test(issued) && /^[1-9][0-9]{12}$/u.test(until) && operationId !== pilotOperationId);
+  const issuedAt = Number(issued), expiresAt = Number(until), now = Date.now();
+  ensure(uuid(operationId) && (action === "prepare" || action === "activate" || action === "revert") &&
+    hex(mainSha, 40) && mainSha !== legacy && hex(intentSha256) && hex(challengeSha256) &&
+    issuedAt <= now && now < expiresAt && expiresAt - issuedAt <= 1_800_000);
+  return { operationId, action, mainSha, intentSha256, challengeSha256, issuedAt, expiresAt };
+}
+
+async function hashScope(bytes: Uint8Array<ArrayBuffer>) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2, "0")).join("");
+}
+
+export async function firstOwnerPin(value: string, ownerId: string) {
+  const input = Object.freeze({ kind: "vm1-first-session-v2", repositoryId: repository, ownerId,
+    originSha: legacy, ...firstOwnerProposal(value) });
+  const { bytes } = scopeFor(input);
+  return { input, digest: await hashScope(bytes) };
 }
 
 type Pin = { epoch: string; client: string; revocationSlot: string; expires: number };
@@ -292,8 +318,7 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
       const obs = observation(request.signal, scope.marker, binding?.signal);
       active = next = obs;
       const { scopeSha256, pin } = await bounded(obs, async () => {
-        const digest = await crypto.subtle.digest("SHA-256", scope.bytes);
-        const scopeSha256 = [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2, "0")).join("");
+        const scopeSha256 = await hashScope(scope.bytes);
         // A mismatched local pin must not consume a legitimate phase.
         ensure(!binding || scopeSha256 === binding.scope);
         const pin = await raw.transaction(async tx => {
@@ -302,6 +327,10 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
           const view = reader(tx, obs.watch);
           const result = await authenticate(view, config, snapshot, scope.ownerId);
           if (pilot) await verifyPilotClient(view, result, pilot.clientName, scope.issued);
+          if (binding) {
+            const client = await view.get<{ client_name?: unknown }>("owner:client:" + result.client);
+            ensure(client && client.client_name !== pilotClientName);
+          }
           obs.live();
           ensure(Date.now() < Math.min(scope.expires, result.expires));
           await tx.put(scope.marker, obs.id);

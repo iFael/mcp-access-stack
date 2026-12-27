@@ -412,6 +412,30 @@ connector does not implement the extension. Never send a new frame to it.
    Reconcile any outstanding request separately if the observation ends.
    Other blocking callbacks must finish inside the remaining budget.
 
+The [alternate entry](../services/mcp-edge-gateway/src/control-plane/vm1-owner-entry.ts)
+exercises the upgrade without handing an opening capability to a caller.
+It is absent from the deployed entry and Wrangler configuration. Use it in
+an isolated actor with synthetic accounts and no outgoing network access.
+The actor inherits the normal RPC surface and claims the guarded writers
+and connector together, once, during construction.
+
+The test owner upgrades the same `GET /mcp` with its own bearer and
+`X-MCP-VM1-Observation`. Join these fields with a single dot, in order:
+`first-v2`, operation UUID, phase, main SHA, intent digest, challenge digest,
+issue time and expiry in decimal Unix milliseconds. Never put these fields
+in a URL or log. The actor supplies the repository and predecessor and
+derives the owner from authentication. The request cannot select an owner,
+socket, connector, attempt, plan, effect or approval. Exclude the old pilot
+operation and client. The registered worker rejects this new format.
+
+Capture the waiting attempt before authentication. Verify that the same
+attempt still waits and compare the canonical scope with the host digest
+before opening. Repeat the identity and scope checks in the guarded
+transaction before consuming the phase marker. A stale response cannot
+transfer to a replacement attempt, even one with the same digest. Never
+forward the owner bearer or proposal to the connector. A successful
+upgrade still requires live probes and grants no authority.
+
 Keep the private stream and both processes under independent supervision.
 Termination of an observation cannot stop a host write by itself. A separate
 authority must interrupt effects on loss, enforce writer exclusion even
