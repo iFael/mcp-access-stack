@@ -15,7 +15,7 @@ from vm1_authority import compact, digest, document, require
 from vm1_membership import BINDING, ISSUER, PROJECT, continuity, exact
 from vm1_provision import LEGACY_RELEASE
 
-NAME = "VM1 owner observation"
+RUN_NAME = "VM1 owner observation (no deployment)"
 WORKFLOW = ".github/workflows/vm1-owner-intent.yml"
 WORKFLOW_SHA256 = "f36001dec3320ecd882b1cba43d525389bc0cb8b5d77e7335d5bead09dd77271"
 DOMAIN = "vm1-owner-observation-v1"
@@ -108,7 +108,7 @@ def check_run(run, head, *, ci, now):
     rid = run["id"]
     require(positive(rid) and positive(run["runNumber"]))
     path = ".github/workflows/ci.yml" if ci else WORKFLOW
-    exact(run, dict(id=rid, name="CI" if ci else NAME, event="push" if ci else "workflow_dispatch",
+    exact(run, dict(id=rid, name="CI" if ci else RUN_NAME, event="push" if ci else "workflow_dispatch",
                     workflowPath=path, status="completed", conclusion="success", headBranch="main",
                     headSha=head, runNumber=run["runNumber"], runAttempt=1, url=RUN_URL+str(rid),
                     createdAt=run["createdAt"], updatedAt=run["updatedAt"]))
