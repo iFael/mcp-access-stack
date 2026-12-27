@@ -236,7 +236,27 @@ export function inheritanceTests(fixture) {
     mirror(s.version);
   });
 
+  const emptyVersion = "00000000-0000-0000-0000-000000000000";
+  const replaceWorker = id => t => {
+    t.change.path = t.change.path.replace("/workers/" + t.before.worker.id + "/", "/workers/" + id + "/");
+    changeBoth(t, s => s.worker.id = id);
+  };
   for (const [label, alter] of Object.entries({
+    "zero Worker identifier on both sides": replaceWorker("0".repeat(32)),
+    "account in place of Worker": replaceWorker(account),
+    "null Git object in both builds and CI": t => {
+      t.build.sha = "0".repeat(40);
+      changeBoth(t, s => s.mainSha = s.ci.head_sha = t.build.sha);
+    },
+    "zero namespace in both bindings and classes": t => changeBoth(t, s => {
+      const b = s.version.bindings.find(v => v.namespace_id);
+      const row = s.namespaces.local.find(v => v.class === b.class_name);
+      b.namespace_id = row.id = "0".repeat(32);
+      mirror(s.version);
+    }),
+    "nil successor UUID": t => t.after.version.id = t.after.inventory.versions[0].id = emptyVersion,
+    "nil historical UUID": t => changeBoth(t, s => s.inventory.versions.at(-1).id = emptyVersion),
+    "deployment among earlier versions": t => changeBoth(t, s => s.inventory.versions.at(-1).id = s.deployment.id),
     "different account": t => changeBoth(t, s => s.accountId = "a".repeat(32)),
     "different script": t => changeBoth(t, s => s.worker.name = "other"),
     "different origin": t => changeBoth(t, s => s.worker.subdomain.url = "https://example.org"),
