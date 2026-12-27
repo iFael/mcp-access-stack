@@ -346,16 +346,23 @@ async function publicRun(env, send, reference, now, observe) {
   const start = Date.parse(run.created_at);
   verify(start >= reference.start && start <= now && now < reference.end && now - start < 30 * 60000,
     "WINDOW");
-  // Only the exact reconciled failures may precede this dispatch. A rerun,
-  // missing evidence or any other dispatch since the cutoff closes the gate.
-  const history = observe ? reference.diagnosticRuns : reference.priorRuns ?? [];
+  // Only the origin reader can account for #411. All six jobs were skipped
+  // on its pinned parent. Other windows still require failures exclusively.
+  const originRead = observe && reference.observationOnly === true;
+  const failures = observe ? reference.diagnosticRuns : reference.priorRuns ?? [];
+  const history = originRead ? [...failures, [SKIPPED_MODEL_RUN.id, reference.source]] : failures;
   if (observe) verify(start >= reference.authorized && run.workflow_id === 374299629
-    && Array.isArray(history) && history.length === (reference.observationOnly ? 7 : reference.rollback ? 5 : 4)
+    && Array.isArray(history) && history.length === (originRead ? 8 : reference.rollback ? 5 : 4)
     && new Set(history.map(([id]) => id)).size === history.length, "WINDOW");
   const reconciled = new Set();
   for (const [id, head] of history) {
     const prior = deploy.find(row => row.id === id);
-    verify(prior && prior !== run && prior.head_sha !== sha && prior.status === "completed" && prior.conclusion === "failure"
+    const outcome = originRead && id === SKIPPED_MODEL_RUN.id
+      ? prior?.conclusion === "skipped" && prior.run_number === SKIPPED_MODEL_RUN.number
+        && Date.parse(prior.created_at) === reference.authorized - SKIPPED_MODEL_RUN.elapsedMs
+        && Date.parse(prior.updated_at) === reference.authorized
+      : prior?.conclusion === "failure";
+    verify(prior && prior !== run && prior.head_sha !== sha && prior.status === "completed" && outcome
       && prior.run_attempt === 1 && prior.head_sha === head && prior.head_branch === "main"
       && prior.path === run.path && prior.workflow_id === 374299629 && prior.event === "workflow_dispatch"
       && prior.repository?.id === 1379020190 && prior.head_repository?.id === 1379020190
@@ -638,17 +645,18 @@ const preservedSource = {
 };
 
 // Private read by the repository owner. Never pass this window to a publisher.
-// Preserve the original queue cutoff and all seven spent dispatches.
+// Preserve the original queue cutoff, seven terminal failures and one skipped run.
+const SKIPPED_MODEL_RUN = { id: 52040300637, number: 411, elapsedMs: 2000 };
 const ORIGIN_READ = "inspect-worker-model";
 const ORIGIN_WINDOW = {
-  observationOnly: true, operationId: "65e0aa8c-8b87-4ca3-a2ff-2aea8520a640",
-  start: APPROVAL.start, authorized: Date.parse("2026-12-27T01:19:21Z"),
+  observationOnly: true, operationId: "94242d90-09cd-4364-b74f-539a1490eabc",
+  start: APPROVAL.start, authorized: Date.parse("2026-12-27T01:49:11Z"),
   end: Date.parse("2026-12-27T22:30:00Z"),
   accountHash: APPROVAL.accountHash, base: RELEASE_WINDOW.rollback,
   rollback: RELEASE_WINDOW.rollback, deployment: preservedSource.deployment,
   origin: "https://mcp-v3-update-control.mcp-v3-update-control.workers.dev",
   previousJs: "8410c9222e43191a1f65b27cd34256b82925d8f3914c6f67ce32d8c90fa1d3e6",
-  source: "fef86a5c15acca9604a0cea4316554fc9137238c", sourceCi: 52037468075,
+  source: "a8ab3bdef3c60cdd5a0bda3f81186ebb6f3f13df", sourceCi: 52039064751,
   js: preservedSource.candidate,
   css: "4575ed91a3ad310dcb0546b612446e02632f0ca9168d9551fc534697f4b5917c",
   tree: "292e272dbf328cc3bec85c2de9d0f7832065dd87ce8552c08e4a4e18ba12019c",
