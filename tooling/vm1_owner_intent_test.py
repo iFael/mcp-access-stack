@@ -16,7 +16,7 @@ from maintenance_with_sealed_slot import PRIVATE_LEDGER
 from vm1_authority import compact, digest
 from vm1_membership import BINDING
 from vm1_membership_test import Window, uid
-from vm1_owner_intent import Intent, observe, WORKFLOW, WORKFLOW_SHA256, NAME
+from vm1_owner_intent import Intent, observe, WORKFLOW, WORKFLOW_SHA256
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,7 +63,8 @@ class Proof(unittest.TestCase):
         self.n = self.intent.commitment(w.now)
         self.workflow = (ROOT / WORKFLOW).read_bytes()
         self.mark = self.intent.marker(RUN, w.now)
-        self.run = dict(id=RUN, name=NAME, workflowPath=WORKFLOW, event="workflow_dispatch", status="completed",
+        self.run = dict(id=RUN, name="VM1 owner observation (no deployment)",
+                        workflowPath=WORKFLOW, event="workflow_dispatch", status="completed",
                         conclusion="success", headBranch="main", headSha=HEAD, runNumber=3, runAttempt=1,
                         createdAt=utc(w.now-60_000), updatedAt=utc(w.now-10_000), url=BASE+str(RUN))
         self.ci = dict(self.run, id=RUN-2, runNumber=2, name="CI", event="push", workflowPath=".github/workflows/ci.yml",
@@ -109,6 +110,14 @@ class Proof(unittest.TestCase):
                     github_get_commit_checks=self.check, now_ms=self.clock,
                     get_current_user=lambda: self.w.user, get_repository=self.w.repository)
         return observe(**{**args, **changes})
+
+    def test_dispatch_uses_observed_run_name_not_the_workflow_label(self):
+        self.assertIn("run-name: " + self.run["name"], self.workflow.decode().splitlines())
+        self.assertFalse(self.observe()["authorizes"])
+        for name in ("VM1 owner observation", "VM1 owner observation (no deployment) ", "CI"):
+            self.run["name"] = name
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.observe()
 
     def test_two_jobs_bind_exact_bytes_without_approval(self):
         self.assertEqual(WORKFLOW_SHA256, sha256(self.workflow).hexdigest())
