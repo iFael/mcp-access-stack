@@ -1,6 +1,6 @@
 /**
- * Import-only composition for one disposable actor. The Worker entrypoint
- * has no import, route, configuration or registration for this observer.
+ * Import-only fixture for a disposable actor and arbitrary test scopes.
+ * The deployed pilot binds the writers directly and exposes only a fixed observation.
  */
 import { McpSession, type EdgeGatewayEnv } from "../mcp-session.js";
 import { withFirstOwnerWriters } from "./gateway-owner-storage.js";

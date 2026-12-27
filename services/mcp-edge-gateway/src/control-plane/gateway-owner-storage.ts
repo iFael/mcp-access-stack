@@ -16,7 +16,7 @@ export function gatewayOwnerStorage(raw: DurableObjectStorage): OwnerOAuthStorag
   return state;
 }
 
-// Used only by the unregistered composition. Bind synchronously to the
+// Both the pilot and the import-only fixture bind synchronously to the
 // first gateway on this handle. Never make a failed claim reusable.
 export function withFirstOwnerWriters<T>(raw: DurableObjectStorage, guarded: OwnerOAuthStorage,
   construct: () => T): T {

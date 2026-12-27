@@ -1,4 +1,5 @@
 import { measureEdgeMcpRequest } from "./browser-latency.js";
+import { requestsObservation, observationChallenge, observationDenied } from "./control-plane/vm1-session-pilot.js";
 import { McpSession, type EdgeGatewayEnv } from "./mcp-session.js";
 import { createEdgeHealthStatus } from "./health.js";
 import { BROWSER_ONLY_ENROLLMENT_PATH, readBrowserOnlyEnrollmentRoutePolicy } from "./control-plane/browser-only-enrollment-route.js";
@@ -37,6 +38,11 @@ export function createEdgeWorker(browserOnlyGate?: BrowserOnlyProtectedWireGate)
 export default createEdgeWorker();
 
 async function fetchEdgeRequest(request: Request, env: EdgeGatewayEnv, browserOnlyGate?: BrowserOnlyProtectedWireGate): Promise<Response> {
+    // Keep the one-use upgrade out of generic MCP, telemetry and connector routing.
+    if (requestsObservation(request)) {
+      if (!observationChallenge(request, env)) return observationDenied();
+      return env.MCP_SESSION.get(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME)).fetch(request);
+    }
     const latencyEntry = { monotonic: performance.now(), wall: Date.now() };
     const url = new URL(request.url);
     if (url.pathname === "/v3/recovery-reserved" || url.pathname === "/v3/recovery-placement" || url.pathname === "/v1/reserved" || url.pathname === "/v1/install-off-reserved" ||

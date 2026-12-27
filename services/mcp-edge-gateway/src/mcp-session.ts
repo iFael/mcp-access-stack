@@ -88,6 +88,7 @@ import {
 import { isPreferredConnectorRuntime } from "./connector-handover.js";
 import { EdgeOwnerOAuth, type OwnerOAuthStorage } from "./control-plane/owner-oauth.js";
 import { gatewayOwnerStorage } from "./control-plane/gateway-owner-storage.js";
+import { bindSessionPilot, requestsObservation, observationDenied } from "./control-plane/vm1-session-pilot.js";
 import {
   BrowserLiveViewer,
   type BrowserViewerScope,
@@ -305,6 +306,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   private readonly pending = new Map<string, PendingRelay>();
   private readonly connectorTelemetry: ConnectorTelemetryStore;
   readonly #ownerStorage: OwnerOAuthStorage;
+  readonly #sessionPilot: ReturnType<typeof bindSessionPilot>;
   private readonly accountStore: EdgeAccountStore;
   private readonly repositoryControlPlane: EdgeRepositoryControlPlane;
   private readonly progressPlans: ProgressPlans;
@@ -326,7 +328,8 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   ) {
     super(ctx, edgeEnv);
     // Pin both identity writers once, including after a lazy runtime rebuild.
-    this.#ownerStorage = gatewayOwnerStorage(this.ctx.storage);
+    this.#sessionPilot = bindSessionPilot(this.ctx, edgeEnv);
+    this.#ownerStorage = this.#sessionPilot?.storage ?? gatewayOwnerStorage(this.ctx.storage);
     // Default remains OFF without the exact protected deployment binding.
     // Config only selects the lane: the durable receipt and possession proof
     // are independently required before openPair.
@@ -1115,6 +1118,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   override async fetch(request: Request): Promise<Response> {
+    if (requestsObservation(request)) return this.#sessionPilot?.fetch(request) ?? observationDenied();
     if(isNativeRecoveryMetadataReceiptRequest(request)){
       return serveNativeRecoveryMetadataReceipt(request,this.edgeEnv,(auth,signal)=>
         this.#readRecoveryMetadataOnce?.(auth,signal,()=>this.#browserOnlyLane?.isNativeProviderQuiescent()===true)??Promise.resolve(null));
