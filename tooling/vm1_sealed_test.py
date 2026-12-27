@@ -326,7 +326,7 @@ class Integrated(unittest.TestCase):
             self.assertEqual(os.readlink(h.current), "releases/" + OLD)
             other.rollback()
 
-    def test_all_plans_block_before_verification_but_terminal_history_survives(self):
+    def test_plans_and_incomplete_private_receipts_block_but_other_terminal_history_survives(self):
         for kind in ("edge-code-only", "uc-worker-reservation", "other"):
             for status in ("planned", "failed", "succeeded"):
                 with self.subTest(kind=kind, status=status):
@@ -338,7 +338,7 @@ class Integrated(unittest.TestCase):
                                    (kind, key, OLD, status, key))
                         db.commit()
                     before = digest(h.ledger.read_bytes())
-                    if status == "planned":
+                    if status == "planned" or kind == "uc-worker-reservation":
                         self.denied(h)
                         h.close()
                         with self.assertRaises(ValueError):
@@ -347,6 +347,106 @@ class Integrated(unittest.TestCase):
                         check_v5(h.ledger)
                         self.assertEqual(prepare(h)["status"], "succeeded")
                     self.assertEqual(digest(h.ledger.read_bytes()), before)
+
+    @staticmethod
+    def closed_worker(h, *, conflict=None, workflow=200, prior_id=None):
+        # Valid persisted shape of the existing worker.confirmed_no_effect pair.
+        blueprint = "uc-worker-reservation"
+        definition = compact(dict(gates=[], historicalReference="update-control-deployment.md", id=blueprint,
+                                  name="Administrative Worker reservation",
+                                  stages=["build_release", "deployment", "homologation"], steps=[], version=1))
+        key, receipt = digest(definition), digest(str(workflow).encode())
+        run, decision, close_id = (str(uuid4()) for _ in range(3))
+        if prior_id is not None:
+            decision = prior_id
+        actor = "usr_" + str(uuid4())
+        times = ("2026-12-11T00:00:00.000Z", "2026-12-11T00:00:01.000Z")
+        start = dict(decisionId=decision, digest=receipt, sourceSha=OLD, workflowRun=workflow)
+        end = dict(decisionId=close_id, digest=digest(close_id.encode()), evidence="d"*64, receipt=receipt)
+        if conflict == "receipt":
+            end["receipt"] = "f"*64
+        if conflict == "reused":
+            end["decisionId"] = decision
+        if conflict == "actor":
+            actor = "unknown"
+        if conflict == "source":
+            start["sourceSha"] = NEW
+        if conflict == "run":
+            start["workflowRun"] = True
+        if conflict == "extra":
+            end["attempt"] = True
+        if conflict == "evidence":
+            end["evidence"] = None
+        if conflict == "job-size":
+            start["workflowRun"] = 2**53
+        if conflict == "job-again":
+            start["workflowRun"] = 200
+        scope = compact([blueprint, sealed.REPOSITORY]).decode()
+        with closing(sqlite3.connect(h.ledger)) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("INSERT OR IGNORE INTO workflow_blueprints VALUES(?,1,?,?,'before')",
+                       (blueprint, key, "{}" if conflict == "definition" else definition.decode()))
+            db.execute("INSERT INTO release_runs VALUES(?,?,1,?,?,?,?,?,?,?,?,2)",
+                       (run, blueprint, key, "uc-"+receipt, OLD, "succeeded" if conflict == "terminal" else "failed",
+                        "uc-worker/"+run, receipt, *times))
+            if conflict != "scope":
+                db.execute("INSERT INTO release_run_scopes VALUES(?,?)", (run, scope))
+            if conflict == "blueprint":
+                db.execute("UPDATE release_runs SET blueprint_id='mcp-v3-public-release', "
+                           "create_idempotency_key='changed' WHERE run_id=?", (run,))
+            if conflict == "seq":
+                db.execute("UPDATE release_runs SET last_seq=1 WHERE run_id=?", (run,))
+            for i, (action, data) in enumerate((("worker.reserved", start), ("worker.confirmed_no_effect", end)), 1):
+                if i == 2 and conflict == "attempt":
+                    action = "worker.inherited_attempt"
+                raw = compact(data).decode() + (" " if conflict == "bytes" else "")
+                if conflict == "duplicate":
+                    raw = '{"digest":"unused",' + raw[1:]
+                if conflict == "json":
+                    raw = "{"
+                if conflict == "oversize":
+                    raw = " " * 1024 + raw
+                when = times[i-1]
+                db.execute("INSERT INTO run_events VALUES(?,?,?,?,?,?)",
+                           (run, i, str(uuid4()), action, raw, when))
+                if i == 2 and conflict == "missing":
+                    continue
+                if i == 2 and conflict == "other":
+                    actor = "usr_" + str(uuid4())
+                db.execute("INSERT INTO audit_log VALUES(?,?,?,?,?,?,?)",
+                           (str(uuid4()), run, i, actor, action, "{}" if conflict == "audit" else raw,
+                            times[0] if conflict == "time" else when))
+            if conflict == "event-only":
+                db.execute("INSERT INTO run_events VALUES(?,3,?,'worker.inherited_attempt','{}',?)",
+                           (run, str(uuid4()), times[1]))
+            db.commit()
+            assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        return close_id
+
+    def test_closed_worker_reservations_keep_the_existing_no_effect_history(self):
+        h = self.h
+        self.closed_worker(h)
+        self.closed_worker(h, workflow=201)
+        before = h.ledger.read_bytes()
+        check_v5(h.ledger)
+        self.assertEqual(prepare(h)["status"], "succeeded")
+        self.assertEqual(h.ledger.read_bytes(), before)
+
+    def test_unproven_worker_closure_blocks_before_prepare_and_offline(self):
+        for reason in ("terminal", "attempt", "missing", "other", "actor", "time", "audit", "scope", "definition",
+                       "receipt", "reused", "source", "run", "extra", "bytes", "evidence", "job-size", "seq",
+                       "duplicate", "json", "oversize", "event-only", "blueprint", "job-again", "id-again"):
+            with self.subTest(reason=reason):
+                h = self.new_host()
+                previous = self.closed_worker(h) if reason in ("job-again", "id-again") else None
+                self.closed_worker(h, workflow=201, conflict=reason, prior_id=previous if reason == "id-again" else None)
+                before = h.ledger.read_bytes()
+                with self.assertRaises(ValueError):
+                    check_v5(h.ledger)
+                self.denied(h)
+                h.close()
+                self.assertEqual(h.ledger.read_bytes(), before)
 
     def test_incomplete_startup_blueprint_stops_before_verification(self):
         name, version, checksum, definition = startup_blueprint()

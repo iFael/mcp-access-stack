@@ -5,13 +5,15 @@ import ctypes
 import errno
 import fcntl
 import hashlib
+import json
 import os
 import sqlite3
 import stat
 import sys
 import threading
 
-from maintenance_with_sealed_slot import PRIVATE_LEDGER, assert_settled, offline_ledger_stamp, verified_snapshot
+from maintenance_with_sealed_slot import DIGEST, PRIVATE_LEDGER, REPOSITORY, SHA, UUID, assert_settled, matches
+from maintenance_with_sealed_slot import offline_ledger_stamp, verified_snapshot
 import vm1_exclusion
 from vm1_authority import compact, digest, require
 
@@ -28,6 +30,76 @@ CHECKSUMS = (
     "9f4442f99545d72f96c1922a53c75020042e6954a1a39548be415b03ee98291c",
     "d5a4ed1976d4b1518bedd874ad0a9060d28ca386f30ab57a28288ebd3556cfcb",
 )
+
+# In the current reader the only closed private Worker reservation is a
+# confirmed no-effect pair. A terminal status alone cannot prove that pair.
+WORKER = "uc-worker-reservation"
+WORKER_SCOPE = compact([WORKER, REPOSITORY]).decode()
+WORKER_BLUEPRINT = "2fd71dba7e071269375e59a88d8015c8009ab9a9bf60431d352354b201e97872"
+
+
+def _worker_pair(db, run, receipt, source, created, updated):
+    # Match ReleaseOrchestrator.workerOrigin in the same read transaction.
+    # Count both streams separately. A join alone can hide a missing audit.
+    history = db.execute(
+        "SELECT e.seq, e.event_type, e.payload_json, a.actor_id, e.occurred_at "
+        "FROM run_events e JOIN audit_log a ON e.run_id=a.run_id AND e.seq=a.event_seq "
+        "AND e.event_type=a.action AND e.payload_json=a.details_json AND e.occurred_at=a.occurred_at "
+        "WHERE e.run_id=? AND typeof(e.payload_json)='text' AND length(CAST(e.payload_json AS BLOB))<=1024 "
+        "AND (SELECT count(*) FROM run_events WHERE run_id=e.run_id)=2 "
+        "AND (SELECT count(*) FROM audit_log WHERE run_id=e.run_id)=2 "
+        "AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=e.run_id) "
+        "AND NOT EXISTS(SELECT 1 FROM run_health_gates WHERE run_id=e.run_id) ORDER BY e.seq", (run,)).fetchall()
+    require(len(history) == 2)
+    first, last = history
+    owner = first[3]
+    require(isinstance(owner, str) and owner.startswith("usr_") and matches(UUID, owner[4:])
+            and first[:2] == (1, "worker.reserved") and last[:2] == (2, "worker.confirmed_no_effect")
+            and first[4] == created and last[3:] == (owner, updated))
+    try:
+        start, end = json.loads(first[2]), json.loads(last[2])
+    except (ValueError, RecursionError):
+        raise ValueError("invalid Worker history") from None
+    require(isinstance(start, dict) and isinstance(end, dict))
+    start_id, close_id = start.get("decisionId"), end.get("decisionId")
+    job = start.get("workflowRun")
+    ids = (run, start_id, close_id)
+    require(matches(UUID, start_id) and matches(UUID, close_id) and len(set(ids)) == 3
+            and type(job) is int and 0 < job < 2**53
+            and matches(DIGEST, end.get("digest")) and matches(DIGEST, end.get("evidence")))
+    # Canonical bytes also reject duplicate keys, additional fields and alternate encodings.
+    require(first[2].encode() == compact(dict(decisionId=start_id, digest=receipt, sourceSha=source, workflowRun=job))
+            and last[2].encode() == compact(dict(decisionId=close_id, digest=end["digest"],
+                                               evidence=end["evidence"], receipt=receipt)))
+    return ids, job
+
+
+def _closed_workers(db):
+    rows = db.execute(
+        "SELECT r.run_id, r.source_commit_sha, r.create_request_sha256, r.created_at, r.updated_at, "
+        "r.blueprint_id, r.blueprint_version, r.blueprint_sha256, r.status, r.last_seq, "
+        "r.create_idempotency_key, r.target_release, s.scope_json "
+        "FROM release_runs r LEFT JOIN release_run_scopes s ON s.run_id=r.run_id "
+        "WHERE r.blueprint_id=? OR s.scope_json=? OR r.create_idempotency_key='uc-worker/'||r.run_id",
+        (WORKER, WORKER_SCOPE))
+    decisions, workflows = set(), set()
+    for row in rows:
+        run, source, receipt, created, updated = row[:5]
+        require(matches(UUID, run) and matches(SHA, source) and matches(DIGEST, receipt)
+                and row[5:] == (WORKER, 1, WORKER_BLUEPRINT, "failed", 2, "uc-worker/"+run,
+                                "uc-"+receipt, WORKER_SCOPE))
+        if not workflows:
+            definition = db.execute(
+                "SELECT CAST(definition_json AS BLOB) FROM workflow_blueprints "
+                "WHERE blueprint_id=? AND version=1 AND sha256=? AND typeof(definition_json)='text' "
+                "AND length(CAST(definition_json AS BLOB))=215", (WORKER, WORKER_BLUEPRINT)).fetchone()
+            require(definition is not None and digest(definition[0]) == WORKER_BLUEPRINT)
+        # The writer never permits another decision to spend the same
+        # workflow run or reuse an operation/decision ID in this namespace.
+        ids, job = _worker_pair(db, run, receipt, source, created, updated)
+        require(decisions.isdisjoint(ids) and job not in workflows)
+        decisions.update(ids)
+        workflows.add(job)
 
 
 def verify_schema(db):
@@ -54,6 +126,7 @@ def verify_schema(db):
         "SELECT 1 FROM mutation_receipts WHERE state != 'completed'",
     ):
         require(db.execute(query + " LIMIT 1").fetchone() is None)
+    _closed_workers(db)
 
 
 def online_files(path):
