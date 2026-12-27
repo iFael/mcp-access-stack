@@ -236,7 +236,7 @@ The [MCP V3 observer](../services/mcp-edge-gateway/src/control-plane/vm1-owner-s
 and [VM1 receiver](vm1_first_session.py) are dormant. No server route, host
 transport, workflow or installed component calls them. In the laboratory
 the trusted parent supplies `owner_session` separately from the administrator
-and the owner workflow. Keep the original authenticated request open.
+and the owner workflow. Keep the original authenticated connection open.
 The issuer verifies it with its existing OAuth authority, checks the
 pinned user, registered client and project ownership, and consumes the
 operation and phase once, even if the response is lost. A later phase
@@ -251,6 +251,36 @@ observation ID and the earlier of the access and attempt expirations.
 No token crosses this boundary. Every valid answer says
 `authorizes: false`. Check before and after witnessing, around each
 receipt check and again before leaving the context.
+
+A plain HTTP request can lose its client before the first response byte
+without an immediate abort event. Use the `vm1-first-session-v2` scope
+and require a `vm1-first-session-check-v2` response. Refuse both earlier
+formats. Keep the original durable marker namespace so earlier spent
+attempts stay spent.
+
+The laboratory issuer accepts only a WebSocket upgrade authenticated by
+the original owner on the configured MCP resource. It creates its own
+pair. The trusted actor must return the client endpoint (`peer`) only as
+the upgrade response to that exact request. Never transfer it to a second
+request, the VM or the controller. The actor retains the other endpoint
+and the check capability. No production upgrade handler is registered.
+
+For each VM challenge, check the live identity and marker, then send a
+compact JSON text array to that same client. Its five entries are
+`vm1-owner-probe-v1`, observation UUID, scope digest, sequence and a fresh
+32-byte random nonce encoded as lowercase hex. The client checks its
+expected scope, observation and sequence, and returns exactly the same
+array with the first entry changed to `vm1-owner-ack-v1`. No host challenge,
+decision, bearer or approval travels on this connection. Check the live
+identity and marker again after the reply. There is no grant or command
+in either direction.
+
+Opening and each complete check have a ten-second limit, also bounded by
+the applicable expiration. A closed, silent or failed peer, an unsolicited,
+duplicate, late or different frame, or a stalled read ends the observation.
+Never reconnect to resume it. This exchange proves that the client replied
+during the check. It cannot prove human presence, continued connectivity
+after the reply or exclusion of host effects between checks.
 
 A future integration must route every identity, client, repository and
 revocation mutation through the same transactional actor. It must cancel

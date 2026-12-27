@@ -15,7 +15,7 @@ from vm1_owner_intent import positive
 class OwnerSession:
     def __init__(self, start, member, review):
         row = member.row
-        scope = dict(kind="vm1-first-session-v1", repositoryId=row["repositoryId"], ownerId=row["ownerId"],
+        scope = dict(kind="vm1-first-session-v2", repositoryId=row["repositoryId"], ownerId=row["ownerId"],
                      operationId=row["operationId"], action=row["action"], originSha=row["expectedCurrentSha"],
                      mainSha=row["sourceCommitSha"], intentSha256=review["intentSha256"],
                      challengeSha256=review["challengeSha256"], issuedAt=row["issuedAt"], expiresAt=row["expiresAt"])
@@ -53,7 +53,7 @@ class OwnerSession:
         identifier, issued, expiry = reply["observationId"], reply["issuedAt"], reply["sessionExpiresAt"]
         require(type(identifier) is str and matches(UUID, identifier) and positive(issued) and positive(expiry)
                 and self.binding in (None, (identifier, expiry)))
-        exact(reply, dict(kind="vm1-first-session-check-v1", observationId=identifier,
+        exact(reply, dict(kind="vm1-first-session-check-v2", observationId=identifier,
                           scopeSha256=self.pin, challenge=challenge, sequence=self.sequence,
                           issuedAt=issued, sessionExpiresAt=expiry, active=True, authorizes=False))
         end = self.now()
