@@ -89,23 +89,39 @@ requirements. Keep all production paths closed for this comparison.
 
 #### A separate pre-write receipt in the laboratory
 
-The lab uses a separate binding (`uc-worker-inherited-review-v1`) and purpose
+The lab uses a separate binding (`uc-worker-inherited-review-v2`) and purpose
 (`uc-worker-private-inherited-module`). The installed reader rejects both.
 The dispatch name `stage-inherited-module` exists only in test projections.
 It is unavailable in Actions. There is no new grant, file on the host,
-Cloudflare request, session, migration or traffic change.
+Cloudflare request, session, migration or traffic change. A v1 review lacks
+the settings digest and cannot be reused or upgraded in place.
 
 `assessInheritedReservation` compares a hypothetical first-attempt owner
 dispatch and an earlier successful main build against the reviewed source,
 the exact module-only request and a v5 receipt. The build must finish
 before the dispatch second. The private decision must follow that entire
 second. Express both GitHub times as whole seconds in epoch milliseconds.
-Bind distinct operation,
-decision and publisher lease IDs, the owner, repository, absolute ledger
+Bind distinct operation, decision and publisher lease IDs, the owner, repository, absolute ledger
 path, account, Worker ID, version and deployment. The decision pins the
 source SHA, CI, build run, artifact ID and archive digest, module, config,
 CSS and complete request body. It names the unknown provider manifest and
 alias inventory explicitly. A local asset tree cannot stand in for either.
+
+Before the test inserts a row, `matchesInheritedReview` checks the two
+private files against separately supplied synthetic origin, request,
+artifact, dispatch and scope data. The same check applies when reviewing a
+receipt. The owner UUID, decision, operation, lease and fixed decision slot
+must all differ from the active deployment and every upload ID.
+
+The private `settingsSha256` covers the compact UTF-8 JSON array
+`["uc-origin-v2", bindings, routing, compatibilityDate, flags, migrationTag, hasMigrations, namespaceCount]`.
+Sort binding rows by name and routing entries by key in ascending ASCII
+order. Each binding starts with its name and type. A secret ends there.
+Append the SHA-256 of the JSON string for each plain variable. Append
+class and namespace ID for each Durable Object. Routing contains the
+explicit asset configuration pairs. Missing flags use `null` and
+`hasMigrations` records field presence. Keep the settings and hashes private.
+This comparison cannot detect a change to a secret value.
 
 The inventory digest covers compact JSON pairs `[number, id]` in descending
 version order. The namespace digest covers the two `[class, id]` pairs in

@@ -68,11 +68,14 @@ async function laboratory(t){
     }
     children.delete(child);
   }
-  async function launch(records,inherited=false){
+  async function launch(records,trial){
     const port=await unusedLoopbackPort();
     const fixture=new URL("./edge-plan-runtime-fixture.mjs",import.meta.url).href;
+    const {before,build,change,scope,run,artifact}=trial??{};
     const child=fork(serverEntry,[],{cwd:root,execArgv:["--import",fixture],silent:true,
-      env:{UC_FIXTURE_PROCESS:"test-only",UC_TEST_WORKER:"1",UC_TEST_INHERIT:inherited?"1":"0",UC_FIXTURE_RECORDS:JSON.stringify(records),
+      env:{UC_FIXTURE_PROCESS:"test-only",UC_TEST_WORKER:"1",UC_TEST_INHERIT:trial?"1":"0",
+        UC_FIXTURE_RECORDS:JSON.stringify(records),
+        UC_FIXTURE_ORIGIN:JSON.stringify({before,build,change,scope,run,artifact}),
         ORCHESTRATOR_LEDGER_PATH:file,ORCHESTRATOR_RELEASE_ROOT:path.join(root,"artifacts"),
         ORCHESTRATOR_EXISTING_SCHEMA:"5",ORCHESTRATOR_READ_API_PORT:String(port),
         UPDATE_CONTROL_ORCHESTRATOR_TOKEN:token}});
@@ -104,18 +107,19 @@ test("the inherited review schema is absent from workflows and the installed res
   paths.push(path.join(orchestratorDist,"worker-reservation.js"),serverEntry);
   for(const file of paths){
     assert.doesNotMatch(await readFile(file,"utf8"),
-      /uc-worker-inherited-review|uc-worker-private-inherited-module|stage-inherited-module|UC_TEST_INHERIT|matchesInheritedDecision|assessInheritedHistory|recordInheritedEvent|worker\.inherited_/);
+      /uc-worker-inherited-review|uc-worker-private-inherited-module|stage-inherited-module|UC_TEST_INHERIT|UC_FIXTURE_ORIGIN|matchesInherited(?:Decision|Review)|assessInheritedHistory|recordInheritedEvent|worker\.inherited_/);
   }
 });
 
 test("OFF inherited module uses the existing v5 fence and a distinct non-executable receipt",
   {skip:process.platform!=="linux"},async t=>{
   const {common,decision,files,stop,launch,count,db,file,hash,slot,ownerId,randomUUID,once}=await laboratory(t);
-  function prepare(runId=60000000003){
+  function prepare(runId=60000000003,alter=()=>{}){
     const trial=reservation(undefined,Date.now());
     trial.run.id=trial.decision.runId=runId;
     Object.assign(trial.scope,{ledgerPath:file,ownerId,decisionId:randomUUID(),
       operationId:randomUUID(),publisherLeaseId:randomUUID()});
+    alter(trial);
     Object.assign(trial.decision,trial.scope);
     Object.assign(trial.binding,{ownerId,decisionId:trial.decision.decisionId,
       decisionSha256:hash(JSON.stringify(trial.decision))});
@@ -139,19 +143,37 @@ test("OFF inherited module uses the existing v5 fence and a distinct non-executa
     {raw:records[1][1].raw+" "}]){
     const invalid=structuredClone(records);
     Object.assign(invalid[1][1],patch);
-    const app=await launch(invalid,true);
+    const app=await launch(invalid,trial);
     assert.equal(count(),0);
     await stop(app.child);
   }
-  const pair=await Promise.all([launch(records,true),launch(second.records,true)]);
+  // Even coherent private files must not create a v5 reservation when the
+  // independent origin, package, dispatch, configuration or identity differs.
+  for(const change of [
+    x=>x.scope.publisherLeaseId=x.before.deployment.id,
+    x=>x.scope.operationId=x.before.inventory.versions[20].id,
+    x=>x.scope.decisionId=x.before.version.id,
+    x=>x.before.version.bindings[1].text=x.before.version.env.UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL.text="other@example.test",
+    x=>delete x.before.version.assets.config.base_path,
+    x=>x.artifact.expired=true, x=>x.run.attempt++, x=>delete x.before,
+    x=>{x.binding.kind="uc-worker-inherited-review-v1";delete x.decision.settingsSha256;},
+  ]){
+    const invalid=prepare(undefined,change);
+    await stop((await launch(invalid.records,invalid.trial)).child);
+    assert.equal(count(),0);
+    for(const table of ["release_runs","release_run_scopes","audit_log"]){
+      assert.equal(db.prepare("SELECT count(*) n FROM "+table).get().n,0);
+    }
+  }
+  const pair=await Promise.all([launch(records,trial),launch(second.records,second.trial)]);
   assert.equal(count(),1);
   const id=db.prepare("SELECT run_id FROM release_runs").get().run_id;
   const winner=id===trial.scope.operationId?first:second;
   assert.equal(winner.trial.scope.operationId,id);
   await Promise.all(pair.map(app=>stop(app.child))); // Lost reply after commit. No receipt was cached.
   const other=winner===first?second:first;
-  for(const [set,alternate] of [[files(decision(60000000005)),false],[other.records,true],
-    [winner.records,false]]){
+  for(const [set,alternate] of [[files(decision(60000000005))],[other.records,other.trial],
+    [winner.records]]){
     const app=await launch(set,alternate);
     assert.equal((await app.read(id)).status,404);
     assert.equal(count(),1);
@@ -160,10 +182,10 @@ test("OFF inherited module uses the existing v5 fence and a distinct non-executa
   const changed={...winner.trial.decision,archiveSha256:hash("different package")};
   const changedBinding={...winner.trial.binding,decisionSha256:hash(JSON.stringify(changed))};
   const replaced=await launch([[slot,{raw:JSON.stringify(changedBinding)}],
-    [changed.decisionId,{raw:JSON.stringify(changed)}]],true);
+    [changed.decisionId,{raw:JSON.stringify(changed)}]],winner.trial);
   assert.equal((await replaced.read(id)).status,404);
   await stop(replaced.child);
-  const restored=await launch(winner.records,true);
+  const restored=await launch(winner.records,winner.trial);
   assert.equal((await restored.read(id,"wrong")).status,401);
   const result=await restored.read(id);
   assert.equal(result.status,200);
@@ -303,6 +325,14 @@ async function checkInheritedHistory({db, file, trial, launch, stop, randomUUID,
   }
 
   assertState(snapshot(), "reserved");
+  const firstRegistration = structuredClone(snapshot());
+  const registered = Date.parse(trial.receipt.createdAt)+1;
+  firstRegistration.trial.now = firstRegistration.observedAt = Math.max(firstRegistration.observedAt, registered);
+  firstRegistration.history.blueprints[0].registered_at = new Date(registered).toISOString();
+  assertState(firstRegistration, "reserved");
+  firstRegistration.observedAt++;
+  firstRegistration.history.blueprints[0].registered_at = new Date(firstRegistration.observedAt).toISOString();
+  assertState(firstRegistration, "blocked");
   for(const interrupt of [1,2,3])exercise(claimed,"rejected",undefined,interrupt);
   // A withdrawal after either insert must roll back the status and both audit streams.
   for (const change of [

@@ -94,6 +94,15 @@ export function reservation(fixture = workerSnapshot, now = Date.parse("2026-12-
     name: "update-control-code-" + build.sha + "-60000000002" };
   const inventory = before.inventory.versions.map(v => [v.number, v.id]).sort(([a], [b]) => b - a);
   const namespaces = before.namespaces.local.map(n => [n.class, n.id]).sort();
+  // Independent projection of the synthetic origin. No secret values are available.
+  const bindings = before.version.bindings.map(b => {
+    const row = [b.name, b.type];
+    if (b.type === "plain_text") row.push(digest(JSON.stringify(b.text)));
+    if (b.type === "durable_object_namespace") row.push(b.class_name, b.namespace_id);
+    return row;
+  }).sort();
+  const settingsSha256 = digest(JSON.stringify(["uc-origin-v2", bindings,
+    [["base_path", "/"], ["run_worker_first", false]], "2026-08-17", [], "v2", false, 2]));
   const scope = { ownerId, ledgerPath, operationId: id(2), decisionId: id(3), publisherLeaseId: id(4) };
   const decision = { ...scope, purpose: "uc-worker-private-inherited-module",
     repositoryId: "repo_a3c7aaa6-9fb9-4d06-ba79-29f3c4cf1767", account, worker: "mcp-v3-update-control",
@@ -101,10 +110,10 @@ export function reservation(fixture = workerSnapshot, now = Date.parse("2026-12-
     workflowId: run.workflowId, runId: run.id, attempt: 1, sourceSha: build.sha, ciRunId,
     bundleRunId: artifact.runId, artifactId: artifact.id, archiveSha256: artifact.archiveSha256,
     moduleSha256: newCode, cssSha256: css, configSha256: config, bodySha256: body, deploy: false,
-    inventorySha256: digest(JSON.stringify(inventory)), namespaceSha256: digest(JSON.stringify(namespaces)),
+    inventorySha256: digest(JSON.stringify(inventory)), namespaceSha256: digest(JSON.stringify(namespaces)), settingsSha256,
     providerManifest: "unknown", aliasInventory: "unknown" };
   const decisionSha256 = digest(JSON.stringify(decision));
-  const binding = { kind: "uc-worker-inherited-review-v1", decisionId: scope.decisionId, ownerId, decisionSha256 };
+  const binding = { kind: "uc-worker-inherited-review-v2", decisionId: scope.decisionId, ownerId, decisionSha256 };
   const createdAt = new Date(now - 20).toISOString();
   const receipt = { runId: decision.operationId, sourceCommitSha: decision.sourceSha,
     blueprintId: "uc-worker-reservation", blueprintVersion: 1,
@@ -123,9 +132,53 @@ export function inheritanceTests(fixture) {
     assert.deepEqual(t, copy);
     t.before.inventory.versions.reverse();
     t.before.namespaces.local.reverse();
+    t.before.version.bindings.reverse();
+    t.before.version.assets.config = { run_worker_first: false, base_path: "/" };
     assert.deepEqual(assessInheritedReservation(t), report);
   });
+  for (const field of ["ownerId", "decisionId", "operationId", "publisherLeaseId"]) {
+    for (const source of ["deployment", "active", "older"]) {
+      test("inherited reservation isolates " + field + " from " + source, () => {
+        const t = reservation(fixture);
+        const id = source === "deployment" ? t.before.deployment.id :
+          t.before.inventory.versions[source === "active" ? 0 : 17].id;
+        const value = field === "ownerId" ? "usr_" + id : id;
+        t.decision[field] = t.scope[field] = value;
+        if (field in t.binding) t.binding[field] = value;
+        if (field === "operationId") t.receipt.runId = id;
+        t.binding.decisionSha256 = digest(JSON.stringify(t.decision));
+        t.receipt.targetRelease = "uc-" + t.binding.decisionSha256;
+        assert.deepEqual(assessInheritedReservation(t), { ...report, reservation: "blocked" });
+      });
+    }
+  }
+  const alterBindings = change => t => {
+    change(t.before.version.bindings);
+    mirror(t.before.version);
+  };
   for (const [reason, edit] of Object.entries({
+    "older review without settings": t => {
+      t.binding.kind = "uc-worker-inherited-review-v1";
+      delete t.decision.settingsSha256;
+    },
+    "unsupported review revision": t => t.binding.kind = "uc-worker-inherited-review-v1",
+    "missing settings": t => delete t.decision.settingsSha256,
+    "changed settings digest": t => t.decision.settingsSha256 = digest("different"),
+    "other optional pair": alterBindings(b => b.splice(-2, 2, ...["TOKEN", "HMAC_KEY"].map(k =>
+      ({ name: "UPDATE_CONTROL_ORACLE_CONTROL_" + k, type: "secret_text" })))),
+    "flags instead of optional pair": alterBindings(b => b.splice(-2, 2, ...["PLAN", "WORKFLOW_DISPATCH"].map(k =>
+      ({ name: "UPDATE_CONTROL_ORACLE_" + k + "_ENABLED", type: "plain_text", text: "0" })))),
+    "other plain text": alterBindings(b => b[1].text = "another@example.test"),
+    "other public URL spelling": alterBindings(b => b[0].text += "/"),
+    "implicit base path": t => delete t.before.version.assets.config.base_path,
+    "explicit asset fallback": t => t.before.version.assets.config.not_found_handling = "none",
+    "absent compatibility flags": t => delete t.before.version.compatibility_flags,
+    "changed namespace total": t => t.before.namespaces.total++,
+    "inventory uses decision slot": t => {
+      t.before.inventory.versions[10].id = "68a4c956-49c6-42f7-97e2-3cdfa40956ed";
+      t.decision.inventorySha256 = digest(JSON.stringify(t.before.inventory.versions
+        .map(v => [v.number, v.id]).sort(([a], [b]) => b - a)));
+    },
     "legacy purpose": t => t.decision.purpose = "uc-worker-private-module-assets",
     "substituted manifest": t => t.decision.manifestSha256 = css,
     "invented alias inventory": t => t.decision.aliasInventory = [],
