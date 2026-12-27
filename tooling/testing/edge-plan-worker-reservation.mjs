@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {fileURLToPath,pathToFileURL} from "node:url";
 import test from "node:test";
+import {assessInheritedHistory} from "./edge-plan-inherited-history.mjs";
 import {reservation} from "./edge-plan-inheritance.mjs";
 import {assessInheritedReservation} from "../update-control-code-only.mjs";
 
@@ -101,13 +102,13 @@ test("the inherited review schema is absent from workflows and the installed res
   paths.push(path.join(orchestratorDist,"worker-reservation.js"),serverEntry);
   for(const file of paths){
     assert.doesNotMatch(await readFile(file,"utf8"),
-      /uc-worker-inherited-review|uc-worker-private-inherited-module|stage-inherited-module|UC_TEST_INHERIT|matchesInheritedDecision/);
+      /uc-worker-inherited-review|uc-worker-private-inherited-module|stage-inherited-module|UC_TEST_INHERIT|matchesInheritedDecision|assessInheritedHistory|worker\.inherited_/);
   }
 });
 
 test("OFF inherited module uses the existing v5 fence and a distinct non-executable receipt",
   {skip:process.platform!=="linux"},async t=>{
-  const {decision,files,stop,launch,count,db,file,hash,slot,ownerId,randomUUID,once}=await laboratory(t);
+  const {common,decision,files,stop,launch,count,db,file,hash,slot,ownerId,randomUUID,once}=await laboratory(t);
   function prepare(runId=60000000003){
     const trial=reservation(undefined,Date.now());
     trial.run.id=trial.decision.runId=runId;
@@ -182,7 +183,133 @@ test("OFF inherited module uses the existing v5 fence and a distinct non-executa
   assert.equal(db.prepare("SELECT status FROM release_runs").get().status,"planned");
   assert.equal(count(),1);
   assert.equal(db.prepare("SELECT max(version) v FROM schema_migrations").get().v,5);
+  await checkInheritedHistory({db,file,trial:winner.trial,launch,stop,randomUUID,common,files,decision,hash});
 });
+
+// Only this throwaway child-process database. All possible provider observations are synthetic.
+async function checkInheritedHistory({db, file, trial, launch, stop, randomUUID, common, files, decision, hash}) {
+  assert.equal(path.basename(file), "v5.sqlite");
+  assert.ok(path.basename(path.dirname(file)).startsWith("uc-reserve-"));
+  assert.equal(db.location(), file);
+  const {decision:d, binding, before, build, change} = trial;
+  const id = d.operationId, at = trial.now;
+  const report = (history) => ({
+    mode: "offline", history, authorizes: false, mayRetry: false, mayRelease: false,
+    providerManifest: "unknown", aliasInventory: "unknown", exclusivePublisher: "unverified",
+  });
+  const capture = () => {
+    db.exec("BEGIN");
+    try {
+      const rows = query => db.prepare(query).all().map(row => ({...row}));
+      return {
+        runs: rows("SELECT * FROM release_runs"),
+        scopes: rows("SELECT * FROM release_run_scopes"),
+        blueprints: rows("SELECT * FROM workflow_blueprints WHERE blueprint_id='uc-worker-reservation'"),
+        events: rows("SELECT * FROM run_events ORDER BY seq"),
+        audit: rows("SELECT * FROM audit_log ORDER BY event_seq"),
+        steps: rows("SELECT step_id FROM run_steps"),
+        attempts: rows("SELECT attempt_id FROM step_attempts"),
+        gates: rows("SELECT gate_id FROM run_health_gates"),
+      };
+    } finally { db.exec("ROLLBACK"); }
+  };
+  const snapshot = () => ({trial, history:capture(), observedAt:at+100});
+  const assertState = (data, expected) => {
+    const prior = structuredClone(data);
+    assert.deepEqual(assessInheritedHistory(data), report(expected));
+    assert.deepEqual(data, prior);
+  };
+  const digest = binding.decisionSha256;
+  const insert = (seq, type, details) => {
+    const encoded = JSON.stringify(Object.fromEntries(Object.entries(details).sort(([a],[b])=>a.localeCompare(b))));
+    const when = new Date(at+seq).toISOString();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const ok = db.prepare("UPDATE release_runs SET status='paused_outcome_unknown',updated_at=?,last_seq=? " +
+        "WHERE run_id=? AND last_seq=? AND status=? AND create_request_sha256=?")
+        .run(when,seq,id,seq-1,seq===2?"planned":"paused_outcome_unknown",digest);
+      if (ok.changes!==1) { db.exec("ROLLBACK"); return false; }
+      db.prepare("INSERT INTO run_events VALUES (?,?,?,?,?,?)").run(id,seq,randomUUID(),type,encoded,when);
+      db.prepare("INSERT INTO audit_log VALUES (?,?,?,?,?,?,?)").run(randomUUID(),id,seq,d.ownerId,type,encoded,when);
+      db.exec("COMMIT");
+      return true;
+    } catch (e) { db.exec("ROLLBACK"); throw e; }
+  };
+
+  // A real restart must not treat the new history as a legacy reservation,
+  // even with a separate, well-formed no-effect decision or a new operation.
+  async function stillHeld(expected) {
+    const close={...common,operationId:id,purpose:"uc-worker-confirm-no-effect",decisionId:randomUUID(),
+      expectedLastSeq:1,receiptSha256:digest,evidenceSha256:hash("cannot-disprove-an-attempt")};
+    for(const records of [[],files(close),files(decision(60000000009))]) {
+      const ordinary=await launch(records);
+      assert.equal((await ordinary.read(id)).status,503);
+      await stop(ordinary.child);
+      assert.deepEqual(capture(),expected);
+    }
+    assert.equal(db.prepare("SELECT count(*) n FROM release_runs WHERE status IN "+
+      "('planned','running','paused_outcome_unknown')").get().n,1);
+  }
+
+  assertState(snapshot(), "reserved");
+  const claim = {decisionSha256:digest, bodySha256:change.bodySha256, publisherLeaseId:d.publisherLeaseId, workflowRun:d.runId};
+  assert.equal(insert(2, "worker.inherited_attempt", claim), true);
+  assert.equal(insert(2, "worker.inherited_attempt", claim), false);
+  const unknown = snapshot();
+  assertState(unknown, "unknown");
+  for (const ms of [at-1, d.expiresAt]) {
+    const drift=structuredClone(unknown);
+    const {events,audit,runs}=drift.history;
+    drift.observedAt=d.expiresAt+1;
+    events[1].occurred_at=audit[1].occurred_at=runs[0].updated_at=new Date(ms).toISOString();
+    assertState(drift, "blocked");
+  }
+  assertState({...unknown, observedAt:d.expiresAt+1}, "unknown");
+  await stillHeld(unknown.history);
+  const after = structuredClone(before);
+  after.version.id = randomUUID();
+  after.version.number++;
+  after.version.modules[0].sha256 = build.jsSha256;
+  after.inventory.versions.unshift({id:after.version.id, number:after.version.number});
+  after.inventory.total++;
+  assertState({...unknown, after}, "blocked");
+  const observed = {decisionSha256:digest, candidateId:after.version.id,
+    activeVersionId:before.version.id, activeDeploymentId:before.deployment.id};
+  assert.equal(insert(3, "worker.inherited_observation", observed), true);
+  assert.equal(insert(3, "worker.inherited_observation", observed), false);
+  const projection = {...snapshot(), after};
+  assertState(projection, "candidate_observed");
+  assertState({...projection, observedAt:d.expiresAt+1}, "candidate_observed");
+  assertState(snapshot(), "blocked");
+  for (const change of [
+    h=>h.audit.pop(), h=>h.events.pop(), h=>h.events.push(h.events[2]), h=>h.audit.push(h.audit[2]),
+    h=>h.scopes.pop(), h=>h.scopes[0].scope_json="[]", h=>h.steps.push({}), h=>h.attempts.push({}), h=>h.gates.push({}),
+    h=>h.events[0].event_id=h.audit[2].audit_id, h=>h.audit[1].actor_id="other", h=>h.audit[1].event_seq=2.1,
+    h=>h.events[1].event_id="68a4c956-49c6-42f7-97e2-3cdfa40956ed",
+    h=>h.events[1].payload_json=h.audit[1].details_json=h.events[1].payload_json.replace(digest,hash("substituted")),
+    h=>h.blueprints[0].registered_at=new Date(at+1).toISOString(), (h,x)=>x.observedAt=Number.MAX_SAFE_INTEGER,
+    h=>h.events[1].seq=4, h=>h.blueprints[0].definition_json+=" ", h=>h.runs[0].status="succeeded",
+    h=>h.runs[0].status="failed", h=>h.runs[0].last_seq=2, h=>h.runs[0].create_idempotency_key+="x",
+    h=>h.runs[0].updated_at=h.runs[0].created_at, h=>h.events[2].payload_json=h.audit[2].details_json="{}",
+    h=>h.events[1].occurred_at=h.audit[1].occurred_at=h.runs[0].created_at+"x",
+    h=>h.events[1].occurred_at=h.audit[1].occurred_at=new Date(d.expiresAt).toISOString(),
+    h=>h.events[1].event_type=h.audit[1].action="worker.confirmed_no_effect",
+    (h,x)=>x.trial.decision.operationId=randomUUID(), (h,x)=>x.trial.binding=null,
+    (h,x)=>x.trial.scope.publisherLeaseId=randomUUID(), (h,x)=>x.after.version.bindings.pop(),
+    (h,x)=>x.after.namespaces.local[0].sqlite=false, (h,x)=>x.after.deployment.versions[0].percentage=99,
+    (h,x)=>x.after.version.id=x.after.inventory.versions[0].id=randomUUID(), (h,x)=>x.observedAt=at,
+    (h,x)=>x.proof=true, h=>h.runs.push(h.runs[0]), h=>h.audit[2].action="worker.confirmed_no_effect",
+  ]) {
+    const input=structuredClone(projection);
+    change(input.history,input);
+    assertState(input, "blocked");
+  }
+  await stillHeld(projection.history);
+  // Neither observation nor expiry turns the database into a settled ledger.
+  assert.equal(db.prepare("SELECT status FROM release_runs").get().status,"paused_outcome_unknown");
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
+  assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check,"ok");
+}
 
 test(process.platform==="linux"
   ? "protected Worker reservation survives lost ACK and excludes concurrent writers on v5"
