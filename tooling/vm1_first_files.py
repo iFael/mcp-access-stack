@@ -38,6 +38,7 @@ def _subscribe(libc, fd, root):
 
 class _Reader:
     def __init__(self, fd, roots):
+        self.fd = fd
         self.roots = roots
         self.authority = None
         self.pid = os.getpid()
@@ -73,6 +74,12 @@ def watch_for(authority):
     require(type(reader) is _Reader and reader.authority is authority)
     reader.check()
     return reader.check
+
+
+def interruption_fd(authority):
+    """Borrow the live mutation witness without reading or rearming it."""
+    watch_for(authority)
+    return authority.read.fd
 
 
 @contextmanager

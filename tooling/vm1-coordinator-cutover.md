@@ -526,6 +526,49 @@ Linux checkout. The tests use disposable authorities and no network access.
 Registration, installation and use of a real authority require a separate
 decision and a qualified host implementation.
 
+#### Interruptible validation of the disposable tree
+
+The [Linux trial](vm1_first_stage.py) is import-only and excluded from
+every installation bundle. Neither the coordinator nor the installed
+stage calls it. It can qualify one data-only stage after the sealed
+slot has been cleaned, while the original maintenance claim is held.
+It cannot create or advance that claim, pause a reader, install a
+candidate or change a service. Never substitute a trial result for
+a grant. The live host still requires its original authority checks.
+
+The independent parent must retain the original host, coordinator,
+directory watches and owner stream. It must keep the read end of a
+dedicated anonymous pipe private. Only the independent lease holder
+can retain the write end. A byte, hangup or error ends the trial. The
+pipe can only withdraw. Silence cannot establish writer exclusion.
+The parent also watches the connector pidfd, the Unix stream and the
+existing approval and decision watches. It never consumes an inotify
+event or accepts an unsolicited owner message during the stage.
+
+The child receives only the ordinary verifier input on stdin after
+the stop sources are armed. The isolated launcher drops to the stage
+identity with no supplementary groups. It arms a kernel parent-death
+signal, checks the original parent and sets a one-shot alarm before
+executing the same pinned interpreter and program. This bounds the
+trial to a single fresh window, including time spent rechecking the
+claim. The earliest approval, exclusion or owner deadline wins.
+The parent never renews the deadline in flight. If a stop is readable
+when the process exits, discard its output. Reconfirm the claim and
+the original host guard around verification and cleanup.
+
+An interruption may leave scratch data. Preserve it for independent
+review. Never retry, remove a tree automatically or reuse an attempt.
+The signal protects this one process on parent death. It cannot fence
+another process, an accepted systemd job or a pending storage operation.
+A suspended parent cannot process a withdrawal until it runs. The
+independent alarm bounds the child but cannot prove instantaneous
+revocation or continuity across suspend or reboot.
+
+Run `python3 -I -B -S tooling/vm1_first_stage_test.py` as an ordinary
+Linux user in a disposable checkout. The tests use an isolated
+verifier and a separate fixture for the owner, policy and workflow.
+The fixture has no external connection or authority.
+
 #### Read-only evidence while the original lock is held
 
 In a disposable Linux guest, `vm1_first_state.locked_snapshot(host, attest)`

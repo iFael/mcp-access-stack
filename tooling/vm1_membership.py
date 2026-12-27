@@ -71,6 +71,7 @@ class Membership:
         self.row = document(self.raw)
         self.lease = None
         self.session_end = None
+        self.exclusion_until = None
         self.last = 0
 
     def _now(self):
@@ -115,6 +116,7 @@ class Membership:
         return end
 
     def observe(self, *, action, boot, roles, stage, binding):
+        self.exclusion_until = None
         self._scope(action, boot, roles, stage, binding)
         session_end = self._identity()
         challenge = secrets.token_hex(32)
@@ -138,4 +140,5 @@ class Membership:
                 and 0 <= time.monotonic_ns() - elapsed < (until - start) * 1_000_000)
         self.lease = held
         self.session_end = session_end
+        self.exclusion_until = until
         return controls
