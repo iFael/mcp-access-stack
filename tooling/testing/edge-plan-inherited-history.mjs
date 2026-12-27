@@ -35,6 +35,8 @@ function inspect(input) {
   }]));
   requireMatch(equal(scopes,[{run_id:id,scope_json:JSON.stringify([r.blueprintId,d.repositoryId])}]));
   const {registered_at,definition_json}=blueprints[0];
+  // The v5 transaction samples createdAt before registering a missing
+  // blueprint. Both must be present at the independent receipt readback.
   requireMatch(equal(blueprints,[{blueprint_id:r.blueprintId,version:r.blueprintVersion,
     sha256:r.blueprintSha256,registered_at,definition_json}]) && stamp(registered_at)<=trial.now &&
     typeof definition_json==="string" && digest(definition_json)===r.blueprintSha256);

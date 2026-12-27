@@ -958,16 +958,35 @@ const REVIEW_SLOT = "68a4c956-49c6-42f7-97e2-3cdfa40956ed";
 const REVIEW_BLUEPRINT = "2fd71dba7e071269375e59a88d8015c8009ab9a9bf60431d352354b201e97872";
 const positiveId = n => Number.isSafeInteger(n) && n > 0;
 
+// Only after inheritedInput has validated the descriptors, mirror and routing.
+// A secret contributes its label and type only. Neither raw descriptors nor
+// individual variable hashes leave this comparison.
+function inheritedSettings({ version: v, namespaces }) {
+  const byName = ([a], [b]) => a < b ? -1 : a > b ? 1 : 0;
+  const bindings = v.bindings.map(b => {
+    if (b.type === "secret_text") return [b.name, b.type];
+    if (b.type === "plain_text") return [b.name, b.type, hash(JSON.stringify(b.text))];
+    check(b.type === "durable_object_namespace", "TRIAL_DESCRIPTOR");
+    return [b.name, b.type, b.class_name, b.namespace_id];
+  }).sort(byName);
+  const routing = Object.entries(v.assets.config).sort(byName);
+  return hash(JSON.stringify(["uc-origin-v2", bindings, routing, v.compatibility_date,
+    v.compatibility_flags ?? null, v.migration_tag, Object.hasOwn(v, "migrations"), namespaces.total]));
+}
+
+const reviewIds = d => [d.decisionId, d.operationId, d.publisherLeaseId, d.ownerId.slice(4), REVIEW_SLOT];
+
 export function matchesInheritedDecision(binding, decision, ledgerPath, now) {
   return verifies(() => {
     const { ownerId, decisionId, operationId, publisherLeaseId, account, workerId, sourceSha,
       issuedAt, expiresAt, ciRunId, runId, bundleRunId, artifactId, archiveSha256,
-      inventorySha256, namespaceSha256 } = decision;
+      inventorySha256, namespaceSha256, settingsSha256 } = decision;
     const ids = [decisionId, operationId, publisherLeaseId];
     const jobs = [ciRunId, bundleRunId, runId];
     const bytes = JSON.stringify(decision);
     return typeof ownerId === "string" && ownerId.startsWith("usr_") && matches(ownerId.slice(4), PLAN_ID)
-      && ids.every(id => matches(id, PLAN_ID)) && new Set([...ids, REVIEW_SLOT, ownerId.slice(4)]).size === 5
+      && ids.every(id => matches(id, PLAN_ID))
+      && new Set([...reviewIds(decision), ORIGIN_WINDOW.rollback, ORIGIN_WINDOW.deployment]).size === 7
       && matches(account, ID) && hash(account) === APPROVAL.accountHash
       && inheritedWorker(account, workerId) && inheritedSource(sourceSha)
       && typeof ledgerPath === "string" && posix.isAbsolute(ledgerPath) && !ledgerPath.includes("\0")
@@ -977,34 +996,38 @@ export function matchesInheritedDecision(binding, decision, ledgerPath, now) {
       // #414 and all earlier runs are ineligible. Freshness is not authentication.
       && jobs.every(n => positiveId(n) && n > 52045214185) && new Set(jobs).size === 3
       && positiveId(artifactId)
-      && [archiveSha256, inventorySha256, namespaceSha256].every(h => matches(h, HASH) && h !== "0".repeat(64))
+      && [archiveSha256, inventorySha256, namespaceSha256, settingsSha256]
+        .every(h => matches(h, HASH) && h !== "0".repeat(64))
       && Buffer.byteLength(bytes) <= 4096
-      && equal(binding, { kind: "uc-worker-inherited-review-v1", decisionId, ownerId, decisionSha256: hash(bytes) })
+      && equal(binding, { kind: "uc-worker-inherited-review-v2", decisionId, ownerId, decisionSha256: hash(bytes) })
       && equal(decision, { ownerId, decisionId, operationId, publisherLeaseId, ledgerPath,
         purpose: "uc-worker-private-inherited-module", repositoryId: "repo_a3c7aaa6-9fb9-4d06-ba79-29f3c4cf1767",
         account, worker: WORKER, workerId, baseVersionId: ORIGIN_WINDOW.rollback,
         deploymentId: ORIGIN_WINDOW.deployment, issuedAt, expiresAt, workflowId: 374299629, runId, attempt: 1,
         sourceSha, ciRunId, bundleRunId, artifactId, archiveSha256, moduleSha256: ORIGIN_WINDOW.js,
         cssSha256: ORIGIN_WINDOW.css, configSha256: CONFIG_SHA, bodySha256: INHERITED_BODY, deploy: false,
-        inventorySha256, namespaceSha256, providerManifest: "unknown", aliasInventory: "unknown" });
+        inventorySha256, namespaceSha256, settingsSha256, providerManifest: "unknown", aliasInventory: "unknown" });
   });
 }
 
 // Compare independent laboratory projections before any hypothetical write.
 // Never accept a comparison, receipt digest or GitHub run as a grant.
-export function assessInheritedReservation(input) {
-  const matching = verifies(() => {
-    const { before, change, build, scope, run, artifact, binding, decision: d, receipt, now } = input;
-    check(equal(input, { before, change, build, scope, run, artifact, binding, decision: d, receipt, now })
+export function matchesInheritedReview(input) {
+  return verifies(() => {
+    const { before, change, build, scope, run, artifact, binding, decision: d, now } = input;
+    check(equal(input, { before, change, build, scope, run, artifact, binding, decision: d, now })
       && matchesInheritedDecision(binding, d, scope.ledgerPath, now)
       && equal(scope, { ownerId: d.ownerId, ledgerPath: d.ledgerPath, operationId: d.operationId,
         decisionId: d.decisionId, publisherLeaseId: d.publisherLeaseId }), "TRIAL_SCOPE");
     const { sorted } = inheritedInput(before, build, change);
     const inventory = sorted.map(v => [v.number, v.id]);
     const namespaces = before.namespaces.local.map(n => [n.class, n.id]).sort();
+    const privateIds = new Set(reviewIds(d));
     check(before.accountId === d.account && before.worker.id === d.workerId
+      && sorted.every(v => !privateIds.has(v.id))
       && d.inventorySha256 === hash(JSON.stringify(inventory))
       && d.namespaceSha256 === hash(JSON.stringify(namespaces))
+      && d.settingsSha256 === inheritedSettings(before)
       && build.sha === d.sourceSha && build.ciRunId === d.ciRunId, "TRIAL_ORIGIN");
     // GitHub resolves these times to seconds. Two events in one second
     // cannot prove that a package or dispatch preceded the next decision.
@@ -1019,6 +1042,15 @@ export function assessInheritedReservation(input) {
         status: "completed", conclusion: "success", name: "update-control-code-" + d.sourceSha + "-" + d.bundleRunId,
         sha: d.sourceSha, archiveSha256: d.archiveSha256, workflow: "update-control-edge-planning.yml" }),
       "TRIAL_PROVENANCE");
+    return true;
+  });
+}
+
+export function assessInheritedReservation(input) {
+  const matching = verifies(() => {
+    const { receipt, ...review } = input;
+    const { binding, decision: d, now } = review;
+    check(matchesInheritedReview(review) && equal(input, { ...review, receipt }), "TRIAL_REVIEW");
     const { createdAt } = receipt;
     const stamp = Date.parse(createdAt);
     return new Date(stamp).toISOString() === createdAt && d.issuedAt <= stamp && stamp <= now
