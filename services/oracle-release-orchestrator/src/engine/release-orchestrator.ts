@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isPlanId, isPlanUser } from "@mcp-access-stack/update-control-contract";
 import { fail } from "../errors.js";
 import {approvalPins, decisionDigest, edgeScope, edgePlan, checkedDecision, ownerScope, type EdgePlanHost, type Plan} from "../edge-plan.js";
 import {readWorkerDecision, workerReservation, workerScope} from "../worker-reservation.js";
@@ -280,7 +281,7 @@ export class ReleaseOrchestrator {
       };
       assertCurrent();
       if(previous) {
-        const proof=this.workerOrigin(previous);
+        const proof=this.workerOrigin(id);
         if(proof.actor_id!==ownerId)fail("INVALID_ARGUMENT","Different reservation owner.");
         if(decision.action==="reserve") {
           if(previous.create_request_sha256!==digest || previous.status!=="planned" ||
@@ -291,7 +292,8 @@ export class ReleaseOrchestrator {
         }
         if(previous.create_request_sha256!==decision.receipt || proof.decisionId===decisionId)
           fail("INVALID_ARGUMENT","Different worker receipt.");
-        if(previous.status==="failed" && proof.closingDigest===digest){assertCurrent();return;}
+        if(previous.status==="failed" && proof.closingDigest===digest &&
+           proof.closingId===decisionId && proof.evidence===decision.evidence){assertCurrent();return;}
         if(previous.status!=="planned")fail("INVALID_TRANSITION","Worker reservation closed.");
       } else if(decision.action==="close")fail("RUN_NOT_FOUND","Worker reservation missing.");
 
@@ -321,55 +323,85 @@ export class ReleaseOrchestrator {
         this.ledger.run("INSERT INTO release_run_scopes(run_id,scope_json) VALUES(?,?)",[id,workerScope]);
         this.appendEvent(id,"worker.reserved",{decisionId,digest,workflowRun,sourceSha:decision.sourceSha},ownerId,now);
       }
-      this.workerOrigin(this.requireRun(id));
+      this.workerOrigin(id);
       assertCurrent();
     });
   }
 
-  private workerOrigin(row:RunRow) {
-    const history=this.ledger.all<{seq:number;actor_id:string;event_type:string;payload_json:string}>(
-      "SELECT e.seq,a.actor_id,e.event_type,e.payload_json FROM run_events e JOIN audit_log a "+
+  private workerOrigin(runId:string) {
+    // Count both complete streams in the same SQLite snapshot. Matching
+    // pairs alone can hide an extra event or a mismatched audit entry.
+    const history=this.ledger.all<RunRow & {seq:number;actor_id:string;event_type:string;payload_json:string;occurred_at:string}>(
+      "SELECT r.*,e.seq,a.actor_id,e.event_type,e.payload_json,e.occurred_at FROM run_events e JOIN audit_log a "+
       "ON e.run_id=a.run_id AND e.seq=a.event_seq AND a.details_json=e.payload_json AND a.action=e.event_type "+
-      "JOIN release_run_scopes s ON s.run_id=e.run_id WHERE e.run_id=? AND s.scope_json=? ORDER BY e.seq",
-      [row.run_id,workerScope]);
+      "AND a.occurred_at=e.occurred_at JOIN release_run_scopes s ON s.run_id=e.run_id "+
+      "JOIN release_runs r ON r.run_id=e.run_id WHERE r.run_id=? AND s.scope_json=? "+
+      "AND r.last_seq IN (1,2) "+
+      "AND (SELECT count(*) FROM run_events WHERE run_id=r.run_id)=r.last_seq "+
+      "AND (SELECT count(*) FROM audit_log WHERE run_id=r.run_id)=r.last_seq "+
+      "AND NOT EXISTS(SELECT 1 FROM run_steps WHERE run_id=r.run_id) "+
+      "AND NOT EXISTS(SELECT 1 FROM run_health_gates WHERE run_id=r.run_id) ORDER BY e.seq LIMIT 2",
+      [runId,workerScope]);
     const first=history[0], last=history[1];
-    const start=JSON.parse(first?.payload_json??"null");
-    const end=JSON.parse(last?.payload_json??"null");
+    if(!first)fail("RECONCILIATION_REQUIRED","Unverifiable Worker reservation.");
+    const row:RunRow=first;
+    function payload(raw:string|undefined):Record<string,unknown>{
+      if(raw && raw.length<=1024){
+        try{
+          const data:unknown=JSON.parse(raw);
+          if(data && typeof data==="object" && !Array.isArray(data))return data as Record<string,unknown>;
+        }catch{ /* Reject below without disclosing event data. */ }
+      }
+      return {};
+    }
+    const start=payload(first?.payload_json), end=payload(last?.payload_json);
     if(row.blueprint_id!==workerReservation.id || row.blueprint_version!==1 ||
        row.blueprint_sha256!==sha256(canonicalJson(workerReservation)) ||
        row.create_idempotency_key!=="uc-worker/"+row.run_id ||
        row.target_release!=="uc-"+row.create_request_sha256 || row.last_seq!==history.length ||
-       !first || first.seq!==1 || first.event_type!=="worker.reserved" ||
-       start?.digest!==row.create_request_sha256 || start.sourceSha!==row.source_commit_sha ||
-       typeof start.decisionId!=="string" || !Number.isSafeInteger(start.workflowRun) ||
-       this.ledger.get("SELECT 1 FROM run_steps WHERE run_id=? LIMIT 1",[row.run_id]) ||
+       first.seq!==1 || first.event_type!=="worker.reserved" || !isPlanUser(first.actor_id) ||
+       first.occurred_at!==row.created_at || history.at(-1)?.occurred_at!==row.updated_at ||
+       !isPlanId(row.run_id) || !isPlanId(start.decisionId) || start.decisionId===row.run_id ||
+       start.digest!==row.create_request_sha256 || !/^[0-9a-f]{64}$/u.test(row.create_request_sha256) ||
+       start.sourceSha!==row.source_commit_sha || !/^[0-9a-f]{40}$/u.test(row.source_commit_sha) ||
+       typeof start.workflowRun!=="number" || !Number.isSafeInteger(start.workflowRun) || start.workflowRun<=0 ||
+       first.payload_json!==canonicalJson({decisionId:start.decisionId,digest:start.digest,
+         workflowRun:start.workflowRun,sourceSha:start.sourceSha}) ||
        !(row.status==="planned" && row.last_seq===1 ||
          row.status==="failed" && row.last_seq===2 && last?.seq===2 && last.actor_id===first.actor_id &&
-         last.event_type==="worker.confirmed_no_effect" && end?.receipt===start.digest &&
-         end.decisionId!==start.decisionId && typeof end.decisionId==="string" && /^[0-9a-f]{64}$/u.test(end.digest) &&
-         /^[0-9a-f]{64}$/u.test(end.evidence)))
+         last.event_type==="worker.confirmed_no_effect" && end.receipt===start.digest &&
+         end.decisionId!==start.decisionId && end.decisionId!==row.run_id && isPlanId(end.decisionId) &&
+         typeof end.digest==="string" && /^[0-9a-f]{64}$/u.test(end.digest) &&
+         typeof end.evidence==="string" && /^[0-9a-f]{64}$/u.test(end.evidence) &&
+         last.payload_json===canonicalJson({decisionId:end.decisionId,digest:end.digest,
+           receipt:end.receipt,evidence:end.evidence})))
       fail("RECONCILIATION_REQUIRED","Unverifiable Worker reservation.");
-    return {actor_id:first.actor_id,decisionId:start.decisionId,workflowRun:start.workflowRun,closingDigest:end?.digest};
+    return {row,actor_id:first.actor_id,decisionId:start.decisionId,workflowRun:start.workflowRun,
+      closingDigest:end.digest,closingId:end.decisionId,evidence:end.evidence};
   }
 
   // Only an exact authenticated get_run can recover the digest. Listing and
   // generic scoped run access never disclose this private namespace.
   public readRunReceipt(runId:string):ReleaseRunSnapshot {
-    const row=this.requireRun(runId);
-    if(row.blueprint_id!==workerReservation.id)return this.getRunForScope(runId);
-    const proof=this.workerOrigin(row);
+    if(this.requireRun(runId).blueprint_id!==workerReservation.id)return this.getRunForScope(runId);
+    const proof=this.workerOrigin(runId),row=proof.row;
     const d=this.ledger.isPinnedV5 && !this.edgeHost ? readWorkerDecision(this.ledger.databasePath) : undefined;
     if(!d || d.operationId!==runId || d.ownerId!==proof.actor_id ||
        (d.action==="reserve" ? row.status!=="planned" || d.digest!==row.create_request_sha256 ||
          d.sourceSha!==row.source_commit_sha || d.decisionId!==proof.decisionId || d.runId!==proof.workflowRun :
-         row.status!=="failed" || d.digest!==proof.closingDigest))
+         row.status!=="failed" || d.digest!==proof.closingDigest || d.receipt!==row.create_request_sha256 ||
+         d.decisionId!==proof.closingId || d.evidence!==proof.evidence))
       fail("RUN_NOT_FOUND","Reservation unavailable.");
-    return this.getRun(runId);
+    // Return only the projection verified above. Never refetch a different
+    // snapshot, or copy private event/audit fields to the client.
+    return this.snapshot(row,[],[]);
   }
 
   private assertNoPrivateReservation():void {
-    for(const row of this.ledger.all<RunRow>("SELECT * FROM release_runs WHERE blueprint_id=?",[workerReservation.id])){
-      if(!this.workerOrigin(row).closingDigest)fail("RECONCILIATION_REQUIRED","Worker reservation held.");
+    for(const row of this.ledger.all<{run_id:string}>(
+      "SELECT r.run_id FROM release_runs r LEFT JOIN release_run_scopes s USING(run_id) "+
+      "WHERE r.blueprint_id=? OR s.scope_json=?",[workerReservation.id,workerScope])){
+      if(!this.workerOrigin(row.run_id).closingDigest)fail("RECONCILIATION_REQUIRED","Worker reservation held.");
     }
     for(const {run_id} of this.ledger.all<{run_id:string}>(
       "SELECT run_id FROM release_runs WHERE blueprint_id=?",[edgePlan.id])){
@@ -1198,6 +1230,10 @@ export class ReleaseOrchestrator {
       "SELECT * FROM run_health_gates WHERE run_id = ? ORDER BY gate_id",
       [runId],
     );
+    return this.snapshot(run, steps, gates);
+  }
+
+  private snapshot(run: RunRow, steps: readonly StepRow[], gates: readonly GateRow[]): ReleaseRunSnapshot {
     return {
       runId: run.run_id,
       blueprintId: run.blueprint_id,
