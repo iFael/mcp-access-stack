@@ -198,12 +198,12 @@ changes to VM2 or reconciliation after a reboot.
    these facts. Any gap ends the window. During preparation both sealed
    history and consumption must be empty. Handover requires the exact
    prepared record and every preceding marker, with no other operation.
-5. `qualify` returns a pre-claim report with `authorizes=False` or fails.
-   A laboratory parent can instead retain the single window returned by
-   `open_phase`. Neither function writes, claims or issues commands.
-   The parent must maintain the same lock, consume the identifiers with
-   `Coordinator.consume` or `Handover.reserve` before the first effect and
-   preserve all markers after archival. A partial claim requires review.
+5. `qualify` returns a historical report with `authorizes=False` or
+   fails. Only `open_attempt` starts an observation before the dispatch.
+   It runs no command and has no writer. The parent retains the same
+   lock, consumes the identifiers with `Coordinator.consume` or
+   `Handover.reserve` before the first effect and preserves all markers
+   after archival. A partial claim requires review.
 6. After consumption, `check_claimed` compares the parent's exact expected
    receipt with the protected state, verifies every marker and repeats
    the live checks. Check immediately after all claims and at each write.
@@ -218,22 +218,42 @@ changes to VM2 or reconciliation after a reboot.
    on the first error or terminal receipt. A new process cannot open the
    same window over existing markers.
 
-In the Linux laboratory, after the administrator has countersigned and
-before any qualification read, enter `vm1_first_files.watch_decisions`
-with the protected authority. Give its returned authority to `open_phase`
-or `qualify`. Keep that context open through the last check. It observes
-both already protected directories for this phase only. A change, transient
-removal, write-enabled close, lost watch, queue overflow or inability to
-watch ends the window even if the old bytes are restored. All direct entries
-must remain quiet. Keep mutable receipts and consumption markers separate.
-Check context exit, including when the final read passed. Never reopen a
-watch to recover an interrupted window.
+#### One attempt in the Linux laboratory
 
-This local check supplements independent revocation. It cannot recover
-events before setup, close races between a check and an effect or remember
-an earlier process's decisions. The host still has to fence effects,
-retain revocations across processes and maintain the writer lease without
-interruption. The Linux observer is outside the administrator bundles.
+The parent first protects the plan, decision and membership. The independent
+administrator reserves a fresh approval UUID. Retain earlier decisions and
+proofs. Retire a prior active approval separately after reconciling its
+outcome. Any existing `active.json` or proof with the new ID blocks entry.
+
+Enter `vm1_first_update.open_attempt` **before** asking for either approval.
+It starts both directory watches, checks the owner and generates a fresh
+challenge internally. Only its digest goes to the independent witness. The
+digest of the entire intent binds that challenge. A new process cannot
+reuse an earlier dispatch even if every file is restored. The parent must
+also retain durable revocations and all consumed IDs across processes.
+
+The laboratory witness receives the phase, SHA, intent digest and challenge
+digest. Only the first three are workflow inputs. After the protected
+dispatch completes, the independent administrator verifies the exact
+decision and prepares both protected files on the same filesystem, outside
+the watched roots. Close and sync them before publishing. Atomically move
+`first-<approvalId>.json` into the administration directory first and
+`active.json` second, both without replacement. Sync the directories before
+returning the run ID. No other writes are permitted. The same watches remain
+armed across publication. A different order, extra event, lost watch or
+queue overflow ends this attempt. Normal reads remain possible.
+
+Under the original maintenance lock, call the function yielded by
+`open_attempt` exactly once with the trusted `snapshot` capability. The
+dispatch must be newer than both the decision and the challenge. Keep the
+context open through the last `check_claimed` and check context exit. A
+thread change, process change, failed check or interruption ends the window.
+Do not reopen it or reuse its dispatch. `watch_decisions` over pre-existing
+files is only suitable for a report.
+
+Local observation cannot fence a host effect or attest continuous exclusion.
+An independent host must enforce those properties through every action and
+the prepared wait, including during a lost connection or process exit.
 
 The live coordinator has no binding to this code. Any future integration
 must independently qualify its sources and timing, preserve the existing

@@ -3,15 +3,17 @@
 The independent parent would have to supply every live source under the
 original maintenance lock. None of this module is in the supervisor bundle.
 """
+from contextlib import contextmanager, ExitStack
 import secrets
+import threading
 
 from maintenance_with_sealed_slot import (
-    PRIVATE_LEDGER, PURPOSE, RECOVERY_CLAIMS, REPOSITORY, before_handover, pointer_intent,
+    PRIVATE_LEDGER, PURPOSE, RECOVERY_CLAIMS, REPOSITORY, UUID, before_handover, matches, pointer_intent,
     receipt_bytes, validate_checkpoint,
 )
 from sealed_slot import validate_slot_record
 from vm1_authority import Authority, compact, digest, document, require
-from vm1_first_files import watch_for
+from vm1_first_files import watch_for, watch_publication
 from vm1_handover import approve_scope, resolve
 from vm1_membership import BINDING, Membership, PROJECT, continuity, exact
 from vm1_owner_intent import (
@@ -109,6 +111,13 @@ def _roles(roles):
             and len(set(uids)) == len(uids) and len(set(groups)) == len(groups) and LEGACY_GROUP not in groups)
 
 
+def _owner(s, owner):
+    require(s.get_current_user()["id"] == owner)
+    repo = s.get_repository(repositoryId=REPOSITORY)
+    require(repo["id"] == REPOSITORY and repo["role"] == "owner" and repo["name"] == PROJECT
+            and s.get_current_user()["id"] == owner)
+
+
 class _Window(Membership):
     """Reuse the normal membership scope and fresh exclusion challenges.
 
@@ -148,11 +157,7 @@ class _Window(Membership):
         return raw
 
     def _identity(self):
-        s, owner = self.sources, self.authority.owner
-        require(s.get_current_user()["id"] == owner)
-        repo = s.get_repository(repositoryId=REPOSITORY)
-        require(repo["id"] == REPOSITORY and repo["role"] == "owner" and repo["name"] == PROJECT
-                and s.get_current_user()["id"] == owner)
+        _owner(self.sources, self.authority.owner)
         for path in self.pins:
             self._pin(path)
         require(self._now() < self.until)
@@ -356,7 +361,7 @@ class _Window(Membership):
 
 def _provider(window, read, checks):
     return _dispatch(read, checks, window.head, window.action, window.value, window.rid,
-                     document(window.decision)["issuedAt"], window.approved, window._now())
+                     window.issued, window.approved, window._now())
 
 
 UNAVAILABLE = "First VM1 decision unavailable or inconsistent"
@@ -396,13 +401,14 @@ class _Phase:
                     authorizes=False)
 
 
-def open_phase(*, intent, run_id, workflow, authority, sources, roles, boot, stage, supervisor,
-               snapshot, github_read, github_get_commit_checks):
+def _inspect(*, intent, run_id, workflow, authority, sources, roles, boot, stage, supervisor,
+             snapshot, github_read, github_get_commit_checks, started=0):
     """Require fresh independent evidence before any claim. Never reserve or act."""
     try:
         require(positive(run_id) and run_id != OBSERVATION and type(workflow) is bytes
                 and digest(workflow) == TEMPLATE_SHA256)
         window = _Window(authority, sources, intent, run_id, supervisor)
+        window.issued = max(started, document(window.decision)["issuedAt"])
         host = snapshot, boot, roles, stage
         provider = github_read, github_get_commit_checks
         window.check(*host)
@@ -419,4 +425,66 @@ def open_phase(*, intent, run_id, workflow, authority, sources, roles, boot, sta
 
 
 def qualify(**kwargs):
-    return open_phase(**kwargs).report()
+    """Report on an observation only. It may predate this process."""
+    return _inspect(**kwargs).report()
+
+
+@contextmanager
+def open_attempt(*, approval_id, decision_id, lease_id, supervisor, handover, authority, witness,
+                 workflow, sources, roles, boot, stage, github_read, github_get_commit_checks):
+    """One disabled laboratory attempt, beginning before either approval.
+
+    Only the trusted parent can supply these arguments. The private challenge
+    is generated here, never loaded from disk, the operator or an old report.
+    The independent administrator supplies the witness. The parent calls the
+    returned function exactly once under the existing maintenance lock.
+    """
+    def request(observed):
+        member = Membership(observed, sources)
+        action = member.row["action"]
+        member._scope(action, boot, roles, stage, None)
+        operation = member.row["operationId"]
+        require(matches(UUID, operation) and len({operation, decision_id, lease_id, approval_id}) == 4)
+        plan = observed.read(observed.decisions / (operation + ".json")) if action == "prepare" else None
+        decision = observed.read(observed.decisions / (decision_id + ".json"))
+        intent = Intent(plan, member.raw, decision_id, lease_id, supervisor, secrets.token_hex(32), handover)
+        value = commitment(intent, decision, member._now())
+        review = dict(action=action, mainSha=member.row["sourceCommitSha"], intentSha256=value,
+                      challengeSha256=digest(intent.challenge.encode("ascii")))
+        _owner(sources, observed.owner)
+        started = member._now()
+        require(started < member.row["expiresAt"])
+        watch_for(observed)()
+        run_id = witness(review)
+        return intent, started, run_id
+
+    with ExitStack() as stack:
+        try:
+            require(type(workflow) is bytes and digest(workflow) == TEMPLATE_SHA256
+                    and all(matches(UUID, name) for name in (approval_id, decision_id, lease_id)))
+            _roles(roles)
+            proof = "first-" + approval_id + ".json"
+            observed, result = stack.enter_context(watch_publication(authority, proof, request))
+            intent, started, run_id = result
+            require(document(observed.read(authority.administration / "active.json"))["approvalId"] == approval_id)
+        except Exception:
+            raise ValueError(UNAVAILABLE) from None
+
+        # Preparation resolves the authority before acquiring the original
+        # maintenance lock. Verify the snapshot only after the parent has it.
+        available = True
+        thread = threading.current_thread()
+
+        def observe(*, snapshot):
+            nonlocal available
+            require(available and threading.current_thread() is thread)
+            available = False
+            return _inspect(intent=intent, started=started, run_id=run_id, workflow=workflow,
+                            authority=observed, sources=sources, roles=roles, boot=boot, stage=stage,
+                            supervisor=supervisor, snapshot=snapshot, github_read=github_read,
+                            github_get_commit_checks=github_get_commit_checks)
+
+        try:
+            yield observe
+        finally:
+            available = False

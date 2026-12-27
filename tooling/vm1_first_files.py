@@ -9,8 +9,10 @@ import ctypes
 from dataclasses import replace
 import os
 import select
+import struct
+import threading
 
-from sealed_slot import fingerprint
+from sealed_slot import fingerprint, identity
 from vm1_authority import Authority, protected_bytes, protected_directory, require
 
 
@@ -39,6 +41,7 @@ class _Reader:
         self.roots = roots
         self.authority = None
         self.pid = os.getpid()
+        self.thread = threading.current_thread()
         self.pending = select.poll()
         self.pending.register(fd, select.POLLIN)
         self.live = True
@@ -46,7 +49,7 @@ class _Reader:
     def check(self):
         require(self.live)
         self.live = False
-        require(os.getpid() == self.pid)
+        require(os.getpid() == self.pid and threading.current_thread() is self.thread)
         for path, stamp in self.roots.items():
             protected_directory(path)
             require(fingerprint(path.lstat()) == stamp)
@@ -73,8 +76,7 @@ def watch_for(authority):
 
 
 @contextmanager
-def watch_decisions(authority):
-    """Observe already provisioned protected files for one parent and one phase."""
+def _watch(authority):
     require(type(authority) is Authority and authority.read is protected_bytes)
     authority.check_context()
     roots = {}
@@ -89,13 +91,71 @@ def watch_decisions(authority):
     require(fd >= 0)
     reader = None
     try:
-        require(len({_subscribe(libc, fd, root) for root in roots}) == 2)
+        watches = {root: _subscribe(libc, fd, root) for root in roots}
+        require(len(set(watches.values())) == 2)
         reader = _Reader(fd, roots)
         reader.authority = replace(authority, read=reader)
         reader.check()
-        yield reader.authority
+        yield reader, fd, watches[authority.administration]
         reader.check()
     finally:
         if reader is not None:
             reader.live = False
         os.close(fd)
+
+
+@contextmanager
+def watch_decisions(authority):
+    """Observe already provisioned protected files for a report only."""
+    with _watch(authority) as (reader, _, _):
+        yield reader.authority
+
+
+_EVENT = struct.Struct("=iIII")
+
+
+def _published(data, watch, names):
+    """Only the two expected atomic moves, in order, from outside both roots."""
+    offset = 0
+    cookies = set()
+    for name in names:
+        require(offset + _EVENT.size <= len(data))
+        wd, mask, cookie, size = _EVENT.unpack_from(data, offset)
+        offset += _EVENT.size
+        require(wd == watch and mask == MOVED_TO and cookie > 0 and cookie not in cookies
+                and len(name) < size <= 256 and offset + size <= len(data)
+                and data[offset:offset+size] == os.fsencode(name).ljust(size, b"\0"))
+        cookies.add(cookie)
+        offset += size
+    require(offset == len(data))
+
+
+@contextmanager
+def watch_publication(authority, proof, request):
+    """Keep the same watches across preparation, confirmation and consumption.
+
+    A prior approval must already be retired. Accept only the independently
+    staged proof and then active.json, without reopening an observation gap.
+    """
+    with _watch(authority) as (reader, fd, admin_watch):
+        root = authority.administration
+        before = identity(root.lstat())
+        names = (proof, "active.json")
+        for name in names:
+            require(isinstance(name, str) and name not in ("", ".", "..") and "/" not in name)
+            try:
+                (root / name).lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError("previous decision present")
+        reader.check()
+        result = request(reader.authority)
+        require(os.getpid() == reader.pid and reader.pending.poll(0) == [(fd, select.POLLIN)])
+        _published(os.read(fd, 4096), admin_watch, names)
+        after = root.lstat()
+        require(identity(after) == before)
+        reader.roots[root] = fingerprint(after)
+        reader.check()
+        for name in names:
+            reader(root / name)
+        yield reader.authority, result
