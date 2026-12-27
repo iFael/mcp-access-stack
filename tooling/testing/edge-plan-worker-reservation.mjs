@@ -91,7 +91,19 @@ test(process.platform==="linux"
   }
   const count=()=>db.prepare("SELECT count(*) n FROM run_events").get().n;
   const a=decision(456),b=decision(457);
-  for(const records of [files({...a,worker:"other"}),files({...a,runId:51835815448}),files({...a,workflowId:9}),files({...a,purpose:"deploy"}),
+  // Completed deployments, qualifications, unsuccessful and skipped reads
+  // cannot be repurposed under a freshly bound decision, even as the CI ID.
+  for(const runId of [47439311710,51835815448,52037028664,52040300637,52045214185]){
+    for(const input of [decision(runId),{...decision(456),ciRunId:runId}]){
+      const denied=await launch(files(input));
+      assert.equal(count(),0);
+      assert.equal((await denied.read(input.operationId)).status,404);
+      await stop(denied.child);
+    }
+  }
+  assert.equal(db.prepare("SELECT count(*) n FROM release_runs").get().n,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM audit_log").get().n,0);
+  for(const records of [files({...a,worker:"other"}),files({...a,workflowId:9}),files({...a,purpose:"deploy"}),
     files({...a,attempt:2}),files({...a,expiresAt:Date.now()-1}),files({...a,ownerId:"usr_"+randomUUID()}),
     files({...a,ledgerPath:file+".other"}),files(a,{uid:1000}),files(a,{symlink:true}),files(a,{revokeAt:3})]){
     const denied=await launch(records);
