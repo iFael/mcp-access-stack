@@ -14,6 +14,7 @@ from maintenance_with_sealed_slot import (
 from sealed_slot import validate_slot_record
 from vm1_authority import Authority, compact, digest, document, require
 from vm1_first_files import watch_for, watch_publication
+from vm1_first_session import OwnerSession
 from vm1_handover import approve_scope, resolve
 from vm1_membership import BINDING, Membership, PROJECT, continuity, exact
 from vm1_owner_intent import (
@@ -142,6 +143,7 @@ class _Window(Membership):
         self.until = document(self.grant)["expiresAt"]
         require(positive(self.approved) and positive(self.until)
                 and self.approved <= self._now() < self.until <= self.row["expiresAt"])
+        self.session = None  # Historical qualification has no live channel.
         self.initial = None
         self.last_receipt = 0
         self.reserved = None
@@ -351,11 +353,16 @@ class _Window(Membership):
 
     def check(self, snapshot, boot, roles, stage, expected_receipt=None):
         self.check_files()
+        if self.session is not None:
+            self.session.check()
         _roles(roles)
         binding = self._binding(snapshot, boot, stage, expected_receipt)
         self.observe(action=self.action, boot=boot, roles=roles, stage=stage, binding=binding)
         require(self.lease == self.intent.lease_id)
         exact(self._binding(snapshot, boot, stage, expected_receipt), binding)
+        if self.session is not None:
+            self.session.check()
+            require(self._now() < self.until)
         self.check_files()
 
 
@@ -393,6 +400,8 @@ class _Phase:
             self._closed = window.terminal
         except Exception:
             # Never resume this window, even if a removed file reappears.
+            if self._window.session is not None:
+                self._window.session.invalidate()
             raise ValueError(UNAVAILABLE) from None
 
     def report(self):
@@ -402,12 +411,13 @@ class _Phase:
 
 
 def _inspect(*, intent, run_id, workflow, authority, sources, roles, boot, stage, supervisor,
-             snapshot, github_read, github_get_commit_checks, started=0):
+             snapshot, github_read, github_get_commit_checks, started=0, session=None):
     """Require fresh independent evidence before any claim. Never reserve or act."""
     try:
         require(positive(run_id) and run_id != OBSERVATION and type(workflow) is bytes
                 and digest(workflow) == TEMPLATE_SHA256)
         window = _Window(authority, sources, intent, run_id, supervisor)
+        window.session = session
         window.issued = max(started, document(window.decision)["issuedAt"])
         host = snapshot, boot, roles, stage
         provider = github_read, github_get_commit_checks
@@ -430,7 +440,7 @@ def qualify(**kwargs):
 
 
 @contextmanager
-def open_attempt(*, approval_id, decision_id, lease_id, supervisor, handover, authority, witness,
+def open_attempt(*, approval_id, decision_id, lease_id, supervisor, handover, authority, witness, owner_session,
                  workflow, sources, roles, boot, stage, github_read, github_get_commit_checks):
     """One disabled laboratory attempt, beginning before either approval.
 
@@ -455,8 +465,12 @@ def open_attempt(*, approval_id, decision_id, lease_id, supervisor, handover, au
         started = member._now()
         require(started < member.row["expiresAt"])
         watch_for(observed)()
+        session = OwnerSession(owner_session, member, review)
+        stack.callback(session.close)
+        session.check()
         run_id = witness(review)
-        return intent, started, run_id
+        session.check()
+        return intent, started, run_id, session
 
     with ExitStack() as stack:
         try:
@@ -465,26 +479,36 @@ def open_attempt(*, approval_id, decision_id, lease_id, supervisor, handover, au
             _roles(roles)
             proof = "first-" + approval_id + ".json"
             observed, result = stack.enter_context(watch_publication(authority, proof, request))
-            intent, started, run_id = result
-            require(document(observed.read(authority.administration / "active.json"))["approvalId"] == approval_id)
+            intent, started, run_id, session = result
+            grant = document(observed.read(authority.administration / "active.json"))
+            require(grant["approvalId"] == approval_id)
         except Exception:
             raise ValueError(UNAVAILABLE) from None
 
         # Preparation resolves the authority before acquiring the original
         # maintenance lock. Verify the snapshot only after the parent has it.
-        available = True
+        available, verified = True, False
         thread = threading.current_thread()
 
         def observe(*, snapshot):
-            nonlocal available
+            nonlocal available, verified
             require(available and threading.current_thread() is thread)
             available = False
-            return _inspect(intent=intent, started=started, run_id=run_id, workflow=workflow,
-                            authority=observed, sources=sources, roles=roles, boot=boot, stage=stage,
-                            supervisor=supervisor, snapshot=snapshot, github_read=github_read,
-                            github_get_commit_checks=github_get_commit_checks)
+            phase = _inspect(intent=intent, started=started, session=session, run_id=run_id, workflow=workflow,
+                             authority=observed, sources=sources, roles=roles, boot=boot, stage=stage,
+                             supervisor=supervisor, snapshot=snapshot, github_read=github_read,
+                             github_get_commit_checks=github_get_commit_checks)
+            verified = True
+            return phase
 
         try:
             yield observe
+            try:
+                require(verified and threading.current_thread() is thread)
+                watch_for(observed)()
+                session.check()
+                require(session.now() < grant["expiresAt"])
+            except Exception:
+                raise ValueError(UNAVAILABLE) from None
         finally:
             available = False

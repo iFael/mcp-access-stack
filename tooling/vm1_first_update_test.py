@@ -52,6 +52,7 @@ class Inactive(unittest.TestCase):
         self.assertFalse((ROOT / first.PATH).exists())
         self.assertNotIn("vm1_first_update", SUPERVISOR)
         self.assertNotIn("vm1_first_files", SUPERVISOR)
+        self.assertNotIn("vm1_first_session", SUPERVISOR)
         self.assertNotIn("vm1_owner_intent", SUPERVISOR)
         self.assertEqual(digest(TEMPLATE.read_bytes()), first.TEMPLATE_SHA256)
         text = TEMPLATE.read_text()
@@ -888,6 +889,32 @@ class FileRevocation(unittest.TestCase):
                 self.assertEqual(set(os.listdir("/proc/self/fd")), before)
 
 
+class TestSession:
+    """Issuer stand-in. Capture what crossed the boundary and only answer fresh challenges."""
+    def __init__(self, c, scope):
+        self.c, self.scope = c, scope
+        self.identifier = uid()
+        self.probes = []
+        self.rewrite = lambda reply: reply
+        self.closed = False
+
+    def check(self, *, challenge, sequence):
+        assert not self.closed and len(challenge) == 64 and challenge not in self.probes
+        self.probes.append(challenge)
+        assert sequence == len(self.probes)
+        fields = ("kind", "repositoryId", "ownerId", "operationId", "action", "originSha", "mainSha",
+                  "intentSha256", "challengeSha256", "issuedAt", "expiresAt")
+        assert self.scope.keys() == set(fields)
+        pin = digest(compact([self.scope[key] for key in fields]))
+        return self.rewrite(dict(kind="vm1-first-session-check-v1", observationId=self.identifier,
+                                 scopeSha256=pin, challenge=challenge, sequence=sequence,
+                                 issuedAt=self.c.w.now, sessionExpiresAt=self.scope["expiresAt"],
+                                 active=True, authorizes=False))
+
+    def close(self):
+        self.closed = True
+
+
 class FirstAttempt(unittest.TestCase):
     @contextmanager
     def ready(self, action="prepare"):
@@ -945,15 +972,20 @@ class FirstAttempt(unittest.TestCase):
         return c.rid
 
     @contextmanager
-    def begin(self, c, sign=None, **kwargs):
+    def begin(self, c, sign=None, *, defer=False, **kwargs):
+        def start(scope):
+            c.session = TestSession(c, scope)
+            return c.session
+
         args = dict(approval_id=c.approval, decision_id=c.intent.decision_id, lease_id=c.intent.lease_id,
+                    owner_session=start,
                     supervisor=c.intent.supervisor_sha256, handover=c.intent.handover, authority=c.auth,
                     witness=sign or (lambda review: self.publish(c, review)), workflow=TEMPLATE.read_bytes(),
                     sources=c.w.sources, roles=c.w.roles, boot=c.w.boot, stage=c.w.stage,
                     github_read=c.github, github_get_commit_checks=c.obs.check)
         with first.open_attempt(**dict(args, **kwargs)) as observe:
             c.observe = observe
-            yield observe(snapshot=c.snapshot)
+            yield observe if defer else observe(snapshot=c.snapshot)
 
     def test_single_attempt_from_before_dispatch_to_claim_for_each_phase(self):
         for action in ("prepare", "activate", "revert"):
@@ -967,6 +999,123 @@ class FirstAttempt(unittest.TestCase):
                     phase.check_claimed(record)
                 with self.assertRaises(ValueError):
                     phase.check_claimed(record)
+
+    def test_owner_session_bound_before_signing_and_terminated_at_exit(self):
+        for action in ("prepare", "activate", "revert"):
+            with self.subTest(action=action), self.ready(action) as c:
+                def sign(review):
+                    self.assertTrue(c.session.probes)
+                    self.assertEqual(c.session.scope, dict(
+                        kind="vm1-first-session-v1", repositoryId=c.w.repo["id"], ownerId=c.w.owner,
+                        operationId=c.op, action=action, originSha=LEGACY_RELEASE[0],
+                        issuedAt=c.w.record["issuedAt"], expiresAt=c.w.record["expiresAt"], **{
+                            k: review[k] for k in ("mainSha", "intentSha256", "challengeSha256")}))
+                    return self.publish(c, review)
+
+                with self.begin(c, sign) as phase:
+                    self.assertFalse(c.session.closed)
+                    self.assertGreater(len(c.session.probes), 2)
+                    self.assertFalse(phase.report()["authorizes"])
+                self.assertTrue(c.session.closed)
+
+    def test_lost_confirmation_stops_before_dispatch_or_after_signing(self):
+        with self.ready() as c:
+            with self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c, owner_session=None):
+                self.fail("no owner session")
+            self.assertFalse(c.requests)
+        for action in ("prepare", "activate", "revert"):
+            with self.subTest(action=action), self.ready(action) as c:
+                def sign(review):
+                    c.session.rewrite = lambda reply: dict(reply, active=False)
+                    return self.publish(c, review)
+                with self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c, sign):
+                    self.fail("revoked")
+                self.assertTrue(c.session.closed)
+                self.assertFalse(c.events)
+
+    def test_session_revocation_during_checks_is_terminal(self):
+        for action in ("prepare", "activate", "revert"):
+            with self.subTest(action=action), self.ready(action) as c:
+                def disturb(kind):
+                    c.session.rewrite = lambda _: (_ for _ in ()).throw(RuntimeError("private"))
+                c.on_read = disturb
+                with self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c):
+                    self.fail("interrupted")
+                self.assertTrue(c.session.closed)
+
+    def test_a_caught_snapshot_failure_still_prevents_a_clean_exit(self):
+        with self.ready() as c:
+            with self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c, defer=True) as observe:
+                with self.assertRaisesRegex(ValueError, first.UNAVAILABLE):
+                    observe(snapshot=lambda **kw: dict(c.snapshot(**kw), uninterrupted=False))
+            self.assertTrue(c.session.closed)
+
+    def test_declines_if_confirmation_is_lost_before_exit(self):
+        for action in ("prepare", "activate", "revert"):
+            with self.subTest(action=action), self.ready(action) as c:
+                with self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c) as phase:
+                    self.assertFalse(phase.report()["authorizes"])
+                    c.session.rewrite = lambda reply: dict(reply, active=False)
+                self.assertTrue(c.session.closed)
+
+    def test_no_more_probes_when_expired_or_interrupted(self):
+        for reason in ("late", "clock", "expiry", "nested", "unavailable"):
+            with self.subTest(reason=reason), self.ready() as c, self.assertRaisesRegex(ValueError, first.UNAVAILABLE):
+                with self.begin(c) as phase:
+                    session = phase._window.session
+                    before = len(c.session.probes)
+
+                    def disturb(reply):
+                        if reason == "late":
+                            c.w.now += 10_000
+                        if reason == "clock":
+                            c.w.now -= 1
+                        if reason == "unavailable":
+                            raise RuntimeError("private")
+                        if reason == "nested":
+                            with self.assertRaises(ValueError):
+                                session.check()
+                        return reply
+
+                    if reason == "expiry":
+                        c.w.now = c.w.record["expiresAt"]
+                    c.session.rewrite = disturb
+                    with self.assertRaises(ValueError):
+                        session.check()
+                    with self.assertRaises(ValueError):
+                        session.check()
+                    self.assertEqual(len(c.session.probes), before + int(reason != "expiry"))
+
+    def test_nested_claim_cannot_hide_a_session_loss(self):
+        with self.ready() as c, self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c) as phase:
+            with patch.object(c, "review", return_value=phase):
+                _, record = claim(c)
+
+            def nested(reply):
+                with self.assertRaises(ValueError):
+                    phase.check_claimed(record)
+                return reply
+
+            c.session.rewrite = nested
+            with self.assertRaisesRegex(ValueError, first.UNAVAILABLE):
+                phase.check_claimed(record)
+            c.session.rewrite = lambda reply: reply
+
+    def test_replay_wrong_session_or_expiry_cannot_resume_after_claim(self):
+        for action in ("prepare", "activate", "revert"):
+            for change in (dict(observationId=uid()), dict(sessionExpiresAt=1), dict(sequence=1),
+                           dict(challenge="a"*64), dict(active=1), dict(issuedAt=0), dict(authorizes=True),
+                           dict(scopeSha256="b"*64), dict(unknown=False), dict(active=False)):
+                with (self.subTest(action=action, field=list(change)), self.ready(action) as c,
+                      self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c) as phase):
+                    with patch.object(c, "review", return_value=phase):
+                        _, record = claim(c)
+                    c.session.rewrite = lambda reply: dict(reply, **change)
+                    with self.assertRaisesRegex(ValueError, first.UNAVAILABLE):
+                        phase.check_claimed(record)
+                    c.session.rewrite = lambda reply: reply
+                    with self.assertRaisesRegex(ValueError, first.UNAVAILABLE):
+                        phase.check_claimed(record)
 
     def test_restored_grant_cannot_enter_another_attempt_before_claim(self):
         for action in ("prepare", "activate", "revert"):
