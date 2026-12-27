@@ -857,13 +857,18 @@ function releaseChecks(state, flags, reference) {
 // Offline comparison of projected metadata only. No provider, callback, clock,
 // operation or receipt. SHA fields are measurements in a laboratory transcript.
 // None is a substitute for independent collection inside an exclusive window.
+// Apply the same minimum identity checks to observations and proposed
+// reservations. Equality between two placeholders is not evidence of continuity.
+const inheritedWorker = (account, id) => matches(id, ID) && id !== "0".repeat(32) && id !== account;
+const inheritedSource = sha => matches(sha, /^[a-f0-9]{40}$/) && sha !== "0".repeat(40);
+
 function inheritedSnapshot(state, build, previous) {
   const { worker, deployment, version: v, inventory, asset, subdomain, ci, routes, namespaces } = state;
   const { rollback, origin, previousJs, js, css, deployment: deploymentId } = ORIGIN_WINDOW;
   check(equal(state, { worker, deployment, version: v, inventory, asset, subdomain, ci, routes, namespaces,
     accountId: state.accountId, environment: "production", mainSha: build.sha })
     && matches(state.accountId, ID) && hash(state.accountId) === APPROVAL.accountHash
-    && matches(worker.id, ID) && ci.id === build.ciRunId, "TRIAL_TARGET");
+    && inheritedWorker(state.accountId, worker.id) && ci.id === build.ciRunId, "TRIAL_TARGET");
   checkMainCi(ci, build.sha);
   check(equal(deployment, { id: deploymentId, strategy: "percentage",
     versions: [{ version_id: rollback, percentage: 100 }] }), "TRIAL_ACTIVE");
@@ -888,7 +893,8 @@ function inheritedSnapshot(state, build, previous) {
     && equal(v.env, Object.fromEntries(v.bindings.map(({ name, ...b }) => [name, b]))), "TRIAL_ENV");
   const settings = legacySettings(v, namespaces);
   check(equal(namespaces, { total: namespaces.total, local: namespaces.local })
-    && settings.sqlite && settings.legacyMode && settings.reconciliation && settings.routingShape
+    && settings.sqlite && namespaces.local.every(n => n.id !== "0".repeat(32))
+    && settings.legacyMode && settings.reconciliation && settings.routingShape
     && !Object.hasOwn(v, "exports_reconciliation") && equal(settings.extra, ["usage_model"]), "TRIAL_SETTINGS");
 
   // Both origin observations counted 81 uploads. The transcript may only
@@ -896,14 +902,15 @@ function inheritedSnapshot(state, build, previous) {
   const rows = inventory.versions;
   check(Array.isArray(rows) && rows.length === (previous ? 82 : 81)
     && equal(inventory, { versions: rows, total: rows.length })
-    && rows.every(row => matches(row.id, UUID) && Number.isSafeInteger(row.number) && row.number > 0
+    && rows.every(row => matches(row.id, UUID) && row.id !== "00000000-0000-0000-0000-000000000000"
+      && row.id !== deploymentId && Number.isSafeInteger(row.number) && row.number > 0
       && Object.keys(row).every(k => ["id", "number", "annotations", "urls", "aliases"].includes(k))
       && noAliasConflict(row) && (row.urls === undefined || empty(row.urls)))
     && new Set(rows.map(r => r.id)).size === rows.length
     && new Set(rows.map(r => r.number)).size === rows.length, "TRIAL_INVENTORY");
   const sorted = [...rows].sort((a, b) => b.number - a.number);
   const { id, number, created_on, author_id, author_email, startup_time_ms, source, modules, ...stable } = v;
-  check(sorted[0].id === id && sorted[0].number === number && id !== deploymentId, "TRIAL_LATEST");
+  check(sorted[0].id === id && sorted[0].number === number, "TRIAL_LATEST");
   const fixed = { worker, deployment, subdomain, ci, namespaces, stable };
   if (!previous) {
     check(id === rollback, "TRIAL_ORIGIN");
@@ -917,7 +924,7 @@ function inheritedSnapshot(state, build, previous) {
 const INHERITED_BODY = "2568f996822ac134bc7565740b154ac87721cecbeefa79d137041fd6021c997f";
 
 function inheritedInput(before, build, change) {
-  check(matches(build.sha, /^[a-f0-9]{40}$/)
+  check(inheritedSource(build.sha)
     && Number.isSafeInteger(build.ciRunId) && build.ciRunId > 0
     && equal(build, { sha: build.sha, ciRunId: build.ciRunId, jsSha256: ORIGIN_WINDOW.js,
       cssSha256: ORIGIN_WINDOW.css, configSha256: CONFIG_SHA }), "TRIAL_BUILD");
@@ -961,9 +968,8 @@ export function matchesInheritedDecision(binding, decision, ledgerPath, now) {
     const bytes = JSON.stringify(decision);
     return typeof ownerId === "string" && ownerId.startsWith("usr_") && matches(ownerId.slice(4), PLAN_ID)
       && ids.every(id => matches(id, PLAN_ID)) && new Set([...ids, REVIEW_SLOT, ownerId.slice(4)]).size === 5
-      && matches(account, ID) && hash(account) === APPROVAL.accountHash && account !== workerId
-      && matches(workerId, ID) && workerId !== "0".repeat(32)
-      && matches(sourceSha, /^[a-f0-9]{40}$/) && sourceSha !== "0".repeat(40)
+      && matches(account, ID) && hash(account) === APPROVAL.accountHash
+      && inheritedWorker(account, workerId) && inheritedSource(sourceSha)
       && typeof ledgerPath === "string" && posix.isAbsolute(ledgerPath) && !ledgerPath.includes("\0")
       && !ledgerPath.endsWith("/") && posix.normalize(ledgerPath) === ledgerPath
       && positiveId(issuedAt) && positiveId(expiresAt) && positiveId(now)
