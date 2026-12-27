@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 import os
 import stat
 import subprocess
@@ -188,7 +189,7 @@ class Case:
                     sources=self.w.sources, roles=self.w.roles, boot=self.w.boot, stage=self.w.stage,
                     supervisor=self.intent.supervisor_sha256, snapshot=self.snapshot,
                     github_read=self.github, github_get_commit_checks=self.obs.check)
-        verify = first.open_phase if keep else first.qualify
+        verify = first._inspect if keep else first.qualify
         if self.auth.read == self.read:
             # Pure state-machine tests use the existing in-memory authority.
             with patch.object(first, "watch_for", return_value=lambda: None):
@@ -885,6 +886,234 @@ class FileRevocation(unittest.TestCase):
                 with self.assertRaises(OSError), files.watch_decisions(c.auth):
                     self.fail("missing observer")
                 self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
+
+class FirstAttempt(unittest.TestCase):
+    @contextmanager
+    def ready(self, action="prepare"):
+        with FileRevocation().files(action) as c:
+            c.approved_at = c.w.now
+            c.w.now -= 70_000
+            admin = c.auth.administration
+            c.targets = (admin / c.side.name, admin / c.active.name)
+            for path in c.targets:
+                path.unlink()
+            c.requests = []
+            yield c
+
+    @staticmethod
+    def install_once(dest, payload):
+        # An anonymous inode has no previous link. Close the only writable
+        # handle before the linkat that makes its complete contents visible.
+        with os.fdopen(os.open(dest.parent.parent, os.O_TMPFILE | os.O_RDWR, 0o600), "wb") as stage:
+            stage.write(payload)
+            stage.flush()
+            os.fsync(stage.fileno())
+            read_fd = os.open(f"/proc/self/fd/{stage.fileno()}", os.O_RDONLY)
+        with os.fdopen(read_fd, "rb") as source:
+            assert os.fstat(source.fileno()).st_nlink == 0
+            directory = os.open(dest.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.link(f"/proc/self/fd/{read_fd}", dest.name, dst_dir_fd=directory, follow_symlinks=True)
+                assert os.fstat(source.fileno()).st_nlink == 1
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
+    def publish(self, c, review, *, stale=False, order=(0, 1), rename=False):
+        self.assertEqual(set(review), {"action", "mainSha", "intentSha256", "challengeSha256"})
+        self.assertEqual((review["action"], review["mainSha"]), (c.action, HEAD))
+        self.assertNotEqual(review["intentSha256"], c.value)
+        c.requests.append(review)
+        c.w.now = c.approved_at
+        if not stale:
+            value = review["intentSha256"]
+            label = first.marker(c.rid, c.action, HEAD, value)
+            c.run["name"] = f"VM1 first {c.action} {value}"
+            c.jobs[-1]["name"] = label
+            c.proof.update(intentSha256=value, challengeSha256=review["challengeSha256"], marker=label)
+        payload = (compact(c.proof), c.files[c.active])
+        for index in order:
+            dest = c.targets[index]
+            if rename:
+                stage = dest.parent.parent / "stage"
+                stage.write_bytes(payload[index])
+                stage.chmod(0o600)
+                stage.rename(dest)
+            else:
+                self.install_once(dest, payload[index])
+        return c.rid
+
+    @contextmanager
+    def begin(self, c, sign=None, **kwargs):
+        args = dict(approval_id=c.approval, decision_id=c.intent.decision_id, lease_id=c.intent.lease_id,
+                    supervisor=c.intent.supervisor_sha256, handover=c.intent.handover, authority=c.auth,
+                    witness=sign or (lambda review: self.publish(c, review)), workflow=TEMPLATE.read_bytes(),
+                    sources=c.w.sources, roles=c.w.roles, boot=c.w.boot, stage=c.w.stage,
+                    github_read=c.github, github_get_commit_checks=c.obs.check)
+        with first.open_attempt(**dict(args, **kwargs)) as observe:
+            c.observe = observe
+            yield observe(snapshot=c.snapshot)
+
+    def test_single_attempt_from_before_dispatch_to_claim_for_each_phase(self):
+        for action in ("prepare", "activate", "revert"):
+            with self.subTest(action=action), self.ready(action) as c:
+                with self.begin(c) as phase:
+                    self.assertFalse(phase.report()["authorizes"])
+                    self.assertEqual(phase.report()["intentSha256"], c.requests[0]["intentSha256"])
+                    self.assertEqual(len(c.requests), 1)
+                    with patch.object(c, "review", return_value=phase):
+                        _, record = claim(c)
+                    phase.check_claimed(record)
+                with self.assertRaises(ValueError):
+                    phase.check_claimed(record)
+
+    def test_restored_grant_cannot_enter_another_attempt_before_claim(self):
+        for action in ("prepare", "activate", "revert"):
+            with self.subTest(action=action), self.ready(action) as c:
+                with self.assertRaises(ValueError), self.begin(c):
+                    active = c.targets[1]
+                    active.rename(active.with_suffix(".retired")).rename(active)
+                # The old bytes are all present, but a new watcher must not accept them.
+                with self.assertRaises(ValueError), self.begin(c):
+                    self.fail("previous grant admitted")
+                self.assertEqual(len(c.requests), 1)
+                for path in c.targets:
+                    path.unlink()
+                # Even a complete replay of an atomic publication has the wrong challenge.
+                c.w.now -= 70_000
+                with self.assertRaises(ValueError), self.begin(c, lambda r: self.publish(c, r, stale=True)):
+                    self.fail("replayed approvals admitted")
+                self.assertEqual(len(c.requests), 2)
+                for key in ("challengeSha256", "intentSha256"):
+                    self.assertNotEqual(c.requests[0][key], c.requests[1][key])
+
+    def test_refuse_interrupted_or_out_of_order_deposit(self):
+        for order in ((), (0,), (1,), (1, 0), (0, 0, 1), (0, 1, 1), (0, 1, 0)):
+            with self.subTest(order=order), self.ready() as c, self.assertRaises(ValueError):
+                with self.begin(c, lambda r: self.publish(c, r, order=order)):
+                    self.fail("unexpected publication")
+
+    def test_moves_are_not_evidence_of_single_publication(self):
+        # Some kernels coalesce consecutive MOVED_TO events for the same
+        # target, even with distinct move cookies. Reject even one move.
+        for order in ((0, 1), (0, 0, 1), (0, 1, 1)):
+            with self.subTest(order=order), self.ready() as c, self.assertRaises(ValueError):
+                with self.begin(c, lambda r: self.publish(c, r, order=order, rename=True)):
+                    self.fail("replaceable deposit admitted")
+
+    def test_publication_cannot_replace_an_existing_name(self):
+        with self.ready() as c:
+            dest = c.targets[0]
+            self.install_once(dest, b"initial")
+            with self.assertRaises(FileExistsError):
+                self.install_once(dest, b"second")
+            self.assertEqual((dest.read_bytes(), dest.stat().st_nlink), (b"initial", 1))
+
+    def test_removing_then_recreating_the_same_name_invalidates_the_grant(self):
+        for index in (0, 1):
+            with self.subTest(index=index), self.ready() as c, self.assertRaises(ValueError):
+                def sign(review):
+                    rid = self.publish(c, review)
+                    path = c.targets[index]
+                    payload = path.read_bytes()
+                    path.unlink()
+                    self.install_once(path, payload)
+                    return rid
+                with self.begin(c, sign):
+                    self.fail("restored grant admitted")
+
+    def test_no_blind_interval_at_administrator_confirmation(self):
+        for mutation in ("plan", "membership", "approval", "counterproof", "extra", "authority"):
+            with self.subTest(mutation=mutation), self.ready() as c, self.assertRaises(ValueError):
+                def sign(review):
+                    rid = self.publish(c, review)
+                    path = dict(plan=c.auth.decisions / (c.op + ".json"), membership=c.auth.administration / "membership.json",
+                                approval=c.targets[1], counterproof=c.targets[0], extra=c.auth.administration / "other",
+                                authority=c.auth.administration)[mutation]
+                    if mutation == "extra":
+                        path.touch()
+                        path.unlink()
+                    else:
+                        path.rename(path.with_suffix(".moved")).rename(path)
+                    return rid
+                with self.begin(c, sign):
+                    self.fail("revoked before verification")
+
+    def test_check_after_lock_is_single_use_even_on_failure(self):
+        for bad in (False, True):
+            with self.subTest(bad=bad), self.ready() as c:
+                if bad:
+                    replace_snapshot = c.snapshot
+                    c.snapshot = lambda **kw: dict(replace_snapshot(**kw), locked=False)
+                    with self.assertRaises(ValueError), self.begin(c):
+                        self.fail("unlocked snapshot admitted")
+                    c.snapshot = replace_snapshot
+                else:
+                    with self.begin(c):
+                        with self.assertRaises(ValueError):
+                            c.observe(snapshot=c.snapshot)
+                with self.assertRaises(ValueError):
+                    c.observe(snapshot=c.snapshot)
+
+    def test_observation_cannot_move_to_another_thread(self):
+        with self.assertRaises(ValueError), self.ready() as c, self.begin(c) as phase, ThreadPoolExecutor(max_workers=1) as pool:
+            def attempt():
+                return phase._window.check_files()
+            with self.assertRaises(ValueError):
+                pool.submit(attempt).result()
+            with self.assertRaises(ValueError):
+                phase._window.check_files()
+
+    def test_no_dispatch_after_owner_change(self):
+        with self.ready() as c:
+            c.w.repo["role"] = "viewer"
+            with self.assertRaises(ValueError), self.begin(c):
+                self.fail("owner changed")
+            self.assertFalse(c.requests)
+
+    def test_run_must_be_newer_than_the_attempt(self):
+        with self.ready() as c:
+            c.w.now = c.approved_at - 59_000
+            with self.assertRaises(ValueError), self.begin(c):
+                self.fail("accepted action before challenge")
+            self.assertEqual(len(c.requests), 1)
+
+    def test_no_dispatch_if_membership_expires_during_owner_check(self):
+        with self.ready() as c:
+            c.w.update = lambda event: setattr(c.w, "now", c.w.record["expiresAt"]) if event == "repository" else None
+            with self.assertRaises(ValueError), self.begin(c):
+                self.fail("expired dispatch")
+            self.assertFalse(c.requests)
+
+    def test_invalid_publication_events(self):
+        head = files._EVENT
+        names = ("proof", "active.json")
+
+        def event(name, *, watch=10, mask=files.CREATE, cookie=0):
+            return head.pack(watch, mask, cookie, 16) + name.encode().ljust(16, b"\0")
+
+        proof, active = event("proof"), event("active.json")
+        files._published(proof + active, 10, names)
+        for earlier in (proof[:-1], proof + proof, proof[:6], event("proof", mask=files.MOVED_TO, cookie=7),
+                        event("proof", cookie=8), event("proof", watch=11),
+                        event("proof", mask=files.MOVED_TO), head.pack(-1, 0x4000, 0, 0)):
+            with self.assertRaises(ValueError):
+                files._published(earlier + active, 10, names)
+        with self.assertRaises(ValueError):
+            files._published(proof + active + b"x", 10, names)
+
+    def test_no_dispatch_on_invalid_inputs_and_no_authority_in_an_observation(self):
+        for field, wrong in (("approval_id", "../other"), ("decision_id", "../other"), ("workflow", b"changed"),
+                             ("lease_id", ""), ("supervisor", "0"*64), ("boot", "f"*32)):
+            with self.subTest(field=field), self.ready() as c:
+                with self.assertRaises(ValueError), self.begin(c, **{field:wrong}):
+                    self.fail("bad input")
+                self.assertFalse(c.requests)
+        with self.ready() as c:
+            with self.assertRaisesRegex(ValueError, first.UNAVAILABLE):
+                with self.begin(c, lambda _: (_ for _ in ()).throw(RuntimeError("private"))):
+                    self.fail("interrupted signoff")
 
 
 if __name__ == "__main__":
