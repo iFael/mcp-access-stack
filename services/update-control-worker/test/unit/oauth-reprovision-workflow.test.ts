@@ -89,9 +89,10 @@ describe("Update Control operational workflows", () => {
     });
     const serialized = JSON.stringify(deploy);
     expect(definition.on.workflow_dispatch.inputs.operation).toMatchObject({
-      default: "deploy",
+      default: "no-action",
       type: "choice",
-      options: ["deploy", "oracle-workflow-read-enrollment", "stage-code-only-once", "qualify-module-assets"],
+      options: ["no-action", "inspect-worker-origin", "deploy", "oracle-workflow-read-enrollment",
+        "stage-code-only-once", "qualify-module-assets"],
     });
     expect(deploy.if).toContain("inputs.operation == 'deploy'");
     expect(serialized).not.toMatch(/confirm_deploy|DEPLOY_UPDATE_CONTROL/u);
@@ -148,10 +149,41 @@ describe("Update Control operational workflows", () => {
     expect(job.steps[3].env.UC_ARCHIVE_DIGEST).toBe("${{ needs.bootstrap-build.outputs.artifact_digest }}");
     expect(job.steps[0].with["persist-credentials"]).toBe(false);
     expect(job.steps[3].env.MCP_UPDATE_CONTROL_PUBLIC_URL).toBe("${{ vars.MCP_UPDATE_CONTROL_PUBLIC_URL }}");
-    expect(job.steps[3].run).toBe("node tooling/update-control-code-only.mjs --qualify-release");
+    expect(job.steps[3].run).toBe("node tooling/update-control-code-only.mjs ${{ inputs.operation == 'inspect-worker-origin' && '--inspect-origin' || '--qualify-release' }}");
     expect(JSON.stringify(job.steps.slice(0, 3))).not.toContain("secrets.");
     expect(JSON.stringify(job).match(/secrets\.\w+/gu)).toEqual(["secrets.UPDATE_CONTROL_CF_API_TOKEN"]);
     expect(JSON.stringify(job)).not.toMatch(/wrangler|npm ci|--bootstrap|--pack|--deploy/u);
+  });
+
+  it("leaves the default inert and routes the origin inspection only to a pinned build and a GET-only reader", () => {
+    const { jobs, on } = workflow("../../../../.github/workflows/update-control-deploy.yml");
+    expect(Object.keys(on).sort()).toEqual(["pull_request", "workflow_dispatch"]);
+    expect(jobs.validate.if).toBe("${{ github.event_name == 'pull_request' }}");
+    const selections = Object.fromEntries(Object.entries(jobs).map(([name, job]) => {
+      const condition = (job as { if: string }).if;
+      expect(condition).not.toContain("no-action");
+      return [name, [...condition.matchAll(/inputs\.operation == '([^']+)'/gu)].map(match => match[1])];
+    }));
+    expect(selections).toEqual({
+      validate: [], deploy: ["deploy"], "enroll-workflow-read": ["oracle-workflow-read-enrollment"],
+      "bootstrap-stage": ["stage-code-only-once"],
+      "bootstrap-build": ["stage-code-only-once", "qualify-module-assets", "inspect-worker-origin"],
+      "diagnose-versions": ["qualify-module-assets", "inspect-worker-origin"],
+    });
+    for (const name of ["bootstrap-build", "diagnose-versions"]) {
+      const job = jobs[name];
+      expect(job.if).toContain("inputs.operation == 'inspect-worker-origin') &&");
+      for (const gate of ["github.event_name == 'workflow_dispatch'", "github.ref_protected",
+        "github.ref == 'refs/heads/main'", "github.run_attempt == 1", "inputs.expected_main_sha == github.sha",
+        "github.repository == 'iFael/mcp-access-stack'", "github.actor == github.repository_owner",
+        "github.triggering_actor == github.actor", "github.event.sender.type == 'User'",
+        "github.event.sender.id == github.event.repository.owner.id"]) expect(job.if).toContain(gate);
+      expect(job.steps[0].with).toEqual({ ref: "${{ github.sha }}", "persist-credentials": false });
+      expect(job.steps[1].with["node-version"]).toBe("26.10.0");
+    }
+    const pack = jobs["bootstrap-build"].steps[2].run;
+    expect(pack).toContain("wrangler.js deploy --dry-run");
+    expect(pack).toContain("node tooling/update-control-code-only.mjs ${{ inputs.operation == 'inspect-worker-origin' && '--pack-origin' || inputs.operation == 'qualify-module-assets' && '--pack-release' || '--pack-bootstrap' }}");
   });
 
   it("enrolls workflow credentials separately without redeploying code or replacing source secrets", () => {

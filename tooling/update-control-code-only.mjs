@@ -322,6 +322,10 @@ async function publicRun(env, send, reference, now, observe) {
     flags[key] = flags[key] !== false && Boolean(ok);
   };
   verify(head.name === "main" && head.protected === true && head.commit?.sha === sha, "HEAD");
+  if (reference.observationOnly) {
+    const parents = head.commit?.parents;
+    verify(Array.isArray(parents) && parents.length === 1 && parents[0]?.sha === reference.source, "PARENT");
+  }
   verify(source.id === reference.sourceCi && source.head_sha === reference.source
     && source.head_branch === "main" && source.event === "push" && source.workflow_id === 363022257
     && source.path === ".github/workflows/ci.yml" && source.head_repository?.id === 1379020190
@@ -346,7 +350,7 @@ async function publicRun(env, send, reference, now, observe) {
   // missing evidence or any other dispatch since the cutoff closes the gate.
   const history = observe ? reference.diagnosticRuns : reference.priorRuns ?? [];
   if (observe) verify(start >= reference.authorized && run.workflow_id === 374299629
-    && Array.isArray(history) && history.length === (reference.rollback ? 5 : 4)
+    && Array.isArray(history) && history.length === (reference.observationOnly ? 6 : reference.rollback ? 5 : 4)
     && new Set(history.map(([id]) => id)).size === history.length, "WINDOW");
   const reconciled = new Set();
   for (const [id, head] of history) {
@@ -609,11 +613,15 @@ const CSS_KEY = "751abdabee9939e4838b4586afd0ceca";
 // Only the unprivileged pack step loads the lockfile-pinned hash implementation.
 // The protected reader rechecks all bytes against independent reviewed pins.
 export function releaseManifest(build) {
-  checkReference(build, build.sha, APPROVAL);
+  return pinnedManifest(build, APPROVAL, TREE_SHA, CSS_KEY);
+}
+
+function pinnedManifest(build, reference, treeSha256, assetKey) {
+  checkReference(build, build.sha, reference);
   check(matches(build.sha, /^[a-f0-9]{40}$/), "RELEASE_SHA");
   const tree = [{ bytes: build.css.length, mime: "text/css", path: ASSET_PATH, sha256: hash(build.css) }];
-  check(hash(JSON.stringify(tree)) === TREE_SHA, "ASSET_TREE");
-  return { tree, treeSha256: TREE_SHA, manifest: { [ASSET_PATH]: { hash: CSS_KEY, size: build.css.length } } };
+  check(hash(JSON.stringify(tree)) === treeSha256, "ASSET_TREE");
+  return { tree, treeSha256, manifest: { [ASSET_PATH]: { hash: assetKey, size: build.css.length } } };
 }
 
 // Diagnostic labels only. These names came from retired authentication and
@@ -627,6 +635,25 @@ const preservePair = ["UPDATE_CONTROL_OAUTH_REPROVISION_HMAC_KEY", "MCP_OWNER_TO
 const preservedSource = {
   deployment: "0348e4fc-7fdb-485e-a890-497615741a16",
   candidate: "0770a9a18e97e0316e5fd21d2931af5c4fc4b5d9605f0fec13f24eca17203564",
+};
+
+// Private read by the repository owner. Never pass this window to a publisher.
+// Preserve the original queue cutoff and all six spent dispatches.
+const ORIGIN_READ = "inspect-worker-origin";
+const ORIGIN_WINDOW = {
+  observationOnly: true, operationId: "29eed1fb-c9e3-4c1c-b4d0-4889d9e9ac9a",
+  start: APPROVAL.start, authorized: Date.parse("2026-12-27T00:38:39Z"),
+  end: Date.parse("2026-12-27T22:30:00Z"),
+  accountHash: APPROVAL.accountHash, base: RELEASE_WINDOW.rollback,
+  rollback: RELEASE_WINDOW.rollback, deployment: preservedSource.deployment,
+  origin: "https://mcp-v3-update-control.mcp-v3-update-control.workers.dev",
+  previousJs: "8410c9222e43191a1f65b27cd34256b82925d8f3914c6f67ce32d8c90fa1d3e6",
+  source: "ef38f8b47ecb7a0d798b9cba67bb216f9265d325", sourceCi: 52030337863,
+  js: preservedSource.candidate,
+  css: "4575ed91a3ad310dcb0546b612446e02632f0ca9168d9551fc534697f4b5917c",
+  tree: "292e272dbf328cc3bec85c2de9d0f7832065dd87ce8552c08e4a4e18ba12019c",
+  assetKey: "d57e06716adaef100d20314e74d01b01",
+  diagnosticRuns: [...RELEASE_WINDOW.diagnosticRuns, [51835815448, "1557503b19ca5e684f9bd4930100895ae5693d04"]],
 };
 
 // Return only fixed labels. Never echo an unexpected binding name, type or value.
@@ -772,6 +799,12 @@ function releaseChecks(state, flags, reference) {
   const { css, manifest, aliasesExplicitlyEmpty, stageExports, exports, stageInspection, ...common } = flags;
   const checks = {
     ...common,
+    ...(reference.observationOnly && {
+      originDeployment: deployment?.id === reference.deployment,
+      originModule: flags.moduleBytes && flags.moduleLayout &&
+        hash(Buffer.from(v.modules[0].content_base64, "base64")) === reference.previousJs,
+      originCss: css,
+    }),
     activeCssReadable: state.asset.css?.length > 0,
     exactRollback: flags.base && expected === reference.rollback && v?.id === reference.rollback,
     rollbackRank: flags.inventory && flags.latestActive && inventory.versions
@@ -938,7 +971,9 @@ async function observeWorker(get, env, reference, gate, origin) {
   const base = Array.isArray(deployments?.result?.deployments) && matches(deployment?.id, UUID) && deployment.strategy === "percentage"
     && Array.isArray(deployment.versions) && deployment.versions.length === 1
     && active?.percentage === 100 && matches(active.version_id, UUID)
-    && active.version_id.startsWith(reference.base);
+    && active.version_id.startsWith(reference.base)
+    && (!reference.observationOnly || (active.version_id === reference.rollback
+      && deployment.id === reference.deployment && originMatches));
   let inventory, detail, css, page = 0;
   const path = target ? "workers/" + worker.id + "/versions" : null;
   if (target) {
@@ -1052,10 +1087,12 @@ async function observeWorker(get, env, reference, gate, origin) {
 }
 
 export async function diagnoseVersions(env, event, report, { send, now, reference }) {
-  operator(env, event, reference.rollback ? RELEASE : DIAGNOSTIC);
+  operator(env, event, reference.observationOnly ? ORIGIN_READ : reference.rollback ? RELEASE : DIAGNOSTIC);
   const account = env.CLOUDFLARE_ACCOUNT_ID;
   const origin = env.MCP_UPDATE_CONTROL_PUBLIC_URL?.replace(/\/$/, "");
   check(matches(account, ID) && hash(account) === reference.accountHash
+    && (!reference.observationOnly || (origin === reference.origin && matches(reference.rollback, UUID)
+      && matches(reference.deployment, UUID) && matches(reference.previousJs, HASH)))
     && matches(origin, /^https:\/\/mcp-v3-update-control\.[a-z0-9-]+\.workers\.dev$/)
     && matches(env.UPDATE_CONTROL_CF_API_TOKEN, /^\S+$/), "ENVIRONMENT");
   const context = { origin, deadline: reference.end, round: 1, stop: false };
@@ -1079,6 +1116,14 @@ export async function diagnoseVersions(env, event, report, { send, now, referenc
     valid = valid && stable && Object.values(summary.flags).every(v => v === true);
     check(!context.stop && now() < gate.deadline, "WINDOW");
   }
+  if (reference.observationOnly) {
+    report({ status: valid ? "origin_observed" : "origin_hold", rounds: 2,
+      operationId: reference.operationId, readChecksPassed: valid, attempted: false,
+      releaseAuthorized: false, assetSessionAuthority: "unverified", externalPublisherExclusion: "unverified",
+      durablePrewrite: "unverified", aliasInventory: "unverified", lifecycleAndRollbackEligibility: "requires_review" });
+    check(valid, "QUALIFICATION_INCOMPLETE");
+    return;
+  }
   if (reference.rollback) {
     // No GET proves an asset session grant. No authenticated pre-write receipt
     // or global writer fence is exposed to this job. Never probe with a POST.
@@ -1092,18 +1137,25 @@ export async function diagnoseVersions(env, event, report, { send, now, referenc
   report({ status: "get_checks_passed", operationId: reference.operationId, rounds: 2 });
 }
 
-async function writeBuild(env, bootstrap, release = false) {
+function manifestFor(build, reference) {
+  return reference === ORIGIN_WINDOW
+    ? pinnedManifest(build, reference, reference.tree, reference.assetKey)
+    : releaseManifest(build);
+}
+
+async function writeBuild(env, reference) {
   check(env.GITHUB_REF === "refs/heads/main" && env.GITHUB_REPOSITORY === REPO
     && env.GITHUB_REPOSITORY_ID === "1379020190" && env.GITHUB_RUN_ATTEMPT === "1"
     && resolve(env.RUNNER_TEMP) === env.RUNNER_TEMP, "PACK_SCOPE");
   const build = checkedBuild(env.GITHUB_SHA);
-  if (bootstrap) checkReference(build, env.GITHUB_SHA, APPROVAL);
+  if (reference) checkReference(build, env.GITHUB_SHA, reference);
   const { sha, js, css } = build;
   const manifest = { sha, worker: WORKER, jsSha256: hash(js), cssSha256: hash(css), configSha256: CONFIG_SHA };
-  if (release) {
+  if (reference?.rollback) {
     const { hash: blake3 } = await import("blake3-wasm");
-    check(blake3(css.toString("base64") + "css").toString("hex").slice(0, 32) === CSS_KEY, "ASSET_KEY");
-    manifest.assets = releaseManifest(build);
+    manifest.assets = manifestFor(build, reference);
+    const key = manifest.assets.manifest[ASSET_PATH].hash;
+    check(blake3(css.toString("base64") + "css").toString("hex").slice(0, 32) === key, "ASSET_KEY");
   }
   const out = join(env.RUNNER_TEMP, "uc-code-only");
   mkdirSync(out);
@@ -1129,15 +1181,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         { send: fetch, now: Date.now, reference: DIAGNOSTIC_WINDOW });
     } else if (mode === "--pack-off") {
       check(env.GITHUB_EVENT_NAME === "push", "PACK_SCOPE");
-      await writeBuild(env, false);
+      await writeBuild(env);
     } else {
       const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+      const observation = mode === "--inspect-origin" || mode === "--pack-origin";
       const release = mode === "--qualify-release" || mode === "--pack-release";
-      operator(env, event, release ? RELEASE : CHOICE);
-      if (mode === "--pack-bootstrap" || mode === "--pack-release") {
-        await writeBuild(env, true, release);
+      const reference = observation ? ORIGIN_WINDOW : release ? RELEASE_WINDOW : APPROVAL;
+      operator(env, event, observation ? ORIGIN_READ : release ? RELEASE : CHOICE);
+      if (mode === "--pack-bootstrap" || mode === "--pack-release" || mode === "--pack-origin") {
+        await writeBuild(env, reference);
       } else {
-        check((mode === "--bootstrap-stage" || mode === "--qualify-release") && resolve(env.RUNNER_TEMP) === env.RUNNER_TEMP
+        check((mode === "--bootstrap-stage" || mode === "--qualify-release" || mode === "--inspect-origin")
+          && resolve(env.RUNNER_TEMP) === env.RUNNER_TEMP
           && execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim() === env.GITHUB_SHA
           && hash(readFileSync(ROOT + "wrangler.jsonc")) === CONFIG_SHA, "CHECKOUT");
         const dir = join(env.RUNNER_TEMP, "uc-code-only");
@@ -1150,21 +1205,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         }
         const build = { sha: env.GITHUB_SHA, js: readFileSync(join(dir, "worker.js")),
           css: readFileSync(join(dir, "assets/update-control.css")) };
-        const manifest = { sha: env.GITHUB_SHA, worker: WORKER, jsSha256: APPROVAL.js,
-          cssSha256: APPROVAL.css, configSha256: CONFIG_SHA };
-        if (release) manifest.assets = releaseManifest(build);
+        const manifest = { sha: env.GITHUB_SHA, worker: WORKER, jsSha256: reference.js,
+          cssSha256: reference.css, configSha256: CONFIG_SHA };
+        if (release || observation) manifest.assets = manifestFor(build, reference);
         check(equal(JSON.parse(readFileSync(join(dir, "build.json"), "utf8")), manifest), "MANIFEST");
         const report = row => {
           const line = JSON.stringify(row);
           console.log(line);
           appendFileSync(env.GITHUB_STEP_SUMMARY, "    " + line + "\n\n");
         };
-        if (release) {
+        if (release || observation) {
           check(matches(env.UC_ARCHIVE_ID, /^[1-9][0-9]{0,15}$/)
             && matches(env.UC_ARCHIVE_DIGEST, HASH), "ARCHIVE");
           report({ status: "release_package", ...manifest, artifactId: env.UC_ARCHIVE_ID,
             archiveSha256: env.UC_ARCHIVE_DIGEST });
-          await diagnoseVersions(env, event, report, { send: fetch, now: Date.now, reference: RELEASE_WINDOW });
+          await diagnoseVersions(env, event, report, { send: fetch, now: Date.now, reference });
         } else {
           await bootstrapOnce(env, event, build, report, { send: fetch, now: Date.now, reference: APPROVAL });
         }
