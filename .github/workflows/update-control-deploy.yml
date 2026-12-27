@@ -40,9 +40,9 @@ on:
           - stage-code-only-once
           - qualify-module-assets
       expected_main_sha:
-        description: Full main SHA required for inspection, enrollment, private stage and diagnosis
+        description: Paste the full 40-character main SHA before running this workflow
         type: string
-        required: false
+        required: true
 
 permissions:
   contents: read

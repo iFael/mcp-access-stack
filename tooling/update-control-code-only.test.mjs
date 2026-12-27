@@ -1272,7 +1272,11 @@ function originFixture() {
   };
   const prior = { ...structuredClone(f.prior), id: 24, head_sha: "8".repeat(40) };
   const held = { ...structuredClone(f.prior), id: 25, head_sha: "7".repeat(40) };
-  f.queue.push(prior, held);
+  f.skipped = { ...structuredClone(f.prior), id: 52040300637, run_number: 411,
+    head_sha: f.reference.source, conclusion: "skipped",
+    created_at: new Date(f.reference.authorized - 2000).toISOString(),
+    updated_at: new Date(f.reference.authorized).toISOString() };
+  f.queue.push(prior, held, f.skipped);
   f.reference.diagnosticRuns.push([prior.id, prior.head_sha], [held.id, held.head_sha]);
   Object.assign(f.reference, { observationOnly: true, origin,
     deployment: f.state.deployment.id, css: hash(f.state.asset.css),
@@ -1280,7 +1284,7 @@ function originFixture() {
   return f;
 }
 
-test("a fresh owner inspection after seven spent runs observes the reviewed standard model without publishing", async () => {
+test("the owner observes the standard model after seven failures and the reconciled skipped run", async () => {
   const f = originFixture();
   await f.diagnose();
   assertPrivate(f);
@@ -1304,6 +1308,22 @@ test("a fresh owner inspection after seven spent runs observes the reviewed stan
 
 for (const [label, change] of Object.entries({
   "old selector": f => f.event.inputs.operation = "qualify-module-assets",
+  "omitted main SHA": f => delete f.event.inputs.expected_main_sha,
+  "empty main SHA": f => f.event.inputs.expected_main_sha = "",
+  "blank main SHA": f => f.event.inputs.expected_main_sha = " ",
+  "skipped dispatch not in the original queue": f => f.skipped.id++,
+  "wrong skipped workflow number": f => f.skipped.run_number++,
+  "skipped workflow on a different branch": f => f.skipped.head_branch = "other",
+  "skipped workflow from a different owner": f => f.skipped.actor.id++,
+  "skipped workflow with another actor": f => f.skipped.triggering_actor.login = "other",
+  "skipped workflow now failed": f => f.skipped.conclusion = "failure",
+  "skipped workflow now succeeded": f => f.skipped.conclusion = "success",
+  "changed skipped workflow start": f => f.skipped.created_at = f.skipped.updated_at,
+  "changed skipped workflow end": f => f.skipped.updated_at = f.skipped.created_at,
+  "another skipped dispatch": f => f.queue.push({ ...f.skipped, id: 912 }),
+  "duplicate skipped dispatch": f => f.queue.push({ ...f.skipped }),
+  "historical failure became skipped": f => f.prior.conclusion = "skipped",
+  "skipped workflow still running": f => f.skipped.status = "in_progress",
   "spent origin selector": f => f.event.inputs.operation = "inspect-worker-origin",
   "old profile": f => delete f.reference.observationOnly,
   "different origin": f => f.env.MCP_UPDATE_CONTROL_PUBLIC_URL = origin.replace("example", "other"),
@@ -1385,6 +1405,18 @@ for (const [label, input, category] of [
   assert.equal(f.records.at(-1).status, "origin_hold");
   assert.equal(f.records.at(-1).releaseAuthorized, false);
   assert.equal(f.records.at(-1).attempted, false);
+});
+
+test("a change to the skipped run between rounds blocks the second provider read", async () => {
+  const f = originFixture();
+  f.intercept = async url => {
+    if (url.pathname.endsWith("/update-control.css")) f.skipped.run_attempt++;
+  };
+  await assert.rejects(f.diagnose(), /PRIOR_RUN/);
+  assertPrivate(f);
+  assert.equal(f.observations().length, 1);
+  assert.equal(f.calls.filter(c => c.service === "cloudflare").length, 7);
+  assert.ok(f.calls.slice(-6).every(c => c.service === "github"));
 });
 
 test("an unstable usage model cannot qualify or change the active subscription", async () => {

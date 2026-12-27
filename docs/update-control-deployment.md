@@ -44,11 +44,11 @@ Verify the immediate successor, exact code, all settings and the unchanged deplo
 
 ### Inspect the current Worker without publishing
 
-The previous **inspect-worker-origin** inspection (#409) stopped at an unreviewed usage model. Never rerun it. Even an empty dispatch adds a run to the queue and blocks the next inspection.
+The first inspection (#409) found an unreviewed usage model. All six jobs in #411 were skipped when the expected SHA was empty. The reader checks that exact skipped run alongside the seven prior failures. Never rerun them. Any other dispatch, even a skipped one, blocks the inspection.
 
-The default `no-action` runs no jobs. In **Update Control - Deployment**, the repository owner can select **inspect-worker-model** on protected `main` and enter the full reviewed commit in `expected_main_sha`. Selecting **deploy** publishes immediately. Leave the form unsubmitted if the inspection option is missing or the SHA has changed.
+The manual form requires the full 40-character SHA for all operations. The default `no-action` runs no jobs. In **Update Control - Deployment**, the repository owner can select **inspect-worker-model** on protected `main` and enter the full reviewed commit in `expected_main_sha`. Selecting **deploy** publishes immediately. Leave the form unsubmitted if the inspection option is missing or the SHA has changed.
 
-The inspection is limited to one new dispatch, attempt 1, on the direct successor of the reviewed source. Both commits require successful CI. The window ends at 2026-12-27 22:30 UTC or 30 minutes after dispatch, whichever comes first. Any competing dispatch since the seven reconciled attempts blocks the reader. Keep the run URL even if a job is skipped or fails. Reconcile that run before any further action.
+The inspection is limited to one new dispatch, attempt 1, on the direct successor of the reviewed source. Both commits require successful CI. The window ends at 2026-12-27 22:30 UTC or 30 minutes after dispatch, whichever comes first. The reader verifies the original queue cutoff and all eight reconciled dispatches on each pass. Keep the run URL even if a job is skipped or fails. Reconcile that run before any further action.
 
 The reader checks the active version's `usage_model` in both rounds. Cloudflare documents [per-Worker billing settings](https://developers.cloudflare.com/workers/platform/pricing/#how-to-switch-usage-models) separately from the account default. Only an explicit `standard` on the pinned version passes the read check. The reader reports the legacy categories `bundled` and `unbound` and stops. A missing, invalid or unverifiable model also blocks the check. No other value is logged. The publisher still rejects this field, including `standard`. This inspection cannot set or change billing.
 

@@ -155,6 +155,16 @@ describe("Update Control operational workflows", () => {
     expect(JSON.stringify(job)).not.toMatch(/wrangler|npm ci|--bootstrap|--pack|--deploy/u);
   });
 
+  it("requires an explicit SHA in the manual form and keeps both reader guards", () => {
+    const { jobs, on } = workflow("../../../../.github/workflows/update-control-deploy.yml");
+    const input = on.workflow_dispatch.inputs.expected_main_sha;
+    expect(input).toMatchObject({ required: true, type: "string" });
+    expect(input).not.toHaveProperty("default");
+    for (const name of ["bootstrap-build", "diagnose-versions"]) {
+      expect(jobs[name].if).toContain("inputs.expected_main_sha == github.sha");
+    }
+  });
+
   it("leaves the default inert and routes the usage model inspection only to a pinned build and a GET-only reader", () => {
     const { jobs, on } = workflow("../../../../.github/workflows/update-control-deploy.yml");
     expect(Object.keys(on).sort()).toEqual(["pull_request", "workflow_dispatch"]);
