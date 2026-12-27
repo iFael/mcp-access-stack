@@ -7,6 +7,8 @@ import {
 } from "../../../../tooling/update-control-deploy-preflight.mjs";
 
 const VALID_ENV = {
+  UPDATE_CONTROL_EXPECTED_MAIN_SHA: "a1".repeat(20),
+  UPDATE_CONTROL_ACTUAL_MAIN_SHA: "a1".repeat(20),
   UPDATE_CONTROL_CF_API_TOKEN: "cloudflare-deploy-token-test-value",
   UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN: "c".repeat(48),
   UPDATE_CONTROL_ADMIN_HMAC_KEY: "a".repeat(64),
@@ -30,6 +32,25 @@ describe("Update Control deploy configuration preflight", () => {
       "UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL",
     ]);
     expect(validateUpdateControlDeployEnvironment(VALID_ENV)).toEqual([]);
+  });
+
+  it("requires a matching canonical commit even if the manual form was submitted", () => {
+    const sha = VALID_ENV.UPDATE_CONTROL_ACTUAL_MAIN_SHA;
+    const message = "Deployment must match the approved main commit.";
+    for (const invalid of [undefined, "", " ", sha.slice(0, 8), sha + " ", sha.toUpperCase(),
+      "z".repeat(40), "0".repeat(40)]) {
+      expect(validateUpdateControlDeployEnvironment({
+        ...VALID_ENV, UPDATE_CONTROL_EXPECTED_MAIN_SHA: invalid,
+      })).toEqual([message]);
+      expect(validateUpdateControlDeployEnvironment({
+        ...VALID_ENV, UPDATE_CONTROL_ACTUAL_MAIN_SHA: invalid,
+      })).toEqual([message]);
+    }
+    for (const invalid of [undefined, "", sha.slice(0, 8), sha.toUpperCase(), "z".repeat(40)]) {
+      expect(validateUpdateControlDeployEnvironment({
+        ...VALID_ENV, UPDATE_CONTROL_EXPECTED_MAIN_SHA: invalid, UPDATE_CONTROL_ACTUAL_MAIN_SHA: invalid,
+      })).toEqual([message]);
+    }
   });
 
   it("fails every missing setting by name without exposing values", () => {

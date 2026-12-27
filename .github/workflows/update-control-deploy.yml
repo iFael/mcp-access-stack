@@ -100,7 +100,9 @@ jobs:
         run: node --test tooling/update-control-code-only.test.mjs
 
   deploy:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation == 'deploy' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.operation == 'deploy' && inputs.expected_main_sha == github.sha
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
@@ -126,6 +128,8 @@ jobs:
       - name: Validate all normal-deploy runtime settings without printing values
         shell: bash
         env:
+          UPDATE_CONTROL_EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          UPDATE_CONTROL_ACTUAL_MAIN_SHA: ${{ github.sha }}
           UPDATE_CONTROL_CF_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
           UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN: ${{ secrets.UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN }}
           UPDATE_CONTROL_ADMIN_HMAC_KEY: ${{ secrets.UPDATE_CONTROL_ADMIN_HMAC_KEY }}
@@ -187,7 +191,9 @@ jobs:
           npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler deploy --cwd ../.. --config services/update-control-worker/wrangler.jsonc --var "MCP_UPDATE_CONTROL_PUBLIC_URL:$MCP_UPDATE_CONTROL_PUBLIC_URL" --var "UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL:$UPDATE_CONTROL_BOOTSTRAP_ADMIN_EMAIL"
 
   enroll-workflow-read:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation == 'oracle-workflow-read-enrollment' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.operation == 'oracle-workflow-read-enrollment' && inputs.expected_main_sha == github.sha
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:

@@ -155,14 +155,24 @@ describe("Update Control operational workflows", () => {
     expect(JSON.stringify(job)).not.toMatch(/wrangler|npm ci|--bootstrap|--pack|--deploy/u);
   });
 
-  it("requires an explicit SHA in the manual form and keeps both reader guards", () => {
+  it("checks the entered SHA before starting any manual job", () => {
     const { jobs, on } = workflow("../../../../.github/workflows/update-control-deploy.yml");
     const input = on.workflow_dispatch.inputs.expected_main_sha;
     expect(input).toMatchObject({ required: true, type: "string" });
     expect(input).not.toHaveProperty("default");
-    for (const name of ["bootstrap-build", "diagnose-versions"]) {
+    for (const name of ["deploy", "enroll-workflow-read", "bootstrap-build", "bootstrap-stage", "diagnose-versions"]) {
       expect(jobs[name].if).toContain("inputs.expected_main_sha == github.sha");
     }
+    const steps = jobs.deploy.steps;
+    const preflight = steps.findIndex((step: { run?: string }) =>
+      step.run === "node tooling/update-control-deploy-preflight.mjs");
+    expect(preflight).toBeGreaterThan(-1);
+    expect(steps[preflight].env).toMatchObject({
+      UPDATE_CONTROL_EXPECTED_MAIN_SHA: "${{ inputs.expected_main_sha }}",
+      UPDATE_CONTROL_ACTUAL_MAIN_SHA: "${{ github.sha }}",
+    });
+    expect(steps.findIndex((step: { run?: string }) =>
+      /wrangler (secret put|deploy)/u.test(step.run ?? ""))).toBeGreaterThan(preflight);
   });
 
   it("leaves the default inert and routes the usage model inspection only to a pinned build and a GET-only reader", () => {
