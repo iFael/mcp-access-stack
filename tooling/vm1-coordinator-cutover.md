@@ -152,6 +152,78 @@ consume a decision or replace independent administrative confirmation.
 The verifier is outside the supervisor bundle. No host action, Worker
 reservation, publication or VM2 operation accepts this report as a grant.
 
+### First VM1 update in the laboratory only
+
+The first-update path is **disabled**. The [decision template](vm1-first-owner.yml.in)
+is outside GitHub's workflow directory. The [qualifier](vm1_first_update.py)
+is excluded from every administrator bundle. The live parent still requires
+the original Worker session. No switch or controller parameter can select
+the alternative. The earlier observation workflow and its run #1 can never
+satisfy a decision. There is no dispatch to perform.
+
+The laboratory checks what a future independent parent would have to verify
+to replace only the missing session confirmation on the first move away
+from the pinned VM1 release `1e9cf46a`. Keep the original pointer fingerprint,
+previous manifest, legacy receipt, same boot, live owner, independent
+administrator, writer lease, rollback rehearsal and all ordinary supervisor
+checks. The alternative has no scope for a second update, Worker publication,
+changes to VM2 or reconciliation after a reboot.
+
+1. For each of `prepare`, `activate` and `revert`, the owner reviews a new
+   phase, decision, challenge, deadline, full SHA and local commitment.
+   Only the phase, SHA and digest would be public inputs. The commitment
+   includes the template pin, the original link, exact protected documents,
+   supervisor and continuity digests. A handover includes the previous
+   receipt, snapshot and ledger hashes. Reversal also covers any recorded
+   activation attempt. The previous approval cannot be renewed.
+2. The proposed template binds the protected main branch, repository and
+   account IDs, workflow path, first attempt, phase, digest and run ID.
+   The qualifier checks main, successful push CI, complete checks, latest
+   dispatch and both jobs twice through trusted MCP V3 capabilities. The
+   successful account action alone gives no evidence of continuous human
+   presence. A duplicate, pending job or changed view blocks the window.
+3. The independent administrator must countersign **after** the dispatch.
+   In addition to `active.json`, the model requires a separate protected
+   `first-<approvalId>.json` binding the exact approval and action to the
+   run. Its strict fields are defined by `_counterproof`. Retain the prior
+   bindings for the receipt chain. A missing or changed binding blocks
+   the check. Neither the template nor the qualifier creates these files.
+   The host must remember revocation even if old bytes reappear.
+4. Only a trusted parent holding the original lock could supply `snapshot`.
+   Its fresh challenge covers the verified origin, actual current release,
+   full sealed history, all validated consumption markers, boot, private
+   stage, supervisor and the rollback rehearsal. The uninterrupted lease
+   and active MCP V3 owner must be checked throughout. A caller-supplied
+   object, a polling loop or two agreeing observations cannot establish
+   these facts. Any gap ends the window. During preparation both sealed
+   history and consumption must be empty. Handover requires the exact
+   prepared record and every preceding marker, with no other operation.
+5. `qualify` returns a pre-claim report with `authorizes=False` or fails.
+   A laboratory parent can instead retain the single window returned by
+   `open_phase`. Neither function writes, claims or issues commands.
+   The parent must maintain the same lock, consume the identifiers with
+   `Coordinator.consume` or `Handover.reserve` before the first effect and
+   preserve all markers after archival. A partial claim requires review.
+6. After consumption, `check_claimed` compares the parent's exact expected
+   receipt with the protected state, verifies every marker and repeats
+   the live checks. A handover can first show its untouched predecessor
+   between reservation and the first journal write. A phase cannot move
+   backwards or switch the pointer back. Only a separately approved
+   reversal can return the previous release. The window closes permanently
+   on the first error or terminal receipt. A new process cannot open the
+   same window over existing markers.
+
+The live coordinator has no binding to this code. Any future integration
+must independently qualify its sources and timing, preserve the existing
+checks before and after each effect and keep revocation and writer exclusion
+effective between calls, including the wait after preparation. Never use a
+saved report as a grant.
+
+Run `python3 -I -B -S tooling/vm1_first_update_test.py` in an isolated
+Linux checkout. The tests use disposable authorities and no network access.
+Registration, installation and use of a real authority require a separate
+decision and a qualified host implementation.
+
 ### Independent parent
 
 Build the import-only supervisor library in the same clean, unprivileged
