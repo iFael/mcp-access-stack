@@ -1255,3 +1255,102 @@ test("release never retries an uncertain read or uses a previous operation", asy
   assertPrivate(other);
   assert.ok(other.calls.every(c => c.service === "github"));
 });
+
+function originFixture() {
+  const f = reviewedRelease();
+  f.event.inputs.operation = "inspect-worker-origin";
+  f.parents = [{ sha: f.reference.source }];
+  const send = f.send;
+  f.send = async (url, init) => {
+    const raw = await send(url, init);
+    if (!url.endsWith("/branches/main")) return raw;
+    const head = await raw.json();
+    head.commit.parents = f.parents;
+    return Response.json(head);
+  };
+  const prior = { ...structuredClone(f.prior), id: 24, head_sha: "8".repeat(40) };
+  f.queue.push(prior);
+  f.reference.diagnosticRuns.push([prior.id, prior.head_sha]);
+  Object.assign(f.reference, { observationOnly: true, origin,
+    deployment: f.state.deployment.id, css: hash(f.state.asset.css),
+    previousJs: hash(Buffer.from(f.state.version.modules[0].content_base64, "base64")) });
+  return f;
+}
+
+test("a single owner dispatch over six reconciled runs observes the reviewed origin without publishing", async () => {
+  const f = originFixture();
+  await f.diagnose();
+  assertPrivate(f);
+  const result = f.records.at(-1);
+  assert.equal(result.status, "origin_observed");
+  assert.equal(result.releaseAuthorized, false);
+  assert.equal(result.attempted, false);
+  assert.equal(result.assetSessionAuthority, "unverified");
+  assert.equal(f.observations().length, 2);
+  for (const o of f.observations()) {
+    assert.ok(o.stable && o.flags.originDeployment && o.flags.originModule && o.flags.originCss);
+    assert.ok(o.flags.namespaceMatch && o.flags.sqlite && o.retiredPairProjected);
+  }
+  assert.ok(f.calls.every(c => !/upload|\/objects|\/query|\/secrets|\/export/.test(c.path)));
+  assert.doesNotMatch(JSON.stringify(f.records), /MCP_OWNER_TOKEN|REPROVISION_HMAC|Bearer |unknown-key/);
+});
+
+for (const [label, change] of Object.entries({
+  "old selector": f => f.event.inputs.operation = "qualify-module-assets",
+  "old profile": f => delete f.reference.observationOnly,
+  "different origin": f => f.env.MCP_UPDATE_CONTROL_PUBLIC_URL = origin.replace("example", "other"),
+  "unapproved start": f => f.reference.authorized = f.clock + 1,
+  "expired window": f => f.reference.end = f.clock,
+  "attempt two": f => f.env.GITHUB_RUN_ATTEMPT = "2",
+  "newest history missing": f => f.queue.pop(),
+  "old history": f => { f.reference.diagnosticRuns.pop(); f.queue.pop(); },
+  "changed history": f => f.queue.at(-1).head_sha = "1".repeat(40),
+  "rerun history": f => f.queue.at(-1).run_attempt = 2,
+  "new owner": f => f.event.sender.id++,
+  "different approved head": f => f.event.inputs.expected_main_sha = "0".repeat(40),
+  "newer main": f => f.parents[0].sha = "7".repeat(40),
+  "missing parent": f => delete f.parents,
+  "extra parent": f => f.parents.push({ sha: "7".repeat(40) }),
+  "competing dispatch": f => f.queue.push({ ...f.run, id: 922 }),
+  "same dispatch twice": f => f.queue.push({ ...f.run }),
+  "second attempt with fresh id": f => f.queue.push({ ...f.run, id: 923, status: "completed",
+    updated_at: f.run.created_at, conclusion: "success" }),
+})) test("origin read refuses before provider access: " + label, async () => {
+  const f = originFixture();
+  change(f);
+  await assert.rejects(f.diagnose());
+  assertPrivate(f);
+  assert.ok(f.calls.every(c => c.service === "github"));
+});
+
+for (const [label, change] of Object.entries({
+  "old module drift": f => f.state.version.modules[0] = moduleFor(Buffer.from("different")),
+  "wrong release": f => f.state.deployment.versions[0].version_id = uuid(99),
+  "wrong deployment": f => f.state.deployment.id = uuid(99),
+  "unexpected version fields": f => { f.state.version.limits = { cpu_ms: 5 }; f.state.version["unknown-key"] = 1; },
+  "CSS drift": f => f.state.asset.css = Uint8Array.of(3),
+  "account transfer": f => f.state.worker.name = "other",
+  "newer upload": f => { f.state.inventory.versions.push({id: uuid(12), number: 10}); f.state.inventory.total++; },
+  "missing approved descriptor": f => f.state.version.bindings.splice(-3, 1),
+  "unknown descriptor": f => f.state.version.bindings.push({name:"unknown-key",type:"secret_text"}),
+  "absent SQLite backend": f => delete f.namespaces[0].use_sqlite,
+  "other namespace": f => f.namespaces[0].id = "c".repeat(32),
+  "unstable round": f => { f.intercept = async (url, r) => {
+    if (url.pathname.endsWith("/update-control.css")) f.state.worker.observability.logs.enabled = false;
+    return r;
+  }; },
+})) test("origin read reports incomplete evidence without a write: " + label, async () => {
+  const f = originFixture();
+  change(f);
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.equal(f.records.at(-1).status, "origin_hold");
+  if (label === "unexpected version fields") {
+    assert.deepEqual(f.observations()[0].unsupportedSettings, ["compute_limits", "other"]);
+    assert.equal(f.observations()[0].retiredPairProjected, false);
+  }
+  assert.equal(f.records.at(-1).releaseAuthorized, false);
+  assert.doesNotMatch(JSON.stringify(f.records), /MCP_OWNER_TOKEN|REPROVISION_HMAC|Bearer |unknown-key/);
+  if (label === "wrong release" || label === "wrong deployment" || label === "account transfer")
+    assert.ok(!f.calls.some(c => c.path.includes("/versions/")));
+});

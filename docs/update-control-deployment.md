@@ -42,6 +42,16 @@ The simulated executor supplies complete alias lists for each upload, a provider
 
 Verify the immediate successor, exact code, all settings and the unchanged deployment. A returned success must have an empty error list and identify the observed version. Reconcile ambiguous results under the original operation. Never retry a write, promote, delete or call a preview as recovery. A staged version becomes the latest upload. Keep the original active UUID for a separately authorized rollback. A code rollback does not undo data changes.
 
+### Inspect the current Worker without publishing
+
+The default `no-action` runs no jobs. In **Update Control - Deployment**, the repository owner can select **inspect-worker-origin** on protected `main` and enter the full reviewed commit in `expected_main_sha`. Selecting **deploy** publishes immediately. Leave the form unsubmitted if the inspection option is missing or the SHA has changed.
+
+The inspection is limited to one new dispatch, attempt 1, on the direct successor of the reviewed source. Both commits require successful CI. The window ends at 2026-12-27 22:30 UTC or 30 minutes after dispatch, whichever comes first. Any competing dispatch since the six reconciled attempts blocks the reader. Keep the run URL even if a job is skipped or fails. Reconcile that run before any further action.
+
+The build reproduces the pinned module and CSS without production access. The protected job checks that run's package and makes two rounds of GET requests. Only the Cloudflare API receives the existing publisher credential. The reader compares the active deployment, rollback version, old module bytes, CSS, bindings and SQLite namespace metadata. No asset session, upload, version change, secret update or traffic change is part of the inspection.
+
+`origin_observed` means both observations passed and agreed. An `origin_hold`, a failed check or a skipped job leaves the inspection incomplete. Neither outcome authorizes publication or proves permission to create an asset session, exclusive control over other writers or a durable pre-write reservation. Do not rerun the workflow.
+
 ### Read-only qualification of the module and assets
 
 The original runs #384, #386, #388, #390, #392 and #394 are terminal. Never rerun them. The consumed read-only selector was **qualify-module-assets** with the full reviewed main SHA in `expected_main_sha`, on protected main by the original owner, first attempt only. The default **deploy** immediately publishes. The existing production group and environment still apply. The window closes 30 minutes after creation or at 2026-12-26 14:57:09 UTC, whichever comes first.
