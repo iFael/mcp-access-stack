@@ -671,6 +671,17 @@ Even a dangling binding under `worker-reservation` stops the Linux parent.
 It never reads, spends or removes this binding. Resolve it under the
 separate Worker procedure. An empty ledger alone cannot exclude this case.
 
+For private Worker history, v5 admission also checks the reservation within
+the same SQLite snapshot. A terminal status alone is insufficient. The only
+closed form supported by this reader is a failed run with exactly one
+`worker.reserved` and one `worker.confirmed_no_effect`, both audited for the
+same owner. The registered blueprint, private scope, idempotency key, source,
+receipt and canonical event bytes must agree. Operation and decision IDs
+and the dispatch run cannot be reused across reservations. Incomplete
+records, attempts and unknown outcomes require reconciliation before
+maintenance. These checks do not establish provider state, grant authority,
+close reservations or replay operations.
+
 These are point-in-time observations. Keep the independent writer policy,
 the maintenance lease and the SQLite lock in force throughout their respective
 windows. No scan can prevent a future opener.
