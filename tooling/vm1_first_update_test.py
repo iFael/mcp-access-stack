@@ -1,4 +1,5 @@
 """Offline tests of the disabled path. No host authority or provider access."""
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -10,12 +11,14 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from maintenance_with_sealed_slot import PRIVATE_LEDGER, PURPOSE
-from vm1_authority import ADMIN, compact, digest
+from vm1_authority import ADMIN, compact, digest, protected_bytes
+import vm1_first_files as files
 from maintenance_with_sealed_slot import pointer_intent, read_pointer_record, save_receipt, validate_checkpoint
 from sealed_slot import ARCHIVE, PLAN, plan_bytes
 from vm1_coordinator import Coordinator
@@ -47,6 +50,7 @@ class Inactive(unittest.TestCase):
     def test_template_is_neither_a_workflow_nor_a_host_module(self):
         self.assertFalse((ROOT / first.PATH).exists())
         self.assertNotIn("vm1_first_update", SUPERVISOR)
+        self.assertNotIn("vm1_first_files", SUPERVISOR)
         self.assertNotIn("vm1_owner_intent", SUPERVISOR)
         self.assertEqual(digest(TEMPLATE.read_bytes()), first.TEMPLATE_SHA256)
         text = TEMPLATE.read_text()
@@ -184,7 +188,12 @@ class Case:
                     sources=self.w.sources, roles=self.w.roles, boot=self.w.boot, stage=self.w.stage,
                     supervisor=self.intent.supervisor_sha256, snapshot=self.snapshot,
                     github_read=self.github, github_get_commit_checks=self.obs.check)
-        return (first.open_phase if keep else first.qualify)(**dict(args, **changes))
+        verify = first.open_phase if keep else first.qualify
+        if self.auth.read == self.read:
+            # Pure state-machine tests use the existing in-memory authority.
+            with patch.object(first, "watch_for", return_value=lambda: None):
+                return verify(**dict(args, **changes))
+        return verify(**dict(args, **changes))
 
 
 class Preparation(unittest.TestCase):
@@ -745,6 +754,137 @@ class LiveClaim(unittest.TestCase):
                 c.history["currentSha"] = LEGACY_RELEASE[0]
             with self.subTest(action=action), self.assertRaises(ValueError):
                 phase.check_claimed(record)
+
+
+class FileRevocation(unittest.TestCase):
+    @contextmanager
+    def files(self, action="prepare"):
+        c = Case()
+        if action != "prepare":
+            previous = prepared(c)
+            next_phase(c, previous, "activate")
+            if action == "revert":
+                next_phase(c, activated(c, previous), "revert")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            docs = {**c.files, c.auth.administration / "membership.json": c.intent.membership}
+            decisions, admin = root / "decisions", root / "administration"
+            for directory in (decisions, admin):
+                directory.mkdir(mode=0o700)
+            for path, raw in docs.items():
+                dest = root / path.parent.name / path.name
+                dest.write_bytes(raw)
+                dest.chmod(0o600)
+
+            def directory_check(path):
+                self.assertIn(path, (decisions, admin))
+                info = path.lstat()
+                self.assertTrue(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                                and stat.S_IMODE(info.st_mode) == 0o700)
+
+            def read(path):
+                return protected_bytes(path, directory=directory_check)
+
+            c.auth = replace(c.auth, decisions=decisions, administration=admin, read=read)
+            # Only the temporary test roots and UID differ. Watch real Linux events.
+            with patch.object(files, "protected_directory", directory_check), patch.object(files, "protected_bytes", read):
+                yield c
+
+    @contextmanager
+    def observed(self, action="prepare"):
+        with self.files(action) as c, files.watch_decisions(c.auth) as guarded:
+            c.auth = guarded
+            yield c
+
+    @contextmanager
+    def invalidated(self, action="prepare"):
+        finished = False
+        with self.assertRaises(ValueError), self.observed(action) as c:
+            yield c
+            finished = True
+        self.assertTrue(finished, "expected a second refusal on context exit")
+
+    def test_unwatched_untrusted_and_rebound_reader_rejected(self):
+        with self.files() as c:
+            with self.assertRaises(ValueError):
+                c.review()
+            with self.assertRaises(ValueError), files.watch_decisions(replace(c.auth, read=lambda p: b"")):
+                self.fail("accepted untrusted reader")
+            with files.watch_decisions(c.auth) as guarded:
+                c.auth = replace(guarded, administration=guarded.administration.parent / "other")
+                with self.assertRaises(ValueError):
+                    c.review()
+
+    def test_unchanged_files_and_context_exit(self):
+        with self.observed() as c:
+            self.assertFalse(c.review()["authorizes"])
+            phase, record = claim(c)
+            phase.check_claimed(record)
+        with self.assertRaises(ValueError):
+            phase.check_claimed(record)
+
+    def test_transient_admin_revocation_is_permanent(self):
+        for action in ("prepare", "activate", "revert"):
+            for change in ("recreate", "move", "rewrite", "metadata"):
+                with self.subTest(action=action, change=change), self.invalidated(action) as c:
+                    phase, record = claim(c)
+                    phase.check_claimed(record)
+                    path = c.auth.administration / "active.json"
+                    original = path.read_bytes()
+                    if change == "move":
+                        path.rename(path.with_suffix(".old")).rename(path)
+                    elif change == "metadata":
+                        path.chmod(0o400)
+                        path.chmod(0o600)
+                    else:
+                        if change == "recreate":
+                            path.unlink()
+                        else:
+                            path.write_bytes(b"{}")
+                        path.write_bytes(original)
+                        path.chmod(0o600)
+                    self.assertEqual(path.read_bytes(), original)
+                    for _ in range(2):
+                        with self.assertRaises(ValueError):
+                            phase.check_claimed(record)
+                    with self.assertRaises(ValueError):
+                        c.auth.read(path)
+
+    def test_other_watched_evidence_and_directory_replacement(self):
+        for change in ("plan", "membership", "counterproof", "decision", "directory", "new"):
+            with self.subTest(change=change), self.invalidated() as c:
+                root = c.auth.administration
+                paths = dict(plan=c.auth.decisions / (c.op+".json"), membership=root / "membership.json",
+                             counterproof=root / c.side.name, decision=c.auth.decisions / c.decision_path.name,
+                             directory=root)
+
+                def transient(event):
+                    if event == "run_jobs":
+                        if change == "new":
+                            (root / "extra").touch()
+                            (root / "extra").unlink()
+                        else:
+                            p = paths[change]
+                            p.rename(p.with_suffix(".old")).rename(p)
+
+                c.on_read = transient
+                with self.assertRaisesRegex(ValueError, first.UNAVAILABLE):
+                    c.review()
+
+    def test_close_without_a_write_is_still_observed_and_exit_checks_the_queue(self):
+        with self.invalidated() as c:
+            self.assertFalse(c.review()["authorizes"])
+            path = c.auth.administration / "active.json"
+            with path.open("r+b"):
+                pass
+
+    def test_monitor_setup_failure_has_no_fallback(self):
+        with self.files() as c, patch.object(files, "_subscribe", side_effect=OSError("fixture")):
+            for _ in range(3):
+                before = set(os.listdir("/proc/self/fd"))
+                with self.assertRaises(OSError), files.watch_decisions(c.auth):
+                    self.fail("missing observer")
+                self.assertEqual(set(os.listdir("/proc/self/fd")), before)
 
 
 if __name__ == "__main__":
