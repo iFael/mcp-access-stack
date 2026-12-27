@@ -378,6 +378,17 @@ export interface EdgeControlPlaneRuntime {
   router: McpSessionRouter;
 }
 
+export function edgeOwnerSettings(env: EdgeControlPlaneEnv) {
+  return {
+    publicBaseUrl: parsePublicBaseUrl(requireValue(env.MCP_PUBLIC_BASE_URL, "MCP_PUBLIC_BASE_URL")),
+    mcpPath: "/mcp",
+    scopes: parseCsv(requireValue(env.MCP_OWNER_OAUTH_SCOPES, "MCP_OWNER_OAUTH_SCOPES"), "MCP_OWNER_OAUTH_SCOPES"),
+    accessTokenTtlSeconds: parsePositiveInteger(env.MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS, "MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS"),
+    refreshTokenTtlSeconds: parsePositiveInteger(env.MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS, "MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS"),
+    resourceName: requireValue(env.MCP_OWNER_RESOURCE_NAME, "MCP_OWNER_RESOURCE_NAME"),
+  };
+}
+
 export function createEdgeControlPlaneRuntime(
   env: EdgeControlPlaneEnv,
   storage: OwnerOAuthStorage,
@@ -395,17 +406,10 @@ export function createEdgeControlPlaneRuntime(
     ReturnType<NonNullable<EdgeMcpControlPlaneOptions["browserOnlyClose"]>>,
   browserOnlyOpenSse?: true,
 ): EdgeControlPlaneRuntime {
-  const publicBaseUrl = parsePublicBaseUrl(requireValue(env.MCP_PUBLIC_BASE_URL, "MCP_PUBLIC_BASE_URL"));
-
-  const scopes = parseCsv(requireValue(env.MCP_OWNER_OAUTH_SCOPES, "MCP_OWNER_OAUTH_SCOPES"), "MCP_OWNER_OAUTH_SCOPES");
+  const settings = edgeOwnerSettings(env);
   const owner = new EdgeOwnerOAuth(storage, {
     ...(env.MCP_OWNER_TOKEN?.trim() ? { ownerSecret: env.MCP_OWNER_TOKEN.trim() } : {}),
-    publicBaseUrl,
-    mcpPath: "/mcp",
-    scopes,
-    accessTokenTtlSeconds: parsePositiveInteger(env.MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS, "MCP_OWNER_ACCESS_TOKEN_TTL_SECONDS"),
-    refreshTokenTtlSeconds: parsePositiveInteger(env.MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS, "MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS"),
-    resourceName: requireValue(env.MCP_OWNER_RESOURCE_NAME, "MCP_OWNER_RESOURCE_NAME"),
+    ...settings,
   }, ownerAuthorityMutation);
   const authenticator: EdgeAuthenticator = owner;
   const oauth: EdgeOAuthRouteHandler = owner;

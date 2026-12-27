@@ -282,13 +282,27 @@ Never reconnect to resume it. This exchange proves that the client replied
 during the check. It cannot prove human presence, continued connectivity
 after the reply or exclusion of host effects between checks.
 
-A future integration must route every identity, client, repository and
-revocation mutation through the same transactional actor. It must cancel
-on disconnect, timeout or loss of the actor and fence host effects while
-confirmation is uncertain. A committed change to a watched record ends the
-observation even if its value is restored. A storage path outside this
-actor can hide an intervening change. Prove coverage and the authenticated
-channel independently before use. Session evidence does not establish
+The import-only `firstOwnerGateway` fixture uses the gateway's OAuth issuer
+settings and connects its account store and OAuth runtime to the same
+transactional observer. The observer settings exclude the owner secret.
+A lazy runtime rebuild must retain the same storage. A committed change to
+a watched record, including revocation or a repository rename, invalidates
+the marker in the same transaction. Restoring the value does not restore the
+observation. A validation without a write or a transaction that rolls back
+does not invalidate the marker.
+
+Construct the fixture once on a new storage handle. The same handle cannot
+mix an ordinary gateway and a gateway under observation, in either order.
+This in-memory check is local to one JavaScript isolate. It cannot detect
+another handle, another process or a writer using the underlying storage
+directly. The registered Worker does not import this factory, create a
+session observer or expose an observation route.
+
+Before any operational use, prove that **every** identity, client, project
+and revocation mutation uses the same transactional actor. A storage path
+outside it can hide an intervening change. Independently authenticate the
+channel and fence host effects throughout any uncertainty, including loss
+of the actor, a disconnect or timeout. Session evidence cannot establish
 human presence, continuous writer exclusion or rollback readiness.
 
 The laboratory witness receives the phase, SHA, intent digest and challenge
