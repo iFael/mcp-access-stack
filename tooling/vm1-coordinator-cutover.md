@@ -116,6 +116,42 @@ window must fit within it. Revocation fences forward actions. Keep all three
 files protected against replacement by the producer, controller, reader and
 release service. Files contain no credential material.
 
+### Owner observation without an execution grant
+
+The manual [owner observation](../.github/workflows/vm1-owner-intent.yml)
+has no repository permissions, checkout, deployment environment or host
+connection. It reads two public inputs, `expected_main_sha` and
+`intent_sha256`. Give the owner the human-readable action, repository,
+origin, target, expiry and intended effect to review independently before
+dispatch. Never paste the local documents, identities or credentials into
+Actions. For qualification use only disposable inputs marked as a rehearsal.
+
+1. Pin the verified workflow bytes and the exact protected main commit
+   with a successful first push CI run. Build `vm1_owner_intent.Intent`
+   in a separate trusted verifier. Bind a fresh challenge, decision UUID,
+   supervisor digest and uninterrupted lease to the exact membership bytes.
+   Preparation uses the exact plan. For a later action use a fresh window
+   and the compact output of `approve_scope(record, action)` from the
+   independent parent, including the previous receipt digest. An expired
+   preparation decision cannot be renewed by this process.
+2. Compute `Intent.commitment(now_ms)` locally. The owner uses the exact
+   commit and digest once on main. Record the new run ID. The first job
+   checks GitHub's actor and repository IDs, ref, attempt and input formats.
+   A second job exposes a digest bound to this run in its name. The digest
+   contains no private request fields in the clear.
+3. Call `observe` with the same request, run ID, trusted workflow bytes,
+   clock and live callbacks from one authenticated MCP V3 workspace.
+   Check the latest run, both jobs, push CI, current main, commit checks
+   and owner membership. On uncertainty stop and inspect that same run.
+   Never re-run to repair a missing observation.
+
+The report always has `authorizes=False`. An account dispatch can originate
+from automation. The observation proves neither human presence nor continuous
+membership. It cannot attest the Worker session, establish exclusivity,
+consume a decision or replace independent administrative confirmation.
+The verifier is outside the supervisor bundle. No host action, Worker
+reservation, publication or VM2 operation accepts this report as a grant.
+
 ### Independent parent
 
 Build the import-only supervisor library in the same clean, unprivileged
