@@ -213,7 +213,6 @@ class Preparation(unittest.TestCase):
         with self.assertRaises(ValueError):
             c.review()
 
-
     def test_live_approval_revocation_and_owner_loss(self):
         for event in ("owner", "role", "grant", "side", "modified", "decision", "plan", "membership",
                       "approval-date", "rehearsal", "challenge", "exclusion", "boot", "authority", "lease"):
@@ -513,18 +512,47 @@ class ProviderFailure(unittest.TestCase):
                 c.review(**{callback: unavailable})
 
 
-def claim(c):
+def preparing(c, record):
+    reserved = dict(c.auth.resolve()[0], planSha256=record["planSha256"], authority=record["authority"],
+                    channelWasActive=True, phase="reserved", status="running")
+    yield reserved
+    staged = dict(reserved, sealedSlot=record["sealedSlot"])
+    yield staged
+    anchored = dict(staged, sealedAdminAnchor=record["sealedAdminAnchor"])
+    for step in ("sealed_ready", "start_claimed"):
+        yield dict(anchored, sealedAdminPhase=step)
+    signal = dict(anchored, sealedAdminObservedInvocation=record["sealedInvocationId"])
+    for step in ("sealed_exited", "stop_claimed", "sealed_stopped"):
+        yield dict(signal, sealedAdminPhase=step)
+    cleaned = dict(signal, sealedAdminPhase="sealed_stopped", sealedInvocationId=record["sealedInvocationId"])
+    yield cleaned
+    checked = dict(cleaned, stageFingerprint=record["stageFingerprint"])
+    for step in ("reserved", "pausing", "paused"):
+        yield dict(checked, phase=step)
+    saved = dict(checked, ledgerSha256=record["ledgerSha256"], snapshotSha256=record["snapshotSha256"])
+    for step in ("snapshot_verified", "installing"):
+        yield dict(saved, phase=step)
+
+
+def claim(c, *, advance=True):
     phase = c.review(keep=True)
+    c.history.update(consumed=c.history["consumed"] | {c.op, c.intent.decision_id, c.approval},
+                     operationIds=(c.op,))
     if c.action == "prepare":
         record = prepared(c)
         record.update(status="running", phase="installing")
+        c.history.update(recordedAt=c.w.now)
+        if advance:
+            for evidence in preparing(c, record):
+                c.history["record"] = evidence
+                phase.check_claimed(evidence)
     else:
         record = deepcopy(c.history["record"])
+        phase.check_claimed(record)
         proof = resolve(c.auth, record, c.action)
-        record[c.action] = dict(proof, phase="start_api" if c.action == "activate" else "fence")
+        record[c.action] = dict(proof, phase="release_api" if c.action == "activate" else "fence")
     validate_checkpoint(record)
-    c.history.update(consumed=c.history["consumed"] | {c.op, c.intent.decision_id, c.approval},
-                     operationIds=(c.op,), record=deepcopy(record), recordedAt=c.w.now)
+    c.history.update(record=deepcopy(record), recordedAt=c.w.now)
     return phase, record
 
 
@@ -587,8 +615,15 @@ class LiveClaim(unittest.TestCase):
             next_phase(c, r, action)
             window, running = claim(c)
             window.check_claimed(running)
-            if action == "revert":
-                c.history["currentSha"] = LEGACY_RELEASE[0]
+            for step in (["switch", "release_api"] if action == "revert" else []) + [
+                    "start_api", "release_channel", "start_channel"]:
+                if step == "release_api":
+                    c.history["currentSha"] = LEGACY_RELEASE[0]
+                row = dict(running[action], phase=step)
+                if step in ("release_channel", "start_channel"):
+                    row["api"] = "a"*32
+                c.history["record"] = dict(running, **{action: row})
+                window.check_claimed(c.history["record"])
             r = dict(running, **{action: dict(running[action], phase="verified", api="a"*32, channel="b"*32)})
             c.history["record"] = r
             window.check_claimed(r)
@@ -606,7 +641,6 @@ class LiveClaim(unittest.TestCase):
             c.history["record"] = deepcopy(record)
             with self.subTest(action=action), self.assertRaises(ValueError):
                 phase.check_claimed(record)
-
 
     def test_exact_marker_pair_before_first_handover_write_then_no_regression(self):
         for action in ("activate", "revert"):
@@ -642,12 +676,12 @@ class LiveClaim(unittest.TestCase):
         next_phase(c, prepared(c), "activate")
         phase, record = claim(c)
         phase.check_claimed(record)
-        record["activate"]["phase"] = "release_api"
+        record["activate"]["phase"] = "start_api"
         c.history["record"] = record
+        phase.check_claimed(record)
+        record["activate"]["phase"] = "release_api"
         with self.assertRaises(ValueError):
             phase.check_claimed(record)
-
-
 
     def test_plan_deadline_and_recorded_evidence_cannot_drift(self):
         for change in ("expires", "channel", "snapshot", "ledger", "pointer", "verifier"):
@@ -668,6 +702,48 @@ class LiveClaim(unittest.TestCase):
                 record["sealedInvocationId"] = record["sealedAdminObservedInvocation"] = "f"*32
             c.history["record"] = deepcopy(record)
             with self.subTest(change=change), self.assertRaises(ValueError):
+                phase.check_claimed(record)
+
+    def test_slot_is_transient_only_after_a_matching_reservation(self):
+        for mode in ("missing", "wrong", "extra", "rewind", "drop", "skipped"):
+            c = Case()
+            phase, record = claim(c, advance=False)
+            reserved, staged, ready, start, *_ = preparing(c, record)
+            with self.assertRaises(ValueError):
+                validate_checkpoint(staged)
+
+            def feed(r):
+                c.history["record"] = deepcopy(r)
+                phase.check_claimed(r)
+
+            if mode != "missing":
+                feed(reserved)
+            if mode == "wrong":
+                staged["sealedSlot"]["files"][ARCHIVE][1] = "5"*64
+            if mode == "extra":
+                staged["unexpected"] = True
+            if mode in ("wrong", "extra", "missing"):
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    feed(staged)
+                continue
+            feed(staged)
+            if mode == "rewind":
+                feed(ready)
+                feed(start)
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                feed(dict(rewind=ready, drop=reserved, skipped=record)[mode])
+
+    def test_handover_cannot_jump_directly_to_verified(self):
+        for action in ("activate", "revert"):
+            c = Case()
+            next_phase(c, prepared(c), action)
+            phase, record = claim(c)
+            phase.check_claimed(record)
+            record[action].update(phase="verified", api="b"*32, channel="c"*32)
+            c.history["record"] = record
+            if action == "revert":
+                c.history["currentSha"] = LEGACY_RELEASE[0]
+            with self.subTest(action=action), self.assertRaises(ValueError):
                 phase.check_claimed(record)
 
 

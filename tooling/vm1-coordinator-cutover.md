@@ -206,7 +206,12 @@ changes to VM2 or reconciliation after a reboot.
    preserve all markers after archival. A partial claim requires review.
 6. After consumption, `check_claimed` compares the parent's exact expected
    receipt with the protected state, verifies every marker and repeats
-   the live checks. A handover can first show its untouched predecessor
+   the live checks. Check immediately after all claims and at each write.
+   During preparation the slot appears one write before the boot anchor.
+   Only the same live window can check that exact addition to its reserved
+   receipt. Verify both slot identities and both hashes. The persisted
+   validator still refuses to resume an incomplete checkpoint.
+   A handover first shows its untouched predecessor
    between reservation and the first journal write. A phase cannot move
    backwards or switch the pointer back. Only a separately approved
    reversal can return the previous release. The window closes permanently

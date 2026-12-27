@@ -6,9 +6,10 @@ original maintenance lock. None of this module is in the supervisor bundle.
 import secrets
 
 from maintenance_with_sealed_slot import (
-    PRIVATE_LEDGER, PURPOSE, RECOVERY_CLAIMS, REPOSITORY, RUNNING_PHASES, before_handover,
+    PRIVATE_LEDGER, PURPOSE, RECOVERY_CLAIMS, REPOSITORY, before_handover, pointer_intent,
     receipt_bytes, validate_checkpoint,
 )
+from sealed_slot import validate_slot_record
 from vm1_authority import Authority, compact, digest, document, require
 from vm1_handover import approve_scope, resolve
 from vm1_membership import BINDING, Membership, PROJECT, continuity, exact
@@ -132,6 +133,7 @@ class _Window(Membership):
                 and self.approved <= self._now() < self.until <= self.row["expiresAt"])
         self.initial = None
         self.last_receipt = 0
+        self.reserved = None
         self.step = -1
         self.preserved = {}
         self.switched = False
@@ -194,11 +196,43 @@ class _Window(Membership):
             last = approved
         return frozenset(ids)
 
+    def _prepare_rank(self, record):
+        # Verifier.run saves the slot before AdminJournal.arm records the
+        # boot. Accept that exact append only inside this live window.
+        # The ordinary persisted checkpoint validator stays strict.
+        stage = record["phase"]
+        if "sealedSlot" in record and "sealedAdminPhase" not in record:
+            base = dict(record)
+            slot = base.pop("sealedSlot")
+            require(self.reserved == receipt_bytes(base))
+            validate_slot_record(slot, pointer_intent(self.plan, self.row["planSha256"]))
+            stage = "staged"
+        else:
+            validate_checkpoint(record)
+            if stage == "reserved":
+                if "sealedSlot" not in record:
+                    require(type(record["channelWasActive"]) is bool)
+                    self.reserved = receipt_bytes(record)
+                elif "stageFingerprint" in record:
+                    stage = "qualified"
+                elif "sealedInvocationId" in record:
+                    stage = "cleaned"
+                else:
+                    stage = record["sealedAdminPhase"]
+            elif stage == "installing" and "pointerIntent" in record:
+                stage = "switch"
+        rank = ("reserved", "staged", "sealed_ready", "start_claimed", "sealed_exited",
+                "stop_claimed", "sealed_stopped", "cleaned", "qualified", "pausing", "paused",
+                "snapshot_verified", "installing", "switch", "prepared").index(stage)
+        require(rank <= self.step + 1)
+        return rank
+
     def _claimed(self, live, expected, binding, signed):
         """Check the exact new receipt and every marker under the same lock."""
         record = live["record"]
         require(receipt_bytes(record) == expected)
-        validate_checkpoint(record)
+        if self.action != "prepare":
+            validate_checkpoint(record)
         require(not RECOVERY_CLAIMS.intersection(record))
         exact(record["authority"], binding)
         instant = live["recordedAt"]
@@ -210,6 +244,7 @@ class _Window(Membership):
         if self.action != "prepare" and self.action not in record:
             require(self.last_receipt == 0 and (expected, instant) == self.initial
                     and live["currentSha"] == self.head)
+            self.reserved = expected
             return
         require(max(self.last_receipt, self.approved) <= instant <= self._now() and record["pauseChannel"] is True)
         self.last_receipt = instant
@@ -222,7 +257,7 @@ class _Window(Membership):
             plan = self.plan
             exact({key: record[key] for key in plan}, plan)
             stable = {k: v for k, v in record.items() if k not in ("status", "phase", "sealedAdminPhase")}
-            rank = (*RUNNING_PHASES, "prepared").index(record["phase"])
+            rank = self._prepare_rank(record)
             self.terminal = record["phase"] == "prepared"
             allowed = (self.head,) if self.terminal else (old,)
             if record["phase"] == "installing" and "pointerIntent" in record:
@@ -233,8 +268,20 @@ class _Window(Membership):
             exact({k: handover[k] for k in signed}, signed)
             stable = {k: v for k, v in handover.items() if k != "phase"}
             step = handover["phase"]
-            rank = ("stop_channel", "stop_api", "fence", "switch", "release_api",
-                    "start_api", "release_channel", "start_channel", "verified").index(step)
+            require(self.reserved == self.initial[0])
+            sequence = ["release_api", "start_api", "release_channel"]
+            if record["channelWasActive"]:
+                sequence.append("start_channel")
+            sequence.append("verified")
+            if self.action == "revert":
+                # Only stop readers that were actually started. The normal
+                # host preflight independently verifies the invocation pair.
+                sequence = ["stop_channel", "stop_api", "fence", "switch", *sequence]
+            rank = sequence.index(step)
+            if self.step == -1 and self.action == "revert":
+                require(step == "fence" or ("activate" in record and step in ("stop_channel", "stop_api")))
+            else:
+                require(rank <= self.step + 1)
             self.terminal = step == "verified"
             allowed = (self.head,)
             if self.action == "revert":
