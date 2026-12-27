@@ -14,6 +14,10 @@ from vm1_authority import compact, digest, require
 
 # Same ordered DDL and migration SQL as SqliteReleaseLedger.verifyV5.
 DDL = "ae335bc134c99fc64ca3618dd5daf56ee7bcf49413a3ff197a6313ecba442c68"
+# Both readers register beta80-sequence.v1 in the ReleaseOrchestrator constructor.
+# A missing entry would cause a write on the first start after the snapshot.
+BLUEPRINT_SHA256 = "ac7ca1476cfcfcd664738f05e70d03c553abc79b52577f5a5cda416220a2d326"
+BLUEPRINT_BYTES = 4245
 CHECKSUMS = (
     "ce6c3ef8bf8182bcfe7d9b06e5f1a9d0e240f3cf9d89ef155fd00930763f187e",
     "57ffc469c1647aee925bcca968d8567ad414dc03490689f47909d5aedb3e232a",
@@ -33,6 +37,12 @@ def verify_schema(db):
             == list(enumerate(CHECKSUMS, 1)))
     require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
             and db.execute("PRAGMA foreign_key_check").fetchone() is None)
+    blueprint = db.execute(
+        "SELECT CAST(definition_json AS BLOB) FROM workflow_blueprints "
+        "WHERE blueprint_id=? AND version=? AND sha256=? AND typeof(definition_json)='text' "
+        "AND length(CAST(definition_json AS BLOB))=?",
+        ("mcp-v3-public-release", 1, BLUEPRINT_SHA256, BLUEPRINT_BYTES)).fetchone()
+    require(blueprint is not None and digest(blueprint[0]) == BLUEPRINT_SHA256)
     assert_settled(db)
     for query in (
         "SELECT 1 FROM release_runs WHERE status='planned'",

@@ -457,6 +457,13 @@ These observations require the host process and mount namespaces and
 complete procfs visibility. A failed observation is inconclusive. Do not
 change access rights to obtain a passing result.
 
+Both readers register the same immutable `mcp-v3-public-release` v1
+definition during startup. An absent definition would trigger an insert
+after the snapshot. The supervisor checks the registered checksum and the
+exact definition bytes before the verifier starts and on each v5 check.
+If either check fails, keep the original reader in place and investigate.
+Never seed or repair the production ledger during maintenance.
+
 The API can register an independently authorized Worker decision at startup.
 Even a dangling binding under `worker-reservation` stops the Linux parent.
 It never reads, spends or removes this binding. Resolve it under the

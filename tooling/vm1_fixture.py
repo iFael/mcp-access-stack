@@ -33,7 +33,19 @@ NOW = 1_800_000_000
 OLD, NEW = "1" * 40, "2" * 40
 
 
-def ledger(path):
+def startup_blueprint():
+    # The legacy reader registers this data literal after applying migrations.
+    # Parse only the fixture's simple object keys and trailing commas, without
+    # loading any executable code from the release.
+    source = (STORAGE.parent / "workflows/beta80-sequence.v1.ts").read_text()
+    literal = source.split("beta80ReleaseBlueprint: ReleaseWorkflowBlueprint = ", 1)[1].strip().removesuffix(";")
+    quoted = re.sub(r"(?m)^(\s*)(\w+):", r'\1"\2":', literal)
+    data = json.loads(re.sub(r",(\s*[\]}])", r"\1", quoted))
+    definition = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return data["id"], data["version"], digest(definition.encode()), definition
+
+
+def migrated(path):
     schema = (STORAGE / "sqlite-release-ledger.ts").read_text()
     sql = re.search(r"CREATE TABLE IF NOT EXISTS schema_migrations [^;]+;", schema)[0]
     migrations = re.findall(r"version: (\d+),\s*sql: " + chr(96) + "([^" + chr(96) + "]+)" + chr(96),
@@ -46,6 +58,13 @@ def ledger(path):
             db.executescript(migration)
             db.execute("INSERT INTO schema_migrations VALUES(?,?,?)",
                        (int(version), digest(migration.encode()), "fixture"))
+        db.commit()
+
+
+def ledger(path):
+    migrated(path)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("INSERT INTO workflow_blueprints VALUES(?,?,?,?,'fixture')", startup_blueprint())
         db.commit()
     check_v5(path)
 
