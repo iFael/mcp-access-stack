@@ -139,6 +139,22 @@ test inserts the following events in a temporary database.
 | 2 | `worker.inherited_attempt` | `paused_outcome_unknown` | A single claim was recorded before a possible request. Delivery is unknown. |
 | 3 | `worker.inherited_observation` | `paused_outcome_unknown` | The immediate successor was observed with the original deployment still active. Attribution and exclusivity remain unproved. |
 
+The [offline journal](../tooling/testing/edge-plan-inherited-journal.mjs)
+uses a disposable Linux v5 ledger with a single reservation. It has no
+production entry point. Each transition checks the actual database file,
+schema, migration checksums, scope and complete histories under
+`BEGIN IMMEDIATE`. It compares the synthetic owner, decision, lease,
+artifact, workflow and Worker state on fresh challenges. The conditional
+update, event and audit entry commit together. A withdrawal before commit
+rolls them all back. A separate transaction verifies the committed bytes.
+An interrupted or inconclusive result never authorizes another attempt.
+
+Four child processes compete for each transition in the Linux test. The
+first winner loses its response after commit. The second transition can
+record an observed successor only. The old version still carries the full
+traffic allocation. These tests do not establish who sent a request,
+exclude other publishers, settle a run or change the installed reader.
+
 Compare the exact scope, blueprint, event sequence, time, actor and
 canonical payload of both streams. Keep every attempted operation on hold
 across restarts and after the decision expires. A later review can report
