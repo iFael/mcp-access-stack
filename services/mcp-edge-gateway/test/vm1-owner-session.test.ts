@@ -1,0 +1,238 @@
+import { afterEach, describe, expect, it, jest } from "@jest/globals";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { EdgeAccountStore, type AccountStorage } from "../src/control-plane/account-store.js";
+import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
+import { firstOwnerSession } from "../src/control-plane/vm1-owner-session.js";
+
+class Store implements AccountStorage {
+  rows = new Map<string, unknown>();
+  private tail = Promise.resolve();
+  beforeCommit?: () => void;
+  async put(k: string, v: unknown) { this.rows.set(k, structuredClone(v)); }
+  async get<T>(k: string) { return structuredClone(this.rows.get(k)) as T | undefined; }
+  async delete(k: string) { return this.rows.delete(k); }
+  transaction<T>(fn: (tx: AccountStorage) => Promise<T>) {
+    const result = this.tail.then(async () => {
+      const tx = new Store();
+      tx.rows = structuredClone(this.rows);
+      const value = await fn(tx);
+      this.beforeCommit?.();
+      this.rows = tx.rows;
+      return value;
+    });
+    this.tail = result.then(() => undefined, () => undefined);
+    return result;
+  }
+}
+
+const repositoryId = "repo_a3c7aaa6-9fb9-4d06-ba79-29f3c4cf1767";
+const originSha = "1e9cf46ad49287450d03ca697655e141abc89aed";
+const purpose = "vm1-first-session-v1";
+const challenge = () => randomBytes(32).toString("hex");
+const denied = "First VM1 owner session unavailable";
+
+async function example() {
+  const raw = new Store();
+  const origin = "https://issuer.invalid/";
+  const api = origin + "mcp";
+  const config = { publicBaseUrl: new URL(origin), mcpPath: "/mcp", ownerSecret: challenge(),
+    resourceName: "unit", scopes: ["workspaces:read"], accessTokenTtlSeconds: 90, refreshTokenTtlSeconds: 180 };
+  const observer = firstOwnerSession(raw, config);
+  const accounts = new EdgeAccountStore(observer.storage);
+  const owner = await accounts.createSingleUserIdentity("Local test owner");
+  const created = await accounts.createRepository(owner.id, "mcp-access-stack");
+  const project = "account:repository:" + repositoryId;
+  await raw.put(project, { ...created, id: repositoryId });
+  const login = new EdgeOwnerOAuth(observer.storage, config);
+  await login.activateSingleUser(owner.id);
+  const post = (path: string, body: string | URLSearchParams) => login.handle(
+    new Request(origin + path, { method: "POST", body }));
+  const redirect_uri = "http://127.0.0.1:32451/test";
+  const registered = await post("register", JSON.stringify({ client_name: "Disposable", redirect_uris: [redirect_uri] }));
+  const { client_id } = await registered!.json() as { client_id: string };
+  const fields = { client_id, resource: api, redirect_uri };
+  const verifier = challenge();
+  const auth = await post("authorize", new URLSearchParams({ ...fields, state: challenge(), response_type: "code",
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256",
+    owner_password: config.ownerSecret, scope: "workspaces:read" }));
+  const code = new URL(auth!.headers.get("location")!).searchParams.get("code")!;
+  const issued = await post("token", new URLSearchParams({ ...fields, code, grant_type: "authorization_code", code_verifier: verifier }));
+  const { access_token, refresh_token } = await issued!.json() as { access_token: string; refresh_token: string };
+  const revoke = (token = access_token) => post("revoke", new URLSearchParams({ token }));
+  await revoke(refresh_token);
+  const channel = new AbortController();
+  const request = new Request(api, { signal: channel.signal, headers: { authorization: "Bearer " + access_token } });
+  const scope = { kind: purpose, repositoryId, ownerId: owner.id, operationId: randomUUID(), action: "prepare",
+    originSha, mainSha: "a".repeat(40), intentSha256: challenge(), challengeSha256: challenge(),
+    issuedAt: Date.now() - 1000, expiresAt: Date.now() + 120000 };
+  return { observer, raw, config, scope, login, project, channel, request, revoke, clientKey: "owner:client:" + client_id };
+}
+
+afterEach(() => { jest.restoreAllMocks(); });
+
+describe("First VM1 observation (not registered or routable)", () => {
+  it.each(["prepare", "activate", "revert"])("binds the verified session to %s and emits no owner or secret", async action => {
+    const { observer, raw, config, scope, request } = await example();
+    const bound = { ...scope, action };
+    const session = await observer.open(request, bound);
+    try {
+      const nonce = challenge();
+      const report = await session.check(nonce, 1);
+      const pin = createHash("sha256").update(JSON.stringify(Object.values(bound))).digest("hex");
+      expect(report).toEqual({ kind: "vm1-first-session-check-v1", observationId: expect.any(String),
+        scopeSha256: pin, challenge: nonce, sequence: 1, issuedAt: expect.any(Number),
+        sessionExpiresAt: expect.any(Number), active: true, authorizes: false });
+      expect(report.sessionExpiresAt).toBeLessThan(scope.expiresAt);
+      expect((await session.check(challenge(), 2)).observationId).toBe(report.observationId);
+      expect(JSON.stringify(report)).not.toContain(scope.ownerId);
+      await expect(firstOwnerSession(raw, config).open(request, bound)).rejects.toThrow(denied);
+    } finally { session.close(); }
+    await expect(session.check(challenge(), 3)).rejects.toThrow(denied);
+    await expect(firstOwnerSession(raw, config).open(request, bound)).rejects.toThrow(denied);
+  });
+  it.each(["logout", "disconnect", "rotation", "project", "owner", "identity", "client", "replay", "order", "failure", "expiration"])(
+    "ends observation on %s, including a restored value", async reason => {
+      const { observer, raw, scope, request, revoke, channel, project, login, clientKey } = await example();
+      const session = await observer.open(request, scope);
+      const nonce = challenge();
+      const first = await session.check(nonce, 1);
+      if (reason === "logout") await revoke();
+      if (reason === "disconnect") channel.abort();
+      if (reason === "rotation") await login.rotateOwnerPassword(challenge());
+      if (["project", "owner", "client", "identity"].includes(reason)) {
+        const key = reason === "client" ? clientKey : reason === "project" ? project :
+          reason === "owner" ? "account:user:" + scope.ownerId : "owner:user-id:v1";
+        const value = await observer.storage.get(key);
+        await observer.storage.delete(key);
+        await observer.storage.put(key, value);
+      }
+      if (reason === "failure") raw.beforeCommit = () => { throw Error("private"); };
+      if (reason === "expiration") jest.spyOn(Date, "now").mockReturnValue(first.sessionExpiresAt);
+      await expect(session.check(reason === "replay" ? nonce : challenge(), reason === "order" ? 3 : 2)).rejects.toThrow(denied);
+      expect(session.signal.aborted).toBe(true);
+      delete raw.beforeCommit;
+      jest.restoreAllMocks();
+      await expect(session.check(challenge(), 2)).rejects.toThrow(denied);
+    });
+  it("commits at most one claim and keeps it spent across restart or a changed challenge", async () => {
+    const { observer, raw, config, request, scope } = await example();
+    const before = new Set(raw.rows.keys());
+    const attempts = await Promise.allSettled([observer.open(request, scope),
+      firstOwnerSession(raw, config).open(request, { ...scope, intentSha256: challenge() })]);
+    expect(attempts.map(a => a.status).sort()).toEqual(["fulfilled", "rejected"]);
+    const inserted = [...raw.rows.keys()].filter(k => !before.has(k));
+    expect(inserted).toHaveLength(1);
+    for (const attempt of attempts) if (attempt.status === "fulfilled") {
+      try {
+        const report = await attempt.value.check(challenge(), 1);
+        expect(raw.rows.get(inserted[0]!)).toBe(report.observationId);
+        await expect(observer.storage.delete(inserted[0]!)).rejects.toThrow(denied);
+        await expect(observer.storage.put(inserted[0]!, null)).rejects.toThrow(denied);
+      } finally { attempt.value.close(); }
+    }
+    const resumed = firstOwnerSession(raw, config);
+    await expect(resumed.open(request, { ...scope, challengeSha256: challenge() })).rejects.toThrow(denied);
+  });
+  it("marks an ambiguous connection loss at claim commit as spent", async () => {
+    const { observer, raw, scope, request, channel, config } = await example();
+    const nextRequest = new Request(request.url, { headers: request.headers });
+    raw.beforeCommit = () => channel.abort();
+    await expect(observer.open(request, scope)).rejects.toThrow(denied);
+    delete raw.beforeCommit;
+    await expect(firstOwnerSession(raw, config).open(nextRequest, scope)).rejects.toThrow(denied);
+  });
+  it("does not read a mutable scope or mutable headers after opening", async () => {
+    const { observer, request, scope } = await example();
+    const original = createHash("sha256").update(JSON.stringify(Object.values(scope))).digest("hex");
+    const observing = observer.open(request, scope);
+    request.headers.delete("authorization");
+    scope.action = "activate";
+    scope.expiresAt = 1;
+    const session = await observing;
+    try {
+      expect((await session.check(challenge(), 1)).scopeSha256).toBe(original);
+    } finally { session.close(); }
+  });
+  it("terminates both outstanding probes on overlap", async () => {
+    const { observer, request, scope } = await example();
+    const session = await observer.open(request, scope);
+    const checks = await Promise.allSettled([session.check(challenge(), 1), session.check(challenge(), 2)]);
+    expect(checks.map(r => r.status)).toEqual(["rejected", "rejected"]);
+    expect(session.signal.aborted).toBe(true);
+  });
+  it("signals expiry without a further request or mutation", async () => {
+    const { observer, request, scope } = await example();
+    jest.useFakeTimers();
+    try {
+      const session = await observer.open(request, { ...scope, expiresAt: Date.now() + 1000 });
+      jest.advanceTimersByTime(999);
+      expect(session.signal.aborted).toBe(false);
+      jest.advanceTimersByTime(1);
+      expect(session.signal.aborted).toBe(true);
+      await expect(session.check(challenge(), 1)).rejects.toThrow(denied);
+    } finally { jest.useRealTimers(); }
+  });
+  it.each(["slow", "backwards"])("refuses a %s clock on reading authority", async mode => {
+    const { raw, observer, request, scope } = await example();
+    const session = await observer.open(request, scope);
+    const now = Date.now();
+    raw.beforeCommit = () => { jest.spyOn(Date, "now").mockReturnValue(now + (mode === "slow" ? 20000 : -1000)); };
+    await expect(session.check(challenge(), 1)).rejects.toThrow(denied);
+    expect(session.signal.aborted).toBe(true);
+  });
+  it("rejects a wrong resource, modified signature, missing pin or missing OAuth client without repair", async () => {
+    const { observer, request, scope, raw, clientKey } = await example();
+    const wrong = new Request(request.url + "?other", { headers: request.headers });
+    await expect(observer.open(wrong, scope)).rejects.toThrow(denied);
+    const badHeaders = { authorization: request.headers.get("authorization")! + "a" };
+    await expect(observer.open(new Request(request.url, { headers: badHeaders }), scope)).rejects.toThrow(denied);
+    for (const key of ["owner:user-id:v1", "owner:credential-material:v1", clientKey]) {
+      const previous = raw.rows.get(key);
+      expect(previous).toBeDefined();
+      raw.rows.delete(key);
+      const expected = structuredClone(raw.rows);
+      await expect(observer.open(request, scope)).rejects.toThrow(denied);
+      expect(raw.rows).toEqual(expected);
+      raw.rows.set(key, previous);
+    }
+  });
+  it("refuses incorrect scope before recording anything", async () => {
+    const { observer, scope, raw, request } = await example();
+    const before = structuredClone(raw.rows);
+    for (const delta of [
+      { action: "publish" }, { mainSha: originSha }, { mainSha: "0".repeat(40) }, { mainSha: scope.mainSha + "\n" },
+      { originSha: scope.mainSha }, { kind: "legacy" }, { repositoryId: "repo_" + randomUUID() },
+      { ownerId: "usr_" + randomUUID() }, { intentSha256: "1" }, { challengeSha256: "0".repeat(64) },
+      { operationId: "other" }, { issuedAt: Date.now() + 60000 }, { expiresAt: Date.now() }, { expiresAt: Date.now()+1800000 },
+      { extra: true }, { action: "revert\n" },
+    ]) await expect(observer.open(request, { ...scope, ...delta })).rejects.toThrow(denied);
+    expect(raw.rows).toEqual(before);
+  });
+  it("does not consume a decision for an absent or revoked principal", async () => {
+    const { observer, scope, raw, request, revoke } = await example();
+    await revoke();
+    const before = structuredClone(raw.rows);
+    await expect(observer.open(request, scope)).rejects.toThrow(denied);
+    await expect(observer.open(new Request(request.url), scope)).rejects.toThrow(denied);
+    expect(raw.rows).toEqual(before);
+  });
+  it("refuses confirmation when the connection is lost during commit", async () => {
+    const { observer, raw, scope, request, channel } = await example();
+    const session = await observer.open(request, scope);
+    raw.beforeCommit = () => channel.abort();
+    await expect(session.check(challenge(), 1)).rejects.toThrow(denied);
+    expect(session.signal.aborted).toBe(true);
+  });
+  it("ignores unrelated writes and rolls back an aborted change atomically", async () => {
+    const { observer, scope, request, project } = await example();
+    const session = await observer.open(request, scope);
+    try {
+      await observer.storage.put("test:other", true);
+      await expect(observer.storage.transaction(async tx => {
+        await tx.delete(project);
+        throw Error("transaction cancelled");
+      })).rejects.toThrow("transaction cancelled");
+      expect((await session.check(challenge(), 1)).active).toBe(true);
+    } finally { session.close(); }
+  });
+});

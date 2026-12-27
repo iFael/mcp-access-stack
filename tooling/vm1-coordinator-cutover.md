@@ -232,6 +232,35 @@ digest of the entire intent binds that challenge. A new process cannot
 reuse an earlier dispatch even if every file is restored. The parent must
 also retain durable revocations and all consumed IDs across processes.
 
+The [MCP V3 observer](../services/mcp-edge-gateway/src/control-plane/vm1-owner-session.ts)
+and [VM1 receiver](vm1_first_session.py) are dormant. No server route, host
+transport, workflow or installed component calls them. In the laboratory
+the trusted parent supplies `owner_session` separately from the administrator
+and the owner workflow. Keep the original authenticated request open.
+The issuer verifies it with its existing OAuth authority, checks the
+pinned user, registered client and project ownership, and consumes the
+operation and phase once, even if the response is lost. A later phase
+needs its own observation and approvals. A restart cannot resume one.
+
+Both ends hash the same ordered array of ASCII values using compact JSON
+and SHA-256. The array contains the protocol name, repository ID, owner ID,
+operation ID, phase, original SHA, candidate SHA, intent digest, challenge
+digest, start and expiration in Unix milliseconds. Each check echoes a
+fresh random challenge and increasing sequence. The receiver pins the
+observation ID and the earlier of the access and attempt expirations.
+No token crosses this boundary. Every valid answer says
+`authorizes: false`. Check before and after witnessing, around each
+receipt check and again before leaving the context.
+
+A future integration must route every identity, client, repository and
+revocation mutation through the same transactional actor. It must cancel
+on disconnect, timeout or loss of the actor and fence host effects while
+confirmation is uncertain. A committed change to a watched record ends the
+observation even if its value is restored. A storage path outside this
+actor can hide an intervening change. Prove coverage and the authenticated
+channel independently before use. Session evidence does not establish
+human presence, continuous writer exclusion or rollback readiness.
+
 The laboratory witness receives the phase, SHA, intent digest and challenge
 digest. Only the first three are workflow inputs. After the protected
 dispatch completes, the independent administrator verifies the exact
