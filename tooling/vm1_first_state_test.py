@@ -83,7 +83,7 @@ def machine(action="prepare"):
         # Simulated platform and uid. The file descriptors, kernel lock, metadata,
         # protected ledger markers and on-disk receipt reader are real.
         with patch.object(local, "STATE", outer), patch.object(local, "RUNTIME", runtime), \
-                patch.object(local, "LEGACY_GROUP", os.getegid()), patch.object(local, "verify_proc"), \
+                patch.object(local, "LEGACY_GROUP", os.getegid()), patch("vm1_exclusion.verify_proc"), \
                 patch.object(LinuxHost, "_platform", return_value=os.getegid()), \
                 patch.object(LinuxHost, "boot_id", return_value=case.w.boot), \
                 pointer_maintenance_lock(outer):

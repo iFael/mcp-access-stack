@@ -1,6 +1,4 @@
 """Read-only Linux evidence for the disabled first update. No host entry point."""
-import errno
-import fcntl
 import os
 from pathlib import Path
 import stat
@@ -11,40 +9,13 @@ from maintenance_with_sealed_slot import RUNTIME, STATE, UUID, matches, pointer_
 from sealed_slot import fingerprint
 from vm1_authority import compact, document, require
 from vm1_coordinator import Coordinator
-from vm1_exclusion import verify_proc
+from vm1_exclusion import kernel_lock
 from vm1_handover import consumed
 from vm1_host import LinuxHost
 from vm1_membership import BINDING, LIVE_MS, continuity, exact
 from vm1_owner_intent import nonzero
 from vm1_package import owned_directory
 from vm1_provision import LEGACY_GROUP, LEGACY_RELEASE, ORIGINAL_POINTER, checked_current, legacy_records
-
-
-def _kernel_lock(path):
-    """Match the original descriptor and this process's whole-file write lock.
-
-    A stable inode alone also matches an open but unlocked descriptor. Do not
-    attempt flock here. Reacquiring the lock could hide a lost lease.
-    """
-    verify_proc()
-    info = path.lstat()
-    descriptors = []
-    for entry in os.listdir("/proc/self/fd"):
-        try:
-            fd = int(entry)
-            if os.path.samestat(os.fstat(fd), info):
-                descriptors.append(fd)
-        except OSError as err:
-            # The directory fd from listdir itself has normally been closed.
-            require(err.errno == errno.EBADF and not os.path.lexists("/proc/self/fd/" + entry))
-    fd, = descriptors
-    require(not os.get_inheritable(fd) and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR)
-    resource = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
-    with Path("/proc/self/fdinfo", str(fd)).open(encoding="ascii") as rows:
-        locks = [line.split() for line in rows if line.startswith("lock:")]
-    require(locks == [["lock:", "1:", "FLOCK", "ADVISORY", "WRITE", str(os.getpid()), resource, "0", "EOF"]]
-            and fingerprint(info) == fingerprint(os.fstat(fd)) == fingerprint(path.lstat()))
-    return fd, fingerprint(info)
 
 
 def _sealed(c):
@@ -85,7 +56,7 @@ def _sample(host, c, request, baseline, authority, subject):
             and host.runtime == c.root == RUNTIME and c.current == RUNTIME / "current"
             and c.path == host.state / (c.intent["operationId"] + ".json")
             and host._baseline == baseline == host._history() and c.lease(c.intent) is True)
-    lock = _kernel_lock(STATE / "maintenance.lock")
+    lock = kernel_lock(STATE / "maintenance.lock")
     require(lock[1] == baseline[1])
     legacy, successes = legacy_records(STATE, original=True)
     require(successes.count(c.previous) == 1

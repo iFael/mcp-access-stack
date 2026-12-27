@@ -3,6 +3,8 @@
 Inspect metadata only. A point-in-time scan supplements the maintenance
 lease, writer policy and SQLite locking. It cannot prevent a future open.
 """
+import errno
+import fcntl
 import os
 from pathlib import Path
 import select
@@ -10,6 +12,7 @@ import stat
 
 from maintenance_with_sealed_slot import API
 from sealed_pid1 import INVOCATION
+from sealed_slot import fingerprint
 from vm1_authority import protected_directory, require
 from vm1_provision import READER_PROPS, exists, show
 
@@ -36,6 +39,33 @@ def verify_proc():
     require(len(entries) == 1 and entries[0][2] == b"proc" and
             not any(o.startswith(b"hidepid=") and o not in (b"hidepid=off", b"hidepid=0")
                     for o in entries[0][3].split(b",")))
+
+
+def kernel_lock(path):
+    """Match the original descriptor and this process's whole-file write lock.
+
+    A stable inode alone also matches an open but unlocked descriptor. Do not
+    attempt flock here. Reacquiring the lock could hide a lost lease.
+    """
+    verify_proc()
+    info = path.lstat()
+    descriptors = []
+    for entry in os.listdir("/proc/self/fd"):
+        try:
+            fd = int(entry)
+            if os.path.samestat(os.fstat(fd), info):
+                descriptors.append(fd)
+        except OSError as err:
+            # The directory fd from listdir itself has normally been closed.
+            require(err.errno == errno.EBADF and not os.path.lexists("/proc/self/fd/" + entry))
+    fd, = descriptors
+    require(not os.get_inheritable(fd) and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR)
+    resource = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+    with Path("/proc/self/fdinfo", str(fd)).open(encoding="ascii") as rows:
+        locks = [line.split() for line in rows if line.startswith("lock:")]
+    require(locks == [["lock:", "1:", "FLOCK", "ADVISORY", "WRITE", str(os.getpid()), resource, "0", "EOF"]]
+            and fingerprint(info) == fingerprint(os.fstat(fd)) == fingerprint(path.lstat()))
+    return fd, fingerprint(info)
 
 
 def numbers(folder):

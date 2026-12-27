@@ -20,7 +20,8 @@ SUPERVISOR = (*SHARED, "vm1_parent", "vm1_membership", "vm1_provision", "vm1_sta
               "vm1_exclusion", "vm1_handover", "vm1_ledger", "vm1_process", "vm1_readback",
               "vm1_reader_probe", "vm1_reader_units", "sealed_admin_journal", "sealed_admin_observer",
               "sealed_admin_policy", "sealed_admin_transport")
-MODES = {"": "vm1_provision", "--stage": "vm1_stage", "--supervisor": None}
+LAYOUT = (*SHARED, "vm1_provision", "vm1_exclusion", "vm1_layout")
+MODES = {"": "vm1_provision", "--stage": "vm1_stage", "--supervisor": None, "--layout": "vm1_layout"}
 
 
 def build(repo, source):
@@ -52,10 +53,16 @@ def _build(repo, source, entry, *, verify_git=False):
 
     # The supervisor is import-only. It never contains an executable
     # package entry, test doubles, worker payloads or site-specific data.
-    for name in SUPERVISOR if entry is None else (entry, *SHARED):
+    modules = SUPERVISOR if entry is None else (entry, *SHARED)
+    if entry == "vm1_layout":
+        # Import only. The administrator verifies the outer digest and
+        # independently compares the embedded unprivileged stage.
+        modules = LAYOUT
+        files["stage.pyz"] = _build(repo, source, "vm1_stage", verify_git=verify_git)
+    for name in modules:
         path = repo / "tooling" / (name + ".py")
-        files["__main__.py" if name == entry else path.name] = read(path)
-    for name in PAYLOAD if entry == "vm1_provision" else ():
+        files["__main__.py" if name == entry and name != "vm1_layout" else path.name] = read(path)
+    for name in PAYLOAD if entry in ("vm1_provision", "vm1_layout") else ():
         path = repo / ("deploy/linux" if name == UNIT else "tooling") / name
         data = read(path)
         require(digest(data) == STATIC_PINS[name])
@@ -71,7 +78,7 @@ def _build(repo, source, entry, *, verify_git=False):
 
 
 def main(args):
-    require(os.geteuid() != 0 and (len(args) == 2 or (len(args) == 3 and args[2] in ("--stage", "--supervisor"))))
+    require(os.geteuid() != 0 and (len(args) == 2 or (len(args) == 3 and args[2] in MODES and args[2] != "")))
     repo = Path(__file__).resolve().parents[1]
     output = Path(args[1])
     require(output.is_absolute() and output.parent.resolve(strict=True) == output.parent

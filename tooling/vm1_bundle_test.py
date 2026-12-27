@@ -129,7 +129,7 @@ for name, module in sys.modules.items():
 
         with patch.object(Path, "read_bytes", modified), patch.object(subprocess, "check_output", self.checkout(original)), \
                 patch.object(os, "geteuid", return_value=1500):
-            for mode in ([], ["--stage"], ["--supervisor"]):
+            for mode in ([], ["--stage"], ["--supervisor"], ["--layout"]):
                 with self.subTest(mode=mode), self.assertRaises(ValueError):
                     bundle.main([SOURCE, str(self.archive), *mode])
                 self.assertFalse(self.archive.exists())
