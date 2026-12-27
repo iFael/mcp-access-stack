@@ -6,6 +6,7 @@ import path from "node:path";
 import {fileURLToPath,pathToFileURL} from "node:url";
 import test from "node:test";
 import {assessInheritedHistory} from "./edge-plan-inherited-history.mjs";
+import {recordInheritedEvent} from "./edge-plan-inherited-journal.mjs";
 import {reservation} from "./edge-plan-inheritance.mjs";
 import {assessInheritedReservation} from "../update-control-code-only.mjs";
 
@@ -102,7 +103,7 @@ test("the inherited review schema is absent from workflows and the installed res
   paths.push(path.join(orchestratorDist,"worker-reservation.js"),serverEntry);
   for(const file of paths){
     assert.doesNotMatch(await readFile(file,"utf8"),
-      /uc-worker-inherited-review|uc-worker-private-inherited-module|stage-inherited-module|UC_TEST_INHERIT|matchesInheritedDecision|assessInheritedHistory|worker\.inherited_/);
+      /uc-worker-inherited-review|uc-worker-private-inherited-module|stage-inherited-module|UC_TEST_INHERIT|matchesInheritedDecision|assessInheritedHistory|recordInheritedEvent|worker\.inherited_/);
   }
 });
 
@@ -191,7 +192,7 @@ async function checkInheritedHistory({db, file, trial, launch, stop, randomUUID,
   assert.equal(path.basename(file), "v5.sqlite");
   assert.ok(path.basename(path.dirname(file)).startsWith("uc-reserve-"));
   assert.equal(db.location(), file);
-  const {decision:d, binding, before, build, change} = trial;
+  const {decision:d, binding, before, build} = trial;
   const id = d.operationId, at = trial.now;
   const report = (history) => ({
     mode: "offline", history, authorizes: false, mayRetry: false, mayRelease: false,
@@ -213,28 +214,77 @@ async function checkInheritedHistory({db, file, trial, launch, stop, randomUUID,
       };
     } finally { db.exec("ROLLBACK"); }
   };
-  const snapshot = () => ({trial, history:capture(), observedAt:at+100});
+  const snapshot = () => ({trial, history:capture(), observedAt:Date.now()});
   const assertState = (data, expected) => {
     const prior = structuredClone(data);
     assert.deepEqual(assessInheritedHistory(data), report(expected));
     assert.deepEqual(data, prior);
   };
   const digest = binding.decisionSha256;
-  const insert = (seq, type, details) => {
-    const encoded = JSON.stringify(Object.fromEntries(Object.entries(details).sort(([a],[b])=>a.localeCompare(b))));
-    const when = new Date(at+seq).toISOString();
-    db.exec("BEGIN IMMEDIATE");
+  const {SqliteReleaseLedger} = await import(pathToFileURL(path.join(orchestratorDist, "storage/sqlite-release-ledger.js")).href);
+  const open = () => SqliteReleaseLedger.open({
+    databasePath:file, releaseRoot:path.join(path.dirname(file),"artifacts"), existingSchema:5,
+  });
+  async function race(request) {
+    const {fork} = await import("node:child_process");
+    const {once} = await import("node:events");
+    const url=new URL("./edge-plan-inherited-race.mjs",import.meta.url);
+    const children=Array.from({length:4},()=>fork(url,[],{silent:true,execArgv:[],serialization:"advanced",
+      cwd:path.dirname(file),env:{TMPDIR:os.tmpdir(),UC_FIXTURE_PROCESS:"test-only"}}));
+    const exited=children.map(child=>once(child,"exit"));
+    function receive(child,index) {
+      return Promise.race([once(child,"message"),exited[index].then(()=>{throw Error("Missing fixture reply")})]);
+    }
     try {
-      const ok = db.prepare("UPDATE release_runs SET status='paused_outcome_unknown',updated_at=?,last_seq=? " +
-        "WHERE run_id=? AND last_seq=? AND status=? AND create_request_sha256=?")
-        .run(when,seq,id,seq-1,seq===2?"planned":"paused_outcome_unknown",digest);
-      if (ok.changes!==1) { db.exec("ROLLBACK"); return false; }
-      db.prepare("INSERT INTO run_events VALUES (?,?,?,?,?,?)").run(id,seq,randomUUID(),type,encoded,when);
-      db.prepare("INSERT INTO audit_log VALUES (?,?,?,?,?,?,?)").run(randomUUID(),id,seq,d.ownerId,type,encoded,when);
-      db.exec("COMMIT");
-      return true;
-    } catch (e) { db.exec("ROLLBACK"); throw e; }
-  };
+      const ready=children.map(receive);
+      for(const child of children)child.send(request);
+      for(const [status] of await Promise.all(ready))assert.equal(status,"ready");
+      const results=children.map(receive);
+      for(const child of children)child.send("start");
+      const replies=(await Promise.all(results)).map(([reply])=>reply);
+      assert.deepEqual(replies.map(r=>r.reads).sort(),[0,0,0,3]);
+      for (const {reads,report} of replies) {
+        assert.deepEqual(report,expected(request.kind==="observe" && reads===3?"recorded":"unconfirmed"));
+      }
+      for(const [code] of await Promise.all(exited))assert.equal(code,0);
+    } finally {
+      for(const child of children)if(child.exitCode===null && !child.signalCode)child.kill();
+      await Promise.allSettled(exited);
+    }
+  }
+  const claimed = {kind:"claim",trial};
+  const expected = journal => ({mode:"offline",journal,authorizes:false,attempted:false,mayRetry:false,
+    mayRelease:false,providerManifest:"unknown",aliasInventory:"unknown",exclusivePublisher:"unverified"});
+  function exercise(request, outcome, change=()=>{}, interrupt=0) {
+    const original=structuredClone(request), seen=new Set();
+    const ledger=open();
+    const beforeWrite=capture();
+    let round=0, writes=0;
+    if(interrupt) {
+      const run=ledger.run.bind(ledger);
+      ledger.run=(...args)=>{
+        run(...args);
+        if(++writes===interrupt)throw Error("interrupted write");
+      };
+    }
+    try {
+      const result=recordInheritedEvent(ledger,request,challenge=>{
+        assert.match(challenge,/^[a-f0-9]{64}$/);
+        assert.ok(!seen.has(challenge));
+        seen.add(challenge);
+        const review=structuredClone({challenge,ownerId:d.ownerId,decision:d,binding,
+          publisherLeaseId:d.publisherLeaseId,held:true,run:trial.run,artifact:trial.artifact,
+          current:request.after??before});
+        change(review,++round,ledger);
+        return review;
+      });
+      assert.deepEqual(result,expected(outcome==="rejected"?"unconfirmed":outcome));
+      assert.deepEqual(request,original);
+      if(interrupt)assert.equal(writes,interrupt);
+      if(outcome==="rejected")assert.deepEqual(capture(),beforeWrite);
+      return round;
+    } finally { ledger.close(); }
+  }
 
   // A real restart must not treat the new history as a legacy reservation,
   // even with a separate, well-formed no-effect decision or a new operation.
@@ -252,9 +302,36 @@ async function checkInheritedHistory({db, file, trial, launch, stop, randomUUID,
   }
 
   assertState(snapshot(), "reserved");
-  const claim = {decisionSha256:digest, bodySha256:change.bodySha256, publisherLeaseId:d.publisherLeaseId, workflowRun:d.runId};
-  assert.equal(insert(2, "worker.inherited_attempt", claim), true);
-  assert.equal(insert(2, "worker.inherited_attempt", claim), false);
+  for(const interrupt of [1,2,3])exercise(claimed,"rejected",undefined,interrupt);
+  // A withdrawal after either insert must roll back the status and both audit streams.
+  for (const change of [
+    r=>r.ownerId="usr_"+randomUUID(), r=>r.held=false, r=>r.publisherLeaseId=randomUUID(),
+    r=>r.run.status="completed", r=>r.artifact.expired=true, r=>r.binding.decisionSha256=hash("changed"),
+    r=>r.decision.sourceSha="0".repeat(40), r=>r.current.inventory.total++, r=>r.challenge=hash("old"),
+    r=>r.current.subdomain.previews_enabled=true, r=>r.extra=true, ()=>{throw Error("private")},
+  ]) for (const atRound of [1,2]) {
+    assert.equal(exercise(claimed,"rejected",(r,n)=>{if(n===atRound)change(r)}),atRound);
+  }
+  for (const mutation of [
+    t=>t.receipt.lastSeq++, t=>t.now=d.expiresAt, t=>t.scope.operationId=randomUUID(),
+    t=>t.decision.runId++, t=>t.receipt.status="failed", t=>t.build.sha="0".repeat(40),
+  ]) {
+    const wrong=structuredClone(claimed);
+    mutation(wrong.trial);
+    exercise(wrong,"rejected");
+  }
+  exercise({kind:"observe",trial,after:before},"rejected");
+  exercise({...claimed,extra:true},"rejected");
+  exercise({...claimed,kind:"close"},"rejected");
+  exercise({...claimed,kind:"retry"},"rejected");
+  // A connection may have passed the schema check before another writer changed the ledger.
+  assert.equal(exercise(claimed,"rejected",(_r,n,ledger)=>{
+    if(n===1)ledger.run("UPDATE schema_migrations SET checksum='different' WHERE version=5");
+  }),2);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM schema_migrations WHERE checksum='different'").get().n,0);
+  // Lose the independent observation after the transaction commits. Never send or repeat it.
+  await race(claimed);
+  exercise(claimed,"rejected");
   const unknown = snapshot();
   assertState(unknown, "unknown");
   for (const ms of [at-1, d.expiresAt]) {
@@ -273,10 +350,15 @@ async function checkInheritedHistory({db, file, trial, launch, stop, randomUUID,
   after.inventory.versions.unshift({id:after.version.id, number:after.version.number});
   after.inventory.total++;
   assertState({...unknown, after}, "blocked");
-  const observed = {decisionSha256:digest, candidateId:after.version.id,
-    activeVersionId:before.version.id, activeDeploymentId:before.deployment.id};
-  assert.equal(insert(3, "worker.inherited_observation", observed), true);
-  assert.equal(insert(3, "worker.inherited_observation", observed), false);
+  const observed={kind:"observe",trial,after};
+  for(const interrupt of [1,2,3])exercise(observed,"rejected",undefined,interrupt);
+  const wrong=structuredClone(observed);
+  wrong.after.version.bindings.pop();
+  exercise(wrong,"rejected");
+  assert.equal(exercise(observed,"rejected",(row,n)=>{if(n===2)row.current.routes.push({})}),2);
+  await race(observed);
+  exercise(observed,"rejected");
+  exercise(claimed,"rejected");
   const projection = {...snapshot(), after};
   assertState(projection, "candidate_observed");
   assertState({...projection, observedAt:d.expiresAt+1}, "candidate_observed");
