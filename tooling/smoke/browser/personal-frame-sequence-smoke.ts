@@ -1973,8 +1973,36 @@ async function main(): Promise<void> {
         if (exact && !(exact.from <= target && target < exact.until && target < element.duration)) {
           throw new Error("The accepted transition was not inside the recording.");
         }
-        if (Math.abs(element.currentTime - target) > 0.001) {
-          await new Promise((resolve) => { element.onseeked = resolve; element.currentTime = target; });
+        if (exact || Math.abs(element.currentTime - target) > 0.001) {
+          // A seek can finish while drawImage still sees the preceding frame.
+          // Require the recorded presentation timestamp before sampling a transition.
+          await new Promise((resolve, reject) => {
+            let sought = false;
+            let presented = !exact;
+            let callback;
+            const finish = (error) => {
+              if (!error && !(sought && presented)) return;
+              clearTimeout(timer);
+              if (callback !== undefined) element.cancelVideoFrameCallback(callback);
+              element.onseeked = null;
+              element.onerror = null;
+              if (error) reject(error);
+              else resolve();
+            };
+            const timer = setTimeout(() => finish(new Error("Chrome did not present the requested video frame.")), 5000);
+            const onFrame = (_now, metadata) => {
+              if (metadata.mediaTime !== exact.from) {
+                callback = element.requestVideoFrameCallback(onFrame);
+                return;
+              }
+              presented = true;
+              finish();
+            };
+            element.onerror = () => finish(new Error("Video seek failed."));
+            element.onseeked = () => { sought = true; finish(); };
+            if (exact) callback = element.requestVideoFrameCallback(onFrame);
+            element.currentTime = target;
+          });
         }
         if (exact && !(exact.from <= element.currentTime && element.currentTime < exact.until)) {
           throw new Error("Chrome did not seek into the accepted transition frame.");
@@ -1994,7 +2022,8 @@ async function main(): Promise<void> {
       const sample = timeline[index];
       const following = timeline[index + 1];
       if (!sample || !following) throw new Error("The accepted transition had no playback interval.");
-      return { at: (sample.atMs + (following.atMs - sample.atMs) / 2) / 1000,
+      // Keep even a one-millisecond sample inside its own WebM time slot.
+      return { at: (sample.atMs + Math.floor((following.atMs - sample.atMs) / 2)) / 1000,
         from: sample.atMs / 1000, until: following.atMs / 1000 };
     };
     const videoPainted = playbackTime(paintedFrame, videoStartedAt, Date.parse(video.createdAt));
