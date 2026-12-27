@@ -275,6 +275,37 @@ Linux checkout. The tests use disposable authorities and no network access.
 Registration, installation and use of a real authority require a separate
 decision and a qualified host implementation.
 
+#### Read-only evidence while the original lock is held
+
+In a disposable Linux guest, `vm1_first_state.locked_snapshot(host, attest)`
+can supply the local part of `snapshot`. Bind it once per phase to the
+coordinator already running inside the original maintenance lock. No
+installed program imports it. It cannot start a phase or obtain a lock.
+
+For each fresh challenge, compare two readings around a call to the
+independent witness. Check the membership and coordinator, the original
+legacy receipt history, the protected pointer, the sealed record, consumed
+markers, boot ID and stage. Match the single private read/write descriptor
+to its inode and the kernel's whole-file exclusive `FLOCK` record in
+`/proc/self/fdinfo`. A stable filename or open descriptor alone is
+insufficient. Never reacquire a missing lock. Changes outside the expected
+phase transitions, loss of a prior marker, reentry, a failed check or a
+sample lasting ten seconds or longer invalidate the observer. Discard it
+when the coordinator exits. The existing qualifier still checks the exact
+set of claims, receipt sequence, live issuer and proof of ownership.
+
+The witness must separately bind that challenge to the same operation,
+phase, boot, stage, original pointer, supervisor, continuous writer lease
+and verified rehearsal. It cannot supply the local readings. The two
+samples cannot detect every release and reacquisition between them. They
+do not prove that another process cannot access the database, protect a
+future boot or establish the authenticity of a witness. Simulations are
+only evidence about the qualifier. Any missing source still blocks use.
+
+Run `python3 -I -B -S tooling/vm1_first_state_test.py` on Linux for the
+unprivileged tests. These use disposable files, a real kernel lock and
+simulated installation identity and independent testimony.
+
 ### Independent parent
 
 Build the import-only supervisor library in the same clean, unprivileged
