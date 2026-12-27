@@ -7,6 +7,7 @@ import {
   parseConnectorToEdgeMessage,
 } from "@mcp-access-stack/edge-protocol";
 import { EdgeConnector } from "../../../src/edge/connector.js";
+import { createVm1OwnerPort } from "../../../src/edge/vm1-owner-port.js";
 
 const INTERNAL_ASSERTION = "a".repeat(43);
 const servers: Array<{ close(): Promise<void> }> = [];
@@ -68,6 +69,16 @@ afterEach(async () => {
 });
 
 describe("connector runtime identity protocol", () => {
+  it("requires WSS and an identified primary before an observation can negotiate", () => {
+    const options = { edgeUrl:"wss://example.invalid/connector", token:"t".repeat(48),
+      localBaseUrl:"http://127.0.0.1:9/", internalAssertion:INTERNAL_ASSERTION,
+      vm1Observation:createVm1OwnerPort() };
+    expect(() => new EdgeConnector(options)).toThrow("identified WSS");
+    expect(() => new EdgeConnector({ ...options, runtimeIdentity, edgeUrl:"ws://127.0.0.1/connector" }))
+      .toThrow("identified WSS");
+    expect(() => new EdgeConnector({ ...options, runtimeIdentity:{ ...runtimeIdentity, connectorInstanceId:"invalid" } }))
+      .toThrow("identified WSS");
+  });
   it("keeps legacy connector-ready parseable and preserves a strict v1 runtime identity", () => {
     const legacy = {
       type: "connector-ready",
@@ -134,7 +145,8 @@ describe("connector runtime identity protocol", () => {
       const timeout = setTimeout(() => reject(new Error("timed out waiting for reconnect runtime identity")), 4_000);
       edgeWss.on("connection", (socket) => {
         connectionCount += 1;
-        socket.send(JSON.stringify({ type: "edge-hello", protocolVersion: EDGE_PROTOCOL_VERSION }));
+        socket.send(JSON.stringify({ type: "edge-hello", protocolVersion: EDGE_PROTOCOL_VERSION,
+          vm1ObservationV1: crypto.randomUUID() }));
         void waitForMessage(socket).then((message) => {
           readyMessages.push(message);
           if (connectionCount === 1) {
@@ -164,6 +176,7 @@ describe("connector runtime identity protocol", () => {
     try {
       await receivedTwoReady;
       expect(readyMessages).toHaveLength(2);
+      for (const ready of readyMessages) expect(ready).not.toHaveProperty("vm1ObservationV1");
       expect(readyMessages[0]).toMatchObject({
         type: "connector-ready",
         protocolVersion: EDGE_PROTOCOL_VERSION,

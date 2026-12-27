@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import os
 import socket
 import stat
@@ -29,7 +29,7 @@ from vm1_handover import approve_scope, consumed, resolve
 import vm1_first_update as first
 from vm1_membership import BINDING, continuity
 from vm1_membership_test import Window, uid
-from vm1_first_channel import LocalOwnerChannel
+from vm1_first_channel import LocalOwnerChannel, LocalOwnerStream
 import vm1_owner_intent_test as observation
 from vm1_preparer_bundle import SUPERVISOR
 from vm1_provision import LEGACY_RELEASE, ORIGINAL_POINTER
@@ -922,12 +922,18 @@ class TestSession:
 # Disposable stand-in for a trusted local relay, never an OAuth client.
 RELAY = """
 import json, os, socket, sys, uuid
-addr, mode, start = sys.argv[1:]
-peer = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+addr, mode, start, transport = sys.argv[1:]
+stream = transport == "stream"
+peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM if stream else socket.SOCK_SEQPACKET)
 peer.settimeout(5)
 peer.connect(addr)
 identifier = str(uuid.uuid4())
 while raw := peer.recv(1024):
+    if stream:
+        while not raw.endswith(b"\\n"):
+            more = peer.recv(1024)
+            assert more
+            raw += more
     p = json.loads(raw)
     assert set(p) == {"kind", "scopeSha256", "challenge", "sequence"}
     assert p["kind"] == "vm1-first-probe-v2"
@@ -943,32 +949,55 @@ while raw := peer.recv(1024):
     if mode == "grant":
         p["authorizes"] = True
     answer = json.dumps(p, separators=(",", ":")).encode()
-    if mode == "fork":
+    if stream:
+        answer += b"\\n"
+    if mode in ("split", "split-fork", "truncated"):
+        peer.sendall(answer[:16])
+        if mode == "truncated":
+            break
+        answer = answer[16:]
+    if mode in ("fork", "split-fork"):
         child = os.fork()
         if not child:
             peer.send(answer)
             os._exit(0)
         assert os.waitpid(child, 0)[1] == 0
     else:
-        peer.send(answer if mode != "large" else answer + b" " * 2048)
+        if mode == "large":
+            answer += b" " * 2048
+        if mode == "double":
+            answer += answer
+        peer.send(answer)
+        if stream and mode == "large":
+            # Closing a stream with unread bytes can reset the sender.
+            try:
+                assert not peer.recv(1)
+            except ConnectionResetError:
+                pass
+            break
 """
 
 
 @unittest.skipUnless(os.getuid() and os.getgid(), "requires unprivileged local peer")
 class LocalChannel(unittest.TestCase):
+    endpoint = LocalOwnerChannel
+    transport = "packet"
+
     @contextmanager
     def session(self, mode):
         w = Window()
-        with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
+        kind = socket.SOCK_STREAM if self.transport == "stream" else socket.SOCK_SEQPACKET
+        with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX, kind) as server:
             address = str(Path(folder) / "peer")
             server.bind(address)
             server.settimeout(5)
             server.listen(1)
-            with subprocess.Popen([sys.executable, "-I", "-B", "-S", "-c", RELAY, address, mode, str(w.now)]) as relay:
+            with subprocess.Popen([sys.executable, "-I", "-B", "-S", "-c", RELAY,
+                                   address, mode, str(w.now), self.transport]) as relay:
                 with server.accept()[0] as peer:
                     def start(scope):
-                        return LocalOwnerChannel(scope, peer, pid=relay.pid, uid=os.getuid(),
-                                                 gid=os.getgid() + int(mode == "wrong-group"))
+                        return self.endpoint(scope, peer, pid=relay.pid, uid=os.getuid(),
+                                             gid=os.getgid() + int(mode == "wrong-group"))
                     member = first.Membership(w.authority, w.sources)
                     review = dict(intentSha256="1"*64, challengeSha256="2"*64)
                     session = first.OwnerSession(start, member, review)
@@ -1006,6 +1035,35 @@ class LocalChannel(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 2)
             self.assertEqual(session.channel.peer.fileno(), -1)
             self.assertIsNone(session.channel.handle)
+
+    def test_pending_witness_detects_loss_without_waiting_for_the_result(self):
+        with self.session("ok") as session:
+            session.check()
+            pending = Future()
+            session.channel.peer.shutdown(socket.SHUT_RDWR)
+            with self.assertRaises(ValueError):
+                session.wait_for_witness(pending)
+            self.assertTrue(session.closed)
+            self.assertFalse(pending.done())
+            pending.set_result(42)
+            with self.assertRaises(ValueError):
+                session.check()
+
+
+class LocalStream(LocalChannel):
+    endpoint = LocalOwnerStream
+    transport = "stream"
+
+    def test_fragmented_stream(self):
+        with self.session("split") as session:
+            session.check()
+            session.check()
+            self.assertEqual(session.sequence, 2)
+        for mode in ("split-fork", "truncated", "double"):
+            with self.subTest(mode=mode), self.session(mode) as session:
+                with self.assertRaises(ValueError):
+                    session.check()
+                self.assertTrue(session.closed)
 
 
 class FirstAttempt(unittest.TestCase):
@@ -1079,6 +1137,51 @@ class FirstAttempt(unittest.TestCase):
         with first.open_attempt(**dict(args, **kwargs)) as observe:
             c.observe = observe
             yield observe if defer else observe(snapshot=c.snapshot)
+
+    def test_pending_witness_keeps_one_session_without_reissuing_the_request(self):
+        with self.ready("prepare") as c:
+            pending = Future()
+            calls = []
+
+            def witness(review):
+                calls.append(review)
+
+                def idle(timeout_ms):
+                    self.assertTrue(0 < timeout_ms <= 2000)
+                    if len(c.session.probes) == 4:
+                        pending.set_result(self.publish(c, review))
+                c.session.idle = idle
+                return pending
+
+            with self.begin(c, sign=witness) as phase:
+                self.assertTrue(pending.done())
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(c.requests, calls)
+                self.assertGreater(len(c.session.probes), 4)
+                self.assertFalse(phase.report()["authorizes"])
+
+    def test_failed_confirmation_during_witness_wait_ends_the_attempt(self):
+        for reason in ("logout", "error", "cancelled", "expired"):
+            with self.subTest(reason=reason), self.ready("prepare") as c:
+                pending = Future()
+
+                def witness(review):
+                    def idle(timeout_ms):
+                        if reason == "logout":
+                            c.session.rewrite = lambda reply: dict(reply, active=False)
+                        if reason == "error":
+                            pending.set_exception(RuntimeError("private"))
+                        if reason == "cancelled":
+                            pending.cancel()
+                        if reason == "expired":
+                            c.w.now = c.session.scope["expiresAt"]
+                    c.session.idle = idle
+                    return pending
+
+                with self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c, sign=witness):
+                    self.fail("unexpected")
+                self.assertTrue(c.session.closed)
+                self.assertEqual(c.requests, [])
 
     def test_single_attempt_from_before_dispatch_to_claim_for_each_phase(self):
         for action in ("prepare", "activate", "revert"):

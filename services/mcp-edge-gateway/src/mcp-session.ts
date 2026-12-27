@@ -89,6 +89,7 @@ import { isPreferredConnectorRuntime } from "./connector-handover.js";
 import { EdgeOwnerOAuth, type OwnerOAuthStorage } from "./control-plane/owner-oauth.js";
 import { gatewayOwnerStorage } from "./control-plane/gateway-owner-storage.js";
 import { bindSessionPilot, requestsObservation, observationDenied } from "./control-plane/vm1-session-pilot.js";
+import type { Vm1OwnerTransport } from "./control-plane/vm1-owner-transport.js";
 import {
   BrowserLiveViewer,
   type BrowserViewerScope,
@@ -307,6 +308,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   private readonly connectorTelemetry: ConnectorTelemetryStore;
   readonly #ownerStorage: OwnerOAuthStorage;
   readonly #sessionPilot: ReturnType<typeof bindSessionPilot>;
+  readonly #ownerTransport: Vm1OwnerTransport | undefined;
   private readonly accountStore: EdgeAccountStore;
   private readonly repositoryControlPlane: EdgeRepositoryControlPlane;
   private readonly progressPlans: ProgressPlans;
@@ -325,8 +327,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     ctx: DurableObjectState, private readonly edgeEnv: EdgeGatewayEnv,
     browserOnlyLane?: BrowserOnlyConnectorLane, browserOnlyWireGate?: BrowserOnlyProtectedWireGate,
     nativeBrowserProvider?: BrowserOnlyNativeProviderPort,
+    ownerTransport?: Vm1OwnerTransport,
   ) {
     super(ctx, edgeEnv);
+    this.#ownerTransport = ownerTransport;
     // Pin both identity writers once, including after a lazy runtime rebuild.
     this.#sessionPilot = bindSessionPilot(this.ctx, edgeEnv);
     this.#ownerStorage = this.#sessionPilot?.storage ?? gatewayOwnerStorage(this.ctx.storage);
@@ -944,6 +948,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       // A lost reply does not prove a failed write. Stop routing, recover
       // from the persisted state, and never resubmit the transition here.
       this.contractReadbackRequired = true;
+      this.#ownerTransport?.disconnect();
       this.hasPersistedContractRolloutState = false;
       this.activeMcpCatalog = null;
       this.invalidateContractCaches();
@@ -1907,6 +1912,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       return;
     }
     if (typeof message !== "string") {
+      this.#ownerTransport?.disconnect(webSocket);
       webSocket.close(1003, "Text messages only");
       return;
     }
@@ -1919,11 +1925,18 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
 
     const attachment = this.readConnectorAttachment(webSocket);
     if (!attachment) {
+      this.#ownerTransport?.disconnect(webSocket);
       webSocket.close(1008, "Invalid connector session");
+      return;
+    }
+    const observation = this.#ownerTransport?.receive(webSocket, message);
+    if (observation) {
+      this.ctx.waitUntil(observation);
       return;
     }
     const parsed = parseConnectorToEdgeMessage(message);
     if (!parsed || parsed.protocolVersion !== attachment.protocolVersion) {
+      this.#ownerTransport?.disconnect(webSocket);
       webSocket.close(1008, "Invalid connector message");
       return;
     }
@@ -1942,6 +1955,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
         ...(runtime === undefined ? {} : { connectionGeneration: runtime.connectionGeneration }),
         ...(runtime === undefined ? {} : { runtime }),
       } satisfies ConnectorAttachment);
+      this.#ownerTransport?.ready(webSocket, message, attachment.ready);
       const selected = this.getPreferredExecutionReadyConnector();
       if (selected === webSocket) {
         this.updateConnectorTelemetry({
@@ -2017,6 +2031,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   override webSocketClose(webSocket: WebSocket, code: number, _reason: string, wasClean: boolean): void {
+    this.#ownerTransport?.disconnect(webSocket);
     if (this.#browserOnlyLane?.forget(webSocket)) {
       this.#nativeBrowserMembers.forget(webSocket);
       this.#nativeViewerWire.forget(webSocket);
@@ -2029,6 +2044,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   override webSocketError(webSocket: WebSocket, _error: unknown): void {
+    this.#ownerTransport?.disconnect(webSocket);
     if (this.#browserOnlyLane?.forget(webSocket)) {
       this.#nativeBrowserMembers.forget(webSocket);
       this.#nativeViewerWire.forget(webSocket);
@@ -5069,6 +5085,10 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
     if (protocolVersion === null) {
       return jsonResponse({ error: "connector_protocol_not_allowed" }, 409);
     }
+    const transport = this.#ownerTransport;
+    if (transport && !await transport.admits(request, this.edgeEnv.MCP_CONNECTOR_TOKEN, this.edgeEnv.MCP_PUBLIC_BASE_URL)) {
+      return new Response(null, { status: 401 });
+    }
 
     const pair = new WebSocketPair();
     const client = pair[0];
@@ -5081,7 +5101,18 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
       disconnectRecorded: false,
     } satisfies ConnectorAttachment);
     this.ctx.acceptWebSocket(server, ["connector"]);
-    server.send(JSON.stringify({ type: "edge-hello", protocolVersion, features: [WAKE_EVENTS_FEATURE, PROGRESS_FEATURE, UPDATE_WAKE_FEATURE, COMPANION_UPDATE_FEATURE, WAKE_ACK_FEATURE] }));
+    const offer = transport?.offer(server, () => {
+      if (!this.hasPersistedContractRolloutState || !this.activeMcpCatalog || this.contractRolloutState.candidateContractRevision ||
+          this.ctx.getWebSockets("connector").length !== 1 ||
+          this.getExecutionReadyConnector(EDGE_PROTOCOL_VERSION) !== server) return;
+      const a = this.readConnectorAttachment(server);
+      if (!a?.runtime || a.disconnectRecorded !== false || !a.receiptConnectionId ||
+          a.connectionGeneration !== a.runtime.connectionGeneration) return;
+      return { receipt: a.receiptConnectionId, runtime: a.runtime };
+    });
+    server.send(JSON.stringify({ type: "edge-hello", protocolVersion,
+      features: [WAKE_EVENTS_FEATURE, PROGRESS_FEATURE, UPDATE_WAKE_FEATURE, COMPANION_UPDATE_FEATURE, WAKE_ACK_FEATURE],
+      ...offer }));
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -5407,6 +5438,7 @@ export class McpSession extends DurableObject<EdgeGatewayEnv> {
   }
 
   private refreshOpenConnectorContractCompatibility(): void {
+    this.#ownerTransport?.disconnect();
     for (const webSocket of this.ctx.getWebSockets("connector")) {
       const attachment = this.readConnectorAttachment(webSocket);
       if (!attachment) continue;

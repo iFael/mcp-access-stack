@@ -36,6 +36,7 @@ test("uses one canonical source-resolution contract for internal packages", asyn
     "@mcp-access-stack/edge-protocol/companion-update-attempt": ["./packages/edge-protocol/src/companion-update-attempt.ts"],
     "@mcp-access-stack/edge-protocol/receipt-fence": ["./packages/edge-protocol/src/receipt-fence.ts"],
     "@mcp-access-stack/edge-protocol/receipt-origin": ["./packages/edge-protocol/src/receipt-origin.ts"],
+    "@mcp-access-stack/edge-protocol/vm1-owner-transport": ["./packages/edge-protocol/src/vm1-owner-transport.ts"],
     "@mcp-access-stack/update-control-contract": ["./packages/update-control-contract/src/index.ts"],
     "@mcp-access-stack/mcp-owner-auth": ["./packages/mcp-owner-auth/src/index.ts"],
   });
