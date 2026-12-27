@@ -1,12 +1,15 @@
 """Read-only v5 admission and offline writer exclusion. Never restore a ledger."""
+from concurrent.futures import Future
 from contextlib import closing
 import ctypes
+import errno
 import fcntl
 import hashlib
 import os
 import sqlite3
 import stat
 import sys
+import threading
 
 from maintenance_with_sealed_slot import PRIVATE_LEDGER, assert_settled, offline_ledger_stamp, verified_snapshot
 import vm1_exclusion
@@ -71,13 +74,54 @@ def online_files(path):
     return rows
 
 
-def _online(path, *, latest=False):
-    before = online_files(path)
-    reader = None
-    if path == PRIVATE_LEDGER:
-        reader = vm1_exclusion.active_reader(before)
+class _ArgCmp(ctypes.Structure):
+    # struct scmp_arg_cmp from the system libseccomp.
+    _fields_ = [("arg", ctypes.c_uint), ("op", ctypes.c_int),
+                ("mask", ctypes.c_uint64), ("value", ctypes.c_uint64)]
+
+
+def _limit_sqlite():
+    """Constrain only this short-lived thread. Never change the service or parent."""
+    require(threading.current_thread() is not threading.main_thread()
+            and os.uname().machine == "x86_64" and ctypes.sizeof(ctypes.c_long) == 8)
+    lib = ctypes.CDLL("/usr/lib/x86_64-linux-gnu/libseccomp.so.2")
+    lib.seccomp_init.restype = ctypes.c_void_p
+    lib.seccomp_release.restype = None
+    allow, denied, masked_eq, sync_threads = 0x7fff0000, 0x00050000 | errno.EACCES, 7, 4
+    ctx = ctypes.c_void_p(lib.seccomp_init(allow))
+    require(bool(ctx))
+
+    def deny(name, comparison=None):
+        number = lib.seccomp_syscall_resolve_name(name.encode("ascii"))
+        require(number >= 0)
+        count, arg = (0, None) if comparison is None else (1, ctypes.byref(comparison))
+        require(lib.seccomp_rule_add_array(ctx, denied, number, count, arg) == 0)
+
+    try:
+        # SQLite can try writable opens and fchown even for mode=ro in WAL
+        # mode. A successful no-op ownership change still changes ctime.
+        # These constraints supplement query_only for the trusted SQLite VFS.
+        for name, index in (("open", 1), ("openat", 2)):
+            for bit in (os.O_WRONLY, os.O_RDWR, os.O_CREAT, os.O_TRUNC, os.O_TMPFILE & ~os.O_DIRECTORY):
+                deny(name, _ArgCmp(index, masked_eq, bit, bit))
+        for name in ("creat openat2 truncate ftruncate fallocate unlink unlinkat rename renameat renameat2 "
+                     "link linkat symlink symlinkat mkdir mkdirat rmdir chown fchown lchown fchownat "
+                     "chmod fchmod fchmodat utime utimes utimensat futimesat setxattr fsetxattr lsetxattr "
+                     "removexattr fremovexattr lremovexattr").split():
+            deny(name)
+        # No thread synchronization. libseccomp sets no_new_privs on this thread only.
+        require(lib.seccomp_attr_set(ctx, sync_threads, 0) == 0 and lib.seccomp_load(ctx) == 0)
+    finally:
+        lib.seccomp_release(ctx)
+
+
+def _read_live(path, before, latest):
     recent = []
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("PRAGMA trusted_schema=OFF")
+        require(db.execute("PRAGMA query_only").fetchone() == (1,))
         db.execute("BEGIN")
         require(online_files(path) == before and db.execute("PRAGMA journal_mode").fetchone() == ("wal",))
         verify_schema(db)
@@ -92,9 +136,43 @@ def _online(path, *, latest=False):
                 " r.updated_at AS updatedAt, r.last_seq AS lastSeq FROM release_runs r"
                 " LEFT JOIN release_run_scopes s ON s.run_id=r.run_id WHERE s.scope_json IS NULL"
                 " ORDER BY r.created_at DESC, r.run_id DESC LIMIT 2")]
-    require(online_files(path) == before)
+        require(db.total_changes == 0)
+    return recent
+
+
+def _live_stamp(path, files):
+    stamps = []
+    for suffix, expected in zip(("", "-wal", "-shm"), files, strict=True):
+        info = path.with_name(path.name + suffix).lstat()
+        require((info.st_dev, info.st_ino, info.st_uid, info.st_gid) == expected)
+        stamps.append((info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return stamps
+
+
+def _online(path, *, latest=False):
+    before = online_files(path)
+    initial = _live_stamp(path, before)
+    reader = None
+    if path == PRIVATE_LEDGER:
+        reader = vm1_exclusion.active_reader(before)
+    outcome = Future()
+
+    def query():
+        try:
+            _limit_sqlite()
+            outcome.set_result(_read_live(path, before, latest))
+        except BaseException:
+            outcome.set_exception(ValueError("live ledger inspection unavailable"))
+
+    # Never reuse a filtered thread for a later host operation.
+    worker = threading.Thread(target=query)
+    worker.start()
+    worker.join()
+    require(outcome.done() and online_files(path) == before)
+    recent = outcome.result()
     if path == PRIVATE_LEDGER:
         require(vm1_exclusion.active_reader(before) == reader)
+    require(_live_stamp(path, before) == initial)
     return reader, recent
 
 

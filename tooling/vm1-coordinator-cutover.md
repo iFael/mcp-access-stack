@@ -388,6 +388,16 @@ is formally closed.
    then the API. A nonempty WAL or changed database blocks this automatic
    path. Online verification requires existing private WAL and SHM files and
    a stable live writer. Never open an offline database as an online probe.
+   On VM1 the supervisor runs each live SQL probe on a fresh Linux x86-64
+   thread with a local libseccomp filter. SQLite may otherwise open a sidecar
+   for writing or change ownership metadata even with `mode=ro`. Require
+   the system `libseccomp.so.2`, read-only opens, query-only SQL and
+   in-memory temporary data. Check each file's identity, size, mtime and
+   ctime across the reader observations. Missing protections, concurrent
+   changes or an unreadable WAL block the operation. Never fall back to
+   unfiltered or immutable online reads. The thread restriction protects
+   against SQLite's own filesystem side effects. Independent writer
+   exclusion remains mandatory.
    Verify the exclusive offline digest again, fence both services, claim and
    verify the atomic pointer return, and apply the same ordered service and
    health checks. Never replace the ledger or delete sidecars.

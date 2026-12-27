@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
+import threading
 import sys
 import tempfile
 import unittest
@@ -179,6 +180,68 @@ class ProtectedLedgerTests(unittest.TestCase):
                 ledger.preflight_ledger(self.path)
             self.assertEqual(check.call_count, 2)
             check.assert_called_with(rows)
+
+    def test_online_reader_cannot_mutate_sidecars_or_create_even_a_temporary_file(self):
+        rows = self.online()
+        files = [self.path.with_name(self.path.name+s) for s in ("", "-wal", "-shm")]
+        marker = self.path.with_name("scratch")
+        parent = threading.get_native_id()
+        def stamp():
+            return [(p.stat().st_ctime_ns, p.stat().st_mtime_ns, p.read_bytes()) for p in files]
+        before = stamp()
+        verify = ledger.verify_schema
+        observed = []
+
+        def probe(db):
+            observed.append(threading.get_native_id())
+            self.assertEqual(db.execute("PRAGMA query_only").fetchone(), (1,))
+            self.assertEqual(db.execute("PRAGMA temp_store").fetchone(), (2,))
+            for p in files:
+                with self.assertRaises(PermissionError):
+                    p.open("r+b").close()
+                with self.assertRaises(PermissionError):
+                    p.chmod(0o600)
+                with p.open("rb") as f, self.assertRaises(PermissionError):
+                    os.fchown(f.fileno(), os.getuid(), os.getgid())
+            with self.assertRaises(PermissionError):
+                marker.touch(exist_ok=False)
+            verify(db)
+
+        reader = ("222", "a"*32)
+        with patch.object(exclusion, "active_reader", return_value=reader) as live, \
+                patch.object(ledger, "verify_schema", probe):
+            ledger.preflight_ledger(self.path)
+            self.assertEqual(ledger.latest_public(), (reader, []))
+            self.assertEqual(live.call_count, 4)
+            live.assert_called_with(rows)
+        self.assertEqual(len(observed), 2)
+        self.assertNotIn(parent, observed)
+        self.assertEqual(before, stamp())
+        marker.touch(exist_ok=False)  # No filter inherited by the parent.
+
+    def test_missing_filter_does_not_fall_back_to_a_normal_connection(self):
+        self.online()
+        with patch.object(exclusion, "active_reader", return_value=("222", "a"*32)), \
+                patch.object(ledger.ctypes, "CDLL", side_effect=OSError("private cause")), \
+                patch.object(ledger.sqlite3, "connect") as connect:
+            for read in (lambda: ledger.preflight_ledger(self.path), ledger.latest_public):
+                with self.assertRaisesRegex(ValueError, "^live ledger inspection unavailable$"):
+                    read()
+            connect.assert_not_called()
+
+    def test_external_sidecar_change_with_same_owner_and_inode_is_not_a_stable_read(self):
+        self.online()
+        count = 0
+        def live(rows):
+            nonlocal count
+            count += 1
+            if count == 2:
+                os.utime(str(self.path)+"-wal", ns=(1, 1))
+            return "222", "a"*32
+        with patch.object(exclusion, "active_reader", side_effect=live):
+            with self.assertRaises(ValueError):
+                ledger.preflight_ledger(self.path)
+        self.assertEqual(count, 2)
 
     def test_new_opener_after_offline_lock_blocks_hash_and_snapshot(self):
         db = ledger.OfflineLedger(self.path)
