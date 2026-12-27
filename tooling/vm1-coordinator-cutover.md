@@ -552,7 +552,9 @@ is formally closed.
    unfiltered or immutable online reads. The thread restriction protects
    against SQLite's own filesystem side effects. Independent writer
    exclusion remains mandatory.
-   Verify the exclusive offline digest again, fence both services, claim and
+   Before stopping any active reader, persist the first reversal stop claim
+   and protect both units against restart as described below. After the stops,
+   verify the exclusive offline digest again, confirm both fences, claim and
    verify the atomic pointer return, and apply the same ordered service and
    health checks. Never replace the ledger or delete sidecars.
 6. A repeated call reports historical success or uncertainty. It does not
@@ -696,8 +698,8 @@ The parent has to verify the durable receipt, lock, previous pointer,
 authority and applicable recovery claim before permitting each effect.
 The adapter has no standalone invocation or default grant.
 
-With both readers stopped, it publishes an operation-bound drop-in for each
-unit. `RefuseManualStart=yes` blocks an explicit start. A negative
+During preparation, with both readers stopped, it publishes an operation-bound
+drop-in for each unit. `RefuseManualStart=yes` blocks an explicit start. A negative
 `ConditionPathExists` names that same persistent drop-in, so pulling the unit
 in through a target also fails its condition. The original unit files,
 enablement and credentials are unchanged. Both pinned files and PID 1 must
@@ -709,6 +711,33 @@ During same-boot recovery only, a matching, partially applied drop-in can
 establish that a unit is stopped. This observation cannot prove a complete
 fence or permit a forward action. Verify both files and PID 1 again before
 any restart.
+
+### Returning from an active candidate
+
+An uncertain process census can stop a reversal after either reader stops.
+The reversal guard uses the existing two drop-ins before issuing the first
+stop. Its scope is the current claim for `stop_channel` or, if the channel
+is inactive, `stop_api`. The independent parent checks the permission to
+protect the readers against that claim before each publication and reload.
+Both live invocations must initially be free of drop-ins. An already fenced
+inactive channel stays fenced. While publishing, the supervisor checks the
+exact file and manager state it expects after each individual step. Only
+the current in-memory operation can recognize the original live invocations
+with its own conditions. It retains the file identities through the offline checks
+and pointer change until each independent release step. Losing or replacing a
+condition, even with identical contents, blocks the sequence. A new request
+cannot adopt a live reader with a condition.
+
+PID 1 must load both conditions without changing either invocation before
+the supervisor can stop the channel and then the API. A partial pair can
+still allow one unit to boot. Never claim protection or issue a stop in
+that interval. A changed job, boot, file, grant, reader, ledger or exclusion
+observation stops the sequence. Preserve the receipt and all files for
+incident review. A stop claim records intent and cannot prove that either
+stop ran. Reconcile both actual processes and both conditions independently.
+A service already running may continue serving until explicitly stopped.
+Neither this guard nor the reading of the receipt authorizes a new start,
+a retry, a forced stop or bypass of independent writer exclusion.
 
 The disposable Ubuntu proof uses the same names and two inert, isolated
 sleep processes. It verifies direct refusal and a dependency's failed

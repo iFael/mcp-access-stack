@@ -115,6 +115,117 @@ class ReaderProof(unittest.TestCase):
         self.assertTrue(all(q[:3] == (OP, PLAN, BOOT) for q in self.u.queries))
         self.assertEqual({q[-1] for q in self.u.queries}, {"fence", "unfence"})
 
+    def test_reversal_requires_persistent_pair_before_either_stop(self):
+        u = self.u
+        u.active = {API: True, CHANNEL: True}
+        before = u._pair()
+        with u.protect_reversal(before):
+            self.assertEqual(u.effects, [("daemon-reload",)])
+            self.assertTrue(all(u.loaded.values()))
+            self.assertTrue(all(u.path(k).read_bytes() == u._bytes(k) for k in u.active))
+            with self.assertRaises(ValueError):
+                u.units_fenced()
+            with self.assertRaises(ValueError), u.protect_reversal(u._pair()):
+                self.fail("nested return")
+            for forbidden in (u.unfence_units, u.start_previous_api, lambda: u.release_one(CHANNEL)):
+                with self.assertRaises(ValueError):
+                    forbidden()
+            self.assertEqual(u.effects, [("daemon-reload",)])
+            u.stop_channel()
+            u.stop_released_api(channel_fenced=True)
+        self.assertTrue(u.units_fenced())
+        self.assertEqual(u.effects, [("daemon-reload",), ("stop", "--", CHANNEL), ("stop", "--", API)])
+        self.assertEqual([args[-1] for args in u.queries], ["protect_reversal"]*5+["stop_channel", "stop_api"])
+
+    def test_partial_reversal_pair_never_stops_or_adopts_an_existing_condition(self):
+        u = self.u
+        u.active = {API: True, CHANNEL: True}
+        before = u._pair()
+        def lease(*args):
+            return not u.path(CHANNEL).exists()
+        u.lease = lease
+        with self.assertRaises(ValueError), u.protect_reversal(before):
+            self.fail("unauthorized reload")
+        self.assertFalse(u.effects)
+        self.assertTrue(u._disk(CHANNEL) and not u._disk(API))
+        self.assertTrue(all(u.active.values()))
+        u.lease = lambda *args: True
+        with self.assertRaises(ValueError), u.protect_reversal(before):
+            self.fail("partially written guard reused")
+        self.assertFalse(u.effects)
+
+    def test_reversal_never_accepts_invocation_change_on_reload(self):
+        reader = self.u
+        reader.active[API] = True
+        def change(row):
+            if row["Id"] == API and reader.loaded[API]:
+                row["InvocationID"] = "d"*32
+        reader.change = change
+        with self.assertRaises(ValueError), reader.protect_reversal(reader._pair()):
+            self.fail("changed invocation")
+        self.assertEqual(reader.effects, [("daemon-reload",)])
+        self.assertTrue(reader.active[API] and all(reader.loaded.values()))
+        with self.assertRaises(ValueError):
+            reader._pair()
+
+    def test_reversal_mismatched_boot_after_first_stop_prevents_the_second(self):
+        reader = self.u
+        reader.active = {API: True, CHANNEL: True}
+        with self.assertRaises(ValueError), reader.protect_reversal(reader._pair()):
+            reader.stop_channel()
+            reader.boot = "f"*32
+            reader.stop_released_api(channel_fenced=True)
+        self.assertEqual(reader.effects, [("daemon-reload",), ("stop", "--", CHANNEL)])
+        self.assertTrue(all(reader.loaded.values()))
+
+    def test_reversal_dropped_protection_during_permission_blocks_first_stop(self):
+        reader = self.u
+        reader.active = {API: True, CHANNEL: True}
+        def lease(*args):
+            if args[-1] == "stop_channel":
+                reader.path(API).unlink()
+                reader.loaded[API] = False
+            return True
+        reader.lease = lease
+        with self.assertRaises(ValueError), reader.protect_reversal(reader._pair()):
+            reader.stop_channel()
+        self.assertEqual(reader.effects, [("daemon-reload",)])
+        self.assertTrue(all(reader.active.values()))
+
+    def test_reversal_rejects_same_bytes_republished_while_a_stop_is_pending(self):
+        reader = self.u
+        reader.active = {API: True, CHANNEL: True}
+        with self.assertRaises(ValueError), reader.protect_reversal(reader._pair()):
+            path = reader.path(CHANNEL)
+            copy = self.root / "duplicate"
+            shutil.copyfile(path, copy)
+            copy.chmod(0o644)
+            os.replace(copy, path)
+            reader.stop_channel()
+        self.assertEqual(reader.effects, [("daemon-reload",)])
+
+    def test_reversal_cannot_repair_a_lost_pair_after_stops(self):
+        reader = self.u
+        reader.active = {API: True, CHANNEL: True}
+        with reader.protect_reversal(reader._pair()):
+            reader.stop_channel()
+            reader.stop_released_api(channel_fenced=True)
+        for unit in (API, CHANNEL):
+            reader.path(unit).unlink()
+            reader.loaded[unit] = False
+        self.blocked(reader.fence_units)
+
+    def test_changed_dropin_after_reload_cannot_authorize_a_stop(self):
+        reader = self.u
+        reader.active = {API: True, CHANNEL: True}
+        def replace():
+            reader.path(CHANNEL).write_bytes(reader._bytes(API))
+        reader.hook = replace
+        with self.assertRaises(ValueError), reader.protect_reversal(reader._pair()):
+            self.fail("mismatched bytes")
+        self.assertTrue(all(reader.active.values()))
+        self.assertEqual(reader.effects, [("daemon-reload",)])
+
     def test_permit_must_be_live_and_strict_before_each_change(self):
         for denial in (None, 1, False, "yes"):
             self.u.allowed = denial
@@ -301,7 +412,8 @@ class ReaderProof(unittest.TestCase):
         proof = (REPO / "deploy/linux/Test-McpVm1ReaderFence.sh").read_text()
         for required in ("github-hosted", "EXPECTED_HEAD_SHA", "mcp-access-stack-free-2",
                          "ConditionResult", "ConditionTimestampMonotonic", "reader.fence_units()",
-                         "reader.unfence_units()", "reader.start_previous_api()", "reader.stop_api()"):
+                         "reader.unfence_units()", "reader.start_previous_api()", "reader.stop_api()",
+                         "reader.protect_reversal(", "reversal_rows(reader)", "VM1_RETURN_FENCE"):
             self.assertIn(required, proof)
         self.assertNotIn("systemctl reboot", proof)
 

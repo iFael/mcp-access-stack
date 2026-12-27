@@ -111,11 +111,19 @@ def running_api():
     return pid, invocation
 
 
-def active_reader(rows):
+def active_reader(rows, *, stopping=None):
     # Reuse the API verifier's Node and descriptor checks. This verifies
     # ownership only. It never opens a socket or a database connection.
     from vm1_reader_probe import owner
-    pid, invocation = running_api()
+    def identity():
+        if stopping is None:
+            return running_api()
+        from vm1_reader_units import reversal_rows
+        pid, invocation = reversal_rows(stopping)[0][3:5]
+        require(1 < int(pid) < 2**31 and pid == str(int(pid)))
+        return pid, invocation
+
+    pid, invocation = identity()
     handle = os.pidfd_open(int(pid))
     try:
         lifetime = select.poll()
@@ -123,7 +131,7 @@ def active_reader(rows):
         process = PROC / pid
         require(not lifetime.poll(0) and owner(process) == rows)
         exclusive(rows, reader=pid)
-        require(running_api() == (pid, invocation) and owner(process) == rows and not lifetime.poll(0))
+        require(identity() == (pid, invocation) and owner(process) == rows and not lifetime.poll(0))
         return pid, invocation
     finally:
         os.close(handle)

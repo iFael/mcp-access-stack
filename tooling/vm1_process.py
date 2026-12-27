@@ -75,9 +75,12 @@ def launched(proc, unit, tree, roles):
     return account(proc, unit, roles)
 
 
-def observe(rows, roles, source, manifest, check, *, origin=False):
+def observe(rows, roles, source, manifest, check, *, origin=False, stopping=None):
     require(matches(SHA, source) and matches(DIGEST, manifest)
             and len(rows) == 2 and rows[0][0] == "active" and rows[1][0] in ("active", "inactive"))
+    if stopping is not None:
+        from vm1_reader_units import reversal_rows
+        require(not origin and reversal_rows(stopping) == rows)
     if rows[1][0] == "active":
         require(rows[0][3] != rows[1][3] and rows[0][4] != rows[1][4])
     tree = RUNTIME / "releases" / source
@@ -90,7 +93,8 @@ def observe(rows, roles, source, manifest, check, *, origin=False):
                 require(row[3] == "0")
                 continue
             pid = row[3]
-            require(not row[1] and not row[2] and matches(INVOCATION, row[4]) and row[4] != "0"*32
+            require((not (row[1] or row[2]) or stopping is not None)
+                    and matches(INVOCATION, row[4]) and row[4] != "0"*32
                     and pid.isascii() and pid.isdecimal() and 1 < int(pid) < 2**31 and pid == str(int(pid)))
             handle = os.pidfd_open(int(pid))
             stack.callback(os.close, handle)
@@ -110,4 +114,6 @@ def observe(rows, roles, source, manifest, check, *, origin=False):
 
         prior = identity()
         require(check() is True and identity() == prior)
+        if stopping is not None:
+            require(reversal_rows(stopping) == rows)
         return True

@@ -149,12 +149,16 @@ def _live_stamp(path, files):
     return stamps
 
 
-def _online(path, *, latest=False):
+def _online(path, *, latest=False, stopping=None):
     before = online_files(path)
     initial = _live_stamp(path, before)
-    reader = None
-    if path == PRIVATE_LEDGER:
-        reader = vm1_exclusion.active_reader(before)
+
+    def occupant():
+        if stopping is not None:
+            return vm1_exclusion.active_reader(before, stopping=stopping)
+        return vm1_exclusion.active_reader(before)
+
+    reader = occupant() if path == PRIVATE_LEDGER else None
     outcome = Future()
 
     def query():
@@ -171,13 +175,13 @@ def _online(path, *, latest=False):
     require(outcome.done() and online_files(path) == before)
     recent = outcome.result()
     if path == PRIVATE_LEDGER:
-        require(vm1_exclusion.active_reader(before) == reader)
+        require(occupant() == reader)
     require(_live_stamp(path, before) == initial)
     return reader, recent
 
 
-def preflight_ledger(path):
-    _online(path)
+def preflight_ledger(path, *, stopping=None):
+    _online(path, stopping=stopping)
 
 
 def latest_public():

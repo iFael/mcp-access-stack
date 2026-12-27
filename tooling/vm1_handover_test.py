@@ -158,11 +158,91 @@ class HandoverTests(Prepared):
         self.denied("revert")
         self.grant("revert")
         self.verified("revert", OLD)
-        self.assertEqual(self.m.pid1.effects[4:], [STOP_W, STOP_A, RELOAD, RELOAD, A, RELOAD, W])
+        self.assertEqual(self.m.pid1.effects[4:], [RELOAD, STOP_W, STOP_A, RELOAD, A, RELOAD, W])
         count = len(self.m.pid1.effects)
         self.assertEqual(self.act("revert"), "reverted")
         self.denied()
         self.assertEqual(len(self.m.pid1.effects), count)
+
+    def activated_reversal(self):
+        self.grant("activate")
+        self.verified("activate", NEW)
+        self.grant("revert")
+        self.m.pid1.effects.clear()
+
+    def test_uncertain_exclusion_at_first_offline_read_stays_fenced(self):
+        self.activated_reversal()
+        m = self.m
+        with patch("vm1_ledger.OfflineLedger.acquire", side_effect=ValueError) as acquire:
+            self.assertEqual(self.act("revert"), "outcome_unknown")
+            acquire.assert_called_once()
+        self.assertTrue(m.pid1.units_fenced())
+        self.assertEqual(m.pid1.effects, [RELOAD, STOP_W, STOP_A])
+        self.assertEqual(m.receipt()["revert"]["phase"], "stop_api")
+        self.assertEqual(os.readlink(m.current), "releases/" + NEW)
+        self.assertEqual(m.ledger.read_bytes(), self.ledger)
+        before = m.path.read_bytes()
+        self.assertEqual(self.act("revert"), "outcome_unknown")
+        self.assertEqual(self.host.observe_handover(m.op, m.pin)["status"], "outcome_unknown")
+        self.assertEqual(m.path.read_bytes(), before)
+        self.assertEqual(m.pid1.effects, [RELOAD, STOP_W, STOP_A])
+
+    def test_missing_return_protection_denies_even_a_claimed_stop(self):
+        from contextlib import nullcontext
+        self.activated_reversal()
+        with patch.object(self.m.pid1, "protect_reversal", return_value=nullcontext()):
+            self.assertEqual(self.act("revert"), "outcome_unknown")
+        self.assertEqual(self.m.receipt()["revert"]["phase"], "stop_channel")
+        self.assertFalse(self.m.pid1.effects)
+        self.assertTrue(all(self.m.pid1.active.values()))
+
+    def test_uncertainty_between_stops_cannot_restart_channel(self):
+        self.activated_reversal()
+        m = self.m
+        original = m.owns_reader
+
+        def census(source, api, channel):
+            if not m.pid1.active[CHANNEL]:
+                raise ValueError("occupant changed")
+            return original(source, api, channel)
+
+        m.owns_reader = census
+        self.assertEqual(self.act("revert"), "outcome_unknown")
+        self.assertEqual(m.pid1.effects, [RELOAD, STOP_W])
+        self.assertEqual(m.pid1.active, {API: True, CHANNEL: False})
+        self.assertTrue(all(m.pid1.loaded.values()))
+        self.assertTrue(all(m.pid1._disk(name) for name in (API, CHANNEL)))
+        self.assertEqual(m.receipt()["revert"]["phase"], "stop_api")
+        self.assertEqual(os.readlink(m.current), "releases/" + NEW)
+        with self.assertRaises(ValueError):
+            m.pid1._pair()
+
+    def test_revoked_during_reload_neither_stops_nor_replays(self):
+        self.activated_reversal()
+        m = self.m
+        def hook(effect):
+            if effect == RELOAD:
+                m.grant_path.unlink()
+        m.hook = hook
+        self.assertEqual(self.act("revert"), "outcome_unknown")
+        self.assertEqual(m.receipt()["revert"]["phase"], "stop_channel")
+        self.assertEqual(m.pid1.effects, [RELOAD])
+        self.assertTrue(all(m.pid1.active.values()) and all(m.pid1.loaded.values()))
+        self.assertEqual(self.act("revert"), "outcome_unknown")
+        self.assertEqual(m.pid1.effects, [RELOAD])
+        with self.assertRaises(ValueError):
+            m.pid1._pair()
+
+    def test_reversal_never_adopts_an_existing_fence_on_a_live_unit(self):
+        self.activated_reversal()
+        m = self.m
+        path = m.pid1.path(CHANNEL)
+        path.write_bytes(m.pid1._bytes(CHANNEL))
+        path.chmod(0o644)
+        m.pid1.loaded[CHANNEL] = True
+        self.denied("revert")
+        self.assertTrue(all(m.pid1.active.values()))
+        self.assertTrue(m.pid1._disk(CHANNEL))
 
     def test_revert_directly_from_successful_preparation(self):
         self.grant("revert")

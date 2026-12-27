@@ -132,7 +132,9 @@ class LinuxObserver:
             # Verify the sole owner without making any request to that target.
             path = h.authority.ledger
             before = online_files(path)
-            require(source == c.target and active_reader(before) == api and online_files(path) == before)
+            require(source == c.target)
+            owner = active_reader(before, stopping=h._units) if rows[0][1] else active_reader(before)
+            require(owner == api and online_files(path) == before)
         return current()
 
     def healthy(self, source):
