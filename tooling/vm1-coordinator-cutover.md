@@ -392,9 +392,11 @@ connector does not implement the extension. Never send a new frame to it.
    the transport stays inactive. A new connection gets a different offer.
 2. The trusted host supplies the port with an already connected private
    Unix stream, its independently calculated scope digest and the original
-   deadline. The port sends a fresh attempt ID. The trusted actor calls
-   `openTransport` with the owner's authenticated upgrade and the independently
-   supplied scope. A mismatched digest or deadline fails before consumption.
+   deadline. The port sends a fresh attempt ID. The gateway returns
+   `waiting` on that exact link. Only then can the host send the proposal
+   over a separate private channel to the already authenticated owner.
+   The direct fixture calls `openTransport` with the authenticated
+   upgrade and the independently supplied scope. A mismatched digest or deadline fails before consumption.
    Return the peer only on that upgrade. The connector never receives the
    owner's credential, a plan or a decision. The actor retains the only
    capability to check the owner.
@@ -422,10 +424,11 @@ and connector together, once, during construction.
 The test owner upgrades the same `GET /mcp` with its own bearer and
 `X-MCP-VM1-Observation`. Join these fields with a single dot, in order:
 `first-v2`, operation UUID, phase, main SHA, intent digest, challenge digest,
-issue time and expiry in decimal Unix milliseconds. Never put these fields
+issue time and expiry in decimal Unix milliseconds, then the acknowledged
+attempt UUID. Never put these fields
 in a URL or log. The actor supplies the repository and predecessor and
-derives the owner from authentication. The request cannot select an owner,
-socket, connector, attempt, plan, effect or approval. Exclude the old pilot
+derives the owner from authentication. The client can only echo the current
+attempt. It cannot select an owner, socket, connector, plan, effect or approval. Exclude the old pilot
 operation and client. The registered worker rejects this new format.
 
 Capture the waiting attempt before authentication. Verify that the same
@@ -435,6 +438,37 @@ transaction before consuming the phase marker. A stale response cannot
 transfer to a replacement attempt, even one with the same digest. Never
 forward the owner bearer or proposal to the connector. A successful
 upgrade still requires live probes and grants no authority.
+
+#### Private Linux rendezvous (disabled)
+
+The [supervisor callback](vm1_connector_peer.py) and
+[connector binding](../services/mcp-gateway/src/edge/vm1-connector-peer.ts)
+are for isolated qualification. Neither service imports these entry points.
+The independent supervisor needs a live pidfd from the previously verified
+connector invocation, its PID, UID and GID, umask 0077 and a separate
+authenticated delivery channel. Never learn them from the new connection.
+The connector can run under a user manager. Match the actual process in
+the initial PID namespace. A same-named unit can be unrelated.
+
+In the disposable Linux environment the administrator already controls
+`/run/mcp-vm1-owner-transport`, a private directory owned by root with
+the connector group, mode 0750 and no ACL. The connector watches just
+this directory during a negotiated generation. An absent or untrusted
+directory disables the offer. The supervisor binds a private Unix stream
+in the empty directory, sets permissions only on the new socket and
+publishes it with no replacement. Remove the name on accept. A stale
+entry blocks another attempt. Never change a deployed unit, create a
+group or reuse the intake, decision or reservation directory to test it.
+
+Require `SO_PEERCRED`, the kernel's `SO_PEERPIDFD`, the original pidfd and
+per-fragment credentials. On the stream, send the pin and expiry as one
+canonical `vm1-first-arm-v1` record. Require `vm1-first-waiting-v1` for
+the same pin and expiry, the fresh attempt ID and `authorizes: false`.
+The receipt confirms a pending slot only. It cannot extend the ten-second
+silence deadline or replace a live probe. Deliver the proposal and digest
+once to the waiting client. It must independently check the scope and
+expected digest before upgrading. Never put OAuth data on this stream.
+A failed delivery, silence, queued data or loss requires a terminal stop.
 
 Keep the private stream and both processes under independent supervision.
 Termination of an observation cannot stop a host write by itself. A separate

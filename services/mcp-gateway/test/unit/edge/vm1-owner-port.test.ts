@@ -5,12 +5,13 @@ import { mkdtempSync, rmdirSync } from "node:fs";
 import { createServer, createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { receiveOwnerOffer } from "../../../src/edge/vm1-connector-peer.js";
 import { createVm1OwnerPort } from "../../../src/edge/vm1-owner-port.js";
 import { offerId } from "@mcp-access-stack/edge-protocol/vm1-owner-transport";
 
 const scope = "c".repeat(64),
   nonce = "b".repeat(64);
-function example() {
+function example(wait = true) {
   const frames: string[] = [];
   const port = createVm1OwnerPort();
   const identity = { hello: randomUUID(), instance: randomUUID(), generation: 1 };
@@ -31,6 +32,7 @@ function example() {
     JSON.stringify(["vm1-owner-link-v1", kind, ...key, ...rest]);
   const id = randomUUID();
   const opened = packet("open", id, until);
+  if (wait) link.receive(packet("waiting"));
   const report = () => packet("reply", id, until, nonce, 1, Date.now(), false);
   return {
     port,
@@ -52,6 +54,25 @@ afterEach(() => {
   jest.useRealTimers();
 });
 describe("VM1 non-authorizing owner observation on a negotiated socket", () => {
+  it("only confirms the exact pending attempt after one acknowledgement", async () => {
+    const { slot, link, key, packet } = example(false);
+    link.receive(packet("waiting"));
+    await expect(slot.waiting).resolves.toBe(key[3]);
+    expect(slot.signal.aborted).toBe(false);
+    link.receive(packet("waiting"));
+    await expect(slot.ready).rejects.toThrow("unavailable");
+    expect(slot.signal.aborted).toBe(true);
+  });
+  it.each(["open", "wrong", "extra", "closed"])("refuses %s before the acknowledgement", async (reason) => {
+    const { slot, link, packet, key, opened } = example(false);
+    if (reason === "open") link.receive(opened);
+    else if (reason === "wrong") link.receive(packet("waiting").replace(key[3], randomUUID()));
+    else if (reason === "extra") link.receive(packet("waiting", false));
+    else link.close();
+    await expect(slot.ready).rejects.toThrow("unavailable");
+    await expect(slot.waiting).resolves.toBeUndefined();
+    expect(slot.signal.aborted).toBe(true);
+  });
   it("rejects an unnegotiated or previously spent scope even on a new generation", async () => {
     const { slot, port, link, until } = example();
     link.close();
@@ -100,6 +121,18 @@ describe("VM1 non-authorizing owner observation on a negotiated socket", () => {
       const [, , ...key] = JSON.parse(frames[0]!);
       const incoming = (kind: string, ...rest: unknown[]) =>
         link.receive(JSON.stringify(["vm1-owner-link-v1", kind, ...key, ...rest]));
+      const ack = once(host, "data");
+      incoming("waiting");
+      await expect(slot.waiting).resolves.toBe(key[3]);
+      expect((await ack)[0].toString()).toBe(
+        JSON.stringify({
+          kind: "vm1-first-waiting-v1",
+          scopeSha256: scope,
+          expiresAt: until,
+          attemptId: key[3],
+          authorizes: false,
+        }) + "\n",
+      );
       incoming("open", id, until);
       await slot.ready;
       const closed = once(host, "close");
@@ -137,6 +170,94 @@ describe("VM1 non-authorizing owner observation on a negotiated socket", () => {
       host?.destroy();
       child?.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmdirSync(folder);
+    }
+  });
+  (process.platform === "linux" ? it : it.skip).each([
+    "split",
+    "early",
+    "extra",
+    "duplicate",
+    "bad-pin",
+    "expired",
+    "oversized",
+    "partial",
+  ])("requires one canonical private offer and remote acknowledgement on %s", async (reason) => {
+    const folder = mkdtempSync(join(tmpdir(), "vm1-offer-"));
+    const path = join(folder, "s");
+    const server = createServer();
+    let host: Socket | undefined, child: Socket | undefined;
+    try {
+      server.listen(path);
+      await once(server, "listening");
+      const accepted = once(server, "connection");
+      child = createConnection(path);
+      await once(child, "connect");
+      host = (await accepted)[0] as Socket;
+      const frames: string[] = [];
+      const seen = Promise.withResolvers<void>();
+      const port = createVm1OwnerPort();
+      const link = port.bind(
+        { hello: randomUUID(), instance: randomUUID(), generation: 1 },
+        (frame) => {
+          frames.push(frame);
+          seen.resolve();
+        },
+        () => true,
+      );
+      receiveOwnerOffer(child, port);
+      const closed = once(host, "close");
+      const until = Date.now() + 60_000;
+      const fields = {
+        kind: "vm1-first-arm-v1",
+        scopeSha256: reason === "bad-pin" ? "x" : scope,
+        expiresAt: reason === "expired" ? Date.now() - 100 : until,
+        ...(reason === "extra" ? { command: "unexpected" } : {}),
+      };
+      const packet = JSON.stringify(fields) + "\n";
+      if (reason === "partial") host.end(packet.slice(0, -1));
+      else if (reason === "oversized") host.write("x".repeat(257));
+      else if (reason === "duplicate") host.write(packet + packet);
+      else if (reason === "split") {
+        host.write(packet.slice(0, 10));
+        await new Promise((resolve) => setImmediate(resolve));
+        host.write(packet.slice(10));
+      } else host.write(packet);
+      if (reason === "split" || reason === "early") {
+        await seen.promise;
+        const [label, type, ...key] = JSON.parse(frames[0]!);
+        expect(type).toBe("wait");
+        expect(host.readableLength).toBe(0);
+        if (reason === "early")
+          host.write(
+            JSON.stringify({
+              kind: "vm1-first-probe-v2",
+              scopeSha256: scope,
+              challenge: nonce,
+              sequence: 1,
+            }) + "\n",
+          );
+        else {
+          const data = once(host, "data");
+          link.receive(JSON.stringify([label, "waiting", ...key]));
+          expect(JSON.parse((await data)[0].toString())).toEqual({
+            kind: "vm1-first-waiting-v1",
+            scopeSha256: scope,
+            expiresAt: until,
+            attemptId: key[3],
+            authorizes: false,
+          });
+          link.close();
+        }
+      }
+      await closed;
+      expect(frames.map((f) => JSON.parse(f)[1])).toEqual(
+        reason === "early" || reason === "split" ? ["wait", "stop"] : [],
+      );
+    } finally {
+      child?.destroy();
+      host?.destroy();
+      server.close();
       rmdirSync(folder);
     }
   });

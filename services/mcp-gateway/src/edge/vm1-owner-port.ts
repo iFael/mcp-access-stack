@@ -35,6 +35,8 @@ type Link = {
 
 function observe(link: Link, key: OwnerBinding) {
   const controller = new AbortController();
+  const waiting = Promise.withResolvers<string | undefined>();
+  let acknowledged = false;
   const ready = Promise.withResolvers<void>();
   const challenges = new Set<string>();
   let session: { id: string; expires: number } | undefined;
@@ -49,6 +51,7 @@ function observe(link: Link, key: OwnerBinding) {
     if (controller.signal.aborted) return;
     clearTimeout(timer);
     delete link.active;
+    waiting.resolve(undefined);
     ready.reject(unavailable());
     pending?.result.reject(unavailable());
     pending = undefined;
@@ -88,6 +91,12 @@ function observe(link: Link, key: OwnerBinding) {
       const payload = readOwnerFrame(raw, key)?.payload;
       requireLive(payload);
       if (payload[0] === "stop") return stop(false);
+      if (!acknowledged) {
+        requireLive(payload[0] === "waiting");
+        acknowledged = true;
+        // Do not extend the deadline until an owner actually opens.
+        return waiting.resolve(key.attempt);
+      }
       if (payload[0] === "open") {
         requireLive(!session && payload[2] > now);
         session = { id: payload[1], expires: payload[2] };
@@ -152,6 +161,7 @@ function observe(link: Link, key: OwnerBinding) {
     }
   }
   function start(): Readonly<{
+    waiting: Promise<string | undefined>;
     ready: Promise<void>;
     signal: AbortSignal;
     close: () => void;
@@ -163,7 +173,13 @@ function observe(link: Link, key: OwnerBinding) {
     } catch {
       stop();
     }
-    return Object.freeze({ ready: ready.promise, signal: controller.signal, close: () => stop(), check });
+    return Object.freeze({
+      waiting: waiting.promise,
+      ready: ready.promise,
+      signal: controller.signal,
+      close: () => stop(),
+      check,
+    });
   }
   return { start, receive, stop };
 }
@@ -225,6 +241,7 @@ export function createVm1OwnerPort() {
         !peer.writableLength,
     );
     const slot = arm(scope, until);
+    let announced = false;
     let busy = false;
     let partial = Buffer.alloc(0);
     function close() {
@@ -234,7 +251,8 @@ export function createVm1OwnerPort() {
     async function local(chunk: Buffer) {
       try {
         requireLive(
-          !busy &&
+          announced &&
+            !busy &&
             !slot.signal.aborted &&
             Buffer.isBuffer(chunk) &&
             chunk.length &&
@@ -265,9 +283,23 @@ export function createVm1OwnerPort() {
     peer.once("error", close).once("end", close).once("close", close);
     slot.signal.addEventListener("abort", close, { once: true });
     peer.on("data", local);
+    void slot.waiting
+      .then((attemptId) => {
+        requireLive(attemptId && !slot.signal.aborted && peer.readyState === "open");
+        const reply = {
+          kind: "vm1-first-waiting-v1",
+          scopeSha256: scope,
+          expiresAt: until,
+          attemptId,
+          authorizes: false,
+        };
+        requireLive(peer.write(JSON.stringify(reply) + "\n"));
+        announced = true;
+      })
+      .catch(close);
     void slot.ready.catch(close);
     if (slot.signal.aborted) close();
-    return Object.freeze({ ready: slot.ready, signal: slot.signal, close });
+    return Object.freeze({ waiting: slot.waiting, ready: slot.ready, signal: slot.signal, close });
   }
   return Object.freeze({ bind, arm, serve });
 }

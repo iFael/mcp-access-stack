@@ -703,6 +703,9 @@ async function linked(action = "prepare", setup = "ok") {
     JSON.stringify(["vm1-owner-link-v1", kind, ...key, ...rest]);
   if (setup !== "unsolicited") receive(packet("wait"));
   await Promise.all(work);
+  if (["ok", "entry", "issuer", "scope", "until"].includes(setup)) {
+    expect(ws.replies.shift()).toBe(packet("waiting"));
+  }
   const start = () => bound.openTransport(request, scope);
   return { ...f, scope, start, receive, packet, socket, ready, connect, ws, key };
 }
@@ -910,7 +913,7 @@ async function phaseRequest(action = "prepare", setup = "entry") {
   const get = jest.fn(() => bound.gateway);
   Object.assign(env, { MCP_SESSION: { idFromName: () => "singleton", get } });
   const parts = ["first-v2", scope.operationId, scope.action, scope.mainSha, scope.intentSha256,
-    scope.challengeSha256, scope.issuedAt, scope.expiresAt];
+    scope.challengeSha256, scope.issuedAt, scope.expiresAt, f.key[3]];
   const call = (value = parts.join("."), extra = {}, path = "/mcp", method = "GET") =>
     entry.fetch(new Request(new URL(path, request.url),
       { method, headers: { authorization: request.headers.get("authorization")!, upgrade: "websocket",
@@ -940,7 +943,7 @@ describe("Disabled first-owner entry", () => {
     await Promise.all(work);
   });
   it("does not let a completed authentication cross to the next attempt for the same phase", async () => {
-    const { call, raw, receive, packet, scope, key, ws, work, logout } = await phaseRequest();
+    const { call, raw, receive, packet, scope, key, ws, work, logout, parts } = await phaseRequest();
     const release = Promise.withResolvers<void>();
     const reading = Promise.withResolvers<void>();
     const get = raw.get.bind(raw);
@@ -957,10 +960,14 @@ describe("Disabled first-owner entry", () => {
       key[3] = randomUUID();
       receive(packet("wait"));
       await Promise.all(work);
+      expect(ws.replies.shift()).toBe(packet("waiting"));
       release.resolve();
       expect((await stale).status).toBe(404);
+      // A second submission of the old proposal cannot cross attempts either.
+      expect((await call()).status).toBe(404);
       expect(await raw.get("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBeUndefined();
       expect(ws.replies).toEqual([]);
+      parts[8] = key[3];
       expect((await call()).status).toBe(101);
       await logout();
     } finally {
@@ -1014,6 +1021,7 @@ describe("Disabled first-owner entry", () => {
       parts.join(".").replace(scope.operationId, trial), parts.join(".").replace("prepare", "observe"),
       parts.join(".").replace(scope.mainSha, originSha), parts.join(".").replace(scope.intentSha256, "0".repeat(64)),
       parts.join(".").replace(String(scope.expiresAt), "0" + scope.expiresAt),
+      parts.slice(0, -1).join("."), [...parts.slice(0, -1), "x"].join("."),
     ]) expect((await call(invalid)).status).toBe(404);
     for (const h of [{ origin: issuedBy }, { cookie: "s=0" }, { "sec-websocket-protocol": "bearer" },
       { authorization: "" }, { upgrade: "h2c" }]) expect((await call(undefined, h)).status).toBe(404);
@@ -1022,7 +1030,7 @@ describe("Disabled first-owner entry", () => {
     expect((await call(undefined, {}, "/mcp", "POST")).status).toBe(404);
     expect(get).not.toHaveBeenCalled();
     for (const [index, value] of [[1, randomUUID()], [2, "activate"], [3, "b".repeat(40)], [4, challenge()],
-      [5, challenge()], [6, scope.issuedAt - 1], [7, scope.expiresAt - 1]] as const) {
+      [5, challenge()], [6, scope.issuedAt - 1], [7, scope.expiresAt - 1], [8, randomUUID()]] as const) {
       const attempt = [...parts];
       attempt[index] = value;
       expect((await call(attempt.join("."))).status).toBe(404);

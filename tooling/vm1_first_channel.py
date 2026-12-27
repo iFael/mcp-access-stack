@@ -46,9 +46,12 @@ class LocalOwnerChannel:
                 and not self.pending.poll(timeout_ms))
 
     def check(self, *, challenge, sequence, deadline_ns):
+        return self._exchange(dict(kind="vm1-first-probe-v2", scopeSha256=self.pin,
+                                   challenge=challenge, sequence=sequence), deadline_ns)
+
+    def _exchange(self, request, deadline_ns):
         try:
-            packet = compact(dict(kind="vm1-first-probe-v2", scopeSha256=self.pin,
-                                  challenge=challenge, sequence=sequence)) + self._ending
+            packet = compact(request) + self._ending
             require(self.handle is not None and not self.pending.poll(0) and time.monotonic_ns() < deadline_ns)
             require(self.peer.send(packet) == len(packet))
             raw = b""

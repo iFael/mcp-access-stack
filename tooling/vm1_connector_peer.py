@@ -1,0 +1,155 @@
+"""One-use Linux transport for the disabled first-VM1 owner observation.
+
+Import only. The independent supervisor pins the connector process before
+the offer, provides a protected delivery channel to the owner, and retains
+custody. A successful rendezvous cannot approve an operation.
+"""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import select
+import socket
+import stat
+import time
+
+from maintenance_with_sealed_slot import DIGEST, REPOSITORY, SHA, TTL_MS, UUID, matches
+from vm1_authority import compact, protected_directory, require
+from vm1_first_channel import LocalOwnerStream
+from vm1_membership import LIVE_MS
+from vm1_package import plain_access, publish_directory
+from vm1_provision import LEGACY_RELEASE
+
+ROOT = Path("/run/mcp-vm1-owner-transport")
+# Linux asm-generic/socket.h. Python 3.12 does not export this constant.
+SO_PEERPIDFD = 77
+PILOT = "6c163088-33eb-4f0a-bc73-38c0bd6e2e53"
+
+
+def _proposal(scope):
+    # Keep the private owner identifier and the fixed repository on this side.
+    kind, repo, owner, op, action, origin, head, intent, challenge, issued, until = scope.values()
+    require(tuple(scope) == ("kind", "repositoryId", "ownerId", "operationId", "action", "originSha",
+                             "mainSha", "intentSha256", "challengeSha256", "issuedAt", "expiresAt"))
+    require(kind == "vm1-first-session-v2" and repo == REPOSITORY and type(owner) is str
+            and owner.startswith("usr_") and matches(UUID, owner[4:]) and matches(UUID, op) and op != PILOT
+            and action in ("prepare", "activate", "revert") and origin == LEGACY_RELEASE[0]
+            and matches(SHA, head) and head not in (origin, "0"*40)
+            and all(matches(DIGEST, h) and h != "0"*64 for h in (intent, challenge))
+            and type(issued) is int and type(until) is int and 10**12 <= issued < until < 10**13
+            and issued <= time.time_ns()//1_000_000 < until <= issued + TTL_MS)
+    return ".".join(("first-v2", op, action, head, intent, challenge, str(issued), str(until)))
+
+
+def _same_process(channel, pinned, pid):
+    # Check the actual task, not simply its recycled numeric PID. A caller
+    # must retain the independently opened pidfd through the observation.
+    require(type(pinned) is int and pinned >= 0 and not os.get_inheritable(pinned))
+    # Older kernels can give unrelated anonymous inodes the same stat.
+    # Match the live pidfd in the supervisor's own PID namespace as well.
+    with open(f"/proc/self/fdinfo/{pinned}", "rb") as status:
+        require([line for line in status if line.startswith(b"Pid:")] == [f"Pid:\t{pid}\n".encode()])
+    peer = channel.peer.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD)
+    try:
+        info = os.fstat(pinned)
+        require(not os.get_inheritable(peer) and os.path.samestat(info, os.fstat(peer))
+                and os.path.samestat(info, os.fstat(channel.handle)) and not channel.pending.poll(0))
+    finally:
+        os.close(peer)
+
+
+def join(scope, peer, *, pid, uid, gid, pidfd, deliver, deadline_ns):
+    """Accept exactly one authenticated peer and await the remote wait acknowledgement."""
+    channel = LocalOwnerStream(scope, peer, pid=pid, uid=uid, gid=gid)
+    try:
+        _same_process(channel, pidfd, pid)
+        prefix = _proposal(scope)
+        until = scope["expiresAt"]
+        deadline_ns = min(deadline_ns, time.monotonic_ns() + LIVE_MS * 1_000_000)
+        reply = channel._exchange(dict(kind="vm1-first-arm-v1", scopeSha256=channel.pin, expiresAt=until),
+                                  deadline_ns)
+        attempt = reply["attemptId"]
+        require(matches(UUID, attempt) and compact(reply) == compact(dict(
+            kind="vm1-first-waiting-v1", scopeSha256=channel.pin, expiresAt=until,
+            attemptId=attempt, authorizes=False)))
+        _same_process(channel, pidfd, pid)
+        require(time.monotonic_ns() < deadline_ns and time.time_ns()//1_000_000 < until)
+        # A one-way private handoff to a client already waiting. Never ask a
+        # human to copy this string, and never accept a response as evidence.
+        require(deliver(prefix + "." + attempt, channel.pin) is None)
+        _same_process(channel, pidfd, pid)
+        require(time.monotonic_ns() < deadline_ns and time.time_ns()//1_000_000 < until)
+        return channel
+    except BaseException:
+        channel.close()
+        raise
+
+
+def _directory(gid):
+    require(os.geteuid() == 0 and os.getegid() == 0 and type(gid) is int and gid > 0)
+    protected_directory(ROOT)
+    info = ROOT.lstat()
+    require(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o750 and info.st_nlink == 2
+            and "system.posix_acl_default" not in os.listxattr(ROOT, follow_symlinks=False))
+    plain_access(ROOT)
+    return info
+
+
+@contextmanager
+def _offer(gid):
+    # Only the administrator can create a name in this pre-existing directory.
+    # A crash leaves a blocking entry. No retry, unlink of a stale socket,
+    # replace, permission change on an existing file or service installation.
+    with open("/proc/self/status", "rb") as status:
+        require([line for line in status if line.startswith(b"Umask:")] == [b"Umask:\t0077\n"])
+    before = _directory(gid)
+    require(not any(ROOT.iterdir()))
+    pending = ROOT / "pending.sock"
+    active = ROOT / "active.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(os.fspath(pending))
+        info = pending.lstat()
+        require(stat.S_ISSOCK(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and not info.st_mode & 0o077)
+        current = pending
+        try:
+            plain_access(pending)
+            os.chown(pending, 0, gid, follow_symlinks=False)
+            os.chmod(pending, 0o620)
+            server.listen(1)
+            require(os.path.samestat(_directory(gid), before))
+            publish_directory(pending, active)
+            current = active
+            now = current.lstat()
+            require(os.path.samestat(info, now) and stat.S_IMODE(now.st_mode) == 0o620
+                    and now.st_nlink == 1 and now.st_uid == 0 and now.st_gid == gid)
+            yield server
+        finally:
+            require(os.path.samestat(_directory(gid), before) and os.path.samestat(info, current.lstat())
+                    and current.lstat().st_nlink == 1)
+            current.unlink()
+
+
+def connect_owner(scope, *, pid, uid, gid, pidfd, deliver):
+    """Supervisor callback. No persistent listener or fallback on another transport."""
+    deadline = time.monotonic_ns() + LIVE_MS * 1_000_000
+    peer = None
+    try:
+        _proposal(scope)
+        with _offer(gid) as server:
+            poll = select.poll()
+            poll.register(pidfd, select.POLLIN)
+            poll.register(server, select.POLLIN)
+            remaining = deadline - time.monotonic_ns()
+            require(remaining > 0 and poll.poll((remaining+999_999)//1_000_000)
+                    == [(server.fileno(), select.POLLIN)])
+            server.setblocking(False)
+            peer, _ = server.accept()
+            require(not poll.poll(0))
+        return join(scope, peer, pid=pid, uid=uid, gid=gid, pidfd=pidfd,
+                    deliver=deliver, deadline_ns=deadline)
+    except BaseException as error:
+        if peer is not None:
+            peer.close()
+        if not isinstance(error, Exception):
+            raise
+        raise ValueError("connector observation unavailable") from None

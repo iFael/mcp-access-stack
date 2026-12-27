@@ -58,14 +58,14 @@ function scopeFor(input: unknown) {
 // The external owner can echo only the variable fields. The repository and
 // predecessor are local constants. Authentication supplies the actual owner.
 export function firstOwnerProposal(value: string) {
-  const [tag, operationId, action, mainSha, intentSha256, challengeSha256, issued, until, ...extra] = value.split(".");
-  ensure(tag === "first-v2" && !extra.length && issued && until &&
+  const [tag, operationId, action, mainSha, intentSha256, challengeSha256, issued, until, attempt, ...extra] = value.split(".");
+  ensure(tag === "first-v2" && !extra.length && issued && until && uuid(attempt) &&
     /^[1-9][0-9]{12}$/u.test(issued) && /^[1-9][0-9]{12}$/u.test(until) && operationId !== pilotOperationId);
   const issuedAt = Number(issued), expiresAt = Number(until), now = Date.now();
   ensure(uuid(operationId) && (action === "prepare" || action === "activate" || action === "revert") &&
     hex(mainSha, 40) && mainSha !== legacy && hex(intentSha256) && hex(challengeSha256) &&
     issuedAt <= now && now < expiresAt && expiresAt - issuedAt <= 1_800_000);
-  return { operationId, action, mainSha, intentSha256, challengeSha256, issuedAt, expiresAt };
+  return { operationId, action, mainSha, intentSha256, challengeSha256, issuedAt, expiresAt, attempt };
 }
 
 async function hashScope(bytes: Uint8Array<ArrayBuffer>) {
@@ -74,10 +74,11 @@ async function hashScope(bytes: Uint8Array<ArrayBuffer>) {
 }
 
 export async function firstOwnerPin(value: string, ownerId: string) {
+  const { attempt, ...fields } = firstOwnerProposal(value);
   const input = Object.freeze({ kind: "vm1-first-session-v2", repositoryId: repository, ownerId,
-    originSha: legacy, ...firstOwnerProposal(value) });
+    originSha: legacy, ...fields });
   const { bytes } = scopeFor(input);
-  return { input, digest: await hashScope(bytes) };
+  return { input, digest: await hashScope(bytes), attempt };
 }
 
 type Pin = { epoch: string; client: string; revocationSlot: string; expires: number };
