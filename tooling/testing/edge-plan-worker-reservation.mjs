@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {fileURLToPath,pathToFileURL} from "node:url";
 import test from "node:test";
+import {checkInheritedReturn} from "./edge-plan-inherited-return-tests.mjs";
 import {assessInheritedHistory} from "./edge-plan-inherited-history.mjs";
 import {recordInheritedEvent} from "./edge-plan-inherited-journal.mjs";
 import {reservation} from "./edge-plan-inheritance.mjs";
@@ -361,6 +362,9 @@ async function checkInheritedHistory({db, file, trial, launch, stop, randomUUID,
   exercise(claimed,"rejected");
   const projection = {...snapshot(), after};
   assertState(projection, "candidate_observed");
+  const rejected = checkInheritedReturn(projection);
+  assert.equal(rejected, 132);
+  await stillHeld(projection.history);
   assertState({...projection, observedAt:d.expiresAt+1}, "candidate_observed");
   // Review can be late. The stored observation must still predate expiry.
   for (const delta of [-1,0,1]) {

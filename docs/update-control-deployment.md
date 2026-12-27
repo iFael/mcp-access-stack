@@ -167,6 +167,24 @@ ordinary no-effect decision cannot close an uncertain attempt. Reconcile
 the original operation before considering any new write, traffic change,
 or return to an older reader. No such resolution is enabled by this test.
 
+### Checking a return in the offline fixture
+
+The [return check](../tooling/testing/edge-plan-inherited-return.mjs)
+starts from the third event above. It compares two consecutive observations
+of a deployment serving the candidate with two later observations of a
+new deployment serving the original version. Each deployment must carry
+100% of traffic. The candidate remains the newest upload after the return.
+
+Both observations in each pair must match the expected module, routing,
+namespaces, CSS, bindings and deployment chain. Reject a new deployment ID
+that repeats a version, a decision, the fixed decision slot, the owner,
+a lease, an operation, a prior deployment or a journal identifier.
+
+A consistent comparison describes historical data only. The reservation
+stays in `paused_outcome_unknown`. The simulated return neither proves
+publisher exclusion nor supplies the provider manifest or alias inventory.
+The fixture verifies that the same reservation and history remain held.
+
 ### Completed Worker checks
 
 The default `no-action` starts no jobs. The remaining manual choices, `deploy` and `oracle-workflow-read-enrollment`, both write to production. Neither is a diagnostic or a private staging operation.
