@@ -3,7 +3,9 @@
 A trusted parent supplies the authenticated, continuously supervised channel.
 This verifier rejects stale replies. It cannot fence effects between checks.
 """
+import os
 import secrets
+import threading
 import time
 
 from maintenance_with_sealed_slot import UUID, matches
@@ -26,6 +28,8 @@ class OwnerSession:
         self.binding = None
         self.busy = False
         self.closed = False
+        self.pid = os.getpid()
+        self.thread = threading.current_thread()
         self.channel = start(scope)
 
     def invalidate(self):
@@ -33,22 +37,27 @@ class OwnerSession:
 
     def check(self):
         try:
-            require(not self.closed and not self.busy)
+            require(not self.closed and not self.busy and os.getpid() == self.pid
+                    and threading.current_thread() is self.thread)
             self.busy = True
             self._probe()
             require(not self.closed)
             self.busy = False
-        except Exception:
+        except BaseException as error:
             self.invalidate()
+            if not isinstance(error, Exception):
+                raise
             raise ValueError("owner observation closed") from None
 
     def _probe(self):
         self.sequence += 1
         elapsed = time.monotonic_ns()
         start = self.now()
-        require(start < (self.binding[1] if self.binding else self.until))
+        budget = min(LIVE_MS, (self.binding[1] if self.binding else self.until) - start)
+        require(budget > 0 and self.sequence <= 65_536)
+        deadline = elapsed + budget * 1_000_000
         challenge = secrets.token_hex(32)
-        reply = self.channel.check(challenge=challenge, sequence=self.sequence)
+        reply = self.channel.check(challenge=challenge, sequence=self.sequence, deadline_ns=deadline)
         require(type(reply) is dict)
         identifier, issued, expiry = reply["observationId"], reply["issuedAt"], reply["sessionExpiresAt"]
         require(type(identifier) is str and matches(UUID, identifier) and positive(issued) and positive(expiry)
@@ -58,7 +67,7 @@ class OwnerSession:
                           issuedAt=issued, sessionExpiresAt=expiry, active=True, authorizes=False))
         end = self.now()
         require(start <= issued <= end < expiry <= self.until and end - start < LIVE_MS
-                and 0 <= time.monotonic_ns() - elapsed < LIVE_MS * 1_000_000)
+                and elapsed <= time.monotonic_ns() < deadline)
         self.binding = identifier, expiry
 
     def close(self):

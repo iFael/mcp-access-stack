@@ -398,10 +398,12 @@ class _Phase:
             require(receipt_bytes(expected) == raw and window._now() < window.until)
             window.check_files()
             self._closed = window.terminal
-        except Exception:
+        except BaseException as error:
             # Never resume this window, even if a removed file reappears.
             if self._window.session is not None:
                 self._window.session.invalidate()
+            if not isinstance(error, Exception):
+                raise
             raise ValueError(UNAVAILABLE) from None
 
     def report(self):
@@ -492,7 +494,10 @@ def open_attempt(*, approval_id, decision_id, lease_id, supervisor, handover, au
 
         def observe(*, snapshot):
             nonlocal available, verified
-            require(available and threading.current_thread() is thread)
+            if not available or threading.current_thread() is not thread:
+                available = False
+                session.invalidate()
+                raise ValueError(UNAVAILABLE)
             available = False
             phase = _inspect(intent=intent, started=started, session=session, run_id=run_id, workflow=workflow,
                              authority=observed, sources=sources, roles=roles, boot=boot, stage=stage,

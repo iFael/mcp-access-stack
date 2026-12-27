@@ -52,6 +52,13 @@ function inspect(input) {
 
   const seen=new Set([id,d.decisionId,d.publisherLeaseId,d.ownerId.slice(4),
     "68a4c956-49c6-42f7-97e2-3cdfa40956ed"]); // Fixed decision slot.
+  // Keep provider identifiers distinct from the private decision and both
+  // journal streams, including uploads that never received traffic.
+  const inventory = last === 3 ? after.inventory : before.inventory;
+  for (const key of [before.deployment.id, ...inventory.versions.map(v => v.id)]) {
+    requireMatch(!seen.has(key));
+    seen.add(key);
+  }
   let earliest=stamp(r.createdAt);
   for(let i=0;i<last;i++) {
     const {event_id,occurred_at}=events[i], {audit_id}=audit[i];
