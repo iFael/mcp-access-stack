@@ -350,7 +350,7 @@ async function publicRun(env, send, reference, now, observe) {
   // missing evidence or any other dispatch since the cutoff closes the gate.
   const history = observe ? reference.diagnosticRuns : reference.priorRuns ?? [];
   if (observe) verify(start >= reference.authorized && run.workflow_id === 374299629
-    && Array.isArray(history) && history.length === (reference.observationOnly ? 6 : reference.rollback ? 5 : 4)
+    && Array.isArray(history) && history.length === (reference.observationOnly ? 7 : reference.rollback ? 5 : 4)
     && new Set(history.map(([id]) => id)).size === history.length, "WINDOW");
   const reconciled = new Set();
   for (const [id, head] of history) {
@@ -638,22 +638,24 @@ const preservedSource = {
 };
 
 // Private read by the repository owner. Never pass this window to a publisher.
-// Preserve the original queue cutoff and all six spent dispatches.
-const ORIGIN_READ = "inspect-worker-origin";
+// Preserve the original queue cutoff and all seven spent dispatches.
+const ORIGIN_READ = "inspect-worker-model";
 const ORIGIN_WINDOW = {
-  observationOnly: true, operationId: "29eed1fb-c9e3-4c1c-b4d0-4889d9e9ac9a",
-  start: APPROVAL.start, authorized: Date.parse("2026-12-27T00:38:39Z"),
+  observationOnly: true, operationId: "65e0aa8c-8b87-4ca3-a2ff-2aea8520a640",
+  start: APPROVAL.start, authorized: Date.parse("2026-12-27T01:19:21Z"),
   end: Date.parse("2026-12-27T22:30:00Z"),
   accountHash: APPROVAL.accountHash, base: RELEASE_WINDOW.rollback,
   rollback: RELEASE_WINDOW.rollback, deployment: preservedSource.deployment,
   origin: "https://mcp-v3-update-control.mcp-v3-update-control.workers.dev",
   previousJs: "8410c9222e43191a1f65b27cd34256b82925d8f3914c6f67ce32d8c90fa1d3e6",
-  source: "ef38f8b47ecb7a0d798b9cba67bb216f9265d325", sourceCi: 52030337863,
+  source: "fef86a5c15acca9604a0cea4316554fc9137238c", sourceCi: 52037468075,
   js: preservedSource.candidate,
   css: "4575ed91a3ad310dcb0546b612446e02632f0ca9168d9551fc534697f4b5917c",
   tree: "292e272dbf328cc3bec85c2de9d0f7832065dd87ce8552c08e4a4e18ba12019c",
   assetKey: "d57e06716adaef100d20314e74d01b01",
-  diagnosticRuns: [...RELEASE_WINDOW.diagnosticRuns, [51835815448, "1557503b19ca5e684f9bd4930100895ae5693d04"]],
+  diagnosticRuns: [...RELEASE_WINDOW.diagnosticRuns,
+    [51835815448, "1557503b19ca5e684f9bd4930100895ae5693d04"],
+    [52037028664, "66be1ccea254a2b63b0860ead7307bb2c26056ee"]],
 };
 
 // Return only fixed labels. Never echo an unexpected binding name, type or value.
@@ -775,6 +777,15 @@ function inspectStage(intent, state, previous) {
   return observed;
 }
 
+// Only classify the pinned version on the GET path. A provider default or
+// an account setting cannot establish the actual model of this Worker.
+function observedUsageModel(version, flags) {
+  if (!flags.detailEnvelope || !flags.versionIdentity || !flags.latestActive) return "unverified";
+  if (!Object.hasOwn(version, "usage_model")) return "missing";
+  const value = version.usage_model;
+  return ["standard", "bundled", "unbound"].includes(value) ? value : "invalid";
+}
+
 function releaseChecks(state, flags, reference) {
   const { version: v, inventory, deployment, namespaces } = state;
   const bindings = v?.bindings;
@@ -792,7 +803,9 @@ function releaseChecks(state, flags, reference) {
   if (pinnedSource && !preserve) issues.push("unverified_preservation_scope");
   const local = namespaces?.local;
   const expected = deployment?.versions?.[0]?.version_id;
-  const { extra, namespaceMatch, sqlite, legacyMode, reconciliation, routingShape } = legacySettings(v, namespaces);
+  const { extra: unreviewed, namespaceMatch, sqlite, legacyMode, reconciliation, routingShape } = legacySettings(v, namespaces);
+  const usageModel = reference.observationOnly ? observedUsageModel(v, flags) : undefined;
+  const extra = usageModel === "standard" ? unreviewed.filter(k => k !== "usage_model") : unreviewed;
   const extraFields = extra?.length ?? null;
   const unsupportedSettings = extra && [...new Set(extra.map(k => unsupportedVersionFields.get(k) ?? "other"))].sort();
   // Code-only gates remain visible as observations, not claims about the new asset tree.
@@ -800,6 +813,7 @@ function releaseChecks(state, flags, reference) {
   const checks = {
     ...common,
     ...(reference.observationOnly && {
+      standardUsageModel: usageModel === "standard",
       originDeployment: deployment?.id === reference.deployment,
       originModule: flags.moduleBytes && flags.moduleLayout &&
         hash(Buffer.from(v.modules[0].content_base64, "base64")) === reference.previousJs,
@@ -823,7 +837,7 @@ function releaseChecks(state, flags, reference) {
   const projection = checks.descriptorPolicy && checks.exactRollback
     && (!pinnedSource || Object.values(checks).every(ok => ok === true))
     ? projectBindings(bindings, reference.rollback) : null;
-  return { checks, issues, extraFields, unsupportedSettings, namespaceCount: local?.length ?? null,
+  return { checks, issues, extraFields, unsupportedSettings, usageModel, namespaceCount: local?.length ?? null,
     inheritedCount: projection?.length, retiredPairProjected: Boolean(preserve && projection),
     sqliteReported: Boolean(local?.length) && local.every(row => typeof row.sqlite === "boolean"),
     exportsPresent: record(v) && Object.hasOwn(v, "exports"),
@@ -1068,6 +1082,7 @@ async function observeWorker(get, env, reference, gate, origin) {
   const release = reference.rollback ? releaseChecks(state, flags, reference) : undefined;
   return { state, flags: release?.checks ?? flags, exportsState, pages: page, count: rows.length,
     ...(release && { descriptorIssues: release.issues, namespaceError,
+      ...(reference.observationOnly && { usageModel: release.usageModel }),
       extraVersionFields: release.extraFields, unsupportedSettings: release.unsupportedSettings,
       retiredPairProjected: release.retiredPairProjected,
       ...(release.checks.exactRollback && release.checks.detailEnvelope && target && {
