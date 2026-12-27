@@ -41,3 +41,16 @@ Use one owner-operated, exclusive release window. Freeze changes to main, deploy
 3. Use `edge-catalog-activate.yml` on the same SHA, original pins and successful `stage_run_id`. Select `pilot_action=activate`, leave `pilot_deployment_id` empty and use operation `c1fcb5fa-5d7e-4d39-a089-e5059b9f2c35`. The protected job checks both directions and the historical receipt before directing 100% to the staged version. Require the exact new deployment receipt, active version, preserved settings, contract, health, authenticated MCP reads and observation outcome. Record the serving deployment ID separately from the version ID.
 4. If health, normal MCP access or ownership checks regress, stop the exercise. Use the GET-only inventory or the official account to reconcile current traffic, including if MCP itself is unavailable. Do not retry a write or use Re-run. If and only if the pilot is serving at 100% and the original deployment is its direct predecessor, use the same protected activation workflow with the same SHA, **original** pins and stage run. Select `pilot_action=return-to-origin`, set `pilot_deployment_id` to the **serving pilot deployment ID**, and use operation `d593bc3f-f232-4ca6-886b-f226dee30a6a`. The workflow checks the exact stage, operator, pilot receipt, immediate predecessor and both versions again. It can return despite an unhealthy serving candidate. It selects only the original immutable version. Require a new deployment serving that version at 100%, exact history, gateway health and authenticated reads. The one-use marker survives a return.
 5. If a response is lost, reconcile by reading the provider. A missing or conflicting receipt, a changed SHA, a newer upload, an unrelated deployment, a partial rollout or uncertain control over publishing blocks any further write. Preserve evidence for a fresh review. The provider does not offer an atomic compare-and-swap for this POST. The workflow's serial group cannot exclude publishers outside GitHub.
+
+### Eligibility after the release window
+
+The stage, activation and emergency return are bound to one release window.
+Once the operator retains the deployment and main advances, the old stage
+and its recovery inputs cannot approve another change. A later incident
+requires a fresh comparison of the serving deployment, source, CI and
+available recovery path. Keep the consumed observation marker intact.
+
+The [VM1 supervisor procedure](../tooling/vm1-coordinator-cutover.md)
+requires its own live session checks, independent administrative approval,
+continuous writer exclusion and verified recovery. The pilot receipt and
+client output cannot meet any of these requirements.

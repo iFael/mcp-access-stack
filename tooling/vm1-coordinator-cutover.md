@@ -233,10 +233,15 @@ reuse an earlier dispatch even if every file is restored. The parent must
 also retain durable revocations and all consumed IDs across processes.
 
 The [MCP V3 observer](../services/mcp-edge-gateway/src/control-plane/vm1-owner-session.ts)
-and [VM1 receiver](vm1_first_session.py) are dormant. No server route, host
-transport, workflow or installed component calls them. In the laboratory
-the trusted parent supplies `owner_session` separately from the administrator
-and the owner workflow. Keep the original authenticated connection open.
+also serves the [one-use gateway pilot](../docs/vm1-owner-session-pilot.md).
+That pilot fixes the operation, reference, client and three checks. It has
+no transport to the [VM1 receiver](vm1_first_session.py). A successful
+completion frame carries `false`. Never reuse the pilot, its challenges,
+its consumption marker or the client's output as a phase approval.
+
+The VM1 receiver remains confined to the laboratory. The trusted parent
+supplies `owner_session` separately from the administrator and the owner
+workflow. Keep the original authenticated connection open.
 The issuer verifies it with its existing OAuth authority, checks the
 pinned user, registered client and project ownership, and consumes the
 operation and phase once, even if the response is lost. A later phase
@@ -263,7 +268,8 @@ the original owner on the configured MCP resource. It creates its own
 pair. The trusted actor must return the client endpoint (`peer`) only as
 the upgrade response to that exact request. Never transfer it to a second
 request, the VM or the controller. The actor retains the other endpoint
-and the check capability. No production upgrade handler is registered.
+and the check capability. Only the fixed pilot has a registered upgrade
+handler. It cannot accept a host challenge or a maintenance plan.
 
 For each VM challenge, check the live identity and marker, then send a
 compact JSON text array to that same client. Its five entries are
@@ -295,8 +301,9 @@ Construct the fixture once on a new storage handle. The same handle cannot
 mix an ordinary gateway and a gateway under observation, in either order.
 This in-memory check is local to one JavaScript isolate. It cannot detect
 another handle, another process or a writer using the underlying storage
-directly. The registered Worker does not import this factory, create a
-session observer or expose an observation route.
+directly. The registered gateway binds the writer protections and its own
+fixed observer in [the pilot adapter](../services/mcp-edge-gateway/src/control-plane/vm1-session-pilot.ts).
+The fixture remains outside the registered gateway.
 
 Before any operational use, prove that **every** identity, client, project
 and revocation mutation uses the same transactional actor. A storage path
