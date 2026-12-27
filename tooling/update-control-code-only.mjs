@@ -3,7 +3,7 @@
 // operation and reject a stale or already consumed intent at the point of mutation.
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual as equal } from "node:util";
@@ -914,19 +914,27 @@ function inheritedSnapshot(state, build, previous) {
   return { sorted, fixed, number };
 }
 
+const INHERITED_BODY = "2568f996822ac134bc7565740b154ac87721cecbeefa79d137041fd6021c997f";
+
+function inheritedInput(before, build, change) {
+  check(matches(build.sha, /^[a-f0-9]{40}$/)
+    && Number.isSafeInteger(build.ciRunId) && build.ciRunId > 0
+    && equal(build, { sha: build.sha, ciRunId: build.ciRunId, jsSha256: ORIGIN_WINDOW.js,
+      cssSha256: ORIGIN_WINDOW.css, configSha256: CONFIG_SHA }), "TRIAL_BUILD");
+  const original = inheritedSnapshot(before, build, null);
+  // Digest covers the entire canonical one-module JSON body, including its
+  // exact base64 contents. There are no asset, alias or binding directives.
+  check(equal(change, { method: "PATCH", contentType: "application/merge-patch+json",
+    path: "/accounts/" + before.accountId + "/workers/workers/" + before.worker.id + "/versions/latest?deploy=false",
+    bodySha256: INHERITED_BODY }), "TRIAL_CHANGE");
+  return original;
+}
+
 export function assessInheritedTrial(transcript) {
   const comparison = verifies(() => {
     const { before, after, build, change } = transcript;
-    check(equal(transcript, { before, after, build, change }) && matches(build.sha, /^[a-f0-9]{40}$/)
-      && Number.isSafeInteger(build.ciRunId) && build.ciRunId > 0
-      && equal(build, { sha: build.sha, ciRunId: build.ciRunId, jsSha256: ORIGIN_WINDOW.js,
-        cssSha256: ORIGIN_WINDOW.css, configSha256: CONFIG_SHA }), "TRIAL_BUILD");
-    const original = inheritedSnapshot(before, build, null);
-    // Digest covers the entire canonical one-module JSON body, including its
-    // exact base64 contents. There are no asset, alias or binding directives.
-    check(equal(change, { method: "PATCH", contentType: "application/merge-patch+json",
-      path: "/accounts/" + before.accountId + "/workers/workers/" + before.worker.id + "/versions/latest?deploy=false",
-      bodySha256: "2568f996822ac134bc7565740b154ac87721cecbeefa79d137041fd6021c997f" }), "TRIAL_CHANGE");
+    check(equal(transcript, { before, after, build, change }), "TRIAL_INPUT");
+    const original = inheritedInput(before, build, change);
     inheritedSnapshot(after, build, original);
     return true;
   });
@@ -934,6 +942,87 @@ export function assessInheritedTrial(transcript) {
     providerManifest: "unknown", aliasInventory: "unknown",
     reservation: "required", exclusivePublisher: "required",
     comparison: comparison ? "consistent" : "blocked" };
+}
+
+// An OFF schema check only. No installed reader accepts this binding or
+// purpose. A lease reference does not prove control over other publishers.
+const PLAN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const REVIEW_SLOT = "68a4c956-49c6-42f7-97e2-3cdfa40956ed";
+const REVIEW_BLUEPRINT = "2fd71dba7e071269375e59a88d8015c8009ab9a9bf60431d352354b201e97872";
+const positiveId = n => Number.isSafeInteger(n) && n > 0;
+
+export function matchesInheritedDecision(binding, decision, ledgerPath, now) {
+  return verifies(() => {
+    const { ownerId, decisionId, operationId, publisherLeaseId, account, workerId, sourceSha,
+      issuedAt, expiresAt, ciRunId, runId, bundleRunId, artifactId, archiveSha256,
+      inventorySha256, namespaceSha256 } = decision;
+    const ids = [decisionId, operationId, publisherLeaseId];
+    const jobs = [ciRunId, bundleRunId, runId];
+    const bytes = JSON.stringify(decision);
+    return typeof ownerId === "string" && ownerId.startsWith("usr_") && matches(ownerId.slice(4), PLAN_ID)
+      && ids.every(id => matches(id, PLAN_ID)) && new Set([...ids, REVIEW_SLOT, ownerId.slice(4)]).size === 5
+      && matches(account, ID) && hash(account) === APPROVAL.accountHash && account !== workerId
+      && matches(workerId, ID) && workerId !== "0".repeat(32)
+      && matches(sourceSha, /^[a-f0-9]{40}$/) && sourceSha !== "0".repeat(40)
+      && typeof ledgerPath === "string" && posix.isAbsolute(ledgerPath) && !ledgerPath.includes("\0")
+      && !ledgerPath.endsWith("/") && posix.normalize(ledgerPath) === ledgerPath
+      && positiveId(issuedAt) && positiveId(expiresAt) && positiveId(now)
+      && issuedAt <= now && now < expiresAt && expiresAt - issuedAt <= 1_800_000
+      // #414 and all earlier runs are ineligible. Freshness is not authentication.
+      && jobs.every(n => positiveId(n) && n > 52045214185) && new Set(jobs).size === 3
+      && positiveId(artifactId)
+      && [archiveSha256, inventorySha256, namespaceSha256].every(h => matches(h, HASH) && h !== "0".repeat(64))
+      && Buffer.byteLength(bytes) <= 4096
+      && equal(binding, { kind: "uc-worker-inherited-review-v1", decisionId, ownerId, decisionSha256: hash(bytes) })
+      && equal(decision, { ownerId, decisionId, operationId, publisherLeaseId, ledgerPath,
+        purpose: "uc-worker-private-inherited-module", repositoryId: "repo_a3c7aaa6-9fb9-4d06-ba79-29f3c4cf1767",
+        account, worker: WORKER, workerId, baseVersionId: ORIGIN_WINDOW.rollback,
+        deploymentId: ORIGIN_WINDOW.deployment, issuedAt, expiresAt, workflowId: 374299629, runId, attempt: 1,
+        sourceSha, ciRunId, bundleRunId, artifactId, archiveSha256, moduleSha256: ORIGIN_WINDOW.js,
+        cssSha256: ORIGIN_WINDOW.css, configSha256: CONFIG_SHA, bodySha256: INHERITED_BODY, deploy: false,
+        inventorySha256, namespaceSha256, providerManifest: "unknown", aliasInventory: "unknown" });
+  });
+}
+
+// Compare independent laboratory projections before any hypothetical write.
+// Never accept a comparison, receipt digest or GitHub run as a grant.
+export function assessInheritedReservation(input) {
+  const matching = verifies(() => {
+    const { before, change, build, scope, run, artifact, binding, decision: d, receipt, now } = input;
+    check(equal(input, { before, change, build, scope, run, artifact, binding, decision: d, receipt, now })
+      && matchesInheritedDecision(binding, d, scope.ledgerPath, now)
+      && equal(scope, { ownerId: d.ownerId, ledgerPath: d.ledgerPath, operationId: d.operationId,
+        decisionId: d.decisionId, publisherLeaseId: d.publisherLeaseId }), "TRIAL_SCOPE");
+    const { sorted } = inheritedInput(before, build, change);
+    const inventory = sorted.map(v => [v.number, v.id]);
+    const namespaces = before.namespaces.local.map(n => [n.class, n.id]).sort();
+    check(before.accountId === d.account && before.worker.id === d.workerId
+      && d.inventorySha256 === hash(JSON.stringify(inventory))
+      && d.namespaceSha256 === hash(JSON.stringify(namespaces))
+      && build.sha === d.sourceSha && build.ciRunId === d.ciRunId, "TRIAL_ORIGIN");
+    // GitHub resolves these times to seconds. Two events in one second
+    // cannot prove that a package or dispatch preceded the next decision.
+    check([artifact.completedAt, run.startedAt].every(t => positiveId(t) && t % 1000 === 0)
+      && artifact.completedAt < run.startedAt && run.startedAt + 1000 <= d.issuedAt, "TRIAL_TIMELINE");
+    check(equal(run, { id: d.runId, workflowId: d.workflowId, operation: "stage-inherited-module",
+      event: "workflow_dispatch", actorId: 185357494, triggeringActorId: 185357494,
+      repositoryId: 1379020190, branch: "main", protected: true, sha: d.sourceSha,
+      status: "in_progress", startedAt: run.startedAt, attempt: 1 })
+      && equal(artifact, { id: d.artifactId, runId: d.bundleRunId, attempt: 1, expired: false,
+        event: "push", repositoryId: 1379020190, branch: "main", completedAt: artifact.completedAt,
+        status: "completed", conclusion: "success", name: "update-control-code-" + d.sourceSha + "-" + d.bundleRunId,
+        sha: d.sourceSha, archiveSha256: d.archiveSha256, workflow: "update-control-edge-planning.yml" }),
+      "TRIAL_PROVENANCE");
+    const { createdAt } = receipt;
+    const stamp = Date.parse(createdAt);
+    return new Date(stamp).toISOString() === createdAt && d.issuedAt <= stamp && stamp <= now
+      && equal(receipt, { runId: d.operationId, sourceCommitSha: d.sourceSha,
+        blueprintId: "uc-worker-reservation", blueprintVersion: 1, blueprintSha256: REVIEW_BLUEPRINT,
+        targetRelease: "uc-" + binding.decisionSha256, status: "planned", createdAt, updatedAt: createdAt,
+        lastSeq: 1, steps: [], gates: [] });
+  });
+  return { mode: "offline", authorizes: false, attempted: false, providerManifest: "unknown",
+    aliasInventory: "unknown", exclusivePublisher: "unverified", reservation: matching ? "matching" : "blocked" };
 }
 
 // Build a non-executable binding projection. Never serialize env, text or secret material.
