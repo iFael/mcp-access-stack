@@ -1,4 +1,5 @@
 import test from "node:test";
+import { checkReviewedBody, inheritanceTests } from "./testing/edge-plan-inheritance.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { bootstrapOnce, checkedBuild, diagnoseVersions, stageCodeOnly, inheritedBindings, releaseManifest } from "./update-control-code-only.mjs";
@@ -102,6 +103,8 @@ function fixture(build = local, accountId = "1".repeat(32)) {
   f.run = () => stageCodeOnly(a, build, executor);
   return f;
 }
+
+inheritanceTests(fixture);
 
 async function positive(build) {
   const f = fixture(build);
@@ -481,6 +484,7 @@ for (const [name, mutate] of Object.entries({
 if (process.env.UC_OFF_WORKER_SHA !== undefined || process.env.GITHUB_ACTIONS === "true") {
   test("checked-out Worker bundle and UI assets pass the same OFF boundary", async () => {
     const { sha, js, css } = checkedBuild(process.env.UC_OFF_WORKER_SHA);
+    checkReviewedBody(fixture, { js, css });
     await positive({ sha, js, css });
     await bootstrapPositive({ sha, js, css });
     console.log(JSON.stringify({ sha, jsSha256: hash(js), cssSha256: hash(css), mode: "offline" }));
