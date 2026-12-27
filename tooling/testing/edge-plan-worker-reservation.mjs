@@ -362,6 +362,14 @@ async function checkInheritedHistory({db, file, trial, launch, stop, randomUUID,
   const projection = {...snapshot(), after};
   assertState(projection, "candidate_observed");
   assertState({...projection, observedAt:d.expiresAt+1}, "candidate_observed");
+  // Review can be late. The stored observation must still predate expiry.
+  for (const delta of [-1,0,1]) {
+    const later=structuredClone(projection);
+    const {events,audit,runs}=later.history;
+    later.observedAt=d.expiresAt+1000;
+    events[2].occurred_at=audit[2].occurred_at=runs[0].updated_at=new Date(d.expiresAt+delta).toISOString();
+    assertState(later,delta<0?"candidate_observed":"blocked");
+  }
   assertState(snapshot(), "blocked");
   for (const change of [
     h=>h.audit.pop(), h=>h.events.pop(), h=>h.events.push(h.events[2]), h=>h.audit.push(h.audit[2]),
