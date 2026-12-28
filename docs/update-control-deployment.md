@@ -263,11 +263,27 @@ inconclusive. It established neither the active traffic split nor
 deployability of the previous version. Preserve the original run.
 Do not rerun it, restore its workflow or use a deployment as a probe.
 
-The remaining provider comparison is for offline tests with synthetic
-responses only. Even a positive comparison would be point-in-time
-evidence. It cannot establish asset coverage, publisher exclusion or
-continued eligibility after a change. Keep the private reservation and
-independent return checks in the release procedure.
+The remaining [provider comparison](../tooling/update-control-return-provider.mjs)
+is for offline tests with synthetic responses only. Its negative report
+separates the last phase reached (`setup`, `deployment` or `eligibility`)
+from a fixed cause. An HTTP access refusal, an unreadable body, a different
+deployment and a missing version require different investigation. Treat
+false result flags on an unverified report as unknown. Keep bearer values,
+raw responses, provider messages and exception text out of the report.
+The historical check has no such categories. Its exact cause remains unknown.
+
+For integer traffic and version values, equivalent JSON exponents must
+match the exact decimal digits. Rounding into a valid value is rejected.
+Run the fixture with network and writes disabled.
+
+```sh
+node --permission --allow-fs-read=. --test --test-isolation=none tooling/update-control-return-provider.test.mjs
+```
+
+A positive result describes only the time of the observation. Asset
+coverage, publisher exclusion and eligibility after a change still need
+independent evidence. Keep the private reservation and independent
+return checks in the release procedure.
 
 ### Completed Worker checks
 
