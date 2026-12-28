@@ -435,6 +435,35 @@ directly. The registered gateway binds the writer protections and its own
 fixed observer in [the pilot adapter](../services/mcp-edge-gateway/src/control-plane/vm1-session-pilot.ts).
 The fixture remains outside the registered gateway.
 
+#### Private delivery and withdrawal under observation (disabled)
+
+In the unprivileged Linux fixture, bind
+[`ReviewedDelivery`](vm1_first_witness.py) inside the single witness
+callback, before requesting either decision. A separate administrator
+supplies the exact reviewed proof and grant as private bytes. The delivery
+code has no issuance operation. It cannot use a workflow result as a grant.
+It requires a separate live guard, a matching owner and writer lease,
+two identical GitHub views, and the retained earlier proofs for a handover.
+The phase verifier rechecks these inputs independently.
+
+The fixture requires a private parent on the same filesystem as the
+administration directory. It closes both writable handles to anonymous
+files before linking the read-only proof and then the active grant.
+It checks the original directory and syncs each publication separately.
+Keep the directory watches and the independent exclusion active throughout.
+The two links are separate effects. On any interruption, retain all entries
+and reconcile the original operation. Never overwrite, retry or infer the
+outcome from a filename.
+
+Withdrawal checks both documents and moves the exact active grant to
+`withdrawn-<approval-id>.json` without replacement. Keep that record and
+the original proof permanently. The retired ID blocks another first
+window even if an old active file reappears. Loss of either document or
+an uncertain withdrawal requires independent containment. A local file
+alone cannot guarantee revocation or block a privileged writer.
+The delivery fixture rejects root, has no command or service and stays
+outside the supervisor bundle.
+
 #### Windows owner's response to a live challenge (disabled)
 
 The [in-memory responder](vm1_owner_client/FirstOwnerObservation.cs)
@@ -471,6 +500,30 @@ separate manual dispatch, independent countersignature and host controls.
 Run `pwsh -NoProfile -File tooling/vm1_owner_client/Test-Observation.ps1`
 with PowerShell 7.4 or later. The suite uses synthetic identities and an
 in-memory peer. It cannot contact the gateway or a VM.
+
+#### Companion session adapter (disabled)
+
+[`FirstOwnerDesktop.mts`](vm1_owner_client/FirstOwnerDesktop.mts) composes
+the standard desktop OAuth client and Companion in an isolated process.
+It observes only the original registered connection. The desktop supplies
+the independently selected operation, phase and main SHA. A separate,
+authenticated custodian supplies a fresh one-way stream and a loss signal.
+This adapter cannot authenticate the stream or provision its custodian.
+Do not attach a file, terminal, ordinary socket, or a second reader.
+
+The same desktop access must satisfy both authenticated MCP identity
+reads and the observation upgrade. Keep it on the desktop. Reacquisition,
+replacement, expiry, loss of custody and channel failure close the
+observation permanently. Even normal termination returns no approval.
+The ordinary Companion does not load this file. No runtime or gateway
+configuration enables this composition.
+
+After building the Companion graph with Node 26, run the tests from the
+repository root with filesystem writes, network and subprocesses disabled.
+
+```sh
+node --permission --allow-fs-read=. --experimental-test-module-mocks --test --test-isolation=none tooling/vm1_owner_client/FirstOwnerDesktop.test.mjs
+```
 
 ### Negotiated transport in the Linux laboratory
 
