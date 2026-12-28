@@ -485,6 +485,18 @@ def open_attempt(*, approval_id, decision_id, lease_id, supervisor, handover, au
     The independent administrator supplies the witness. The parent calls the
     returned function exactly once under the existing maintenance lock.
     """
+    with _bound_attempt(approval_id=approval_id, decision_id=decision_id, lease_id=lease_id,
+                        supervisor=supervisor, handover=handover, authority=authority, witness=witness,
+                        owner_session=owner_session, workflow=workflow, sources=sources, roles=roles,
+                        boot=boot, stage=stage, github_read=github_read,
+                        github_get_commit_checks=github_get_commit_checks) as bound:
+        yield bound[0]
+
+
+@contextmanager
+def _bound_attempt(*, approval_id, decision_id, lease_id, supervisor, handover, authority, witness, owner_session,
+                   workflow, sources, roles, boot, stage, github_read, github_get_commit_checks):
+    """Keep provisional observations and the one locked check on the same private watch."""
     def request(observed):
         require_unwithdrawn(observed, approval_id)
         member = Membership(observed, sources)
@@ -541,7 +553,7 @@ def open_attempt(*, approval_id, decision_id, lease_id, supervisor, handover, au
             return phase
 
         try:
-            yield observe
+            yield observe, observed, session, intent, run_id
             try:
                 require(verified and threading.current_thread() is thread)
                 watch_for(observed)()
