@@ -129,6 +129,65 @@ the original evidence. A partial or occupied layout requires independent
 reconciliation. Never retry, replace a file, change modes or clear a directory
 to make the inspection pass. This step grants no maintenance authority.
 
+### Locked service identities on the original host
+
+This independent administrative step can only prepare five local system
+identities and a volatile scratch directory. It starts no program as a
+new identity, changes no existing account, grants no privilege and does
+not enroll a decision maker. It leaves the installed verifier and stage
+unchanged. There is no startup hook or automatic reconstruction after boot.
+
+| NSS user and private group | UID and GID |
+| --- | --- |
+| `mcp-vm1-controller` | 870 |
+| `mcp-vm1-producer` | 871 |
+| `mcp-vm1-stage` | 872 |
+| `mcp-vm1-authority` | 873 |
+| `mcp-vm1-release` | 874 |
+
+The operator must first rule out equivalent assignments, concurrent
+identity or policy changes and conflicting external mounts. Names alone
+cannot establish ownership. Use a separate, protected administration
+session. Never run this step from a repository agent or give it sudo.
+Verify the exact protected main commit and two independent builds, including
+the archive digest, before using the library. Build only in an unprivileged
+clean checkout with a new output file outside the checkout.
+
+```sh
+python3 -I -B tooling/vm1_preparer_bundle.py <full-main-sha> <absolute-archive> --roles
+```
+
+The [library](vm1_identities.py) has no executable entry point. Use
+`open_accounts()` only with the pinned immutable archive, isolated Python,
+no site imports, bytecode disabled and a private umask. The installed stage
+must still match the approved 2946b710 build. The original readers, layout,
+release, legacy records and pending Worker checks must still pass. Both
+the maintenance lock and the existing POSIX account lock are checked in
+the kernel. The [identity checks](vm1_role_checks.py) pin the supported
+Ubuntu NSS libraries and reject competing records, numeric ownership,
+named ACLs, live process credentials and group collisions. Filesystem
+inventory reads ownership and ACL metadata, never the contents of user
+files. It skips the top-level procfs and sysfs trees. These observations
+do not enforce a continuous writer policy or prove administrative authority.
+
+Inspect once. An absent state supplies the private precondition for
+`prepare`. Publish one complete, root-owned systemd userdb directory with
+locked, non-login identities, no home creation and matching numeric
+aliases. Never overwrite or merge into any existing directory. After NSS
+readback, lock status and explicit sudo denial checks, create only
+`/run/mcp-vm1-private-stage` with mode 0700 for the stage UID and GID.
+Require an exact readback. Keep the private removal receipt with the
+operator. A present state never reissues it.
+
+If verification fails immediately after publication, the library can
+retire only its own intact new entries. A separately approved withdrawal
+requires the original private receipt, unchanged metadata, unused IDs and
+empty scratch. If interrupted, never repeat preparation, remove a partial
+tree, reuse a receipt or infer success from one account. Inspect and
+reconcile changed boot, missing scratch, altered identities, partial
+effects or a lost receipt with the independent administrator. The five
+UIDs establish no human identity or execution approval.
+
 ## Authority
 
 `vm1_coordinator.prepare(host)` runs inside an independently provisioned
