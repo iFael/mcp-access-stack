@@ -1,0 +1,19 @@
+[Unit]
+Description=VM1 channel reader gate for writer recovery
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target mcp-v3-update-control-oracle-channel.service
+Requires=mcp-v3-vm1-writer-guardian.service
+After=mcp-v3-vm1-writer-guardian.service
+RefuseManualStart=yes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B -S /usr/local/libexec/mcp-vm1-writer-guardian/guardian.pyz gate-channel
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes

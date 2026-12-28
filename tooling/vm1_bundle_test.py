@@ -14,6 +14,8 @@ import zipfile
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vm1_preparer_bundle as bundle
+import vm1_writer_install as installer
+from vm1_writer_recovery import RecoveryBarrier, recovery_record
 
 REPO = Path(__file__).resolve().parents[1]
 SOURCE = "a"*40
@@ -110,6 +112,105 @@ for name, module in sys.modules.items():
         result = subprocess.run([*py, "-c", probe, str(self.archive)], **opts)
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
         self.assertEqual(list(self.root.iterdir()), [self.archive])
+
+    def test_writer_guardian_bundle_keeps_normal_host_packages_unchanged(self):
+        units = bundle.GUARDIAN_UNITS
+        data = bundle.build_guardian(REPO, SOURCE)
+        self.assertEqual(data, bundle.build_guardian(REPO, SOURCE))
+        self.assertNotEqual(data, bundle.build_guardian(REPO, "b"*40))
+        with zipfile.ZipFile(io.BytesIO(data)) as outer:
+            self.assertEqual(outer.namelist(), sorted(("guardian.pyz", "sourceCommit", "install-guardian.py", *units)))
+            self.assertEqual(outer.read("sourceCommit"), SOURCE.encode())
+            for unit in units:
+                supplied = outer.read(unit)
+                self.assertEqual(supplied, (REPO / "deploy/linux" / unit).read_bytes())
+                self.assertNotIn(b"[Install]", supplied)
+                self.assertIn(b"RefuseManualStart=yes", supplied)
+                self.assertNotIn(b"/lab", supplied)
+            capsule = self.root / "guardian.pyz"
+            capsule.write_bytes(outer.read(capsule.name))
+        with zipfile.ZipFile(capsule) as inner:
+            self.assertIn("vm1_writer_service.py", inner.namelist())
+            self.assertEqual(inner.read("sourceCommit"), SOURCE.encode())
+            self.assertEqual(inner.read("__main__.py"), (REPO / "tooling/vm1_writer_recovery.py").read_bytes())
+            self.assertFalse(any("test" in name or "fixture" in name or name.startswith("payload/")
+                                 for name in inner.namelist()))
+        for entry in ("vm1_provision", "vm1_layout", "vm1_stage", "vm1_identities", None):
+            with zipfile.ZipFile(io.BytesIO(bundle._build(REPO, SOURCE, entry))) as prior:
+                self.assertFalse(any(name.startswith("vm1_writer_") or name in units or name == "guardian.pyz"
+                                     for name in prior.namelist()))
+
+        for arg, expected in (("gate-api", 47), ("gate-channel", 47), ("activate", 64)):
+            proc = subprocess.run([sys.executable, "-I", "-B", "-S", str(capsule), arg],
+                                  cwd=self.root, env={"LC_ALL": "C"}, capture_output=True, timeout=5)
+            self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (expected, b"", b""))
+
+    def test_writer_guardian_cannot_issue_or_adopt_a_recovery_from_this_boot(self):
+        from vm1_authority import compact
+
+        old_boot = "1"*32
+        boot = "2"*32
+        row = dict(kind="vm1-writer-recovery-v1", originBoot=old_boot, sourceCommit=SOURCE)
+        self.assertEqual(recovery_record(compact(row), boot, SOURCE), row)
+        with self.assertRaises(ValueError):
+            recovery_record(compact(row), old_boot, SOURCE)
+        with self.assertRaises(ValueError):
+            recovery_record(compact(row), boot, "b"*40)
+        with self.assertRaises(ValueError):
+            recovery_record(compact(dict(row, permits=True)), boot, SOURCE)
+        barrier = object.__new__(RecoveryBarrier)
+        self.assertIs(barrier._permit(2, 3), False)
+        with self.assertRaises(ValueError):
+            barrier.bind(None)
+        with self.assertRaises(ValueError):
+            barrier.allow_next_api(0)
+
+    def test_guardian_installer_pins_archive_and_writes_only_the_new_files(self):
+        from hashlib import sha256
+
+        raw = bundle.build_guardian(REPO, SOURCE)
+        pin = sha256(raw).hexdigest()
+        package = installer.payload(raw, pin, SOURCE)
+        self.assertEqual(set(package), {"guardian.pyz", *installer.UNITS})
+        with self.assertRaises(ValueError):
+            installer.payload(raw + b"unreviewed", pin, SOURCE)
+        with self.assertRaises(ValueError):
+            installer.payload(raw, pin, "b"*40)
+
+        program = self.root / "libexec" / "guardian"
+        system = self.root / "system"
+        program.parent.mkdir()
+        system.mkdir()
+        with (patch.object(installer, "PROGRAM", program), patch.object(installer, "SYSTEM", system),
+              patch.object(installer, "protected_directory"), patch.object(installer, "readers", return_value="live"),
+              patch.object(installer.os, "getresuid", return_value=(0, 0, 0)),
+              patch.object(installer.os, "getresgid", return_value=(0, 0, 0)),
+              patch.object(installer.socket, "gethostname", return_value="mcp-access-stack"),
+              patch.object(installer, "_write") as write):
+            occupied = system / installer.UNITS[0]
+            occupied.write_bytes(b"existing unit")
+            with self.assertRaises(ValueError):
+                installer.install(package)
+            self.assertFalse(program.exists())
+            self.assertEqual(occupied.read_bytes(), b"existing unit")
+            write.assert_not_called()
+            occupied.unlink()
+
+            installer.install(package)
+            self.assertTrue(program.is_dir())
+            self.assertEqual([call.args for call in write.call_args_list], [
+                (program, "guardian.pyz", package["guardian.pyz"], 0o444),
+                *((system, unit, package[unit], 0o644) for unit in installer.UNITS),
+            ])
+
+    def test_guardian_write_is_no_clobber(self):
+
+        name = installer.UNITS[0]
+        path = self.root / name
+        path.write_bytes(b"original")
+        with self.assertRaises(FileExistsError):
+            installer._write(self.root, name, b"competing", 0o644)
+        self.assertEqual(path.read_bytes(), b"original")
 
     def test_unknown_entry_or_missing_module_is_rejected(self):
         with self.assertRaises(ValueError):

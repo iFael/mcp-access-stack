@@ -1401,6 +1401,34 @@ supervisor in both original host namespaces and the same protected state
 directory and lock from both filesystem views. This does not change the
 host namespace requirements for the full process census or ledger check.
 
+### Inactive writer guardian package
+
+From the exact reviewed clean main commit, build the separate guardian
+archive twice and compare its outer digest:
+
+```sh
+python3 -I -B -S tooling/vm1_preparer_bundle.py <main-sha> <absolute-archive-path> --writer-guardian
+```
+
+It contains the recovery capsule, the three static unit files and an
+installer for the approved original host. Verify the full archive and
+installer bytes before the administrator uses the installer. The
+installation creates four files and the new capsule directory. It
+checks both original live readers and their invocation before and after
+the writes. It preserves existing entries and leaves all new units
+inactive. A partial installation is an incident to reconcile.
+
+The recovery entry accepts only a protected enrollment record from a
+different boot for this exact capsule source. It installs an open
+permission mark and requires PID 1 to retain the same mark before
+signalling readiness. Every open is denied, and both reader gates refuse
+startup during recovery. The default supervisor and runtime artifacts
+are unchanged. The archive contains the importable custody protocol for
+a separate authority. The administrator must qualify that live authority
+before any activation or reader admission. A recovery record, dependency
+link or start command changes production behavior and needs a separately
+reviewed operation.
+
 ### Disposable offline lease diagnostic
 
 [OfflineLeaseTrial](vm1_offline_lease.py) is import-only and excluded from the

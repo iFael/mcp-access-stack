@@ -22,8 +22,13 @@ SUPERVISOR = (*SHARED, "vm1_parent", "vm1_membership", "vm1_provision", "vm1_sta
               "sealed_admin_policy", "sealed_admin_transport")
 LAYOUT = (*SHARED, "vm1_provision", "vm1_exclusion", "vm1_layout")
 ROLES = (*LAYOUT, "vm1_identities", "vm1_role_checks")
+GUARDIAN = (*SUPERVISOR, "vm1_writer_recovery", "vm1_writer_kernel", "vm1_writer_custody",
+            "vm1_writer_service", "vm1_writer_guard", "vm1_writer_peer", "vm1_writer_window",
+            "vm1_connector_peer", "vm1_first_channel", "vm1_owner_intent")
+GUARDIAN_UNITS = ("mcp-v3-vm1-writer-guardian.service",
+                  "mcp-v3-vm1-writer-gate-api.service", "mcp-v3-vm1-writer-gate-channel.service")
 MODES = {"": "vm1_provision", "--stage": "vm1_stage", "--supervisor": None,
-         "--layout": "vm1_layout", "--roles": "vm1_identities"}
+         "--layout": "vm1_layout", "--roles": "vm1_identities", "--writer-guardian": "guardian-units"}
 
 
 def build(repo, source):
@@ -38,8 +43,12 @@ def build_supervisor(repo, source):
     return _build(repo, source, None)
 
 
+def build_guardian(repo, source):
+    return _build(repo, source, "guardian-units")
+
+
 def _build(repo, source, entry, *, verify_git=False):
-    require(entry in MODES.values() and SHA.fullmatch(source) is not None)
+    require((entry in MODES.values() or entry == "vm1_writer_recovery") and SHA.fullmatch(source) is not None)
     files = {"sourceCommit": source.encode("ascii")}
 
     def read(path):
@@ -64,9 +73,17 @@ def _build(repo, source, entry, *, verify_git=False):
     if entry == "vm1_identities":
         # Separate, import-only. Check the installed stage without repackaging it.
         modules = ROLES
+    if entry == "guardian-units":
+        modules = ()
+        files["guardian.pyz"] = _build(repo, source, "vm1_writer_recovery", verify_git=verify_git)
+        files["install-guardian.py"] = read(repo / "tooling" / "vm1_writer_install.py")
+        for name in GUARDIAN_UNITS:
+            files[name] = read(repo / "deploy/linux" / name)
+    elif entry == "vm1_writer_recovery":
+        modules = GUARDIAN
     for name in modules:
         path = repo / "tooling" / (name + ".py")
-        executable = name == entry and name in ("vm1_stage", "vm1_provision")
+        executable = name == entry and name in ("vm1_stage", "vm1_provision", "vm1_writer_recovery")
         files["__main__.py" if executable else path.name] = read(path)
     for name in PAYLOAD if entry in ("vm1_provision", "vm1_layout", "vm1_identities") else ():
         path = repo / ("deploy/linux" if name == UNIT else "tooling") / name

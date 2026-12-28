@@ -1,0 +1,29 @@
+[Unit]
+Description=VM1 writer guard for recovery after an interrupted maintenance boot
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=basic.target shutdown.target mcp-v3-vm1-writer-gate-api.service mcp-v3-vm1-writer-gate-channel.service
+Requires=apparmor.service
+After=local-fs.target apparmor.service
+RequiresMountsFor=/var/lib/private/mcp-access-stack-update-control /opt/mcp-access-stack /usr/local/libexec/mcp-vm1-writer-guardian
+AssertPathExists=/etc/mcp-access-stack/update-control/writer-recovery.json
+RefuseManualStart=yes
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 -I -B -S /usr/local/libexec/mcp-vm1-writer-guardian/guardian.pyz recover
+NotifyAccess=main
+FileDescriptorStoreMax=1
+FileDescriptorStorePreserve=yes
+Restart=no
+TimeoutStartSec=30s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SETPCAP
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectSystem=strict
+PrivateTmp=yes
