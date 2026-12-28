@@ -155,7 +155,9 @@ class _Trial(StageProof):
         until = min(window.exclusion_until, window.until, window.session.binding[1])
         remaining = min(LIVE_MS, until - window._now())
         require(remaining > 0)
-        result = _run(self, data, self.stops, start + remaining * 1_000_000)
+        deadline = min(start + remaining * 1_000_000, window.exclusion_deadline_ns)
+        require(time.monotonic_ns() < deadline)
+        result = _run(self, data, self.stops, deadline)
         require(window._now() < until)
         self.boundary()
         return result

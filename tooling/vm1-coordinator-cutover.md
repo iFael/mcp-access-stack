@@ -443,15 +443,22 @@ line, token, login flow, issuer registration or network destination. Keep
 it out of the runtime. The earlier observation-only client is spent and
 cannot participate.
 
-A trusted owner application would have to bind the authenticated owner,
-operation, phase, main SHA and access deadline **before** delivery. Only
-one protected handoff from the independent parent may supply the
-`first-v2` proposal and its scope digest. Never put either in a terminal
-command, log, workflow or chat. The application must supply the single
-authenticated upgrade to the official issuer with redirects disabled. It
-must close the pending request on cancellation and signal withdrawal on
-loss of the private channel or session. It owns credential revocation.
-The responder has no way to implement or attest those external properties.
+In the [disabled adapter](vm1_owner_client/FirstOwnerHandoff.cs), the trusted
+application supplies one already authenticated `IFirstOwnerSession` and the
+independently selected operation, phase and main SHA **before** delivery.
+Bind the owner, official MCP resource, exact `workspaces:read` scope, access
+deadline and withdrawal signal to that session. The application must cancel
+on every loss or replacement, including a change that is later undone.
+It owns revocation and one authenticated upgrade to the original issuer
+with redirects disabled. It must close a pending request on cancellation.
+
+Pass `Observe` exclusive custody of the read-only private stream and a
+separate cancellation signal from its custodian. Allow one compact JSON
+array containing the `first-v2` proposal and scope digest followed by one
+LF. Ten seconds or the earlier access deadline bounds the entire read.
+Keep the stream open and silent. Any extra data, read failure, EOF or
+withdrawal ends the observation, including during the upgrade. Never put
+the proposal or digest in a command, terminal, log, workflow or chat.
 
 The responder reconstructs the full ordered scope before passing a proposal
 to the upgrade. It consumes the attempt locally even on failure. The
@@ -501,7 +508,19 @@ connector does not implement the extension. Never send a new frame to it.
    at most two seconds after each confirmation and checks once more on
    completion. This does not extend the expiry or change the dispatch.
    Reconcile any outstanding request separately if the observation ends.
+5. After approval, a trusted GitHub read or checks provider may return a
+   fresh Future for each already submitted read. The same thread watches
+   for owner loss and changes to the protected files while awaiting it.
+   It checks the owner again on completion. Keep the two complete provider
+   observations independent. Do not reuse a Future or start effects while
+   a read is outstanding. A failed or interrupted read ends the attempt.
    Other blocking callbacks must finish inside the remaining budget.
+
+Check the original exclusion deadline again after verifying the owner,
+lock, boot and receipts. Both the host clock and monotonic time bound the
+result of a challenge. A fresh answer from the owner cannot extend it.
+The independent policy must remain in force even while awaiting reads.
+Each observation still needs its own live exclusion challenge.
 
 The [alternate entry](../services/mcp-edge-gateway/src/control-plane/vm1-owner-entry.ts)
 exercises the upgrade without handing an opening capability to a caller.
@@ -558,6 +577,17 @@ silence deadline or replace a live probe. Deliver the proposal and digest
 once to the waiting client. It must independently check the scope and
 expected digest before upgrading. Never put OAuth data on this stream.
 A failed delivery, silence, queued data or loss requires a terminal stop.
+
+In the laboratory, enter `vm1_connector_peer.private_delivery` before
+arming the connector and retain that context through the last check.
+The independent parent supplies the previously authenticated recipient
+and the unbuffered, non-blocking write end of a dedicated anonymous pipe
+to that recipient's private channel. Pass the yielded callback only to
+the rendezvous above. It binds the exact scope and emits one atomic record
+after the wait acknowledgement. Never expose a pipe end to the connector.
+The adapter cannot authenticate a pipe reader, establish a remote channel
+or detect undisclosed copies of either handle. Require independent custody
+and both endpoint identities throughout. A write establishes no receipt.
 
 Keep the private stream and both processes under independent supervision.
 Termination of an observation cannot stop a host write by itself. A separate
@@ -1120,6 +1150,32 @@ and recovery. A dead process loses its flock. The immutable file and
 persistent unit override must remain in place. Reconcile the same operation
 under the independent authority before any intervention. Do not reopen
 the legacy path or clear the protection automatically.
+
+### Disposable offline lease diagnostic
+
+[OfflineLeaseTrial](vm1_offline_lease.py) is import-only and excluded from the
+administrator bundles. No live coordinator uses it. The test process must
+already ignore SIGIO and keep its one non-inheritable lock description
+private. Run `python3 -I -B -S tooling/vm1_offline_lease_test.py` as an
+ordinary Linux user with a writable tmpfs at `/dev/shm`. The probe matches
+the held descriptor's mount ID and device against a direct ext4 mount.
+Only unprivileged tests also allow tmpfs. Reject OverlayFS even if a lease
+appears to succeed, because an existing mapping can refer to the underlying
+file instead.
+
+While both readers are stopped, the trial checks the original SQLite OFD
+write lock in the kernel and requests a short write lease during each
+ordinary guard. A separate file description queued in an undelivered
+SCM_RIGHTS message can be absent from all descriptor tables and mappings.
+It still conflicts with this lease. A failed guard invalidates the trial.
+Keep the existing host census, independent policy and v5 checks.
+
+Any new open, even a read for hashing or backup, can request a break.
+The trial releases before those reads. The kernel may force a break after
+its own timeout. Copies of the same lock description do not conflict.
+The probe cannot protect the directory, prevent future opens, cover the
+interval between checks or protect a prepared wait. It provides no online
+evidence and cannot establish or renew the independent writer lease.
 
 ## Boot fence
 

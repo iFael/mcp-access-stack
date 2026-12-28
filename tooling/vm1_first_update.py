@@ -3,6 +3,7 @@
 The independent parent would have to supply every live source under the
 original maintenance lock. None of this module is in the supervisor bundle.
 """
+from concurrent.futures import Future
 from contextlib import contextmanager, ExitStack
 import secrets
 import threading
@@ -366,10 +367,25 @@ class _Window(Membership):
             self.session.check()
             require(self._now() < self.until)
         self.check_files()
+        self.check_exclusion()
 
 
 def _provider(window, read, checks):
-    return _dispatch(read, checks, window.head, window.action, window.value, window.rid,
+    def guarded(fn):
+        if window.session is None:
+            return fn
+
+        def request(**args):
+            window.check_files()
+            require(window._now() < window.until)
+            result = fn(**args)
+            if type(result) is Future:
+                return window.session.wait_for_read(result, window.until, window.check_files)
+            return result
+
+        return request
+
+    return _dispatch(guarded(read), guarded(checks), window.head, window.action, window.value, window.rid,
                      window.issued, window.approved, window._now())
 
 
@@ -400,6 +416,7 @@ class _Phase:
             window.check(*self._host, raw)
             require(receipt_bytes(expected) == raw and window._now() < window.until)
             window.check_files()
+            window.check_exclusion()
             self._closed = window.terminal
         except BaseException as error:
             # Never resume this window, even if a removed file reappears.
@@ -433,6 +450,7 @@ def _inspect(*, intent, run_id, workflow, authority, sources, roles, boot, stage
         window.check(*host)
         require(commitment(intent, window.decision, window._now()) == window.value and window._now() < window.until)
         window.check_files()
+        window.check_exclusion()
         return _Phase(window, host, provider, evidence)
     except Exception:
         # Do not expose transport errors, private decisions or identities.

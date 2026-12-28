@@ -55,6 +55,13 @@ class ParentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.observer.effective_controls()
 
+    def test_lock_recheck_must_not_return_expired_writer_controls(self):
+        def delay(*_, **kw):
+            self.w.now += 5000
+        self.maintenance.check.side_effect = delay
+        with self.assertRaises(ValueError):
+            self.observer.effective_controls()
+
     def test_no_synthetic_readback_or_default_authority(self):
         w = self.w
         for sources, back in [(None, self.back), (w.sources, Mock(spec=Readback))]:

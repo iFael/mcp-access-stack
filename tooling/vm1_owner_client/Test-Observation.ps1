@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -Path @(
     (Join-Path $PSScriptRoot 'FirstOwnerObservation.cs'),
+    (Join-Path $PSScriptRoot 'FirstOwnerHandoff.cs'),
     (Join-Path $PSScriptRoot 'FirstOwnerObservationTests.cs')
 )
 $count = [FirstOwnerObservationTests]::Run()

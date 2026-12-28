@@ -1,6 +1,7 @@
 // In-memory tests only. No login, connection, filesystem or approval.
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -86,6 +87,128 @@ public static class FirstOwnerObservationTests
         try { await call.WaitAsync(TimeSpan.FromSeconds(3)); }
         catch (InvalidOperationException e) when (e.Message == Denial && e.InnerException == null) { return; }
         throw new Exception("Expected terminal loss");
+    }
+
+    sealed class Session : IFirstOwnerSession
+    {
+        public string OwnerId { get; set; }
+        public string Resource { get; set; } = "https://mcp-access-stack.rafaeldamasio77.workers.dev/mcp";
+        public string Scope { get; set; } = "workspaces:read";
+        public long ExpiresAt { get; set; }
+        public CancellationToken Withdrawn { get; set; }
+        public Func<string,CancellationToken,Task<WebSocket>> Open;
+        public Task<WebSocket> Upgrade(string proposal, CancellationToken token) => Open(proposal,token);
+        internal Session(Trial t, Peer peer, CancellationToken token)
+        {
+            OwnerId = t.User;
+            ExpiresAt = t.Until;
+            Withdrawn = token;
+            Open = peer.Open;
+        }
+    }
+
+    sealed class Delivery : MemoryStream
+    {
+        public override bool CanSeek => false;
+        public readonly TaskCompletionSource<int> More = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        const int Width = 17;
+        public Delivery(string wire) : base(Encoding.UTF8.GetBytes(wire),false) {}
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer,CancellationToken token = default)
+        {
+            int count = await base.ReadAsync(buffer[..Math.Min(Width,buffer.Length)],token);
+            return count > 0 ? count : await More.Task.WaitAsync(token);
+        }
+    }
+
+    static async Task<int> Handoffs()
+    {
+        int cases = 0;
+        static string Wire(Trial t) => JsonSerializer.Serialize(new[] { t.Proposal,t.Pin }) + "\n";
+        foreach (string mode in new[] { "session","sender","eof","extra","read-error","duplicate","expiry" })
+        {
+            var t = new Trial();
+            var p = new Peer();
+            using var owner = new CancellationTokenSource();
+            using var source = new CancellationTokenSource();
+            var session = new Session(t,p,owner.Token);
+            if (mode == "expiry") session.ExpiresAt = Now+350;
+            var bound = new FirstOwnerHandoff(session,t.Operation,t.Phase,t.Main);
+            p.Add(t.Probe(1));
+            p.Interrupt = () => p.Block = true;
+            using var input = new Delivery(Wire(t));
+            var run = bound.Observe(input,source.Token);
+            Expect(p.Opens == 1 && p.Replies.Count == 1 && !run.IsCompleted);
+            if (mode == "session") owner.Cancel();
+            if (mode == "sender") source.Cancel();
+            if (mode == "eof") input.More.SetResult(0);
+            if (mode == "extra") input.More.SetResult(1);
+            if (mode == "read-error") input.More.SetException(new IOException(t.Proposal));
+            if (mode == "duplicate") await Refused(bound.Observe(new Delivery(Wire(t)),source.Token));
+            await Refused(run);
+            Expect(p.Opens == 1 && p.Replies.Count == 1 && p.Aborted && p.Disposed && !input.CanRead);
+            cases++;
+        }
+        foreach (string mode in new[] { "empty","truncated","line","extra","multiple","oversize","stale","owner",
+                                        "resource","scope","rotation","deadline","missing","withdrawn","unbound",
+                                        "shared","file","invalid","error" })
+        {
+            var t = new Trial();
+            var p = new Peer();
+            using var owner = new CancellationTokenSource();
+            using var source = new CancellationTokenSource();
+            var session = new Session(t,p,owner.Token);
+            var bound = new FirstOwnerHandoff(session,t.Operation,t.Phase,t.Main);
+            string wire = Wire(t);
+            if (mode == "empty") wire = "";
+            if (mode == "truncated") wire = wire.TrimEnd();
+            if (mode == "line") wire = wire.TrimEnd() + "\r\n";
+            if (mode == "extra") wire += "!";
+            if (mode == "multiple") wire += wire;
+            if (mode == "oversize") wire = new string('a',600) + "\n";
+            if (mode == "stale") wire = wire.Replace(t.Pin,Hex());
+            if (mode == "owner") session.OwnerId = "usr_" + Id();
+            if (mode == "resource") session.Resource += "?other";
+            if (mode == "scope") session.Scope += " other";
+            if (mode == "rotation") session.Withdrawn = source.Token;
+            if (mode == "deadline") session.ExpiresAt++;
+            if (mode == "missing") source.Cancel();
+            if (mode == "withdrawn") owner.Cancel();
+            if (mode == "invalid") wire = "[null,null]\n";
+            using var input = new Delivery(wire);
+            if (mode == "error") input.More.SetException(new IOException(t.Pin));
+            else if (mode is "empty" or "truncated") input.More.SetResult(0);
+            var lost = mode == "unbound" ? CancellationToken.None : mode == "shared" ? owner.Token : source.Token;
+            await Refused(bound.Observe(mode == "file" ? new MemoryStream(Encoding.UTF8.GetBytes(wire),false) : input,lost));
+            await Refused(bound.Observe(new Delivery(Wire(t)),source.Token));
+            Expect(p.Opens == 0);
+            cases++;
+        }
+        foreach (bool pending in new[] { false,true })
+        {
+            var t = new Trial();
+            var p = new Peer();
+            using var owner = new CancellationTokenSource();
+            using var source = new CancellationTokenSource();
+            var session = new Session(t,p,owner.Token);
+            var late = new TaskCompletionSource<WebSocket>(TaskCreationOptions.RunContinuationsAsynchronously);
+            CancellationToken opening = default;
+            session.Open = (proposal,token) => { opening = token; return late.Task; };
+            var bound = new FirstOwnerHandoff(session,t.Operation,t.Phase,t.Main);
+            using var input = new Delivery(pending ? Wire(t) : "");
+            var run = bound.Observe(input,source.Token);
+            if (pending) input.More.SetResult(0);
+            else owner.Cancel();
+            await Refused(run);
+            Expect(!input.CanRead && opening.IsCancellationRequested == pending);
+            if (pending)
+            {
+                late.SetResult(p);
+                await p.Released.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                Expect(p.Aborted && p.Disposed);
+            }
+            cases++;
+        }
+        return cases;
     }
 
     static async Task<int> Exercise()
@@ -177,7 +300,7 @@ public static class FirstOwnerObservationTests
             Expect(p.Aborted && p.Disposed && p.Replies.Count == 0);
             cases++;
         }
-        return cases;
+        return cases + await Handoffs();
     }
 
     public static int Run() => Exercise().GetAwaiter().GetResult();

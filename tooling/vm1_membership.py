@@ -72,6 +72,7 @@ class Membership:
         self.lease = None
         self.session_end = None
         self.exclusion_until = None
+        self.exclusion_deadline_ns = None
         self.last = 0
 
     def _now(self):
@@ -115,8 +116,15 @@ class Membership:
         require(type(end) is int and self._now() < end and self.session_end in (None, end))
         return end
 
+    def check_exclusion(self):
+        """Charge follow-up checks to the original challenge on both clocks."""
+        require(self.exclusion_until is not None and self.exclusion_deadline_ns is not None
+                and self._now() < min(self.exclusion_until, self.session_end, self.row["expiresAt"])
+                and time.monotonic_ns() < self.exclusion_deadline_ns)
+
     def observe(self, *, action, boot, roles, stage, binding):
         self.exclusion_until = None
+        self.exclusion_deadline_ns = None
         self._scope(action, boot, roles, stage, binding)
         session_end = self._identity()
         challenge = secrets.token_hex(32)
@@ -141,4 +149,5 @@ class Membership:
         self.lease = held
         self.session_end = session_end
         self.exclusion_until = until
+        self.exclusion_deadline_ns = elapsed + (until - start) * 1_000_000
         return controls
