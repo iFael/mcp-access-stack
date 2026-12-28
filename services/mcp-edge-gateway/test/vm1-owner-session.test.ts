@@ -375,7 +375,7 @@ jest.unstable_mockModule("cloudflare:workers", () => ({
   DurableObject: class { constructor(protected readonly ctx: unknown) {} },
 }), { virtual: true });
 
-async function gatewayExample(productionShape = false, entry = false, deviceMode = "selected") {
+async function gatewayExample(productionShape = false, entry = false, deviceMode = "selected", action = "prepare") {
   const { firstOwnerGateway } = await import("../src/control-plane/vm1-owner-gateway.js");
   const { MCP_CONTRACT_ROLLOUT_STORAGE_KEY, EXPECTED_MCP_CONTRACT_REVISION } =
     await import("../src/contract-compatibility.js");
@@ -390,6 +390,7 @@ async function gatewayExample(productionShape = false, entry = false, deviceMode
   const token = challenge();
   let cold: Promise<unknown> | undefined;
   const context = {
+    id: { equals: () => deviceMode !== "other actor" },
     storage: raw, getWebSockets: (tag?: string) => tag === "companion" ? companions : !tag || tag === "connector" ? primaries : [],
     acceptWebSocket(socket: ProbeSocket, tags: string[]) {
       socket.respond = () => {};
@@ -408,18 +409,39 @@ async function gatewayExample(productionShape = false, entry = false, deviceMode
     MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS: String(config.refreshTokenTtlSeconds),
     MCP_OWNER_RESOURCE_NAME: config.resourceName,
   } as Parameters<typeof firstOwnerGateway>[1];
-  const custody = new AbortController();
+  const custody = new AbortController(), witness = new AbortController();
+  const instance = randomUUID();
+  const take = jest.fn(() => {
+    if (deviceMode === "missing") return;
+    if (deviceMode === "throw") throw new Error("unavailable");
+    if (deviceMode === "stale") witness.abort();
+    return { ownerId: scope.ownerId, operationId: scope.operationId, action: action as "prepare" | "activate" | "revert",
+      mainSha: scope.mainSha, scopeSha256: deviceMode === "commitment" ? challenge() : digest(Object.values({ ...scope, action })),
+      expiresAt: scope.expiresAt - Number(deviceMode === "deadline"),
+      signal: deviceMode === "same authority" ? custody.signal : witness.signal };
+  });
   const device = entry && await new EdgeAccountStore(raw).registerDevice(scope.ownerId, {
     displayName: "Test", platform: "linux",
   });
+  if (deviceMode === "pilot client") await raw.put(clientKey, { ...raw.rows.get(clientKey) as object, client_name: name });
   const selection = device && deviceMode !== "absent" ? {
     ownerId: deviceMode === "owner" ? "usr_" + randomUUID() : scope.ownerId,
     clientId: deviceMode === "client" ? "mcp-" + randomUUID() : clientKey.slice("owner:client:".length),
     deviceId: deviceMode === "device" ? "dev_" + randomUUID() : device.id,
-    signal: custody.signal,
+    operationId: deviceMode === "pilot operation" ? trial : deviceMode === "operation" ? randomUUID() : scope.operationId,
+    action: (deviceMode === "phase" ? "activate" : action) as "prepare" | "activate" | "revert",
+    mainSha: deviceMode === "revision" ? "c".repeat(40) : scope.mainSha,
+    connectorInstanceId: deviceMode === "instance" ? randomUUID() : instance,
+    connectionGeneration: deviceMode === "generation" ? 2 : 1,
+    catalogContractRevision: deviceMode === "catalog" ? challenge() : EXPECTED_MCP_CONTRACT_REVISION,
+    take, signal: custody.signal,
   } : undefined;
+  const { McpSession, forOwnerPhase } = await import("../src/control-plane/vm1-owner-entry.js");
+  const Actor = selection ? forOwnerPhase(selection) : McpSession;
+  if (entry) Object.assign(env, { MCP_SESSION: { idFromName: () => "singleton" } });
+  if (deviceMode === "resumed") companions.push(new ProbeSocket());
   const bound = entry
-    ? { gateway: new (await import("../src/control-plane/vm1-owner-entry.js")).McpSession(ctx, env, selection) } as ReturnType<typeof firstOwnerGateway>
+    ? { gateway: new Actor(ctx, env) } as ReturnType<typeof firstOwnerGateway>
     : firstOwnerGateway(ctx, env);
   expect(cold).toBeDefined();
   await cold;
@@ -438,7 +460,10 @@ async function gatewayExample(productionShape = false, entry = false, deviceMode
   if (entry) {
     const attempts = deviceMode === "overlap" ? [companion(), companion()] : [companion()];
     for (const r of await Promise.all(attempts)) expect(r.status).toBe(101);
-    if (deviceMode !== "pending") await readyCompanion(companions[0]!);
+    if (deviceMode !== "pending") await readyCompanion(companions.at(-1)!);
+    if (deviceMode === "revoked before wait" && device) {
+      await (Reflect.get(bound.gateway, "accountStore") as EdgeAccountStore).revokeDevice(scope.ownerId, device.id);
+    }
   }
   async function rename(expectedName: string, targetName: string, mode: "validate" | "apply") {
     const res = await bound.gateway.fetch(new Request(url, { method: "POST",
@@ -458,7 +483,7 @@ async function gatewayExample(productionShape = false, entry = false, deviceMode
     expect(r.status).toBe(200);
   };
   return { bound, raw, request, scope, project, rename, logout, ctx, env, firstOwnerGateway, primaries, work, token, clientKey,
-    companions, companion, readyCompanion, selection, custody };
+    companions, companion, readyCompanion, selection, custody, witness, take, instance, Actor };
 }
 
 describe("VM1 gateway fixture for the three disabled maintenance phases", () => {
@@ -684,7 +709,7 @@ describe("One-use VM1 session observation on the gateway", () => {
 
 async function linked(action = "prepare", setup = "ok", deviceMode?: string) {
   const { EXPECTED_MCP_CONTRACT_REVISION } = await import("../src/contract-compatibility.js");
-  const f = await gatewayExample(setup === "issuer" || setup === "entry", setup === "entry", deviceMode);
+  const f = await gatewayExample(setup === "issuer" || setup === "entry", setup === "entry", deviceMode, action);
   const { primaries, bound, request, token, work } = f;
   const { gateway } = bound;
   const scope = { ...f.scope, action };
@@ -713,8 +738,10 @@ async function linked(action = "prepare", setup = "ok", deviceMode?: string) {
   const ws = primaries[0]!;
   const socket = ws as unknown as Parameters<typeof gateway.webSocketMessage>[0];
   const hello = JSON.parse(ws.replies.shift()!).vm1ObservationV1;
-  expect(typeof hello).toBe("string");
-  const instance = randomUUID();
+  const closed = ["absent", "other actor", "resumed", "pilot operation"].includes(deviceMode ?? "");
+  if (closed) expect(hello).toBeUndefined();
+  else expect(typeof hello).toBe("string");
+  const { instance } = f;
   const runtime = {
     version: 1,
     connectorInstanceId: instance,
@@ -743,7 +770,11 @@ async function linked(action = "prepare", setup = "ok", deviceMode?: string) {
     JSON.stringify(["vm1-owner-link-v1", kind, ...key, ...rest]);
   if (setup !== "unsolicited") receive(packet("wait"));
   await Promise.all(work);
-  if (["ok", "entry", "issuer", "scope", "until"].includes(setup)) {
+  if (setup === "entry" && ["absent", "other actor", "resumed", "owner", "client", "device", "pending",
+      "overlap", "generation", "instance", "catalog", "missing", "stale", "throw", "same authority",
+      "deadline", "commitment", "revoked before wait", "operation", "phase", "revision", "pilot operation", "pilot client"].includes(deviceMode ?? "")) {
+    expect(ws.replies).not.toContain(packet("waiting"));
+  } else if (["ok", "entry", "issuer", "scope", "until"].includes(setup)) {
     expect(ws.replies.shift()).toBe(packet("waiting"));
   }
   const start = () => bound.openTransport(request, scope);
@@ -963,7 +994,9 @@ async function phaseRequest(action = "prepare", setup = "entry", deviceMode?: st
 
 describe("Disabled first-owner entry", () => {
   workersResponses();
-  it.each(["absent", "owner", "client", "device", "grant", "epoch", "pending", "overlap", "revoked", "restored", "ambiguous", "withdrawn"])(
+  it.each(["absent", "owner", "client", "device", "grant", "epoch", "pending", "overlap", "revoked", "restored", "ambiguous", "withdrawn",
+    "other actor", "resumed", "operation", "phase", "revision", "instance", "generation", "catalog", "missing", "throw",
+    "deadline", "commitment", "same authority", "stale", "revoked before wait", "pilot operation", "pilot client"])(
     "requires the selected live companion before consuming the phase (%s)", async mode => {
       const { call, companions, scope, raw, selection, custody, receive, packet, work } = await phaseRequest("prepare", "entry", mode);
       if (mode === "withdrawn") custody.abort();
@@ -983,6 +1016,54 @@ describe("Disabled first-owner entry", () => {
       receive(packet("stop"));
       await Promise.all(work);
     });
+  it.each(["owner loss", "receipt", "connector", "generation", "withdrawal", "repeat actor", "active withdrawal"])(
+    "pins the recipient and generation before releasing the proposal (%s)", async mode => {
+      const { Actor, ctx, env, call, bound, companions, take, witness, raw, scope, ws, packet, connect,
+        receive, work, ready } = await phaseRequest();
+      expect(take.mock.calls).toEqual([[]]);
+      const marker = "vm1:first-owner:v1:" + scope.operationId + ":prepare";
+      const companion = companions[0]!;
+      if (mode === "active withdrawal") expect((await call()).status).toBe(101);
+      if (mode === "owner loss") bound.gateway.webSocketClose(companion as unknown as WebSocket, 1000, "", true);
+      if (mode === "receipt") companion.serializeAttachment({ ...(companion.attachment as object), receiptConnectionId: randomUUID() });
+      if (mode === "connector") expect((await connect()).status).toBe(101);
+      if (mode === "generation") receive(ready);
+      if (mode === "withdrawal" || mode === "active withdrawal") witness.abort();
+      if (mode === "repeat actor") expect(() => new Actor(ctx, env)).toThrow();
+      await Promise.all(work);
+      expect((await call()).status).toBe(404);
+      expect(ws.replies.at(-1)).toBe(packet("stop"));
+      if (mode === "active withdrawal") expect(typeof await raw.get(marker)).toBe("string");
+      else expect(await raw.get(marker)).toBeUndefined();
+      receive(packet("wait"));
+      await Promise.all(work);
+      expect(take.mock.calls).toEqual([[]]);
+      expect(ws.replies).not.toContain(packet("waiting"));
+    });
+
+  it.each(["user", "device", "client", "project", "epoch", "rollback"])(
+    "watches the first transaction between waiting and upgrading (%s)", async name => {
+      const { call, bound, raw, scope, ws, packet, logout, clientKey, project, selection } = await phaseRequest();
+      const store = Reflect.get(Reflect.get(bound.gateway, "accountStore") as object, "storage") as typeof raw;
+      const keys: Record<string, string> = { user: "account:user:" + scope.ownerId, client: clientKey, project,
+        epoch: "owner:credential-material:v1" };
+      const key = keys[name] ?? "account:device:" + selection!.deviceId;
+      const original = await raw.get(key);
+      expect(original).toBeDefined();
+      if (name === "rollback") {
+        raw.beforeCommit = () => { throw new Error("rollback"); };
+        await expect(store.put(key, original)).rejects.toThrow("rollback");
+        delete raw.beforeCommit;
+        expect((await call()).status).toBe(101);
+        await logout();
+      } else {
+        await store.put(key, original);
+        expect(ws.replies).toEqual([packet("stop")]);
+        expect((await call()).status).toBe(404);
+        expect(await raw.get("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBeUndefined();
+      }
+    });
+
   it("ignores unrelated closes and rolled-back device writes but records committed withdrawal", async () => {
     const { call, bound, companion, companions, selection, raw, scope, ws, packet, receive, work } = await phaseRequest();
     const accounts = Reflect.get(bound.gateway, "accountStore") as EdgeAccountStore;
@@ -1050,8 +1131,8 @@ describe("Disabled first-owner entry", () => {
     receive(packet("stop"));
     await Promise.all(work);
   });
-  it("does not let a completed authentication cross to the next attempt for the same phase", async () => {
-    const { call, raw, receive, packet, scope, key, ws, work, logout, parts } = await phaseRequest();
+  it("cannot carry a completed authentication or the private witness into another wait", async () => {
+    const { call, raw, receive, packet, scope, key, ws, work, take, parts } = await phaseRequest();
     const release = Promise.withResolvers<void>();
     const reading = Promise.withResolvers<void>();
     const get = raw.get.bind(raw);
@@ -1068,7 +1149,8 @@ describe("Disabled first-owner entry", () => {
       key[3] = randomUUID();
       receive(packet("wait"));
       await Promise.all(work);
-      expect(ws.replies.shift()).toBe(packet("waiting"));
+      expect(ws.replies.shift()).toBe(packet("stop"));
+      expect(take).toHaveBeenCalledTimes(1);
       release.resolve();
       expect((await stale).status).toBe(404);
       // A second submission of the old proposal cannot cross attempts either.
@@ -1076,8 +1158,7 @@ describe("Disabled first-owner entry", () => {
       expect(await raw.get("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBeUndefined();
       expect(ws.replies).toEqual([]);
       parts[8] = key[3];
-      expect((await call()).status).toBe(101);
-      await logout();
+      expect((await call()).status).toBe(404);
     } finally {
       release.resolve();
       paused.mockRestore();
