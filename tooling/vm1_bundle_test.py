@@ -212,6 +212,74 @@ for name, module in sys.modules.items():
             installer._write(self.root, name, b"competing", 0o644)
         self.assertEqual(path.read_bytes(), b"original")
 
+    def test_inactive_guardian_upgrade_atomically_preserves_original_capsule(self):
+        from hashlib import sha256
+
+        old = bundle.build_guardian(REPO, SOURCE)
+        new = bundle.build_guardian(REPO, "b"*40)
+        previous = installer.payload(old, sha256(old).hexdigest(), SOURCE)["guardian.pyz"]
+        candidate = installer.payload(new, sha256(new).hexdigest(), "b"*40)
+        current = self.root / installer.CURRENT
+        backup = self.root / installer.PREVIOUS
+        current.write_bytes(previous)
+        old_inode = current.stat().st_ino
+
+        def stage(folder, name, data, mode):
+            self.assertEqual(mode, 0o444)
+            self.assertEqual(current.stat().st_ino, old_inode)
+            with (folder / name).open("xb") as f:
+                f.write(data)
+
+        with (patch.object(installer, "PROGRAM", self.root), patch.object(installer, "_original_host"),
+              patch.object(installer, "protected_directory"), patch.object(installer, "readers", return_value="live"),
+              patch.object(installer, "BASELINE_CAPSULE", sha256(previous).hexdigest()),
+              patch.object(installer, "_inactive_units") as units,
+              patch.object(installer, "_read_installed", lambda path, _: path.read_bytes()),
+              patch.object(installer, "_write", side_effect=stage) as write):
+            installer.upgrade_inactive(candidate)
+            self.assertEqual(current.read_bytes(), candidate["guardian.pyz"])
+            self.assertEqual(backup.read_bytes(), previous)
+            self.assertEqual(backup.stat().st_ino, old_inode)
+            self.assertEqual(units.call_count, 3)
+            with self.assertRaises(ValueError):
+                installer.upgrade_inactive(candidate)
+            installer.restore_inactive(candidate)
+            self.assertEqual(current.read_bytes(), previous)
+            self.assertEqual(current.stat().st_ino, old_inode)
+            self.assertEqual(backup.read_bytes(), candidate["guardian.pyz"])
+            with self.assertRaises(ValueError):
+                installer.restore_inactive(candidate)
+            write.assert_called_once_with(self.root, installer.PREVIOUS, candidate["guardian.pyz"], 0o444)
+
+    def test_inactive_guardian_upgrade_stops_before_exchange_if_reader_changes(self):
+        from hashlib import sha256
+
+        old = bundle.build_guardian(REPO, SOURCE)
+        new = bundle.build_guardian(REPO, "c"*40)
+        previous = installer.payload(old, sha256(old).hexdigest(), SOURCE)["guardian.pyz"]
+        candidate = installer.payload(new, sha256(new).hexdigest(), "c"*40)
+        current = self.root / installer.CURRENT
+        current.write_bytes(previous)
+        with (patch.object(installer, "PROGRAM", self.root), patch.object(installer, "_original_host"),
+              patch.object(installer, "protected_directory"),
+              patch.object(installer, "BASELINE_CAPSULE", sha256(previous).hexdigest()),
+              patch.object(installer, "_inactive_units"),
+              patch.object(installer, "readers", side_effect=["live", "changed"]),
+              patch.object(installer, "_read_installed", lambda path, _: path.read_bytes()),
+              patch.object(installer, "_write", side_effect=lambda root, name, data, _: (root / name).write_bytes(data)),
+              patch.object(installer, "_exchange") as exchange):
+            with self.assertRaises(ValueError):
+                installer.upgrade_inactive(candidate)
+            self.assertEqual(current.read_bytes(), previous)
+            exchange.assert_not_called()
+
+    def test_guardian_recovery_record_must_be_provably_absent(self):
+        unknown = unittest.mock.Mock()
+        unknown.lstat.side_effect = PermissionError("recovery directory is unavailable")
+        with patch.object(installer, "RECOVERY", unknown):
+            with self.assertRaises(PermissionError):
+                installer._no_recovery_record()
+
     def test_unknown_entry_or_missing_module_is_rejected(self):
         with self.assertRaises(ValueError):
             bundle._build(REPO, SOURCE, "vm1_fixture")
