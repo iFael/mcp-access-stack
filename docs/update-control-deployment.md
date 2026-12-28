@@ -212,6 +212,26 @@ absent. A missing match leaves eligibility unverified. A match cannot
 establish continued eligibility, resource integrity or a safe Durable
 Object lifecycle.
 
+The same offline comparison can inspect the reserved snapshot before
+an attempt and the observed candidate before a traffic change. An uncertain
+attempt cannot serve as either snapshot. The filtered result for a
+reservation must match the observation time. A reread later than the
+original review requires a complete matching `preflightState` at the
+new instant. Retain that measurement with its original time in the staged
+history, strictly before the claim. At staging, the latest upload has
+no traffic. Require a separate `stagedActive` detail for the version still
+serving 100% from the Worker ID endpoint at that observation. Bind its
+account, Worker, deployment, time and full version ID. Compare its normalized
+module, bindings and settings with the reviewed original. Match the IDs and
+numbers of both details to the complete inventory and the eligible subset.
+An entry in a client cache populated from the list cannot supply a detail.
+
+The inherited binding checks require the workflow dispatch switch to be
+absent or an exact disabled plain-text setting, with an identical environment
+mirror. The comparison preserves the reviewed binding count. It exposes
+neither values nor descriptors and cannot attest continuous provider
+exclusion, the connector process setting or real-time authority.
+
 Each of the four observations must include the serving version detail in
 `state.version` and the other upload's detail in `inactiveVersion`. Compare
 the rollback version while the candidate serves, then the latest candidate
