@@ -165,7 +165,8 @@ class ParentTests(unittest.TestCase):
         listener = self.listener
         listener.family = socket.AF_UNIX
         listener.getsockopt.side_effect = lambda _, key: {socket.SO_TYPE: socket.SOCK_SEQPACKET,
-                                                          socket.SO_ACCEPTCONN: 1}[key]
+                                                          socket.SO_ACCEPTCONN: 1,
+                                                          socket.SO_PASSCRED: 1}[key]
         listener.getsockname.return_value = str(self.endpoint.path)
         listener.gettimeout.return_value = 20
         listener.get_inheritable.return_value = False
@@ -176,6 +177,14 @@ class ParentTests(unittest.TestCase):
             for fn, bad in (("gettimeout", None), ("get_inheritable", True), ("getsockname", "/tmp/other")):
                 with patch.object(listener, fn, return_value=bad), self.assertRaises(ValueError):
                     endpoint_stamp(self.endpoint)
+            prior = listener.getsockopt.side_effect
+            listener.getsockopt.side_effect = lambda level, key: 0 if key == socket.SO_PASSCRED else prior(level, key)
+            with self.assertRaises(ValueError):
+                endpoint_stamp(self.endpoint)
+            with self.assertRaises(ValueError):
+                self.endpoint.receive(Mock())
+            listener.accept.assert_not_called()
+            listener.getsockopt.side_effect = prior
             info.st_mode |= 0o004
             with self.assertRaises(ValueError):
                 endpoint_stamp(self.endpoint)
