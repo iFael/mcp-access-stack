@@ -43,10 +43,11 @@ def endpoint_stamp(endpoint):
     return fingerprint(info)
 
 
-def independent_host(authority, endpoint, roles, stage_hash, sources, readback, *, maintenance):
+def independent_host(authority, endpoint, roles, stage_hash, sources, readback, *, maintenance, reload_guard=None):
     """Bind one protected membership window to the existing LinuxHost actions."""
     observer = LinuxObserver(authority, sources, readback)
-    observer.host = LinuxHost(authority, endpoint, roles, stage_hash, observer, maintenance=maintenance)
+    observer.host = LinuxHost(authority, endpoint, roles, stage_hash, observer,
+                              maintenance=maintenance, reload_guard=reload_guard)
     return observer.host
 
 

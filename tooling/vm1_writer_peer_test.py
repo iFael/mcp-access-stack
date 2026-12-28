@@ -9,6 +9,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from uuid import uuid4
 from unittest.mock import patch
@@ -18,8 +20,9 @@ if __name__ == "__main__":
 
 from sealed_admin_transport import CREDENTIALS
 from sealed_slot import fingerprint
-from vm1_authority import compact, digest
-from vm1_writer_guard import WriterGuard, pipe_identity
+from vm1_authority import compact, digest, document
+from vm1_provision import QUIET
+from vm1_writer_guard import WriterGuard, _DONE, _HELD, _put, pipe_identity
 from vm1_writer_peer import MaintenancePeer, _link, _pidfd, _visible_lock, _watch
 
 
@@ -282,6 +285,190 @@ class PeerTests(unittest.TestCase):
         self.path.touch(mode=0o600)
         with self.assertRaises(ValueError):
             _visible_lock(self.pid, self.path)
+
+
+    def reload(self, fault=None):
+        """Exercise framing, deadlines and interruption without admission.
+
+        Only in this test, both protocol endpoints are threads of this
+        ordinary user. The child holds a real lock. A pipe represents the
+        mark. PID 1, jobs, boot and root identity are synthetic.
+        """
+        self.command(b"hold")
+        client, server = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        for channel in client, server:
+            self.addCleanup(channel.close)
+            channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            channel.setblocking(False)
+        mark, trigger = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        self.addCleanup(os.close, mark)
+        self.addCleanup(os.close, trigger)
+        sender = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, CREDENTIALS.size)
+        guard = WriterGuard.__new__(WriterGuard)
+        guard.peer, guard.sender = client, sender
+        guard.closed = guard.busy = False
+        guard.withdrawal, guard.handle = os.dup(self.reader), os.dup(self.pidfd)
+        self.addCleanup(guard.close)
+        guard.owner = os.getpid(), threading.current_thread()
+        guard.pipe = pipe_identity(guard.withdrawal)
+        guard.seen, guard.reloads, guard.pending = set(), set(), select.poll()
+        guard.scope = dict(operationId=str(uuid4()), bootId="1"*32, writerLeaseId=str(uuid4()), policySha256="a"*64)
+        guard.last = time.time_ns() // 1_000_000
+        peer = MaintenancePeer.__new__(MaintenancePeer)
+        peer.peer, peer.sender, peer.pidfd, peer.withdrawal = server, sender, self.pidfd, self.reader
+        peer.closed = peer.holding = False
+        peer.reloads = set()
+        peer._sample = lambda: (_visible_lock(self.pid, self.path),)
+        peer.pin = peer._sample()
+        args = dict(binding=str(uuid4()), effect="fence", expires_at=guard.last + 4000)
+        calls, jobs, refs, errors = [], [], [mark], []
+        exited = threading.Event()
+        withdrawn = []
+        clock = time.clock_gettime_ns
+        offset = 0
+
+        def mock_references(fd):
+            if fd != mark:
+                raise ValueError
+            return sum(os.path.samestat(os.fstat(item), os.fstat(mark)) for item in refs)
+
+        def read_jobs(*query):
+            jobs.append(query)
+            if fault == "job_before" or (fault == "job_after" and len(jobs) == 2):
+                return 0, "99 vm1-lab-gate-api.service start waiting"
+            return 0, ""
+
+        def watch(pending):
+            pending.register(self.reader, select.POLLIN)
+            return 1000
+
+        def withdraw():
+            withdrawn.append(True)
+            server.close()
+
+        def response(channel, packet):
+            if packet["kind"] == _HELD and fault == "wrong_ticket":
+                packet["requestSha256"] = "0"*64
+            if packet["kind"] == _DONE and fault == "lost_ack":
+                raise BrokenPipeError
+            _put(channel, packet)
+
+        def hold():
+            peer.owner = os.getpid(), threading.current_thread()
+            try:
+                if not select.select([server], [], [], 3)[0]:
+                    raise TimeoutError
+                if fault == "replay":
+                    peer.reloads.add(document(server.recv(1024, socket.MSG_PEEK))["challenge"])
+                bound = dict(args)
+                if fault == "wrong_phase":
+                    bound["binding"] = str(uuid4())
+                peer.hold_reload(**bound, mark=mark, watch=watch, read_jobs=read_jobs,
+                                 scope=guard.scope.copy(), withdraw=withdraw,
+                                 custody_units=("vm1-lab-keeper.service", "vm1-lab-gate-api.service",
+                                                "vm1-lab-gate-channel.service"))
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                exited.set()
+
+        def manager(*command):
+            nonlocal offset
+            calls.append(command)
+            if fault == "withdraw":
+                self.withdraw()
+            elif fault == "open":
+                os.write(trigger, b"x")
+                self.assertTrue(exited.wait(2))
+            elif fault == "probe":
+                client.send(compact(dict(kind="vm1-writer-probe-v1", sequence=1, challenge="a"*64)))
+                self.assertTrue(exited.wait(2))
+            elif fault == "nested":
+                guard.observe(challenge="b"*64)
+            elif fault == "duplicate":
+                refs.append(os.dup(mark))
+                self.addCleanup(os.close, refs[-1])
+            elif fault == "lost_lock":
+                self.command(b"unlock")
+            elif fault == "disconnected":
+                client.shutdown(socket.SHUT_RDWR)
+            elif fault == "supervisor_exit":
+                self.stop()
+            elif fault == "interrupted":
+                raise InterruptedError
+            elif fault == "timeout":
+                offset = 1_500_000_000  # later than the watch's tighter 1 s ceiling
+            elif fault == "failed_manager":
+                return False, ""
+            return 0, ""
+
+        with patch("vm1_writer_guard.ReaderUnits.boot_id", return_value=guard.scope["bootId"]), \
+                patch("vm1_writer_peer._put", response), patch("vm1_writer_peer._references", mock_references), \
+                patch("vm1_writer_guard.time.clock_gettime_ns", lambda source: clock(source) + offset):
+            guard.watch(guard.pending)
+            side = threading.Thread(target=hold, daemon=True)
+            side.start()
+            try:
+                def run():
+                    return guard.serialized_reload(**args, maintenance=peer.pin[-1], manager=manager)
+                if fault is None:
+                    self.assertEqual(run(), (0, ""))
+                    self.assertTrue(guard.check())
+                else:
+                    with self.assertRaises((OSError, ValueError)):
+                        run()
+                    self.assertTrue(guard.closed)
+                    with self.assertRaises(ValueError):
+                        run()
+            finally:
+                side.join(5)
+            self.assertFalse(side.is_alive())
+            self.assertEqual(peer.closed, fault is not None, errors)
+            self.assertEqual(withdrawn, [] if fault is None else [True])
+            self.assertEqual(len(errors), int(fault is not None), errors)
+            if errors:
+                self.assertIsInstance(errors[0], (OSError, ValueError))
+            early = ("job_before", "replay", "wrong_phase", "wrong_ticket")
+            self.assertEqual(calls, [] if fault in early else [("daemon-reload",)])
+            self.assertEqual(guard.seen, set())
+            if fault is None or fault == "job_after":
+                self.assertEqual(len(jobs), 2)
+            for query in jobs:
+                self.assertEqual(query, (*QUIET[1], "vm1-lab-keeper.service",
+                                         "vm1-lab-gate-api.service", "vm1-lab-gate-channel.service"))
+
+    def test_reload_on_existing_socket(self):
+        self.reload()
+
+    def test_reload_rejects_wrong_phase_or_replay(self):
+        for reason in ("wrong_phase", "replay"):
+            with self.subTest(reason=reason):
+                self.reload(reason)
+
+    def test_reload_rejects_job_before_and_after(self):
+        for reason in ("job_before", "job_after"):
+            with self.subTest(reason=reason):
+                self.reload(reason)
+
+    def test_reload_no_competing_observation_or_open(self):
+        for reason in ("probe", "nested", "open"):
+            with self.subTest(reason=reason):
+                self.reload(reason)
+
+    def test_reload_lost_or_duplicated_custody(self):
+        for reason in ("duplicate", "lost_lock"):
+            with self.subTest(reason=reason):
+                self.reload(reason)
+
+    def test_reload_ack_loss_and_disconnect(self):
+        for reason in ("lost_ack", "wrong_ticket", "disconnected", "supervisor_exit"):
+            with self.subTest(reason=reason):
+                self.reload(reason)
+
+    def test_reload_interrupted_expired_or_failed(self):
+        for reason in ("interrupted", "timeout", "failed_manager", "withdraw"):
+            with self.subTest(reason=reason):
+                self.reload(reason)
 
 
 if __name__ == "__main__":

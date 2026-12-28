@@ -50,11 +50,12 @@ class LinuxHost:
             **{WORKER / key: STATIC_PINS[key] for key in SCRIPTS}}
 
     def __init__(self, authority: Authority, endpoint: PrivateEndpoint, roles, stage_hash, observer: Observer, *,
-                 maintenance=None):
-        require(matches(DIGEST, stage_hash))
+                 maintenance=None, reload_guard=None):
+        require(matches(DIGEST, stage_hash) and (reload_guard is None or callable(reload_guard)))
         self.state = self.outer / "sealed"
         self.lock_root = self.outer
         self.maintenance = maintenance
+        self._reload_guard = reload_guard
         self.authority, self.endpoint = authority, endpoint
         self.roles, self.stage_hash, self.observer = deepcopy(roles), stage_hash, observer
         self._baseline = self._bound = self._units = None
@@ -179,7 +180,7 @@ class LinuxHost:
         return ReaderUnits.boot_id()
 
     def _readers(self, operation, plan, boot):
-        return ReaderUnits(operation, plan, boot, self._permit)
+        return ReaderUnits(operation, plan, boot, self._permit, reload_guard=self._reload_guard)
 
     def bind_maintenance(self, coordinator):
         c = coordinator

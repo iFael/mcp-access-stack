@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 class Dummy(u.ReaderUnits):
-    def __init__(self, root):
+    def __init__(self, root, *, reload_guard=None):
         self.directory = root
         self.boot = BOOT
         self.allowed = True
@@ -31,7 +31,7 @@ class Dummy(u.ReaderUnits):
         self.change = lambda row: None
         self.hook = lambda: None
         self.queries = []
-        super().__init__(OP, PLAN, BOOT, self.lease)
+        super().__init__(OP, PLAN, BOOT, self.lease, reload_guard=reload_guard)
 
     def boot_id(self):
         return self.boot
@@ -114,6 +114,57 @@ class ReaderProof(unittest.TestCase):
         self.assertEqual(self.u.effects, [("daemon-reload",)]*2)
         self.assertTrue(all(q[:3] == (OP, PLAN, BOOT) for q in self.u.queries))
         self.assertEqual({q[-1] for q in self.u.queries}, {"fence", "unfence"})
+
+    def test_guarded_reload_is_bound_to_the_effect(self):
+        observed = []
+
+        def guard(scope, effect, run):
+            observed.append((scope, effect))
+            return run("daemon-reload")
+
+        self.u = Dummy(self.root, reload_guard=guard)
+        self.u.fence_units()
+        self.u.unfence_units()
+        self.assertEqual(observed, [((OP, PLAN, BOOT), "fence"), ((OP, PLAN, BOOT), "unfence")])
+        self.assertEqual(self.u.effects, [("daemon-reload",)] * 2)
+
+    def test_guarded_reload_stops_on_lost_authority_or_acknowledgement(self):
+        for mode in ("no call", "revoked", "ack lost", "duplicate", "wrong verb"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as workspace:
+                calls = []
+
+                def guard(scope, effect, run):
+                    calls.append(run)
+                    if mode == "no call":
+                        return 0, ""
+                    if mode == "revoked":
+                        unit.boot = "e"*32
+                    if mode == "wrong verb":
+                        return run("start", "--", API)
+                    answer = run("daemon-reload")
+                    if mode == "ack lost":
+                        raise ValueError("custody unavailable")
+                    if mode == "duplicate":
+                        with self.assertRaises(ValueError):
+                            run("daemon-reload")
+                    return answer
+
+                directory = Path(workspace)
+                for name in u.UNITS:
+                    shutil.copyfile(self.root / name, directory / name)
+                    (directory / name).chmod(0o644)
+                unit = Dummy(directory, reload_guard=guard)
+                with self.assertRaises(ValueError):
+                    unit.fence_units()
+                self.assertEqual(unit.effects, [("daemon-reload",)] if mode in ("ack lost", "duplicate") else [])
+                self.assertTrue(all(unit.path(name).exists() for name in u.UNITS))
+                unit.allowed = True
+                unit.boot = BOOT
+                with self.assertRaises(ValueError):
+                    unit.unfence_units()
+                with self.assertRaises(ValueError):
+                    calls[0]("daemon-reload")
+                self.assertTrue(all(unit.path(name).exists() for name in u.UNITS))
 
     def test_reversal_requires_persistent_pair_before_either_stop(self):
         u = self.u

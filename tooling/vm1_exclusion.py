@@ -57,10 +57,11 @@ def reader_worker_view(proc):
     return expected
 
 
-def verify_proc():
-    require(os.geteuid() == 0 and (PROC / "1/exe").samefile("/usr/lib/systemd/systemd")
+def verify_proc(*, same_mount=True):
+    require(type(same_mount) is bool and os.geteuid() == 0
+            and (PROC / "1/exe").samefile("/usr/lib/systemd/systemd")
             and (PROC / "self/ns/pid").samefile(PROC / "1/ns/pid")
-            and (PROC / "self/ns/mnt").samefile(PROC / "1/ns/mnt"))
+            and (not same_mount or (PROC / "self/ns/mnt").samefile(PROC / "1/ns/mnt")))
     with (PROC / "self/mounts").open("rb") as mounts:
         entries = [row for row in map(bytes.split, mounts) if row[1] == b"/proc"]
     require(len(entries) == 1 and entries[0][2] == b"proc" and

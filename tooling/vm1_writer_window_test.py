@@ -77,6 +77,48 @@ class WriterWindowTests(unittest.TestCase):
         w.open()
         return w, g
 
+    def test_reload_respects_the_phase_and_retains_the_original_lock(self):
+        from vm1_exclusion import RetainedMaintenance
+
+        class Peer(Guard):
+            def serialized_reload(self, *, binding, maintenance, effect, expires_at, manager):
+                seen.append((binding, effect, expires_at))
+                return manager("daemon-reload")
+
+        for fault in ("none", "scope", "changed_lock", "withdrawn"):
+            with self.subTest(fault=fault):
+                w = Window()
+                peer = Peer(self, w)
+                window = WriterWindow(authority=w.authority, guard=peer, lease_id=w.policy["writerLeaseId"],
+                                      policy=peer.payload["policySha256"], measure=w.proof)
+                expected = w.record["operationId"], w.record["planSha256"], w.boot
+                binding, deadline = uid(), w.now + 2000
+                lock = object.__new__(RetainedMaintenance)
+                seen = []
+                with (patch("vm1_writer_guard.WriterGuard", Peer), patch.object(RetainedMaintenance, "check"),
+                      patch.object(RetainedMaintenance, "check_legacy"),
+                      patch("vm1_exclusion.kernel_lock", return_value=(9, (1, 2, 3))) as held):
+                    call = window.bind_reload(retained=lock, binding=binding, expires_at=deadline)
+                    if fault == "changed_lock":
+                        held.return_value = (10, (1, 2, 3))
+                    if fault == "withdrawn":
+                        peer.revoke()
+                    scope = (*expected[:2], "e"*32) if fault == "scope" else expected
+
+                    def run(*command):
+                        self.assertEqual(command, ("daemon-reload",))
+                        return 0, ""
+
+                    if fault == "none":
+                        self.assertEqual(call(scope, "fence", run), (0, ""))
+                        self.assertEqual(seen, [(binding, "fence", deadline)])
+                    else:
+                        with self.assertRaises(ValueError):
+                            call(scope, "fence", run)
+                        self.assertEqual(seen, [])
+                        with self.assertRaises(ValueError):
+                            window.check()
+
     def test_same_lease_and_membership_with_shorter_deadline(self):
         w, g = self.setup_guard()
         self.assertEqual(w.observe(), w.controls)
