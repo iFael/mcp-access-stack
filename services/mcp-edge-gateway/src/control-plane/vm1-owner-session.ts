@@ -82,6 +82,7 @@ export async function firstOwnerPin(value: string, ownerId: string) {
 }
 
 type Pin = { epoch: string; client: string; revocationSlot: string; expires: number };
+type DeviceCheck = (view: AccountStorage, owner: string, grant: Readonly<Pin>) => Promise<void>;
 async function current(view: AccountStorage, owner: string, pin: Pin) {
   const client = await view.get<{ client_id: string }>("owner:client:" + pin.client);
   ensure(client?.client_id === pin.client && await view.get(pin.revocationSlot) === undefined &&
@@ -203,7 +204,7 @@ async function bounded<T>(active: Observation, verify: () => Promise<T>, limit =
 }
 
 function session(raw: AtomicStorage, active: Observation, owner: string, pin: Pin, scopeSha256: string, started: number,
-  reportAfter?: number) {
+  reportAfter?: number, device?: DeviceCheck) {
   let last = started;
   let busy = false;
   const challenges = new Set<string>();
@@ -211,7 +212,9 @@ function session(raw: AtomicStorage, active: Observation, owner: string, pin: Pi
   const client = ownerConnection(active, scopeSha256);
   const verify = () => raw.transaction(async tx => {
     ensure(await tx.get(active.marker) === active.id);
-    await current(reader(tx, active.watch), owner, pin);
+    const view = reader(tx, active.watch);
+    await current(view, owner, pin);
+    if (device) await device(view, owner, pin);
   });
   return Object.freeze({
     peer: client.peer,
@@ -263,7 +266,7 @@ async function verifyPilotClient(tx: AccountStorage, pin: Pin, name: string, iss
 
 /** Instantiate once per authority actor. Never expose storage or open to callers. */
 export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthConfig,
-  pilot?: Readonly<{ clientName: string; checks: number }>) {
+  pilot?: Readonly<{ clientName: string; checks: number }>, device?: DeviceCheck) {
   const publicBaseUrl = new URL(trusted.publicBaseUrl.href);
   ensure(publicBaseUrl.protocol === "https:" && publicBaseUrl.href === publicBaseUrl.origin + "/" &&
     trusted.mcpPath === "/mcp" && trusted.scopes.includes("workspaces:read"));
@@ -331,6 +334,7 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
           if (binding) {
             const client = await view.get<{ client_name?: unknown }>("owner:client:" + result.client);
             ensure(client && client.client_name !== pilotClientName);
+            if (device) await device(view, scope.ownerId, result);
           }
           obs.live();
           ensure(Date.now() < Math.min(scope.expires, result.expires));
@@ -341,7 +345,7 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
       }, Math.min(liveMs, scope.expires - started));
       const end = Date.now();
       ensure(started <= end && end - started < liveMs && end < pin.expires);
-      return session(raw, obs, scope.ownerId, pin, scopeSha256, end, pilot?.checks);
+      return session(raw, obs, scope.ownerId, pin, scopeSha256, end, pilot?.checks, binding ? device : undefined);
     } catch {
       next?.stop();
       throw unavailable();
