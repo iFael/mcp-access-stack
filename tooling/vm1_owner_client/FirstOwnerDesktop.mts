@@ -13,7 +13,10 @@ const resource = issuer + "mcp";
 const repositoryId = "repo_a3c7aaa6-9fb9-4d06-ba79-29f3c4cf1767";
 const scope = "workspaces:read";
 const predecessor = "1e9cf46ad49287450d03ca697655e141abc89aed";
-export type Selection = Readonly<{ operationId: string; action: "prepare" | "activate" | "revert"; mainSha: string }>;
+export type Selection = Readonly<{
+  ownerId: string; clientId: string; deviceId: string;
+  operationId: string; action: "prepare" | "activate" | "revert"; mainSha: string;
+}>;
 // Independent custody authenticates both endpoints before delivering anything.
 // Its signal must fire even if a duplicated handle delays EOF.
 export type PrivateDelivery = Readonly<{ input: Readable; lost: AbortSignal }>;
@@ -22,6 +25,14 @@ type Options = Omit<CompanionConnectorOptions, "edgeBaseUrl" | "webSocketFactory
 
 export function qualificationDesktop(auth: DesktopOAuthClientOptions, options: Options) {
   if (auth.edgeBaseUrl.href !== issuer) throw unavailable();
+  // This composition can witness only an already enrolled device. It never
+  // accepts the first device identity assigned by a fresh registration.
+  const device = options.repositories.getDeviceId();
+  requireLive(typeof device === "string" && device.startsWith("dev_") && uuid(device.slice(4)));
+  const enrolled = () => {
+    try { return options.repositories.getDeviceId() === device; }
+    catch { return false; }
+  };
   const end = new AbortController();
   let requested = false, spent = false;
   let original: WebSocket | undefined, session: DesktopOAuthAccessToken | undefined;
@@ -44,9 +55,23 @@ export function qualificationDesktop(auth: DesktopOAuthClientOptions, options: O
     override stop() { withdraw(); super.stop(); }
   }
 
+  // A missing ID on companion-ready would ask the issuer to enroll a new
+  // device. Guard the actual hello and its response as well as bind().
+  function sameDevice(id: string) {
+    if (id !== device || !enrolled()) { withdraw(); throw unavailable(); }
+    return id;
+  }
+  const repositories = new Proxy(options.repositories, {
+    get(target, key) {
+      if (key === "getDeviceId") return () => sameDevice(device);
+      if (key === "setDeviceId") return (id: string) => target.setDeviceId(sameDevice(id));
+      const value = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
   const oauth = new OwnerOAuth({ ...auth, edgeBaseUrl: new URL(issuer) });
   const companion = new OwnerCompanion({
-    ...options, oauth, edgeBaseUrl: new URL(issuer),
+    ...options, oauth, repositories, edgeBaseUrl: new URL(issuer),
     webSocketFactory(url, config) {
       if (url.href !== new URL("/companion", issuer.replace("https:", "wss:")).href) throw unavailable();
       if (original || !session || config.headers?.authorization !== "Bearer " + session.accessToken) withdraw();
@@ -60,7 +85,7 @@ export function qualificationDesktop(auth: DesktopOAuthClientOptions, options: O
       return socket;
     },
   });
-  const live = () => !end.signal.aborted && original?.readyState === WebSocket.OPEN &&
+  const live = () => !end.signal.aborted && enrolled() && original?.readyState === WebSocket.OPEN &&
     companion.diagnosticConnectionState === "registered";
 
   async function bind(selection: Selection, source: PrivateDelivery): Promise<never> {
@@ -68,7 +93,7 @@ export function qualificationDesktop(auth: DesktopOAuthClientOptions, options: O
     try {
       input = source.input;
       const lost = source.lost;
-      if (spent || !live() || !session || !(lost instanceof AbortSignal) || lost.aborted || lost === end.signal ||
+      if (spent || !live() || !session || selection.deviceId !== device || !(lost instanceof AbortSignal) || lost.aborted || lost === end.signal ||
           !(input instanceof Readable) || Object.getPrototypeOf(input) !== Readable.prototype ||
           "write" in input || "fd" in input || "path" in input || input.readableObjectMode || input.readableEncoding ||
           input.readableFlowing !== null || !input.readable || input.readableLength || input.listenerCount("readable") ||
@@ -134,7 +159,7 @@ async function identity(authorization: string, name: "get_current_user" | "get_r
 
 async function observe(current: DesktopOAuthAccessToken, selection: Selection, input: Readable,
                        live: () => boolean, sessionLoss: AbortSignal) {
-  const { operationId, action, mainSha } = selection;
+  const { ownerId, clientId, operationId, action, mainSha } = selection;
   requireLive(uuid(operationId) && operationId !== "6c163088-33eb-4f0a-bc73-38c0bd6e2e53" &&
     (action === "prepare" || action === "activate" || action === "revert") &&
     typeof mainSha === "string" && mainSha.length === 40 && /^[a-f0-9]+$/u.test(mainSha) &&
@@ -169,6 +194,10 @@ async function observe(current: DesktopOAuthAccessToken, selection: Selection, i
       uuid(owner.slice(4)) && fields.user_id === owner && fields.sub === "user:" + owner);
     const repo = await identity(authorization, "get_repository", checks);
     requireLive(ready() && repo.id === repositoryId && repo.name === "mcp-access-stack" && repo.role === "owner");
+    // No private input is read until the issuer has authenticated this exact
+    // access and both the preselected subject and registered client match.
+    requireLive(owner === ownerId && typeof clientId === "string" && clientId.startsWith("mcp-") &&
+      uuid(clientId.slice(4)) && fields.client_id === clientId);
     let last = before, deadline = expiresAt;
     let until = started + budget, silence = 0;
     function arm(begin = performance.now()) {

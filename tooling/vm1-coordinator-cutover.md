@@ -506,10 +506,26 @@ in-memory peer. It cannot contact the gateway or a VM.
 [`FirstOwnerDesktop.mts`](vm1_owner_client/FirstOwnerDesktop.mts) composes
 the standard desktop OAuth client and Companion in an isolated process.
 It observes only the original registered connection. The desktop supplies
-the independently selected operation, phase and main SHA. A separate,
-authenticated custodian supplies a fresh one-way stream and a loss signal.
-This adapter cannot authenticate the stream or provision its custodian.
-Do not attach a file, terminal, ordinary socket, or a second reader.
+the independently selected owner, client, enrolled device, operation,
+phase and main SHA. An absent or changed registration stops the observation.
+The client checks the identity and repository before reading a private
+proposal. Do not attach a file, terminal, ordinary socket, or a second reader.
+
+[The receiver](vm1_owner_client/FirstOwnerProcess.mts) starts a dedicated
+child through a trusted launcher only on demand. The launcher must supply
+a new process with no stdin, separate private stdout and stderr pipes and
+an independent signal of withdrawal. An error, a diagnostic, process exit
+or a loss of custody ends the observation even if another handle delays
+EOF. No launcher, executable or connection settings are selected here.
+
+[The Linux parent](vm1_owner_recipient.py) requires a pinned sender and a
+single assignment over a private sequential-packet socket. It verifies the
+sender's kernel credentials and the pipe identity. It monitors the process,
+status socket and pipe through delivery and the following wait. The trusted
+parent must authenticate the sender and the recipient independently,
+retain the original pidfd and terminate the phase on any loss. A queued
+assignment proves neither the remote identity nor approval. These adapters
+cannot authenticate a remote session or provision their custodian.
 
 The same desktop access must satisfy both authenticated MCP identity
 reads and the observation upgrade. Keep it on the desktop. Reacquisition,
@@ -523,7 +539,11 @@ repository root with filesystem writes, network and subprocesses disabled.
 
 ```sh
 node --permission --allow-fs-read=. --experimental-test-module-mocks --test --test-isolation=none tooling/vm1_owner_client/FirstOwnerDesktop.test.mjs
+node --permission --allow-fs-read=. --test --test-isolation=none tooling/vm1_owner_client/FirstOwnerProcess.test.mjs
 ```
+
+On Linux, run `python3 -I -B -S tooling/vm1_owner_recipient_test.py`
+as an unprivileged user. These tests use a local process and private pipes.
 
 ### Negotiated transport in the Linux laboratory
 
