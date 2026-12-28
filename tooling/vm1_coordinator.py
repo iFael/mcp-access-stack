@@ -16,6 +16,7 @@ from maintenance_with_sealed_slot import (
 )
 from vm1_authority import Authority, require
 from vm1_coordinator_admission import principal
+from vm1_exclusion import RetainedMaintenance
 from vm1_ledger import OfflineLedger, check_v5, preflight_ledger
 from vm1_package import check_pins, inspect_archive, owned_directory, prepare_files, verify_tree
 from vm1_provision import checked_current
@@ -26,6 +27,7 @@ class SupervisorHost(Protocol):
     """Only host-provisioned capabilities. No provider comes from the package."""
     state: Path
     lock_root: Path
+    maintenance: RetainedMaintenance | None
     runtime: Path
     artifacts: Path
     slot: Path
@@ -358,7 +360,8 @@ def reconcile(host: SupervisorHost, operation, plan_hash):
         return {"status": "blocked"}
     try:
         boundary(host)
-        with pointer_maintenance_lock(host.lock_root, existing=host.lock_root != host.state) as original:
+        with pointer_maintenance_lock(host.lock_root, existing=host.lock_root != host.state,
+                                      retained=host.maintenance) as original:
             path = host.state / (operation + ".json")
             record = read_pointer_record(path)
             require(record["operationId"] == operation and record["planSha256"] == plan_hash)
@@ -376,6 +379,8 @@ def reconcile(host: SupervisorHost, operation, plan_hash):
             active = True
 
             def held(intent):
+                if host.maintenance is not None:
+                    host.maintenance.check(host.lock_root)
                 info = key.lstat()
                 return (active and intent == c.intent and info.st_nlink == 1 and
                         (info.st_dev, info.st_ino, info.st_mode, info.st_uid) ==

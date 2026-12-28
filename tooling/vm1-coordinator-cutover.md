@@ -709,7 +709,8 @@ the candidate, the current directory or a caller-provided path.
 
 `vm1_parent.independent_host` binds all seven observer methods to one Linux
 host. It accepts the protected authority, existing private endpoint, roles,
-stage digest, authenticated `Sources` and `Readback` capabilities. Create
+stage digest, authenticated `Sources` and `Readback` capabilities, and a
+retained maintenance lease from the same independent parent. Create
 one parent per action. It registers no service and never creates a listener,
 login, enrollment, policy, approval or writer lease. Without the independent
 sources the host is unavailable. The test providers are ineligible.
@@ -1086,6 +1087,39 @@ close reservations or replay operations.
 These are point-in-time observations. Keep the independent writer policy,
 the maintenance lease and the SQLite lock in force throughout their respective
 windows. No scan can prevent a future opener.
+
+The independent administrator opens and locks the original file once
+with `maintenance_file(STATE, existing=True)`. Its own separately
+authorized suspension must protect that inode while it is locked. The
+Linux parent takes that same, still open handle in
+`vm1_exclusion.guarded_maintenance(handle)` and keeps both contexts open
+across decisions, including idle periods. No handle, path or flag comes
+from the controller. Each fresh
+`independent_host(..., maintenance=lease)` borrows the existing
+`maintenance.lock` for its own action. Preparation, reconciliation,
+observation, activation and reversal never reacquire it. The parent checks
+the same process, thread, directory, descriptor, file fingerprint and
+kernel write lock, and pins the continuity digest across membership windows.
+A failed check invalidates this local lease. Never resume by opening a
+new descriptor or replaying the old action.
+
+The ordinary `retain_maintenance()` rehearsal is insufficient for the
+Linux host. An immutable inode cannot be reopened read/write. The
+[read-only guard](vm1_legacy_guard.py) checks the existing descriptor,
+the empty ext4 lock with precisely the extents and immutable flags,
+the original helper, template and Polkit denial, the effective inert
+template override and the manager's unit search path. It rejects alternate
+instances, overrides and dependency links in that path. It rechecks
+pending jobs and active instances. It never sets flags, creates an
+override, starts a service or reloads the manager.
+
+The observed barrier applies to the pinned enrollment and maintenance
+paths. It cannot exclude an unrelated writer or an administrator who can
+remove it. Keep independent enforcement in effect through failures, boot
+and recovery. A dead process loses its flock. The immutable file and
+persistent unit override must remain in place. Reconcile the same operation
+under the independent authority before any intervention. Do not reopen
+the legacy path or clear the protection automatically.
 
 ## Boot fence
 

@@ -9,9 +9,9 @@ from vm1_authority import protected_directory, require
 from vm1_exclusion import active_reader
 from vm1_host import LinuxHost
 from vm1_ledger import online_files
-from vm1_membership import Membership
+from vm1_membership import Membership, continuity
 from vm1_package import plain_access
-from vm1_provision import LEGACY_RELEASE, Manager, enrolled_group
+from vm1_provision import LEGACY_RELEASE, enrolled_group
 from vm1_readback import Readback
 from vm1_stage import principal
 
@@ -43,10 +43,10 @@ def endpoint_stamp(endpoint):
     return fingerprint(info)
 
 
-def independent_host(authority, endpoint, roles, stage_hash, sources, readback):
+def independent_host(authority, endpoint, roles, stage_hash, sources, readback, *, maintenance):
     """Bind one protected membership window to the existing LinuxHost actions."""
     observer = LinuxObserver(authority, sources, readback)
-    observer.host = LinuxHost(authority, endpoint, roles, stage_hash, observer)
+    observer.host = LinuxHost(authority, endpoint, roles, stage_hash, observer, maintenance=maintenance)
     return observer.host
 
 
@@ -74,6 +74,7 @@ class LinuxObserver:
         else:
             binding = None
         controls = member.observe(action=action, boot=boot, roles=h.roles, stage=h.stage_hash, binding=binding)
+        h.maintenance.check(h.lock_root, pin=continuity(member.row, member.lease))
         require(h.boot_id() == boot and h._bound is c and (c is None or c.lease(c.intent) is True))
         return controls
 
@@ -90,7 +91,7 @@ class LinuxObserver:
         return True
 
     def effective_controls(self):
-        Manager().settled()
+        self.host.maintenance.check_legacy()
         return self._live()
 
     def rollback_compatible(self, source):

@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vm1_host import LinuxHost
+from vm1_membership import continuity
 from vm1_membership_test import Window
 from vm1_parent import accounts, endpoint_stamp, independent_host
 from vm1_provision import LEGACY_RELEASE
@@ -23,7 +24,9 @@ class ParentTests(unittest.TestCase):
         self.listener = Mock()
         self.endpoint = PrivateEndpoint(self.listener, Path("/run/private/control"), 45007, 45008)
         self.back = Readback(Mock(), Mock())
-        self.host = h = independent_host(w.authority, self.endpoint, w.roles, w.stage, w.sources, self.back)
+        self.maintenance = Mock()
+        self.host = h = independent_host(w.authority, self.endpoint, w.roles, w.stage, w.sources, self.back,
+                                        maintenance=self.maintenance)
         self.observer = h.observer
         self.api = ("443", "a"*32)
         self.channel = ("444", "b"*32)
@@ -34,7 +37,7 @@ class ParentTests(unittest.TestCase):
                                previous=self.previous, target=self.target, pointer=lambda: self.previous)
         self.rows = (("active", False, False, *self.api), ("active", False, False, *self.channel))
         h._units = NS(_pair=lambda **_: self.rows, scope=(w.binding["operationId"], w.binding["planSha256"], w.boot))
-        for fn in ("accounts", "endpoint_stamp", "protected_directory", "plain_access", "Manager.settled"):
+        for fn in ("accounts", "endpoint_stamp", "protected_directory", "plain_access"):
             p = patch("vm1_parent." + fn)
             setattr(self, fn.split(".")[-1], p.start())
             self.addCleanup(p.stop)
@@ -45,7 +48,9 @@ class ParentTests(unittest.TestCase):
         self.assertIsInstance(h, LinuxHost)
         self.assertTrue(self.observer.isolated(h.authority.owner, h.roles))
         self.assertEqual(h.effective_controls(), self.w.controls)
-        self.settled.assert_called()
+        self.maintenance.check_legacy.assert_called_once_with()
+        member = self.observer.membership
+        self.maintenance.check.assert_called_with(h.lock_root, pin=continuity(member.row, member.lease))
         h.observer = object()
         with self.assertRaises(ValueError):
             self.observer.effective_controls()
@@ -54,7 +59,7 @@ class ParentTests(unittest.TestCase):
         w = self.w
         for sources, back in [(None, self.back), (w.sources, Mock(spec=Readback))]:
             with self.assertRaises(ValueError):
-                independent_host(w.authority, self.endpoint, w.roles, w.stage, sources, back)
+                independent_host(w.authority, self.endpoint, w.roles, w.stage, sources, back, maintenance=self.maintenance)
 
     def test_inflight_private_socket_or_role_drift(self):
         h = self.host
@@ -67,10 +72,10 @@ class ParentTests(unittest.TestCase):
             self.observer.isolated(self.w.owner, h.roles)
 
     def test_no_pending_job_or_unscoped_control_read(self):
-        self.settled.side_effect = ValueError
+        self.maintenance.check_legacy.side_effect = ValueError
         with self.assertRaises(ValueError):
             self.host.effective_controls()
-        self.settled.side_effect = None
+        self.maintenance.check_legacy.side_effect = None
         for request in (None, ("activate", "wrong", "wrong"), ("prepare", "extra")):
             self.host._request = request
             with self.assertRaises(ValueError):

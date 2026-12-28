@@ -1,11 +1,13 @@
 """Independent, per-action decisions over real prepared receipts. No live services."""
+import fcntl
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -17,6 +19,7 @@ from maintenance_with_sealed_slot import (
     receipt_bytes, save_receipt, validate_checkpoint,
 )
 from vm1_authority import compact, digest
+from vm1_exclusion import kernel_lock, retain_maintenance
 from vm1_fixture import Crash, NEW, OLD
 from vm1_host_test import Bound, Machine
 from vm1_handover import approve_scope
@@ -50,12 +53,19 @@ class Prepared(unittest.TestCase):
     channel = True
 
     def setUp(self):
+        self.machine()
+        self.prepare()
+
+    def machine(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.m = m = Observed(Path(folder.name))
         self.addCleanup(m.close)
         m.pid1.active[CHANNEL] = self.channel
         self.host = Bound(m)
+
+    def prepare(self):
+        m = self.m
         self.before = self.host.prepare()
         self.assertEqual(self.before["status"], "succeeded")
         self.assertTrue(m.pid1.units_fenced())
@@ -106,6 +116,102 @@ class Prepared(unittest.TestCase):
         self.assertEqual(digest(self.snapshot.read_bytes()), self.before["snapshotSha256"])
         self.assertEqual({k: record[k] for k in self.before}, self.before)
         self.assertFalse((m.state / "maintenance.lock").exists())
+
+class RetainedTests(Prepared):
+    def setUp(self):
+        self.machine()
+        self.lock = self.m.outer / "maintenance.lock"
+        # The trusted root and namespace are simulated. The kernel file,
+        # descriptor, contenders, flock and two SQLite databases are real.
+        self.enterContext(patch("vm1_exclusion.STATE", self.m.outer))
+        self.enterContext(patch("vm1_exclusion.protected_directory"))
+        self.enterContext(patch("vm1_exclusion.verify_proc"))
+
+    def parent(self, lease):
+        self.host = Bound(self.m)
+        self.host.maintenance = lease
+        return self.host
+
+    def contender(self, *, busy=True):
+        result = subprocess.run([sys.executable, "-I", "-B", "-S", "-c", """
+import fcntl, sys
+with open(sys.argv[1], "r+b") as handle:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(2)
+""", self.lock], timeout=5)
+        self.assertEqual(result.returncode, 2 if busy else 0)
+
+    def test_distinct_parents_share_one_lock_and_still_need_each_new_grant(self):
+        with retain_maintenance() as lease:
+            start = kernel_lock(self.lock)
+            self.parent(lease)
+            self.contender()
+            self.prepare()
+            self.contender()
+            self.parent(lease)
+            self.denied("activate")
+            self.grant("activate")
+            self.verified("activate", NEW)
+            self.contender()
+            self.parent(lease)
+            self.denied("revert")
+            self.grant("revert")
+            self.verified("revert", OLD)
+            self.contender()
+            self.assertEqual(kernel_lock(self.lock), start)
+        self.contender(busy=False)
+        with self.assertRaises(ValueError):
+            lease.check(self.m.outer)
+
+    def test_interrupted_preparation_reconciles_without_reacquisition(self):
+        def interrupt(effect):
+            if effect == RELOAD:
+                raise Crash()
+        m = self.m
+        with retain_maintenance() as lease:
+            start = kernel_lock(self.lock)
+            m.hook = interrupt
+            with self.assertRaises(Crash):
+                self.parent(lease).prepare()
+            self.contender()
+            m.hook = lambda effect: None
+            restored = self.parent(lease).reconcile(m.op, m.pin)
+            self.assertEqual(restored["phase"], "reader_restored")
+            self.assertEqual(os.readlink(m.current), "releases/" + OLD)
+            self.assertEqual(kernel_lock(self.lock), start)
+            self.contender()
+
+    @contextmanager
+    def lost(self):
+        with self.assertRaises(ValueError), retain_maintenance() as lease:
+            yield lease
+            with self.assertRaises(ValueError):
+                lease.check(self.m.outer)
+
+    def test_unlock_in_wait_is_not_repaired_by_next_action(self):
+        with self.lost() as lease:
+            self.parent(lease)
+            self.prepare()
+            self.grant("activate")
+            fcntl.flock(kernel_lock(self.lock)[0], fcntl.LOCK_UN)
+            self.contender(busy=False)
+            self.parent(lease)
+            self.denied()
+            self.contender(busy=False)
+        self.assertTrue(self.m.pid1.units_fenced())
+
+    def test_unlock_during_pause_prevents_further_effects(self):
+        def interrupt(effect):
+            if effect == STOP_W:
+                fcntl.flock(kernel_lock(self.lock)[0], fcntl.LOCK_UN)
+        self.m.hook = interrupt
+        with self.lost() as lease:
+            self.assertEqual(self.parent(lease).prepare()["status"], "outcome_unknown")
+        self.assertEqual(self.m.pid1.effects, [STOP_W])
+        self.assertEqual(os.readlink(self.m.current), "releases/" + OLD)
+
 
 class HandoverTests(Prepared):
     def test_unexpected_program_never_receives_authenticated_request(self):

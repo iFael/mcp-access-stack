@@ -138,6 +138,8 @@ class Crash(BaseException):
 
 
 class Host:
+    maintenance = None
+
     def __init__(self, root):
         require(os.geteuid() != 0 and root.is_absolute() and root.resolve() == root)
         self.root = root
