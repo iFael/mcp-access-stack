@@ -339,6 +339,33 @@ digest of the entire intent binds that challenge. A new process cannot
 reuse an earlier dispatch even if every file is restored. The parent must
 also retain durable revocations and all consumed IDs across processes.
 
+The import-only [host session](vm1_first_host_session.py) keeps the same
+attempt open while the Linux parent binds its coordinator. Before the
+lock, the parent may check the owner, the unchanged decision files and
+writer exclusion. These checks do not establish the local state or consume
+an operation. The trusted parent must attach the
+[receipt observer](vm1_first_barrier.py) once under the original lock,
+on the same process and thread. Reuse the watched authority and membership
+throughout that attempt.
+
+The observer owns no write. The parent holds its own private record and
+pairs each `before` with `after` around exactly one durable write. An
+impossible transition fails before the write. The preview cannot advance
+the live sequence. Recheck the actual bytes, file identity, time and
+protected state after the write. During preparation the reservation
+precedes the three consumption markers. During activation and reversal
+the two new markers precede the first change to the predecessor receipt.
+Bracket each set of markers with `before_markers` and `after_markers`.
+Call `effect` on both sides of a pointer change. Keep the independent
+writer guard in force even when no observer call is running.
+
+A lost observation, partial write or missing acknowledgement ends the
+attempt. Preserve the receipt and reconcile the same operation under
+independent review. Never retry an effect to fill a gap. Even `finish`
+on a verified terminal receipt returns `authorizes: false`. These modules
+are outside the supervisor bundle. They provide no installed parent,
+command, transport or approval.
+
 The [MCP V3 observer](../services/mcp-edge-gateway/src/control-plane/vm1-owner-session.ts)
 also serves the [one-use gateway pilot](../docs/vm1-owner-session-pilot.md).
 That pilot fixes the operation, reference, client and three checks. It has

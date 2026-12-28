@@ -44,6 +44,12 @@ def machine(action="prepare"):
         next_phase(case, record, "activate")
         if action == "revert":
             next_phase(case, activated(case, record), "revert")
+    with locked_machine(case, action, plan, binding) as running:
+        yield running
+
+
+@contextmanager
+def locked_machine(case, action, plan, binding):
     with tempfile.TemporaryDirectory() as tmp:
         outer, runtime = Path(tmp) / "state", Path(tmp) / "runtime"
         host = LinuxHost(case.auth, None, case.w.roles, case.w.stage, None)
