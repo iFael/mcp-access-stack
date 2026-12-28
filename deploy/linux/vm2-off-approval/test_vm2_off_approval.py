@@ -190,6 +190,21 @@ class AuthorityTests(unittest.TestCase):
         with self.assertRaises(a.Blocked):
             a.config(raw.replace(b'"enabled": false', b'"enabled": true, "enabled": false'))
 
+    def test_repository_ci_matches_the_reviewed_off_baseline(self):
+        # Early warning only. The installed policy and its confirmed chain
+        # independently enforce the actual floor and any later additions.
+        from pathlib import Path
+        current = (Path(__file__).resolve().parents[3] / a.CI_PATH).read_bytes()
+        reviewed = (b"          python3 -I -B deploy/linux/mcp-vm2-launch-broker.test.py"
+                    b" -k kernel_witness -k broker_off_probe_sandbox\n")
+        start = current.index(a.CI_LAUNCHER_TEST) + len(a.CI_LAUNCHER_TEST)
+        end = current.index(a.CI_SUPERVISOR_TEST)
+        baseline = current[:start] + reviewed + current[end:]
+        self.assertEqual(a.digest(baseline), "efee0d89832e46ec796618717ffc224c959e51047ae68419ab14d908304c390c",
+                         "CI changed outside the approved slot. Check AUTHORITY-CI-PIN.md before merging.")
+        self.assertTrue(a.compatible_ci_additions(baseline, current),
+                        "CI removed a reviewed test or added an unsupported command.")
+
     def test_validated_one_callback_and_exact_receipt(self):
         f = Fixture()
         self.assertEqual(f.execute()["status"], "approved")

@@ -112,6 +112,9 @@ $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 
 if ($RollbackPolicyOnly) { return }
 
+# Exercise the Windows owner's revocable observation without a live session.
+& (Join-Path $root 'tooling/vm1_owner_client/Test-Observation.ps1')
+
 function Read-ProjectFile {
     param([Parameter(Mandatory = $true)][string]$RelativePath)
     $path = Join-Path $root $RelativePath
