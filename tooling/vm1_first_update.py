@@ -14,7 +14,7 @@ from maintenance_with_sealed_slot import (
 )
 from sealed_slot import validate_slot_record
 from vm1_authority import Authority, compact, digest, document, require
-from vm1_first_files import watch_for, watch_publication
+from vm1_first_files import require_unwithdrawn, watch_for, watch_publication
 from vm1_first_session import OwnerSession
 from vm1_handover import approve_scope, resolve
 from vm1_membership import BINDING, Membership, PROJECT, continuity, exact
@@ -34,6 +34,17 @@ def marker(run_id, action, head, value):
     require(positive(run_id) and run_id != OBSERVATION and action in ("prepare", "activate", "revert"))
     material = "\n".join((DOMAIN, REPO, "1379020190", "185357494", PATH, head, action, value, str(run_id)))
     return "vm1-first-" + digest(material.encode("ascii"))
+
+
+def match_proof(raw, operation, head, pin, supervisor, action, binding, rid, challenge, value, approved):
+    """Match the independent administrator's exact document without issuing one."""
+    fields = {k: binding[k] for k in ("decisionId", "decisionSha256", "approvalId", "approvalSha256")}
+    expected = dict(kind=DOMAIN, operationId=operation, action=action, mainSha=head,
+                    originalPointer=ORIGINAL_POINTER, continuitySha256=pin,
+                    supervisorSha256=supervisor, challengeSha256=challenge,
+                    runId=rid, marker=marker(rid, action, head, value), intentSha256=value,
+                    receiptSha256=binding.get("receiptSha256"), approvedAt=approved, **fields)
+    exact(document(raw), expected)
 
 
 def commitment(intent, decision, now):
@@ -120,6 +131,37 @@ def _owner(s, owner):
             and s.get_current_user()["id"] == owner)
 
 
+def match_predecessors(record, recorded, *, row, handover, pin, supervisor, rid, challenge, directory, read):
+    """Authenticate earlier countersignatures against their protected receipt."""
+    action, operation, head = row["action"], row["operationId"], row["sourceCommitSha"]
+    require(type(record) is dict and record["status"] == "succeeded" and record["phase"] == "prepared"
+            and record["pauseChannel"] is True and "revert" not in record and action not in record
+            and compact(approve_scope(record, action)) == handover
+            and positive(recorded) and recorded < row["issuedAt"])
+    authority = record["authority"]
+    require(authority["continuitySha256"] == pin and record["operationId"] == operation)
+    ids, runs, challenges = {operation}, {rid}, {challenge}
+    last = 0
+    for phase, prior in (("prepare", authority), ("activate", record.get("activate"))):
+        if prior is None:
+            continue
+        pair = {prior["decisionId"], prior["approvalId"]}
+        require(len(pair) == 2 and ids.isdisjoint(pair) and all(matches(UUID, k) for k in pair))
+        raw = read(directory / ("first-" + prior["approvalId"] + ".json"))
+        proof = document(raw)
+        run, previous = proof["runId"], proof["challengeSha256"]
+        approved, value = proof["approvedAt"], proof["intentSha256"]
+        require(nonzero(previous) and nonzero(value) and run not in runs and previous not in challenges
+                and positive(approved) and last < approved <= recorded
+                and (phase != "prepare" or approved < authority["authorityExpiresAt"]))
+        match_proof(raw, operation, head, pin, supervisor, phase, prior, run, previous, value, approved)
+        ids.update(pair)
+        runs.add(run)
+        challenges.add(previous)
+        last = approved
+    return frozenset(ids)
+
+
 class _Window(Membership):
     """Reuse the normal membership scope and fresh exclusion challenges.
 
@@ -140,6 +182,7 @@ class _Window(Membership):
         self.decision = self._pin(authority.decisions / (intent.decision_id + ".json"))
         self.value = commitment(intent, self.decision, self._now())
         self.grant = self._pin(authority.administration / "active.json")
+        require_unwithdrawn(authority, document(self.grant)["approvalId"])
         self.approved = document(self.grant)["issuedAt"]
         self.until = document(self.grant)["expiresAt"]
         require(positive(self.approved) and positive(self.until)
@@ -171,41 +214,8 @@ class _Window(Membership):
         # Independent, revocable binding of the administrator's exact grant
         # to this dispatch. Never infer it from the owner's job alone.
         path = self.authority.administration / ("first-" + binding["approvalId"] + ".json")
-        fields = {k: binding[k] for k in ("decisionId", "decisionSha256", "approvalId", "approvalSha256")}
-        expected = dict(kind=DOMAIN, operationId=self.operation, action=action, mainSha=self.head,
-                        originalPointer=ORIGINAL_POINTER, continuitySha256=self.pin,
-                        supervisorSha256=self.intent.supervisor_sha256, challengeSha256=challenge,
-                        runId=rid, marker=marker(rid, action, self.head, value), intentSha256=value,
-                        receiptSha256=binding.get("receiptSha256"), approvedAt=approved, **fields)
-        exact(document(self._pin(path)), expected)
-
-    def _predecessors(self, record, recorded):
-        """Match prior private countersignatures to the exact protected receipt."""
-        require(type(record) is dict and record["status"] == "succeeded" and record["phase"] == "prepared"
-                and record["pauseChannel"] is True and "revert" not in record and self.action not in record
-                and compact(approve_scope(record, self.action)) == self.intent.handover
-                and positive(recorded) and recorded < self.row["issuedAt"])
-        authority = record["authority"]
-        require(authority["continuitySha256"] == self.pin and record["operationId"] == self.operation)
-        ids = {self.operation}
-        runs, challenges = {self.rid}, {self.challenge}
-        last = 0
-        for phase, prior in (("prepare", authority), ("activate", record.get("activate"))):
-            if prior is None:
-                continue
-            path = self.authority.administration / ("first-" + prior["approvalId"] + ".json")
-            proof = document(self._pin(path))
-            run, challenge = proof["runId"], proof["challengeSha256"]
-            approved, value = proof["approvedAt"], proof["intentSha256"]
-            require(nonzero(challenge) and nonzero(value) and run not in runs and challenge not in challenges
-                    and positive(approved) and last < approved <= recorded
-                    and (phase != "prepare" or approved < authority["authorityExpiresAt"]))
-            self._counterproof(phase, prior, run, challenge, value, approved)
-            ids.update((prior["decisionId"], prior["approvalId"]))
-            runs.add(run)
-            challenges.add(challenge)
-            last = approved
-        return frozenset(ids)
+        match_proof(self._pin(path), self.operation, self.head, self.pin, self.intent.supervisor_sha256,
+                    action, binding, rid, challenge, value, approved)
 
     def _prepare_rank(self, record):
         # Verifier.run saves the slot before AdminJournal.arm records the
@@ -328,7 +338,10 @@ class _Window(Membership):
             signed = binding
             prior = frozenset()
         else:
-            prior = self._predecessors(record, recorded)
+            prior = match_predecessors(record, recorded, row=self.row, handover=self.intent.handover,
+                                       pin=self.pin, supervisor=self.intent.supervisor_sha256,
+                                       rid=self.rid, challenge=self.challenge,
+                                       directory=authority.administration, read=self._pin)
             binding = record["authority"]
             signed = resolve(authority, record, self.action)
             stamp = (receipt_bytes(record), recorded)
@@ -473,6 +486,7 @@ def open_attempt(*, approval_id, decision_id, lease_id, supervisor, handover, au
     returned function exactly once under the existing maintenance lock.
     """
     def request(observed):
+        require_unwithdrawn(observed, approval_id)
         member = Membership(observed, sources)
         action = member.row["action"]
         member._scope(action, boot, roles, stage, None)

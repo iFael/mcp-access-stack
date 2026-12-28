@@ -12,6 +12,7 @@ import select
 import struct
 import threading
 
+from maintenance_with_sealed_slot import UUID, matches
 from sealed_slot import fingerprint, identity
 from vm1_authority import Authority, protected_bytes, protected_directory, require
 
@@ -138,6 +139,16 @@ def _published(data, watch, names):
                 and data[offset:offset+size] == os.fsencode(name).ljust(size, b"\0"))
         offset += size
     require(offset == len(data))
+
+
+def require_unwithdrawn(authority, approval):
+    """The original approval ID stays retired even if old bytes reappear."""
+    require(matches(UUID, approval))
+    try:
+        (authority.administration / ("withdrawn-" + approval + ".json")).lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError("retired decision")
 
 
 @contextmanager
