@@ -23,7 +23,7 @@ SUPERVISOR = (*SHARED, "vm1_parent", "vm1_membership", "vm1_provision", "vm1_sta
 LAYOUT = (*SHARED, "vm1_provision", "vm1_exclusion", "vm1_layout")
 ROLES = (*LAYOUT, "vm1_identities", "vm1_role_checks")
 GUARDIAN = (*SUPERVISOR, "vm1_writer_recovery", "vm1_writer_kernel", "vm1_writer_custody",
-            "vm1_writer_service", "vm1_writer_guard", "vm1_writer_peer", "vm1_writer_window",
+            "vm1_writer_service", "vm1_writer_terminal", "vm1_writer_guard", "vm1_writer_peer", "vm1_writer_window",
             "vm1_connector_peer", "vm1_first_channel", "vm1_owner_intent")
 GUARDIAN_UNITS = ("mcp-v3-vm1-writer-guardian.service",
                   "mcp-v3-vm1-writer-gate-api.service", "mcp-v3-vm1-writer-gate-channel.service")
