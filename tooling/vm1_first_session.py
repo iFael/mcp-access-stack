@@ -8,6 +8,7 @@ import os
 import secrets
 import threading
 import time
+from weakref import WeakSet
 
 from maintenance_with_sealed_slot import UUID, matches
 from vm1_authority import compact, digest, require
@@ -29,6 +30,7 @@ class OwnerSession:
         self.binding = None
         self.busy = False
         self.waited = False
+        self.tasks = WeakSet()
         self.closed = False
         self.pid = os.getpid()
         self.thread = threading.current_thread()
@@ -41,6 +43,44 @@ class OwnerSession:
         require(not self.closed and not self.busy and os.getpid() == self.pid
                 and threading.current_thread() is self.thread)
 
+    def _resolve(self, task, until, guard):
+        # Keep ownership of the request with its provider. A late completion
+        # after withdrawal must not supply another read or renew the grant.
+        require(task not in self.tasks)
+        self.tasks.add(task)
+        end = min(self.binding[1], until)
+        deadline = time.monotonic_ns() + (end - self.now()) * 1_000_000
+        while not task.done():
+            guard()
+            remaining = min(end - self.now(), (deadline - time.monotonic_ns()) // 1_000_000)
+            require(remaining > 0)
+            self.busy = True
+            self.channel.idle(min(2000, remaining))
+            self.busy = False
+            guard()
+            if not task.done():
+                self.check()
+        value = task.result(timeout=0)
+        guard()
+        require(self.now() < end and time.monotonic_ns() < deadline)
+        return value
+
+    def wait_for_read(self, task, until, guard):
+        """Watch one already submitted GitHub GET. No dispatch or effects."""
+        try:
+            self._available()
+            require(self.waited and self.binding is not None and type(task) is Future)
+            value = self._resolve(task, until, guard)
+            self.check()
+            guard()
+            require(self.now() < until)
+            return value
+        except BaseException as error:
+            self.invalidate()
+            if not isinstance(error, Exception):
+                raise
+            raise ValueError("owner observation closed") from None
+
     def wait_for_witness(self, result):
         """Keep checking on the original thread while a single dispatch completes.
 
@@ -52,15 +92,7 @@ class OwnerSession:
             require(self.binding is not None and not self.waited)
             self.waited = True
             if type(result) is Future:
-                while not result.done():
-                    remaining = self.binding[1] - self.now()
-                    require(remaining > 0)
-                    self.busy = True
-                    self.channel.idle(min(2000, remaining))
-                    self.busy = False
-                    if not result.done():
-                        self.check()
-                result = result.result(timeout=0)
+                result = self._resolve(result, self.until, lambda: None)
             require(positive(result))
             self.check()
             return result

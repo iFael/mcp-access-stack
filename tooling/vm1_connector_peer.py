@@ -5,15 +5,19 @@ the offer, provides a protected delivery channel to the owner, and retains
 custody. A successful rendezvous cannot approve an operation.
 """
 from contextlib import contextmanager
+import fcntl
+import io
 import os
 from pathlib import Path
 import select
 import socket
 import stat
+import termios
+import threading
 import time
 
 from maintenance_with_sealed_slot import DIGEST, REPOSITORY, SHA, TTL_MS, UUID, matches
-from vm1_authority import compact, protected_directory, require
+from vm1_authority import compact, digest, protected_directory, require
 from vm1_first_channel import LocalOwnerStream
 from vm1_membership import LIVE_MS
 from vm1_package import plain_access, publish_directory
@@ -38,6 +42,53 @@ def _proposal(scope):
             and type(issued) is int and type(until) is int and 10**12 <= issued < until < 10**13
             and issued <= time.time_ns()//1_000_000 < until <= issued + TTL_MS)
     return ".".join(("first-v2", op, action, head, intent, challenge, str(issued), str(until)))
+
+
+@contextmanager
+def private_delivery(scope, *, authenticated_owner, writer):
+    """Own the independent parent's private pipe through the observation.
+
+    The parent authenticates its recipient and retains exclusive custody. Pipe
+    properties constrain delivery only. A successful write is never evidence.
+    """
+    require(type(writer) is io.FileIO and writer.closefd)
+    with writer:
+        require(type(scope) is dict)
+        prefix = _proposal(scope) + "."
+        pin = digest(compact(list(scope.values())))
+        require(type(authenticated_owner) is str and authenticated_owner == scope["ownerId"])
+        owner = os.getpid(), threading.current_thread()
+        fd = writer.fileno()
+        info = os.fstat(fd)
+        used = False
+
+        def ready():
+            require((os.getpid(), threading.current_thread()) == owner and writer.fileno() == fd
+                    and fd > 2 and not os.get_inheritable(fd) and not os.get_blocking(fd)
+                    and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
+                    and stat.S_ISFIFO(info.st_mode) and os.path.samestat(info, os.fstat(fd))
+                    and os.readlink(f"/proc/self/fd/{fd}") == f"pipe:[{info.st_ino}]"
+                    and fcntl.ioctl(fd, termios.FIONREAD, bytes(4)) == bytes(4))
+
+        def deliver(proposal, scope_pin):
+            nonlocal used
+            try:
+                require(not used)
+                used = True
+                ready()
+                require(type(proposal) is str and proposal.startswith(prefix)
+                        and matches(UUID, proposal[len(prefix):]) and type(scope_pin) is str and scope_pin == pin
+                        and _proposal(scope) + "." == prefix and digest(compact(list(scope.values()))) == pin)
+                wire = compact([proposal, pin]) + b"\n"
+                require(len(wire) <= select.PIPE_BUF and os.write(fd, wire) == len(wire))
+            except BaseException as error:
+                writer.close()
+                if not isinstance(error, Exception):
+                    raise
+                raise ValueError("private delivery unavailable") from None
+
+        ready()
+        yield deliver
 
 
 def _same_process(channel, pinned, pid):

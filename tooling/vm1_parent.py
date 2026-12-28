@@ -76,6 +76,7 @@ class LinuxObserver:
         controls = member.observe(action=action, boot=boot, roles=h.roles, stage=h.stage_hash, binding=binding)
         h.maintenance.check(h.lock_root, pin=continuity(member.row, member.lease))
         require(h.boot_id() == boot and h._bound is c and (c is None or c.lease(c.intent) is True))
+        member.check_exclusion()
         return controls
 
     def isolated(self, owner, roles):
@@ -87,6 +88,7 @@ class LinuxObserver:
         require(self.stamp in (None, stamp))
         self._live()
         require(endpoint_stamp(h.endpoint) == stamp)
+        self.membership.check_exclusion()
         self.stamp = stamp
         return True
 
@@ -99,6 +101,7 @@ class LinuxObserver:
         c = self.host._bound
         require(c is not None and source == c.previous
                 and (source, c.binding["previousManifestSha256"]) == LEGACY_RELEASE)
+        self.membership.check_exclusion()
         # The coordinator verifies every byte and access mode of that tree.
         # _live also rechecks independent rehearsal evidence and the v5 policy.
         return True
@@ -119,6 +122,7 @@ class LinuxObserver:
         def current():
             self._live()
             require(h._bound is c and c.pointer() == source and h._units._pair(transition=True) == rows)
+            self.membership.check_exclusion()
             return True
 
         current()

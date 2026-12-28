@@ -3,6 +3,7 @@ from copy import deepcopy
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 if __name__ == "__main__":
@@ -191,6 +192,29 @@ class MembershipTests(unittest.TestCase):
                 w.policy.update(change)
                 w.open()
                 w.observe()
+
+    def test_expiry_covers_follow_up_work_even_when_wall_time_stalls(self):
+        w = Window()
+        w.open()
+        with self.assertRaises(ValueError):
+            w.member.check_exclusion()
+        with patch("vm1_membership.time.monotonic_ns", return_value=100) as clock:
+            w.observe()
+            clock.return_value = 5_000_000_099
+            w.member.check_exclusion()
+            clock.return_value += 1
+            with self.assertRaises(ValueError):
+                w.member.check_exclusion()
+
+    def test_an_unsuccessful_refresh_invalidates_previous_evidence(self):
+        w = Window()
+        w.open()
+        w.observe()
+        w.policy.update(writerLeaseId=uid())
+        with self.assertRaises(ValueError):
+            w.observe()
+        with self.assertRaises(ValueError):
+            w.member.check_exclusion()
 
     def test_same_window_cannot_change_membership_or_lose_and_reacquire_exclusion(self):
         for change in (lambda w: w.record.update(expiresAt=w.now+60000),

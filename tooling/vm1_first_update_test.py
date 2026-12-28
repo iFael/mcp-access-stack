@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from concurrent.futures import Future, ThreadPoolExecutor
+import json
 import os
 import socket
 import stat
@@ -1158,6 +1159,51 @@ class ConnectorPeer(unittest.TestCase):
                                                        "d"*64, str(scope["issuedAt"]), str(scope["expiresAt"])])
             self.assertEqual(pin, digest(compact(list(scope.values()))))
 
+    def test_one_way_delivery_uses_one_private_record_after_waiting(self):
+        for action in ("prepare", "activate", "revert"):
+            scope = dict(self.scope(), action=action)
+            raw, output = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(raw, "rb", buffering=0) as reader, os.fdopen(output, "wb", buffering=0) as writer:
+                with connector.private_delivery(scope, authenticated_owner=scope["ownerId"], writer=writer) as send:
+                    self.assertIsNone(reader.read(1))
+                    self.exchange(scope, "ok", send)
+                    wire = reader.read(4096)
+                    proposal, pin = json.loads(wire)
+                    self.assertEqual(wire, compact([proposal, pin]) + b"\n")
+                    self.assertEqual(pin, digest(compact(list(scope.values()))))
+                    self.assertEqual(proposal.rsplit(".", 1)[0], connector._proposal(scope))
+                    self.assertNotIn(scope["ownerId"].encode(), wire)
+                    self.assertIsNone(reader.read(1))
+                    with self.assertRaises(ValueError):
+                        send(proposal, pin)
+                    self.assertEqual(reader.read(1), b"")
+
+    def test_private_pipe_is_exclusive_and_prebound(self):
+        for mode in ("wrong-owner", "pending", "inherited", "blocking", "stale", "pin", "attempt", "closed"):
+            scope = self.scope()
+            raw, output = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            with self.subTest(mode=mode), os.fdopen(raw, "rb", buffering=0) as reader, \
+                    os.fdopen(output, "wb", buffering=0) as writer:
+                recipient = "usr_" + uid() if mode == "wrong-owner" else scope["ownerId"]
+                proposal = connector._proposal(scope) + "." + uid()
+                pin = digest(compact(list(scope.values())))
+                with self.assertRaises(ValueError):
+                    with connector.private_delivery(scope, authenticated_owner=recipient, writer=writer) as send:
+                        if mode == "pending":
+                            os.write(output, b"x")
+                        if mode == "inherited":
+                            os.set_inheritable(output, True)
+                        if mode == "blocking":
+                            os.set_blocking(output, True)
+                        if mode == "stale":
+                            scope["ownerId"] = "usr_" + uid()
+                        if mode == "closed":
+                            reader.close()
+                        send(proposal + ("." if mode == "attempt" else ""), "0"*64 if mode == "pin" else pin)
+                self.assertTrue(writer.closed)
+                if not reader.closed:
+                    self.assertEqual(reader.read(4096), b"x" if mode == "pending" else b"")
+
     def test_cannot_use_different_process_even_with_identical_credentials(self):
         for mode in ("other", "fork", "pin", "expiry", "extra", "attempt", "silent", "grant"):
             sent = []
@@ -1350,6 +1396,83 @@ class FirstAttempt(unittest.TestCase):
                     self.fail("owner client presence not checked")
                 self.assertTrue(c.session.closed)
                 self.assertFalse(c.events)
+
+    def test_provider_waits_keep_probing_between_the_two_complete_reads(self):
+        for action in ("prepare", "activate", "revert"):
+            with self.subTest(action=action), self.ready(action) as c:
+                pending = []
+
+                def defer(fn):
+                    def read(**kwargs):
+                        task = Future()
+                        initial = len(c.session.probes)
+                        pending.append(task)
+                        reply = fn(**kwargs)
+
+                        def idle(ms):
+                            self.assertTrue(0 < ms <= 2000)
+                            c.w.now += ms
+                            if len(c.session.probes) > initial:
+                                task.set_result(reply)
+                        c.session.idle = idle
+                        return task
+                    return read
+
+                with self.begin(c, github_read=defer(c.github), github_get_commit_checks=defer(c.obs.check)) as phase:
+                    self.assertFalse(phase.report()["authorizes"])
+                    self.assertEqual(len(pending), 10)
+                    self.assertTrue(all(item.done() for item in pending))
+                    self.assertEqual(len(c.requests), 1)
+
+    def test_owner_or_file_loss_during_provider_wait_ends_that_attempt(self):
+        for fault in ("owner", "file", "expiry", "error", "cancel", "transport", "repeat"):
+            with self.subTest(fault=fault), self.ready() as c:
+                task = Future()
+                starts = []
+
+                def read(**params):
+                    starts.append(params["kind"])
+
+                    def idle(ms):
+                        if fault == "owner":
+                            c.session.rewrite = lambda reply: dict(reply, active=False)
+                        elif fault == "file":
+                            c.targets[-1].unlink()
+                        elif fault == "expiry":
+                            c.w.now = c.w.record["expiresAt"]
+                        elif fault == "error":
+                            task.set_exception(RuntimeError("private"))
+                        elif fault == "cancel":
+                            task.cancel()
+                        elif fault == "transport":
+                            raise OSError("private")
+                        else:
+                            task.set_result(c.github(**params))
+                    c.session.idle = idle
+                    return task
+
+                with self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c, github_read=read):
+                    self.fail("interrupted operation")
+                self.assertEqual(starts, ["refs", "workflow_runs"] if fault == "repeat" else ["refs"])
+                self.assertTrue(c.session.closed)
+                if fault in ("owner", "file", "expiry", "transport"):
+                    self.assertFalse(task.done())
+
+    def test_slow_final_probe_cannot_outlive_the_observed_exclusion(self):
+        for action in ("prepare", "activate", "revert"):
+            with self.subTest(action=action), self.ready(action) as c:
+                def slow(reply):
+                    c.w.now += 5000
+                    return reply
+
+                def arm(event):
+                    if event == "policy":
+                        c.session.rewrite = slow
+
+                c.w.update = arm
+                with self.assertRaisesRegex(ValueError, first.UNAVAILABLE), self.begin(c):
+                    self.fail("an expired exclusion was accepted")
+                self.assertTrue(c.session.closed)
 
     def test_session_revocation_during_checks_is_terminal(self):
         for action in ("prepare", "activate", "revert"):
