@@ -628,6 +628,7 @@ def load_tests(loader, tests, pattern):
                            "vm1_first_state_test", "vm1_first_host_session_test", "vm1_first_barrier_test",
                            "vm1_owner_recipient_test", "vm1_owner_ssh_test",
                            "vm1_writer_peer_test", "vm1_writer_window_test",
+                           "vm1_writer_kernel_test", "vm1_writer_custody_test", "vm1_writer_service_test",
                            "vm1_first_stage_test", "vm1_membership_test", "vm1_layout_test",
                            "vm1_parent_test", "vm1_bundle_test", "vm1_identities_test"):
                 tests.addTests(loader.loadTestsFromName(module))
