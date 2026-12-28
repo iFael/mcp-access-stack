@@ -16,7 +16,7 @@ from vm1_connector_peer import private_delivery
 
 
 @contextmanager
-def supervised_recipient(scope, *, writer, status, pid, uid, gid, pidfd):
+def supervised_recipient(scope, *, writer, status, pid, uid, gid, pidfd, sessionfd=None):
     """Consume one already queued assignment. Any further event withdraws it."""
     with writer, status:
         require(type(status) is socket.socket and status.family == socket.AF_UNIX
@@ -31,11 +31,17 @@ def supervised_recipient(scope, *, writer, status, pid, uid, gid, pidfd):
 
         require(pinned())
         sender = os.fstat(pidfd)
+        if sessionfd is not None:
+            require(type(sessionfd) is int and sessionfd > 2 and not os.get_inheritable(sessionfd))
+            session = os.fstat(sessionfd)
+            require(not os.path.samestat(sender, session))
         endpoint = os.fstat(status.fileno())
         pipe = os.fstat(writer.fileno())
         original = os.getpid(), threading.current_thread()
 
         def watch(pending):
+            if sessionfd is not None:
+                pending.register(sessionfd, select.POLLIN)
             pending.register(pidfd, select.POLLIN)
             pending.register(status, select.POLLIN | select.POLLRDHUP)
             pending.register(writer, 0)  # POLLERR, HUP and NVAL even when idle
@@ -64,6 +70,7 @@ def supervised_recipient(scope, *, writer, status, pid, uid, gid, pidfd):
         def live():
             try:
                 require(not closed and original == (os.getpid(), threading.current_thread())
+                        and (sessionfd is None or os.path.samestat(session, os.fstat(sessionfd)))
                         and os.path.samestat(sender, os.fstat(pidfd)) and pinned()
                         and os.path.samestat(endpoint, os.fstat(status.fileno()))
                         and os.path.samestat(pipe, os.fstat(writer.fileno())) and not pending.poll(0)
