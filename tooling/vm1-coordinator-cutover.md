@@ -1429,6 +1429,29 @@ before any activation or reader admission. A recovery record, dependency
 link or start command changes production behavior and needs a separately
 reviewed operation.
 
+### Independent terminal confirmation for a live writer phase
+
+In the isolated host rehearsal, the independent root process opens
+`open_terminal_review()` from its own foreground SSH session and supplies
+it as `terminal` to `WriterCustody`. Keep the existing independent
+`review` capability and withdrawal pipe. The terminal adds a second
+approval check. It cannot supply the existing writer policy, a GitHub
+decision or a complete host enrollment.
+
+`WriterService.attach` prompts before delivering any phase descriptor.
+The prompt identifies the preselected recipient, operation, exact membership,
+maintenance lock and phase. The operator types the displayed approval once.
+A different phase requires a fresh prompt. While the phase is active,
+press Enter to withdraw or disconnect the SSH session. The terminal is part
+of the same polling set as the withdrawal pipe and the selected process.
+A queued ledger-open event, a different peer event or a loss during the
+prompt stops the operation. Preserve the original receipt on interruption.
+
+The capsule still starts only in recovery mode. A live parent must bind the
+terminal and the existing independent policy before starting the guarded
+operation. Rehearse with that exact parent, the retained kernel mark, the
+installed reader fences and the actual root SSH setup before enabling it.
+
 ### Disposable offline lease diagnostic
 
 [OfflineLeaseTrial](vm1_offline_lease.py) is import-only and excluded from the

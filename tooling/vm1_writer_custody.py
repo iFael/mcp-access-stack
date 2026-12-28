@@ -24,6 +24,7 @@ from vm1_membership import BINDING, LIVE_MS, PROJECT, REPOSITORY, continuity, ex
 from vm1_reader_units import ReaderUnits
 from vm1_writer_guard import REPLY, REQUEST, _pin, _BOOT, _HEX, _UUID, pipe_identity
 from vm1_writer_kernel import LedgerBarrier, PinnedTask, boottime
+from vm1_writer_terminal import TerminalWriterReview
 
 _SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux x86-64, kernel >=6.5
 _ACTIONS = ("prepare", "activate", "revert")
@@ -181,15 +182,19 @@ class WriterCustody:
     'stop' is an anonymous pipe from that administration. Its loss is terminal.
     The trusted caller must never pass either endpoint to the controller.
     """
-    def __init__(self, *, barrier, operation, lease, policy, supervisor, continuity_pin, stop, review):
+    terminal = None
+
+    def __init__(self, *, barrier, operation, lease, policy, supervisor, continuity_pin, stop, review, terminal=None):
         require(type(barrier) is LedgerBarrier and barrier.ready and not barrier.broken
                 and barrier.parent is None and barrier.api is None and barrier.launch is None
                 and _pin(_UUID, operation) and _pin(_UUID, lease) and operation != lease
-                and _pin(_BOOT, barrier.boot) and callable(review)
+                and _pin(_BOOT, barrier.boot) and callable(review) and type(review) is not TerminalWriterReview
+                and (terminal is None or type(terminal) is TerminalWriterReview)
                 and all(_pin(_HEX, n) for n in (policy, supervisor, continuity_pin)))
         self.scope = dict(operationId=operation, bootId=barrier.boot, writerLeaseId=lease,
                           policySha256=policy, supervisorSha256=supervisor, continuitySha256=continuity_pin)
         self.barrier, self.review = barrier, review
+        self.terminal = terminal
         self.stop, self.stop_pin = stop, pipe_identity(stop)
         self.owner = os.getpid(), threading.current_thread()
         self.closed = self.busy = False
@@ -205,6 +210,8 @@ class WriterCustody:
 
     def _register(self, pending):
         pending.register(self.stop, select.POLLIN)
+        if self.terminal is not None:
+            self.terminal.watch(pending)
         if self.task is not None:
             pending.register(self.task.fd, select.POLLIN)
             if self.peer is not None:
@@ -246,7 +253,14 @@ class WriterCustody:
         start, clk = self.wall, self.clock
         reply = self.review(deepcopy(request))
         self._status()
-        return _check_approval(request, reply, start, self.wall, clk, self.clock, self.phase["expiresAt"])
+        limits = _check_approval(request, reply, start, self.wall, clk, self.clock, self.phase["expiresAt"])
+        if self.terminal is None:
+            return limits
+        consent = self.terminal(request)
+        self._status()
+        terminal_limits = _check_approval(request, consent, start, self.wall, clk, self.clock,
+                                          self.phase["expiresAt"])
+        return min(limits[0], terminal_limits[0]), min(limits[1], terminal_limits[1])
 
     def _fresh(self, limits):
         self._status()
@@ -278,6 +292,28 @@ class WriterCustody:
                 wall = min(wall, self.first_limits[0])
                 clk = min(clk, self.first_limits[1])
             return min(1000, wall - self.wall, (clk - self.clock) // 1_000_000)
+        except BaseException:
+            self.withdraw()
+            raise
+
+    def approve_terminal(self, *, task, peer, membership, action):
+        """Review the already selected next phase before accepting its peer."""
+        try:
+            self.check()
+            require(self.terminal is not None and self.phase is self.peer is self.writer is None
+                    and type(task) is PinnedTask
+                    and (self.task is task or (self.task is None and not self.phases))
+                    and type(membership) is bytes and 0 < len(membership) <= 4096 and type(action) is str)
+            start, end = _phase(membership, self.scope, action, self.phases, self.wall)
+            require(start >= self.sealed_at)
+            subject = _peer(peer, task)
+            if self.recipient is not None:
+                exact(subject, self.recipient)
+            self.terminal.approve(dict(self.scope, action=action, membershipSha256=digest(membership),
+                                       recipient=subject, issuedAt=start, expiresAt=end),
+                                  interrupt=(self.stop, task.fd, peer.fileno(), self.barrier.fd))
+            self.check()
+            exact(_peer(peer, task), subject)
         except BaseException:
             self.withdraw()
             raise
@@ -376,6 +412,8 @@ class WriterCustody:
             self._fresh(limits)
             self.sealed_at = self.wall
             self._close_link(keep_task=True)
+            if self.terminal is not None:
+                self.terminal.finish_prepare()
             self.busy = False
             self.check()
         except BaseException:
@@ -397,5 +435,9 @@ class WriterCustody:
     def withdraw(self):
         if not self.closed:
             self.closed = True
-            self.barrier.withdraw()
-            self._close_link()
+            if self.terminal is not None:
+                self.terminal.invalidate()
+            try:
+                self.barrier.withdraw()
+            finally:
+                self._close_link()

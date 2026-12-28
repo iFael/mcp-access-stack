@@ -179,6 +179,9 @@ class WriterService:
     def attach(self, *, membership, action):
         self.check()
         require(self.ack is None)
+        if self.custody.terminal is not None:
+            self.custody.approve_terminal(task=self.task, peer=self.peer, membership=membership, action=action)
+            self.check()
         phase_socket = self.peer.dup()
         incoming = None
         try:
