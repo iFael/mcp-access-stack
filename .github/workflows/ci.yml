@@ -1236,6 +1236,11 @@ jobs:
         if: runner.os == 'Windows'
         run: bash tooling/ci/install-windows-dependencies.sh
 
+      - name: Test the offline VM1 owner client on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tooling/vm1_owner_client/Test-Observation.ps1
+
       - name: Build companion portability graph
         run: |
           npm run build --workspace @vs-code-gpt/shared
