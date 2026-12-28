@@ -9,11 +9,29 @@ function check(ok) {
 const decisionSlot = "68a4c956-49c6-42f7-97e2-3cdfa40956ed";
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
 
+// Only a normalized historical projection. The legacy script-name filter
+// ignores pagination. The separate Worker-ID inventory can contain uploads
+// missing from this list. Absence leaves eligibility unverified.
+function checkDeployable(read, state, at, ...required) {
+  const path = "/accounts/" + state.accountId + "/workers/scripts/" + state.worker.name + "/versions?deployable=true";
+  const items = read.body.result.items;
+  const newest = [...state.inventory.versions].sort((a, b) => b.number - a.number).slice(0, 100);
+  check(Array.isArray(items) && items.length <= newest.length && items[0]?.id === newest[0].id);
+  const known = new Map(newest.map(({ id, number }) => [id, { id, number }]));
+  const ids = new Set(Array.from(items, item => item.id));
+  check(ids.size === items.length && required.every(id => ids.has(id)));
+  const expected = Array.from(ids, id => known.get(id));
+  check(equal(read, { at, deploymentId: state.deployment.id, method: "GET", path, status: 200,
+    body: { success: true, errors: [], messages: [], result: { items: expected } } }));
+}
+
 function inspect(data) {
-  const { observation, candidate, origin, reviewedAt } = data;
-  check(equal(data, { observation, candidate, origin, reviewedAt }) &&
+  const { observation, preflight, staged, candidate, origin, reviewedAt } = data;
+  check(equal(data, { observation, preflight, staged, candidate, origin, reviewedAt }) &&
     assessInheritedHistory(observation).history === "candidate_observed");
   const { after, trial: { before, decision }, observedAt } = observation;
+  checkDeployable(preflight, before, observation.trial.now, before.version.id);
+  checkDeployable(staged, after, observedAt, before.version.id, after.version.id);
   check(Number.isSafeInteger(reviewedAt) && new Date(reviewedAt).getTime() === reviewedAt);
   const used = new Set([decisionSlot, before.deployment.id, decision.decisionId, decision.operationId,
     decision.publisherLeaseId, decision.ownerId.slice(4), ...after.inventory.versions.map(v => v.id),
@@ -35,9 +53,10 @@ function inspect(data) {
     const state = { ...snapshot, deployment, inventory: after.inventory, asset: { ...snapshot.asset, versionId } };
     chain.unshift(deployment);
     for (const sample of pair) {
-      const { at } = sample;
+      const { at, deployable } = sample;
       check(Number.isSafeInteger(at) && at > latest && at <= reviewedAt && new Date(at).getTime() === at);
-      check(equal(sample, { at, state, inactiveVersion, recent: chain }));
+      check(equal(sample, { at, state, inactiveVersion, recent: chain, deployable }));
+      checkDeployable(deployable, state, at, before.version.id, after.version.id);
       latest = at;
     }
   }

@@ -201,6 +201,17 @@ of a deployment serving the candidate with two later observations of a
 new deployment serving the original version. Each deployment must carry
 100% of traffic. The candidate remains the newest upload after the return.
 
+The fixture models the [legacy script version list](https://developers.cloudflare.com/api/workers/legacy/scripts/versions/methods/list/)
+with `deployable=true` separately from the Worker ID inventory. This filter
+ignores pagination. Bind each simulated GET to the account, script name,
+deployment and observation time. Compare only the full version ID and
+number in each `result.items` entry with the latest 100 uploads. Require
+the original in `preflight`, both versions in `staged` and both in the
+`deployable` list of each subsequent observation. Other uploads may be
+absent. A missing match leaves eligibility unverified. A match cannot
+establish continued eligibility, resource integrity or a safe Durable
+Object lifecycle.
+
 Each of the four observations must include the serving version detail in
 `state.version` and the other upload's detail in `inactiveVersion`. Compare
 the rollback version while the candidate serves, then the latest candidate
@@ -245,9 +256,44 @@ a shared group directory or a copy of a decision does not establish these
 properties. Keep the production configuration private. The rehearsal
 neither enables inherited settings nor authorizes a provider write.
 
+### Single rollback eligibility check
+
+The [read-only workflow](../.github/workflows/update-control-rollback-read.yml)
+is separate from deployment and enrollment. Only the owner can start its
+first run, on the reviewed protected main commit, after the push CI and
+planning build have passed on their first attempts. Verify the single
+parent, all prior dispatches, the planning artifact ID and its GitHub ZIP
+digest independently before starting. Check that the shared production
+group has no running or pending jobs, including PR validation. A new
+pending job can displace an earlier pending job in the same group.
+
+Use the five public fields
+`main-sha.ci-run-id.planning-run-id.artifact-id.archive-sha256` as one
+line. The workflow checks GitHub metadata and the archive digest from
+the independent review. It never executes or extracts the archive.
+GitHub may record Environment use in its deployment history. A skipped,
+interrupted or inconclusive run still consumes this window. Reconcile
+the original ID and never repeat. The window closes thirty minutes
+after dispatch or at 21:00 UTC on 28 December 2026, whichever comes first.
+
+The credential is scoped to the last read step. Within one minute of
+the GitHub checks, the reader issues at most two serial GETs for the
+dedicated account and script. It checks the pinned deployment serving
+the original version at 100%, then the presence and first position of the
+same full UUID in the filtered list of deployable versions. It never
+contacts an asset endpoint, requests a preview, changes traffic or retries.
+The report contains only fixed categories and booleans. Require both a
+successful read step and the `observed` report. Failure means the evidence
+is incomplete and cannot establish that rollback is impossible.
+
+This observation cannot show that the two responses were simultaneous,
+that an unfiltered inventory has the same newest version, that assets
+are complete or that rollback will still be possible after another
+change. Keep the reservation, exclusion and separate reversal checks.
+
 ### Completed Worker checks
 
-The default `no-action` starts no jobs. The remaining manual choices, `deploy` and `oracle-workflow-read-enrollment`, both write to production. Neither is a diagnostic or a private staging operation.
+In the deployment workflow, the default `no-action` starts no jobs. The remaining manual choices, `deploy` and `oracle-workflow-read-enrollment`, both write to production. Neither is a diagnostic or a private staging operation.
 
 The temporary staging and inspection choices have been removed. The one-time stage ended at #390. The module and asset check ended at #394. The later reads were #409 (unrecognized field), #411 (skipped) and #414 (two stable observations). Do not repeat a completed or skipped run. The last inspection reported `usage_model=standard`. It made no provider write. Per-Worker billing can differ from account defaults. Treat a change or an unreported model as a reason to stop.
 
