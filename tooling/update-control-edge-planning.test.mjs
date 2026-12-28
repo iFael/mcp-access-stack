@@ -1,5 +1,6 @@
 import "./testing/edge-plan-worker-reservation.mjs";
 import "./testing/edge-plan-off-assets.test.mjs";
+import "./testing/edge-plan-publication-guard.test.mjs";
 import {test} from "node:test";
 import {mkdtempSync,mkdirSync,readFileSync,rmSync} from "node:fs";
 import {join,posix} from "node:path";

@@ -99,6 +99,11 @@ jobs:
   deploy:
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.ref_protected == true && github.run_attempt == '1' &&
+      github.repository == 'iFael/mcp-access-stack' && github.repository_id == '1379020190' &&
+      github.repository_owner_id == '185357494' && github.actor_id == '185357494' &&
+      github.actor == 'iFael' && github.triggering_actor == 'iFael' &&
+      github.workflow_sha == github.sha &&
       inputs.operation == 'deploy' && inputs.expected_main_sha == github.sha
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -118,10 +123,57 @@ jobs:
           node-version: 26
           cache: npm
           cache-dependency-path: package-lock.json
+      - &check-main
+        name: Recheck the owner, workflow and current protected main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node --input-type=commonjs - <<'NODE'
+          const { readFileSync } = require("node:fs");
+          const env = process.env;
+          const repo = "iFael/mcp-access-stack";
+          const path = ".github/workflows/update-control-deploy.yml";
+          const required = {
+            GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REPOSITORY: repo, GITHUB_REPOSITORY_ID: "1379020190",
+            GITHUB_REPOSITORY_OWNER: "iFael", GITHUB_REPOSITORY_OWNER_ID: "185357494",
+            GITHUB_ACTOR: "iFael", GITHUB_ACTOR_ID: "185357494", GITHUB_TRIGGERING_ACTOR: "iFael",
+            GITHUB_REF: "refs/heads/main", GITHUB_REF_TYPE: "branch", GITHUB_REF_PROTECTED: "true",
+            GITHUB_WORKFLOW_REF: repo + "/" + path + "@refs/heads/main", GITHUB_RUN_ATTEMPT: "1",
+          };
+          const insist = ok => { if (!ok) throw Error("origin"); };
+          async function check() {
+            const sha = env.GITHUB_SHA;
+            const job = env.GITHUB_JOB;
+            insist(Object.entries(required).every(([name, value]) => env[name] === value)
+              && /^[0-9a-f]{40}$/u.test(sha) && sha !== "0".repeat(40) && env.GITHUB_WORKFLOW_SHA === sha
+              && ["deploy", "enroll-workflow-read"].includes(job) && env.GH_TOKEN);
+            const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
+            const operation = job === "deploy" ? "deploy" : "oracle-workflow-read-enrollment";
+            insist(event.inputs.expected_main_sha === sha && event.inputs.operation === operation
+              && event.repository.full_name === repo && event.repository.id === 1379020190
+              && [event.sender, event.repository.owner].every(u =>
+                u.type === "User" && u.login === "iFael" && u.id === 185357494)
+              && readFileSync(".git/HEAD", "utf8") === sha + "\n");
+            const url = "https://api.github.com/repos/" + repo + "/branches/main";
+            const response = await fetch(url, {
+              method: "GET", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(10000),
+              headers: { Accept: "application/vnd.github+json", Authorization: "Bearer " + env.GH_TOKEN },
+            });
+            insist(response.status === 200 && response.url === url && !response.redirected);
+            const branch = await response.json();
+            insist(branch.name === "main" && branch.protected === true && branch.commit.sha === sha);
+          }
+          process.exitCode = 1;
+          check().then(() => { process.exitCode = 0; },
+            () => console.error("Production source could not be verified."));
+          NODE
       - name: Install locked dependencies
         run: npm ci
       - name: Build Update Center CSS assets
         run: npm run build:ui --workspace @mcp-access-stack/update-control-worker
+      - *check-main
       - name: Validate all normal-deploy runtime settings without printing values
         shell: bash
         env:
@@ -137,6 +189,7 @@ jobs:
           UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN: ${{ secrets.UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN }}
           UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY: ${{ secrets.UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY }}
         run: node tooling/update-control-deploy-preflight.mjs
+      - *check-main
       - name: Install Oracle WSS channel secret through locked Wrangler stdin
         shell: bash
         env:
@@ -146,6 +199,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN" | npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler secret put UPDATE_CONTROL_ORACLE_CHANNEL_TOKEN --cwd ../.. --config services/update-control-worker/wrangler.jsonc
+      - *check-main
       - name: Install administrative HMAC key through locked Wrangler stdin
         shell: bash
         env:
@@ -155,6 +209,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$UPDATE_CONTROL_ADMIN_HMAC_KEY" | npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler secret put UPDATE_CONTROL_ADMIN_HMAC_KEY --cwd ../.. --config services/update-control-worker/wrangler.jsonc
+      - *check-main
       - name: Install TOTP encryption key through locked Wrangler stdin
         shell: bash
         env:
@@ -164,18 +219,29 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$UPDATE_CONTROL_TOTP_ENCRYPTION_KEY" | npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler secret put UPDATE_CONTROL_TOTP_ENCRYPTION_KEY --cwd ../.. --config services/update-control-worker/wrangler.jsonc
-      - name: Install the optional Oracle GitHub read credentials using locked Wrangler stdin
+      - *check-main
+      - name: Install optional source read provider credential through locked Wrangler stdin
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN: ${{ secrets.UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN" ]]; then exit 0; fi
+          printf '%s' "$UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN" | npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler secret put UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN --cwd ../.. --config services/update-control-worker/wrangler.jsonc
+      - *check-main
+      - name: Install optional source read HMAC key through locked Wrangler stdin
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY: ${{ secrets.UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY }}
         run: |
           set -euo pipefail
-          if [[ -z "$UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN" && -z "$UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY" ]]; then exit 0; fi
-          printf '%s' "$UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN" | npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler secret put UPDATE_CONTROL_ORACLE_SOURCE_PROVIDER_TOKEN --cwd ../.. --config services/update-control-worker/wrangler.jsonc
+          if [[ -z "$UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY" ]]; then exit 0; fi
           printf '%s' "$UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY" | npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler secret put UPDATE_CONTROL_ORACLE_SOURCE_HMAC_KEY --cwd ../.. --config services/update-control-worker/wrangler.jsonc
+      - *check-main
       - name: Deploy only Update Control
         shell: bash
         env:
@@ -190,6 +256,11 @@ jobs:
   enroll-workflow-read:
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.ref_protected == true && github.run_attempt == '1' &&
+      github.repository == 'iFael/mcp-access-stack' && github.repository_id == '1379020190' &&
+      github.repository_owner_id == '185357494' && github.actor_id == '185357494' &&
+      github.actor == 'iFael' && github.triggering_actor == 'iFael' &&
+      github.workflow_sha == github.sha &&
       inputs.operation == 'oracle-workflow-read-enrollment' && inputs.expected_main_sha == github.sha
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -209,6 +280,7 @@ jobs:
           node-version: 26
           cache: npm
           cache-dependency-path: package-lock.json
+      - *check-main
       - name: Verify the commit and independent enrollment credentials
         env:
           UPDATE_CONTROL_EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
@@ -227,14 +299,23 @@ jobs:
         run: node tooling/update-control-deploy-preflight.mjs --oracle-workflow-enrollment
       - name: Install locked dependencies
         run: npm ci
-      - name: Install only the workflow bridge credentials using locked Wrangler stdin
+      - *check-main
+      - name: Install workflow read provider credential through locked Wrangler stdin
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN: ${{ secrets.UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN }}
-          UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY: ${{ secrets.UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY }}
         run: |
           set -euo pipefail
           printf '%s' "$UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN" | npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler secret put UPDATE_CONTROL_ORACLE_WORKFLOW_PROVIDER_TOKEN --cwd ../.. --config services/update-control-worker/wrangler.jsonc
+      - *check-main
+      - name: Install workflow read HMAC key through locked Wrangler stdin
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.UPDATE_CONTROL_CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY: ${{ secrets.UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY }}
+        run: |
+          set -euo pipefail
           printf '%s' "$UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY" | npm exec --offline --workspace @mcp-access-stack/update-control-worker -- wrangler secret put UPDATE_CONTROL_ORACLE_WORKFLOW_HMAC_KEY --cwd ../.. --config services/update-control-worker/wrangler.jsonc
