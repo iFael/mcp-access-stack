@@ -1,4 +1,6 @@
 """Install a reviewed writer-guard capsule without enrolling or starting it."""
+import ctypes
+import fcntl
 from hashlib import sha256
 import io
 import os
@@ -18,6 +20,10 @@ READERS = ("mcp-v3-oracle-read-api.service", "mcp-v3-update-control-oracle-chann
 UNITS = ("mcp-v3-vm1-writer-guardian.service",
          "mcp-v3-vm1-writer-gate-api.service", "mcp-v3-vm1-writer-gate-channel.service")
 MAX_BYTES = 1024 * 1024
+BASELINE_CAPSULE = "a816af542bd4eb455502d46430092467bc33c28cf0a264b8628c15c675d3a484"
+CURRENT = "guardian.pyz"
+PREVIOUS = "guardian.previous.pyz"
+RECOVERY = Path("/etc/mcp-access-stack/update-control/writer-recovery.json")
 
 
 def require(ok):
@@ -89,8 +95,12 @@ def _write(folder, name, data, mode):
             and info.st_nlink == 1 and not os.listxattr(path, follow_symlinks=False) and path.read_bytes() == data)
 
 
-def install(files):
+def _original_host():
     require(os.getresuid() == os.getresgid() == (0, 0, 0) and socket.gethostname() == "mcp-access-stack")
+
+
+def install(files):
+    _original_host()
     protected_directory(PROGRAM.parent)
     protected_directory(SYSTEM)
     require(not os.path.lexists(PROGRAM)
@@ -122,21 +132,119 @@ def install(files):
     require(readers() == baseline)
 
 
+def _read_installed(path, mode):
+    def signature(info):
+        return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == mode and info.st_uid == info.st_gid == 0
+            and info.st_nlink == 1 and 0 < info.st_size <= MAX_BYTES
+            and not os.listxattr(path, follow_symlinks=False))
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        before = signature(info)
+        require(signature(os.fstat(source.fileno())) == before)
+        raw = source.read(MAX_BYTES + 1)
+        require(len(raw) == info.st_size
+                and signature(os.fstat(source.fileno())) == signature(path.lstat()) == before)
+    return raw
+
+
+def _no_recovery_record():
+    try:
+        RECOVERY.lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError("recovery record exists")
+
+
+def _inactive_units(files):
+    protected_directory(SYSTEM)
+    protected_directory(RECOVERY.parent)
+    _no_recovery_record()
+    enabled = subprocess.run(("/usr/bin/systemctl", "is-enabled", "--", *UNITS),
+                             cwd="/", env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, capture_output=True, timeout=6)
+    require(enabled.returncode == 0 and not enabled.stderr and enabled.stdout.splitlines() == [b"static"] * len(UNITS))
+    for name in UNITS:
+        require(_read_installed(SYSTEM / name, 0o644) == files[name])
+        status = subprocess.run(("/usr/bin/systemctl", "show", "--no-pager", "--all",
+                                 "--property=ActiveState,Job,DropInPaths,FragmentPath,LoadState", "--", name),
+                                cwd="/", env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, capture_output=True, timeout=6)
+        fields = [b"ActiveState=inactive", b"DropInPaths=", b"Job=", b"LoadState=loaded",
+                  b"FragmentPath=" + os.fsencode(SYSTEM / name)]
+        require(status.returncode == 0 and not status.stderr
+                and sorted(status.stdout.splitlines()) == sorted(fields))
+    _no_recovery_record()
+
+
+def _exchange(directory):
+    # Both names already refer to complete, individually synced files. No
+    # instant exposes an absent active capsule or discards the predecessor.
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    require(rename(directory, os.fsencode(CURRENT), directory, os.fsencode(PREVIOUS), 2) == 0)
+    os.fsync(directory)
+
+
+def _change_inactive(files, *, restore):
+    _original_host()
+    protected_directory(PROGRAM)
+    directory = os.open(PROGRAM, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(set(os.listdir(directory)) == ({CURRENT, PREVIOUS} if restore else {CURRENT}))
+        original = _read_installed(PROGRAM / (PREVIOUS if restore else CURRENT), 0o444)
+        require(sha256(original).hexdigest() == BASELINE_CAPSULE)
+        candidate = files[CURRENT]
+        with zipfile.ZipFile(io.BytesIO(original)) as a, zipfile.ZipFile(io.BytesIO(candidate)) as b:
+            require("vm1_writer_terminal.py" in b.namelist() and a.read("__main__.py") == b.read("__main__.py"))
+        baseline = readers()
+        _inactive_units(files)
+        before, staged = (candidate, original) if restore else (original, candidate)
+        if not restore:
+            _write(PROGRAM, PREVIOUS, staged, 0o444)
+        require(readers() == baseline and _read_installed(PROGRAM / CURRENT, 0o444) == before
+                and _read_installed(PROGRAM / PREVIOUS, 0o444) == staged)
+        _inactive_units(files)
+        _exchange(directory)
+        require(_read_installed(PROGRAM / CURRENT, 0o444) == staged
+                and _read_installed(PROGRAM / PREVIOUS, 0o444) == before and readers() == baseline)
+        _inactive_units(files)
+    finally:
+        os.close(directory)
+
+
+def upgrade_inactive(files):
+    _change_inactive(files, restore=False)
+
+
+def restore_inactive(files):
+    _change_inactive(files, restore=True)
+
+
 def main(argv):
     try:
-        if len(argv) != 3:
+        operations = {"--upgrade-inactive": (upgrade_inactive, "VM1_GUARDIAN_UPGRADED_INACTIVE"),
+                      "--restore-inactive": (restore_inactive, "VM1_GUARDIAN_RESTORED_INACTIVE")}
+        if len(argv) == 3:
+            change, result = install, "VM1_GUARDIAN_INSTALLED_INACTIVE"
+        elif len(argv) == 4 and argv[3] in operations:
+            change, result = operations[argv[3]]
+        else:
             return 64
-        filename, reviewed, source = argv
+        filename, reviewed, source = argv[:3]
         fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as archive:
             info = os.fstat(archive.fileno())
             require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_BYTES)
             files = payload(archive.read(MAX_BYTES + 1), reviewed, source)
-        install(files)
+        change(files)
     except Exception:
         print("VM1_GUARDIAN_INSTALL_BLOCKED_OR_PARTIAL", file=sys.stderr)
         return 47
-    print("VM1_GUARDIAN_INSTALLED_INACTIVE")
+    print(result)
     return 0
 
 

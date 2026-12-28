@@ -1429,6 +1429,29 @@ before any activation or reader admission. A recovery record, dependency
 link or start command changes production behavior and needs a separately
 reviewed operation.
 
+#### Upgrade the already installed, inactive capsule
+
+For the pinned initial capsule, the installer accepts the same three
+verified archive arguments followed by `--upgrade-inactive`. Use only
+an independently approved archive containing the SSH terminal adapter.
+The recovery entry and the three installed units must match the candidate.
+The installer checks the original readers, the static inactive guardian
+units, the absence of a recovery record and the exact original capsule.
+
+The installer syncs the complete candidate beside the original and
+atomically exchanges the two names. The installed path remains
+`guardian.pyz`. The original inode remains at `guardian.previous.pyz`.
+No unit starts, stops or reloads. An existing second file blocks another
+attempt. After an interruption inspect the hashes at both names before
+deciding what happened. Preserve both files for reconciliation.
+
+If an administrator approves restoration while the original readers and
+the guardian are still in the same inactive layout, pass the same reviewed
+candidate archive with `--restore-inactive`. The exact candidate must
+occupy the installed name and the pinned predecessor must occupy the
+second name. The atomic exchange restores the original inode and retains
+the candidate as evidence. A second restore is rejected.
+
 ### Independent terminal confirmation for a live writer phase
 
 In the isolated host rehearsal, the independent root process opens
