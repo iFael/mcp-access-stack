@@ -16,7 +16,7 @@ from sealed_pid1 import UNIT, fixed_systemctl
 from sealed_slot import fingerprint, identity
 from vm1_authority import Authority, protected_bytes, protected_directory, require
 from vm1_coordinator import prepare, reconcile
-from vm1_exclusion import no_worker_decision
+from vm1_exclusion import RetainedMaintenance, no_worker_decision
 from vm1_package import STATIC_PINS, owned_directory, plain_access
 from vm1_process import observe as observe_processes, traversable
 from vm1_provision import NODE, NODE_PIN, POLICY, SCRIPTS, enrolled_group, pinned
@@ -49,10 +49,12 @@ class LinuxHost:
             **{DIRECTORY / key: STATIC_PINS[key] for key in (API, CHANNEL, UNIT)},
             **{WORKER / key: STATIC_PINS[key] for key in SCRIPTS}}
 
-    def __init__(self, authority: Authority, endpoint: PrivateEndpoint, roles, stage_hash, observer: Observer):
+    def __init__(self, authority: Authority, endpoint: PrivateEndpoint, roles, stage_hash, observer: Observer, *,
+                 maintenance=None):
         require(matches(DIGEST, stage_hash))
         self.state = self.outer / "sealed"
         self.lock_root = self.outer
+        self.maintenance = maintenance
         self.authority, self.endpoint = authority, endpoint
         self.roles, self.stage_hash, self.observer = deepcopy(roles), stage_hash, observer
         self._baseline = self._bound = self._units = None
@@ -66,7 +68,8 @@ class LinuxHost:
                 and socket.gethostname() == "mcp-access-stack"
                 and type(self.authority) is Authority and self.authority.ledger == PRIVATE_LEDGER
                 and self.authority.read is protected_bytes and self.authority.clock is time.time_ns
-                and type(self.endpoint) is PrivateEndpoint)
+                and type(self.endpoint) is PrivateEndpoint and type(self.maintenance) is RetainedMaintenance)
+        self.maintenance.check(self.lock_root)
         for path in (self.outer, self.state, self.slot, self.runtime, self.artifacts, DIRECTORY,
                      WORKER, POLICY_ROOT, PRIVATE_LEDGER.parent.parent,
                      self.authority.decisions, self.authority.administration):
@@ -128,8 +131,8 @@ class LinuxHost:
                 operation, plan_hash, action = args
                 self._request = (action, operation, plan_hash)
             self._baseline = self._history()
-            # The coordinator acquires precisely lock_root/maintenance.lock.
-            # No private lock may substitute for the one the old service sees.
+            # The coordinator must use precisely the original lock. There
+            # is no per-phase reacquisition on a provisioned Linux parent.
             result = fn(self, *args)
             require(self._history() == self._baseline)
             return result

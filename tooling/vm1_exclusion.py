@@ -3,14 +3,17 @@
 Inspect metadata only. A point-in-time scan supplements the maintenance
 lease, writer policy and SQLite locking. It cannot prevent a future open.
 """
+from contextlib import contextmanager
 import errno
 import fcntl
+import io
 import os
 from pathlib import Path
 import select
 import stat
+import threading
 
-from maintenance_with_sealed_slot import API
+from maintenance_with_sealed_slot import API, DIGEST, STATE, maintenance_file, matches
 from sealed_pid1 import INVOCATION
 from sealed_slot import fingerprint
 from vm1_authority import protected_directory, require
@@ -90,6 +93,95 @@ def kernel_lock(path):
     require(locks == [["lock:", "1:", "FLOCK", "ADVISORY", "WRITE", str(os.getpid()), resource, "0", "EOF"]]
             and fingerprint(info) == fingerprint(os.fstat(fd)) == fingerprint(path.lstat()))
     return fd, fingerprint(info)
+
+
+class RetainedMaintenance:
+    """Keep the old writer out across distinct, independently approved actions.
+
+    This local lock is necessary, never evidence of the independent writer
+    policy. It cannot grant an action or survive a process exit.
+    """
+    def __init__(self, handle):
+        require(type(handle) is io.BufferedReader)
+        self._handle = handle
+        self._owner = os.getpid(), threading.current_thread()
+        self._stamp = kernel_lock(STATE / "maintenance.lock")
+        self._root = fingerprint(STATE.lstat())
+        self._pin = self._legacy = None
+        self._valid = True
+        self._busy = False
+
+    def check(self, root, *, pin=None):
+        try:
+            require(self._valid and root == STATE and self._owner == (os.getpid(), threading.current_thread()))
+            protected_directory(STATE)
+            require(fingerprint(STATE.lstat()) == self._root and self._handle.fileno() == self._stamp[0]
+                    and kernel_lock(STATE / "maintenance.lock") == self._stamp)
+            if pin is not None:
+                require(matches(DIGEST, pin) and self._pin in (None, pin))
+                self._pin = pin
+            require(self._valid)
+        except BaseException:
+            self._valid = False
+            raise
+
+    def check_legacy(self):
+        # A local proof about these two entry points cannot replace the
+        # administrator's live policy against independent writers.
+        self.check(STATE)
+        try:
+            from vm1_legacy_guard import suspended
+            current = suspended()
+            require(current is not None and self._legacy in (None, current))
+            self._legacy = current
+            self.check(STATE)
+        except BaseException:
+            self._valid = False
+            raise
+
+    @contextmanager
+    def borrow(self, root):
+        self.check(root)
+        if self._busy:
+            self._valid = False
+            raise ValueError("maintenance already in use")
+        self._busy = True
+        try:
+            yield self._handle
+        finally:
+            self._busy = False
+            self.check(root)
+
+
+@contextmanager
+def _retain(handle):
+    lease = RetainedMaintenance(handle)
+    try:
+        lease.check(STATE)
+        yield lease
+        lease.check(STATE)
+    finally:
+        lease._valid = False
+
+
+@contextmanager
+def guarded_maintenance(handle):
+    """Same-process handoff after the administrator seals the already locked inode."""
+    with _retain(handle) as lease:
+        lease.check_legacy()
+        yield lease
+        lease.check_legacy()
+
+
+@contextmanager
+def retain_maintenance():
+    """Unsealed rehearsal only. A live control check will refuse this file."""
+    protected_directory(STATE)
+    with maintenance_file(STATE, existing=True) as handle:
+        if handle is None:
+            raise BlockingIOError("maintenance busy")
+        with _retain(handle) as lease:
+            yield lease
 
 
 def numbers(folder):

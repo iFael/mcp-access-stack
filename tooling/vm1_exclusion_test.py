@@ -18,6 +18,113 @@ import vm1_ledger as ledger
 from vm1_fixture import ledger as database
 
 
+class RetainedLockTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.lock = self.root / "maintenance.lock"
+        self.lock.touch(mode=0o600)
+        self.enterContext(patch.object(exclusion, "STATE", self.root))
+        self.enterContext(patch.object(exclusion, "protected_directory"))
+        self.enterContext(patch.object(exclusion, "verify_proc"))
+
+    def test_only_an_existing_private_single_link_lock_is_eligible(self):
+        self.lock.unlink()
+        with self.assertRaises(FileNotFoundError), exclusion.retain_maintenance():
+            self.fail()
+        self.assertFalse(self.lock.exists())
+        self.lock.touch(mode=0o644)
+        self.lock.chmod(0o644)
+        with self.assertRaises(ValueError), exclusion.retain_maintenance():
+            self.fail()
+        self.lock.chmod(0o600)
+        (self.root / "other").hardlink_to(self.lock)
+        with self.assertRaises(ValueError), exclusion.retain_maintenance():
+            self.fail()
+
+    def test_guarded_handoff_keeps_the_admin_handle_and_checks_both_boundaries(self):
+        with exclusion.maintenance_file(self.root, existing=True) as handle:
+            start = exclusion.kernel_lock(self.lock)
+            with patch("vm1_legacy_guard.suspended", return_value=("original",)) as observe:
+                with exclusion.guarded_maintenance(handle) as lease:
+                    observe.assert_called_once_with()
+                    with lease.borrow(self.root) as borrowed:
+                        self.assertIs(borrowed, handle)
+                self.assertEqual(observe.call_count, 2)
+            self.assertEqual(exclusion.kernel_lock(self.lock), start)
+            with self.assertRaises(ValueError):
+                lease.check(self.root)
+            with self.assertRaises(ValueError), exclusion.guarded_maintenance(handle.fileno()):
+                self.fail()
+            with patch("vm1_legacy_guard.suspended", side_effect=ValueError):
+                with self.assertRaises(ValueError), exclusion.guarded_maintenance(handle):
+                    self.fail()
+
+    def test_busy_refuses_without_invalidating_the_original_holder(self):
+        with exclusion.retain_maintenance() as lease:
+            with self.assertRaises(BlockingIOError), exclusion.retain_maintenance():
+                self.fail()
+            lease.check(self.root)
+
+    @contextmanager
+    def invalidation(self):
+        with self.assertRaises(ValueError), exclusion.retain_maintenance() as lease:
+            yield lease
+            with self.assertRaises(ValueError):
+                lease.check(self.root)
+            # Even a swallowed failure invalidates the outer context.
+
+    def test_new_action_cannot_substitute_another_operation_or_writer_lease(self):
+        with self.invalidation() as lease:
+            lease.check(self.root, pin="a"*64)
+            lease.check(self.root, pin="a"*64)
+            with self.assertRaises(ValueError):
+                lease.check(self.root, pin="b"*64)
+
+    def test_changes_or_ambiguous_legacy_observations_invalidate_all_actions(self):
+        for change in (("replacement",), OSError(), None):
+            with self.subTest(change=change), self.invalidation() as lease:
+                with patch("vm1_legacy_guard.suspended", side_effect=[("original",), ("original",), change]):
+                    lease.check_legacy()
+                    lease.check_legacy()
+                    with self.assertRaises((ValueError, OSError)):
+                        lease.check_legacy()
+
+    def test_no_nested_borrow_or_alias(self):
+        with self.invalidation() as lease:
+            with self.assertRaises(ValueError), lease.borrow(self.root):
+                with self.assertRaises(ValueError), lease.borrow(self.root):
+                    self.fail()
+        with self.invalidation() as lease:
+            with self.assertRaises(ValueError), lease.borrow(self.root.parent):
+                self.fail()
+
+    def test_descriptor_duplication_poisons_the_window(self):
+        with self.invalidation() as lease:
+            with os.fdopen(os.dup(exclusion.kernel_lock(self.lock)[0]), "rb"):
+                with self.assertRaises(ValueError):
+                    lease.check(self.root)
+
+    def test_not_transferable_to_another_thread(self):
+        result = []
+        def borrow():
+            try:
+                with lease.borrow(self.root):
+                    result.append("used")
+            except ValueError:
+                result.append("rejected")
+        with self.invalidation() as lease:
+            worker = threading.Thread(target=borrow)
+            worker.start()
+            worker.join(5)
+            self.assertEqual(result, ["rejected"])
+
+    def test_swap_during_borrow_invalidates_the_window(self):
+        with self.invalidation() as lease:
+            with self.assertRaises(ValueError), lease.borrow(self.root):
+                self.lock.rename(self.root / "old")
+                self.lock.touch(mode=0o600)
+
+
 class ExclusionTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

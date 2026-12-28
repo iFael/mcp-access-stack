@@ -382,16 +382,38 @@ def open_lock(state, existing):
 
 
 @contextmanager
-def pointer_maintenance_lock(state, *, existing=False):
+def maintenance_file(state, *, existing, retained=None):
+    if retained is not None:
+        # Only the independent supervisor carries this in-process capability.
+        # Never retry flock on a borrowed descriptor, even non-blocking.
+        from vm1_exclusion import RetainedMaintenance
+        if type(retained) is not RetainedMaintenance or existing is not True:
+            raise ValueError("unsafe maintenance lease")
+        with retained.borrow(state) as handle:
+            yield handle
+        return
+
     with open_lock(state, existing) as lock_file:
         info = os.fstat(lock_file.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
                 or stat.S_IMODE(info.st_mode) != 0o600):
             raise ValueError("unsafe runtime lock")
-        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+            return
         if not os.path.samestat(info, (state / "maintenance.lock").lstat()):
             raise ValueError("maintenance lock changed")
-        yield info
+        yield lock_file
+
+
+@contextmanager
+def pointer_maintenance_lock(state, *, existing=False, retained=None):
+    with maintenance_file(state, existing=existing, retained=retained) as lock_file:
+        if lock_file is None:
+            raise BlockingIOError("maintenance busy")
+        yield os.fstat(lock_file.fileno())
 
 
 class PointerIntentJournal:
@@ -429,20 +451,13 @@ class PausePreconditionChanged(ValueError):
     """No service mutation was dispatched."""
 
 
-def run_maintenance(plan, plan_digest, state, runtime, authorized, *, lock_root=None):
+def run_maintenance(plan, plan_digest, state, runtime, authorized, *, lock_root=None, retained=None):
     receipt_path = state / (plan["operationId"] + ".json")
     lock_root = state if lock_root is None else lock_root
-    with open_lock(lock_root, existing=lock_root != state) as lock_file:
-        info = os.fstat(lock_file.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
-                or stat.S_IMODE(info.st_mode) != 0o600):
-            raise ValueError("unsafe runtime lock")
-        try:
-            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with maintenance_file(lock_root, existing=lock_root != state, retained=retained) as lock_file:
+        if lock_file is None:
             return {"status": "busy"}
-        if not os.path.samestat(info, (lock_root / "maintenance.lock").lstat()):
-            raise ValueError("maintenance lock changed")
+        info = os.fstat(lock_file.fileno())
         state_record = {**plan, "planSha256": plan_digest}
         if receipt_path.exists() or receipt_path.is_symlink():
             if receipt_path.is_symlink():
@@ -478,6 +493,8 @@ def run_maintenance(plan, plan_digest, state, runtime, authorized, *, lock_root=
         def same_maintenance_lease(intent):
             if intent != expected or lock_file.closed:
                 return False
+            if retained is not None:
+                retained.check(lock_root)
             current = os.fstat(lock_file.fileno())
             named = (lock_root / "maintenance.lock").lstat()
             return ((current.st_dev, current.st_ino) == lock_identity == (named.st_dev, named.st_ino)
@@ -708,7 +725,7 @@ def run_with_coordinator(plan, digest, state, coordinator, authorized):
     if not runtime.is_bound:
         return {"status": "blocked"}
     return run_maintenance(plan, digest, state, runtime, authorized,
-                           lock_root=coordinator.host.lock_root)
+                           lock_root=coordinator.host.lock_root, retained=coordinator.host.maintenance)
 
 
 def maintenance_details(plan, digest, phase=None):

@@ -318,7 +318,7 @@ def handover(host, operation, plan_hash, action):
         require(matches(UUID, operation) and matches(DIGEST, plan_hash)
                 and action in ("activate", "revert", "observe"))
         boundary(host)
-        with pointer_maintenance_lock(host.lock_root, existing=True) as lock:
+        with pointer_maintenance_lock(host.lock_root, existing=True, retained=host.maintenance) as lock:
             path = host.state / (operation + ".json")
             record = read_pointer_record(path)
             validate_checkpoint(record)
@@ -347,6 +347,8 @@ def handover(host, operation, plan_hash, action):
             active = True
 
             def lease(scope):
+                if host.maintenance is not None:
+                    host.maintenance.check(host.lock_root)
                 return (active and scope == c.intent and
                         fingerprint((host.lock_root / "maintenance.lock").lstat()) == fingerprint(lock))
 

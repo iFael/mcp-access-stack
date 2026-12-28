@@ -17,7 +17,7 @@ from vm1_provision import PAYLOAD, UNIT
 SHARED = ("vm1_package", "vm1_authority", "maintenance_with_sealed_slot", "sealed_pid1", "sealed_slot")
 SUPERVISOR = (*SHARED, "vm1_parent", "vm1_membership", "vm1_provision", "vm1_stage",
               "vm1_supervisor", "vm1_host", "vm1_coordinator", "vm1_coordinator_admission",
-              "vm1_exclusion", "vm1_handover", "vm1_ledger", "vm1_process", "vm1_readback",
+              "vm1_exclusion", "vm1_legacy_guard", "vm1_handover", "vm1_ledger", "vm1_process", "vm1_readback",
               "vm1_reader_probe", "vm1_reader_units", "sealed_admin_journal", "sealed_admin_observer",
               "sealed_admin_policy", "sealed_admin_transport")
 LAYOUT = (*SHARED, "vm1_provision", "vm1_exclusion", "vm1_layout")
