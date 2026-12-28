@@ -43,6 +43,13 @@ The simulated executor supplies complete alias lists for each upload, a provider
 
 Verify the immediate successor, exact code, all settings and the unchanged deployment. A returned success must have an empty error list and identify the observed version. Reconcile ambiguous results under the original operation. Never retry a write, promote, delete or call a preview as recovery. A staged version becomes the latest upload. Keep the original active UUID for a separately authorized rollback. A code rollback does not undo data changes.
 
+The OFF comparison closes its callback when the enclosing operation ends,
+including on failure. A second invocation also invalidates any pending
+comparison, even if the executor catches the error. A late callback cannot start a read, submit the
+reviewed body or accept a receipt after that point. A request already
+submitted can still take effect. Only independent enforcement at the
+provider can fence a stale publisher while a request is in flight.
+
 ### Offline comparison of inherited settings
 
 `assessInheritedTrial` compares a simulated observation before a code-only
@@ -76,7 +83,9 @@ Both preview settings must be disabled. Check for conflicting URLs, domains,
 routes and alias metadata throughout the inventory. Cloudflare documents
 that disabling [Version URLs](https://developers.cloudflare.com/workers/versions-and-deployments/version-urls/)
 also disables access through aliases. This property does not enumerate
-aliases. A CSS response does not enumerate assets. The full provider
+aliases. A CSS response does not enumerate assets. The
+[local archive comparison](update-control-off-asset-comparison.md) can
+reconstruct the candidate's asset tree and upload map from reviewed bytes. The full provider
 manifest and alias inventory remain `unknown`, including on a consistent
 comparison. This evidence cannot replace either field in the generic
 publisher or a private module-and-assets reservation.
@@ -191,8 +200,16 @@ of a deployment serving the candidate with two later observations of a
 new deployment serving the original version. Each deployment must carry
 100% of traffic. The candidate remains the newest upload after the return.
 
-Both observations in each pair must match the expected module, routing,
-namespaces, CSS, bindings and deployment chain. Reject a new deployment ID
+Each of the four observations must include the serving version detail in
+`state.version` and the other upload's detail in `inactiveVersion`. Compare
+the rollback version while the candidate serves, then the latest candidate
+after traffic returns. The inventory row alone lacks the module, routing
+and binding descriptors. Match both details against the reviewed versions,
+including both inert labels and the environment mirror. Match the namespaces
+and deployment chain, and attribute the public CSS only to the serving
+version. Never request a preview for this comparison.
+
+Reject a new deployment ID
 that repeats a version, a decision, the fixed decision slot, the owner,
 a lease, an operation, a prior deployment or a journal identifier.
 
@@ -243,7 +260,7 @@ Compare the single active rollback UUID with latest. Read namespace metadata onl
 
 The expected outcome is a **hold** even if all local checks pass. The GET channel cannot prove authority for a new asset session, an exclusive external publisher window, or a durable pre-write receipt. Resolve the evidence gaps before considering any separate release operation. Retain the original run after failure or uncertainty.
 
-The OFF checks reject conflicts across the entire version list, including alias annotations, explicit alias lists and malformed metadata. Missing alias lists cannot establish complete coverage. Both planning and dispatch switches must be absent or explicitly off. Unsupported version fields produce fixed categories only. A recognized category still blocks qualification.
+The OFF checks retain the URL field from every page for comparison. A nonempty or malformed URL list on any upload blocks the check, even if that version has no alias. The checks also reject alias annotations, nonempty alias lists and malformed metadata. Missing alias lists cannot establish complete coverage. Both planning and dispatch switches must be absent or explicitly off. Unsupported version fields produce fixed categories only. A recognized category still blocks qualification.
 
 The private module-and-assets simulation may project exactly two retired authentication descriptors together. This exception is restricted to the dedicated account, Worker, deployment, full active and latest version UUID and audited candidate module hash. Each entry must contain only its expected name and secret type, with an identical environment mirror. The projection uses only the name, inheritance type and source UUID. The report includes only a count and a flag. Extra, missing, duplicate or malformed bindings and conflicting observations block the projection. The candidate build also rejects either literal retired name. That check supplements source review and cannot prove absence of dynamic lookups. The generic publisher and standalone projection still reject both bindings. No protected workflow has been renewed.
 

@@ -50,11 +50,31 @@ function fixture(build = local, accountId) {
       }
     },
   };
+  f.executor = executor;
   f.run = () => stageCodeOnly(a, build, executor);
   return f;
 }
 
 inheritanceTests(fixture);
+
+for (const overlap of ["serial", "concurrent"]) {
+  test("reject callback reuse even if the executor hides the second denial " + overlap, async () => {
+    const f = fixture();
+    const broken = {
+      async withExclusivePublisher(intent, use) {
+        return f.executor.withExclusivePublisher(intent, async window => {
+          const first = use(window);
+          if (overlap === "serial") await first;
+          await use(window).catch(() => {});
+          await first;
+        });
+      },
+    };
+    await assert.rejects(stageCodeOnly(f.a, local, broken),
+      overlap === "serial" ? /RECONCILE_ORIGINAL_NO_RETRY/ : /EXCLUSION_REQUIRED/);
+    assert.equal(f.calls.length, overlap === "serial" ? 1 : 0);
+  });
+}
 
 async function positive(build) {
   const f = fixture(build);
@@ -99,6 +119,64 @@ test("no flag, run ID, unguarded API or local queue can grant exclusivity", asyn
   }
   assert.equal(f.calls.length, 0);
 });
+
+// Deliberately detach the callback while the inner test publisher is still
+// usable. A local denial must end the callback even if the executor is broken.
+test("a detached callback with an immediately available snapshot cannot write", async () => {
+  const f = fixture();
+  let pending;
+  const broken = {
+    async withExclusivePublisher(intent, use) {
+      pending = f.executor.withExclusivePublisher(intent, use);
+    },
+  };
+  const operation = stageCodeOnly(f.a, local, broken);
+  await Promise.all([assert.rejects(operation, /EXCLUSION_REQUIRED/), assert.rejects(pending, /EXCLUSION_REQUIRED/)]);
+  assert.equal(f.calls.length, 0);
+});
+
+for (const stop of ["entry", "read", "patch", "readback"]) {
+  test("a closed publisher callback cannot resume at " + stop, async () => {
+    const f = fixture(), paused = Promise.withResolvers(), resume = Promise.withResolvers();
+    const calls = [];
+    let pending;
+    async function waitAt(phase) {
+      calls.push(phase);
+      if (phase === stop) {
+        paused.resolve();
+        await resume.promise;
+      }
+    }
+    const broken = {
+      async withExclusivePublisher(intent, use) {
+        pending = f.executor.withExclusivePublisher(intent, async window => {
+          await waitAt("entry");
+          await use({
+            async read() {
+              const result = await window.read();
+              await waitAt(f.calls.length ? "readback" : "read");
+              return result;
+            },
+            async patchOnce(request) {
+              const result = await window.patchOnce(request);
+              await waitAt("patch");
+              return result;
+            },
+          });
+        });
+        await paused.promise;
+        if (stop === "patch") throw Error("private");
+      },
+    };
+    const attempted = stop === "patch" || stop === "readback";
+    await assert.rejects(stageCodeOnly(f.a, local, broken),
+      attempted ? /RECONCILE_ORIGINAL_NO_RETRY/ : /EXCLUSION_REQUIRED/);
+    resume.resolve();
+    await assert.rejects(pending, /EXCLUSION_REQUIRED/);
+    assert.equal(f.calls.length, attempted ? 1 : 0);
+    assert.equal(calls.at(-1), stop);
+  });
+}
 
 test("another writer wins before the window or loses inside the window", async () => {
   const f = fixture();
@@ -719,6 +797,8 @@ for (const [name, mutate] of Object.entries({
   "duplicate": d => { d.result[1].id = d.result[0].id; },
   "alias": d => { d.result[1].annotations = { "workers/alias": "sensitive" }; },
   "alias array in history": d => { d.result[1].aliases = ["sensitive"]; },
+  "version URL in history": d => { d.result[1].urls = ["sensitive"]; },
+  "malformed URLs in history": d => { d.result[1].urls = null; },
   "unverifiable annotations": d => { d.result[1].annotations = null; },
 })) test("no PATCH for invalid version list with " + name, async () => {
   const f = inventoryFixture();
@@ -1041,6 +1121,7 @@ for (const [label, mutate, flag] of [
   ["migration", f => f.state.version.migrations = { new_tag: "sensitive" }, "migration"],
   ["alias", f => f.state.version.aliases = ["sensitive"], "aliasConflictFree"],
   ["alias in inventory", f => f.state.inventory.versions[0].aliases = ["sensitive"], "noAliasTags"],
+  ["URL in inventory", f => f.state.inventory.versions[0].urls = ["sensitive"], "noAliasTags"],
   ["dispatch enabled", f => f.state.version.bindings.push(descriptor("UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED", "1")), "descriptorPolicy"],
   ["unexpected asset setting", f => f.state.version.assets.config.sensitive = true, "routingShape"],
   ["unknown property", f => f.state.version.bindings[0].extra = "sensitive", "descriptorPolicy"],
@@ -1258,6 +1339,28 @@ test("the owner observes the standard model after seven failures and the reconci
   }
   assert.ok(f.calls.every(c => !/upload|\/objects|\/query|\/secrets|\/export/.test(c.path)));
   assert.doesNotMatch(JSON.stringify(f.records), /MCP_OWNER_TOKEN|REPROVISION_HMAC|Bearer |unknown-key/);
+});
+
+test("the second origin read withholds the retired pair on a URL on an older page", async () => {
+  const f = originFixture();
+  const rows = f.state.inventory.versions;
+  rows[0].number = f.state.version.number = 101;
+  for (let n = 100; n > 0; n--) rows.push({ id: uuid(n + 10), number: n });
+  let rounds = 0;
+  f.response = (doc, list, method, query) => {
+    if (!list) return;
+    const page = Number(query.get("page"));
+    if (page === 1) rounds++;
+    const result = rows.slice((page - 1) * 100, page * 100);
+    if (page === 2) result[0] = { ...result[0], aliases: [], urls: rounds === 1 ? [] : ["sensitive"] };
+    return Response.json({ ...doc, errors: null, result, result_info: {
+      count: result.length, total_count: rows.length, page, per_page: 100, total_pages: 2 } });
+  };
+  await assert.rejects(f.diagnose(), /QUALIFICATION_INCOMPLETE/);
+  assertPrivate(f);
+  assert.deepEqual(f.observations().map(o => [o.pages, o.flags.noAliasTags, o.stable, o.retiredPairProjected,
+    o.inheritanceCount]), [[2, true, true, true, 13], [2, false, false, false, null]]);
+  assert.equal(f.records.at(-1).status, "origin_hold");
 });
 
 for (const [label, change] of Object.entries({
