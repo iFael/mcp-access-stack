@@ -313,6 +313,21 @@ The temporary staging and inspection choices have been removed. The one-time sta
 
 A future inspection needs a new reviewed operation, fresh artifact, full protected main SHA, successful push CI and exact prior history, including skipped runs. Check the repository owner's identity, first attempt, deadline, active deployment and queues before reading. Reconcile the original run ID on uncertainty. A read cannot authorize publication or prove an exclusive publisher window, a durable pre-write reservation or access to create an asset session.
 
+### One-time return evidence
+
+The separate `update-control-rollback-evidence.yml` workflow can measure the
+pinned active version and its presence in the deployable list. Its first
+dispatch uses the owner's reviewed protected main commit, successful push CI
+and planning artifact. The first job step that reads GitHub sees no provider
+credential. It also pins the prior production workflow results and the
+already consumed read. The original workflow remains retired.
+
+The provider step uses the existing production credential for two GET
+requests. A failed observation reports only the stage and a fixed reason.
+Leave the run and its output intact and reconcile it by ID. A successful
+result applies to that observation window. It does not provide exclusivity,
+grant a reservation or change traffic.
+
 ### Offline module and asset checks
 
 Verify the reference bytes, complete single-file public tree, MIME type and Wrangler-compatible upload hash. Verify the artifact ID and archive digest independently. Keep provider credentials confined to the fixed provider origin. Use bounded, serial reads without redirects or retries. Stop on a rate signal. Never use a provider write to check permission.
