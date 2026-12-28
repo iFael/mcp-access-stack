@@ -5,17 +5,17 @@ import { assessInheritedReturn } from "./edge-plan-inherited-return.mjs";
 
 export function checkInheritedReturn(observation) {
   const { trial: { before }, after, observedAt } = observation;
-  function serving(version, inventory, recent, at) {
+  function serving(version, inactiveVersion, recent, at) {
     const { id } = version.version;
     const deployment = { id: randomUUID(), strategy: "percentage",
       versions: [{version_id: id, percentage: 100}] };
-    const state = { ...version, inventory, deployment,
+    const state = { ...version, inventory: after.inventory, deployment,
       asset: { ...version.asset, versionId: id } };
-    const read = { at, state, recent: [deployment, ...recent] };
+    const read = { at, state, inactiveVersion, recent: [deployment, ...recent] };
     return [structuredClone(read), structuredClone({ ...read, at: at + 1 })];
   }
-  const candidate = serving(after, after.inventory, [before.deployment], observedAt + 1);
-  const origin = serving(before, after.inventory, candidate[0].recent, observedAt + 3);
+  const candidate = serving(after, before.version, [before.deployment], observedAt + 1);
+  const origin = serving(before, after.version, candidate[0].recent, observedAt + 3);
   const transcript = { observation, candidate, origin, reviewedAt: observedAt + 4 };
   const replaceReturnId = (t, id) => {
     for (const { state, recent } of t.origin) state.deployment.id = recent[0].id = id;
@@ -69,6 +69,11 @@ export function checkInheritedReturn(observation) {
       }
     },
     "other writer between deployments": t => t.origin.forEach(p => p.recent[1].id = randomUUID()),
+    "old comparison without inactive details": t => {
+      for (const sample of [...t.candidate, ...t.origin]) delete sample.inactiveVersion;
+    },
+    "both reads lose the rollback module": t => t.candidate.forEach(p => p.inactiveVersion.modules = []),
+    "both reads expose latest after return": t => t.origin.forEach(p => p.inactiveVersion.urls = ["private"]),
     "substituted owner": t => t.observation.trial.decision.ownerId = randomUUID(),
     "different deployment": t => t.candidate[1].state.deployment.id = randomUUID(),
     "old inventory without new version": t => t.origin.forEach(p => p.state.inventory = before.inventory),
@@ -85,6 +90,17 @@ export function checkInheritedReturn(observation) {
     "split traffic": p => p.state.deployment.versions[0].percentage = 99,
     "wrong version": p => p.state.deployment.versions[0].version_id = randomUUID(),
     "other module": p => p.state.version.modules[0].sha256 = "0".repeat(64),
+    "no inactive detail": p => { delete p.inactiveVersion; },
+    "active detail twice": p => p.inactiveVersion = p.state.version,
+    "inactive inventory row only": p => p.inactiveVersion = p.state.inventory.versions.find(v =>
+      v.id === p.inactiveVersion.id),
+    "different inactive module": p => p.inactiveVersion.modules[0].sha256 = p.state.version.modules[0].sha256,
+    "different inactive namespace": p => p.inactiveVersion.bindings.find(b => b.namespace_id).namespace_id = "a".repeat(32),
+    "inactive alias": p => p.inactiveVersion.annotations["workers/alias"] = "private",
+    "inactive routing drift": p => p.inactiveVersion.assets.config.run_worker_first = true,
+    "inactive secret value": p => p.inactiveVersion.bindings.at(-3).text = "private",
+    "inactive orphaned label": p => p.inactiveVersion.bindings.splice(-4, 1),
+    "inactive mirror drift": p => { delete p.inactiveVersion.env[p.inactiveVersion.bindings.at(-3).name]; },
     "extra upload": p => p.state.inventory.versions.unshift({id: randomUUID(),number:100}),
     "other worker": p => p.state.worker.id = "0".repeat(32),
     "other account": p => p.state.accountId = "1".repeat(32),

@@ -22,8 +22,10 @@ function inspect(data) {
   const chain = [before.deployment];
 
   // These are ordered, normalized comparison inputs, not raw account responses.
-  // Restoring traffic does not remove the candidate from the version list.
-  function readPair(pair, snapshot) {
+  // The version list identifies both uploads, but carries no module or binding
+  // detail. Require a separate detail for the version without traffic at each
+  // read. Only the serving version can supply the public CSS observation.
+  function readPair(pair, snapshot, inactiveVersion) {
     check(Array.isArray(pair) && pair.length === 2);
     const id = pair[0].state.deployment.id;
     check(typeof id === "string" && uuid.test(id) && id !== "00000000-0000-0000-0000-000000000000" && !used.has(id));
@@ -35,12 +37,12 @@ function inspect(data) {
     for (const sample of pair) {
       const { at } = sample;
       check(Number.isSafeInteger(at) && at > latest && at <= reviewedAt && new Date(at).getTime() === at);
-      check(equal(sample, { at, state, recent: chain }));
+      check(equal(sample, { at, state, inactiveVersion, recent: chain }));
       latest = at;
     }
   }
-  readPair(candidate, after);
-  readPair(origin, before);
+  readPair(candidate, after, before.version);
+  readPair(origin, before, after.version);
 }
 
 export function assessInheritedReturn(data) {

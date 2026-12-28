@@ -64,7 +64,8 @@ function descriptors(bindings) {
 function noAliasConflict(row) {
   return record(row) && (row.annotations === undefined ||
     (record(row.annotations) && !Object.hasOwn(row.annotations, "workers/alias")))
-    && (row.aliases === undefined || empty(row.aliases));
+    && (row.aliases === undefined || empty(row.aliases))
+    && (row.urls === undefined || empty(row.urls));
 }
 
 function noMigrations(version) {
@@ -149,6 +150,7 @@ function inspect(intent, state, previous) {
 export async function stageCodeOnly(approved, build, executor) {
   let attempted = false;
   let entered = false;
+  let closed = false;
   let receipt;
   try {
     const intent = Object.freeze(structuredClone(approved));
@@ -157,10 +159,17 @@ export async function stageCodeOnly(approved, build, executor) {
     request.path += "?deploy=false";
     check(typeof executor?.withExclusivePublisher === "function", "EXCLUSION_REQUIRED");
     await executor.withExclusivePublisher(intent, async window => {
-      check(!entered && typeof window?.read === "function" && typeof window.patchOnce === "function",
-        "EXCLUSION_REQUIRED");
+      // A second invocation invalidates even a pending first call. The
+      // enclosing executor can catch the rejection, but cannot restore it.
+      if (entered) closed = true;
       entered = true;
-      const before = inspectStage(intent, structuredClone(await window.read()), null);
+      check(!closed && typeof window?.read === "function" && typeof window.patchOnce === "function",
+        "EXCLUSION_REQUIRED");
+      // Finish each snapshot before rechecking the enclosing operation. Even
+      // an immediately resolved read can race an executor that returns early.
+      const read = async previous => inspectStage(intent, structuredClone(await window.read()), previous);
+      const before = await read(null);
+      check(!closed, "EXCLUSION_REQUIRED");
       let reply;
       attempted = true;
       try {
@@ -169,7 +178,9 @@ export async function stageCodeOnly(approved, build, executor) {
         // Never attempt a second write. A lost reply can be reconciled only
         // within the same exclusive window and with exact immutable evidence.
       }
-      const after = inspectStage(intent, await window.read(), before);
+      check(!closed, "EXCLUSION_REQUIRED");
+      const after = await read(before);
+      check(!closed, "EXCLUSION_REQUIRED");
       check(reply === undefined || (acceptedResponse(reply, false) && reply.result?.id === after.id), "REPLY");
       receipt = {
         status: "staged_no_traffic", operationId: intent.operationId, sha: intent.sha,
@@ -178,13 +189,17 @@ export async function stageCodeOnly(approved, build, executor) {
         reconciled: reply === undefined,
       };
     });
-    check(receipt, "EXCLUSION_REQUIRED");
+    check(!closed && receipt, "EXCLUSION_REQUIRED");
     return receipt;
   } catch (error) {
     // No raw provider response, thrown text, credential or descriptor is printable.
     if (attempted) throw new Denial("UC_CANDIDATE_RECONCILE_ORIGINAL_NO_RETRY");
     if (error instanceof Denial && /^UC_CANDIDATE_[A-Z_]+$/.test(error.message)) throw error;
     throw new Denial("UC_CANDIDATE_UNVERIFIED");
+  } finally {
+    // Revoke a detached callback even on failure. This local lifetime check
+    // cannot cancel a submitted write or replace the executor's atomic fence.
+    closed = true;
   }
 }
 
@@ -466,7 +481,10 @@ async function allVersions(cf, path) {
     check(Array.isArray(result) && result.length && info?.page === page && info.count === result.length
       && Number.isSafeInteger(total) && total > 0 && total === info.total_count
       && versions.length + result.length <= total, "INCOMPLETE_INVENTORY");
-    versions.push(...result.map(({ id, number, annotations, aliases }) => ({ id, number, annotations, aliases })));
+    // Keep explicit URLs on every page for the conflict and drift checks.
+    // Only the selected version has a separate detail read.
+    versions.push(...result.map(({ id, number, annotations, aliases, urls }) =>
+      ({ id, number, annotations, aliases, urls })));
     if (versions.length === total) return { total, versions };
   }
   throw new Denial("UC_CANDIDATE_INCOMPLETE_INVENTORY");
@@ -774,8 +792,7 @@ function legacySettings(v, namespaces) {
 function inspectStage(intent, state, previous) {
   const observed = inspect(intent, state, previous);
   const { version, inventory, namespaces } = state;
-  check(empty(version.aliases) && inventory.versions.every(row => empty(row.aliases) &&
-    (row.urls === undefined || empty(row.urls))), "ALIAS_COVERAGE");
+  check(empty(version.aliases) && inventory.versions.every(row => empty(row.aliases)), "ALIAS_COVERAGE");
   check(Object.keys(version.modules[0]).every(k => ["name", "content_type", "content_base64"].includes(k)),
     "MODULE_LAYOUT");
   const settings = legacySettings(version, namespaces);
@@ -905,7 +922,7 @@ function inheritedSnapshot(state, build, previous) {
     && rows.every(row => matches(row.id, UUID) && row.id !== "00000000-0000-0000-0000-000000000000"
       && row.id !== deploymentId && Number.isSafeInteger(row.number) && row.number > 0
       && Object.keys(row).every(k => ["id", "number", "annotations", "urls", "aliases"].includes(k))
-      && noAliasConflict(row) && (row.urls === undefined || empty(row.urls)))
+      && noAliasConflict(row))
     && new Set(rows.map(r => r.id)).size === rows.length
     && new Set(rows.map(r => r.number)).size === rows.length, "TRIAL_INVENTORY");
   const sorted = [...rows].sort((a, b) => b.number - a.number);
