@@ -256,40 +256,18 @@ a shared group directory or a copy of a decision does not establish these
 properties. Keep the production configuration private. The rehearsal
 neither enables inherited settings nor authorizes a provider write.
 
-### Single rollback eligibility check
+### Rollback eligibility
 
-The [read-only workflow](../.github/workflows/update-control-rollback-read.yml)
-is separate from deployment and enrollment. Only the owner can start its
-first run, on the reviewed protected main commit, after the push CI and
-planning build have passed on their first attempts. Verify the single
-parent, all prior dispatches, the planning artifact ID and its GitHub ZIP
-digest independently before starting. Check that the shared production
-group has no running or pending jobs, including PR validation. A new
-pending job can displace an earlier pending job in the same group.
+The one-time GitHub check is retired. Its provider response was
+inconclusive. It established neither the active traffic split nor
+deployability of the previous version. Preserve the original run.
+Do not rerun it, restore its workflow or use a deployment as a probe.
 
-Use the five public fields
-`main-sha.ci-run-id.planning-run-id.artifact-id.archive-sha256` as one
-line. The workflow checks GitHub metadata and the archive digest from
-the independent review. It never executes or extracts the archive.
-GitHub may record Environment use in its deployment history. A skipped,
-interrupted or inconclusive run still consumes this window. Reconcile
-the original ID and never repeat. The window closes thirty minutes
-after dispatch or at 21:00 UTC on 28 December 2026, whichever comes first.
-
-The credential is scoped to the last read step. Within one minute of
-the GitHub checks, the reader issues at most two serial GETs for the
-dedicated account and script. It checks the pinned deployment serving
-the original version at 100%, then the presence and first position of the
-same full UUID in the filtered list of deployable versions. It never
-contacts an asset endpoint, requests a preview, changes traffic or retries.
-The report contains only fixed categories and booleans. Require both a
-successful read step and the `observed` report. Failure means the evidence
-is incomplete and cannot establish that rollback is impossible.
-
-This observation cannot show that the two responses were simultaneous,
-that an unfiltered inventory has the same newest version, that assets
-are complete or that rollback will still be possible after another
-change. Keep the reservation, exclusion and separate reversal checks.
+The remaining provider comparison is for offline tests with synthetic
+responses only. Even a positive comparison would be point-in-time
+evidence. It cannot establish asset coverage, publisher exclusion or
+continued eligibility after a change. Keep the private reservation and
+independent return checks in the release procedure.
 
 ### Completed Worker checks
 
