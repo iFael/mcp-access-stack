@@ -435,6 +435,36 @@ directly. The registered gateway binds the writer protections and its own
 fixed observer in [the pilot adapter](../services/mcp-edge-gateway/src/control-plane/vm1-session-pilot.ts).
 The fixture remains outside the registered gateway.
 
+#### Windows owner's response to a live challenge (disabled)
+
+The [in-memory responder](vm1_owner_client/FirstOwnerObservation.cs)
+implements the client side of the WebSocket exchange. It has no command
+line, token, login flow, issuer registration or network destination. Keep
+it out of the runtime. The earlier observation-only client is spent and
+cannot participate.
+
+A trusted owner application would have to bind the authenticated owner,
+operation, phase, main SHA and access deadline **before** delivery. Only
+one protected handoff from the independent parent may supply the
+`first-v2` proposal and its scope digest. Never put either in a terminal
+command, log, workflow or chat. The application must supply the single
+authenticated upgrade to the official issuer with redirects disabled. It
+must close the pending request on cancellation and signal withdrawal on
+loss of the private channel or session. It owns credential revocation.
+The responder has no way to implement or attest those external properties.
+
+The responder reconstructs the full ordered scope before passing a proposal
+to the upgrade. It consumes the attempt locally even on failure. The
+authenticated gateway remains responsible for durable consumption and
+continuous identity checks. The client stops on an invalid or repeated
+probe, a changed observation, a second call, withdrawal, expiry, silence
+or closure. No reply, return or exception can confirm a phase. Keep the
+separate manual dispatch, independent countersignature and host controls.
+
+Run `pwsh -NoProfile -File tooling/vm1_owner_client/Test-Observation.ps1`
+with PowerShell 7.4 or later. The suite uses synthetic identities and an
+in-memory peer. It cannot contact the gateway or a VM.
+
 ### Negotiated transport in the Linux laboratory
 
 The [gateway bridge](../services/mcp-edge-gateway/src/control-plane/vm1-owner-transport.ts)
