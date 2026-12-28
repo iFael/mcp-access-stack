@@ -9,6 +9,7 @@ on:
       - .github/workflows/update-control-edge-planning.yml
       - .github/workflows/update-control-deploy.yml
       - .github/workflows/update-control-rollback-read.yml
+      - .github/workflows/update-control-rollback-evidence.yml
       - tooling/update-control-return-*.mjs
       - tooling/update-control-code-only.mjs
       - tooling/update-control-code-only.test.mjs
