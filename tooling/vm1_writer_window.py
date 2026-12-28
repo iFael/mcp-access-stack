@@ -120,6 +120,55 @@ class WriterWindow:
             self.closed = True
             raise
 
+    def bind_reload(self, *, retained, binding, expires_at):
+        """Bind the guardian pause to this phase and its existing lock."""
+        from maintenance_with_sealed_slot import DIGEST, STATE
+        from vm1_authority import compact
+        from vm1_exclusion import RetainedMaintenance, kernel_lock
+        from vm1_membership import continuity
+        from vm1_writer_guard import WriterGuard
+
+        self.check()
+        try:
+            require(type(retained) is RetainedMaintenance and type(self.guard) is WriterGuard
+                    and matches(UUID, binding) and binding[14] == "4"
+                    and binding not in (self.scope["operationId"], self.scope["writerLeaseId"])
+                    and positive(expires_at) and self.wall < expires_at <= self.end)
+            row = document(self.raw)
+            require(matches(DIGEST, row["planSha256"]))
+            pin = continuity(row, self.scope["writerLeaseId"])
+            expected = row["operationId"], row["planSha256"], row["bootId"]
+
+            def lock():
+                retained.check(STATE, pin=pin)
+                retained.check_legacy()
+                fd, stamp = kernel_lock(STATE / "maintenance.lock")
+                return digest(compact(["vm1-retained-maintenance-v1", os.getpid(), fd, stamp]))
+
+            original = lock()
+
+            def reload(scope, effect, manager):
+                try:
+                    self.check()
+                    require(type(scope) is tuple and scope == expected and lock() == original
+                            and self.wall < expires_at)
+                    self.busy = True
+                    result = self.guard.serialized_reload(binding=binding, maintenance=original, effect=effect,
+                                                          expires_at=expires_at, manager=manager)
+                    self._live()
+                    require(self.wall < expires_at and lock() == original)
+                    self._live()
+                    self.busy = False
+                    return result
+                except BaseException:
+                    self.closed = True
+                    raise
+
+            return reload
+        except BaseException:
+            self.closed = True
+            raise
+
     def observe(self, *, challenge):
         """Sources.exclusion implementation. Preserve the earliest timeout."""
         try:

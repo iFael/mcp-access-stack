@@ -1376,6 +1376,31 @@ python3 -I -B -S tooling/vm1_writer_peer_test.py
 python3 -I -B -S tooling/vm1_writer_window_test.py
 ```
 
+#### Reader manager reload under the live guard
+
+In the disconnected fixture, bind the verified phase through
+`window.bind_reload(retained=..., binding=..., expires_at=...)` and pass the
+returned capability to the independent parent as `reload_guard`. The normal
+host starts with no such binding. The trusted parent still selects and reviews
+the existing phase, retains its original maintenance lock and takes all
+ordinary reader and filesystem checks.
+
+The reader controller checks permission before requesting the pause. After
+the pause it rechecks the boot and the exact local reader state before the
+single fixed `daemon-reload` call. It does not request a second guard probe
+while the guard holds the same socket. The guard checks the pending jobs on
+the installed readers, legacy updater and three custody units. It also checks
+the original supervisor lock and the unique kernel reference in PID 1.
+No concurrent open is admitted during the reload window. Loss of the socket,
+withdrawal pipe, process, lock, deadline or final acknowledgement closes the
+window. Keep any fence already written and reconcile the original operation.
+
+The guard's narrow supervisor observation may run in its own protected
+mount namespace. It still checks procfs in the original PID namespace, the
+supervisor in both original host namespaces and the same protected state
+directory and lock from both filesystem views. This does not change the
+host namespace requirements for the full process census or ledger check.
+
 ### Disposable offline lease diagnostic
 
 [OfflineLeaseTrial](vm1_offline_lease.py) is import-only and excluded from the

@@ -34,11 +34,14 @@ def show(name):
 class ReaderUnits:
     directory = DIRECTORY
 
-    def __init__(self, operation, plan_hash, anchor, lease):
+    def __init__(self, operation, plan_hash, anchor, lease, *, reload_guard=None):
         require(matches(UUID, operation) and matches(DIGEST, plan_hash)
                 and matches(BOOT, anchor) and anchor != "0" * 32 and callable(lease))
         self.scope = operation, plan_hash, anchor
+        require(reload_guard is None or callable(reload_guard))
         self.lease = lease
+        self._reload_guard = reload_guard
+        self._reload_failed = False
         self._stopping = None
         self._return_pins = {}
 
@@ -60,8 +63,41 @@ class ReaderUnits:
         return answer.returncode, answer.stdout.decode("utf-8")
 
     def _permit(self, effect):
-        require(self.boot_id() == self.scope[2] and self.lease(*self.scope, effect) is True
+        require(not self._reload_failed and self.boot_id() == self.scope[2]
+                and self.lease(*self.scope, effect) is True
                 and self.boot_id() == self.scope[2])
+
+    def _reload(self, effect, before):
+        """Use the original manager once, inside the optional custody window."""
+        require(not self._reload_failed)
+        if self._reload_guard is None:
+            require(self.manager("daemon-reload") == (0, ""))
+            return
+
+        self._permit(effect)
+        state = "pending"
+
+        def execute(*args):
+            nonlocal state
+            if state != "pending" or args != ("daemon-reload",):
+                state = "failed"
+                raise ValueError("reader reload must be called exactly once")
+            state = "running"
+            require(self.boot_id() == self.scope[2])
+            before()
+            answer = self.manager("daemon-reload")
+            require(answer == (0, "") and state == "running")
+            state = "complete"
+            return answer
+
+        try:
+            result = self._reload_guard(self.scope, effect, execute)
+            require(state == "complete" and result == (0, "") and self.boot_id() == self.scope[2])
+        except BaseException:
+            self._reload_failed = True
+            raise
+        finally:
+            state = "closed"
 
     def path(self, name):
         require(name in UNITS)
@@ -215,7 +251,7 @@ class ReaderUnits:
                 sync_directory(self.path(name).parent)
                 self._stopping[index] = state, True, False, pid, invocation
             check()
-            require(self.manager("daemon-reload") == (0, ""))
+            self._reload("protect_reversal", self._pair)
             self._stopping = [(state, True, True, pid, inv) for state, _, _, pid, inv in initial]
             self.require_reversal_pair()
             yield
@@ -254,7 +290,11 @@ class ReaderUnits:
         if any(row[2] != target for row in rows):
             self._permit(effect)
             require(self._stopped() == rows)
-            require(self.manager("daemon-reload") == (0, ""))
+
+            def before():
+                require(self._stopped() == rows)
+
+            self._reload(effect, before)
         require(all(row[:3] == ("inactive", target, target) for row in self._pair())
                 and self.boot_id() == self.scope[2])
 
@@ -315,8 +355,12 @@ class ReaderUnits:
         sync_directory(self.path(name).parent)
         rows = self._pair(transition=True)
         require(rows[1-index] == peer and rows[index][:3] == ("inactive", False, True))
+        def before_reload():
+            require(self._pair(transition=True) == rows)
+
         self._permit(effect)
-        require(self._pair(transition=True) == rows and self.manager("daemon-reload") == (0, ""))
+        before_reload()
+        self._reload(effect, before_reload)
         final = self._pair()
         require(final[1-index] == peer and final[index][:3] == ("inactive", False, False)
                 and self.boot_id() == self.scope[2])
