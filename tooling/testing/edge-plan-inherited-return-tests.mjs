@@ -5,20 +5,29 @@ import { assessInheritedReturn } from "./edge-plan-inherited-return.mjs";
 
 export function checkInheritedReturn(observation) {
   const { trial: { before }, after, observedAt } = observation;
+  function eligible(at, deploymentId, ...versions) {
+    const items = versions.map(({ id, number }) => ({ id, number }));
+    return { at, deploymentId, method: "GET", status: 200,
+      path: "/accounts/" + before.accountId + "/workers/scripts/mcp-v3-update-control/versions?deployable=true",
+      body: { success: true, errors: [], messages: [], result: { items } } };
+  }
+  const preflight = eligible(observation.trial.now, before.deployment.id, before.version);
+  const staged = eligible(observedAt, before.deployment.id, after.version, before.version);
   function serving(version, inactiveVersion, recent, at) {
     const { id } = version.version;
     const deployment = { id: randomUUID(), strategy: "percentage",
       versions: [{version_id: id, percentage: 100}] };
     const state = { ...version, inventory: after.inventory, deployment,
       asset: { ...version.asset, versionId: id } };
-    const read = { at, state, inactiveVersion, recent: [deployment, ...recent] };
-    return [structuredClone(read), structuredClone({ ...read, at: at + 1 })];
+    return [at, at + 1].map(time => structuredClone({ at: time, state, inactiveVersion,
+      recent: [deployment, ...recent], deployable: eligible(time, deployment.id, after.version, before.version) }));
   }
   const candidate = serving(after, before.version, [before.deployment], observedAt + 1);
   const origin = serving(before, after.version, candidate[0].recent, observedAt + 3);
-  const transcript = { observation, candidate, origin, reviewedAt: observedAt + 4 };
+  const transcript = { observation, preflight, staged, candidate, origin, reviewedAt: observedAt + 4 };
   const replaceReturnId = (t, id) => {
-    for (const { state, recent } of t.origin) state.deployment.id = recent[0].id = id;
+    for (const { state, recent, deployable } of t.origin)
+      state.deployment.id = recent[0].id = deployable.deploymentId = id;
   };
   const verify = (t, result, label) => {
     const untouched = structuredClone(t);
@@ -29,7 +38,39 @@ export function checkInheritedReturn(observation) {
   };
   verify(transcript, "consistent", "origin after candidate");
   verify({ ...transcript, reviewedAt: observation.trial.decision.expiresAt + 1 }, "consistent", "past snapshot, no renewal");
+  const partial = structuredClone(transcript);
+  partial.staged.body.result.items.push(structuredClone(before.inventory.versions.at(-1)));
+  verify(partial, "consistent", "older eligible uploads can form a subset of the inventory");
   const corrupt = {
+    "missing preflight": t => { delete t.preflight; },
+    "no positive origin before staging": t => t.preflight.body.result.items.pop(),
+    "staged list used before staging": t => t.preflight.body = t.staged.body,
+    "no staged evidence": t => { delete t.staged; },
+    "original absent before promotion": t => t.staged.body.result.items.pop(),
+    "candidate absent before promotion": t => t.staged.body.result.items.shift(),
+    "unfiltered list": t => t.staged.path = t.staged.path.split("?")[0],
+    "different script": t => t.staged.path = t.staged.path.replace(before.worker.name, "other"),
+    "different account": t => t.staged.path = t.staged.path.replace(before.accountId, "0".repeat(32)),
+    "Worker ID endpoint": t => t.staged.path = t.staged.path.replace("scripts/" + before.worker.name,
+      "workers/" + before.worker.id),
+    "pagination": t => t.staged.path += "&page=1",
+    "wrong method": t => t.staged.method = "HEAD",
+    "request failed": t => t.staged.status = 403,
+    "unsuccessful envelope": t => t.staged.body.success = false,
+    "provider errors": t => t.staged.body.errors.push({ code: 1001, message: "private" }),
+    "messages omitted": t => { delete t.staged.body.messages; },
+    "new inventory shape": t => t.staged.body.result = t.staged.body.result.items,
+    "items absent": t => { delete t.staged.body.result.items; },
+    "duplicated upload": t => t.staged.body.result.items.push(t.staged.body.result.items[0]),
+    "latest not first": t => t.staged.body.result.items.reverse(),
+    "unknown older upload": t => t.staged.body.result.items.push({ id: randomUUID(), number: 1 }),
+    "truncated version ID": t => t.staged.body.result.items[1].id = before.version.id.slice(0, 8),
+    "wrong version number": t => t.staged.body.result.items[0].number--,
+    "unverified number": t => { delete t.staged.body.result.items[1].number; },
+    "unprojected metadata": t => t.staged.body.result.items[0].metadata = { author_email: "private" },
+    "wrong stage time": t => t.staged.at--,
+    "staged evidence reused during promotion": t => t.candidate[0].deployable = t.staged,
+    "earlier promotion read reused before return": t => t.candidate[1].deployable = t.candidate[0].deployable,
     "not yet observed": t => t.reviewedAt--,
     "invalid review time": t => t.reviewedAt = Number.MAX_SAFE_INTEGER,
     "proof claiming an action": t => t.mayRetry = true,
@@ -83,6 +124,10 @@ export function checkInheritedReturn(observation) {
     },
   };
   const mutations = {
+    "no eligibility evidence": p => { delete p.deployable; },
+    "unverified origin": p => p.deployable.body.result.items.pop(),
+    "unverified candidate": p => p.deployable.body.result.items.shift(),
+    "other deployment": p => p.deployable.deploymentId = randomUUID(),
     "missing row": p => p.recent.pop(),
     "self as predecessor": p => p.recent[1] = p.recent[0],
     "added row": p => p.recent.unshift(p.recent[0]),

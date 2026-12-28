@@ -1,6 +1,8 @@
 import "./testing/edge-plan-worker-reservation.mjs";
 import "./testing/edge-plan-off-assets.test.mjs";
 import "./testing/edge-plan-publication-guard.test.mjs";
+import "./testing/edge-plan-return-gate.test.mjs";
+import "./update-control-return-provider.test.mjs";
 import {test} from "node:test";
 import {mkdtempSync,mkdirSync,readFileSync,rmSync} from "node:fs";
 import {join,posix} from "node:path";
@@ -25,6 +27,8 @@ test("a VM1 maintenance change qualifies the Worker bundle at the same commit", 
     assert.deepEqual(event.branches, ["main"]);
     const included = path => event.paths.some(glob => posix.matchesGlob(path, glob));
     for (const path of [
+      ".github/workflows/update-control-rollback-read.yml", "tooling/update-control-return-provider.mjs",
+      "tooling/update-control-return-gate.mjs", "tooling/update-control-return-read.mjs",
       "tooling/vm1_reader_probe.py", "tooling/vm1_handover.py", "tooling/sealed_admin_observer.py",
       "tooling/maintenance_with_sealed_slot.py", "tooling/oracle-runtime-maintenance.py",
       "tooling/preparer-contract.mjs", "tooling/preparer-worker.mjs",

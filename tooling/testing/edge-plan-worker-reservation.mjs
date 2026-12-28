@@ -393,7 +393,7 @@ async function checkInheritedHistory({db, file, trial, launch, stop, randomUUID,
   const projection = {...snapshot(), after};
   assertState(projection, "candidate_observed");
   const rejected = checkInheritedReturn(projection);
-  assert.equal(rejected, 175);
+  assert.equal(rejected, 219);
   await stillHeld(projection.history);
   assertState({...projection, observedAt:d.expiresAt+1}, "candidate_observed");
   // Review can be late. The stored observation must still predate expiry.
