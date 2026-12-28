@@ -11,6 +11,7 @@ import {
   type OwnerSocket,
 } from "@mcp-access-stack/edge-protocol/vm1-owner-transport";
 import { EDGE_PROTOCOL_VERSION, type ConnectorRuntimeIdentity } from "@mcp-access-stack/edge-protocol";
+import { connectorPrefix } from "./vm1-owner-pair.js";
 import { connectorTokenMatches } from "../protocol.js";
 import type { firstOwnerSession } from "./vm1-owner-session.js";
 
@@ -33,6 +34,7 @@ type Attempt = {
   timer?: ReturnType<typeof setTimeout>;
   session?: Session;
   busy: boolean;
+  replied?: boolean;
   last: number;
 };
 const unavailable = () => new Error("VM1 observation unavailable");
@@ -43,8 +45,10 @@ function ensure(value: unknown): asserts value {
 type Phase = {
   signal: AbortSignal;
   ready(runtime: ConnectorRuntimeIdentity): boolean;
+  presented?(raw: string, link: OwnerSocket): void;
   wait(key: OwnerBinding): boolean | Promise<boolean>;
   stop(): void;
+  afterStop?(): (() => void) | undefined;
 };
 
 export function createOwnerTransport(rawStore: DurableObjectStorage, observer: Observer, phase?: Phase) {
@@ -212,6 +216,8 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
           expires: key.until,
           busy: !!phase,
         };
+        const pending = slot;
+        phase?.signal.addEventListener("abort", () => end(pending), { once: true, signal: slot.stop.signal });
         confirmed(slot);
         if (phase && (phase.signal.aborted || !await phase.wait(key))) return end(slot);
         live(slot);
@@ -221,7 +227,15 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
         current.socket.send(ownerFrame(key, ["waiting"]));
         return;
       }
-      if (payload[0] === "stop") return end(slot, false);
+      if (payload[0] === "stop") {
+        // Only a clean end on the original live link can prepare a distinct
+        // phase. No disconnect, timeout or partial exchange can advance it.
+        live(slot);
+        const advance =
+          !slot.busy && slot.replied && slot.session && !phase?.signal.aborted ? phase?.afterStop?.() : undefined;
+        end(slot, false);
+        return advance?.();
+      }
       live(slot);
       ensure(!slot.busy && slot.session && payload[0] === "probe");
       slot.busy = true;
@@ -229,6 +243,7 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
       confirmed(slot);
       ensure(report.scopeSha256 === slot.key.scope && report.authorizes === false && report.active === true);
       slot.busy = false;
+      slot.replied = true;
       current.socket.send(
         ownerFrame(slot.key, [
           "reply",
@@ -245,9 +260,13 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
     }
   }
   function receive(socket: WebSocket, raw: string) {
+    if (link?.socket === socket && raw.startsWith(connectorPrefix) && phase?.presented) {
+      if (!link.identity || active || JSON.stringify(link.read()) !== link.snapshot) phase.stop();
+      else phase.presented(raw, link.identity);
+      return Promise.resolve();
+    }
     if (link?.socket === socket && raw.startsWith(ownerFramePrefix)) return processFrame(link, raw);
   }
-  phase?.signal.addEventListener("abort", () => end(active), { once: true });
   const ownsWriters = (raw: DurableObjectStorage, storage: unknown) =>
     raw === rawStore && storage === observer.storage;
   return Object.freeze({ admits, offer, ready, open, match, receive, disconnect, ownsWriters });

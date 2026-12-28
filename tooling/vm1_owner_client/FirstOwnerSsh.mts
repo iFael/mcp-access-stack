@@ -3,6 +3,7 @@
 import type { ChildProcessByStdio, SpawnOptionsWithStdioTuple } from "node:child_process";
 import { posix, win32 } from "node:path";
 import type { Readable } from "node:stream";
+import type { Selection, PrivateDelivery } from "./FirstOwnerDesktop.mts";
 import { privateProcess } from "./FirstOwnerProcess.mts";
 
 type Profile = Readonly<{
@@ -13,6 +14,12 @@ type Start = (binary: string, args: string[], options: SpawnOptionsWithStdioTupl
   ChildProcessByStdio<null, Readable, Readable>;
 
 export function sshDelivery(profile: Profile, start: Start, lost: AbortSignal) {
+  return fixed(profile,start,lost,"vm1-owner-delivery-v1");
+}
+export function sshSelection(profile: Profile, start: Start, lost: AbortSignal) {
+  return fixed(profile,start,lost,"vm1-owner-selection-v1");
+}
+function fixed(profile: Profile, start: Start, lost: AbortSignal, command:string) {
   const { platform, host, port, user, identity, knownHosts } = profile;
   const windows = platform === "win32", path = windows ? win32 : posix;
   const local = (file: string) => typeof file === "string" && file.length < 1024 &&
@@ -40,9 +47,62 @@ export function sshDelivery(profile: Profile, start: Start, lost: AbortSignal) {
     "ServerAliveInterval=1", "ServerAliveCountMax=1", "EscapeChar=none", "LogLevel=ERROR",
   ];
   const args = ["-F", "none", "-n", "-T", "-i", identity, "-p", String(port),
-    ...settings.flatMap(s => ["-o", s]), "--", user + "@" + host, "vm1-owner-delivery-v1"];
+    ...settings.flatMap(s => ["-o", s]), "--", user + "@" + host, command];
   return privateProcess(() => start(binary, args, {
     shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
     env: windows ? { SystemRoot: "C:\\Windows" } : { LANG: "C" },
   }), lost);
+}
+
+
+// The separate preselection has no proposal or approval. It stays live
+// until the caller closes the session, including after its one record.
+export async function readSelection(source: PrivateDelivery, target: Selection) {
+  const { lost, input } = source;
+  return new Promise<Readonly<{ pin: string; until: number; lost: AbortSignal }>>((resolve, reject) => {
+    const stop = () => {
+      input.destroy();
+      reject(Error("Private transport unavailable"));
+    };
+    if (lost.aborted || !input.readable || input.readableLength || input.listenerCount("data")) return stop();
+    const timer = setTimeout(stop, 5000);
+    lost.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        stop();
+      },
+      { once: true },
+    );
+    let bytes = Buffer.alloc(0),
+      seen = false;
+    input.on("data", (chunk: Buffer) => {
+      try {
+        if (seen || !Buffer.isBuffer(chunk) || bytes.length + chunk.length > 300) return stop();
+        bytes = Buffer.concat([bytes, chunk]);
+        if (!bytes.includes(10)) return;
+        const [role, operation, action, main, pin, until] = JSON.parse(bytes.toString("utf8"));
+        const record = JSON.stringify([role, operation, action, main, pin, until]) + "\n";
+        if (
+          role !== "vm1-seen-v1" ||
+          operation !== target.operationId ||
+          action !== target.action ||
+          main !== target.mainSha ||
+          typeof pin !== "string" ||
+          !/^[a-f0-9]{64}$/u.test(pin) ||
+          pin === "0".repeat(64) ||
+          !Number.isSafeInteger(until) ||
+          until <= Date.now() ||
+          until - Date.now() > 1_800_000 ||
+          !bytes.equals(Buffer.from(record))
+        )
+          return stop();
+        seen = true;
+        clearTimeout(timer);
+        resolve(Object.freeze({ pin, until, lost }));
+      } catch {
+        stop();
+      }
+    });
+  });
 }

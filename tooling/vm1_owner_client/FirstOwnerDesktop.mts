@@ -19,7 +19,8 @@ export type Selection = Readonly<{
 }>;
 // Independent custody authenticates both endpoints before delivering anything.
 // Its signal must fire even if a duplicated handle delays EOF.
-export type PrivateDelivery = Readonly<{ input: Readable; lost: AbortSignal }>;
+type Presence = Readonly<{ pin: string; until: number; lost: AbortSignal }>;
+export type PrivateDelivery = Readonly<{ input: Readable; lost: AbortSignal; presence?: Presence }>;
 
 type Options = Omit<CompanionConnectorOptions, "edgeBaseUrl" | "webSocketFactory" | "oauth">;
 
@@ -101,7 +102,27 @@ export function qualificationDesktop(auth: DesktopOAuthClientOptions, options: O
       spent = true;
       const current = session;
       session = undefined;
-      await observe(current, selection, input, live, AbortSignal.any([lost, end.signal]));
+      const presence = source.presence;
+      const lifetime = AbortSignal.any([lost, end.signal, ...(presence ? [presence.lost] : [])]);
+      if (presence && (presence.lost === lost || lifetime.aborted)) throw unavailable();
+      const announce = () => {
+        if (!presence) return;
+        const { pin, until } = presence;
+        const { operationId, action, mainSha } = selection;
+        requireLive(
+          live() &&
+            !lifetime.aborted &&
+            !!original &&
+            digest(pin) &&
+            Number.isSafeInteger(until) &&
+            until > Date.now() &&
+            until - Date.now() <= 1_800_000,
+        );
+        original.send(JSON.stringify(["vm1-seen-v1", operationId, action, mainSha, pin, until]), (error) => {
+          if (error) withdraw();
+        });
+      };
+      await observe(current, selection, input, live, lifetime, announce, presence);
     } catch { throw unavailable(); }
     finally {
       withdraw();
@@ -158,7 +179,7 @@ async function identity(authorization: string, name: "get_current_user" | "get_r
 }
 
 async function observe(current: DesktopOAuthAccessToken, selection: Selection, input: Readable,
-                       live: () => boolean, sessionLoss: AbortSignal) {
+                       live: () => boolean, sessionLoss: AbortSignal, announce:()=>void, presence?:Presence) {
   const { ownerId, clientId, operationId, action, mainSha } = selection;
   requireLive(uuid(operationId) && operationId !== "6c163088-33eb-4f0a-bc73-38c0bd6e2e53" &&
     (action === "prepare" || action === "activate" || action === "revert") &&
@@ -198,6 +219,7 @@ async function observe(current: DesktopOAuthAccessToken, selection: Selection, i
     // access and both the preselected subject and registered client match.
     requireLive(owner === ownerId && typeof clientId === "string" && clientId.startsWith("mcp-") &&
       uuid(clientId.slice(4)) && fields.client_id === clientId);
+    announce();
     let last = before, deadline = expiresAt;
     let until = started + budget, silence = 0;
     function arm(begin = performance.now()) {
@@ -235,6 +257,7 @@ async function observe(current: DesktopOAuthAccessToken, selection: Selection, i
           issued && expires && /^[1-9][0-9]{12}$/u.test(issued) && /^[1-9][0-9]{12}$/u.test(expires));
         const start = Number(issued), finish = Number(expires);
         currentWindow();
+        requireLive(!presence || (presence.pin === pin && presence.until === finish));
         requireLive(start <= last && last < finish && finish - start <= 1800000);
         const ordered = ["vm1-first-session-v2", repositoryId, owner, operationId, action,
           predecessor, mainSha, intent, challenge, start, finish];

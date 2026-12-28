@@ -10,6 +10,7 @@ import { claimFirstOwnerWriters } from "./gateway-owner-storage.js";
 import { EdgeOwnerOAuth } from "./owner-oauth.js";
 import { edgeOwnerSettings } from "./runtime.js";
 import { firstOwnerPin, firstOwnerProposal, firstOwnerSession } from "./vm1-owner-session.js";
+import { appPrefix, ownerPair } from "./vm1-owner-pair.js";
 import { selectedDevice } from "./vm1-owner-device.js";
 import { preparePhase, type OwnerPhase } from "./vm1-owner-phase.js";
 import { createOwnerTransport } from "./vm1-owner-transport.js";
@@ -37,19 +38,44 @@ function proposal(request: Request, env: EdgeGatewayEnv) {
   } catch { return; }
 }
 
-// Keep the inherited connector and RPC surface on the one writer-bound
-// gateway. The actor never exports the storage, reader or opening capability.
-class PhaseGateway extends Gateway {
-  readonly #device: ReturnType<typeof selectedDevice> | undefined;
+type Selection = ReturnType<typeof preparePhase> | ReturnType<typeof ownerPair>;
+function binding(ctx: DurableObjectState, selection: Selection) {
+  const pair = "seen" in selection ? selection : undefined;
+  return { selection, pair, device: selectedDevice(ctx, selection, !!pair) };
+}
 
-  constructor(ctx: DurableObjectState, env: EdgeGatewayEnv, selection?: ReturnType<typeof preparePhase>) {
+// One writer and one primary link. Every phase uses a new recipient socket,
+// independent abort signals and a fresh, one-use agreement.
+class PhaseGateway extends Gateway {
+  readonly #observed = new WeakSet<WebSocket>();
+  readonly #state: { current: ReturnType<typeof binding> } | undefined;
+
+  constructor(ctx: DurableObjectState, env: EdgeGatewayEnv, initial?: Selection) {
+    const state = initial && { current: binding(ctx, initial) };
     const raw = ctx.storage;
     const config = edgeOwnerSettings(env);
-    const device = selection && selectedDevice(ctx, selection);
-    const observer = firstOwnerSession(raw, config, undefined, device?.verify, device?.waiting);
-    const transport = createOwnerTransport(raw, observer, selection && device ? {
-      signal: device.signal, ready: selection.ready, stop: selection.stop,
-      wait: async key => await device.pin() && selection.wait(key),
+    const observer = firstOwnerSession(raw, config, undefined,
+      state && ((...args) => state.current.device.verify(...args)),
+      state && {
+        get watch() { return state.current.device.waiting.watch; },
+        stop() { state.current.device.waiting.stop(); },
+      });
+    const transport = createOwnerTransport(raw, observer, state ? {
+      get signal() { return state.current.device.signal; },
+      ready: runtime => state.current.selection.ready(runtime),
+      stop() { state.current.selection.stop(); },
+      ...(state.current.pair ? {
+        presented: (...args: Parameters<ReturnType<typeof ownerPair>["presented"]>) =>
+          state.current.pair?.presented(...args),
+        afterStop() {
+          const previous = state.current.pair?.previousPhase();
+          if (previous) return () => { state.current = binding(ctx, ownerPair(previous)); };
+        },
+      } : {}),
+      async wait(key) {
+        const { device, pair, selection } = state.current;
+        return await device.pin(pair?.marker()) && selection.wait(key);
+      },
     } : { signal: AbortSignal.abort(), ready: () => false, wait: () => false, stop() {} });
     const finish = claimFirstOwnerWriters(raw, observer.storage, transport);
     try {
@@ -57,7 +83,7 @@ class PhaseGateway extends Gateway {
     } finally {
       if (!finish()) throw new Error("VM1 observation unavailable");
     }
-    this.#device = device;
+    this.#state = state;
     const identity = new EdgeOwnerOAuth({
       get: key => observer.storage.get(key),
       async put() { throw new Error("Read only"); },
@@ -65,7 +91,8 @@ class PhaseGateway extends Gateway {
     }, config);
     upgrades.set(this, async request => {
       const fields = proposal(request, env);
-      if (!fields || !device || !selection || device.signal.aborted) return observationDenied();
+      if (!fields || !state || state.current.device.signal.aborted) return observationDenied();
+      const { device, selection } = state.current;
       let session: Awaited<ReturnType<typeof transport.match>> | undefined;
       try {
         const proof = new Request(request.url, { signal: AbortSignal.any([request.signal, device.signal]),
@@ -89,19 +116,41 @@ class PhaseGateway extends Gateway {
 
   override async fetch(request: Request) {
     if (requestsObservation(request)) return upgrades.get(this)?.(request) ?? observationDenied();
-    if (this.#device && new URL(request.url).pathname === "/companion") {
-      return this.#device.accept(request, () => super.fetch(request), issuer + "companion");
+    if (this.#state && new URL(request.url).pathname === "/companion") {
+      return this.#state.current.device.accept(
+        request,
+        () => super.fetch(request),
+        issuer + "companion",
+        this.#observed,
+      );
     }
     return super.fetch(request);
   }
 
+  override webSocketMessage(socket:WebSocket,message:string | ArrayBuffer) {
+    const current = this.#state?.current;
+    if (current?.pair && typeof message === "string" && message.startsWith(appPrefix)) {
+      current.pair.seen(message, current.device.identify(socket));
+      if (!current.device.capture(socket)) current.pair.stop();
+      return;
+    }
+    super.webSocketMessage(socket,message);
+  }
+
   override webSocketClose(socket: WebSocket, code: number, reason: string, clean: boolean) {
-    this.#device?.closed(socket);
+    this.#state?.current.device.closed(socket);
     super.webSocketClose(socket, code, reason, clean);
+    if (this.#observed.delete(socket) && code === 1000 && socket.readyState === WebSocket.CLOSING) {
+      try {
+        socket.close(1000);
+      } catch {
+        /* The peer is already gone. */
+      }
+    }
   }
 
   override webSocketError(socket: WebSocket, error: unknown) {
-    this.#device?.closed(socket);
+    this.#state?.current.device.closed(socket);
     super.webSocketError(socket, error);
   }
 }
@@ -110,6 +159,19 @@ class PhaseGateway extends Gateway {
 // alternate entry cannot negotiate a phase or fall back to the historical pilot.
 export class McpSession extends PhaseGateway {
   constructor(ctx: DurableObjectState, env: EdgeGatewayEnv) { super(ctx, env); }
+}
+
+export class PairedSession extends PhaseGateway {
+  constructor(ctx: DurableObjectState, env: EdgeGatewayEnv) {
+    const pair = ownerPair();
+    if (
+      ctx.getWebSockets("connector").length ||
+      ctx.getWebSockets("companion").length ||
+      !ctx.id.equals(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME))
+    )
+      pair.stop();
+    super(ctx, env, pair);
+  }
 }
 
 export function forOwnerPhase(input: OwnerPhase): typeof McpSession {

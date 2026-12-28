@@ -359,3 +359,5 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
   }
   return Object.freeze({ storage, open });
 }
+
+export { prefix as firstOwnerMarkerPrefix };

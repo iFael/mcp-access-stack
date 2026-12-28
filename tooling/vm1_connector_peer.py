@@ -108,14 +108,30 @@ def _same_process(channel, pinned, pid):
         os.close(peer)
 
 
-def join(scope, peer, *, pid, uid, gid, pidfd, deliver, deadline_ns):
+def join(scope, peer, *, pid, uid, gid, pidfd, deliver, deadline_ns, lifetime=None, selection=None):
     """Accept exactly one authenticated peer and await the remote wait acknowledgement."""
-    channel = LocalOwnerStream(scope, peer, pid=pid, uid=uid, gid=gid)
+    channel = None
     try:
+        channel = LocalOwnerStream(scope, peer, pid=pid, uid=uid, gid=gid)
         _same_process(channel, pidfd, pid)
+        if lifetime is not None:
+            lifetime("arm", scope, channel.pending)
         prefix = _proposal(scope)
         until = scope["expiresAt"]
         deadline_ns = min(deadline_ns, time.monotonic_ns() + LIVE_MS * 1_000_000)
+        if selection is not None:
+            # The supervisor supplies this pinned roster and invocation.
+            # A response only confirms delivery of a digest to the local port.
+            roster, instance, generation, revision = selection
+            require(lifetime is not None and matches(UUID, instance)
+                    and type(generation) is int and 0 < generation <= 2**53-1
+                    and all(matches(DIGEST, x) and x != "0"*64 for x in (roster, revision)))
+            pin = digest(compact(["vm1-selection-v1", roster, scope["operationId"], scope["action"],
+                                  scope["mainSha"], channel.pin, until, instance, generation, revision]))
+            ack = channel._exchange(dict(kind="vm1-present-v1", pin=pin), deadline_ns)
+            require(compact(ack) == compact(dict(kind="vm1-presented-v1", authorizes=False)))
+            _same_process(channel, pidfd, pid)
+            require(time.monotonic_ns() < deadline_ns and time.time_ns()//1_000_000 < until)
         reply = channel._exchange(dict(kind="vm1-first-arm-v1", scopeSha256=channel.pin, expiresAt=until),
                                   deadline_ns)
         attempt = reply["attemptId"]
@@ -126,12 +142,21 @@ def join(scope, peer, *, pid, uid, gid, pidfd, deliver, deadline_ns):
         require(time.monotonic_ns() < deadline_ns and time.time_ns()//1_000_000 < until)
         # A one-way private handoff to a client already waiting. Never ask a
         # human to copy this string, and never accept a response as evidence.
+        if lifetime is not None:
+            lifetime("deliver", scope)
         require(deliver(prefix + "." + attempt, channel.pin) is None)
+        if lifetime is not None:
+            lifetime("sent", scope)
         _same_process(channel, pidfd, pid)
         require(time.monotonic_ns() < deadline_ns and time.time_ns()//1_000_000 < until)
         return channel
     except BaseException:
-        channel.close()
+        try:
+            if channel is not None:
+                channel.close()
+        finally:
+            if lifetime is not None:
+                lifetime("abort", scope)
         raise
 
 
@@ -180,27 +205,36 @@ def _offer(gid):
             current.unlink()
 
 
-def connect_owner(scope, *, pid, uid, gid, pidfd, deliver):
+def connect_owner(scope, *, pid, uid, gid, pidfd, deliver, lifetime=None, selection=None):
     """Supervisor callback. No persistent listener or fallback on another transport."""
     deadline = time.monotonic_ns() + LIVE_MS * 1_000_000
     peer = None
+    joining = False
     try:
         _proposal(scope)
         with _offer(gid) as server:
             poll = select.poll()
             poll.register(pidfd, select.POLLIN)
             poll.register(server, select.POLLIN)
+            if lifetime is not None:
+                lifetime("offer", scope, poll)
             remaining = deadline - time.monotonic_ns()
             require(remaining > 0 and poll.poll((remaining+999_999)//1_000_000)
                     == [(server.fileno(), select.POLLIN)])
             server.setblocking(False)
             peer, _ = server.accept()
             require(not poll.poll(0))
+        joining = True
         return join(scope, peer, pid=pid, uid=uid, gid=gid, pidfd=pidfd,
-                    deliver=deliver, deadline_ns=deadline)
+                    deliver=deliver, deadline_ns=deadline, lifetime=lifetime, selection=selection)
     except BaseException as error:
-        if peer is not None:
-            peer.close()
+        if not joining:
+            try:
+                if peer is not None:
+                    peer.close()
+            finally:
+                if lifetime is not None:
+                    lifetime("abort", scope)
         if not isinstance(error, Exception):
             raise
         raise ValueError("connector observation unavailable") from None

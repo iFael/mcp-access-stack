@@ -591,6 +591,39 @@ On Linux, run `python3 -I -B -S tooling/vm1_owner_recipient_test.py` and
 `python3 -I -B -S tooling/vm1_owner_ssh_test.py` as an unprivileged user.
 These tests use local processes, Unix sockets and private pipes.
 
+#### Pairing a recipient before delivery (disabled)
+
+The laboratory `PairedSession` entry binds the owner selected by the
+administrative parent to a live Companion before the private proposal
+can leave the host. Keep the ordinary gateway, connector and desktop
+entry points unchanged. No SSH command is installed by these modules.
+
+1. Independently verify the owner, OAuth client, registered device and
+   the running Oracle process. Pin the process handle, connector instance,
+   generation and catalog revision. Derive the expected profile locally.
+   A log line or a value supplied by a new connection cannot select them.
+2. Start the separate fixed `vm1-owner-selection-v1` stream under the
+   same custody rules as delivery. It carries only the operation, phase,
+   commit, scope digest and deadline. Keep both SSH sessions and both
+   command processes under observation. Either loss ends the attempt.
+3. The authenticated Companion presents this selection on its existing
+   socket. The supervisor sends a commitment to the intended profile,
+   selection and connector identity on the private stream. The connector
+   forwards that digest on the same authenticated primary connection.
+   The local acknowledgement confirms receipt only.
+4. The actor checks the live registration, revocation state, socket,
+   agreement and unused marker. Only the matching waiting acknowledgement
+   permits a separate, single private proposal delivery. The desktop must
+   compare its scope digest and deadline again before the observation.
+
+A clean stop after a verified response allows a distinct phase on the
+same primary connection. Keep the same operation, target, profile and
+connector. Require a new observation socket, scope, phase marker and
+independent review for each phase. Preparation may lead to activation
+or directly to reversal. Only reversal can follow activation. Reversal
+is terminal. Loss of custody, disconnection, timeout or a partial
+exchange cannot resume a phase. The transport has no decision authority.
+
 ### Negotiated transport in the Linux laboratory
 
 The [gateway bridge](../services/mcp-edge-gateway/src/control-plane/vm1-owner-transport.ts)
@@ -1303,6 +1336,45 @@ and recovery. A dead process loses its flock. The immutable file and
 persistent unit override must remain in place. Reconcile the same operation
 under the independent authority before any intervention. Do not reopen
 the legacy path or clear the protection automatically.
+
+### Live writer observations in the Linux laboratory
+
+The independent policy owner must already prevent competing writes and
+maintain that protection across failures and reboots. The import-only
+helpers below do not obtain a lease, install a policy, create a service
+or authorize a maintenance action. They are outside the installed bundles.
+
+* [MaintenancePeer](vm1_writer_peer.py) checks the administrator's view
+  of the supervisor, its original process handle and the single visible
+  descriptor with the exclusive whole-file lock. It requires Linux
+  x86-64 with `SO_PEERPIDFD` and the host process and mount namespaces.
+  Each sample must finish with the same peer, lock and withdrawal pipe.
+  Samples cannot establish uninterrupted custody. Keep the local
+  retained-lock checks and independent enforcement in place.
+* [WriterGuard](vm1_writer_guard.py) consumes an already authenticated
+  private Unix packet socket and a separate withdrawal pipe. It checks
+  the sender on each reply and ties a unique challenge to the boot,
+  operation, writer lease and policy digest. A guard reply covers only
+  that witness. A lost reply or failed check closes the client.
+* [WriterWindow](vm1_writer_window.py) binds one phase to the existing
+  membership and guard. Supply a separate, live measurement for the
+  remaining controls, including the legacy schedule, channel, dispatch
+  and denials. The earliest expiry wins. Feed `window.observe` into
+  `Sources.exclusion`. Before the private rendezvous, bind its exact
+  scope once and pass `lifetime=window.bind_relay(scope)` to
+  `connect_owner`. The same loss descriptors interrupt the offer,
+  acknowledgement and idle waits. Check again on either side of the
+  private delivery. Treat an interrupted send as uncertain.
+
+Discard a failed window. Keep the independent protection and reconcile
+the existing operation. A different socket or a fresh lease cannot
+resume this attempt. The tests use disposable processes and synthetic
+evidence. Run them as an unprivileged Linux user.
+
+```sh
+python3 -I -B -S tooling/vm1_writer_peer_test.py
+python3 -I -B -S tooling/vm1_writer_window_test.py
+```
 
 ### Disposable offline lease diagnostic
 
