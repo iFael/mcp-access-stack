@@ -12,7 +12,10 @@ param(
     [string]$OutputDirectory,
 
     [ValidateRange(0, 9223372036854775807)]
-    [long]$BuildRunId = 0
+    [long]$BuildRunId = 0,
+
+    [ValidatePattern('^v?26\.[0-9]+\.[0-9]+$')]
+    [string]$ActionsNodeVersion
 )
 
 Set-StrictMode -Version Latest
@@ -44,6 +47,45 @@ if ($status.Count -gt 0) {
     throw 'Immutable release requires a clean source checkout.'
 }
 
+function Get-McpActionsNodeLicense {
+    param(
+        [string]$NodeExecutable,
+        [string]$NodeVersion,
+        [string]$ActionsVersion,
+        [string]$ToolCache,
+        [hashtable]$KnownLicenses = @{
+            # nodejs/node v26.15.1 LICENSE, Git blob 5987b4664195746b91e21677f5b68defebab86fc.
+            # The second pin is exactly the same upstream text with CRLF line endings.
+            'v26.15.1' = @{
+                '1566d3e45ef9276ddbf693d9eb7e4fa60d25261c13f9feebb800158294d88cc8' = 156381
+                '3beb78cf1cf99561e707dca09955f16a08daa91fa38a4f13860dd04311f75042' = 159304
+            }
+        }
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ToolCache) -or ('v' + $ActionsVersion.TrimStart('v')) -cne $NodeVersion) {
+        throw 'Selected Actions Node version or tool cache does not match the active runtime.'
+    }
+    if (-not $KnownLicenses.ContainsKey($NodeVersion)) {
+        throw "No verified LICENSE reference for selected Actions Node $NodeVersion."
+    }
+    $cacheNode = [IO.Path]::GetFullPath((Join-Path $ToolCache "node\$($NodeVersion.Substring(1))\x64\node.exe"))
+    if (-not [string]::Equals($cacheNode, $NodeExecutable, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The active Node executable is not in the selected Actions Node installation.'
+    }
+    $license = Get-Item -LiteralPath (Join-Path (Split-Path -Parent $cacheNode) 'LICENSE') -ErrorAction Stop
+    if ($license.PSIsContainer -or ($license.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        $license.Length -le 0 -or $license.Length -gt 512KB) {
+        throw 'The selected Actions Node installation has no bounded regular LICENSE file.'
+    }
+    $sha = (Get-FileHash -LiteralPath $license.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $known = $KnownLicenses[$NodeVersion]
+    if (-not $known.ContainsKey($sha) -or $known[$sha] -ne $license.Length) {
+        throw "LICENSE bytes do not match the verified reference for Actions Node $NodeVersion."
+    }
+    return [pscustomobject]@{ path = $license.FullName; sha256 = $sha }
+}
+
 $nodeCommand = Get-Command node.exe -ErrorAction Stop
 $npmCommand = Get-Command npm.cmd -ErrorAction Stop
 $nodeExecutable = [IO.Path]::GetFullPath([string]$nodeCommand.Source)
@@ -55,6 +97,12 @@ if ($LASTEXITCODE -ne 0 -or $nodeVersionOutput.Count -ne 1) {
 $nodeVersion = ([string]$nodeVersionOutput[0]).Trim()
 if ($nodeVersion -notmatch '^v26\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
     throw "Immutable release requires Node.js 26.x. Observed: $nodeVersion"
+}
+
+$nodeLicense = $null
+if ($PSBoundParameters.ContainsKey('ActionsNodeVersion')) {
+    $nodeLicense = Get-McpActionsNodeLicense -NodeExecutable $nodeExecutable -NodeVersion $nodeVersion `
+        -ActionsVersion $ActionsNodeVersion -ToolCache $env:RUNNER_TOOL_CACHE
 }
 
 $workspacePaths = @(
@@ -208,6 +256,14 @@ try {
     $bundledVersion = @(& $bundledNode --version)
     if ($LASTEXITCODE -ne 0 -or $bundledVersion.Count -ne 1 -or [string]$bundledVersion[0] -ne $nodeVersion) {
         throw 'Bundled Node.js runtime failed version verification.'
+    }
+
+    if ($null -ne $nodeLicense) {
+        $bundledLicense = Join-Path $nodeRuntimeRoot 'LICENSE'
+        [IO.File]::Copy($nodeLicense.path, $bundledLicense, $false)
+        if ((Get-FileHash -LiteralPath $bundledLicense -Algorithm SHA256).Hash.ToLowerInvariant() -cne $nodeLicense.sha256) {
+            throw 'The bundled Node LICENSE differs from the verified Actions installation.'
+        }
     }
 
     # Import the real Companion release path, not just its manifest: this catches

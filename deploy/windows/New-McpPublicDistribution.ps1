@@ -26,11 +26,39 @@ param(
     [long]$BuildRunId = 0,
 
     [ValidateSet('Public release', 'Companion-only distribution')]
-    [string]$WorkflowName = 'Public release'
+    [string]$WorkflowName = 'Public release',
+
+    [switch]$RequireBundledNodeLicense
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Assert-McpPackedNodeLicense {
+    param([string]$ArchivePath, [string]$ReleaseId, [string]$ExpectedSha256)
+
+    $entryName = "releases/$ReleaseId/runtime/node/LICENSE"
+    $zip = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        $entries = @($zip.Entries | Where-Object {
+            [string]::Equals($_.FullName.Replace('\', '/'), $entryName, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($entries.Count -ne 1 -or $entries[0].FullName.Replace('\', '/') -cne $entryName -or
+            $entries[0].Length -le 0 -or $entries[0].Length -gt 512KB) {
+            throw 'The public ZIP does not contain one bounded canonical Node LICENSE entry.'
+        }
+        $bytes = [byte[]]::new([int]$entries[0].Length)
+        $stream = $entries[0].Open()
+        try {
+            $stream.ReadExactly($bytes, 0, $bytes.Length)
+            if ($stream.ReadByte() -ne -1) { throw 'The Node LICENSE entry exceeds its recorded length.' }
+        }
+        finally { $stream.Dispose() }
+        $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        if ($sha -cne $ExpectedSha256) { throw 'The packed Node LICENSE does not match the immutable manifest.' }
+    }
+    finally { $zip.Dispose() }
+}
 
 $root = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $output = [System.IO.Path]::GetFullPath($OutputDirectory)
@@ -235,6 +263,21 @@ if ($nodeVersion -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
     throw 'Immutable release contains an invalid Node.js version.'
 }
 $nodeRuntimeTarget = Join-Path $releaseTarget 'runtime\node'
+$nodeLicenseHash = $null
+if ($RequireBundledNodeLicense) {
+    $licenseRecords = @($releaseManifest.fileHashes | Where-Object { [string]$_.path -ieq 'runtime/node/LICENSE' })
+    if ($licenseRecords.Count -ne 1 -or [string]$licenseRecords[0].path -cne 'runtime/node/LICENSE' -or
+        [string]$licenseRecords[0].sha256 -cnotmatch '^[a-f0-9]{64}$') {
+        throw 'The immutable manifest does not attest one canonical Node LICENSE.'
+    }
+    $nodeLicenseHash = [string]$licenseRecords[0].sha256
+    $notice = Get-Item -LiteralPath (Join-Path $nodeRuntimeTarget 'LICENSE') -ErrorAction Stop
+    if ($notice.PSIsContainer -or ($notice.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        $notice.Length -le 0 -or $notice.Length -gt 512KB -or
+        (Get-FileHash -LiteralPath $notice.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $nodeLicenseHash) {
+        throw 'The staged Node LICENSE does not match the immutable manifest.'
+    }
+}
 $nodeExecutableTarget = Join-Path $nodeRuntimeTarget 'node.exe'
 if (-not (Test-Path -LiteralPath $nodeExecutableTarget -PathType Leaf)) {
     throw "Immutable release is missing bundled Node.js runtime: $nodeVersion"
@@ -380,6 +423,9 @@ $releaseManifest | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $releaseM
 
 $assetPath = Join-Path $output "$ReleaseTag-windows-x64.zip"
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $assetPath -CompressionLevel Optimal
+if ($RequireBundledNodeLicense) {
+    Assert-McpPackedNodeLicense -ArchivePath $assetPath -ReleaseId $ReleaseId -ExpectedSha256 $nodeLicenseHash
+}
 $assetHash = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $hashPath = "$assetPath.sha256"
 Write-Utf8NoBom -Path $hashPath -Content ("$assetHash *$([IO.Path]::GetFileName($assetPath))$([Environment]::NewLine)")
