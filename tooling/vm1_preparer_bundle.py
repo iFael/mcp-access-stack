@@ -21,7 +21,9 @@ SUPERVISOR = (*SHARED, "vm1_parent", "vm1_membership", "vm1_provision", "vm1_sta
               "vm1_reader_probe", "vm1_reader_units", "sealed_admin_journal", "sealed_admin_observer",
               "sealed_admin_policy", "sealed_admin_transport")
 LAYOUT = (*SHARED, "vm1_provision", "vm1_exclusion", "vm1_layout")
-MODES = {"": "vm1_provision", "--stage": "vm1_stage", "--supervisor": None, "--layout": "vm1_layout"}
+ROLES = (*LAYOUT, "vm1_identities", "vm1_role_checks")
+MODES = {"": "vm1_provision", "--stage": "vm1_stage", "--supervisor": None,
+         "--layout": "vm1_layout", "--roles": "vm1_identities"}
 
 
 def build(repo, source):
@@ -59,10 +61,14 @@ def _build(repo, source, entry, *, verify_git=False):
         # independently compares the embedded unprivileged stage.
         modules = LAYOUT
         files["stage.pyz"] = _build(repo, source, "vm1_stage", verify_git=verify_git)
+    if entry == "vm1_identities":
+        # Separate, import-only. Check the installed stage without repackaging it.
+        modules = ROLES
     for name in modules:
         path = repo / "tooling" / (name + ".py")
-        files["__main__.py" if name == entry and name != "vm1_layout" else path.name] = read(path)
-    for name in PAYLOAD if entry in ("vm1_provision", "vm1_layout") else ():
+        executable = name == entry and name in ("vm1_stage", "vm1_provision")
+        files["__main__.py" if executable else path.name] = read(path)
+    for name in PAYLOAD if entry in ("vm1_provision", "vm1_layout", "vm1_identities") else ():
         path = repo / ("deploy/linux" if name == UNIT else "tooling") / name
         data = read(path)
         require(digest(data) == STATIC_PINS[name])

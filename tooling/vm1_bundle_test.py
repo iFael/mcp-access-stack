@@ -86,6 +86,31 @@ for name, module in sys.modules.items():
         self.assertEqual(result.stdout + result.stderr, b"")
         self.assertEqual(list(self.root.iterdir()), [self.archive])
 
+    def test_roles_are_import_only_separate_from_stage_and_supervisor(self):
+        data = bundle._build(REPO, SOURCE, "vm1_identities")
+        self.assertEqual(data, bundle._build(REPO, SOURCE, "vm1_identities"))
+        self.assertNotEqual(data, bundle._build(REPO, "b"*40, "vm1_identities"))
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.assertEqual(z.namelist(), sorted(["sourceCommit", *(k+".py" for k in bundle.ROLES),
+                                                  *("payload/"+k for k in bundle.PAYLOAD)]))
+            self.assertEqual(z.read("sourceCommit"), SOURCE.encode())
+            for name in bundle.ROLES:
+                self.assertEqual(z.read(name+".py"), (REPO / "tooling" / (name+".py")).read_bytes())
+            for entry in ("__main__.py", "vm1_first_stage.py", "stage.pyz", "vm1_parent.py"):
+                self.assertNotIn(entry, z.namelist())
+        for entry in ("vm1_provision", "vm1_layout", "vm1_stage", None):
+            with zipfile.ZipFile(io.BytesIO(bundle._build(REPO, SOURCE, entry))) as z:
+                self.assertNotIn("vm1_identities.py", z.namelist())
+                self.assertNotIn("vm1_role_checks.py", z.namelist())
+        self.archive.write_bytes(data)
+        py = [sys.executable, "-I", "-B", "-S"]
+        opts = dict(capture_output=True, timeout=5, cwd=self.root, env={"LC_ALL":"C"})
+        self.assertNotEqual(subprocess.run([*py, str(self.archive), "prepare"], **opts).returncode, 0)
+        probe = "import sys; sys.path.insert(0,sys.argv[1]); import vm1_identities"
+        result = subprocess.run([*py, "-c", probe, str(self.archive)], **opts)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+        self.assertEqual(list(self.root.iterdir()), [self.archive])
+
     def test_unknown_entry_or_missing_module_is_rejected(self):
         with self.assertRaises(ValueError):
             bundle._build(REPO, SOURCE, "vm1_fixture")
@@ -129,7 +154,7 @@ for name, module in sys.modules.items():
 
         with patch.object(Path, "read_bytes", modified), patch.object(subprocess, "check_output", self.checkout(original)), \
                 patch.object(os, "geteuid", return_value=1500):
-            for mode in ([], ["--stage"], ["--supervisor"], ["--layout"]):
+            for mode in ([], ["--stage"], ["--supervisor"], ["--layout"], ["--roles"]):
                 with self.subTest(mode=mode), self.assertRaises(ValueError):
                     bundle.main([SOURCE, str(self.archive), *mode])
                 self.assertFalse(self.archive.exists())
