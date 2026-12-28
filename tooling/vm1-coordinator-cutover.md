@@ -527,6 +527,23 @@ retain the original pidfd and terminate the phase on any loss. A queued
 assignment proves neither the remote identity nor approval. These adapters
 cannot authenticate a remote session or provision their custodian.
 
+The optional [OpenSSH launcher](vm1_owner_client/FirstOwnerSsh.mts)
+uses only a profile supplied by the trusted application. It requires an
+absolute local identity path and a separate, prevalidated known-hosts
+file. The fixed command has no interactive input, shell on the client,
+forwarding or connection reuse. The caller must protect the executable,
+profile and files, and independently authenticate the account and host.
+The Windows tests cover argument construction with a simulated process.
+
+The [Linux receiver](vm1_owner_ssh.py) requires a separate custodian to
+verify the SSH session, the selected unprivileged command and account,
+its output destination and the owner mapping before admitting the peer.
+It checks both live process handles, parentage, socket ownership and
+kernel credentials. A single anonymous pipe carries the offer. Loss of
+the session or command ends delivery. The receiver cannot verify the
+remote desktop or issue an approval. There is no command registration,
+SSH configuration, live listener or credential provisioning here.
+
 The same desktop access must satisfy both authenticated MCP identity
 reads and the observation upgrade. Keep it on the desktop. Reacquisition,
 replacement, expiry, loss of custody and channel failure close the
@@ -540,10 +557,12 @@ repository root with filesystem writes, network and subprocesses disabled.
 ```sh
 node --permission --allow-fs-read=. --experimental-test-module-mocks --test --test-isolation=none tooling/vm1_owner_client/FirstOwnerDesktop.test.mjs
 node --permission --allow-fs-read=. --test --test-isolation=none tooling/vm1_owner_client/FirstOwnerProcess.test.mjs
+node --permission --allow-fs-read=. --test --test-isolation=none tooling/vm1_owner_client/FirstOwnerSsh.test.mjs
 ```
 
-On Linux, run `python3 -I -B -S tooling/vm1_owner_recipient_test.py`
-as an unprivileged user. These tests use a local process and private pipes.
+On Linux, run `python3 -I -B -S tooling/vm1_owner_recipient_test.py` and
+`python3 -I -B -S tooling/vm1_owner_ssh_test.py` as an unprivileged user.
+These tests use local processes, Unix sockets and private pipes.
 
 ### Negotiated transport in the Linux laboratory
 
