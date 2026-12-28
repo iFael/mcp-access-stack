@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { COMPANION_PROTOCOL_VERSION } from "@mcp-access-stack/edge-protocol";
 import { EdgeAccountStore, type AccountStorage } from "../src/control-plane/account-store.js";
 import { EdgeOwnerOAuth } from "../src/control-plane/owner-oauth.js";
 import { firstOwnerSession } from "../src/control-plane/vm1-owner-session.js";
@@ -31,7 +32,8 @@ const purpose = "vm1-first-session-v2";
 const challenge = () => Array.from(randomBytes(32), n => n.toString(16).padStart(2, "0")).join("");
 const denied = "First VM1 owner session unavailable";
 
-async function example(origin = "https://issuer.invalid/", client_name = "Disposable", redirect_uri = "http://127.0.0.1:32451/test") {
+async function example(origin = "https://issuer.invalid/", client_name = "Disposable",
+  redirect_uri = "http://127.0.0.1:32451/test", rotate = false) {
   const raw = new Store();
   const api = origin + "mcp";
   const config = { publicBaseUrl: new URL(origin), mcpPath: "/mcp", ownerSecret: challenge(),
@@ -57,13 +59,20 @@ async function example(origin = "https://issuer.invalid/", client_name = "Dispos
   const issued = await post("token", new URLSearchParams({ ...fields, code, grant_type: "authorization_code", code_verifier: verifier }));
   const { access_token, refresh_token } = await issued!.json() as { access_token: string; refresh_token: string };
   const revoke = (token = access_token) => post("revoke", new URLSearchParams({ token }));
+  let companionAccess = access_token;
+  if (rotate) {
+    const refreshed = await post("token", new URLSearchParams({ grant_type: "refresh_token", client_id, refresh_token, resource: api }));
+    expect(refreshed!.status).toBe(200);
+    companionAccess = (await refreshed!.json() as { access_token: string }).access_token;
+    expect(companionAccess === access_token).toBe(false);
+  }
   await revoke(refresh_token);
   const channel = new AbortController();
   const request = new Request(api, { signal: channel.signal, headers: { upgrade: "websocket", authorization: "Bearer " + access_token } });
   const scope = { kind: purpose, repositoryId, ownerId: owner.id, operationId: randomUUID(), action: "prepare",
     originSha, mainSha: "a".repeat(40), intentSha256: challenge(), challengeSha256: challenge(),
     issuedAt: Date.now() - 1000, expiresAt: Date.now() + 120000 };
-  return { observer, raw, config, scope, login, project, channel, request, revoke, clientKey: "owner:client:" + client_id };
+  return { observer, raw, config, scope, login, project, channel, request, revoke, companionAccess, clientKey: "owner:client:" + client_id };
 }
 
 class ProbeSocket extends EventTarget {
@@ -366,21 +375,26 @@ jest.unstable_mockModule("cloudflare:workers", () => ({
   DurableObject: class { constructor(protected readonly ctx: unknown) {} },
 }), { virtual: true });
 
-async function gatewayExample(productionShape = false, entry = false) {
+async function gatewayExample(productionShape = false, entry = false, deviceMode = "selected") {
   const { firstOwnerGateway } = await import("../src/control-plane/vm1-owner-gateway.js");
   const { MCP_CONTRACT_ROLLOUT_STORAGE_KEY, EXPECTED_MCP_CONTRACT_REVISION } =
     await import("../src/contract-compatibility.js");
-  const { raw, scope, config, request, project, clientKey } = await example(productionShape ? issuedBy : undefined);
+  const { raw, scope, config, request, project, clientKey, companionAccess } =
+    await example(productionShape ? issuedBy : undefined, undefined, undefined, deviceMode === "grant");
   if (productionShape) await raw.put(record, false);
   await raw.put(MCP_CONTRACT_ROLLOUT_STORAGE_KEY, { version: 1, activeContractRevision: EXPECTED_MCP_CONTRACT_REVISION });
   await raw.put("account:user-repositories:" + scope.ownerId, [repositoryId]);
   const primaries: ProbeSocket[] = [];
+  const companions: ProbeSocket[] = [];
   const work: Promise<unknown>[] = [];
   const token = challenge();
   let cold: Promise<unknown> | undefined;
   const context = {
-    storage: raw, getWebSockets: (tag?: string) => !tag || tag === "connector" ? primaries : [],
-    acceptWebSocket(socket: ProbeSocket) { socket.respond = () => {}; primaries.push(socket); },
+    storage: raw, getWebSockets: (tag?: string) => tag === "companion" ? companions : !tag || tag === "connector" ? primaries : [],
+    acceptWebSocket(socket: ProbeSocket, tags: string[]) {
+      socket.respond = () => {};
+      (tags.includes("companion") ? companions : primaries).push(socket);
+    },
     blockConcurrencyWhile(fn: () => Promise<unknown>) { cold = fn(); return cold; },
     waitUntil(p: Promise<unknown>) { work.push(p); },
   };
@@ -394,13 +408,38 @@ async function gatewayExample(productionShape = false, entry = false) {
     MCP_OWNER_REFRESH_TOKEN_TTL_SECONDS: String(config.refreshTokenTtlSeconds),
     MCP_OWNER_RESOURCE_NAME: config.resourceName,
   } as Parameters<typeof firstOwnerGateway>[1];
+  const custody = new AbortController();
+  const device = entry && await new EdgeAccountStore(raw).registerDevice(scope.ownerId, {
+    displayName: "Test", platform: "linux",
+  });
+  const selection = device && deviceMode !== "absent" ? {
+    ownerId: deviceMode === "owner" ? "usr_" + randomUUID() : scope.ownerId,
+    clientId: deviceMode === "client" ? "mcp-" + randomUUID() : clientKey.slice("owner:client:".length),
+    deviceId: deviceMode === "device" ? "dev_" + randomUUID() : device.id,
+    signal: custody.signal,
+  } : undefined;
   const bound = entry
-    ? { gateway: new (await import("../src/control-plane/vm1-owner-entry.js")).McpSession(ctx, env) } as ReturnType<typeof firstOwnerGateway>
+    ? { gateway: new (await import("../src/control-plane/vm1-owner-entry.js")).McpSession(ctx, env, selection) } as ReturnType<typeof firstOwnerGateway>
     : firstOwnerGateway(ctx, env);
   expect(cold).toBeDefined();
   await cold;
   const url = request.url;
   const authorization = request.headers.get("authorization")!;
+  const companion = () => bound.gateway.fetch(new Request(new URL("/companion", url),
+    { headers: { authorization: "Bearer " + companionAccess, upgrade: "websocket" } }));
+  async function readyCompanion(socket: ProbeSocket) {
+    if (!device) throw new Error("No test device");
+    bound.gateway.webSocketMessage(socket as unknown as WebSocket, JSON.stringify({ type: "companion-ready",
+      protocolVersion: COMPANION_PROTOCOL_VERSION, workspaces: [], materializations: [],
+      registration: { deviceId: device.id, displayName: "Test", platform: "linux", capabilities: [] } }));
+    await Promise.all(work);
+    expect(socket.attachment).toMatchObject({ role: "companion", ready: true, deviceId: device.id });
+  }
+  if (entry) {
+    const attempts = deviceMode === "overlap" ? [companion(), companion()] : [companion()];
+    for (const r of await Promise.all(attempts)) expect(r.status).toBe(101);
+    if (deviceMode !== "pending") await readyCompanion(companions[0]!);
+  }
   async function rename(expectedName: string, targetName: string, mode: "validate" | "apply") {
     const res = await bound.gateway.fetch(new Request(url, { method: "POST",
       headers: { authorization, "content-type": "application/json", accept: "application/json, text/event-stream" },
@@ -418,7 +457,8 @@ async function gatewayExample(productionShape = false, entry = false) {
     }));
     expect(r.status).toBe(200);
   };
-  return { bound, raw, request, scope, project, rename, logout, ctx, env, firstOwnerGateway, primaries, work, token, clientKey };
+  return { bound, raw, request, scope, project, rename, logout, ctx, env, firstOwnerGateway, primaries, work, token, clientKey,
+    companions, companion, readyCompanion, selection, custody };
 }
 
 describe("VM1 gateway fixture for the three disabled maintenance phases", () => {
@@ -642,9 +682,9 @@ describe("One-use VM1 session observation on the gateway", () => {
   });
 });
 
-async function linked(action = "prepare", setup = "ok") {
+async function linked(action = "prepare", setup = "ok", deviceMode?: string) {
   const { EXPECTED_MCP_CONTRACT_REVISION } = await import("../src/contract-compatibility.js");
-  const f = await gatewayExample(setup === "issuer" || setup === "entry", setup === "entry");
+  const f = await gatewayExample(setup === "issuer" || setup === "entry", setup === "entry", deviceMode);
   const { primaries, bound, request, token, work } = f;
   const { gateway } = bound;
   const scope = { ...f.scope, action };
@@ -906,8 +946,8 @@ describe("VM1 negotiated primary connector", () => {
   });
 });
 
-async function phaseRequest(action = "prepare", setup = "entry") {
-  const f = await linked(action, setup);
+async function phaseRequest(action = "prepare", setup = "entry", deviceMode?: string) {
+  const f = await linked(action, setup, deviceMode);
   const { scope, bound, request, env } = f;
   const { default: entry } = await import("../src/control-plane/vm1-owner-entry.js");
   const get = jest.fn(() => bound.gateway);
@@ -923,6 +963,74 @@ async function phaseRequest(action = "prepare", setup = "entry") {
 
 describe("Disabled first-owner entry", () => {
   workersResponses();
+  it.each(["absent", "owner", "client", "device", "grant", "epoch", "pending", "overlap", "revoked", "restored", "ambiguous", "withdrawn"])(
+    "requires the selected live companion before consuming the phase (%s)", async mode => {
+      const { call, companions, scope, raw, selection, custody, receive, packet, work } = await phaseRequest("prepare", "entry", mode);
+      if (mode === "withdrawn") custody.abort();
+      if (mode === "revoked") await new EdgeAccountStore(raw).revokeDevice(scope.ownerId, selection!.deviceId);
+      if (mode === "epoch") {
+        const key = "owner:credential-material:v1";
+        await raw.put(key, { ...raw.rows.get(key) as object, credentialVersion: randomUUID() });
+      }
+      if (mode === "restored" || mode === "ambiguous") {
+        const copy = new ProbeSocket();
+        copy.serializeAttachment(companions[0]!.attachment);
+        if (mode === "restored") companions.length = 0;
+        companions.push(copy);
+      }
+      expect((await call()).status).toBe(404);
+      expect(await raw.get("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBeUndefined();
+      receive(packet("stop"));
+      await Promise.all(work);
+    });
+  it("ignores unrelated closes and rolled-back device writes but records committed withdrawal", async () => {
+    const { call, bound, companion, companions, selection, raw, scope, ws, packet, receive, work } = await phaseRequest();
+    const accounts = Reflect.get(bound.gateway, "accountStore") as EdgeAccountStore;
+    expect((await call()).status).toBe(101);
+    expect((await companion()).status).toBe(101);
+    bound.gateway.webSocketClose(companions[1]! as unknown as WebSocket, 1000, "", true);
+    const marker = "vm1:first-owner:v1:" + scope.operationId + ":prepare";
+    const revoke = () => accounts.revokeDevice(scope.ownerId, selection!.deviceId);
+    raw.beforeCommit = () => { throw new Error("rollback"); };
+    await expect(revoke()).rejects.toThrow("rollback");
+    delete raw.beforeCommit;
+    receive(packet("probe", challenge(), 1));
+    await Promise.all(work);
+    expect(JSON.parse(ws.replies.at(-1)!)[1]).toBe("reply");
+    expect(typeof await raw.get(marker)).toBe("string");
+    await revoke();
+    expect(await raw.get(marker)).toBe(false);
+    expect(ws.replies.at(-1)).toBe(packet("stop"));
+  });
+  it.each(["close", "error", "withdrawn", "replaced", "reannounced", "closing", "during-ack"])(
+    "ends the observation on companion loss (%s)", async mode => {
+      const { call, bound, companions, companion, readyCompanion, custody, raw, scope, packet, ws, receive, work } = await phaseRequest();
+      expect((await call()).status).toBe(101);
+      const observer = Pair.latest;
+      const current = companions[0]!;
+      const socket = current as unknown as WebSocket;
+      if (mode === "close") bound.gateway.webSocketClose(socket, 1000, "", true);
+      if (mode === "error") bound.gateway.webSocketError(socket, new Error("test"));
+      if (mode === "withdrawn") custody.abort();
+      if (mode === "replaced" || mode === "reannounced") {
+        if (mode === "replaced") expect((await companion()).status).toBe(101);
+        await readyCompanion(companions.at(-1)!);
+        expect(await raw.get("vm1:first-owner:v1:" + scope.operationId + ":prepare")).toBe(false);
+      }
+      if (mode === "closing" || mode === "during-ack") {
+        if (mode === "closing") current.readyState = 2;
+        else observer.respond = frame => {
+          current.readyState = 2;
+          observer.message(frame.replace("owner-probe", "owner-ack"));
+        };
+        receive(packet("probe", challenge(), 1));
+        await Promise.all(work);
+      }
+      expect(observer.readyState).toBe(3);
+      expect(ws.replies.at(-1)).toBe(packet("stop"));
+      expect(ws.replies.some(reply => JSON.parse(reply)[1] === "reply")).toBe(false);
+      expect((await call()).status).toBe(404);
+    });
   it("keeps the registered worker closed to a new proposal and requires the exact environment", async () => {
     const { default: registered } = await import("../src/index.js");
     const { get, call, env, parts, request, receive, packet, work } = await phaseRequest();

@@ -582,6 +582,24 @@ an isolated actor with synthetic accounts and no outgoing network access.
 The actor inherits the normal RPC surface and claims the guarded writers
 and connector together, once, during construction.
 
+The trusted test harness must supply the [owner, client and device](../services/mcp-edge-gateway/src/control-plane/vm1-owner-device.ts)
+and a separate signal for loss of custody before the Companion connects.
+The alternate entry refuses an observation if that selection is missing.
+Only the normal authenticated Companion upgrade can associate a new
+socket with the selected client. The observation requires the same
+access grant, credential version and one ready socket for the active
+device. Check these inside the transaction that consumes the phase
+marker and again during each probe. The gateway retains the revocation
+key and credential version for comparison. Keep the bearer on the client
+and the gateway, away from the host relay.
+
+A replacement socket, restored attachment, committed device revocation
+or loss of the selected connection cannot resume a phase. An ordinary
+refresh token revocation alone does not establish withdrawal of its
+access grant. Check the access grant itself. The selection and withdrawal
+signal still need an independent trusted source. The registered Worker
+has no such binding and cannot run this test.
+
 The test owner upgrades the same `GET /mcp` with its own bearer and
 `X-MCP-VM1-Observation`. Join these fields with a single dot, in order:
 `first-v2`, operation UUID, phase, main SHA, intent digest, challenge digest,

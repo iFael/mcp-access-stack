@@ -10,6 +10,7 @@ import { claimFirstOwnerWriters } from "./gateway-owner-storage.js";
 import { EdgeOwnerOAuth } from "./owner-oauth.js";
 import { edgeOwnerSettings } from "./runtime.js";
 import { firstOwnerPin, firstOwnerProposal, firstOwnerSession } from "./vm1-owner-session.js";
+import { selectedDevice, type OwnerDevice } from "./vm1-owner-device.js";
 import { createOwnerTransport } from "./vm1-owner-transport.js";
 import { observationDenied, requestsObservation } from "./vm1-session-pilot.js";
 
@@ -38,10 +39,13 @@ function proposal(request: Request, env: EdgeGatewayEnv) {
 // Keep the inherited connector and RPC surface on the one writer-bound
 // gateway. The actor never exports the storage, reader or opening capability.
 export class McpSession extends Gateway {
-  constructor(ctx: DurableObjectState, env: EdgeGatewayEnv) {
+  readonly #device: ReturnType<typeof selectedDevice> | undefined;
+
+  constructor(ctx: DurableObjectState, env: EdgeGatewayEnv, selection?: OwnerDevice) {
     const raw = ctx.storage;
     const config = edgeOwnerSettings(env);
-    const observer = firstOwnerSession(raw, config);
+    const device = selection && selectedDevice(ctx, selection);
+    const observer = firstOwnerSession(raw, config, undefined, device?.verify);
     const transport = createOwnerTransport(raw, observer);
     const finish = claimFirstOwnerWriters(raw, observer.storage, transport);
     try {
@@ -49,6 +53,7 @@ export class McpSession extends Gateway {
     } finally {
       if (!finish()) throw new Error("VM1 observation unavailable");
     }
+    this.#device = device;
     const identity = new EdgeOwnerOAuth({
       get: key => observer.storage.get(key),
       async put() { throw new Error("Read only"); },
@@ -56,10 +61,10 @@ export class McpSession extends Gateway {
     }, config);
     upgrades.set(this, async request => {
       const fields = proposal(request, env);
-      if (!fields) return observationDenied();
+      if (!fields || !device || device.signal.aborted) return observationDenied();
       let session: Awaited<ReturnType<typeof transport.match>> | undefined;
       try {
-        const proof = new Request(request.url, { signal: request.signal,
+        const proof = new Request(request.url, { signal: AbortSignal.any([request.signal, device.signal]),
           headers: { authorization: fields.authorization, upgrade: "websocket" } });
         session = await transport.match(proof, async () => {
           const owner = await identity.authenticate(proof);
@@ -78,7 +83,20 @@ export class McpSession extends Gateway {
 
   override async fetch(request: Request) {
     if (requestsObservation(request)) return upgrades.get(this)?.(request) ?? observationDenied();
+    if (this.#device && new URL(request.url).pathname === "/companion") {
+      return this.#device.accept(request, () => super.fetch(request), issuer + "companion");
+    }
     return super.fetch(request);
+  }
+
+  override webSocketClose(socket: WebSocket, code: number, reason: string, clean: boolean) {
+    this.#device?.closed(socket);
+    super.webSocketClose(socket, code, reason, clean);
+  }
+
+  override webSocketError(socket: WebSocket, error: unknown) {
+    this.#device?.closed(socket);
+    super.webSocketError(socket, error);
   }
 }
 
