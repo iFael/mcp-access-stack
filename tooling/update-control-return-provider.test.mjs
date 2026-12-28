@@ -13,6 +13,13 @@ const urls = [root + "deployments", root + "versions?deployable=true"];
 const token = "synthetic-not-a-credential";
 const start = 1800000000000;
 const bad = "inconclusive_response";
+const causes = new Set([
+  "settings", "clock", "request", "timeout", "response_target", "stream", "rate_signal", "different_origin",
+  "not_observed", "unexpected", "http_access", "http_not_found", "http_request", "http_server", "http_status",
+  "partial", "media_type", "body_missing", "declared_size", "body_size", "body_length", "utf8", "json",
+  "duplicate_keys", "number_encoding", "success", "errors", "messages", "envelope", "pagination",
+  "deployment_list", "deployment_order", "traffic", "version_list",
+]);
 const data = () => [
   { success: true, errors: [], messages: [], result: { deployments: [
     { id: deployment, strategy: "percentage", created_on: "2026-12-20T12:00:00Z",
@@ -32,7 +39,7 @@ function reply(body, url, init = {}) {
   return Object.defineProperty(response, "url", { value: url });
 }
 
-async function run({ reason, count = 2, modify = () => {}, respond = (doc, url) => reply(doc, url),
+async function run({ reason, cause, count = 2, modify = () => {}, respond = (doc, url) => reply(doc, url),
   options = {} } = {}) {
   const docs = data(), calls = [];
   modify(...docs);
@@ -42,7 +49,9 @@ async function run({ reason, count = 2, modify = () => {}, respond = (doc, url) 
       calls.push([url, init, init.signal.aborted]);
       return respond(docs[n], url, n, init);
     }, ...options });
-  assert.deepEqual(result, reason ? { status: "unverified", reason, activeAt100: false,
+  if (reason) assert.ok(causes.has(result.cause));
+  assert.deepEqual(result, reason ? { status: "unverified", reason, cause: cause ?? result.cause,
+    phase: ["setup", "deployment", "eligibility"][count], activeAt100: false,
     latestDeployable: false, authorizes: false }
     : { status: "observed", activeAt100: true, latestDeployable: true, authorizes: false });
   assert.ok(Object.isFrozen(result));
@@ -200,7 +209,9 @@ test("malformed inputs and a throwing clock cannot escape the fixed report", asy
     const result = await inspectReturn(input);
     assert.equal(result.status, "unverified");
     assert.ok(["configuration", bad].includes(result.reason));
-    assert.deepEqual(result, { status: "unverified", reason: result.reason, activeAt100: false,
+    assert.ok(causes.has(result.cause));
+    assert.deepEqual(result, { status: "unverified", reason: result.reason, cause: result.cause,
+      phase: "setup", activeAt100: false,
       latestDeployable: false, authorizes: false });
   }
   await run({ options: { now: () => { throw Error(token); } }, reason: bad, count: 0 });
@@ -229,3 +240,62 @@ test("metadata and provider-controlled injection strings never reach the result"
   assert.equal(JSON.stringify(report),
     '{"status":"observed","activeAt100":true,"latestDeployable":true,"authorizes":false}');
 });
+
+for (const n of [0,1]) {
+  const prefix = n ? "eligibility" : "deployment";
+  const exercise = (cause, generate, reason = bad) => run({reason,cause,count:n+1,
+    respond:(doc,url,i) => i===n ? generate(doc,url) : reply(doc,url)});
+  for (const [status,cause] of [[204,"http_status"],[206,"partial"],[400,"http_request"],
+    [401,"http_access"],[403,"http_access"],[404,"http_not_found"],[418,"http_request"],
+    [429,"rate_signal"],[500,"http_server"],[503,"http_server"]]) {
+    test(prefix + " groups " + status + " without details", () => exercise(cause, (_,url) =>
+      reply(new Response(status===204 ? null : "::error::should never appear", {status}),url),
+    status===429 ? "rate_limit" : bad));
+  }
+  for(const [cause, mutate] of Object.entries({
+    errors:d=>d.errors.push({message:"::warning::"+token}),
+    messages:d=>d.messages.push({message:"private@example.test"}),
+    success:d=>d.success=false, envelope:d=>d.result=null,
+    pagination:d=>d.result_info={page:2},
+  })) test(prefix+" identifies "+cause,()=>exercise(cause,(doc,url)=>{mutate(doc); return reply(doc,url);}));
+  for(const [cause, raw] of Object.entries({
+    json:()=>"{", utf8:()=>Buffer.from([0xff]), duplicate_keys:doc=>'{"succe\\u0073s":true,'+JSON.stringify(doc).slice(1),
+    number_encoding:doc=>JSON.stringify(doc).replace(n ? "109" : "100",n?"109.00000000000000001":"100.00000000000000001"),
+  })) test(prefix+" identifies "+cause,()=>exercise(cause,(doc,url)=>reply(new Response(
+    raw(doc),{headers:{"content-type":"application/json"}}),url)));
+  test(prefix+" rejects external control of error labels",async()=>{
+    await exercise("request",()=>{throw "http_access";},"transport");
+    await exercise("unexpected",()=>({get redirected(){throw {cause:"http_access",reason:token};}}));
+  });
+}
+test("absence, mismatch and malformed data remain separate", async () => {
+  await run({count:1,reason:"origin_mismatch",cause:"different_origin",modify:a=>a.result.deployments[0].id=other.slice(0,-1)+"f"});
+  await run({count:1,reason:bad,cause:"deployment_list",modify:a=>a.result.deployments[0].strategy="other"});
+  await run({count:1,reason:bad,cause:"deployment_order",modify:a=>a.result.deployments.reverse()});
+  await run({count:1,reason:bad,cause:"traffic",modify:a=>a.result.deployments[0].versions[0].percentage=99});
+  await run({reason:"version_not_observed",cause:"not_observed",modify:(_,b)=>b.result.items=[]});
+  await run({reason:bad,cause:"version_list",modify:(_,b)=>b.result.items[0].number=0});
+});
+
+for (const n of [0,1]) {
+  const literal = n ? '"number":109' : '"percentage":100';
+  const original = n ? "109" : "100";
+  function sample(number, valid) {
+    return run({...(valid ? {} : { reason: bad, count: n+1 }), respond(doc,url,i){
+      const text=JSON.stringify(doc);
+      const changed=i===n ? text.replace(literal, literal.split(":")[0]+":"+number) : text;
+      return reply(new Response(changed,{headers:{"content-type":"application/json"}}),url);
+    }});
+  }
+  test((n ? "version" : "percentage")+" accepts exact base-ten integers",async()=>{
+    for(const raw of [n?"1.09e2":"1e2",original+"E+000",original+".0000e0","0.00"+original+"E+5",
+      original+"0000e-4",original+"0".repeat(4096)+"E-4096"])
+      await sample(raw,true);
+  });
+  test((n ? "version" : "percentage")+" rejects lossy, unsafe and malformed exponents",async()=>{
+    for(const raw of [original+".00000000000000001E0",original+"00000000000000001e-17",
+      original+"0".repeat(4095)+"1e-4096", "9007199254740993e0","0e2","-1e2","1e9999999999999999999",
+      "1e-9999999999999999999","1.e2","01e2","1e+","1.1e0",'"1e2"'])
+      await sample(raw,false);
+  });
+}
