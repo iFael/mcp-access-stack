@@ -10,7 +10,8 @@ import { claimFirstOwnerWriters } from "./gateway-owner-storage.js";
 import { EdgeOwnerOAuth } from "./owner-oauth.js";
 import { edgeOwnerSettings } from "./runtime.js";
 import { firstOwnerPin, firstOwnerProposal, firstOwnerSession } from "./vm1-owner-session.js";
-import { selectedDevice, type OwnerDevice } from "./vm1-owner-device.js";
+import { selectedDevice } from "./vm1-owner-device.js";
+import { preparePhase, type OwnerPhase } from "./vm1-owner-phase.js";
 import { createOwnerTransport } from "./vm1-owner-transport.js";
 import { observationDenied, requestsObservation } from "./vm1-session-pilot.js";
 
@@ -38,15 +39,18 @@ function proposal(request: Request, env: EdgeGatewayEnv) {
 
 // Keep the inherited connector and RPC surface on the one writer-bound
 // gateway. The actor never exports the storage, reader or opening capability.
-export class McpSession extends Gateway {
+class PhaseGateway extends Gateway {
   readonly #device: ReturnType<typeof selectedDevice> | undefined;
 
-  constructor(ctx: DurableObjectState, env: EdgeGatewayEnv, selection?: OwnerDevice) {
+  constructor(ctx: DurableObjectState, env: EdgeGatewayEnv, selection?: ReturnType<typeof preparePhase>) {
     const raw = ctx.storage;
     const config = edgeOwnerSettings(env);
     const device = selection && selectedDevice(ctx, selection);
-    const observer = firstOwnerSession(raw, config, undefined, device?.verify);
-    const transport = createOwnerTransport(raw, observer);
+    const observer = firstOwnerSession(raw, config, undefined, device?.verify, device?.waiting);
+    const transport = createOwnerTransport(raw, observer, selection && device ? {
+      signal: device.signal, ready: selection.ready, stop: selection.stop,
+      wait: async key => await device.pin() && selection.wait(key),
+    } : { signal: AbortSignal.abort(), ready: () => false, wait: () => false, stop() {} });
     const finish = claimFirstOwnerWriters(raw, observer.storage, transport);
     try {
       super(ctx, env);
@@ -61,7 +65,7 @@ export class McpSession extends Gateway {
     }, config);
     upgrades.set(this, async request => {
       const fields = proposal(request, env);
-      if (!fields || !device || device.signal.aborted) return observationDenied();
+      if (!fields || !device || !selection || device.signal.aborted) return observationDenied();
       let session: Awaited<ReturnType<typeof transport.match>> | undefined;
       try {
         const proof = new Request(request.url, { signal: AbortSignal.any([request.signal, device.signal]),
@@ -70,7 +74,9 @@ export class McpSession extends Gateway {
           const owner = await identity.authenticate(proof);
           if (owner.ownerScope !== "owner" || owner.scopes.length !== 1 ||
               owner.scopes[0] !== "workspaces:read" || !owner.userId) throw new Error("Unavailable");
-          return firstOwnerPin(fields.value, owner.userId);
+          const pin = await firstOwnerPin(fields.value, owner.userId);
+          if (owner.userId !== selection.ownerId || !selection.matches(pin.input)) throw new Error("Unavailable");
+          return pin;
         });
         if (request.signal.aborted || session.signal.aborted) throw new Error("Unavailable");
         return new Response(null, { status: 101, webSocket: session.peer, headers: { "cache-control": "no-store" } });
@@ -98,6 +104,25 @@ export class McpSession extends Gateway {
     this.#device?.closed(socket);
     super.webSocketError(socket, error);
   }
+}
+
+// Cloudflare calls only (ctx, env). Without a prior in-process selection the
+// alternate entry cannot negotiate a phase or fall back to the historical pilot.
+export class McpSession extends PhaseGateway {
+  constructor(ctx: DurableObjectState, env: EdgeGatewayEnv) { super(ctx, env); }
+}
+
+export function forOwnerPhase(input: OwnerPhase): typeof McpSession {
+  const phase = preparePhase(input);
+  let claimed = false;
+  return class extends PhaseGateway {
+    constructor(ctx: DurableObjectState, env: EdgeGatewayEnv) {
+      if (claimed || ctx.getWebSockets("connector").length || ctx.getWebSockets("companion").length ||
+          !ctx.id.equals(env.MCP_SESSION.idFromName(EDGE_SESSION_NAME))) phase.stop();
+      claimed = true;
+      super(ctx, env, phase);
+    }
+  };
 }
 
 export default {

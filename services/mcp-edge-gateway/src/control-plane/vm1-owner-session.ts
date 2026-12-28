@@ -148,6 +148,8 @@ function reader(tx: AccountStorage, watch: Set<string>): AccountStorage {
   };
 }
 
+export { current as currentFirstOwner, reader as firstOwnerReader };
+
 // Only the original authenticated upgrade may receive the client endpoint.
 // A request signal alone can remain open after a client has disappeared.
 function ownerConnection(active: Observation, scope: string) {
@@ -266,7 +268,8 @@ async function verifyPilotClient(tx: AccountStorage, pin: Pin, name: string, iss
 
 /** Instantiate once per authority actor. Never expose storage or open to callers. */
 export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthConfig,
-  pilot?: Readonly<{ clientName: string; checks: number }>, device?: DeviceCheck) {
+  pilot?: Readonly<{ clientName: string; checks: number }>, device?: DeviceCheck,
+  waiting?: Pick<Observation, "watch" | "stop">) {
   const publicBaseUrl = new URL(trusted.publicBaseUrl.href);
   ensure(publicBaseUrl.protocol === "https:" && publicBaseUrl.href === publicBaseUrl.origin + "/" &&
     trusted.mcpPath === "/mcp" && trusted.scopes.includes("workspaces:read"));
@@ -291,7 +294,10 @@ export function firstOwnerSession(raw: AtomicStorage, trusted: EdgeOwnerOAuthCon
       });
       const affected = active && !active.signal.aborted && [...writes].some(key => active?.watch.has(key)) ? active : undefined;
       if (affected) await tx.put(affected.marker, false);
-      return { value, affected };
+      // Before opening, withdraw the pending delivery on commit only. There
+      // is no phase marker yet and a rollback cannot invalidate the wait.
+      const pending = waiting && [...writes].some(key => waiting.watch.has(key)) ? waiting : undefined;
+      return { value, affected: affected ?? pending };
     });
     affected?.stop();
     return value;

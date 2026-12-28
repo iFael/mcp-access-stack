@@ -40,7 +40,14 @@ function ensure(value: unknown): asserts value {
   if (!value) throw unavailable();
 }
 
-export function createOwnerTransport(rawStore: DurableObjectStorage, observer: Observer) {
+type Phase = {
+  signal: AbortSignal;
+  ready(runtime: ConnectorRuntimeIdentity): boolean;
+  wait(key: OwnerBinding): boolean | Promise<boolean>;
+  stop(): void;
+};
+
+export function createOwnerTransport(rawStore: DurableObjectStorage, observer: Observer, phase?: Phase) {
   let link: Link | undefined;
   let active: Attempt | undefined;
 
@@ -68,6 +75,7 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
     clearTimeout(slot.timer);
     slot.stop.abort();
     slot.session?.close();
+    phase?.stop();
     if (notify && slot.link.socket.readyState === WebSocket.OPEN) {
       try {
         slot.link.socket.send(ownerFrame(slot.key, ["stop"]));
@@ -79,8 +87,10 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
   function disconnect(socket?: WebSocket, closeCode?: number) {
     if (socket && link?.socket !== socket) return;
     const negotiated = link?.identity !== undefined;
+    const offered = link !== undefined;
     link = undefined;
     end(active);
+    if (offered) phase?.stop();
     // The hibernation API may deliver the peer's Close while still CLOSING.
     // Revoke first. Only answer an actual normal close of the negotiated link.
     if (negotiated && closeCode === 1000 && socket?.readyState === WebSocket.CLOSING) {
@@ -93,6 +103,7 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
   }
   function offer(socket: WebSocket, read: Link["read"]) {
     disconnect();
+    if (phase?.signal.aborted) return {};
     const hello = crypto.randomUUID();
     link = { socket, hello, read, spent: new Set() };
     return { vm1ObservationV1: hello };
@@ -103,6 +114,7 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
     if (duplicate || link.identity || !snapshot || offerId(raw, "connector-ready") !== link.hello) {
       return disconnect(socket);
     }
+    if (phase && !phase.ready(snapshot.runtime)) phase.stop();
     link.snapshot = JSON.stringify(snapshot);
     link.identity = {
       hello: link.hello,
@@ -198,9 +210,12 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
           stop: new AbortController(),
           last: now,
           expires: key.until,
-          busy: false,
+          busy: !!phase,
         };
         confirmed(slot);
+        if (phase && (phase.signal.aborted || !await phase.wait(key))) return end(slot);
+        live(slot);
+        slot.busy = false;
         // Let the private caller release the proposal only once this actor
         // actually has the matching wait. This conveys no owner observation.
         current.socket.send(ownerFrame(key, ["waiting"]));
@@ -232,6 +247,7 @@ export function createOwnerTransport(rawStore: DurableObjectStorage, observer: O
   function receive(socket: WebSocket, raw: string) {
     if (link?.socket === socket && raw.startsWith(ownerFramePrefix)) return processFrame(link, raw);
   }
+  phase?.signal.addEventListener("abort", () => end(active), { once: true });
   const ownsWriters = (raw: DurableObjectStorage, storage: unknown) =>
     raw === rawStore && storage === observer.storage;
   return Object.freeze({ admits, offer, ready, open, match, receive, disconnect, ownsWriters });

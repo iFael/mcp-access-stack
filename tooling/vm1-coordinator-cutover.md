@@ -623,7 +623,23 @@ and connector together, once, during construction.
 
 The trusted test harness must supply the [owner, client and device](../services/mcp-edge-gateway/src/control-plane/vm1-owner-device.ts)
 and a separate signal for loss of custody before the Companion connects.
-The alternate entry refuses an observation if that selection is missing.
+Use the isolated `forOwnerPhase` factory before constructing the actor.
+The [phase selection](../services/mcp-edge-gateway/src/control-plane/vm1-owner-phase.ts)
+binds exactly one operation, phase, main SHA, primary connector instance,
+generation and catalog revision. It requires a fresh actor for the fixed
+singleton. Never restore an earlier choice from a socket or resume a
+selection after a restart. Without the selection the alternate actor
+cannot negotiate the observation.
+
+Before acknowledging the wait, the gateway pins the original Companion
+socket and its receipt. It reads the identity and device in a transaction
+and watches for changes from that point. It takes a separate supervisor
+witness once, without passing the connector's proposed values to the
+witness. The witness must already bind the same target, scope digest and
+deadline. A committed change or loss of either signal ends the attempt.
+A rolled-back transaction does not withdraw it. No request can supply
+the selection, the witness or an approval.
+
 Only the normal authenticated Companion upgrade can associate a new
 socket with the selected client. The observation requires the same
 access grant, credential version and one ready socket for the active
