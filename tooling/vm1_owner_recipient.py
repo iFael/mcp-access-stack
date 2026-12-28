@@ -11,14 +11,15 @@ import socket
 import threading
 
 from sealed_admin_transport import CREDENTIALS
-from vm1_authority import compact, document, require
+from vm1_authority import compact, digest, document, require
 from vm1_connector_peer import private_delivery
 
 
 @contextmanager
-def supervised_recipient(scope, *, writer, status, pid, uid, gid, pidfd, sessionfd=None):
+def supervised_recipient(scope, *, writer, status, pid, uid, gid, pidfd, sessionfd=None, selection=False):
     """Consume one already queued assignment. Any further event withdraws it."""
     with writer, status:
+        require(type(selection) is bool and (not selection or sessionfd is not None))
         require(type(status) is socket.socket and status.family == socket.AF_UNIX
                 and status.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_SEQPACKET
                 and status.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
@@ -51,7 +52,7 @@ def supervised_recipient(scope, *, writer, status, pid, uid, gid, pidfd, session
         require(pending.poll(0) == [(status.fileno(), select.POLLIN)])
         raw, ancillary, flags, _ = status.recvmsg(384, socket.CMSG_LEN(CREDENTIALS.size))
         require(not flags and ancillary == [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, CREDENTIALS.pack(pid, uid, gid))])
-        require(raw == compact(dict(kind="vm1-recipient-v1", ownerId=scope["ownerId"],
+        require(raw == compact(dict(kind="vm1-selector-v1" if selection else "vm1-recipient-v1", ownerId=scope["ownerId"],
                                     operationId=scope["operationId"], action=scope["action"], mainSha=scope["mainSha"],
                                     pipe=[pipe.st_dev, pipe.st_ino])))
         closed = used = False
@@ -82,6 +83,19 @@ def supervised_recipient(scope, *, writer, status, pid, uid, gid, pidfd, session
 
         live()
         with private_delivery(scope, authenticated_owner=document(raw)["ownerId"], writer=writer) as deliver:
+            if selection:
+                # Separate fixed SSH output, no intent, challenge or approval.
+                packet = compact(["vm1-seen-v1", scope["operationId"], scope["action"], scope["mainSha"],
+                                  digest(compact(list(scope.values()))), scope["expiresAt"]]) + b"\n"
+                live()
+                require(len(packet) <= select.PIPE_BUF and os.write(writer.fileno(), packet) == len(packet))
+                try:
+                    live()
+                    yield watch, live
+                finally:
+                    stop()
+                return
+
             def connect(join):
                 nonlocal channel, used
                 sent = False

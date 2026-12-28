@@ -7,6 +7,7 @@ the anonymous read end. Neither this transport nor SSH can issue a decision.
 from array import array
 from contextlib import contextmanager
 import fcntl
+import json
 import os
 from pathlib import Path
 import select
@@ -14,7 +15,7 @@ import socket
 import stat
 import time
 
-from maintenance_with_sealed_slot import TTL_MS
+from maintenance_with_sealed_slot import TTL_MS, DIGEST, matches
 from sealed_admin_transport import CREDENTIALS
 from vm1_authority import compact, document, protected_directory, require
 from vm1_connector_peer import SO_PEERPIDFD
@@ -74,7 +75,7 @@ def _expect(watch, fd, deadline):
 
 
 @contextmanager
-def ssh_recipient(scope, *, listener, session, sessionfd, child, childfd, uid, gid):
+def ssh_recipient(scope, *, listener, session, sessionfd, child, childfd, uid, gid, selection=False):
     """Consume the supervisor's existing, protected, single-use Unix listener."""
     deadline = time.monotonic_ns() + LIVE_MS * 1_000_000
     _lineage(session, sessionfd, child, childfd)
@@ -112,7 +113,14 @@ def ssh_recipient(scope, *, listener, session, sessionfd, child, childfd, uid, g
             _expect(watch, status.fileno(), deadline)
             require(_lineage(session, sessionfd, child, childfd))
             with supervised_recipient(scope, writer=writer, status=status, pid=child,
-                                      uid=uid, gid=gid, pidfd=childfd, sessionfd=sessionfd) as (connect, live):
+                                      uid=uid, gid=gid, pidfd=childfd, sessionfd=sessionfd, selection=selection) as (connect, live):
+                if selection:
+                    def attach(pending):
+                        _pin(sessionfd, session)
+                        connect(pending)
+                        live()
+                    yield attach, live
+                    return
                 def rendezvous(join):
                     _pin(sessionfd, session)
                     channel = connect(join)
@@ -121,7 +129,7 @@ def ssh_recipient(scope, *, listener, session, sessionfd, child, childfd, uid, g
                 yield rendezvous, live
 
 
-def relay_ssh_output(status, *, owner, uid, gid):
+def relay_ssh_output(status, *, owner, uid, gid, selection=False):
     """Run only in the fixed, authenticated SSH command. No shell or stdin."""
     with status:
         parent = os.getppid()
@@ -146,14 +154,14 @@ def relay_ssh_output(status, *, owner, uid, gid):
                 _pin(parentfd, parent)
                 _pin(hostfd, pid)
                 require(os.getppid() == parent)
-                _relay(status, owner, parentfd, hostfd)
+                _relay(status, owner, parentfd, hostfd, selection)
             finally:
                 os.close(hostfd)
         finally:
             os.close(parentfd)
 
 
-def _relay(status, owner, parentfd, hostfd):
+def _relay(status, owner, parentfd, hostfd, selection=False):
     watch = select.poll()
     for fd in (hostfd, parentfd, status):
         watch.register(fd, select.POLLIN | select.POLLRDHUP)
@@ -184,11 +192,18 @@ def _relay(status, owner, parentfd, hostfd):
         limit = time.monotonic_ns() + budget * 1_000_000
         watch.register(raw, select.POLLIN)
         require(not watch.poll(0))
-        bound = compact(dict(kind="vm1-recipient-v1", ownerId=owner, **target, pipe=[info.st_dev, info.st_ino]))
+        bound = compact(dict(kind="vm1-selector-v1" if selection else "vm1-recipient-v1", ownerId=owner, **target, pipe=[info.st_dev, info.st_ino]))
         require(status.send(bound) == len(bound))
         _expect(watch, raw, min(deadline, limit))
         record = os.read(raw, 393)
         prefix = b'["first-v2.' + ".".join(target.values()).encode("ascii") + b"."
+        if selection:
+            values = json.loads(record.decode("ascii"))
+            require(type(values) is list and len(values) == 6)
+            pin = values[4]
+            require(matches(DIGEST, pin) and pin != "0"*64)
+            prefix = compact(["vm1-seen-v1", *target.values(), pin, expiry]) + b"\n"
+            require(record == prefix)
         require(0 < len(record) <= 392 and record.endswith(b"\n") and all(32 <= n <= 126 for n in record[:-1])
                 and record.startswith(prefix) and not watch.poll(0))
         require(time.time_ns() // 1_000_000 < expiry and time.monotonic_ns() < limit

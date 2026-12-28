@@ -87,6 +87,10 @@ export function receiveOwnerOffer(peer: Socket, port: ReturnType<typeof createVm
 // observation for that generation without affecting ordinary MCP calls.
 export function createVm1ConnectorObservation(): Vm1OwnerPort {
   const port = createVm1OwnerPort();
+  return watchOwnerPort(port, (peer) => receiveOwnerOffer(peer, port));
+}
+
+export function watchOwnerPort(port: Vm1OwnerPort, receive: (peer: Socket) => void): Vm1OwnerPort {
   const attempted = new Set<string>();
   let disconnect: (() => void) | undefined;
   return {
@@ -138,7 +142,7 @@ export function createVm1ConnectorObservation(): Vm1OwnerPort {
             next.once("close", () => {
               if (peer === next) peer = undefined;
             });
-            receiveOwnerOffer(next, port);
+            receive(next);
           } catch {
             close();
           }

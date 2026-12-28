@@ -4,7 +4,7 @@ import { ChildProcess } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
-import { sshDelivery } from "./FirstOwnerSsh.mts";
+import { readSelection, sshDelivery, sshSelection } from "./FirstOwnerSsh.mts";
 
 assert(process.permission && !process.permission.has("net") && !process.permission.has("child") &&
   !process.permission.has("fs.write"));
@@ -71,3 +71,53 @@ for (const [name, change] of Object.entries({
       /Private transport unavailable/);
   });
 }
+
+for (const platform of ["linux", "win32"])
+  for (const fault of ["close", "duplicate", "expired", "target", "extra", "wrong-role", "wrong-pin"]) {
+    test("private preselection " + platform + " " + fault, async () => {
+      const owner = new AbortController(),
+        target = profile(platform);
+      const child = new ChildProcess();
+      child.stdin = null;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.stdio = [null, child.stdout, child.stderr];
+      child.kill = () => true;
+      const source = sshSelection(
+        target,
+        (binary, args, options) => {
+          assert.equal(args.at(-1), "vm1-owner-selection-v1");
+          assert.deepEqual(options.stdio, ["ignore", "pipe", "pipe"]);
+          return child;
+        },
+        owner.signal,
+      );
+      const expected = { operationId: "test", action: "activate", mainSha: "c".repeat(40) };
+      const pin = "1".repeat(64),
+        until = Date.now() + 50_000;
+      const promise = readSelection(source, expected);
+      await turn();
+      const line =
+        JSON.stringify([
+          fault === "wrong-role" ? "first-v2" : "vm1-seen-v1",
+          fault === "target" ? "other" : "test",
+          "activate",
+          expected.mainSha,
+          fault === "wrong-pin" ? "0".repeat(64) : pin,
+          fault === "expired" ? Date.now() - 1 : until,
+        ]) + "\n";
+      child.stdout.write(line.slice(0, 10));
+      child.stdout.write(line.slice(10) + (fault === "extra" ? "x" : ""));
+      if (["close", "duplicate"].includes(fault)) {
+        const selection = await promise;
+        assert.equal(selection.pin, pin);
+        assert.equal(selection.until, until);
+        assert(!selection.lost.aborted);
+        if (fault === "duplicate") child.stdout.write(line);
+        else owner.abort();
+        await turn();
+        assert(selection.lost.aborted);
+      } else await assert.rejects(promise, /Private transport unavailable/);
+      owner.abort();
+    });
+  }
