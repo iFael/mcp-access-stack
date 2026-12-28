@@ -6,6 +6,8 @@ from pathlib import Path
 import socket
 import sqlite3
 import stat
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,7 +19,7 @@ if __name__ == "__main__":
 import maintenance_with_sealed_slot as sealed
 import vm1_package as sealed_package
 from sealed_admin_policy import ControllerPolicy
-from sealed_admin_transport import serve_bound_request
+from sealed_admin_transport import serve_bound_request, serve_request
 from vm1_authority import compact, digest
 from vm1_coordinator import prepare, reconcile
 from vm1_coordinator_admission import report
@@ -63,6 +65,44 @@ class Focal(unittest.TestCase):
     def test_wrong_kernel_uid(self):
         self.packet.uid += 1
         self.denied()
+
+    def test_wrong_kernel_gid(self):
+        self.packet.sender_gid += 1
+        self.denied()
+
+    def test_packet_credentials_required(self):
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with a, b:
+            a.sendall(compact(self.request))
+            self.assertEqual(serve_request(b, expected_uid=os.getuid(), expected_gid=os.getgid(),
+                                           perform=self.policy.perform), "blocked")
+        self.claim.assert_not_called()
+
+    def test_attached_files_and_truncated_messages_refused(self):
+        raw = compact(self.request)
+        for attached in (False, True):
+            a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with a, b:
+                b.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                before = set(os.listdir("/proc/self/fd"))
+                rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", a.fileno()))]
+                a.sendmsg([raw if attached else raw + b" " * 256], rights if attached else [])
+                self.assertEqual(serve_request(b, expected_uid=os.getuid(), expected_gid=os.getgid(),
+                                               perform=self.policy.perform), "blocked")
+                self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+        self.claim.assert_not_called()
+
+    def test_kernel_sender_must_agree_with_connection(self):
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with a, b:
+            b.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            # A second controller process is not the process that connected.
+            program = "import socket,sys; socket.socket(fileno=int(sys.argv[1])).sendall(sys.stdin.buffer.read())"
+            subprocess.run([sys.executable, "-I", "-B", "-S", "-c", program, str(a.fileno())],
+                           input=compact(self.request), pass_fds=(a.fileno(),), check=True, timeout=5)
+            self.assertEqual(serve_request(b, expected_uid=os.getuid(), expected_gid=os.getgid(),
+                                           perform=self.policy.perform), "blocked")
+        self.claim.assert_not_called()
 
     def test_legacy_action(self):
         self.request["action"] = "submit"

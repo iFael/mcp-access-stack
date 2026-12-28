@@ -743,8 +743,14 @@ identity, immutable program and unit paths, dedicated controller group,
 producer isolation, authoritative readbacks, OFF flags, settled jobs and
 writer exclusion before any operational use. The host supplies a previously
 bound private Unix sequential-packet listener with a finite timeout, root-owned
-ancestors and mode 0660. The only packet fields are action, operationId and
-planSha256. The kernel supplies the peer UID. The only actions are
+ancestors and mode 0660. Enable `SO_PASSCRED` on that listener before it
+accepts traffic. Keep the listener and accepted descriptors non-inheritable.
+The supervisor compares the connection's kernel PID, UID and GID with the
+credentials attached to the single packet. Both user and primary group
+must match the dedicated controller. Reject a different sender, missing or
+extra ancillary data, passed files and truncated packets before any claim.
+The only packet fields are action, operationId and planSha256. Sender
+identity alone cannot establish an approval or a live lease. The actions are
 `verify_start`, `verify_reset_expected` for exit 47 and `verify_stop`.
 The authority checks the same boot, invocation, pins, sealed slot and durable
 claim. The unprivileged stage must return a proof for the exact input after

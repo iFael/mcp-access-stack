@@ -94,7 +94,10 @@ class Packet:
     def __init__(self, host):
         self.uid = os.getuid()
         self.host = host
-        self.group = os.getgid()
+        # Host tests simulate a separate policy group. The unprivileged
+        # packet still originates from the real test user's primary group.
+        self.sender_gid = os.getgid()
+        self.group = self.sender_gid
         self.actions = ["verify_start", "verify_stop"]
 
     def receive(self, perform):
@@ -105,6 +108,7 @@ class Packet:
         client = ("import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET); "
                   "s.settimeout(3); s.connect(sys.argv[1]); s.sendall(sys.stdin.buffer.read(257)); s.close()")
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             listener.settimeout(4)
             listener.bind(str(path))
             try:
@@ -116,15 +120,17 @@ class Packet:
                     with listener.accept()[0] as peer:
                         pid, _, _ = struct.unpack("=iII", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                         require(pid == child.pid and pid != os.getpid() and peer.getsockname() == str(path))
-                        return serve_request(peer, expected_uid=self.uid, perform=perform)
+                        return serve_request(peer, expected_uid=self.uid,
+                                             expected_gid=self.sender_gid, perform=perform)
             finally:
                 path.unlink()
 
     def send(self, raw, perform):
         a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         with a, b:
+            b.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             a.sendall(raw)
-            return serve_request(b, expected_uid=self.uid, perform=perform)
+            return serve_request(b, expected_uid=self.uid, expected_gid=self.sender_gid, perform=perform)
 
 
 class Crash(BaseException):

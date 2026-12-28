@@ -1,9 +1,9 @@
 """In-process independent Linux parent. No listener, service, credential or CLI."""
 import os
 import pwd
-import socket
 import stat
 
+from sealed_admin_transport import listener_ready
 from sealed_slot import fingerprint
 from vm1_authority import protected_directory, require
 from vm1_exclusion import active_reader
@@ -39,11 +39,7 @@ def endpoint_stamp(endpoint):
     info = path.lstat()
     require(stat.S_ISSOCK(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o660
             and (info.st_uid, info.st_gid, info.st_nlink) == (0, endpoint.group, 1)
-            and listener.family == socket.AF_UNIX and listener.getsockname() == str(path)
-            and listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_SEQPACKET
-            and listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
-            and not listener.get_inheritable()
-            and listener.gettimeout() is not None and 0 < listener.gettimeout() <= 60)
+            and listener_ready(listener, path))
     return fingerprint(info)
 
 

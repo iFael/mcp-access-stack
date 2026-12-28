@@ -1,13 +1,12 @@
 """One sealed verifier transaction inside the independent supervisor's lease."""
 from dataclasses import dataclass
 from pathlib import Path
-import socket
 
 from maintenance_with_sealed_slot import read_pointer_record
 from sealed_admin_journal import AdminJournal
 from sealed_admin_observer import SealedAdminObserver
 from sealed_admin_policy import ControllerPolicy, UNIT
-from sealed_admin_transport import serve_bound_request
+from sealed_admin_transport import listener_ready, serve_bound_request
 from sealed_pid1 import INVOCATION, idle
 from sealed_slot import SealedSlot
 from vm1_authority import require
@@ -23,10 +22,7 @@ class PrivateEndpoint:
     uid: int
 
     def receive(self, perform):
-        require(self.listener.family == socket.AF_UNIX and self.listener.getsockname() == str(self.path)
-                and self.listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_SEQPACKET
-                and self.listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
-                and self.listener.gettimeout() is not None and 0 < self.listener.gettimeout() <= 60)
+        require(listener_ready(self.listener, self.path))
         with self.listener.accept()[0] as peer:
             return serve_bound_request(peer, path=self.path, expected_gid=self.group,
                                        expected_uid=self.uid, perform=perform)
