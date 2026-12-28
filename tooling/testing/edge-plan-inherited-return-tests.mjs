@@ -1,18 +1,80 @@
 // An isolated Linux v5 fixture replays a provider history. No credentials, HTTP or releases.
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { assessInheritedReturn } from "./edge-plan-inherited-return.mjs";
+import { assessInheritedQualification, assessInheritedReturn } from "./edge-plan-inherited-return.mjs";
+
+function eligible(before, at, deploymentId, ...versions) {
+  const items = versions.map(({ id, number }) => ({ id, number }));
+  return { at, deploymentId, method: "GET", status: 200,
+    path: "/accounts/" + before.accountId + "/workers/scripts/mcp-v3-update-control/versions?deployable=true",
+    body: { success: true, errors: [], messages: [], result: { items } } };
+}
+
+function qualify(input, qualification) {
+  const untouched = structuredClone(input);
+  assert.deepEqual(assessInheritedQualification(input), { mode: "offline", qualification, authorizes: false,
+    mayRelease: false, mayRetry: false, exclusivePublisher: "unverified",
+    providerManifest: "unknown", aliasInventory: "unknown" });
+  assert.deepEqual(input, untouched);
+}
+
+export function checkInheritedPreflight(observation, expected) {
+  const { trial: { before, now }, observedAt: at } = observation;
+  const data = { observation, preflight: eligible(before, at, before.deployment.id, before.version),
+    ...(at === now ? {} : { preflightState: { at, state: structuredClone(before) } }) };
+  qualify(data, expected);
+  if (expected !== "preflight") return;
+  const later = structuredClone(data);
+  later.preflight.at = later.observation.observedAt = now + 1;
+  later.preflightState = { at: now + 1, state: structuredClone(before) };
+  qualify(later, "preflight");
+  for (const change of [
+    t => { delete t.preflightState; }, t => t.preflightState.at--,
+    t => t.preflightState.state.deployment.versions[0].percentage--,
+    t => { delete t.preflightState.state.version.env; },
+    t => t.preflightState.state.inventory.versions.pop(),
+    t => { delete t.preflightState; t.preflight.at = now; },
+    t => t.preflight.body.result.items.push(t.preflight.body.result.items[0]),
+    t => { t.preflight.at = t.preflightState.at = t.observation.observedAt = now + 0.5; },
+  ]) {
+    const copy = structuredClone(later);
+    change(copy);
+    qualify(copy, "blocked");
+  }
+  for (const change of [
+    t => t.preflight.at--, t => t.preflight.body.result.items.pop(),
+    t => t.preflight.body.result.items[0].number++, t => t.observation.history.audit.pop(),
+    t => t.observation.observedAt = t.observation.trial.decision.expiresAt,
+    t => t.observation.trial.before.version.bindings = t.preflight.body.result.items,
+    t => delete t.observation.trial.before.version.env,
+    t => t.observation.trial.before.version.bindings.push({ name: "UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED",
+      type: "plain_text", text: "1" }), t => t.authorizes = true,
+  ]) {
+    const copy = structuredClone(data);
+    change(copy);
+    qualify(copy, "blocked");
+  }
+}
 
 export function checkInheritedReturn(observation) {
   const { trial: { before }, after, observedAt } = observation;
-  function eligible(at, deploymentId, ...versions) {
-    const items = versions.map(({ id, number }) => ({ id, number }));
-    return { at, deploymentId, method: "GET", status: 200,
-      path: "/accounts/" + before.accountId + "/workers/scripts/mcp-v3-update-control/versions?deployable=true",
-      body: { success: true, errors: [], messages: [], result: { items } } };
-  }
-  const preflight = eligible(observation.trial.now, before.deployment.id, before.version);
-  const staged = eligible(observedAt, before.deployment.id, after.version, before.version);
+  const preflight = eligible(before, observation.trial.now, before.deployment.id, before.version);
+  const staged = eligible(before, observedAt, before.deployment.id, after.version, before.version);
+  const stagedActive = { at: observedAt, deploymentId: before.deployment.id, method: "GET", status: 200,
+    path: "/accounts/" + before.accountId + "/workers/workers/" + before.worker.id +
+      "/versions/" + before.version.id + "?include=modules,sourcemaps",
+    body: { success: true, errors: [], messages: [], result: structuredClone(before.version) } };
+  const selection = { observation, preflight, staged, stagedActive };
+  qualify(selection, "staged");
+  const atClaim = structuredClone(selection);
+  const claim = Date.parse(observation.history.events[1].occurred_at);
+  atClaim.preflight.at = claim;
+  if (claim > observation.trial.now) atClaim.preflightState = { at: claim, state: structuredClone(before) };
+  qualify(atClaim, "blocked");
+  qualify({ observation, preflight, staged }, "blocked");
+  const late = structuredClone(selection);
+  late.stagedActive.at = late.staged.at = late.observation.observedAt = late.observation.trial.decision.expiresAt;
+  qualify(late, "blocked");
   function serving(version, inactiveVersion, recent, at) {
     const { id } = version.version;
     const deployment = { id: randomUUID(), strategy: "percentage",
@@ -20,11 +82,11 @@ export function checkInheritedReturn(observation) {
     const state = { ...version, inventory: after.inventory, deployment,
       asset: { ...version.asset, versionId: id } };
     return [at, at + 1].map(time => structuredClone({ at: time, state, inactiveVersion,
-      recent: [deployment, ...recent], deployable: eligible(time, deployment.id, after.version, before.version) }));
+      recent: [deployment, ...recent], deployable: eligible(before, time, deployment.id, after.version, before.version) }));
   }
   const candidate = serving(after, before.version, [before.deployment], observedAt + 1);
   const origin = serving(before, after.version, candidate[0].recent, observedAt + 3);
-  const transcript = { observation, preflight, staged, candidate, origin, reviewedAt: observedAt + 4 };
+  const transcript = { observation, preflight, staged, stagedActive, candidate, origin, reviewedAt: observedAt + 4 };
   const replaceReturnId = (t, id) => {
     for (const { state, recent, deployable } of t.origin)
       state.deployment.id = recent[0].id = deployable.deploymentId = id;
@@ -38,6 +100,18 @@ export function checkInheritedReturn(observation) {
   };
   verify(transcript, "consistent", "origin after candidate");
   verify({ ...transcript, reviewedAt: observation.trial.decision.expiresAt + 1 }, "consistent", "past snapshot, no renewal");
+  // The last complete measurement before the claim remains part of
+  // the historical return check, even when it was taken on a later read.
+  const refreshed = structuredClone(transcript);
+  const measured = claim - 1;
+  assert.ok(measured > observation.trial.now);
+  refreshed.preflight.at = measured;
+  refreshed.preflightState = { at: measured, state: structuredClone(before) };
+  verify(refreshed, "consistent", "later complete preflight retained through return");
+  refreshed.preflightState.state.worker.id = "0".repeat(32);
+  verify(refreshed, "blocked", "different worker in retained observation");
+  delete refreshed.preflightState;
+  verify(refreshed, "blocked", "only the later eligibility list retained");
   const partial = structuredClone(transcript);
   partial.staged.body.result.items.push(structuredClone(before.inventory.versions.at(-1)));
   verify(partial, "consistent", "older eligible uploads can form a subset of the inventory");
@@ -46,6 +120,31 @@ export function checkInheritedReturn(observation) {
     "no positive origin before staging": t => t.preflight.body.result.items.pop(),
     "staged list used before staging": t => t.preflight.body = t.staged.body,
     "no staged evidence": t => { delete t.staged; },
+    "no current serving detail": t => { delete t.stagedActive; },
+    "preflight detail reused at staging": t => t.stagedActive.at = t.observation.trial.now,
+    "staged detail for other deployment": t => t.stagedActive.deploymentId = randomUUID(),
+    "staged detail from script list": t => t.stagedActive.path = t.staged.path,
+    "staged detail for other worker": t => t.stagedActive.path = t.stagedActive.path.replace(before.worker.id,"other"),
+    "staged detail for candidate": t => t.stagedActive.path = t.stagedActive.path.replace(before.version.id,after.version.id),
+    "staged detail method changed": t => t.stagedActive.method = "HEAD",
+    "staged detail access denied": t => t.stagedActive.status = 403,
+    "staged detail unsuccessful": t => t.stagedActive.body.success = false,
+    "staged detail errors": t => t.stagedActive.body.errors.push({ message: "private" }),
+    "eligible row substituted for detail": t => t.stagedActive.body.result = t.staged.body.result.items[1],
+    "inactive detail substituted for active": t => t.stagedActive.body.result = t.observation.after.version,
+    "active number changed": t => t.stagedActive.body.result.number++,
+    "active module missing": t => { delete t.stagedActive.body.result.modules; },
+    "active binding mirror missing": t => { delete t.stagedActive.body.result.env; },
+    "active dispatch changed": t => {
+      const name = "UPDATE_CONTROL_ORACLE_WORKFLOW_DISPATCH_ENABLED";
+      const descriptor = { type: "plain_text", text: "1" };
+      t.stagedActive.body.result.bindings.push({ name, ...descriptor });
+      t.stagedActive.body.result.env[name] = descriptor;
+    },
+    "unverified veto asserted": t => t.stagedActive.dispatchDisabled = true,
+    "staged active secret exposes a value": t => {
+      t.stagedActive.body.result.bindings.find(b => b.type === "secret_text").text = "private";
+    },
     "original absent before promotion": t => t.staged.body.result.items.pop(),
     "candidate absent before promotion": t => t.staged.body.result.items.shift(),
     "unfiltered list": t => t.staged.path = t.staged.path.split("?")[0],

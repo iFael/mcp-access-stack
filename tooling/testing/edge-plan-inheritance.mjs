@@ -136,6 +136,15 @@ export function inheritanceTests(fixture) {
     t.before.version.assets.config = { run_worker_first: false, base_path: "/" };
     assert.deepEqual(assessInheritedReservation(t), report);
   });
+  test("the last representable expiry is valid, the next millisecond is not", () => {
+    const last = 8_640_000_000_000_000;
+    const edge = reservation(fixture, last - 60_000);
+    const overflow = reservation(fixture, last - 59_999);
+    assert.equal(edge.decision.expiresAt, last);
+    assert.equal(overflow.decision.expiresAt, last + 1);
+    assert.deepEqual(assessInheritedReservation(edge), report);
+    assert.deepEqual(assessInheritedReservation(overflow), { ...report, reservation: "blocked" });
+  });
   for (const field of ["ownerId", "decisionId", "operationId", "publisherLeaseId"]) {
     for (const source of ["deployment", "active", "older"]) {
       test("inherited reservation isolates " + field + " from " + source, () => {

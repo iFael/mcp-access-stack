@@ -1009,6 +1009,7 @@ export function matchesInheritedDecision(binding, decision, ledgerPath, now) {
       && typeof ledgerPath === "string" && posix.isAbsolute(ledgerPath) && !ledgerPath.includes("\0")
       && !ledgerPath.endsWith("/") && posix.normalize(ledgerPath) === ledgerPath
       && positiveId(issuedAt) && positiveId(expiresAt) && positiveId(now)
+      && new Date(expiresAt).getTime() === expiresAt
       && issuedAt <= now && now < expiresAt && expiresAt - issuedAt <= 1_800_000
       // #414 and all earlier runs are ineligible. Freshness is not authentication.
       && jobs.every(n => positiveId(n) && n > 52045214185) && new Set(jobs).size === 3

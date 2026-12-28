@@ -12,26 +12,66 @@ const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
 // Only a normalized historical projection. The legacy script-name filter
 // ignores pagination. The separate Worker-ID inventory can contain uploads
 // missing from this list. Absence leaves eligibility unverified.
-function checkDeployable(read, state, at, ...required) {
+function checkDeployable(read, state, at, ...details) {
   const path = "/accounts/" + state.accountId + "/workers/scripts/" + state.worker.name + "/versions?deployable=true";
   const items = read.body.result.items;
   const newest = [...state.inventory.versions].sort((a, b) => b.number - a.number).slice(0, 100);
   check(Array.isArray(items) && items.length <= newest.length && items[0]?.id === newest[0].id);
   const known = new Map(newest.map(({ id, number }) => [id, { id, number }]));
   const ids = new Set(Array.from(items, item => item.id));
-  check(ids.size === items.length && required.every(id => ids.has(id)));
+  const qualified = new Set(details.map(v => v.id));
+  check(ids.size === items.length && qualified.size === details.length &&
+    qualified.has(state.deployment.versions[0].version_id) && qualified.has(newest[0].id) &&
+    details.every(({ id, number }) => ids.has(id) && known.get(id)?.number === number));
   const expected = Array.from(ids, id => known.get(id));
   check(equal(read, { at, deploymentId: state.deployment.id, method: "GET", path, status: 200,
     body: { success: true, errors: [], messages: [], result: { items: expected } } }));
 }
 
+// Compare the existing v5 snapshot and the observations already needed for
+// version selection. No new receipt, authority, provider or publication mode.
+function qualify(data) {
+  const { observation, preflight, staged, stagedActive } = data;
+  const { history } = assessInheritedHistory(observation);
+  check(history === "reserved" || history === "candidate_observed");
+  const { after, trial: { before, now, decision }, observedAt } = observation;
+  const at = preflight.at;
+  check(observedAt < decision.expiresAt &&
+    Number.isSafeInteger(at) && now <= at && (history === "reserved" ? at === observedAt :
+      at < Date.parse(observation.history.events[1].occurred_at)));
+  // A later read of the same reservation needs a fresh complete snapshot.
+  // The corresponding historical measurement must precede the first claim.
+  const selection = { observation, preflight, ...(at === now ? {} : { preflightState: { at, state: before } }) };
+  // History validates full bindings, their exact env mirror and both disabled
+  // switches. A deployable row by itself never carries those settings.
+  checkDeployable(preflight, before, at, before.version);
+  if (history === "reserved") {
+    check(equal(data, selection));
+    return "preflight";
+  }
+  check(equal(data, { ...selection, staged, stagedActive }));
+  // After staging, after.version is the latest *inactive* upload. Require
+  // the still-serving detail at this observation, not the old active row.
+  const path = "/accounts/" + after.accountId + "/workers/workers/" + after.worker.id +
+    "/versions/" + before.version.id + "?include=modules,sourcemaps";
+  check(equal(stagedActive, { at: observedAt, deploymentId: after.deployment.id,
+    method: "GET", path, status: 200, body: { success: true, errors: [], messages: [], result: before.version } }));
+  checkDeployable(staged, after, observedAt, stagedActive.body.result, after.version);
+  return "staged";
+}
+
+export function assessInheritedQualification(data) {
+  let qualification = "blocked";
+  try { qualification = qualify(data); } catch { /* Never expose provider data. */ }
+  return { mode: "offline", qualification, authorizes: false, mayRelease: false, mayRetry: false,
+    exclusivePublisher: "unverified", providerManifest: "unknown", aliasInventory: "unknown" };
+}
+
 function inspect(data) {
-  const { observation, preflight, staged, candidate, origin, reviewedAt } = data;
-  check(equal(data, { observation, preflight, staged, candidate, origin, reviewedAt }) &&
-    assessInheritedHistory(observation).history === "candidate_observed");
+  const { candidate, origin, reviewedAt, ...selection } = data;
+  check(equal(data, { ...selection, candidate, origin, reviewedAt }) && qualify(selection) === "staged");
+  const { observation } = selection;
   const { after, trial: { before, decision }, observedAt } = observation;
-  checkDeployable(preflight, before, observation.trial.now, before.version.id);
-  checkDeployable(staged, after, observedAt, before.version.id, after.version.id);
   check(Number.isSafeInteger(reviewedAt) && new Date(reviewedAt).getTime() === reviewedAt);
   const used = new Set([decisionSlot, before.deployment.id, decision.decisionId, decision.operationId,
     decision.publisherLeaseId, decision.ownerId.slice(4), ...after.inventory.versions.map(v => v.id),
@@ -56,7 +96,7 @@ function inspect(data) {
       const { at, deployable } = sample;
       check(Number.isSafeInteger(at) && at > latest && at <= reviewedAt && new Date(at).getTime() === at);
       check(equal(sample, { at, state, inactiveVersion, recent: chain, deployable }));
-      checkDeployable(deployable, state, at, before.version.id, after.version.id);
+      checkDeployable(deployable, state, at, sample.state.version, sample.inactiveVersion);
       latest = at;
     }
   }
